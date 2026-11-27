@@ -60,6 +60,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   shell.
 - GitHub runs the whole check on every pull request to main and after each merge: the Check workflow
   (`.github/workflows/check.yml`). Merging waits for it. A failure's log is `gh run view <run> --log-failed`.
+- If a PR has no visible Check run after the normal trigger delay, inspect the exact task head with
+  `gh api repos/<repo>/commits/<sha>/check-runs`; the PR rollup can be empty. If no Check is queued or running
+  for that head, dispatch the existing workflow with `gh workflow run check.yml --ref <branch>` and verify its head SHA.
 - Still write tests with your change: the installer's in `test/test_install.py`, the repo's rules in
   `test/test_repo.py`, herdr-task's in `test/test_herdr_task.py`. herdr-task's can use a real throwaway git repo
   (tempfile) for git logic and mock only hc and gh.

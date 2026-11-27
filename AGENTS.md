@@ -66,6 +66,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - Still write tests with your change: the installer's in `test/test_install.py`, the repo's rules in
   `test/test_repo.py`, herdr-task's in `test/test_herdr_task.py`. herdr-task's can use a real throwaway git repo
   (tempfile) for git logic and mock only hc and gh.
+- For the opt-in real Linux task-owned systemd scope test, use a working user systemd manager and run
+  `SHEP_TEST_SYSTEMD_SCOPE=1 PYTHONPATH=test python3 -m unittest test_task_usage.RealTree.test_real_systemd_scope`
+  with `home_guard` enabled.
 
 ## Trying a change
 

@@ -47,6 +47,8 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   re-resolve pane IDs after each switch.
 - `herdr-app ls` exposes pane IDs at `spaces[].tabs[].terminals[].pane`; route to a recorded owner's pane
   explicitly instead of relying on whichever pane currently has focus.
+- `herdr-app ls` lists terminal panes only and omits `TabInfo.named`; use native `spaces()`/`panes()` (including
+  `tab.panes`) to verify single-artifact tabs, and verify the installed `artifact.js` identity before repairing names.
 - After reboot, a kept Feature terminal can retain `state=live` and its role/chat labels while its foreground is Bash;
   inspect bounded core metadata and the saved Feature session before treating it as an available Assistant.
 - For a restored native Feature test, `herdr-app do tab.select --id <verified-tab>` selects its space and tab directly,

@@ -142,6 +142,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   paths across test suites under the CI-pinned Bun version (see service/feature-titles.test.ts).
 - Retained native `InputState.new()` cannot run during render; allocate it in init, load or event callbacks.
   A scratch loaded-state `herdr-app check --print-spec` exercises eager materialization, not pixels.
+- For safe native permission strip checks, use `test/fixtures/chat-permission-native.js` in a scratch mod
+  with its mod-local imports and `core/asks.js`. It materializes inert callbacks without loading Chat
+  or a policy helper; it does not exercise actual pointer events.
 - Check `herdr-app status` before deciding native UI proof is unavailable; `herdr-app shot <absolute path>` captures an
   existing window. Never start another window for a test. No ImageMagick here: crop proof screenshots with python3 PIL.
   Stop a background stub with `kill $(lsof -t -i:<port>)`, never

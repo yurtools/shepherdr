@@ -1,3 +1,4 @@
+import { permissionFeedback } from "./core/permission-presentation.js";
 import { rememberedControls, adviceControl } from "./approval-cards.js";
 // The card that answers what Claude asks through the PermissionRequest hook (asks.js): a
 // permission or a plan (Allow / Deny), or questions (AskUserQuestion: steps, options, "Other…",
@@ -66,6 +67,12 @@ export class AskCards {
         out.push({key:'advice-note',kind:'text',tone:'muted',text:advice.note});
       }
     }
+    // Fixed-height rows, kept even before the click, so the manual actions
+    // don't move under the pointer when the helper is slow.
+    if (w.kind === "permission" && ask.req && !w.unread) {
+      const progress = this.host.presentation?.(ask);
+      for (const lane of status ? ['decision','advice'] : ['decision']) out.push({key:`permission-feedback-${lane}`,kind:'permission-feedback',lane,text:permissionFeedback(progress,lane)});
+    }
     if (w.detail) out.push({ key: "detail", kind: "detail", lines: w.detail.split("\n"), clip: long && !open ? SHORT : null });
     if (w.cut) out.push({ key: "cut", kind: "text", tone: "dim", text: "Some of it is too long for the chat; the terminal shows it all." });
     if (w.kind === "question") {
@@ -75,11 +82,12 @@ export class AskCards {
     } else {
       const ctls = [];
       // Always answerable here; only a request the chat couldn't read at all goes to the terminal.
-      if (!w.unread) ctls.push({ id: `ask-allow-${id}`, label: w.kind === "plan" ? "Approve" : "Allow once", look: "primary", fn: (cx) => this.host.reply(ask,allow(),cx) });
-      ctls.push({ id: `ask-deny-${id}`, label: w.kind === "plan" ? "Keep planning" : "Deny", look: "secondary",
+      if (!w.unread) ctls.push({ id: `ask-allow-${id}`, label: w.kind === "plan" ? "Approve" : "Allow once", permissionAction: "allow", look: "primary", fn: (cx) => this.host.reply(ask,allow(),cx) });
+      ctls.push({ id: `ask-deny-${id}`, label: w.kind === "plan" ? "Keep planning" : "Deny", permissionAction: "deny", look: "secondary",
         fn: (cx) => this.host.reply(ask,w.kind === "plan" ? deny("The person didn't approve this plan yet. Ask them what to change.") : deny(),cx) });
       if(status&&!w.unread)ctls.push(adviceControl(ask,this.host));
       out.push({ key: "actions", kind: "controls", align: "start", ctls });
+      if (status && !w.unread) out.push({key:'advice-wait',kind:'controls',ctls:[{id:`ask-stop-advice-${id}`,label:'Stop advice wait',look:'link',permissionAction:'stopAdvice',disabled:true,fn:cx=>{this.host.stopAdvice?.(ask);cx.notify();}}]});
       if(w.kind==='permission'&&(ask.machine??this.host.machine?.()))out.push({key:'advice-remote',kind:'text',tone:'muted',text:'Advice and Assistant review require the original machine’s compatible permission card.'});
       const remembered=rememberedControls(ask,this.host);
       if(remembered.length){out.push({key:"rule-actions",kind:"controls",align:"start",ctls:remembered.slice(0,2)});out.push({key:"review-action",kind:"controls",align:"start",ctls:remembered.slice(2)});}
@@ -89,16 +97,19 @@ export class AskCards {
 
   // "Answer in terminal": a quiet link, always at the header's right.
   terminalLink(ask) {
-    return linkCtl(`ask-terminal-${ask.id}`, "Answer in terminal", (cx) => { this.drop(ask); this.host.reply(ask, release(), cx); this.host.toTerminal(ask, cx); });
+    return {...linkCtl(`ask-terminal-${ask.id}`, "Answer in terminal", (cx) => {
+      if (ask.words.kind === "permission" && ask.req) this.host.reply(ask, release(), cx);
+      else { this.drop(ask); this.host.reply(ask, release(), cx); this.host.toTerminal(ask, cx); }
+    }), permissionAction:"terminal"};
   }
 
   // "Dismiss": a quiet link, the header's last.
   dismissLink(ask) {
-    return linkCtl(`ask-dismiss-${ask.id}`, "Dismiss", (cx) => this.dismiss(ask, cx));
+    return {...linkCtl(`ask-dismiss-${ask.id}`, "Dismiss", (cx) => this.dismiss(ask, cx)), permissionAction:"dismiss"};
   }
 
   dismiss(ask, cx) {
-    this.drop(ask);
+    if (ask.words.kind !== "permission") this.drop(ask);
     this.host.reply(ask, dismiss(ask.words.kind), cx);
   }
 
@@ -167,7 +178,7 @@ export class AskCards {
         return;
       }
     }
-    this.drop(ask);
+    if (ask.words.kind !== "permission") this.drop(ask);
     this.host.reply(ask, deny(`The person didn't use the card and wrote in the chat instead: ${text}`), cx);
   }
 

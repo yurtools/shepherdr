@@ -10,7 +10,9 @@ core/accept.js: accept-card
 core/review.js: accept-card chat jump tasks
 core/toasts.js: toasts
 core/menus.js: spaces-chat tasks tasks-menu menu-tasks new-menu-tasks pane-chat tabs-tasks coordinator
-core/asks.js: chat jump spaces-chat tabs-tasks tasks workspace-status-chat toasts
+core/asks.js: chat jump spaces-chat tabs-tasks tasks workspace-status-chat toasts workspace-approvals
+core/permission-presentation.js: chat workspace-approvals
+permission-progress.js: chat workspace-approvals
 core/needs.js: chat jump spaces-chat tabs-tasks tasks workspace-status-chat toasts
 core/tasks.js: chat jump tasks
 core/task-filters.js: chat jump tasks tasks-menu

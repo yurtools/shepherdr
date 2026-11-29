@@ -10,7 +10,7 @@ export async function approvalCall(command,args=[],on=null){
 export async function answerPermission(request,hash,text,reason){
  return approvalCall('answer',['--request',request,'--hash',hash,'--answer',text,'--reason',reason??'']);
 }
-export function approvalDialog(mode,ask=null,space=null){openOverlay({mod:'workspace-approvals',kind:'dialog',frame:'none',width:900,height:0.82,props:{mode,id:ask?.id,terminal:ask?.terminal,space}});}
+export function approvalDialog(mode,ask=null,space=null){openOverlay({mod:'workspace-approvals',kind:'dialog',frame:'none',width:900,height:0.82,props:{mode,id:ask?.id,terminal:ask?.terminal,requestHash:ask?.requestHash,space}});}
 export async function approvalArgv(argv,space,role,cwd,on=null){
  const args=['--argv',JSON.stringify(argv),'--space',String(space??'').split('/').pop(),'--role',role??'agent','--cwd',cwd??''];
  if(on){

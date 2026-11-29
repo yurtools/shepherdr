@@ -261,7 +261,7 @@ export class Compat {
   artifacts: { say(id: string, v: number, text: string, spot?: string, machine?: string | null): Promise<unknown> } | null = null;
 
   /** Open hook asks (service/asks.ts), set by main: they show as cards in their chat and in Needs you. */
-  asks: { of(terminal: string): any[]; open: Map<string, any>; information?: Asks['information'] } | null = null;
+  asks: { of(terminal: string): any[]; open: Map<string, any>; information?: Asks['information']; observe?: Asks['observe']; permissionOperation?: Asks['permissionOperation'] } | null = null;
 
   /** A hook ask as 2.1's question card (core/asks.js words: a permission, a plan, or a question). */
   question(a: any, key: string): Question {

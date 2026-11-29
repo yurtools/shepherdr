@@ -211,3 +211,29 @@ test("a question's previews show on the card and go back with the pick and its n
   expect(d.updatedInput.answers).toEqual({ "Which layout?": "List" });
   expect(d.updatedInput.annotations).toEqual({ "Which layout?": { preview: "- a\n- b", notes: "keep it short" } });
 });
+
+test('permission reconciliation reads current exact data rather than a stale open card',async()=>{
+ const id='probe.1700000000.1',req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},hash=requestHash(req);
+ put(id,req);const asks=new Asks();(asks as any).read();
+ expect(await asks.observe(id,hash)).toMatchObject({state:'open',approval:{state:'unknown'}});
+ writeFileSync(join(dir,'req',`${id}.advice`),JSON.stringify({version:1,request_hash:hash,state:'busy'}));
+ expect(await asks.observe(id,hash)).toMatchObject({state:'open',approval:{advice:{state:'busy'}}});
+ put(id,{...req,session_id:'replacement'});
+ expect(await asks.observe(id,hash)).toMatchObject({state:'replaced'});
+ await expect(asks.answer(id,{choice:0,hash})).rejects.toThrow('changed');
+ expect(existsSync(join(dir,'ans',`${id}.json`))).toBe(false);
+ rmSync(join(dir,'req',`${id}.json`));expect(await asks.observe(id,hash)).toEqual({state:'closed'});
+ expect(await asks.observe('../invalid',hash)).toEqual({state:'unknown'});
+});
+
+test('concurrent copied web submissions have one in-flight operation, while advice and decisions remain separate',async()=>{
+ const asks=new Asks(),id='copy.1700000000.1',req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},hash=requestHash(req);put(id,req);
+ let release!:()=>void, dispatches=0;const gate=new Promise<void>(resolve=>{release=resolve});
+ const work=()=>{dispatches++;return gate;};
+ const first=asks.permissionOperation(id,hash,'deny',work);
+ await expect(asks.permissionOperation(id,hash,'allow',work)).rejects.toThrow('already being delivered');
+ expect(await asks.observe(id,hash)).toMatchObject({state:'open',active:true});
+ const advice=asks.permissionOperation(id,hash,'advice',work);expect(dispatches).toBe(2);
+ release();await Promise.all([first,advice]);expect(await asks.observe(id,hash)).toMatchObject({active:false});
+ rmSync(join(dir,'req',`${id}.json`));
+});

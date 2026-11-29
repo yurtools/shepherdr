@@ -73,6 +73,26 @@ onto additional rows in a narrow pane. While the displayed card is being
 replaced, the controls are dimmed and its header shows **Updating controls…**.
 Wait for the current card rather than clicking a previous request. This is
 only the native presentation; the request and the approval rules are unchanged.
+Native and web cards acknowledge a press immediately and retain the request,
+including its original details and focus, until it closes or changes. While a
+decision is being delivered, other decision controls on that request are dimmed;
+Advice has its own progress and does not disable the person's decision controls.
+A copy in the Assistant's Chat or Needs you shares progress with the original
+card in the same app/browser. Changing views or reloading does not resend an
+operation. A delivery receipt is not evidence that a command ran successfully;
+**Decision recorded** means the request's answer was recorded, not its execution
+result. Advice and Assistant review receipts wait for request-bound status.
+
+If delivery fails, times out, or cannot be confirmed, the card keeps its progress.
+It checks the exact original request again before offering a retry. A missing
+read is not confirmation; a request that changed or closed cannot inherit an
+old result. If a rule save cannot be confirmed, check the saved rules rather
+than replaying the save. **Stop waiting for advice** (native: **Stop advice wait**)
+only stops the local waiting presentation: the explanation may still arrive.
+It never cancels, grants, denies or otherwise answers the permission. Progress
+is presentation state within the current app/browser, not a new approval policy
+or a cross-device delivery guarantee.
+
 Older machines without status metadata say **Approval status unavailable**.
 Native Codex handoffs close with **Sent to Codex Auto-review · final result not
 reported**; they do not claim Codex allowed or denied the action.

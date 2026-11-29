@@ -15,6 +15,7 @@ import { canDictate, dictate, dictSample, type Dictation } from '@client/dictati
 import { extOf, isImage, isVideo } from '@shared/files.ts'
 import { modelCommand, modeName, taskChatId, type CardAsk, type Chat, type Choice, type MergeEvidence, type Message, type Place, type Question, type ReplyQuote, type SecretAsk, type UpdateCard } from '@shared/types.ts'
 import { sendsOnTap } from '@shared/alerts.ts'
+import { usePermissionProgress, type PermissionProgress } from './permission-progress.ts'
 import { buzz, ForkIcon, mine, openBar, openPicker, quick, react, RewindIcon } from '@plugins/reactions/client.tsx'
 import { EDGE } from '@client/gestures.ts'
 import { enterHint, sendsNow } from '@client/enter.ts'
@@ -1350,7 +1351,7 @@ const Messages = memo(function Messages({ chat, from }: { chat: Chat; from: stri
  *  question mark, or a list for a plan. The title wraps onto as many lines as it needs, the mark on its first line */
 type CardSource = { id: string; title?: string }
 
-export function CardShell({ title, plan, icon, action, source, head, neutral, children }: { title: string; plan?: boolean; icon?: ComponentType<{ className?: string }>; action?: ReactNode; source?: CardSource; head?: { who: string; links: { label: string; fn: () => void }[]; dismiss?: () => void }; neutral?: boolean; children: ReactNode }) {
+export function CardShell({ title, plan, icon, action, source, head, neutral, children }: { title: string; plan?: boolean; icon?: ComponentType<{ className?: string }>; action?: ReactNode; source?: CardSource; head?: { who: string; links: { label: string; fn: () => void; disabled?: boolean }[]; dismiss?: () => void }; neutral?: boolean; children: ReactNode }) {
   const Icon = icon ?? (plan ? PlanIcon : QuestionIcon)
   // Esc while the card has the focus (a press on it) dismisses it, as Esc in the CLI's own prompt; not while typing in it
   const esc = head?.dismiss
@@ -1369,7 +1370,7 @@ export function CardShell({ title, plan, icon, action, source, head, neutral, ch
           {neutral ? null : <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-need" />}
           <span className="min-w-0 flex-1 truncate font-medium text-fg2">{`${head.who} asks`}</span>
           {head.links.map((l) => (
-            <button key={l.label} type="button" onClick={l.fn} className="relative shrink-0 text-fg3 hover:text-fg hover:underline">
+            <button key={l.label} type="button" aria-disabled={l.disabled || undefined} onClick={l.disabled ? undefined : l.fn} className="relative shrink-0 text-fg3 aria-disabled:opacity-40 hover:text-fg hover:underline">
               {l.label}
               {/* a finger's reach on a touch screen */}
               <span aria-hidden="true" className="absolute top-1/2 left-1/2 hidden size-[max(100%,2.75rem)] -translate-1/2 coarse:block" />
@@ -1395,13 +1396,19 @@ export function CardShell({ title, plan, icon, action, source, head, neutral, ch
 /** a hook ask's card header, as the window's: whose ask ("Claude asks"), "Answer in terminal" (no decision here:
  *  the CLI asks in its terminal, which then shows) and "Dismiss" (or Esc on the card: closed without an answer, as Esc
  *  in the CLI's prompt; the agent hears it was declined and carries on). A CLI's start screen has no Dismiss. */
-function askHead(q: Question, chat: Chat) {
-  const dismiss = q.press ? undefined : () => void act({ type: 'answer', chat: chat.key, question: q.id, dismiss: true } as never).catch(() => undefined)
-  const last = dismiss ? [{ label: 'Dismiss', fn: dismiss }] : []
-  // a task worker's, in its Assistant's chat: headed by its task, its own chat a link (no terminal link)
-  if (q.by) return { who: q.by.ref, links: [{ label: 'Open chat', fn: () => goChat(q.by!.chat) }, ...last], dismiss }
-  const terminal = () => void act({ type: 'answer', chat: chat.key, question: q.id, terminal: true } as never).then(() => openTerminal(chat.key), () => undefined)
-  return { who: chat.cli === 'codex' ? 'Codex' : 'Claude', links: [{ label: 'Answer in terminal', fn: terminal }, ...last], dismiss }
+function askHead(q: Question, chat: Chat, progress?: PermissionProgress, current = () => true) {
+  const controlled = !!progress?.key
+  const dismiss = q.press ? undefined : () => {
+    if (controlled) void progress!.start('dismiss',{type:'answer',chat:chat.key,question:q.id,hash:q.requestHash,choice:-1,dismiss:true})
+    else void act({ type:'answer',chat:chat.key,question:q.id,dismiss:true } as never).catch(()=>undefined)
+  }
+  const last = dismiss ? [{label:'Dismiss',fn:dismiss,disabled:controlled && progress!.blocked('dismiss')}] : []
+  if (q.by) return {who:q.by.ref,links:[{label:'Open chat',fn:()=>goChat(q.by!.chat)},...last],dismiss}
+  const terminal = () => {
+    if (controlled) void progress!.start('terminal',{type:'answer',chat:chat.key,question:q.id,hash:q.requestHash,choice:-1,terminal:true}).then(ok=>{if(ok && current())openTerminal(chat.key)})
+    else void act({type:'answer',chat:chat.key,question:q.id,terminal:true} as never).then(()=>openTerminal(chat.key),()=>undefined)
+  }
+  return {who:chat.cli==='codex'?'Codex':'Claude',links:[{label:'Answer in terminal',fn:terminal,disabled:controlled && progress!.blocked('terminal')},...last],dismiss}
 }
 
 /** a questions card's "Chat about this": no answer; the agent hears the person wants to talk it over, and the box
@@ -1582,15 +1589,20 @@ function StepsCard({ q, chat, source, steady }: { q: Question & { parts: NonNull
 /** steady: in Needs you, the card keeps its height while it sends */
 export function QuestionCard(props: { q: Question; chat: Chat; msg: string; from: string; source?: CardSource; steady?: boolean }) {
   const { q } = props
-  return q.parts && q.parts.length > 1 ? <StepsCard {...props} q={{ ...q, parts: q.parts }} /> : <OneQuestionCard {...props} />
+  return q.parts && q.parts.length > 1 ? <StepsCard {...props} q={{ ...q, parts: q.parts }} /> : <OneQuestionCard key={q.requestHash ?? q.id} {...props} />
 }
 
 function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; chat: Chat; msg: string; from: string; source?: CardSource; steady?: boolean }) {
+  const progress = usePermissionProgress(q)
+  const mounted = useRef(true)
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[])
+  const permission = !!progress.key
   const [sel, setSel] = useState<number[]>([])
   // half-typed notes survive a reload
-  const [note, setNote] = useDraft(`card:${chat.key}:${q.id}`)
-  const [other, setOther] = useDraft(`card-other:${chat.key}:${q.id}`)
-  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useDraft(`card:${chat.key}:${q.id}${q.requestHash ? `:${q.requestHash}` : ""}`)
+  const [other, setOther] = useDraft(`card-other:${chat.key}:${q.id}${q.requestHash ? `:${q.requestHash}` : ""}`)
+  const [localBusy, setBusy] = useState(false)
+  const busy = localBusy || permission && progress.blocked('deny')
   const sending = useRef(false)
   const [composing, setComposing] = useState(false)
   const [err, setErr] = useState('')
@@ -1604,9 +1616,13 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
   const immediate = (tap && !composing && !note && !other || q.press === true) && !sent
   const choose = (j: number) => setSel(q.multi ? (sel.includes(j) ? sel.filter((x) => x !== j) : [...sel, j]) : [j])
   const send = async (reject = false, choice = sel[0] ?? -1) => {
-    if (sent || sending.current) return
+    if (sent || busy || sending.current) return
     // sending a plan back needs a note: the box says so and takes the focus
     if (needNote && !note.trim()) return noteRef.current?.focus()
+    if (permission) {
+      await progress.start(reject || choice !== 0 ? 'deny' : 'allow',{type:'answer',chat:chat.key,question:q.id,hash:q.requestHash,choice:reject?-1:choice,note:note.trim()||undefined})
+      return
+    }
     sending.current = true
     setBusy(true)
     setErr('')
@@ -1629,12 +1645,16 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
       }
     }
   }
+  useEffect(()=>{
+    if (q.requestHash && (sent || progress.entry?.closed)) {setNote('');setOther('')}
+  },[q.requestHash,sent,progress.entry?.closed])
   useEffect(() => {
     if (composing) noteRef.current?.focus()
   }, [composing])
   return (
-    <CardShell title={q.title} plan={q.kind === 'Plan'} source={source} neutral={!!q.approval} head={sent ? undefined : askHead(q, chat)}>
+    <CardShell title={q.title} plan={q.kind === 'Plan'} source={source} neutral={!!q.approval} head={sent ? undefined : askHead(q, chat, progress, ()=>mounted.current)}>
       {q.approval && !sent ? <PermissionStatus status={q.approval} /> : null}
+      {permission ? <PermissionFeedback progress={progress} lane="decision" /> : null}
       {q.screen ? <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs text-fg2">{q.press ? q.screen.split(/(https?:\/\/\S+)/).map((part, j) => j % 2 ? <a key={j} href={part} target="_blank" rel="noreferrer" className="text-accent">{part}</a> : part) : q.screen}</pre> : null}
       {q.terminal && !sent && has('terminal') ? <button type="button" className="text-left text-accent" onClick={() => openTerminal(chat.key)}>{WORDS.openTerminal}</button> : null}
       {q.evidence ? <Evidence e={q.evidence} open={!sent} chat={q.by?.chat ?? chat.key} /> : null}
@@ -1648,20 +1668,22 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
       ) : null}
       {q.choices.map((c, j) => {
         const on = sent ? q.sent === j : sel.includes(j)
-        const word = c.label
+        const word = permission && j === 0 ? 'Allow once' : c.label
         return (
           <button
             key={j}
             type="button"
             aria-pressed={immediate ? undefined : on}
-            disabled={sent || busy}
+            disabled={sent || !permission && busy}
+            aria-disabled={permission && busy || undefined}
             onClick={() => {
+              if (busy || sent) return
               if (immediate) {
                 setSel([j])
                 void send(false, j)
               } else choose(j)
             }}
-            className="group press relative flex min-h-10 w-full items-center gap-2.5 rounded-row px-3 py-2 text-left shadow-[inset_0_0_0_1px_var(--line2)] enabled:hover:bg-hover disabled:cursor-default disabled:opacity-40 aria-pressed:shadow-[inset_0_0_0_1.5px_var(--fg)] disabled:aria-pressed:opacity-100 coarse:min-h-11 phone:min-h-12"
+            className="group press relative flex min-h-10 w-full items-center gap-2.5 rounded-row px-3 py-2 text-left shadow-[inset_0_0_0_1px_var(--line2)] enabled:hover:bg-hover disabled:cursor-default disabled:opacity-40 aria-disabled:opacity-40 aria-pressed:shadow-[inset_0_0_0_1.5px_var(--fg)] disabled:aria-pressed:opacity-100 coarse:min-h-11 phone:min-h-12"
           >
             {immediate ? null : <span
               aria-hidden="true"
@@ -1681,7 +1703,7 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
           </button>
         )
       })}
-      {q.approval && !sent ? <PermissionInformation q={q} /> : null}
+      {q.approval && !sent ? <PermissionInformation q={q} progress={progress} /> : null}
       {sent || q.multi ? null : <OptionPreview choices={q.choices} picked={sel} />}
       {q.other && !sent ? (
         <input
@@ -1721,7 +1743,8 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
             <TextBox
               ref={noteRef}
               name="note"
-              disabled={busy}
+              disabled={!permission && busy}
+              readOnly={permission && busy}
               data-kept
               label="Note"
               className={noteBox}
@@ -1736,10 +1759,10 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
           <div className={clsx('flex items-center justify-end gap-2', steady && 'min-h-6')}>
             {err ? <span role="alert" className="mr-auto text-[0.75rem] text-need phone:text-[0.8125rem]">{err}</span> : null}
             {q.reject ? <button type="button" disabled={busy} onClick={() => send(true)}>{q.reject}</button> : null}
-            {!immediate ? <Primary soft disabled={busy || !picked} onClick={() => send()}>
+            {!immediate ? <Primary soft disabled={!picked || !permission && busy} aria-disabled={permission && busy || undefined} className="aria-disabled:opacity-40" onClick={() => {if(!busy)void send()}}>
               Send
             </Primary> : null}
-            {busy ? <span role="status" className="text-[0.8125rem] text-fg2">Sending…</span> : null}
+            {busy && !permission ? <span role="status" className="text-[0.8125rem] text-fg2">Sending…</span> : null}
           </div>
         </>
       )}
@@ -1763,27 +1786,29 @@ export function PermissionStatus({ status }: { status: NonNullable<Question['app
   </div>
 }
 
-export function PermissionInformation({ q }: { q: Question }) {
-  const [busy, setBusy] = useState(false), [error, setError] = useState('')
-  const sending = useRef(false)
-  const request = async (command: 'advice' | 'review') => {
-    if (sending.current || !q.requestHash) return
-    sending.current = true; setBusy(true); setError('')
-    try {
-      const result = await act({type:'permission-info',question:q.id,hash:q.requestHash,command})
-      if (result?.ok === false) setError(result.error ?? 'The Assistant could not receive this request.')
-    } catch { setError('The request may have changed or closed. Refresh the card and try again.') }
-    finally { sending.current = false; setBusy(false) }
-  }
+function PermissionFeedback({progress,lane}:{progress:PermissionProgress;lane:'decision'|'advice'}) {
+  return <p role="status" aria-live="polite" aria-atomic="true" data-permission-feedback={lane} className="min-h-10 text-[0.8125rem] text-pretty text-fg2">{progress[lane]}</p>
+}
+
+export function PermissionInformation({ q, progress }: { q: Question; progress: PermissionProgress }) {
   if (!q.approval) return null
-  const local = q.permissionLocal === true && !!q.requestHash
+  const local = q.permissionLocal === true && !!progress.key
+  const adviceBusy = !local || progress.blocked('advice') || ['processing','pending','ready'].includes(q.approval.advice?.state ?? '')
+  const reviewBusy = !local || progress.blocked('review') || ['processing','assistant'].includes(q.approval.state)
+  const canStop = !!progress.entry?.advice && progress.blocked('advice') && !progress.entry.advice.stopped && !progress.entry.closed && progress.entry.advice.statusState !== 'ready'
+  const request = (command:'advice'|'review') => {
+    if (!local || (command==='advice'?adviceBusy:reviewBusy)) return
+    void progress.start(command,{type:'permission-info',question:q.id,hash:q.requestHash!,command})
+  }
+  const style = 'press rounded-row border border-line2 px-3 py-2 text-accent aria-disabled:opacity-40'
   return <div className="flex flex-col gap-1">
+    <PermissionFeedback progress={progress} lane="advice" />
     <div className="flex flex-wrap gap-2">
-      <button type="button" className="press rounded-row border border-line2 px-3 py-2 text-accent disabled:opacity-40" disabled={!local || busy || ['processing','pending','ready'].includes(q.approval.advice?.state ?? '')} onClick={() => void request('advice')}>Advice</button>
-      <button type="button" className="press rounded-row border border-line2 px-3 py-2 text-accent disabled:opacity-40" disabled={!local || busy || ['processing','assistant'].includes(q.approval.state)} onClick={() => void request('review')}>Ask Assistant</button>
+      <button type="button" className={style} aria-disabled={adviceBusy} onClick={()=>request('advice')}>Advice</button>
+      <button type="button" className={style} aria-disabled={reviewBusy} onClick={()=>request('review')}>Ask Assistant</button>
     </div>
+    <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canStop} onClick={()=>{if(canStop)progress.stopAdvice()}}>Stop waiting for advice</button>
     {!local ? <p className="text-xs text-fg3">Advice and Assistant review require the original machine’s compatible permission card.</p> : null}
-    {error ? <p role="alert" className="text-xs text-need">{error}</p> : null}
   </div>
 }
 

@@ -48,6 +48,7 @@ export function permissionLayout(strips, width, column) {
       run("head-actions", s.links ?? []);
       if (narrow) out.push({key: "permission-narrow", kind: "text", text: "Widen Chat to use the permission controls."});
     } else if (s.kind === "controls") run(s.key, s.ctls);
+    else if (s.kind === "permission-feedback") out.push({...s,height:available>420?36:54,gap:2});
     else out.push(s);
   }
   // The last row owns the bottom padding. Keep this outside the action hit
@@ -68,5 +69,5 @@ export function permissionHit(s, x, inner) {
 }
 
 export function permissionHeight(s) {
-  return s.kind === "permission-controls" ? PERMISSION_HEIGHT : s.kind === "permission-space" ? s.height : null;
+  return s.kind === "permission-controls" ? PERMISSION_HEIGHT : s.kind === "permission-space" ? s.height : s.kind === "permission-feedback" ? s.height ?? 54 : null;
 }

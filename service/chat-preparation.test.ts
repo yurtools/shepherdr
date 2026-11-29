@@ -8,7 +8,8 @@ import * as markdown from '../core/chat-find-markdown.js';
 import * as preparation from '../core/chat-preparation.js';
 import * as geometry from '../core/chat-layout.js';
 import { dayLabel, dayOf } from '../mods/chat/days.js';
-import { pilotLine } from '../core/chat-log.js';
+import { Conversation, pilotLine } from '../core/chat-log.js';
+import { element } from './fake-gpui';
 import * as permissionLayout from '../mods/chat/permission-layout.js';
 import * as permissionInteraction from '../mods/chat/permission-interaction.js';
 
@@ -21,7 +22,8 @@ function method(name: string) {
 const names = ['rows', 'rowPlan', 'spaced', 'spacedPlan', 'foldOf', 'key', 'guess', 'guessBare', 'projectFind', 'findData', 'findMatches', 'findRow', 'findOccurrence', 'syncFind', 'findStep', 'refreshFindLink',
   'newsLines', 'newsPlan', 'resolveArts', 'resolveArtsPlan', 'timelineCards', 'timelinePlan', 'askTimelineCard',
   'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory',
-  'permissionContextCurrent', 'permissionBindingCurrent', 'currentPermissionRow', 'permissionPresentation', 'noteHistoryPress', 'historyRowClick', 'historyKeyCurrent', 'notePress'];
+  'permissionContextCurrent', 'permissionBindingCurrent', 'currentPermissionRow', 'permissionPresentation', 'noteHistoryPress', 'historyRowClick', 'historyKeyCurrent', 'notePress',
+  'row', 'bar', 'barLayout', 'edges', 'hitBar', 'act'];
 export function historyHost(items: any[], sharedRead: (key: string) => any = () => null, zoom = () => 1) {
   const jobs: any[] = [], stats = { items: 0, keys: 0, guesses: 0, lookups: 0, notifies: 0 };
   const dependencies: any = { ...fences, ...flow, ...view, ...geometry, ...preparation, ...find, ...markdown, ...permissionLayout, ...permissionInteraction, permissionInner: permissionLayout.innerOf, typed: view.literal,
@@ -30,9 +32,11 @@ export function historyHost(items: any[], sharedRead: (key: string) => any = () 
     dayLabel: (at: number) => `Day ${Math.floor(at / 86400000)}`, dayOf: (at: number) => Math.floor(at / 86400000) * 86400000, pilotLine,
     askAt: () => 1772946000000, openCard: () => null, assistant: () => false,
     linkCtl: (id: string, label: string, fn: any) => ({id,label,fn}),
-    inRender: (fn: any) => fn(), home: () => '/test-home', cardsOf: () => [], shared: sharedRead, zoomOf: zoom, unzoom: (n: any) => n == null ? n : n / zoom(), strips: { sig: () => '' } };
+    inRender: (fn: any) => fn(), home: () => '/test-home', cardsOf: () => [], shared: sharedRead, zoomOf: zoom, unzoom: (n: any) => n == null ? n : n / zoom(), strips: { sig: () => '' },
+    div: () => element('div'), h_flex: () => element('h_flex'), svg: (path: string) => element(path), addonOn: () => true };
   const C = new Function(...Object.keys(dependencies), `
-    const ACT=22,BAND_IN=4,ACT_ROW=26,GAP=16,QUIET_IN={top:5,bottom:6},FOLD=20,FOLD_TALL=28,LINE_H=21,PEEK_W=420;
+    const ACT=22,ACT_GAP=2,BAND_IN=4,ACT_ROW=26,GAP=16,QUIET_IN={top:5,bottom:6},FOLD=20,FOLD_TALL=28,LINE_H=21,PEEK_W=420;
+    ${source.slice(source.indexOf('const ICONS ='), source.indexOf('// A task\'s id as shown'))}
     const norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),taskRef=x=>x.ref;
     ${source.slice(source.indexOf('const wrapLines ='), source.indexOf('const ICONS ='))}
     ${source.slice(source.indexOf('function parts(text)'), source.indexOf('\nlet bound'))}
@@ -97,6 +101,148 @@ test('real media, artifact/news joins, cards, pending and action bands match the
   const h = complexHistory(); h.request(); h.drain(); expect(h.v.error).toBeUndefined(); const plan = h.v.history.snapshot;
   const actual = JSON.parse(JSON.stringify({ rows: plan.rows, keys: plan.keys, sizes: plan.sizes }));
   expect(actual).toEqual(JSON.parse(readFileSync(new URL('./fixtures/chat-preparation.json', import.meta.url), 'utf8')));
+});
+
+// Count the real row renderer's controls, not just the number of logical
+// band rows. Previously the bubble painted a second hover layer beyond its
+// own height, and only the band's layer had the always-visible feature flag.
+// These layers separate whenever an intrinsic Markdown height and the list's
+// reserved height disagree. The band is also the only row with a click target.
+function descendants(el: any): any[] {
+  return typeof el === 'object' && el?.kids ? [el, ...el.kids.flatMap(descendants)] : [];
+}
+function actionLabels(el: any) {
+  return descendants(el).flatMap(e => e.calls.filter(([name]: any) => name === 'accessibility_label').map(([,args]: any) => args[0]));
+}
+function paint(h: ReturnType<typeof historyHost>, row: any) {
+  h.v.hoverBand = row.blk;
+  h.v.rowBare = (r: any) => element(`content:${r.id}`);
+  return h.v.row(row, {}, 'fixture-');
+}
+const bandRows = (rows: any[]) => rows.filter(r => r.kind === 'band');
+const stamp = '2026-11-21T10:25:00Z';
+const logRecord = (off: number, payload: any) => ({ off, kind: 'J', data: JSON.stringify({ timestamp: stamp, type: 'response_item', payload }) });
+const replyRecord = (off: number, text: string) => logRecord(off, { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+const conversation = (recs: any[], kind = 'codex') => { const c = new Conversation(kind); c.feed(recs); return c; };
+
+test('one reply paints one footer even when the virtual row and intrinsic content heights differ', () => {
+  const text = 'All sample checks passed.';
+  const conv = conversation([replyRecord(100, text)]);
+  const h = historyHost(conv.items); h.v.conv = conv; h.request(); h.drain();
+  const p = h.v.history.snapshot, body = p.index.get('a100'), band = p.index.get('ab:a100');
+  expect(bandRows(p.rows)).toHaveLength(1);
+  // A conservative list estimate of 54 px and a shorter (36 px) bubble.
+  // Before the fix, its negative-bottom layer was at 40 px, whereas the
+  // actual band's hover layer was at 58 px (both had the same clock).
+  p.measure(body.id, p.keys[p.positions.get(body.id)], 54, 1);
+  expect(p.geometry.sum(p.positions.get(band.id)) - p.geometry.sum(p.positions.get(body.id))).toBe(54);
+  const content = paint(h, body), footer = paint(h, band);
+  expect({ content: actionLabels(content), footer: actionLabels(footer).sort() }).toEqual({
+    content: [], footer: ['Create feature from this reply', 'copy', 'fork', 'react', 'reply'],
+  });
+  expect(body.bar).toBeUndefined();
+  const layout = h.v.barLayout(band.bar).parts;
+  expect(layout.filter((p: any) => p.what === 'time')).toHaveLength(1);
+  expect(layout.find((p: any) => p.what === 'feature').hover).toBe(false);
+  expect(band.bar).toMatchObject({ of: 'a100', target: text, text, at: Date.parse(stamp) });
+  // Hovering the bubble or band uses its block id, even while its measured
+  // height changes. The real band's hover layer reveals the controls, while
+  // feature and reaction pills remain in the non-hover layer.
+  const opacity = (el: any) => el.kids[1].calls.find(([name]: any) => name === 'opacity')[1][0];
+  h.v.hoverBand = body.blk; expect(opacity(h.v.row(band, {}))).toBe(1);
+  h.v.hoverBand = null; expect(opacity(h.v.row(band, {}))).toBe(0);
+  h.v.keepIcons = band.blk; expect(opacity(h.v.row(band, {}))).toBe(1);
+});
+
+test('same words and clock in separate log records keep distinct bands and action targets', () => {
+  const text = 'Repeated status.';
+  const conv = conversation([replyRecord(100, text), replyRecord(200, text), replyRecord(300, 'Next status.')]);
+  const h = historyHost(conv.items); h.v.conv = conv; h.v.pills = (id: string) => id === 'a200' ? [{ emoji: '✅', you: true }] : [];
+  h.request(); h.drain(); const p = h.v.history.snapshot, bands = bandRows(p.rows);
+  expect(bands.map(r => r.bar.of)).toEqual(['a100', 'a200', 'a300']);
+  expect(new Set(p.rows.map((r: any) => r.id)).size).toBe(p.rows.length);
+  expect(bands[0].bar.pills).toEqual([]); expect(bands[1].bar.pills).toEqual([{ emoji: '✅', you: true }]);
+  const calls: any[] = [];
+  h.v.copy = (text: string, id: string) => calls.push(['copy', text, id]);
+  h.v.openReactions = (bar: any) => calls.push(['react', bar.of, bar.target]);
+  h.v.featureFrom = (bar: any) => calls.push(['feature', bar.of, bar.target]);
+  h.v.fork = () => calls.push(['fork']); h.v.toggleReaction = (...args: any[]) => calls.push(['pill', ...args.slice(0, 3)]);
+  h.v.box = { focus() {} }; h.v.saveSoon = () => {};
+  const press = (row: any, what: string) => {
+    const part = h.v.barLayout(row.bar).parts.find((p: any) => p.what === what);
+    h.v.press = { x: part.x + part.w / 2, at: 1795132800000 };
+    expect(h.v.hitBar(p.index.get(row.bar.of))).toBeNull();
+    expect(h.v.hitBar(row)).toBe(what); h.v.act(row.bar, what, h.cx);
+  };
+  for (const row of bands) {
+    expect(actionLabels(paint(h, row))).toHaveLength(5);
+    expect(actionLabels(paint(h, p.index.get(row.bar.of)))).toEqual([]);
+    for (const what of ['copy', 'react', 'feature', 'fork', 'reply']) press(row, what);
+    expect(h.v.quote.text).toBe(row.bar.text);
+  }
+  press(bands[1], 'pill:✅');
+  expect(calls).toContainEqual(['copy', text, 'b:a100']); expect(calls).toContainEqual(['copy', text, 'b:a200']);
+  expect(calls).toContainEqual(['react', 'a200', text]); expect(calls).toContainEqual(['feature', 'a300', 'Next status.']);
+  expect(calls).toContainEqual(['pill', 'a200', text, '✅']); expect(calls.filter(c => c[0] === 'fork')).toHaveLength(3);
+});
+
+test('a person’s prompt and its attachment own one right-side footer; an unsent prompt has none', () => {
+  const at = Date.parse(stamp), text = 'Please check this picture.';
+  const h = historyHost([{ kind: 'user', id: 'u100', text, paths: ['/repo/sample.png'], images: 1, at },
+    { kind: 'user', id: 'u200', text: '/status', at }]);
+  h.v.pending = [{ id: 'pending', text: 'Not yet delivered.', waiting: true }];
+  h.request(); h.drain(); const p = h.v.history.snapshot, bands = bandRows(p.rows);
+  expect(bands.map(r => r.bar.of)).toEqual(['u100', 'u200']);
+  expect(bands[0].bar).toMatchObject({ side: 'user', target: text, at });
+  expect(actionLabels(paint(h, bands[0])).sort()).toEqual(['copy', 'react', 'reply', 'rewind']);
+  expect(actionLabels(paint(h, bands[1])).sort()).toEqual(['copy', 'react', 'reply']);
+  expect(actionLabels(paint(h, p.index.get('i:u100')))).toEqual([]);
+  expect(actionLabels(paint(h, p.index.get('pending')))).toEqual([]);
+  const parts = h.v.barLayout(bands[0].bar).parts;
+  expect(parts[0].what).toBe('time');
+  const rewind = parts.find((part: any) => part.what === 'rewind');
+  h.v.press = { x: rewind.x + rewind.w / 2, at: 1795132800000 };
+  expect(h.v.hitBar(bands[0])).toBe('rewind');
+  const targets: any[] = []; h.v.rewind = (bar: any) => targets.push(bar.of);
+  h.v.act(bands[0].bar, 'rewind', h.cx); expect(targets).toEqual(['u100']);
+});
+
+test('hidden tags, collapsed content, media and task activity do not acquire orphan footers', () => {
+  const long = 'Long sample.\n'.repeat(100), media = '![sample](/repo/sample.png)', code = '```js\nconst sample = 1;\n```';
+  const conv = conversation([replyRecord(100, '<hc no-reply/>'), replyRecord(200, '  \n '), replyRecord(300, '<hc suggest="next"/>'),
+    replyRecord(400, long), logRecord(500, { type: 'function_call', name: 'exec_command', call_id: 'fixture', arguments: '{"cmd":"pwd"}' }),
+    logRecord(600, { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<herdr-news task="DEMO-1" event="started">DEMO-1 started</herdr-news>' }] }),
+    replyRecord(700, media), replyRecord(800, code)]);
+  const h = historyHost(conv.items); h.v.conv = conv;
+  h.v.newsPlan = function* () { return { inline: new Map(conv.items.filter(x => x.kind === 'news').map(x => [x.id, { kind: 'tasknews', id: x.id, text: 'Task started' }])), extra: [] }; };
+  function check() {
+    h.request(); h.drain(); const p = h.v.history.snapshot;
+    expect(bandRows(p.rows).map(r => [r.bar.of, r.bar.text])).toEqual([['a400', long.trim()], ['a700', media], ['a800', code]]);
+    expect(p.rows.filter((r: any) => r.kind !== 'band' && r.bar)).toEqual([]);
+    expect(p.rows.some((r: any) => r.kind === 'tools')).toBe(true);
+    expect(p.rows.some((r: any) => r.kind === 'tasknews')).toBe(true);
+    expect(p.rows.some((r: any) => r.kind === 'imgs' && r.blk === 'a700')).toBe(true);
+    expect(p.rows.some((r: any) => r.kind === 'code' && r.blk === 'a800')).toBe(true);
+    return p;
+  }
+  expect(check().index.get('fold:a400').open).toBe(false);
+  h.v.unfolded.add('a400'); h.v.historyRevision = 1;
+  expect(check().index.get('fold:a400').open).toBe(true);
+});
+
+test('Claude same-message stream fragments and earlier-page rehydration keep a single final footer', () => {
+  const fragment = (off: number, id: string, text: string) => ({ off, kind: 'J', data: JSON.stringify({ type: 'assistant', timestamp: stamp, message: { id, content: [{ type: 'text', text }] } }) });
+  const earlier = fragment(50, 'earlier', 'Earlier reply.'), first = fragment(100, 'stream', 'First fragment.'), second = fragment(200, 'stream', 'Second fragment.');
+  const h = historyHost([]); h.v.kind = 'claude'; h.v.start = 100; h.v.status = () => 'working';
+  function publish(records: any[]) { h.v.conv = conversation(records, 'claude'); h.request(); h.drain(); return h.v.history.snapshot; }
+  expect(bandRows(publish([first]).rows)).toHaveLength(0);
+  expect(bandRows(publish([first, second]).rows)).toHaveLength(0);
+  h.v.status = () => 'idle'; const settled = publish([first, second]);
+  expect(bandRows(settled.rows).map(r => [r.id, r.bar.text])).toEqual([['ab:a100', 'First fragment.\n\nSecond fragment.']]);
+  h.v.start = 0; const restored = publish([earlier, first, second]);
+  expect(bandRows(restored.rows).map(r => r.id)).toEqual(['ab:a50', 'ab:a100']);
+  expect(restored.index.get('ab:a100').bar).toEqual(settled.index.get('ab:a100').bar);
+  expect(restored.rows.filter((r: any) => r.kind !== 'band' && r.bar)).toEqual([]);
 });
 
 test('cold native render queues the full preparation path without walking history', () => {

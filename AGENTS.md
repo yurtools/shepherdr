@@ -47,6 +47,8 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   re-resolve pane IDs after each switch.
 - `herdr-app ls` exposes pane IDs at `spaces[].tabs[].terminals[].pane`; route to a recorded owner's pane
   explicitly instead of relying on whichever pane currently has focus.
+- `herdr-app ls` lists terminal panes only and omits `TabInfo.named`; use native `spaces()`/`panes()` (including
+  `tab.panes`) to verify single-artifact tabs, and verify the installed `artifact.js` identity before repairing names.
 - After reboot, a kept Feature terminal can retain `state=live` and its role/chat labels while its foreground is Bash;
   inspect bounded core metadata and the saved Feature session before treating it as an available Assistant.
 - For a restored native Feature test, `herdr-app do tab.select --id <verified-tab>` selects its space and tab directly,
@@ -58,9 +60,15 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   shell.
 - GitHub runs the whole check on every pull request to main and after each merge: the Check workflow
   (`.github/workflows/check.yml`). Merging waits for it. A failure's log is `gh run view <run> --log-failed`.
+- If a PR has no visible Check run after the normal trigger delay, inspect the exact task head with
+  `gh api repos/<repo>/commits/<sha>/check-runs`; the PR rollup can be empty. If no Check is queued or running
+  for that head, dispatch the existing workflow with `gh workflow run check.yml --ref <branch>` and verify its head SHA.
 - Still write tests with your change: the installer's in `test/test_install.py`, the repo's rules in
   `test/test_repo.py`, herdr-task's in `test/test_herdr_task.py`. herdr-task's can use a real throwaway git repo
   (tempfile) for git logic and mock only hc and gh.
+- For the opt-in real Linux task-owned systemd scope test, use a working user systemd manager and run
+  `SHEP_TEST_SYSTEMD_SCOPE=1 PYTHONPATH=test python3 -m unittest test_task_usage.RealTree.test_real_systemd_scope`
+  with `home_guard` enabled.
 
 ## Trying a change
 
@@ -134,6 +142,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   paths across test suites under the CI-pinned Bun version (see service/feature-titles.test.ts).
 - Retained native `InputState.new()` cannot run during render; allocate it in init, load or event callbacks.
   A scratch loaded-state `herdr-app check --print-spec` exercises eager materialization, not pixels.
+- For safe native permission strip checks, use `test/fixtures/chat-permission-native.js` in a scratch mod
+  with its mod-local imports and `core/asks.js`. It materializes inert callbacks without loading Chat
+  or a policy helper; it does not exercise actual pointer events.
 - Check `herdr-app status` before deciding native UI proof is unavailable; `herdr-app shot <absolute path>` captures an
   existing window. Never start another window for a test. No ImageMagick here: crop proof screenshots with python3 PIL.
   Stop a background stub with `kill $(lsof -t -i:<port>)`, never

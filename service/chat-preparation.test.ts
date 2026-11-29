@@ -9,6 +9,8 @@ import * as preparation from '../core/chat-preparation.js';
 import * as geometry from '../core/chat-layout.js';
 import { dayLabel, dayOf } from '../mods/chat/days.js';
 import { pilotLine } from '../core/chat-log.js';
+import * as permissionLayout from '../mods/chat/permission-layout.js';
+import * as permissionInteraction from '../mods/chat/permission-interaction.js';
 
 const source = readFileSync(new URL('../mods/chat/main.js', import.meta.url), 'utf8');
 function method(name: string) {
@@ -17,17 +19,18 @@ function method(name: string) {
   return source.slice(match.index, source.indexOf('\n  }', match.index) + 4);
 }
 const names = ['rows', 'rowPlan', 'spaced', 'spacedPlan', 'foldOf', 'key', 'guess', 'guessBare', 'projectFind', 'findData', 'findMatches', 'findRow', 'findOccurrence', 'syncFind', 'findStep', 'refreshFindLink',
-  'newsLines', 'newsPlan', 'resolveArts', 'resolveArtsPlan', 'timelineCards', 'timelinePlan',
-  'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory'];
-export function historyHost(items: any[], sharedRead: (key: string) => any = () => null) {
+  'newsLines', 'newsPlan', 'resolveArts', 'resolveArtsPlan', 'timelineCards', 'timelinePlan', 'askTimelineCard',
+  'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory',
+  'permissionContextCurrent', 'permissionBindingCurrent', 'currentPermissionRow', 'permissionPresentation', 'noteHistoryPress', 'historyRowClick', 'historyKeyCurrent', 'notePress'];
+export function historyHost(items: any[], sharedRead: (key: string) => any = () => null, zoom = () => 1) {
   const jobs: any[] = [], stats = { items: 0, keys: 0, guesses: 0, lookups: 0, notifies: 0 };
-  const dependencies: any = { ...fences, ...flow, ...view, ...geometry, ...preparation, ...find, ...markdown, typed: view.literal,
+  const dependencies: any = { ...fences, ...flow, ...view, ...geometry, ...preparation, ...find, ...markdown, ...permissionLayout, ...permissionInteraction, permissionInner: permissionLayout.innerOf, typed: view.literal,
     // Pending/reply rows belong to "now". Keep calendar arithmetic real and the fixture clock fixed.
     Date: class extends Date { static now() { return 1795132800000; } },
     dayLabel: (at: number) => `Day ${Math.floor(at / 86400000)}`, dayOf: (at: number) => Math.floor(at / 86400000) * 86400000, pilotLine,
     askAt: () => 1772946000000, openCard: () => null, assistant: () => false,
     linkCtl: (id: string, label: string, fn: any) => ({id,label,fn}),
-    inRender: (fn: any) => fn(), home: () => '/test-home', cardsOf: () => [], shared: sharedRead, zoomOf: () => 1, strips: { sig: () => '' } };
+    inRender: (fn: any) => fn(), home: () => '/test-home', cardsOf: () => [], shared: sharedRead, zoomOf: zoom, unzoom: (n: any) => n == null ? n : n / zoom(), strips: { sig: () => '' } };
   const C = new Function(...Object.keys(dependencies), `
     const ACT=22,BAND_IN=4,ACT_ROW=26,GAP=16,QUIET_IN={top:5,bottom:6},FOLD=20,FOLD_TALL=28,LINE_H=21,PEEK_W=420;
     const norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),taskRef=x=>x.ref;
@@ -40,7 +43,7 @@ export function historyHost(items: any[], sharedRead: (key: string) => any = () 
     opened: new Set(), unfolded: new Set(), pending: [], replied: [], askEnds: [], asks: [], wasks: [], sasks: [],
     screenBusy: new Set(), screenErr: new Map(), accepting: new Set(), myReacts: new Map(),
     heights: new Map(), measuredAt: new Map(), rowRevisions: new Map(), results: new Map(), views: {},
-    t: { cwd: '/repo' }, phase: 'ready', status: () => 'blocked', column: () => 1000, findQuery: () => '', pickKey: () => 'pane',
+    t: { cwd: '/repo' }, phase: 'ready', paneMeasured: true, status: () => 'blocked', column: () => 1000, findQuery: () => '', pickKey: () => 'pane',
     resolveArts() { stats.lookups++; return new Map(); }, newsLines() { stats.lookups++; return { inline: new Map(), extra: [] }; },
     *resolveArtsPlan() { stats.lookups++; return new Map(); }, *newsPlan() { stats.lookups++; return { inline: new Map(), extra: [] }; },
     loadAskEnds() {}, workerTasks: () => new Map(), timelineCards: () => [], *timelinePlan() { return []; }, brief: () => null, pills: () => [], mentioned: () => [],
@@ -269,7 +272,7 @@ test('old native event callbacks cannot act before redraw, after supersession, r
   h.request(); h.drain(); const final = h.v.historyEvent(h.v.history.snapshot, () => calls++);
   h.v.clearHistory(true); final(); expect(calls).toBe(1);
   // Test the actual integration uses the guard, rather than only its helper.
-  expect(source).toContain('.on_item_click(event('); expect(source).toContain('.on_item_secondary_click(event(');
+  expect(source).toContain('.on_item_click((key,cx) => this.historyRowClick(prepared,key,cx,sizes))'); expect(source).toContain('.on_item_secondary_click(event(');
   expect(source).toContain('if(prepared&&!this.historyCurrent(prepared))return;');
 });
 

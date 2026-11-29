@@ -88,6 +88,16 @@ describe("the window's chat at Herdr's zoom (GitHub #759)", () => {
     c.measurer([{ id: "a", kind: "text" }], ["a"], theme);
     expect(seen[0]).not.toBe(seen[1]);
   });
+
+  test("a zoom change with no new physical pane size event re-normalizes the last bounds", () => {
+    zoom=1;const c=chat();c.paneSize({width:1000,height:800});
+    expect(c.width).toBe(1000);expect(c.paneMeasured).toBe(true);
+    zoom=1.7;c.syncPaneZoom();
+    expect(c.width).toBeCloseTo(1000/1.7);
+    expect(c.height).toBeCloseTo(800/1.7);
+    zoom=1;c.syncPaneZoom();
+    expect(c.width).toBe(1000);
+  });
 });
 
 test("Chat uses wide panes by default, retains a comfortable option, and never grows beyond a narrow pane", () => {

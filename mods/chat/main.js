@@ -57,6 +57,8 @@ import { refusal, taskTag, messageBody, replyInstead, steerNow, reactionLine, me
 import { asPerson } from "./core/person.js";
 import { AskCards, linkCtl } from "./cards.js";
 import * as strips from "./strips.js";
+import { columnEdges, innerOf as permissionInner, permissionLayout, permissionHeight, permissionHit, COLUMN_PAD } from "./permission-layout.js";
+import { permissionBinding, permissionTaskKey, matchesPermission, matchesInbox, exactPayload, unavailablePermissionStrip } from "./permission-interaction.js";
 import { button, red, green, amber, H, RADIUS, TEXT, toast, toastWho, plainError } from "./ui.js";
 import { openViewer, noteChatArea } from "./artview.js";
 import { KEY_HOLDER, holdKeys, keysElsewhere, dialogHolds, liveHolder } from "./keyholder.js";
@@ -807,8 +809,9 @@ export default class Chat extends View {
   // Ids stay that machine's own (<terminal>.<time>.<pid>); its replies go back the same way.
   async readRemoteAsks(cx) {
     const machine = this.machine, address = this.addr, local = address.slice(machine.length + 1);
+    const epoch = this.readEpoch;
     const r = await exec("hc", ["exec", "--on", machine, "sh", "-c", REMOTE_LIST, "x", local, ...this.asks.map((a) => a.id)]);
-    if (r.code !== 0 || this.machine !== machine || this.addr !== address) return;
+    if (r.code !== 0 || this.machine !== machine || this.addr !== address || this.readEpoch !== epoch || this.historyClosed) return;
     const reqs = new Map(), ends = new Map(), statuses = new Map(), advice = new Map();
     for (const line of String(r.stdout ?? "").split("\n")) {
       const [kind, id, ...rest] = line.split("\t");
@@ -828,11 +831,13 @@ export default class Chat extends View {
       try { req = JSON.parse(text); } catch {}
       const w = req ? words(req) : { kind: "permission", title: UNREAD_APPROVAL, detail: "", unread: true };
       const approval = permissionStatus(req, statuses.get(id), advice.get(id)), old = this.asks.find(a => a.id === id);
-      kept.push({ id, req, words: w, approval, machine });
+      kept.push({ id, req, words: w, approval, machine, sourceAddress: address, sourceEpoch: epoch,
+        ...(w.kind === "permission" ? { requestHash: requestHash(req) } : {}) });
       if ((!old || old.approval?.attention === false) && approval?.attention !== false) added = true;
     }
     if (JSON.stringify(kept) !== JSON.stringify(this.asks)) {
       this.asks = kept;
+      this.cards.refreshPermissionFocus?.(kept);
       this.cards.keep(kept.map((a) => a.id));
       if (added) this.askAlert();
       cx.notify();
@@ -840,17 +845,19 @@ export default class Chat extends View {
   }
 
   async readAsks(cx) {
-    const address = this.addr;
+    const address = this.addr, epoch = this.readEpoch;
+    const current = () => this.addr === address && this.readEpoch === epoch && !this.machine && !this.historyClosed;
     // Each request is named <terminal>.<time>.<hook pid>: one whose hook was killed (Claude or
     // Codex stopped it) is gone, so drop its file.
     const r = await exec("sh", ["-c", 'cd "$1/req" 2>/dev/null || exit 0; for f in "$2".*.json; do [ -f "$f" ] || continue; [ -f "../ans/$f" ] && continue; p=${f%.json}; p=${p##*.}; if kill -0 "$p" 2>/dev/null; then echo "$f"; else rm -f "$f" "${f%.json}.status" "${f%.json}.context"; fi; done; true', "x", this.askDir, this.addr]);
     const ids = r.stdout.split("\n").filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5));
-    if (this.addr !== address) return;
+    if (!current()) return;
     const kept = [];
     // Gone without an answer from here: the hook says how (data/chat-asks/end/<id>: answered
     // or declined in the terminal, the agent stopped), else Claude stopped waiting on it.
     for (const a of this.asks.filter((a) => !ids.includes(a.id))) {
       const how = (await readTextFile(`${this.askDir}/end/${a.id}`).catch(() => null))?.trim();
+      if (!current()) return;
       this.askEnded(a, how || "No longer waiting");
     }
     let added = false;
@@ -869,12 +876,14 @@ export default class Chat extends View {
       // Recheck after the async reads: a handoff/answer may have closed it in between.
       if (await readTextFile(`${this.askDir}/ans/${id}.json`).catch(() => null) !== null || await readTextFile(`${this.askDir}/req/${id}.json`).catch(() => null) !== text) continue;
       const approval = permissionStatus(req, metadata, advice), old = this.asks.find(a => a.id === id);
-      kept.push({ id, req, words: w, approval });
+      kept.push({ id, req, words: w, approval, sourceAddress: address, sourceEpoch: epoch,
+        ...(w.kind === "permission" ? { requestHash: requestHash(req) } : {}) });
       if ((!old || old.approval?.attention === false) && approval?.attention !== false) added = true;
     }
-    if (this.addr !== address) return;
+    if (!current()) return;
     if (JSON.stringify(kept) !== JSON.stringify(this.asks)) {
       this.asks = kept;
+      this.cards.refreshPermissionFocus?.(kept);
       this.cards.keep(kept.map((a) => a.id));
       if (added) this.askAlert();
       cx.notify();
@@ -1002,7 +1011,8 @@ export default class Chat extends View {
           let req = null;
           try { req = JSON.parse(text); } catch {}
           const w = req ? words(req) : { kind: "permission", title: UNREAD_APPROVAL, detail: "", unread: true };
-          if ((shared("inbox.asks") ?? []).some((b) => b.id === a.id)) this.shownAsks.set(a.id, { id: a.id, terminal: a.terminal, req, requestHash: requestHash(req), words: w, approval: a.requestHash === requestHash(req) ? a.approval : permissionStatus(req, undefined), ref: x.ref, title: x.title, at: this.shownAsks.get(a.id)?.at ?? Date.now() });
+          const hash = requestHash(req);
+          if ((shared("inbox.asks") ?? []).some((b) => b.id === a.id)) this.shownAsks.set(a.id, { id: a.id, terminal: a.terminal, req, requestHash: hash, words: w, approval: a.requestHash === hash ? a.approval : permissionStatus(req, undefined), ref: x.ref, title: x.title, at: this.shownAsks.get(a.id)?.at ?? Date.now() });
         }
         cx.notify();
       }));
@@ -1078,9 +1088,17 @@ export default class Chat extends View {
   // The cards waiting in this chat, each with its moment: this agent's own (an ask, a secret,
   // its start screen) and, in an Assistant's chat, its tasks' workers'. Each:
   // { id, at, strips, owner (its AskCards, for keys), ask, question (a questions card) }.
+  askTimelineCard(ask, owner, at, opts, task = null) {
+    const permission = ask.words.kind === "permission"
+      ? permissionBinding(ask, owner, ask.terminal ?? this.addr, ask.machine ?? this.machine, task) : undefined;
+    const parts = owner.strips(ask, opts);
+    return {id: `card:${ask.id}`, at, owner, ask, question: ask.words.kind === "questions", permission,
+      strips: permission ? permissionLayout(parts, this.width, this.column()) : parts};
+  }
+
   *timelinePlan() {
     const out = [];
-    for (const a of this.asks) { yield;out.push({ id: `card:${a.id}`, at: askAt(a.id), strips: this.cards.strips(a, { who: this.cli() }), owner: this.cards, ask: a, question: a.words.kind === "questions" }); }
+    for (const a of this.asks) { yield;out.push(this.askTimelineCard(a, this.cards, askAt(a.id), {who: this.cli()})); }
     const cq = this.codexCard();
     if (cq) out.push({ id: `card:${cq.id}`, at: cq.at, strips: this.codexCards.strips(cq, { who: "Codex" }), owner: this.codexCards, ask: cq, question: true });
     for (const a of this.sasks ?? []) {
@@ -1092,16 +1110,17 @@ export default class Chat extends View {
       busy: this.screenBusy.has(own.id), error: this.screenErr.get(own.id),
       press: (i, cx) => this.pressScreen(own, i, cx), toTerminal: () => this.toTerminal() }) });
     // A worker's: headed by its task, with its chat a quiet link at the right.
+    const by = this.workerTasks();
     const open = (id, ref, title, terminal) => [linkCtl(`wask-open-${id}`, "Open chat", () => openTaskThread(terminal, ref, title, "chat"))];
     for (const a of this.wasks ?? []) {
       yield;
       if (a.secret) {
         if (!a.secret.kept) out.push({ id: `card:${a.id}`, at: this.afterNews(a.ref, this.seenAt(`s:${a.secret.address}|${a.secret.name}`)),
           strips: this.secretCards.strips(a.secret, { who: a.ref, links: open(a.id, a.ref, a.title, a.terminal) }) });
-      } else out.push({ id: `card:${a.id}`, at: this.afterNews(a.ref, askAt(a.id)), owner: this.workerCards, ask: a,
-        strips: this.workerCards.strips(a, { who: a.ref, links: open(a.id, a.ref, a.title, a.terminal), terminal: false, chatHint: "Or write to it in its own chat." }) });
+      } else out.push(this.askTimelineCard(a, this.workerCards, this.afterNews(a.ref, askAt(a.id)),
+        { who: a.ref, links: open(a.id, a.ref, a.title, a.terminal), terminal: false, chatHint: "Or write to it in its own chat." }, by.get(a.terminal)));
     }
-    for (const [addr, x] of this.workerTasks()) {
+    for (const [addr, x] of by) {
       yield;
       // Its secret asks' moments, noted even while a question of its hides them (seenAt()).
       for (const s of this.secretCards.items(addr)) if (!s.kept) this.seenAt(`s:${s.address}|${s.name}`);
@@ -2651,9 +2670,7 @@ export default class Chat extends View {
 
   // The column's left and right edges in the pane, for the action buttons under messages.
   edges() {
-    const outer = Math.min(this.width, this.column() + 36);
-    const left = (this.width - outer) / 2 + 18;
-    return { left, right: left + outer - 36 };
+    return columnEdges(this.width, this.column());
   }
 
   // A message's band, every part in order with its left edge in the pane: { what, x, w,
@@ -3571,7 +3588,9 @@ export default class Chat extends View {
       this.historyRevision??0,this.firstTask,this.taskRef,this.machine,this.t?.template,this.t?.cwd,this.t?.foreground?.cwd,
       this.t?.labels?.["herdr.task"],this.t?.labels?.["herdr.role"],this.t?.labels?.["herdr.space"],this.t?.labels?.["herdr.coordinator.space"],
       screenSig,machineSig,this.asks,
-      (this.wasks??[]).map(a=>`${a.id}:${a.secret?.kept??""}:${a.requestHash??""}:${JSON.stringify(a.approval)}`).join("|"),
+      JSON.stringify((this.wasks??[]).map(a=>[a.id,a.terminal,a.ref,a.secret?.kept,a.requestHash,a.approval,
+        a.words?.kind==="permission" ? permissionTaskKey(by.get(a.terminal)) : null])),
+      ...(this.wasks??[]).filter(a=>a.words?.kind==="permission"),
       (this.sasks??[]).map(a=>`${a.name}:${a.kept}`).join("|"),this.measureGen??0];
   }
 
@@ -3594,7 +3613,106 @@ export default class Chat extends View {
     return (...args)=>{if(this.historyCurrent(plan))return fn(...args);};
   }
 
+  // A permission may survive a source-only history rebuild (e.g. new log
+  // lines), but never a context invalidation, even if the values later return
+  // to their old values. Preparation retains its context array in that epoch.
+  permissionContextCurrent(plan) {
+    return this.phase === "ready" && this.historyVisible(plan) &&
+      plan.context === this.history.context && this.history.snapshot?.context === plan.context &&
+      equal(plan.context, this.historyContext());
+  }
+
+  permissionBindingCurrent(binding) {
+    if (!binding) return false;
+    const {ask, owner, id} = binding;
+    if (owner === this.cards) {
+      return ask.sourceAddress === this.addr && (ask.machine ?? null) === (this.machine ?? null)
+        && ask.sourceEpoch === this.readEpoch
+        && !this.replyingAsks?.has(id) && this.asks.includes(ask)
+        && matchesPermission(binding, ask, owner, this.addr, this.machine);
+    }
+    if (owner !== this.workerCards || this.answeredAsks?.has(id) || ask.answered ||
+        !this.wasks?.includes(ask) || this.shownAsks?.get(id) !== ask) return false;
+    const task = this.workerTasks().get(ask.terminal);
+    if (!task || task.ref !== ask.ref || binding.task !== permissionTaskKey(task)) return false;
+    const listed = (shared("inbox.asks") ?? []).find(a => a.id === id && a.terminal === ask.terminal);
+    return matchesPermission(binding, ask, owner, ask.terminal, ask.machine ?? this.machine)
+      && matchesInbox(binding, listed);
+  }
+
+  // Re-resolve a still-equivalent permission row in the current snapshot.
+  // Do not run a closure from a replaced snapshot. A fresh press can survive
+  // an ordinary log append, but a changed request, policy, route, layout or
+  // card state requires the replacement presentation.
+  currentPermissionRow(plan, row, contextCurrent = this.permissionContextCurrent(plan)) {
+    if (!row?.permission || !contextCurrent || !this.paneMeasured || !this.permissionBindingCurrent(row.permission)) return null;
+    const current = this.history.snapshot.index.get(row.id);
+    if (!current?.permission || current.ask !== row.ask || current.owner !== row.owner) return null;
+    if (current !== row && (!this.permissionBindingCurrent(current.permission) || current.s.kind !== row.s.kind ||
+        JSON.stringify(current.s.ctls?.map(c => [c.id,c.label,c.width,!!c.disabled,!!c.fn])) !==
+        JSON.stringify(row.s.ctls?.map(c => [c.id,c.label,c.width,!!c.disabled,!!c.fn])))) return null;
+    return current;
+  }
+
+  permissionPresentation(plan, row, contextCurrent) {
+    return row.permission && !this.currentPermissionRow(plan, row, contextCurrent)
+      ? {...row, s: unavailablePermissionStrip(row.s)} : row;
+  }
+
+  noteHistoryPress(plan, e, cx) {
+    this.permissionPress = null;
+    if (this.historyCurrent(plan)) this.bodyPress = unzoom(e.local_position?.y);
+    const width = unzoom(e.bounds?.width), x = unzoom(e.local_position?.x);
+    // A resize/zoom can land between the size callback and the input event.
+    // The list fills the pane horizontally; reconcile its actual bounds, but
+    // never use the press to activate an action from the old layout.
+    if (this.historyVisible(plan) && Number.isFinite(width) && width > 0 && Math.abs(width - this.width) > 1) {
+      this.width = width;
+      if (this.rawPaneSize) this.rawPaneSize = {...this.rawPaneSize, width: e.bounds.width};
+      cx?.notify(); return;
+    }
+    if (this.permissionContextCurrent(plan) && Number.isFinite(width) && Number.isFinite(x) &&
+        Math.abs(width - this.width) <= 1 && x >= 0 && x < width) {
+      this.permissionPress = {plan, width, x, column: this.column(), zoom: zoomOf(), position: e.position, fresh: true};
+    }
+  }
+
+  historyRowClick(plan, key, cx, sizes) {
+    const press = this.permissionPress; this.permissionPress = null;
+    const row = plan?.index.get(key);
+    if (!row?.permission) {
+      if (this.historyCurrent(plan)) this.clickRow(key, plan.rows, cx, sizes);
+      return;
+    }
+    // The native list names the row actually pressed, not a scroll estimate.
+    // Coordinates come from that same list's parent, not a previous pane click.
+    const pressed = press?.plan.index.get(key);
+    const current = this.currentPermissionRow(plan, row);
+    if (!press || this.pressMoved || press.zoom !== zoomOf() || press.column !== this.column() ||
+        Math.abs(press.width - this.width) > 1 || !current ||
+        this.currentPermissionRow(press.plan, pressed) !== current) {
+      cx.notify(); return;
+    }
+    const inner = permissionInner(columnEdges(press.width, press.column));
+    if (press.x < inner.left || press.x >= inner.right) return;
+    const control = permissionHit(current.s, press.x, inner);
+    if (control && !exactPayload(current.permission)) { cx.notify(); return; }
+    current.owner.pressed(current.ask, this.history.snapshot);
+    control?.fn(cx);
+    cx.notify();
+  }
+
+  historyKeyCurrent(plan, ask, owner) {
+    if (!this.historyCurrent(plan)) return false;
+    if (ask.words?.kind !== "permission") return true;
+    if (owner.keyedFrame?.owner !== plan.owner || owner.keyedFrame.scope !== plan.scope) return false;
+    const row = plan?.index.get(`cs:card:${ask.id}:head`);
+    const current = this.currentPermissionRow(plan, row);
+    return !!current && current.ask === ask && current.owner === owner && exactPayload(current.permission);
+  }
+
   clearHistory(closed=false) {
+    this.permissionPress=null;
     this.historyTask?.cancel();this.historyTask=null;
     this.history?.close();this.history=null;this.preparingHistory=null;
     if(closed){this.historyClosed=true;this.findProjectionCache=null;this.findSnapshot=null;}
@@ -3748,7 +3866,7 @@ export default class Chat extends View {
     const putCard=function*(c){for(const [j,s] of c.strips.entries()){
       yield;
       out.push({kind:"cardstrip",id:`cs:${c.id}:${s.key}`,s,blk:c.id,first:j===0,last:j===c.strips.length-1,
-        sig:strips.sig(s),owner:c.owner,ask:c.ask});
+        sig:strips.sig(s),owner:c.owner,ask:c.ask,permission:c.permission});
     }};
     const put=function*(e){yield;if(e.card)yield* putCard(e.card);else out.push({...e.row});};
     let ti = 0;
@@ -4078,6 +4196,8 @@ export default class Chat extends View {
       case "tasknews": return 34;
       case "cardstrip": {
         const s = x.s, edge = (x.first ? 10 : s.gap ?? 8) + (x.last ? 10 : 0);
+        const fixed = permissionHeight(s);
+        if (fixed !== null) return edge + fixed + (x.first ? 1 : 0) + (x.last ? 1 : 0);
         const h = s.kind === "title" || s.kind === "text" ? 18 * lines(s.text, w)
           : s.kind === "detail" ? 12 + 16 * Math.min(s.clip ? 11 : Infinity, s.lines?.length ?? 1)
           : { head: 18, controls: 24, option: 32 + (s.desc ? 16 : 0), review: 31, input: 32 }[s.kind] ?? 24;
@@ -4513,7 +4633,7 @@ export default class Chat extends View {
       case "cardstrip":
         // One strip of a card waiting on the person (strips.js): its presses come through
         // clickRow(), by where they were.
-        return col(strips.strip(t, x.s, x.first, x.last, pre), 18, 0);
+        return col(strips.strip(t, x.s, x.first, x.last, pre), COLUMN_PAD, 0);
       case "pilot":
         // An Autopilot wake: why it woke and, once it shows, how it went; quiet, as a closed ask.
         return col(h_flex().w_full().py(QUIET_PY).gap(6).items_center().text_size(12).text_color(t.dim)
@@ -4643,11 +4763,12 @@ export default class Chat extends View {
       const off = (this.width + inner) / 2 - 6 - (this.press?.x ?? -1);
       if (row.accept && off >= -2 && off <= (this.cardW.get("accept") ?? ACCEPT) + 2) this.acceptTask(row, cx);
       // Needs you with its card open just under it: the card takes the keys.
-      else if (row.asks) { const a = (this.wasks ?? []).find((w) => w.ref === row.ref && !w.secret && row.task?.live?.some(a => a.address === w.terminal)); if (a) this.workerCards.pressed(a); }
+      else if (row.asks) { const a = (this.wasks ?? []).find((w) => w.ref === row.ref && !w.secret && row.task?.live?.some(a => a.address === w.terminal)); if (a) this.workerCards.pressed(a,this.history?.snapshot); }
       else if (row.task) this.openTask(row.taskId, row.task);
       else toast({ title: "Task did not open", body: "This older news line cannot identify the exact task. Open it from the task list.", level: "error" });
     }
     else if (row.kind === "cardstrip") {
+      if (row.permission) return; // Permission rows require a fresh frame-bound press.
       // Which of the strip's controls the press was on (rows take no handlers: strips.js hit()).
       const c = strips.hit(row.s, this.press?.x, strips.innerOf(this.edges()), this.cardW);
       if (row.ask) row.owner?.pressed(row.ask);
@@ -5070,14 +5191,28 @@ export default class Chat extends View {
 
   // The pane's size as the window reports it, kept at zoom 1 (the column's width, the rows' wrap).
   paneSize(size) {
+    this.paneMeasured = Number.isFinite(size.width) && size.width > 0;
+    this.rawPaneSize = {width: size.width, height: size.height};
+    this.paneZoom = zoomOf();
     const w = unzoom(size.width);
     if (Math.abs(w - this.width) > 1) this.width = w;
     this.height = unzoom(size.height);
   }
 
+  syncPaneZoom() {
+    // The physical pane can keep its size when zoom changes, with no size
+    // event. Normalize the last reported bounds before laying out controls.
+    if (this.rawPaneSize && this.paneZoom !== zoomOf()) this.paneSize(this.rawPaneSize);
+  }
+
   // A press on the chat: where in the pane at zoom 1 (x, y: what the hit tests compare with the layout), and as the
   // window said it (rx, ry: with pressWin, where the pane sits in the window, for what opens over it).
   notePress(e) {
+    // The body's press bubbles here too. A press elsewhere must not leave an
+    // earlier list coordinate armed for a later item callback.
+    const p = this.permissionPress;
+    if (p?.fresh && p.position && p.position.x === e.position?.x && p.position.y === e.position?.y) p.fresh = false;
+    else this.permissionPress = null;
     const x = e.local_position?.x, y = e.local_position?.y;
     this.press = { x: unzoom(x), y: unzoom(y), rx: x, ry: y, at: Date.now() };
   }
@@ -5534,25 +5669,36 @@ export default class Chat extends View {
     // Never over a text selection (GitHub #916, SHEP-192): a drag over the messages selects them, and the box taking the
     // keyboard then made Ctrl+C copy nothing. The timers check again when they fire: a drag can start after they're set.
     const dialog = dialogHolds(shared(KEY_HOLDER));
+    // A click in a card intentionally gives its keyboard sink the keys. A
+    // delayed composer refocus (including on the first focus of the pane)
+    // must not steal Escape from a still-open permission card.
+    const cardFocused = () => [this.cards, this.workerCards, this.codexCards].some(c => {
+      const ask = c?.keyed;
+      if (ask?.words?.kind !== "permission" || !c.focus?.is_focused?.()) return false;
+      if (c.keyedFrame && (c.keyedFrame.owner !== this.history || c.keyedFrame.scope !== this.history?.scope ||
+          !equal(c.keyedFrame.scope,this.historyIdentity()))) return false;
+      return c === this.cards ? this.asks?.includes(ask) && !this.replyingAsks?.has(ask.id)
+        : c === this.workerCards && this.wasks?.includes(ask) && !this.answeredAsks?.has(ask.id);
+    });
     if(this.finding){
       if(paneFocused&&!dialog&&!this.pressMoved&&!this.wasFocused)cx.timer.after(0,()=>{
-        if(this.finding&&!this.historyClosed&&!this.pressMoved&&!dialogHolds(shared(KEY_HOLDER)))this.findBox.focus();
+        if(this.finding&&!this.historyClosed&&!this.pressMoved&&!cardFocused()&&!dialogHolds(shared(KEY_HOLDER)))this.findBox.focus();
       });
       return;
     }
     if (paneFocused && showsBox && !dialog && !this.pressMoved && (!this.wasFocused || !this.hadBox)) {
-      cx.timer.after(0, () => { if (!this.finding && !this.pressMoved && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
-      cx.timer.after(600, () => { if (!this.finding && !this.pressMoved && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
+      cx.timer.after(0, () => { if (!this.historyClosed && !this.finding && !this.pressMoved && !cardFocused() && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
+      cx.timer.after(600, () => { if (!this.historyClosed && !this.finding && !this.pressMoved && !cardFocused() && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
     }
     // The pane focused again (a command, a click on its header) can leave the box without the
     // keyboard: give it back, unless the person just pressed something inside the chat.
     // Not while the keyboard is somewhere else in the window that isn't a pane (#633): a task's chat, the list or its
     // search in the Tasks panel (shared "keyboard.holder", keyHolder()); Herdr still counts this pane as focused then.
-    else if (paneFocused && showsBox && !this.call && !this.pressMoved && this.focused === false && Date.now() - (this.press?.at ?? 0) > 1500
+    else if (paneFocused && showsBox && !this.call && !this.pressMoved && !cardFocused() && this.focused === false && Date.now() - (this.press?.at ?? 0) > 1500
       && !keysElsewhere(liveHolder(shared(KEY_HOLDER)), this.areaKey())
       && Date.now() - (this.refocusAt ?? 0) > 1000) {
       this.refocusAt = Date.now();
-      cx.timer.after(0, () => this.box.focus());
+      cx.timer.after(0, () => { if (!this.historyClosed && !this.finding && !this.pressMoved && !cardFocused() && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
     }
   }
 
@@ -5708,8 +5854,9 @@ export default class Chat extends View {
     const root = v_flex().id("chat").size_full().bg(t.background).text_color(t.foreground).text_size(13)
       .on_size_change((size, cx) => {
         const before = `${this.width}|${this.height}`;
+        const measured = this.paneMeasured;
         this.paneSize(size);
-        if (before === `${this.width}|${this.height}`) return;
+        if (measured && before === `${this.width}|${this.height}`) return;
         if (this.pinned) this.stick = true;
         this.noteArea(null);
         cx.notify();
@@ -5754,6 +5901,7 @@ export default class Chat extends View {
       "Codex’s saved history segments could not be verified. Open Terminal to see the conversation from Codex itself.", [open]));
     if ((this.phase === "finding" && !starting) || this.phase === "ended") return root.child(this.notice(t, this.swapping ? WORDS.restarting : WORDS.opening, null));
 
+    this.syncPaneZoom();
     this.sizeBox();
     // An Assistant's chat: its tasks' workers' asks, before the rows (their live rows say so).
     this.wasks = this.workerAsks(cx);
@@ -5829,7 +5977,7 @@ export default class Chat extends View {
           if (was && Math.abs(was - h) > 0.5 && this.pinned) { this.stick = true; cx.notify(); }
         }))
         // How far down the list a press was, for the action bands (rows take no handlers).
-        .on_mouse_down("left", event((e) => { this.bodyPress = unzoom(e.local_position?.y); }))
+        .on_mouse_down("left", (e,cx) => this.noteHistoryPress(prepared,e,cx))
         // Hover repaint follows message boundaries; moving within a long reply does not remeasure it.
         .on_mouse_move(viewport((e, cx) => {
           const row=rows[prepared.geometry.at((this.scrollTop??0)+unzoom(e.local_position?.y??0))];
@@ -5838,6 +5986,7 @@ export default class Chat extends View {
         }))
         .on_hover((hovered, cx) => { if (!hovered) { this.hoverBand = null; cx.notify(); } })
         .on_scroll_wheel(viewport((e, cx) => {
+          this.permissionPress = null;
           const y = e.delta?.y ?? 0;
           // Where the list is scrolled to, as near as known (the list doesn't say): wheel moves it.
           const movement = viewportScroll(this.scrollTop, y, prepared.total, Math.max(0, (this.listH ?? 0) - 8));
@@ -5851,6 +6000,7 @@ export default class Chat extends View {
           // A deferred frame owes the host one element per requested row even
           // after a newer snapshot commits. Painting is not an approval action.
           if(!this.historyVisible(prepared))return [];
+          const permissionCurrent = this.permissionContextCurrent(prepared);
           if(this.historyCurrent(prepared)){
             this.range = range;
             if (rows.length && !(range.end > range.start)) this.blank = true;
@@ -5866,23 +6016,23 @@ export default class Chat extends View {
               // Ids carry the width's generation, as the measurer's do: a reply's words keep the
               // width they were first laid out at, so after a resize (a restart's first narrow
               // frames) they'd stay narrow and tall, spilling under the next row.
-              .child(this.row(x, t, `v${prepared.generation}-${prepared.revisions?.get(x.id)?.revision??0}-`))
+              .child(this.row(this.permissionPresentation(prepared,x,permissionCurrent), t, `v${prepared.generation}-${prepared.revisions?.get(x.id)?.revision??0}-`))
               .when(Boolean(flash), (el) => el.child(div().id(`flash-${x.id}`).absolute().inset_0().rounded(10).bg(t.accent + "26")
                 .opacity(this.flash.on ? 1 : 0).transition("opacity", { duration: 1100, easing: "ease-out" })));
           });
         })
           .track_scroll(this.scroll).size_full()
           .on_item_secondary_click(event((key,e,cx)=>{const row=rowIndex.get(key);this.clipboardMenu("reply",e,cx,this.clipboardText(row));}))
-          .on_item_click(event((key, cx) => this.clickRow(key, rows, cx, sizes))))
+          .on_item_click((key,cx) => this.historyRowClick(prepared,key,cx,sizes)))
         .child(Scrollbar.vertical("chat-rows").absolute().inset_0())
         .child(this.measurer(rows, keys, t))
         // Cards' controls measured (strips.js hit()), and where question cards' keys come in.
         .child(strips.measure(t, prepared.strips, this.cardW, (cx) => cx.notify(), unzoom)
           .child(div().id("mw-accept").flex_none().on_size_change((size, cx) => { const w = unzoom(size.width); if (this.cardW.get("accept") !== w) { this.cardW.set("accept", w); cx.notify(); } })
             .child(this.acceptButton(false))))
-        .child(this.cards.sink("own",()=>this.historyCurrent(prepared)))
-        .child(this.workerCards.sink("worker",()=>this.historyCurrent(prepared)))
-        .child(this.codexCards.sink("codex",()=>this.historyCurrent(prepared)))
+        .child(this.cards.sink("own",ask=>this.historyKeyCurrent(prepared,ask,this.cards)))
+        .child(this.workerCards.sink("worker",ask=>this.historyKeyCurrent(prepared,ask,this.workerCards)))
+        .child(this.codexCards.sink("codex",ask=>this.historyKeyCurrent(prepared,ask,this.codexCards)))
         .when(!this.pinned, (el) => {
           // Scrolled up: a card waiting below what's shown is pointed to; else the newest.
           const below = prepared.cards.filter(i=>i >= (this.range?.end??rows.length));

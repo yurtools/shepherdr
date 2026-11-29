@@ -15,7 +15,7 @@ test('real helper hand-back race and Advice persistence reach native and web con
  try{
   const source=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8');
   const at=source.indexOf('  async readAsks('),method=source.slice(at,source.indexOf('\n  }',at)+4);
-  const C=new Function('exec','readTextFile','words','permissionStatus',`return class {${method}}`)(async()=>({stdout:f.id+'.json\n'}),async(p:string)=>{try{return readFileSync(p,'utf8')}catch{return null}},words,permissionStatus);
+  const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`return class {${method}}`)(async()=>({stdout:f.id+'.json\n'}),async(p:string)=>{try{return readFileSync(p,'utf8')}catch{return null}},words,permissionStatus,requestHash);
   const native:any=new C();Object.assign(native,{addr:'fixture-worker',askDir:join(f.app,'data/chat-asks'),asks:[],cards:{keep(){}},askAlert(){},askEnded(){}});
   // The owning Feature Assistant sees a worker card through the shared inbox,
   // rather than through its own terminal's local request reader.

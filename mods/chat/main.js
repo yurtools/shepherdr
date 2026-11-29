@@ -6,7 +6,9 @@ import { startRole, roleStart, featureTask } from './role-launch.js';
 import {readShepherdr} from './coordinator.js';
 import LinkedMarkdown from './linked-markdown.js';
 import { fencedParts, isMermaid, mermaidParts } from './core/chat-fences.js';
-import { flowchart, sourceForDisplay, chartHeight, FLOW_LIMITS, FLOW_WORDS, FLOW_VIEW_HEIGHT } from './core/chat-flowchart.js';
+import { FIND_LIMITS, literalRanges, containsFind, findContext, findSpans, escapeHtml, diagramLabelTexts } from "./core/chat-find.js";
+import { markdownProjection, markdownRanges, markedHtml, markdownChunks } from "./core/chat-find-markdown.js";
+import { flowchart, sourceForDisplay, chartHeight, FLOW_LIMITS, FLOW_WORDS } from './core/chat-flowchart.js';
 import { nativeFlowchart } from './flowchart.js';
 import { chatLink, chatLinkScan, scanChatLink } from './core/chat-links.js';
 import { startFeature, featureRequest, workspaceCall } from "./features.js";
@@ -42,19 +44,21 @@ import { focused, props, run, theme, home, hc, exec, shared, setShared, watchFol
 import { agents, panes, terminals, spaces, inRender } from "./live.js";
 import { chatPane, chatLabel, runningFeatureAssistant } from "./core/spaces.js";
 import * as fs from "fs/promises";
-import { FIND, LOG, Conversation, records, resultText, summary, excerpt, names, pilotLine } from "./core/chat-log.js";
+import { FIND, LOG, Conversation, records, resultText, summary, excerpt, names, pilotLine, discardableTurn } from "./core/chat-log.js";
 import { BgJobs } from "./core/bg-jobs.js";
 import { ChatReader } from "./core/chat-reader.js";
 import { preview } from "./core/recipe.js";
 import { words, permissionStatus, requestHash, howAnswered, codexOnScreen, codexSteps } from "./core/asks.js";
 // The rows' words and rules the web app's chat draws by too (core/chat-view.js).
-import { WORDS, clock, bgGroups, subagentsOf, subagentWord, senderName, briefLabel, firstUser, firstKeys, literal, fromName, sentTo, selfName, initialOf, newsWords, resolveArtifacts, resolveArtifactPlan, unsigned, ownWords, fitThumbs, bandActs, bandOrder, imagesLine, questionsBelow, notSent, published, artifactLine, videoLine, mediaIn, elapsed, reportMsg, doingWords, LOST, lostMessage, shellWord, sessionStarted, sessionFailed } from "./core/chat-view.js";
+import { WORDS, clock, bgGroups, subagentsOf, subagentWord, senderName, briefLabel, firstUser, firstKeys, literal, fromName, sentTo, selfName, initialOf, newsWords, newsEventsPlan, newsDateTime, recordedNewsAt, resolveArtifacts, resolveArtifactPlan, unsigned, ownWords, fitThumbs, bandActs, bandOrder, imagesLine, questionsBelow, notSent, published, artifactLine, videoLine, mediaIn, elapsed, reportMsg, doingWords, LOST, lostMessage, shellWord, sessionStarted, sessionFailed, DISCARD_TITLE, discardDetail } from "./core/chat-view.js";
 // Sending the person's words, as the web app does (core/send.js).
 import { refusal, taskTag, messageBody, replyInstead, steerNow, reactionLine, mentionedIn, sendTyped, SETTLE } from "./core/send.js";
 // hc whose send goes as the person, with no caller: never "Another agent" on another machine (SHEP-3, core/person.js).
 import { asPerson } from "./core/person.js";
 import { AskCards, linkCtl } from "./cards.js";
 import * as strips from "./strips.js";
+import { columnEdges, innerOf as permissionInner, permissionLayout, permissionHeight, permissionHit, COLUMN_PAD } from "./permission-layout.js";
+import { permissionBinding, permissionTaskKey, matchesPermission, matchesInbox, exactPayload, unavailablePermissionStrip } from "./permission-interaction.js";
 import { button, red, green, amber, H, RADIUS, TEXT, toast, toastWho, plainError } from "./ui.js";
 import { openViewer, noteChatArea } from "./artview.js";
 import { KEY_HOLDER, holdKeys, keysElsewhere, dialogHolds, liveHolder } from "./keyholder.js";
@@ -75,6 +79,9 @@ import { Dictation, BUN_PATH, warmAudio } from "./dictate.js";
 const DICT_SLOW = 5000;
 const UNREAD_APPROVAL = "Approval request details unavailable";
 const approvalTitle = title => title === "Claude asks for something the chat can't read" ? UNREAD_APPROVAL : title;
+import { openWorkerView } from "./task-view.js";
+import { activeTaskThread, updateTaskThread } from "./task-thread-state.js";
+import { liveTaskTerminal } from "./core/task-owner.js";
 import { PanelHost, inner, openTaskThread, backToTasks, requestWorkerTerminal, THREAD, STACK as TASKS_STACK, BODY as THREAD_BODY, CHAT as THREAD_CHAT, TERM as THREAD_TERM, PR as THREAD_PR, BROWSER as THREAD_BROWSER } from "./panel.js";
 import { markRead, onScreen, unread } from "./unread.js";
 import { notifies } from "./notify.js";
@@ -172,7 +179,7 @@ const shownLines = (text, h, width) => {
   }
   return out.join("\n");
 };
-const ICONS = { copy: "copy", reply: "reply", rewind: "rewind", fork: "git-fork", feature: "flag", react: "smile-plus" };
+const ICONS = { copy: "copy", reply: "reply", rewind: "rewind", discard: "rewind", fork: "git-fork", feature: "flag", react: "smile-plus" };
 // Reaction pills: this wide and tall (inside the ACT row, so they sit on the icons' center line
 // without towering over them), this far apart; and the gap between them and the smiley.
 const PILL = 46, PILL_H = 20, PILL_GAP = 4, PILL_EDGE = 6;
@@ -242,7 +249,7 @@ function parts(text) {
 
 // Prepared cooperatively with the rest of the timeline, before any row is
 // painted. The same source reuses bounded, theme-independent geometry.
-function* prepareDiagrams(ps, id, opened, previous) {
+function* prepareDiagrams(ps, id, opened, previous, q = "") {
   let count=0;
   for (const [n,p] of ps.entries()) {
     yield;
@@ -255,23 +262,47 @@ function* prepareDiagrams(ps, id, opened, previous) {
     const display=sourceForDisplay(p.code);
     p.display=display.text;
     if(display.shortened)p.error=[p.error,FLOW_WORDS.shortened].filter(Boolean).join(' ');
-    p.source = opened.has(`${id}:h${n}`);
+    p.findSource = !!q && containsFind(p.code,q);
+    p.source = p.findSource || opened.has(`${id}:h${n}`);
+    if(q&&(p.source||!p.drawing)) p.display=p.code.slice(0,FIND_LIMITS.chars);
     p.preview = !!p.drawing && !p.source;
   }
   return ps;
 }
-function codeRows(p,id,n,clip,side) {
-  if (!isMermaid(p)) return [
-    {kind:'codehead',id:`${id}:h${n}`,lang:p.lang,code:p.code},
-    {kind:'code',id:`${id}:c${n}`,lang:p.lang,code:p.code,clip}
-  ];
-  const head = { kind:'codehead',id:`${id}:h${n}`,lang:p.lang,code:p.code,side,
-    diagram:!!p.drawing,source:!!p.source };
-  const body = { kind:p.preview?'diagram':'code',id:`${id}:c${n}`,lang:p.lang,code:p.code,side,
-    drawing:p.preview?p.drawing:undefined,result:p.result,closed:p.closed,eligible:p.eligible,display:p.display,error:p.error,clip:p.preview?undefined:clip };
-  return [head,body];
+function codeRows(p,id,n,clip,side,q="",width=800) {
+  const mermaid=isMermaid(p);
+  const head = { kind:'codehead',id:`${id}:h${n}`,lang:p.lang,code:p.code,
+    ...(mermaid?{side,diagram:!!p.drawing,source:!!p.source,...(p.findSource?{findSource:true}:{})}:side==='user'?{side}:{}) };
+  const body = { kind:p.preview?'diagram':'code',id:`${id}:c${n}`,lang:p.lang,code:p.code,clip:p.preview?undefined:clip,
+    ...(mermaid?{side,drawing:p.preview?p.drawing:undefined,result:p.result,closed:p.closed,eligible:p.eligible,display:p.display,error:p.error}:side==='user'?{side}:{}) };
+  if(!q || body.kind!=='code')return [head,body];
+  const text=String(p.code??'');
+  const {ranges,limited}=literalRanges(text,q);
+  if(!ranges.length)return [head,body];
+  // A virtual list only scrolls to rows, not offsets inside TextView. Keep
+  // code in bounded, line-aligned rows during Find, without changing Copy.
+  const shown=text.slice(0,FIND_LIMITS.chars),out=[head];
+  let at=0,hit=0;
+  while(at<shown.length){
+    let end=Math.min(shown.length,at+Math.max(240,Math.min(1600,Math.floor(width*2)))),nl=at-1;
+    for(let i=0;i<12;i++){const next=shown.indexOf('\n',nl+1);if(next<0||next>=end)break;nl=next;}
+    if(nl>=at)end=nl+1;
+    if(end<shown.length && /[\uD800-\uDBFF]/.test(shown[end-1]))end--;
+    if(end<=at)end=Math.min(shown.length,at+2);
+    const first=hit;
+    while(hit<ranges.length&&ranges[hit].start<end){end=Math.max(end,ranges[hit].end);hit++;}
+    const display=shown.slice(at,end);
+    const hits=ranges.slice(first,hit).map(r=>({start:r.start-at,end:r.end-at,part:0,text:display}));
+    out.push({...body,id:at?`${body.id}:find:${at}`:body.id,findRoot:body.id,display,clip:undefined,error:at?undefined:body.error,
+      findChunk:end<shown.length,find:{query:q,hits,limited:limited&&end>=shown.length,source:true}});
+    at=end;
+  }
+  return out;
 }
-const diagramAvailable = (width,column,side) => Math.max(1,Math.min(width-36,column,side==='user'?Math.max(240,Math.floor(Math.min(width,column)*0.8)):Infinity)-24);
+// col() leaves 18 px on each side; a user's right-aligned card is further
+// limited by most. The body has two 12 px pads and two 1 px borders.
+const diagramCardWidth = (width,column,side) => Math.max(1,Math.min(width-36,column,side==='user'?Math.max(240,Math.floor(Math.min(width,column)*0.8)):Infinity));
+const diagramAvailable = (width,column,side) => Math.max(1,diagramCardWidth(width,column,side)-26);
 const DIAGRAM_SOURCE_W=100, DIAGRAM_COPY_W=72;
 
 let bound = false;
@@ -316,7 +347,7 @@ export default class Chat extends View {
     this.origin = P?.terminal ?? null;
     this.addr = (this.companion && boundAgent(companionRecords()[this.companion])?.address) || this.origin;
     // No agent yet (a Coordinator tab): it may have started one already (this slot's label).
-    const initialLabels = terminals().find(k=>k.address===this.addr)?.labels ?? {};
+    const initialLabels = P?.historical ? {} : terminals().find(k=>k.address===this.addr)?.labels ?? {};
     const oldSlot = P?.terminal && Object.values(shared('coordinator.slots')??{}).find(s=>s.feature&&s.legacyTerminal===P.terminal);
     this.feature = P?.feature ?? P?.featureRecord?.id ?? initialLabels["herdr.feature"] ?? oldSlot?.feature ?? null;
     this.role = P?.role ?? initialLabels["herdr.role"] ?? (initialLabels['herdr.task']?'worker':this.feature&&!P?.thread?'feature':null);
@@ -330,15 +361,19 @@ export default class Chat extends View {
     // log, kept by herdr-task ({ path, kind }), and the task ({ machine, folder, slug, id }) for
     // its Resume.
     this.endedLog = this.thread ? P?.log ?? null : null;
+    this.taskView = this.thread ? P?.taskView ?? null : null;
+    this.historical = this.thread && P?.historical === true;
+    if (this.historical) this.ended = true;
     this.taskKey = this.thread ? P?.key ?? null : null;
     // Its task's id (HERD-12), for the box's "Message HERD-12".
     this.taskRef = P?.task ?? null;
     // Tells the Tasks panel threads can be asked for (shared "chat.threadreq").
     if (shared("chat.threads.v") !== 1) setShared("chat.threads.v", 1);
-    if (this.role && this.slot && (!this.addr || this.role==='feature'&&!this.companion)) this.addr = this.slotAgent() ?? this.addr;
+    if (!this.thread && this.role && this.slot && (!this.addr || this.role==='feature'&&!this.companion)) this.addr = this.slotAgent() ?? this.addr;
     this.machine = this.addr?.includes("/") ? this.addr.split("/")[0] : null;
     this.phase = "finding";
     this.conv = null;
+    this.historyMode = null;
     this.path = null;
     this.reset();
     this.pending = [];
@@ -418,6 +453,9 @@ export default class Chat extends View {
           { keystroke: "escape", action: "chat_find_close", context: `chat_find > ${ctx}` },
           { keystroke: "enter", action: "chat_find_next", context: `chat_find > ${ctx}` },
           { keystroke: "shift-enter", action: "chat_find_prev", context: `chat_find > ${ctx}` },
+          { keystroke: "f3", action: "chat_find_next", context: `chat_find > ${ctx}` },
+          { keystroke: "shift-f3", action: "chat_find_prev", context: `chat_find > ${ctx}` },
+          { keystroke: "ctrl-enter", action: "chat_find_expand", context: `chat_find > ${ctx}` },
           { keystroke: "up", action: "chat_recall_up", context: `chat_recall > ${ctx}` },
           { keystroke: "down", action: "chat_recall_down", context: `chat_recall > ${ctx}` });
       }
@@ -464,7 +502,7 @@ export default class Chat extends View {
     // by id, the requests being read, those answered here (until the hook lets them go).
     this.workerCards = new AskCards({
       reply: (ask, text, cx) => this.replyWorker(ask, text, cx),
-      toTerminal: (ask) => { openTaskThread(ask.terminal, ask.ref, ask.title); requestWorkerTerminal(ask.terminal); },
+      toTerminal: (ask) => openTaskThread(ask.terminal, ask.ref, ask.title, "terminal"),
       chatAbout: (ask) => openTaskThread(ask.terminal, ask.ref, ask.title, "chat"),
     }, cx.focus_handle());
     // Codex's own questions (request_user_input, no hook): the same question card, its answer
@@ -499,7 +537,7 @@ export default class Chat extends View {
     this.finding = false;
     this.findIdx = 0;
     this.findBox = InputState.new({ placeholder: WORDS.find });
-    this.findBox.on("change", (_e, cx) => { this.findIdx = 0; this.findJump = true; cx.notify(); });
+    this.findBox.on("change", (_e, cx) => { this.findIdx = 0; this.findSelected = null; this.findJump = true; cx.notify(); });
     // "Show thinking" is gone: so is its stored setting.
     if (shared("chat.showThinking") != null) cx.timer.after(0, () => setShared("chat.showThinking", null));
     this.uses = {};
@@ -510,6 +548,7 @@ export default class Chat extends View {
     this.viewAsked = new Set();
     this.callReqAt = shared("chat.callreq")?.at ?? null;
     this.restartReqAt = shared("chat.restartreq")?.at ?? null;
+    this.discardReqAt = shared("chat.discardreq")?.at ?? null;
     this.reactReqAt = shared("chat.reactreq")?.at ?? null;
     this.sendReqAt = shared("chat.sendreq")?.at ?? null;
     this.startReqAt = shared("chat.startreq")?.at ?? null;
@@ -556,7 +595,7 @@ export default class Chat extends View {
     this.callFocus = cx.focus_handle();
     // Drafts and dictation belong to the agent's first address (its origin), so they survive
     // Chat ⇄ Terminal, restarts from here, and app restarts.
-    const labels = terminals().find((x) => x.address === this.addr)?.labels ?? {};
+    const labels = this.historical ? {} : terminals().find((x) => x.address === this.addr)?.labels ?? {};
     this.originKey = (this.companion && companionRecords()[this.companion]?.origin) || labels["herdr.chat.origin"] || (this.slot ? `slot:${this.slot}` : null) || this.addr || "none";
     this.typing = labels["herdr.typing"] ? { addr: this.addr, at: Number(labels["herdr.typing"]) || 0 } : null;
     this.dict = new Dictation(this.originKey);
@@ -565,13 +604,13 @@ export default class Chat extends View {
     if (!this.addr && this.role) this.phase = "fresh";
     if (this.phase === "fresh") this.loadChoice(cx);
     this.loadFirst(cx, labels);
-    if (this.addr || this.role) cx.spawn(async (cx) => { await this.loadDraft(cx); attach.prune(); });
+    if ((this.addr || this.role) && !this.historical) cx.spawn(async (cx) => { await this.loadDraft(cx); attach.prune(); });
     if (this.addr) cx.spawn(async (cx) => this.follow(cx));
     // A Coordinator tab's chat that missed its agent (started, or Herdr restarted, before this
     // copy saw it) takes the slot's live agent as soon as one shows, instead of staying empty.
     if (this.slot && !this.thread) cx.timer.every(2000, (cx) => this.adoptSlot(cx));
     // a call still on from before this copy (the mod reloaded): carried on (SHEP-173)
-    if (this.addr) cx.timer.after(7000, (cx) => { cx.spawn(async (cx) => this.adoptCall(cx)); });
+    if (this.addr && !this.historical) cx.timer.after(7000, (cx) => { cx.spawn(async (cx) => this.adoptCall(cx)); });
     // The list drew nothing while it has rows (scrolled past its end, a height gone wrong):
     // forget the heights and go to the newest again. Checked rarely; redraws only then.
     cx.timer.every(1500, (cx) => {
@@ -581,7 +620,7 @@ export default class Chat extends View {
       this.anchor = null; this.pinned = true; this.stick = true;
       cx.notify();
     });
-    if (this.addr) cx.spawn(async (cx) => this.watchAsks(cx));
+    if (this.addr && !this.historical) cx.spawn(async (cx) => this.watchAsks(cx));
     // Keys (keys.json "mod:chat") and the header's buttons (pane-chat) for this chat.
     // The host cancels the pending receive when this copy closes or reloads.
     cx.spawn(async (cx) => {
@@ -629,7 +668,7 @@ export default class Chat extends View {
         }
         // pane.go landed on this copy (mod.json "focusable"): the Tasks panel's chat takes the keyboard into its box;
         // a pane copy already does on focus (draw()), so again is harmless.
-        if (c === "focus") { this.box.focus(); cx.notify(); continue; }
+        if (c === "focus") { (this.finding?this.findBox:this.box).focus(); cx.notify(); continue; }
         if (focused()?.pane !== this.myPane()) continue;
         // Voice off (Shepherdr settings > Window > Add-ons): its keys do nothing.
         if (c === "dictate" && addonOn("voice")) this.toggleDictation(cx);
@@ -644,6 +683,8 @@ export default class Chat extends View {
 
   // Forget what was read: another log file, or this one replaced.
   reset() {
+    this.finding=false; this.findSelected=null; this.findSnapshot=null; this.findCloseAnchor=null; this.findProjectionCache=null; this.findIdx=0;
+    this.findBox?.set_value?.("");this.findJump=false;
     this.clearHistory();
     this.diagramSources = new Set();
     this.clearLinkedMarkdown();
@@ -653,6 +694,7 @@ export default class Chat extends View {
     this.start = null;
     this.end = 0;
     this.conv = null;
+    this.historyMode = null;
     // What the agent left running in the background (core/bg-jobs.js), the row opened, and the
     // last lines each printed (job id -> text, while open), the ones being stopped.
     this.bgJobs = new BgJobs();
@@ -677,7 +719,7 @@ export default class Chat extends View {
     this.dict.cancel();
     // Start the hook handoff before yielding to child cleanup: close has a
     // short host deadline, and Codex must still be able to ask in Terminal.
-    const handoff = this.addr && !this.machine && !this.companion
+    const handoff = this.addr && !this.machine && !this.companion && !this.historical
       ? exec("sh", ["-c", 'rm -f "$1/open/$2"; for f in "$1/req/$2".*.json; do [ -f "$f" ] && grep -q \'"turn_id"\' "$f" && : > "$1/ans/${f##*/}"; done; true', "x", this.askDir, this.addr]) : null;
     await Promise.all([cleanup, handoff, this.call ? this.hangup() : null]);
   }
@@ -735,7 +777,7 @@ export default class Chat extends View {
   // moment the chat knows its agent (not only once its conversation shows): an agent started
   // from here may ask in its first seconds, and without the flag the hook leaves it to the CLI.
   async flag() {
-    if (this.machine || !this.addr || this.phase === "ended" || this.companion || this.role==='feature'&&this.phase==='unsupported') return;
+    if (this.historical || this.machine || !this.addr || this.phase === "ended" || this.companion || this.role==='feature'&&this.phase==='unsupported') return;
     await exec("sh", ["-c", 'mkdir -p "$1/open" "$1/req" "$1/ans" && touch "$1/open/$2"', "x", this.askDir, this.addr]);
   }
 
@@ -767,8 +809,9 @@ export default class Chat extends View {
   // Ids stay that machine's own (<terminal>.<time>.<pid>); its replies go back the same way.
   async readRemoteAsks(cx) {
     const machine = this.machine, address = this.addr, local = address.slice(machine.length + 1);
+    const epoch = this.readEpoch;
     const r = await exec("hc", ["exec", "--on", machine, "sh", "-c", REMOTE_LIST, "x", local, ...this.asks.map((a) => a.id)]);
-    if (r.code !== 0 || this.machine !== machine || this.addr !== address) return;
+    if (r.code !== 0 || this.machine !== machine || this.addr !== address || this.readEpoch !== epoch || this.historyClosed) return;
     const reqs = new Map(), ends = new Map(), statuses = new Map(), advice = new Map();
     for (const line of String(r.stdout ?? "").split("\n")) {
       const [kind, id, ...rest] = line.split("\t");
@@ -788,11 +831,13 @@ export default class Chat extends View {
       try { req = JSON.parse(text); } catch {}
       const w = req ? words(req) : { kind: "permission", title: UNREAD_APPROVAL, detail: "", unread: true };
       const approval = permissionStatus(req, statuses.get(id), advice.get(id)), old = this.asks.find(a => a.id === id);
-      kept.push({ id, req, words: w, approval, machine });
+      kept.push({ id, req, words: w, approval, machine, sourceAddress: address, sourceEpoch: epoch,
+        ...(w.kind === "permission" ? { requestHash: requestHash(req) } : {}) });
       if ((!old || old.approval?.attention === false) && approval?.attention !== false) added = true;
     }
     if (JSON.stringify(kept) !== JSON.stringify(this.asks)) {
       this.asks = kept;
+      this.cards.refreshPermissionFocus?.(kept);
       this.cards.keep(kept.map((a) => a.id));
       if (added) this.askAlert();
       cx.notify();
@@ -800,17 +845,19 @@ export default class Chat extends View {
   }
 
   async readAsks(cx) {
-    const address = this.addr;
+    const address = this.addr, epoch = this.readEpoch;
+    const current = () => this.addr === address && this.readEpoch === epoch && !this.machine && !this.historyClosed;
     // Each request is named <terminal>.<time>.<hook pid>: one whose hook was killed (Claude or
     // Codex stopped it) is gone, so drop its file.
     const r = await exec("sh", ["-c", 'cd "$1/req" 2>/dev/null || exit 0; for f in "$2".*.json; do [ -f "$f" ] || continue; [ -f "../ans/$f" ] && continue; p=${f%.json}; p=${p##*.}; if kill -0 "$p" 2>/dev/null; then echo "$f"; else rm -f "$f" "${f%.json}.status" "${f%.json}.context"; fi; done; true', "x", this.askDir, this.addr]);
     const ids = r.stdout.split("\n").filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5));
-    if (this.addr !== address) return;
+    if (!current()) return;
     const kept = [];
     // Gone without an answer from here: the hook says how (data/chat-asks/end/<id>: answered
     // or declined in the terminal, the agent stopped), else Claude stopped waiting on it.
     for (const a of this.asks.filter((a) => !ids.includes(a.id))) {
       const how = (await readTextFile(`${this.askDir}/end/${a.id}`).catch(() => null))?.trim();
+      if (!current()) return;
       this.askEnded(a, how || "No longer waiting");
     }
     let added = false;
@@ -829,12 +876,14 @@ export default class Chat extends View {
       // Recheck after the async reads: a handoff/answer may have closed it in between.
       if (await readTextFile(`${this.askDir}/ans/${id}.json`).catch(() => null) !== null || await readTextFile(`${this.askDir}/req/${id}.json`).catch(() => null) !== text) continue;
       const approval = permissionStatus(req, metadata, advice), old = this.asks.find(a => a.id === id);
-      kept.push({ id, req, words: w, approval });
+      kept.push({ id, req, words: w, approval, sourceAddress: address, sourceEpoch: epoch,
+        ...(w.kind === "permission" ? { requestHash: requestHash(req) } : {}) });
       if ((!old || old.approval?.attention === false) && approval?.attention !== false) added = true;
     }
-    if (this.addr !== address) return;
+    if (!current()) return;
     if (JSON.stringify(kept) !== JSON.stringify(this.asks)) {
       this.asks = kept;
+      this.cards.refreshPermissionFocus?.(kept);
       this.cards.keep(kept.map((a) => a.id));
       if (added) this.askAlert();
       cx.notify();
@@ -962,7 +1011,8 @@ export default class Chat extends View {
           let req = null;
           try { req = JSON.parse(text); } catch {}
           const w = req ? words(req) : { kind: "permission", title: UNREAD_APPROVAL, detail: "", unread: true };
-          if ((shared("inbox.asks") ?? []).some((b) => b.id === a.id)) this.shownAsks.set(a.id, { id: a.id, terminal: a.terminal, req, requestHash: requestHash(req), words: w, approval: a.requestHash === requestHash(req) ? a.approval : permissionStatus(req, undefined), ref: x.ref, title: x.title, at: this.shownAsks.get(a.id)?.at ?? Date.now() });
+          const hash = requestHash(req);
+          if ((shared("inbox.asks") ?? []).some((b) => b.id === a.id)) this.shownAsks.set(a.id, { id: a.id, terminal: a.terminal, req, requestHash: hash, words: w, approval: a.requestHash === hash ? a.approval : permissionStatus(req, undefined), ref: x.ref, title: x.title, at: this.shownAsks.get(a.id)?.at ?? Date.now() });
         }
         cx.notify();
       }));
@@ -1038,9 +1088,17 @@ export default class Chat extends View {
   // The cards waiting in this chat, each with its moment: this agent's own (an ask, a secret,
   // its start screen) and, in an Assistant's chat, its tasks' workers'. Each:
   // { id, at, strips, owner (its AskCards, for keys), ask, question (a questions card) }.
+  askTimelineCard(ask, owner, at, opts, task = null) {
+    const permission = ask.words.kind === "permission"
+      ? permissionBinding(ask, owner, ask.terminal ?? this.addr, ask.machine ?? this.machine, task) : undefined;
+    const parts = owner.strips(ask, opts);
+    return {id: `card:${ask.id}`, at, owner, ask, question: ask.words.kind === "questions", permission,
+      strips: permission ? permissionLayout(parts, this.width, this.column()) : parts};
+  }
+
   *timelinePlan() {
     const out = [];
-    for (const a of this.asks) { yield;out.push({ id: `card:${a.id}`, at: askAt(a.id), strips: this.cards.strips(a, { who: this.cli() }), owner: this.cards, ask: a, question: a.words.kind === "questions" }); }
+    for (const a of this.asks) { yield;out.push(this.askTimelineCard(a, this.cards, askAt(a.id), {who: this.cli()})); }
     const cq = this.codexCard();
     if (cq) out.push({ id: `card:${cq.id}`, at: cq.at, strips: this.codexCards.strips(cq, { who: "Codex" }), owner: this.codexCards, ask: cq, question: true });
     for (const a of this.sasks ?? []) {
@@ -1052,16 +1110,17 @@ export default class Chat extends View {
       busy: this.screenBusy.has(own.id), error: this.screenErr.get(own.id),
       press: (i, cx) => this.pressScreen(own, i, cx), toTerminal: () => this.toTerminal() }) });
     // A worker's: headed by its task, with its chat a quiet link at the right.
+    const by = this.workerTasks();
     const open = (id, ref, title, terminal) => [linkCtl(`wask-open-${id}`, "Open chat", () => openTaskThread(terminal, ref, title, "chat"))];
     for (const a of this.wasks ?? []) {
       yield;
       if (a.secret) {
         if (!a.secret.kept) out.push({ id: `card:${a.id}`, at: this.afterNews(a.ref, this.seenAt(`s:${a.secret.address}|${a.secret.name}`)),
           strips: this.secretCards.strips(a.secret, { who: a.ref, links: open(a.id, a.ref, a.title, a.terminal) }) });
-      } else out.push({ id: `card:${a.id}`, at: this.afterNews(a.ref, askAt(a.id)), owner: this.workerCards, ask: a,
-        strips: this.workerCards.strips(a, { who: a.ref, links: open(a.id, a.ref, a.title, a.terminal), terminal: false, chatHint: "Or write to it in its own chat." }) });
+      } else out.push(this.askTimelineCard(a, this.workerCards, this.afterNews(a.ref, askAt(a.id)),
+        { who: a.ref, links: open(a.id, a.ref, a.title, a.terminal), terminal: false, chatHint: "Or write to it in its own chat." }, by.get(a.terminal)));
     }
-    for (const [addr, x] of this.workerTasks()) {
+    for (const [addr, x] of by) {
       yield;
       // Its secret asks' moments, noted even while a question of its hides them (seenAt()).
       for (const s of this.secretCards.items(addr)) if (!s.kept) this.seenAt(`s:${s.address}|${s.name}`);
@@ -1075,15 +1134,15 @@ export default class Chat extends View {
   // Accept on a Ready task's news line: the Tasks panel's command (herdr-task accept: merges
   // first when there's something to merge, else done).
   acceptTask(x, _cx) {
-    // Accept shows what you approve first: the Accept card (mods/accept-card) runs herdr-task
-    // accept from its own Accept; this row reads the change on its timer.
-    openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
-      props: { ref: x.ref, folder: x.folder, machine: this.machine ?? null, title: x.title } });
+    return openWorkerView({ task: x.ref, folder: x.folder, machine: this.machine ?? null, space: x.task?.space, feature: x.task?.feature },
+      { review: view => openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
+        props: { ref: view.task, folder: view.key.folder, machine: view.key.machine, title: view.title } }) });
   }
 
 
   // The agent's status. Parked behind this chat it isn't in agents(); the core's word then.
   status() {
+    if (this.historical) return null;
     const a = agents().find((x) => x.address === this.addr);
     if (a) return a.status;
     const k = terminals().find((x) => x.address === this.addr);
@@ -1092,6 +1151,7 @@ export default class Chat extends View {
 
   // This chat's agent: hc get's record (locate()) with the live status and turn.
   ownTerminal() {
+    if (this.historical) return null;
     const live = terminals().find((x) => x.address === this.addr);
     if (!this.t || this.t.address !== this.addr) return live ?? null;
     return live ? { ...this.t, status: live.status, turn: live.turn, state: live.state } : this.t;
@@ -1240,6 +1300,13 @@ export default class Chat extends View {
   // agent started in the same terminal writes another file.
   async locate(cx) {
     if (this.swapping) return;
+    // A recorded history is not a live address, even if core has reused its name.
+    if (this.historical) {
+      const log = this.endedLog;
+      if (!this.path && log?.path && KINDS[log.kind]) { this.path = log.path; this.kind = KINDS[log.kind]; this.reset(); this.pinned = true; }
+      else if (!this.path) this.set("ended", cx);
+      return;
+    }
     const address=this.addr;
     const r = await hc(["get", address, "--json"]);
     if(address!==this.addr)return;
@@ -1264,9 +1331,19 @@ export default class Chat extends View {
       }
       if(this.phase==='unsupported'){this.path=null;this.reset();this.set('finding',cx);}
     }
+    if (this.thread && this.taskView && !gone && !liveTaskTerminal({ ...t, address }, this.taskKey, this.taskView)) {
+      // Do not follow unrelated processes or retained shells.
+      this.historical = true;
+      this.ended = true;
+      this.askWait?.dispose();
+      if (!this.path && this.endedLog?.path && KINDS[this.endedLog.kind]) { this.path = this.endedLog.path; this.kind = KINDS[this.endedLog.kind]; this.reset(); this.pinned = true; }
+      else if (!this.path) this.set("ended", cx);
+      cx.notify();
+      return;
+    }
     if (gone || t?.state !== "live") {
       // Restarted from here (perhaps before Herdr restarted): the new agent carries the origin.
-      const next = terminals().find((x) => x.state === "live" && x.address !== this.addr && x.labels?.["herdr.chat.origin"] === this.originKey);
+      const next = !this.thread && terminals().find((x) => x.state === "live" && x.address !== this.addr && x.labels?.["herdr.chat.origin"] === this.originKey);
       if (next) { this.follow_to(next.address); return; }
       // It ended because the session it resumed is gone: a new one starts by itself.
       if (!gone && t && !this.thread && !this.companion && await this.checkLost(this.addr, cx, t)) return;
@@ -1277,7 +1354,7 @@ export default class Chat extends View {
         this.endedLog = null;
         if (!this.path && log?.path && KINDS[log.kind]) { this.path = log.path; this.kind = KINDS[log.kind]; this.reset(); this.pinned = true; }
         else if (!this.conv && !this.path) this.set("ended", cx);
-        if (!this.ended) { this.ended = true; cx.notify(); }
+        if (!this.ended) { this.ended = true; this.historical = true; this.askWait?.dispose(); cx.notify(); }
         return;
       }
       this.set("ended", cx);
@@ -1426,12 +1503,14 @@ export default class Chat extends View {
     if (this.start === null) {
       const r = await this.log(["page", path, "999999999999999", String(PAGE)]);
       if (!current()) return;
+      if (String(r.stdout).startsWith("lineage")) { this.reset(); this.set("history-unavailable", cx); return; }
+      if (r.code) return;
       if (r.stdout.startsWith("missing")) { this.path = null; return; }
       const { head, records: recs } = records(r.stdout);
       if (head[0] !== "P") return;
       const next=await this.rebuild(recs,cx);
       if(!next||!current())return;
-      this.commitConversation(next,{start:Number(head[1]),end:Number(head[2]),records:recs});
+      this.commitConversation(next,{start:Number(head[1]),end:Number(head[2]),records:recs,historyMode:head[3]??null});
       this.stick = true;
       this.phase = "ready";
       cx.notify();
@@ -1439,6 +1518,8 @@ export default class Chat extends View {
     }
     const r = await this.log(["tail", path, String(this.end)]);
     if (!current()) return;
+    if (String(r.stdout).startsWith("lineage")) { this.reset(); this.set("history-unavailable", cx); return; }
+    if (r.code) return;
     if (r.stdout.startsWith("missing")) { this.path = null; return; }
     const { head, records: recs } = records(r.stdout);
     if (head[0] !== "T") return;
@@ -1447,7 +1528,7 @@ export default class Chat extends View {
     if(!recs.length){this.end=Number(head[3]);return;}
     let all=await this.historyRecords(previous,recs,cx),start=this.start;
     if(!all||!current())return;
-    if(all.length>KEEP&&!this.loadingEarlier){all=all.slice(-Math.floor(KEEP*0.75));start=all[0].off;}
+    if(all.length>(this.finding?FIND_LIMITS.pageRecords:KEEP)&&!this.loadingEarlier){all=all.slice(-Math.floor((this.finding?FIND_LIMITS.pageRecords:KEEP)*0.75));start=all[0].off;}
     const next=await this.rebuild(all,cx);
     if(!next||!current())return;
     this.commitConversation(next,{records:all,start,end:Number(head[3])});
@@ -1465,7 +1546,7 @@ export default class Chat extends View {
   // The page before what is shown, when the person reaches the top. The row that was first
   // stays where it was: the list is scrolled back to it once the new rows are in.
   loadEarlier(cx) {
-    if (this.loadingEarlier || !this.start || !this.path) return;
+    if (this.loadingEarlier || !this.start || !this.path || this.finding&&this.records.length>=FIND_LIMITS.pageRecords) return;
     this.loadingEarlier = true;
     const path = this.path, before = this.start, epoch=this.readEpoch, previous=this.records, end=this.end;
     const rows = this.rows();
@@ -1473,7 +1554,8 @@ export default class Chat extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await this.log(["page", path, String(before), String(PAGE)]);
+        const r = await this.log(["page", path, String(before), String(this.finding?Math.min(PAGE,FIND_LIMITS.pageRecords-this.records.length):PAGE)]);
+        if (r.code) return;
         const { head, records: recs } = records(r.stdout);
         if (path !== this.path || this.start !== before || head[0] !== "P") return;
         const all=await this.historyRecords(recs,previous,cx);
@@ -1483,6 +1565,7 @@ export default class Chat extends View {
         this.commitConversation(next,{start:Number(head[1]),records:all});
         this.anchor = first ? { id: first, until: Date.now() + 3000 } : null;
         this.reanchor = true;
+        if(this.finding&&!this.findSelected)this.findJump=true;
       } catch (e) {
         this.error = String(e?.message ?? e);
       } finally {
@@ -1503,6 +1586,7 @@ export default class Chat extends View {
     cx.spawn(async (cx) => {
       try {
         const r = await this.log(["results", path, ...offs.map(String)]);
+        if (r.code || path !== this.path) return;
         for (const part of r.stdout.split("\x1e").slice(1)) {
           const nl = part.indexOf("\n");
           const off = Number(part.slice(0, nl));
@@ -1548,6 +1632,7 @@ export default class Chat extends View {
           return;
         }
         await this.pull(cx);
+        if (this.historical) return;
         await this.lookJobs(cx);
         await this.flag();
         // Its own start screen, while it has no session (or a card is still open).
@@ -1770,10 +1855,22 @@ export default class Chat extends View {
 
   // A held message sent at once (the agent takes it mid-turn).
   sendQueued(msg, cx) {
-    this.queue = this.queue.filter((m) => m !== msg);
+    if (!this.takeQueued(msg)) return;
     if (msg.raw) personHc(["send", this.addr, msg.text]);
     else this.deliver(msg, cx);
     this.saveSoon(cx);
+  }
+
+  // A queued row can still be visible when drainQueue has already claimed
+  // it. In that case neither discard nor Edit may imply it stayed unsent.
+  takeQueued(msg) {
+    const i = this.queue.indexOf(msg);
+    if (i < 0) {
+      toast({ title: "Message is no longer held", body: "It may already have reached the agent. Check the conversation.", level: "info" });
+      return false;
+    }
+    this.queue = this.queue.filter((_, n) => n !== i);
+    return true;
   }
 
   // Stop: the CLI's own interrupt. The working line says "Stopping…" until it is idle.
@@ -1786,7 +1883,7 @@ export default class Chat extends View {
 
   // A held message back into the box, to change it before it goes.
   editQueued(msg, cx) {
-    this.queue = this.queue.filter((m) => m !== msg);
+    if (!this.takeQueued(msg)) return;
     const now = this.box.value().trim();
     this.box.set_value(now ? `${msg.text}\n\n${now}` : msg.text);
     this.addFiles(msg.files);
@@ -1844,9 +1941,8 @@ export default class Chat extends View {
       this.box.set_value(next);
       this.slashOff = next.replace(/\n+$/, "");
     } else if (c.task) {
-      const own = (this.t?.foreground?.cwd ?? this.t?.cwd) === c.task.folder;
-      const t = { ref: taskRef(c.task), route: "", folder: own ? "" : c.task.folder ?? "" };
-      const next = mentions.pickTaskInto(this.box.value(), t);
+      const t = { ref: taskRef(c.task), route: "", folder: c.task.folder ?? "" };
+      const next = mentions.pickTaskInto(this.box.value(), t, this.pickedTasks);
       this.pickedTasks = [...this.pickedTasks.filter((x) => x.ref !== t.ref), t];
       this.box.set_value(next);
       this.slashOff = next.replace(/\n+$/, "");
@@ -2057,12 +2153,15 @@ export default class Chat extends View {
     note("feature", { type: "chat-find" });
     this.finding = true;
     this.findJump = true;
-    cx.timer.after(0, () => this.findBox.focus());
+    cx.timer.after(0, () => { if(this.finding&&!this.historyClosed&&focused()?.pane===this.myPane())this.findBox.focus(); });
     cx.notify();
   }
 
   closeFind(cx) {
+    this.findCloseAnchor=this.findSelected?.logicalId??this.findSelected?.id;
     this.finding = false;
+    this.findBox.set_value("");
+    this.findSnapshot=null;this.findSelected=null;this.findIdx=0;this.findJump=false;
     this.box.focus();
     cx.notify();
   }
@@ -2071,23 +2170,73 @@ export default class Chat extends View {
     return this.finding ? this.findBox.value().trim() : "";
   }
 
-  // Every match in the loaded conversation: [{ index (row), id, n (matches in it) }].
+  projectFind(text) {
+    const cache=this.findProjectionCache??={rows:new Map(),bytes:0};
+    const old=cache.rows.get(text);
+    if(old)return old.projection;
+    const projection=markdownProjection(text), cost=(text.length+projection.html.length)*2;
+    if(cost<=2*1024*1024){
+      while(cache.rows.size>=4096||cache.bytes+cost>8*1024*1024){
+        const first=cache.rows.keys().next().value;cache.bytes-=cache.rows.get(first).cost;cache.rows.delete(first);
+      }
+      cache.rows.set(text,{projection,cost});cache.bytes+=cost;
+    }
+    return projection;
+  }
+
+  // Every hit comes from the same prepared text that will be painted.
+  findData(row,q,limit=FIND_LIMITS.matches) {
+    if(!q || row.waiting || row.failed || row.kind==='pending'&&!row.delivered)return {query:q,hits:[],limited:false};
+    if(limit<=0)return {query:q,hits:[],limited:true};
+    if(row.find?.query===q){const f=row.find;return {...f,hits:f.hits.slice(0,limit),limited:f.limited||f.hits.length>limit};}
+    const text=String(row.text??row.code??'');
+    if(['user','pending','agent','brief','ask'].includes(row.kind)){
+      const md=['user','pending'].includes(row.kind)?typed(this.mentionsIn?.(text)??text):row.kind==='brief'&&!row.who?literal(text):this.mentionsIn?.(text)??text;
+      const projection=row.findHtml??this.projectFind(md), got=markdownRanges(projection,q,limit);
+      const raw=literalRanges(text,q,limit),person=['user','pending'].includes(row.kind);
+      if(row.findHtml||got.hits.length&&(!person||got.hits.length===raw.ranges.length))return projection.compatible!==false&&!projection.limited
+        ?{query:q,...got,projection}:{query:q,...got,contextOnly:true};
+      // A person's message is literal in web Chat. If the native Markdown
+      // renderer hides a character, keep the original occurrence in a clearly
+      // labelled source readout instead of inventing a visible match.
+      return {query:q,hits:raw.ranges.map(r=>({...r,part:0,text})),limited:got.limited||raw.limited,source:true};
+    }
+    if(row.kind==='imgs'){
+      const hits=[];let limited=false;
+      for(const [part,path] of (row.paths??[]).entries()){
+        const label=String(path).split('/').pop(), got=literalRanges(label,q,Math.max(0,limit-hits.length));
+        limited||=got.limited;hits.push(...got.ranges.map(r=>({...r,part,text:label})));
+      }
+      return {query:q,hits,limited,imageNames:true,source:true};
+    }
+    if(['code','diagram','error','video','askend','pilot','tasknews','artifact'].includes(row.kind)){
+      const shown=row.kind==='code'?String(row.display??row.code??''):row.kind==='diagram'?String(row.code??''):text;
+      const raw=literalRanges(shown,q,limit);
+      if(row.kind==='diagram'&&!raw.ranges.length){
+        const hits=[];let limited=raw.limited;
+        for(const [part,label] of diagramLabelTexts(row.drawing??row.result?.drawing).entries()){
+          const got=literalRanges(label,q,Math.max(0,limit-hits.length));limited||=got.limited;
+          hits.push(...got.ranges.map(r=>({...r,part,text:label})));
+        }
+        return {query:q,hits,limited,labels:true};
+      }
+      return {query:q,hits:raw.ranges.map(r=>({...r,part:0,text:shown})),limited:raw.limited||row.kind==='code'&&row.code?.length>shown.length,source:['code','diagram'].includes(row.kind)};
+    }
+    return {query:q,hits:[],limited:false};
+  }
+
   findMatches(rows) {
-    if(this.history?.snapshot?.rows===rows)return this.history.snapshot.found;
-    const q = this.findQuery().toLowerCase();
-    if (!q) return [];
-    const out = [];
-    rows.forEach((r, index) => {
-      const text = (["user", "agent", "pending", "brief"].includes(r.kind) ? r.text : ["code","diagram"].includes(r.kind) ? r.code : null) ?? "";
-      let n = 0, at = 0;
-      const low = text.toLowerCase();
-      while ((at = low.indexOf(q, at)) >= 0) { n++; at += q.length; }
-      if (n) out.push({ index, id: r.id, n });
-    });
+    const plan=this.history?.snapshot;
+    if(plan?.rows===rows)return plan.findQuery===this.findQuery()?plan.found:[];
+    const q=this.findQuery(),out=[];
+    if(!q)return out;
+    for(const [index,row] of rows.entries()){
+      const f=this.findData(row,q);
+      if(f.hits.length)out.push({index,id:row.id,n:f.hits.length,hits:f.hits,source:f.source});
+    }
     return out;
   }
 
-  // The match `findIdx` (counted over all matches): its row.
   findRow(matches) {
     const plan=this.history?.snapshot;
     if(plan?.found===matches){
@@ -2095,27 +2244,74 @@ export default class Chat extends View {
       while(lo<hi){const mid=Math.floor((lo+hi)/2);if(this.findIdx<plan.findEnds[mid])hi=mid;else lo=mid+1;}
       return matches[Math.min(lo,matches.length-1)]??null;
     }
-    let k = this.findIdx;
-    for (const m of matches) { if (k < m.n) return m; k -= m.n; }
-    return matches[matches.length - 1] ?? null;
+    let k=this.findIdx;
+    for(const m of matches){if(k<m.n)return m;k-=m.n;}
+    return matches.at(-1)??null;
   }
 
-  findStep(d, rows, cx) {
+  findOccurrence(matches) {
+    const row=this.findRow(matches);
+    if(!row)return null;
+    const plan=this.history?.snapshot;
+    const at=plan?.found===matches?(plan.findOffsets.get(row.id)??0):matches.slice(0,matches.indexOf(row)).reduce((n,m)=>n+m.n,0);
+    const hit=row.hits[Math.max(0,Math.min(row.n-1,this.findIdx-at))];
+    return {...hit,id:row.id,source:row.source,logicalId:row.logicalId,ordinal:(row.logicalOffset??0)+Math.max(0,Math.min(row.n-1,this.findIdx-at))};
+  }
+
+  syncFind(plan) {
+    if(plan===this.findSnapshot||plan.findQuery!==this.findQuery())return;
+    this.findSnapshot=plan;
+    if(!plan.findQuery&&this.findCloseAnchor){
+      const id=this.findCloseAnchor;this.findCloseAnchor=null;
+      if(plan.positions.has(id)){this.anchor={id,until:Date.now()+3000};this.reanchor=true;this.pinned=false;}
+    }
+    const old=this.findSelected;
+    if(old){
+      let row=plan.findById.get(old.id),at=row?.hits.findIndex(h=>h.part===old.part&&h.start===old.start)??-1;
+      // Resizing can change a code/Markdown chunk boundary. Its logical
+      // occurrence within the original message part is unchanged.
+      if(old.logicalId){
+        const same=plan.findLogical.get(old.logicalId)?.find(m=>old.ordinal>=m.logicalOffset&&old.ordinal<m.logicalOffset+m.n);
+        if(same){row=same;at=old.ordinal-same.logicalOffset;}
+      }
+      if(at>=0){this.findIdx=plan.findOffsets.get(row.id)+at;if(row.id!==old.id||row.hits[at].start!==old.start)this.findJump=true;}
+      else {this.findIdx=Math.min(this.findIdx,Math.max(0,plan.findTotal-1));this.findJump=true;}
+    }else this.findIdx=0;
+    this.findSelected=this.findOccurrence(plan.found);
+    if(old?.id!==this.findSelected?.id||old?.part!==this.findSelected?.part||old?.start!==this.findSelected?.start){this.refreshFindLink(old?.id);this.refreshFindLink(this.findSelected?.id);}
+  }
+
+  // Only the current and previous retained link views need to repaint on a
+  // step. A keyboard press must not rebuild the entire prepared history.
+  refreshFindLink(id) {
+    const work=this.linkMarkdownWork,entry=work?.rows.get(id);
+    if(!entry||!entry.linked)return;
+    entry.ready=false;entry.token++;work.pending.add(entry);
+    if(work.cx)this.scheduleLinkedMarkdown(work.cx);
+  }
+
+  findStep(d,rows,cx) {
     if(this.history?.snapshot&&(!this.historyCurrent(this.history.snapshot)||this.history.snapshot.rows!==rows))return;
-    const matches = this.findMatches(rows);
-    const total = this.history?.snapshot?.found===matches?this.history.snapshot.findTotal:matches.reduce((n,m)=>n+m.n,0);
-    if (!total) return;
-    this.findIdx = (this.findIdx + d + total) % total;
-    this.findJump = true;
-    cx.notify();
+    const matches=this.findMatches(rows);
+    const total=this.history?.snapshot?.found===matches?this.history.snapshot.findTotal:matches.reduce((n,m)=>n+m.n,0);
+    if(!total)return;
+    const old=this.findSelected;
+    this.findIdx=(this.findIdx+d+total)%total;
+    this.findSelected=this.findOccurrence(matches);
+    this.refreshFindLink(old?.id);this.refreshFindLink(this.findSelected?.id);
+    this.findJump=true;cx.notify();
   }
 
-  // Matched words in bold, outside code (for the message's markdown).
-  findMark(text) {
-    const q = this.findQuery();
-    if (!q || /[*_`\[\]\\]/.test(q)) return text;
-    const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
-    return String(text).split(/(```[\s\S]*?```|`[^`\n]*`)/).map((part, i) => (i % 2 ? part : part.replace(re, (m) => `**${m}**`))).join("");
+  findFor(row) {
+    const f=row.find;
+    return f?.query===this.findQuery()&&f.hits.length?f:null;
+  }
+
+  findColors(t) {return {match:t.accent+"55",active:t.accent+"99"};}
+
+  findActive(row,f) {
+    const active=this.findSelected;
+    return active?.id===row.id?f.hits.find(h=>h.part===active.part&&h.start===active.start):null;
   }
 
   // The find bar: the box, how many, up and down, earlier messages, close.
@@ -2123,27 +2319,43 @@ export default class Chat extends View {
     const matches = this.findMatches(rows);
     const total = this.history?.snapshot?.found===matches?this.history.snapshot.findTotal:matches.reduce((n,m)=>n+m.n,0);
     const q = this.findQuery();
-    const count = !q ? "" : total ? `${Math.min(this.findIdx, total - 1) + 1} of ${total}` : WORDS.noMatches;
+    const plan=this.history?.snapshot;
+    const searching=!!q&&(!plan||plan.findQuery!==q);
+    const partial=Boolean(this.start)||Boolean(plan?.findLimited);
+    const count = !q ? "" : searching ? "Searching…" : total ? `${Math.min(this.findIdx, total-1)+1} of ${total}${plan?.findLimited?"+":""}${partial?" loaded":""}` : `${WORDS.noMatches}${partial?" loaded":""}`;
+    const current=!searching&&this.findSelected, context=current&&findContext(current.text,current,40);
+    const colors=this.findColors(t);
+    const matchingDiagram = this.findDiagram(rows, matches);
     const icon = (id, path, fn) => div().id(id).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer()
       .text_color(t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_click((_e, cx) => { cx.stop_propagation(); fn(cx); cx.notify(); })
       .child(svg(path).size(14));
     const take = (fn) => (_e, cx) => { fn(cx); cx.stop_propagation(); cx.notify(); };
-    return h_flex().id("chat-find").flex_none().w_full().h(40).px(12).gap(8).items_center().border_b(1).border_color(t.border).bg(t.background)
+    return v_flex().id("chat-find").flex_none().w_full().border_b(1).border_color(t.border).bg(t.background)
       .key_context("chat_find")
       .on_action("chat_find_close", take((cx) => this.closeFind(cx)))
       .on_action("chat_find_next", take((cx) => this.findStep(1, rows, cx)))
       .on_action("chat_find_prev", take((cx) => this.findStep(-1, rows, cx)))
+      .on_action("chat_find_expand", take(() => this.expandFindDiagram(rows)))
+      .child(h_flex().w_full().h(40).px(8).gap(4).items_center()
       .child(svg("mods/chat/search.svg").size(14).flex_none().text_color(t.dim))
       .child(Input.new(this.findBox).flex_1().text_size(13).text_color(t.foreground))
       .child(div().flex_none().font_family(settings().font_family ?? "JetBrains Mono").text_size(11.5).text_color(t.dim).child(count))
-      .when(Boolean(this.start), (el) => el.child(h_flex().id("find-earlier").h(22).px(8).flex_none().items_center().rounded(6).cursor_pointer()
-        .text_size(12).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => { cx.stop_propagation(); this.loadEarlier(cx); })
-        .child(this.loadingEarlier ? "Loading…" : WORDS.searchEarlier)))
+
       .child(icon("find-prev", "mods/chat/chevron-up.svg", (cx) => this.findStep(-1, rows, cx)))
       .child(icon("find-next", "mods/chat/chevron-down.svg", (cx) => this.findStep(1, rows, cx)))
-      .child(icon("find-x", "mods/chat/x.svg", (cx) => this.closeFind(cx)));
+      .when(!!matchingDiagram,el=>el.child(div().id("find-expand-diagram").h(24).px(6).flex_none().rounded(6)
+        .cursor_pointer().text_size(12).text_color(t.accent).accessibility_label("Expand diagram (Ctrl+Enter)")
+        .hover(st=>st.bg(t.hover)).on_click(take(()=>this.expandFindDiagram(rows))).child("Expand ↗")))
+      .child(icon("find-x", "mods/chat/x.svg", (cx) => this.closeFind(cx))))
+      .when(!!context,el=>el.child(h_flex().w_full().px(10).pb(4).gap(4).items_center()
+        .child(div().flex_none().text_size(11).text_color(t.dim).child(current.source?"Source match":"Match"))
+        .child(div().flex_1().min_w(0).max_h(48).overflow_hidden().text_size(12).text_color(t.foreground).child(TextView.html("chat-find-context",`<span>${escapeHtml(context.before)}<mark color="${colors.active}">${escapeHtml(context.match.slice(0,160))}</mark>${escapeHtml(context.after)}</span>`).scrollable(false).selectable(true)))))
+      .when(Boolean(this.start)||Boolean(plan?.findLimited), el=>el.child(h_flex().w_full().px(10).pb(5).gap(6).items_center()
+        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(plan?.findLimited?"Search limit reached; results are partial.":"Only loaded history is searched."))
+        .when(!!this.start,el=>el.child(div().id("find-earlier").px(6).py(3).rounded(5).flex_none().text_size(12).text_color(t.accent)
+          .when(!this.loadingEarlier&&(this.records?.length??0)<FIND_LIMITS.pageRecords, b=>b.cursor_pointer().hover(st=>st.bg(t.hover)).on_click((_e,cx)=>{cx.stop_propagation();this.loadEarlier(cx);}))
+          .child(this.loadingEarlier?"Loading…":(this.records?.length??0)>=FIND_LIMITS.pageRecords?"History limit":WORDS.searchEarlier)))));
   }
 
   // ---- spaces (#shop) -------------------------------------------------------------------------
@@ -2170,7 +2382,7 @@ export default class Chat extends View {
     if (!mentions.hasMention(text)) return text;
     const ids = this.reach ? new Set(this.reach.spaces.map((x) => x.id)) : null;
     const by = new Map((this.reach?.spaces ?? []).map((x) => [x.id, x.machine]));
-    const title = (m) => this.mentionableTasks().find((x) => taskRef(x) === m.ref && (!m.folder || x.folder === m.folder))?.title;
+    const title = (m) => { const xs = !m.route ? this.mentionableTasks().filter(x => taskRef(x) === m.ref && (!m.folder || x.folder === m.folder)) : []; return xs.length === 1 ? xs[0].title : null; };
     return mentions.plain(text, ids, (m) => by.get(m.id), title);
   }
 
@@ -2209,7 +2421,7 @@ export default class Chat extends View {
     const folder = this.t?.foreground?.cwd ?? this.t?.cwd;
     if (!folder) return;
     const address=this.addr,machine=this.machine,pid=this.t?.foreground?.pid;
-    const args = [...(machine ? ["--on", machine] : []), "list", "--json", "--folder", folder];
+    const args = [...(machine ? ["--on", machine] : []), "list", "--read-only", "--json", "--folder", folder];
     const [r, old] = await Promise.all([args, [...args, "--archived"]].map((a) => exec("herdr-task", a).catch(() => null)));
     if(this.historyClosed||address!==this.addr||machine!==this.machine||pid!==this.t?.foreground?.pid||folder!==(this.t?.foreground?.cwd??this.t?.cwd))return;
     const tasks = (out) => { try { const d = JSON.parse(out?.stdout ?? "{}"); return (d.tasks ?? []).map((x) => ({ ...x, folder: d.folder })); } catch { return null; } };
@@ -2226,13 +2438,32 @@ export default class Chat extends View {
   // The tasks a message mentions: by their id (HAT-1, from herdr-task's `ref`) or as #4.
   mentioned(text) {
     const t = String(text ?? "");
-    // Every message asks on every render: kept per text until the task list changes (HERD-94).
-    // No list yet (an ended agent's chat never loads one, GitHub #779): still a Map, not undefined === undefined.
-    if (!this.mentions || this.mentionsOf !== this.tasks) { this.mentionsOf = this.tasks; this.mentions = new Map(); }
+    const sources = [this.tasks, this.spaceTasks, this.reach];
+    if (!this.mentions || !this.mentionsOf?.every((v, i) => v === sources[i])) { this.mentionsOf = sources; this.mentions = new Map(); }
     const known = this.mentions.get(t);
     if (known) return known;
-    // core/send.js: the same matching as the web app's
     const found = mentionedIn(t, this.tasks);
+    const seen = new Set(found.map(x => JSON.stringify([x.folder, taskRef(x), this.machine ?? null])));
+    for (const part of mentions.split(t)) {
+      const m = part.task;
+      if (!m) continue;
+      const own = this.machine ?? null;
+      const route = m.route && this.reach?.spaces.filter(s => s.route === m.route);
+      const names = new Set((route || []).map(s => s.machine).filter(Boolean));
+      // Route is relative to the message's agent, not the currently selected
+      // space. A hop that cannot be identified in this window stays unresolved.
+      const machine = !m.route ? own : names.size === 1 ? [...names][0] : (!own && !m.route.includes(">") ? m.route : undefined);
+      const visible = machine === coreName() ? null : machine;
+      const folder = m.folder || (this.taskKey?.folder ?? (this.tasks ?? [])[0]?.folder);
+      const local = visible === own;
+      const candidates = local ? this.mentionableTasks().filter(x => taskRef(x).toLowerCase() === m.ref.toLowerCase() && x.folder === folder) : [];
+      const key = JSON.stringify([folder, m.ref, visible]);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      if (candidates.length === 1) found.push(candidates[0]);
+      else found.push({ ref: m.ref, title: "Open task", folder, machine: visible, mentionOnly: true,
+        unresolved: !folder || visible === undefined || (visible && !spaces().some(s => s.machine === visible)) });
+    }
     if (this.mentions.size > 1000) this.mentions.clear();
     this.mentions.set(t, found);
     return found;
@@ -2240,7 +2471,7 @@ export default class Chat extends View {
 
   // One tag line per task the message mentions, for the agent: what it is and where.
   taskTags(text) {
-    return this.mentioned(text).map((x) => taskTag(x, taskRef(x))).join("");
+    return this.mentioned(text).filter(x => !x.mentionOnly).map((x) => taskTag(x, taskRef(x))).join("");
   }
 
   // ---- task news (an Assistant's chat) --------------------------------------------------------
@@ -2278,7 +2509,7 @@ export default class Chat extends View {
   }
 
   taskSig() {
-    return (this.spaceTasks ?? []).map((x) => `${x.ref}:${x.status}:${x.why ?? ""}:${x.report?.text ?? ""}:${x.report?.left ?? ""}`).join("|");
+    return (this.spaceTasks ?? []).map((x) => `${x.ref}:${x.folder ?? ""}:${x.space ?? ""}:${x.feature ?? ""}:${x.status}:${x.why ?? ""}:${x.report?.text ?? ""}:${x.report?.left ?? ""}:${x.started ?? ""}:${x.ready_at ?? ""}:${x.done_at ?? ""}`).join("|");
   }
 
   // The lines: { inline: news item id → its row, extra: [{ at, row }] }. Herdr's news to the
@@ -2291,37 +2522,33 @@ export default class Chat extends View {
     if (!space) return { inline, extra };
     // A space's tasks make hundreds of lines: the last render's, unless what they're made of
     // changed (HERD-94: a render past Herdr's 50 ms is stopped).
-    const sig = [space, this.spaceTasks, items, items.length, items[items.length - 1]?.id, this.start,
+    const sig = [space, this.feature, this.spaceTasks, items, items.length, items[items.length - 1]?.id, this.start,
       (this.wasks ?? []).map((a) => a.ref).join(","), [...this.accepting].join(",")];
     if (this.newsMemo?.sig.every((v, i) => v === sig[i])) return this.newsMemo.out;
-    const tasks = new Map();
-    for (const x of this.spaceTasks ?? []) { yield; if ((x.space ?? x.queue?.space) === space && x.ref && !tasks.has(x.ref)) tasks.set(x.ref, x); }
-    let all = []; const said = new Set();
-    for (const it of items) { yield; if (it.kind === "news") { said.add(`${it.ref}:${it.event}`); all.push(it); } }
-    // Placed before what this chat has loaded: shown once it's scrolled back to (the top).
-    let first=0;
-    for(const x of items){yield;if(x.at){first=x.at;break;}}
-    for (const [ref, x] of tasks) for (const [event, at] of [["started", x.started], ["ready", x.ready_at], ["done", x.done_at]]) {
+    const scoped = [];
+    for (const x of this.spaceTasks ?? []) {
       yield;
-      if (!Number.isFinite(at) || said.has(`${ref}:${event}`) || (at < first && this.start !== 0)) continue;
-      all.push({ id: `tn:${ref}:${event}:${at}`, at, ref, event, text: "", made: true });
+      if ((x.space ?? x.queue?.space) !== space || !x.ref || (this.feature && x.feature !== this.feature)) continue;
+      scoped.push([x.ref, x]);
     }
-    all=yield* sortPlan(all,(a,b)=>a.at-b.at);
+    const { all, byKey: tasks, byRef } = yield* newsEventsPlan(items, scoped, { start: this.start });
     const last = new Map(), lastReady = new Map();
-    for (const e of all) { yield; last.set(e.ref, e); if (e.event === "ready") lastReady.set(e.ref, e); }
+    for (const e of all) { yield; last.set(e.taskKey, e); if (e.event === "ready") lastReady.set(e.taskKey, e); }
     this.needsAt = new Map();
-    for (const e of all) { yield; if ((e.event === "needs-you" || e.event === "failed") && Number.isFinite(e.at)) this.needsAt.set(e.ref, [...(this.needsAt.get(e.ref) ?? []), e.at]); }
+    for (const e of all) {
+      yield;
+      if (byRef.get(e.ref) && tasks.has(e.taskKey) && (e.event === "needs-you" || e.event === "failed") && recordedNewsAt(e.at) !== undefined)
+        this.needsAt.set(e.ref, [...(this.needsAt.get(e.ref) ?? []), e.at]);
+    }
     const order = [], ordered = new Set();
     for (const e of all) {
       yield;
-      const x = tasks.get(e.ref);
+      const key = e.taskKey, x = tasks.get(key);
       if (!ordered.has(e.ref)) { ordered.add(e.ref); order.push(e.ref); }
-      const asks = (this.wasks ?? []).some((a) => a.ref === e.ref);
-      // Needs you, still: its words in red, and its card open just under it.
-      const live = last.get(e.ref) === e && (e.event === "needs-you" || e.event === "failed") && (x?.status === "needs" || asks);
-      // Accept on the newest ready line while the task is still Ready.
-      const accept = lastReady.get(e.ref) === e && x?.status === "ready" && !asks;
-      const row = { kind: "tasknews", id: e.id, ref: e.ref, task: x ?? null, taskId: x?.id ?? null, folder: x?.folder ?? null, title: x?.title ?? "",
+      const asks = Boolean(x) && (this.wasks ?? []).some(a => a.ref === e.ref && (byRef.get(e.ref) || x.live?.some(w => w.address === a.terminal)));
+      const live = Boolean(x) && last.get(key) === e && (e.event === "needs-you" || e.event === "failed") && (x.status === "needs" || asks);
+      const accept = lastReady.get(key) === e && x?.status === "ready" && !asks;
+      const row = { kind: "tasknews", id: e.id, at: e.at, ref: e.ref, task: x ?? null, taskId: x?.id ?? null, folder: x?.folder ?? null, title: x?.title ?? "",
         ...newsWords(e, x), live, asks: live && asks, accept, busy: accept && this.accepting.has(e.ref) };
       if (e.made) extra.push({ at: e.at, row }); else inline.set(e.id, row);
     }
@@ -2332,22 +2559,25 @@ export default class Chat extends View {
 
   // A news line's words: core/chat-view.js newsWords(), as the web app's chat has them.
 
-  // A task chip: its worker's chat in the Tasks panel, else the task list there.
-  // k: the task itself, when known (ids repeat across folders).
+  // A chip carries its exact source record; legacy numeric chips resolve only
+  // within the originating list and only when unambiguous.
   openTask(id, k = null) {
-    const x = k ?? this.tasks?.find((t) => String(t.id) === String(id));
-    const live = x?.live ?? [];
-    const worker = (live.find((a) => a.role === "worker") ?? (live.some((a) => a.role) ? null : live[0]))?.address;
-    if (worker) { this.openThread({ terminal: worker, task: taskRef(x), title: x.title }); return; }
-    run("layout.select", { stack: "panel-body", child: "tasks" });
-    backToTasks();
-    run("layout.show", { id: "panel" });
+    const matches = (this.tasks ?? []).filter(t => String(t.id) === String(id));
+    const x = k ?? (matches.length === 1 ? matches[0] : null);
+    if (!x?.folder || x.unresolved) {
+      toast({ title: "Task did not open", body: "The exact task could not be identified. Open it from its task list.", level: "error" });
+      return;
+    }
+    const [slug, number] = String(x.key ?? "").split("#");
+    const machine = x.machine !== undefined ? x.machine : this.machine ?? null;
+    return openWorkerView({ task: taskRef(x), title: x.title, folder: x.folder, machine,
+      key: slug && number ? { machine, folder: x.folder, slug, id: Number(number) } : null,
+      space: x.space, feature: x.feature }, { mode: "chat" });
   }
 
-  // A worker's thread ({ terminal, task, title }): its chat inside the Tasks panel (drill in,
-  // panel.js), never a pane beside this chat.
+  // A worker's thread ({ terminal, task, title }) is resolved by its exact label.
   openThread(req) {
-    openTaskThread(req.terminal, req.task, req.title);
+    return openWorkerView(req, { mode: "chat" });
   }
 
   // A pane, wherever it is: its space and tab shown, then the pane focused.
@@ -2440,9 +2670,7 @@ export default class Chat extends View {
 
   // The column's left and right edges in the pane, for the action buttons under messages.
   edges() {
-    const outer = Math.min(this.width, this.column() + 36);
-    const left = (this.width - outer) / 2 + 18;
-    return { left, right: left + outer - 36 };
+    return columnEdges(this.width, this.column());
   }
 
   // A message's band, every part in order with its left edge in the pane: { what, x, w,
@@ -2492,6 +2720,7 @@ export default class Chat extends View {
       this.saveSoon(cx);
     }
     if (what === "rewind") this.rewind(row, cx);
+    if (what === "discard") this.discardTurn(row, cx);
     if (what === "fork") this.fork(cx);
     if (what === "feature") this.featureFrom(row, cx);
     if (what === "react") { this.keepIcons = row.of; this.openReactions(row, this.hitLeft); }
@@ -2582,6 +2811,52 @@ export default class Chat extends View {
     cx.write_to_clipboard(text);
     this.copied = id;
     cx.timer.after(1500, (cx) => { if (this.copied === id) { this.copied = null; cx.notify(); } });
+  }
+
+  // The provider owns the destructive confirmation. We identify only the
+  // exact latest prompt of a single-prompt Codex turn, show the scope, then
+  // open the existing terminal (no keypress, restart or transcript edit).
+  discardTurn(row, cx) {
+    const candidate = this.kind === "codex" && this.historyMode === "paginated" && discardableTurn(this.records, agent.sessionOf("codex", this.path));
+    if (!candidate || candidate.id !== row.of || candidate.token !== row.discard) {
+      toast({ title: "That turn changed", body: "Select the latest prompt again.", level: "info" }); return;
+    }
+    if (!candidate.closed || !["idle", "done"].includes(this.status())) {
+      toast({ title: "Stop the agent first", body: "Wait until the turn has stopped, then select Discard mistaken turn again.", level: "info" }); return;
+    }
+    const pane = this.pickKey();
+    if (!pane || !this.t?.foreground?.pid || this.queue.length || this.pending.length || this.asks.length || openCard(this.addr)) {
+      toast({ title: "Cannot prepare discard yet", body: "Wait for sends and questions to settle, and withdraw any queued messages.", level: "info" }); return;
+    }
+    openOverlay({ mod: "confirm-chat", kind: "dialog", width: 500, height: 355, props: {
+      title: DISCARD_TITLE, detail: discardDetail(row.text), verb: "Open Terminal", cancel: "Cancel",
+      discard: { pane, address: this.addr, pid: this.t.foreground.pid, path: this.path, id: row.of, token: candidate.token }
+    } });
+  }
+
+  openDiscard(req, cx) {
+    cx.spawn(async (cx) => {
+      try {
+        const same = () => this.addr === req.address && this.path === req.path && this.kind === "codex" &&
+          !this.queue.length && !this.pending.length && !this.asks.length && !openCard(this.addr);
+        const check = async () => {
+          if (!same()) throw new Error("The conversation changed. Select its latest prompt again.");
+          const r = await hc(["get", req.address, "--json"]);
+          const t = JSON.parse(r.stdout || "null");
+          if (r.code !== 0 || t?.state !== "live" || t.foreground?.pid !== req.pid ||
+              !["idle", "done"].includes(t.status?.state)) throw new Error("The original agent is not idle.");
+        };
+        await check();
+        const f = await exec("sh", ["-c", FIND, "chat", "codex", String(req.pid)], { on: this.machine });
+        if (f.code || f.stdout.trim() !== req.path) throw new Error("The active session changed. Select the latest prompt again.");
+        const result = await this.log(["page", req.path, "999999999999999", String(PAGE)]);
+        const parsed = records(result.stdout);
+        const latest = !result.code && parsed.head[3] === "paginated" && discardableTurn(parsed.records, agent.sessionOf("codex", req.path));
+        if (!latest?.closed || latest.id !== req.id || latest.token !== req.token) throw new Error("That is no longer the latest completed or interrupted turn.");
+        await check();
+        this.toTerminal();
+      } catch (e) { toast({ title: "Discard not started", body: plainError(e), level: "error" }); }
+    });
   }
 
   // The CLI's own rewind, on that message as nearly as it can: Claude Code's /rewind lists
@@ -2930,11 +3205,11 @@ export default class Chat extends View {
     const s = spaces().find((x) => x.active);
     const place = s ? (s.machine && !String(s.id).includes("/") ? `${s.machine}/${s.id}` : String(s.id)) : null;
     const tree = layout();
-    const panel = find(tree, "panel"), thread = shared("tasks.thread");
+    const panel = find(tree, "panel"), thread = activeTaskThread();
     const open = panel && !panel.hidden && find(tree, "panel-body")?.active === TASKS_STACK && find(tree, TASKS_STACK)?.active === THREAD && thread?.task;
-    const m = open && String(thread.terminal ?? "").includes("/") ? String(thread.terminal).split("/")[0] : null;
+    const m = open ? thread.key?.machine ?? null : null;
     const TAB = { [THREAD_CHAT]: "chat", [THREAD_TERM]: "terminal", [THREAD_PR]: "pr", [THREAD_BROWSER]: "browser" };
-    const w = JSON.stringify({ place, task: open ? (m ? `${m}:${thread.task}` : String(thread.task)) : null, tab: open ? TAB[find(tree, THREAD_BODY)?.active] ?? "chat" : null });
+    const w = JSON.stringify({ place, task: open ? (m ? `${m}:${thread.task}` : String(thread.task)) : null, taskFolder: open ? thread.key?.folder ?? null : null, taskMachine: open ? m : null, tab: open ? TAB[find(tree, THREAD_BODY)?.active] ?? "chat" : null });
     if (w === this.callWhereWas) return;
     this.callWhereWas = w;
     fs.writeFile(`${this.callDir}/where.json`, w).catch(() => {});
@@ -2951,7 +3226,7 @@ export default class Chat extends View {
       if (!nav) continue;
       // said back by the nav's name (voice.ts waits for it before the voice agent may say it's on screen)
       let ack;
-      try { ack = this.voiceNav(nav) ?? { ok: true }; } catch (e) { console.error(`voice nav: ${e?.message ?? e}`); ack = { ok: false, why: "it failed in the window" }; }
+      try { ack = await this.voiceNav(nav) ?? { ok: true }; if (ack.view) { const { view, ...result } = ack; ack = result; } } catch (e) { console.error(`voice nav: ${e?.message ?? e}`); ack = { ok: false, why: "it failed in the window" }; }
       // what the voice opened says why the window changed by itself (SHEP-105): a short quiet toast
       if (ack.ok && nav.kind !== "screen") toast({ title: "Opened by voice", body: voiceOpened(nav), level: "info", timeout: 3500 });
       await fs.mkdir(`${this.callDir}/navved`, { recursive: true }).catch(() => {});
@@ -2979,7 +3254,7 @@ export default class Chat extends View {
   }
 
   // What the voice agent asked to show, done in this window: { ok } once done, else { ok: false, why }.
-  voiceNav(nav) {
+  async voiceNav(nav) {
     const spaceOf = (place) => spaces().find((x) => String(x.id) === place || (x.machine && `${x.machine}/${x.id}` === place));
     const no = (why) => ({ ok: false, why });
     if (nav.kind === "screen") return (this.callScreen ??= new CallScreen(this)).act(nav);
@@ -2998,36 +3273,26 @@ export default class Chat extends View {
     if (nav.kind === "chat") {
       // the call's own chat: its pane; another chat: its space, or its task's chat in the Tasks panel
       if (nav.addr === this.addr) { const mine = this.myPane() ?? this.lastPane; if (!mine) return no("its pane isn't open"); this.revealPane(mine); return { ok: true }; }
-      if (/\/worker$/.test(nav.chat ?? "") && nav.addr) { openTaskThread(nav.addr, nav.chat.slice(0, -7).split(":").pop(), null); return { ok: true }; }
+      if (/\/worker$/.test(nav.chat ?? "")) return openWorkerView({ terminal: nav.addr, task: nav.ref ?? nav.chat.slice(0, -7).split(":").pop(), folder: nav.folder, machine: nav.machine }, { mode: "chat" });
       if (String(nav.chat ?? "").startsWith("p:")) { const sp = spaceOf(nav.chat.slice(2).replace(":", "/")); if (!sp) return no("this window doesn't have that space"); run("space.select", { id: sp.id }); return { ok: true }; }
       return no("that chat isn't running");
     }
     if (nav.kind === "task") {
-      if (nav.tab === "review" && nav.ref && nav.folder) {
-        openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640, props: { ref: nav.ref, folder: nav.folder, machine: nav.machine ?? null, title: nav.title } });
-        return { ok: true };
-      }
-      if (!nav.addr) {
-        // no agent running: the Tasks panel, searched for it
-        setShared("tasks.searchreq", { q: `${nav.ref ?? nav.task} ${nav.title ?? ""}`.trim(), at: Date.now() });
-        run("layout.select", { stack: "panel-body", child: TASKS_STACK }); backToTasks(); run("layout.show", { id: "panel" });
-        return { ok: true };
-      }
-      openTaskThread(nav.addr, nav.ref ?? String(nav.task).split(":").pop(), nav.title ?? null);
-      // no Files or Changes tab (SHEP-143): the service sends those as pr or chat
-      const child = { terminal: THREAD_TERM, pr: THREAD_PR, browser: THREAD_BROWSER }[nav.tab];
-      if (child) { if (nav.tab === "terminal") requestWorkerTerminal(nav.addr); run("layout.select", { stack: THREAD_BODY, child }); }
-      return { ok: true };
+      const want = { terminal: nav.addr, task: nav.ref ?? String(nav.task).split(":").pop(), folder: nav.folder, machine: nav.machine };
+      return openWorkerView(want, { mode: nav.tab === "review" ? "chat" : nav.tab ?? "chat",
+        ...(nav.tab === "review" ? { review: view => openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
+          props: { ref: view.task, folder: view.key.folder, machine: view.key.machine, title: view.title } }) } : {}) });
     }
     if (nav.kind === "tasks" || nav.kind === "needs") {
       run("layout.select", { stack: "panel-body", child: TASKS_STACK });
       backToTasks();
       run("layout.show", { id: "panel" });
       // the filter row's chip and the search field, as the Tasks list's own keys set them (mods/tasks)
-      const FILTER = { need: "needs", work: "working", ready: "ready", merging: "merging", queued: "queued", scheduled: "scheduled", todo: "todo", done: "done", automations: "automations" };
+      const FILTER = { need: "needs", work: "working", ready: "ready", deferred: "deferred", merging: "merging", queued: "queued", scheduled: "scheduled", todo: "todo", done: "done", automations: "automations" };
       const at = Date.now();
-      setShared("tasks.filterreq", { key: nav.kind === "needs" ? "needs" : FILTER[nav.filter] ?? "all", at });
-      if (nav.kind === "tasks" && nav.search) setShared("tasks.searchreq", { q: String(nav.search), at });
+      const filter = nav.kind === "needs" ? "needs" : FILTER[nav.filter] ?? "all";
+      if (nav.kind === "tasks" && nav.search) setShared("tasks.searchreq", { q: String(nav.search), filter, at });
+      else setShared("tasks.filterreq", { key: filter, at });
       return { ok: true };
     }
     if (nav.kind === "artifact") { openViewer({ id: nav.artifact, title: nav.title, version: nav.v, machine: nav.machine ?? null }); return { ok: true }; }
@@ -3224,7 +3489,7 @@ export default class Chat extends View {
         try { out = JSON.parse(r.stdout || "null"); } catch {}
         if (r.code !== 0 || !out?.terminal) throw new Error(out?.error || r.stderr?.trim().split("\n").pop() || "Its agent didn't start.");
         const addr = on && !String(out.terminal).includes("/") ? `${on}/${out.terminal}` : out.terminal;
-        setShared("tasks.thread", { ...(shared("tasks.thread") ?? {}), terminal: addr, log: null, note: null, at: Date.now() });
+        updateTaskThread(this.taskView, { terminal: addr, historical: false, log: null, session: null, note: null, at: Date.now() });
       } catch (e) {
         this.note = null;
         toast({ title: "The agent didn't restart", body: plainError(e), level: "error" });
@@ -3250,7 +3515,7 @@ export default class Chat extends View {
         try { out = JSON.parse(r.stdout || "null"); } catch {}
         if (r.code !== 0 || !out?.terminal) throw new Error(out?.error || r.stderr?.trim().split("\n").pop() || "Its agent didn't start.");
         const addr = k.machine && !String(out.terminal).includes("/") ? `${k.machine}/${out.terminal}` : out.terminal;
-        setShared("tasks.thread", { ...(shared("tasks.thread") ?? {}), terminal: addr, log: null, note: null, at: Date.now() });
+        updateTaskThread(this.taskView, { terminal: addr, historical: false, log: null, session: null, note: null, at: Date.now() });
       } catch (e) {
         toast({ title: "Couldn't resume the task", body: plainError(e), level: "error" });
       }
@@ -3323,7 +3588,9 @@ export default class Chat extends View {
       this.historyRevision??0,this.firstTask,this.taskRef,this.machine,this.t?.template,this.t?.cwd,this.t?.foreground?.cwd,
       this.t?.labels?.["herdr.task"],this.t?.labels?.["herdr.role"],this.t?.labels?.["herdr.space"],this.t?.labels?.["herdr.coordinator.space"],
       screenSig,machineSig,this.asks,
-      (this.wasks??[]).map(a=>`${a.id}:${a.secret?.kept??""}:${a.requestHash??""}:${JSON.stringify(a.approval)}`).join("|"),
+      JSON.stringify((this.wasks??[]).map(a=>[a.id,a.terminal,a.ref,a.secret?.kept,a.requestHash,a.approval,
+        a.words?.kind==="permission" ? permissionTaskKey(by.get(a.terminal)) : null])),
+      ...(this.wasks??[]).filter(a=>a.words?.kind==="permission"),
       (this.sasks??[]).map(a=>`${a.name}:${a.kept}`).join("|"),this.measureGen??0];
   }
 
@@ -3346,10 +3613,116 @@ export default class Chat extends View {
     return (...args)=>{if(this.historyCurrent(plan))return fn(...args);};
   }
 
+  // A permission may survive a source-only history rebuild (e.g. new log
+  // lines), but never a context invalidation, even if the values later return
+  // to their old values. Preparation retains its context array in that epoch.
+  permissionContextCurrent(plan) {
+    return this.phase === "ready" && this.historyVisible(plan) &&
+      plan.context === this.history.context && this.history.snapshot?.context === plan.context &&
+      equal(plan.context, this.historyContext());
+  }
+
+  permissionBindingCurrent(binding) {
+    if (!binding) return false;
+    const {ask, owner, id} = binding;
+    if (owner === this.cards) {
+      return ask.sourceAddress === this.addr && (ask.machine ?? null) === (this.machine ?? null)
+        && ask.sourceEpoch === this.readEpoch
+        && !this.replyingAsks?.has(id) && this.asks.includes(ask)
+        && matchesPermission(binding, ask, owner, this.addr, this.machine);
+    }
+    if (owner !== this.workerCards || this.answeredAsks?.has(id) || ask.answered ||
+        !this.wasks?.includes(ask) || this.shownAsks?.get(id) !== ask) return false;
+    const task = this.workerTasks().get(ask.terminal);
+    if (!task || task.ref !== ask.ref || binding.task !== permissionTaskKey(task)) return false;
+    const listed = (shared("inbox.asks") ?? []).find(a => a.id === id && a.terminal === ask.terminal);
+    return matchesPermission(binding, ask, owner, ask.terminal, ask.machine ?? this.machine)
+      && matchesInbox(binding, listed);
+  }
+
+  // Re-resolve a still-equivalent permission row in the current snapshot.
+  // Do not run a closure from a replaced snapshot. A fresh press can survive
+  // an ordinary log append, but a changed request, policy, route, layout or
+  // card state requires the replacement presentation.
+  currentPermissionRow(plan, row, contextCurrent = this.permissionContextCurrent(plan)) {
+    if (!row?.permission || !contextCurrent || !this.paneMeasured || !this.permissionBindingCurrent(row.permission)) return null;
+    const current = this.history.snapshot.index.get(row.id);
+    if (!current?.permission || current.ask !== row.ask || current.owner !== row.owner) return null;
+    if (current !== row && (!this.permissionBindingCurrent(current.permission) || current.s.kind !== row.s.kind ||
+        JSON.stringify(current.s.ctls?.map(c => [c.id,c.label,c.width,!!c.disabled,!!c.fn])) !==
+        JSON.stringify(row.s.ctls?.map(c => [c.id,c.label,c.width,!!c.disabled,!!c.fn])))) return null;
+    return current;
+  }
+
+  permissionPresentation(plan, row, contextCurrent) {
+    return row.permission && !this.currentPermissionRow(plan, row, contextCurrent)
+      ? {...row, s: unavailablePermissionStrip(row.s)} : row;
+  }
+
+  noteHistoryPress(plan, e, cx, paintedPermissions) {
+    this.permissionPress = null;
+    if (this.historyCurrent(plan)) this.bodyPress = unzoom(e.local_position?.y);
+    const width = unzoom(e.bounds?.width), x = unzoom(e.local_position?.x);
+    // A resize/zoom can land between the size callback and the input event.
+    // The list fills the pane horizontally; reconcile its actual bounds, but
+    // never use the press to activate an action from the old layout.
+    if (this.historyVisible(plan) && Number.isFinite(width) && width > 0 && Math.abs(width - this.width) > 1) {
+      this.width = width;
+      if (this.rawPaneSize) this.rawPaneSize = {...this.rawPaneSize, width: e.bounds.width};
+      cx?.notify(); return;
+    }
+    if (this.paneMeasured && this.permissionContextCurrent(plan) && Number.isFinite(width) && Number.isFinite(x) &&
+        Math.abs(width - this.width) <= 1 && x >= 0 && x < width) {
+      // A transition can finish between a disabled paint and the click.
+      // Capture the enabled rows of the *pressed* frame, not merely the
+      // request state at delivery time. Scrolling uses the same list key.
+      const enabled = new Set([...(paintedPermissions??[])].filter(([,live])=>live).map(([key])=>key));
+      this.permissionPress = {plan, width, x, column: this.column(), zoom: zoomOf(), position: e.position, enabled, fresh: true};
+    }
+  }
+
+  historyRowClick(plan, key, cx, sizes) {
+    const press = this.permissionPress; this.permissionPress = null;
+    const row = plan?.index.get(key);
+    if (!row?.permission) {
+      if (this.historyCurrent(plan)) this.clickRow(key, plan.rows, cx, sizes);
+      return;
+    }
+    // The native list names the row actually pressed, not a scroll estimate.
+    // Coordinates come from that same list's parent, not a previous pane click.
+    const pressed = press?.plan.index.get(key);
+    const current = this.currentPermissionRow(plan, row);
+    if (!press?.enabled.has(key) || this.pressMoved || press.zoom !== zoomOf() || press.column !== this.column() ||
+        Math.abs(press.width - this.width) > 1 || !current ||
+        this.currentPermissionRow(press.plan, pressed) !== current) {
+      cx.notify(); return;
+    }
+    const inner = permissionInner(columnEdges(press.width, press.column));
+    if (press.x < inner.left || press.x >= inner.right) return;
+    const control = permissionHit(current.s, press.x, inner);
+    if (control && !exactPayload(current.permission)) { cx.notify(); return; }
+    current.owner.pressed(current.ask, this.history.snapshot);
+    control?.fn(cx);
+    cx.notify();
+  }
+
+  historyKeyCurrent(plan, ask, owner, paintedPermissions) {
+    if (!this.historyCurrent(plan)) return false;
+    if (ask.words?.kind !== "permission") return true;
+    if (owner.keyedFrame?.owner !== plan.owner || owner.keyedFrame?.scope !== plan.scope) return false;
+    const row = plan?.index.get(`cs:card:${ask.id}:head`);
+    const current = this.currentPermissionRow(plan, row);
+    // If this frame painted the keyed card as updating, it is not a live
+    // keyboard target either. Off-screen current cards may retain focus.
+    if (paintedPermissions?.get(row?.blk) === false) return false;
+    return !!current && current.ask === ask && current.owner === owner && exactPayload(current.permission);
+  }
+
   clearHistory(closed=false) {
+    this.permissionPress=null;
     this.historyTask?.cancel();this.historyTask=null;
     this.history?.close();this.history=null;this.preparingHistory=null;
-    if(closed)this.historyClosed=true;
+    if(closed){this.historyClosed=true;this.findProjectionCache=null;this.findSnapshot=null;}
   }
 
   prepareHistory(t,cx) {
@@ -3386,8 +3759,10 @@ export default class Chat extends View {
   *historyPlan() {
     // A published Conversation is immutable. pull constructs its successor before
     // advancing offsets; streaming queues another pass and never restarts this one.
+    const q=this.findQuery();
+    if(q)this.findProjectionCache??={rows:new Map(),bytes:0};
     const host=Object.assign(Object.create(Object.getPrototypeOf(this)),this);
-    const st=this.status(),q=this.findQuery(),column=this.column();
+    const st=this.status(),column=this.column();
     host.status=()=>st;host.findQuery=()=>q;host.column=()=>column;
     host.pressScreen=this.pressScreen?.bind(this);host.toTerminal=this.toTerminal?.bind(this);
     host.pending=[];host.replied=[];host.rowRevisions=new Map();host.newsMemo=null;
@@ -3395,12 +3770,47 @@ export default class Chat extends View {
     for(const p of this.replied??[]){yield;host.replied.push({...p});}
     for(const [id,state] of this.rowRevisions??[]){yield;host.rowRevisions.set(id,{...state});}
     const plan=new PreparedHistory();plan.owner=this.history;plan.context=this.history.context;plan.scope=this.history.scope;
-    plan.generation=this.measureGen??0;this.preparingHistory=plan;
-    const rows=yield* host.rowPlan();
+    plan.generation=this.measureGen??0;plan.findQuery=q;this.preparingHistory=plan;
+    const base=yield* host.rowPlan();
+    let rows=base;
+    if(q){rows=[];
+    for(const row of base){
+      yield;
+      if(q&&row.kind==='agent'&&!row.clip&&row.text?.length>1100){
+        const f=host.findData(row,q);
+        if(f.projection&&f.hits.length&&!f.limited){
+          const chunks=markdownChunks(host.mentionsIn?.(row.text)??row.text,Math.max(320,Math.min(1100,Math.floor(host.width*1.4))),q);
+          if(chunks.length){
+            for(const [i,c] of chunks.entries()){
+              yield;
+              rows.push({...row,id:i?`${row.id}:find-md:${i}`:row.id,findRoot:row.id,text:c.source,findHtml:c.projection,
+                top0:i?false:row.top0,bot0:i<chunks.length-1?false:row.bot0,bar:i===chunks.length-1?row.bar:undefined});
+            }
+            continue;
+          }
+        }
+        row.find=f;
+      }
+      rows.push(row);
+    }}
     plan.rows=rows;plan.recent=new RecentIndex(rows.length);
     for(let i=0;i<rows.length;i++){
       yield;
-      const row=rows[i],key=host.key(row);
+      const row=rows[i];
+      if(q){
+        const f=host.findData(row,q,Math.max(0,FIND_LIMITS.matches-plan.findTotal));
+        row.find=f;plan.findLimited||=f.limited;
+        if(f.hits.length){
+          const match={id:row.id,index:i,n:f.hits.length,hits:f.hits,source:f.source};
+          if(row.findRoot){
+            let logical=plan.findLogical.get(row.findRoot);if(!logical){logical=[];plan.findLogical.set(row.findRoot,logical);}
+            const last=logical.at(-1);match.logicalId=row.findRoot;match.logicalOffset=last?last.logicalOffset+last.n:0;logical.push(match);
+          }
+          plan.findOffsets.set(row.id,plan.findTotal);plan.findById.set(row.id,match);
+          plan.found.push(match);plan.findTotal+=match.n;plan.findEnds.push(plan.findTotal);plan.lit.add(row.id);
+        }
+      }
+      const key=host.key(row);
       plan.keys.push(key);plan.index.set(row.id,row);plan.positions.set(row.id,i);
       const h=this.heights.get(key)??host.guess(row);
       plan.geometry.push(Number.isFinite(h)&&h>0?Math.min(h,40000):60);
@@ -3412,7 +3822,6 @@ export default class Chat extends View {
         if(row.peek)for(const path of row.peek.paths){yield;plan.paths.push(path);}
       }
       if(row.kind==="cardstrip"){plan.strips.push(row.s);if(row.first)plan.cards.push(i);}
-      if(q){const matches=host.findMatches([row]);if(matches.length){plan.found.push({...matches[0],index:i});plan.findTotal+=matches[0].n;plan.findEnds.push(plan.findTotal);plan.lit.add(row.id);}}
     }
     plan.hasArtifacts=false;
     for(const item of host.conv?.items??[]){yield;if(item.kind==="artifact")plan.hasArtifacts=true;}
@@ -3464,7 +3873,7 @@ export default class Chat extends View {
     const putCard=function*(c){for(const [j,s] of c.strips.entries()){
       yield;
       out.push({kind:"cardstrip",id:`cs:${c.id}:${s.key}`,s,blk:c.id,first:j===0,last:j===c.strips.length-1,
-        sig:strips.sig(s),owner:c.owner,ask:c.ask});
+        sig:strips.sig(s),owner:c.owner,ask:c.ask,permission:c.permission});
     }};
     const put=function*(e){yield;if(e.card)yield* putCard(e.card);else out.push({...e.row});};
     let ti = 0;
@@ -3486,6 +3895,7 @@ export default class Chat extends View {
     // The session's first message: the first user item (news read out of it comes before it, #589).
     let first = -1;
     for (let i = 0; i < items.length; i++) { yield; if (items[i].kind === "user") { first = i; break; } }
+    const discard = this.kind === "codex" && this.historyMode === "paginated" && !this.ended && discardableTurn(this.records, agent.sessionOf("codex", this.path));
     for (let i = 0; i < items.length; i++) {
       yield;
       let x = items[i];
@@ -3530,9 +3940,10 @@ export default class Chat extends View {
         const from = out.length;
         if (x.replyTo) out.push({ kind: "replyref", id: `rr:${x.id}`, to: x.replyTo, of: x.id, side: "user" });
         // Rewind goes to a prompt; a /command isn't one.
-        const ps = [...mermaidParts(x.text)];
-        if (ps.some(isMermaid)) {
-          yield* prepareDiagrams(ps,x.id,this.diagramSources??new Set(),this.history?.snapshot?.index);
+        const query=this.findQuery(),fences=query?[...fencedParts(x.text)]:[];
+        const ps = fences.some(p=>p.type==='code'&&!isMermaid(p)&&containsFind(p.code,query))?fences:[...mermaidParts(x.text)];
+        if (ps.some(p=>p.type==='code')) {
+          yield* prepareDiagrams(ps,x.id,this.diagramSources??new Set(),this.history?.snapshot?.index,this.findQuery());
           const fold=this.foldOf(x,ps);
           for (const [n,p] of ps.entries()) {
             yield;
@@ -3540,25 +3951,26 @@ export default class Chat extends View {
             const clip=fold&&!fold.open?fold.clips.get(n):undefined;
             if (p.type==='md') {
               if (!p.text.trim()) continue;
-              const chunks=clip?[p.text]:messageChunks(p.text);
+              const chunks=clip?[p.text]:messageChunks(p.text,4000,query?literalRanges(p.text,query).ranges:[]);
               for (const [j,text] of chunks.entries()) { yield; out.push({...x,id:n||j?`${x.id}:u${n}-${j}`:x.id,text,from:n||j?undefined:x.from,images:0,clip}); }
-            } else out.push(...codeRows(p,x.id,n,clip,'user'));
+            } else out.push(...codeRows(p,x.id,n,clip,'user',this.findQuery(),this.width));
           }
           if(fold)out.push({kind:'fold',id:`fold:${x.id}`,of:x.id,open:fold.open});
           if(x.images>(x.paths?.length??0))out.push({...x,id:`${x.id}:images`,text:'',from:undefined});
         } else {
           const fold=this.foldOf(x,[{type:'md',text:x.text??''}]);
           if(fold&&!fold.open)out.push({...x,clip:fold.clips.get(0)});
-          else for(const [n,text] of messageChunks(x.text).entries()){yield;out.push({...x,id:n?`${x.id}:u${n}`:x.id,text});}
+          else for(const [n,text] of messageChunks(x.text,4000,query?literalRanges(x.text,query).ranges:[]).entries()){yield;out.push({...x,id:n?`${x.id}:u${n}`:x.id,text});}
           if(fold)out.push({kind:'fold',id:`fold:${x.id}`,of:x.id,open:fold.open});
         }
         const chips = this.mentioned(x.text);
-        if (chips.length) out.push({ kind: "chips", id: `tc:${x.id}`, tasks: chips.map((t) => ({ id: t.id, ref: taskRef(t), title: t.title })) });
+        if (chips.length) out.push({ kind: "chips", id: `tc:${x.id}`, tasks: chips.map((t) => ({ ...t, ref: taskRef(t) })) });
         if (x.paths?.length) out.push({ kind: "imgs", id: `i:${x.id}`, paths: x.paths });
         // Its actions in a band row under it (the row above draws them too: band()).
         if (x.text) {
           const bar = { id: `b:${x.id}`, of: x.id, target: x.text, text: x.text, side: "user", at: x.at, pills: this.pills(x.id),
-            acts: bandActs("user", x.text, { from: x.from }) };
+            acts: bandActs("user", x.text, { from: x.from, discard: discard?.id === x.id && !(i === first && ft) }),
+            ...(discard?.id === x.id && !(i === first && ft) ? { discard: discard.token } : {}) };
           out[out.length - 1] = { ...out[out.length - 1], bar };
           out.push({ kind: "band", id: `ab:${x.id}`, bar });
         }
@@ -3570,7 +3982,7 @@ export default class Chat extends View {
         // pictures under its words as the person's are, each video a line that opens it (the window can't play one).
         const md = mediaIn(x.text, { cwd: this.t?.foreground?.cwd ?? this.t?.cwd ?? null, home: this.machine ? null : home() });
         const ps = md.text || !md.media.length ? parts(md.text || x.text) : [];
-        yield* prepareDiagrams(ps,x.id,this.diagramSources??new Set(),this.history?.snapshot?.index);
+        yield* prepareDiagrams(ps,x.id,this.diagramSources??new Set(),this.history?.snapshot?.index,this.findQuery());
         const first = out.length;
         // A long reply: its first lines (the part where they end cut off there), then Show more.
         const fold = ps.length ? this.foldOf(x, ps) : null;
@@ -3580,7 +3992,7 @@ export default class Chat extends View {
           yield;
           if (fold && !fold.open && n > fold.last) continue;
           if (p.type === "md") out.push({ kind: "agent", id: `${x.id}:${n}`, text: p.text, clip: clip(n) });
-          else out.push(...codeRows(p,x.id,n,clip(n),'agent'));
+          else out.push(...codeRows(p,x.id,n,clip(n),'agent',this.findQuery(),this.width));
         }
         if (fold) out.push({ kind: "fold", id: `fold:${x.id}`, of: x.id, open: fold.open });
         const pics = md.media.filter((m) => m.kind === "image").map((m) => m.path);
@@ -3637,11 +4049,11 @@ export default class Chat extends View {
   // clips: part → px its words show, last: the last part shown }. Its parts' heights are
   // estimated from their words.
   foldOf(x, ps) {
-    const q = this.findQuery().toLowerCase();
-    if (q && String(x.text).toLowerCase().includes(q)) return null;
+    const q = this.findQuery();
     const w = Math.max(240, Math.floor(Math.min(this.width, this.column()) * 0.8)) - 24;
-    const est = ps.map((p) => (p.type === "md" ? wrapLines(p.text, w) * LINE_H : p.preview ? 50 + Math.min(FLOW_VIEW_HEIGHT, p.drawing.height) : 34 + 16 + (p.error?44:0) + (p.display??p.code).split("\n").length * 19));
+    const est = ps.map((p) => (p.type === "md" ? wrapLines(p.text, w) * LINE_H : p.preview ? 52 + chartHeight(p.drawing,diagramAvailable(this.width,this.column(),x.kind)) : 34 + 16 + (p.error?44:0) + (p.display??p.code).split("\n").length * 19));
     if (est.reduce((a, b) => a + b, 0) <= FOLD_TALL * LINE_H) return null;
+    if(q&&(containsFind(x.text,q)||ps.some(p=>p.type==='md'&&markdownRanges(this.projectFind(p.text),q,1).hits.length||p.drawing&&diagramLabelTexts(p.drawing).some(label=>containsFind(label,q)))))return null;
     if (this.unfolded.has(x.id)) return { open: true, clips: new Map(), last: ps.length - 1 };
     const clips = new Map();
     let left = FOLD * LINE_H, last = ps.length - 1;
@@ -3746,14 +4158,14 @@ export default class Chat extends View {
   // What a row's height depends on: measured once per key and width.
   key(x) {
     this.rowRevisions ??= new Map();
-    const content=x.text??x.code??'', previous=this.rowRevisions.get(x.id);
+    const content=x.findHtml?.html??x.text??x.code??'', previous=this.rowRevisions.get(x.id);
     if(!previous||previous.content!==content)this.rowRevisions.set(x.id,{content,revision:(previous?.revision??-1)+1,contentRevision:(previous?.contentRevision??-1)+1});
     const revision=this.rowRevisions.get(x.id).revision;
     const q = this.findQuery();
-    const found = q && String(x.text ?? x.code ?? "").toLowerCase().includes(q.toLowerCase()) ? `|f:${q}` : "";
-    const open = (x.kind === "tools" || x.kind === "brief") && this.opened.has(x.id);
+    const found = q && x.find?.hits.length ? `|f:${q}` : "";
+    const open = (x.kind === "tools" || x.kind === "brief") && (this.opened.has(x.id)||x.kind==="brief"&&!!x.find?.hits.length);
     const shown = open && x.steps ? x.steps.filter((s) => this.results.get(s.id) != null).length : 0;
-    const key = `${x.id}|r${revision}|${x.kind}${x.closed ? `.${x.closed}` : ""}|${open ? `o${x.steps?.length ?? 1}.${shown}` : ""}|${x.text?.length ?? x.code?.length ?? 0}|${x.from ? 1 : 0}${x.failed ? 1 : 0}${x.late ? 1 : 0}${x.waiting ? 1 : 0}${x.images ? 1 : 0}${x.files?.length ?? 0}|${x.paths?.length ?? 0}${x.paths?.every((p) => this.views[p]) ? "v" : ""}|${(x.pills ?? []).map((p) => p.emoji + (p.you ? 1 : 0) + (p.agent ? 1 : 0)).join("")}|${x.bar ? "b" : ""}${x.kind === "artifact" ? `|a${x.version ?? ""}${x.line ? "l" : ""}${x.pending ? "p" : ""}${x.peek ? `k${x.peek.paths.filter((p) => this.views[p]).length}.${x.peek.text.length}` : ""}` : ""}${x.kind === "tasknews" ? `|${x.accept ? "a" : ""}` : ""}${x.kind === "cardstrip" ? `|cs${x.sig}${x.first ? "F" : ""}${x.last ? "L" : ""}` : ""}|${x.clip ? `c${x.clip}` : ""}${x.open ? "o" : ""}${x.kind === "day" ? x.text : ""}|${x.top0 ? "T" : ""}${x.bot0 ? "B" : ""}${x.h ?? ""}${found}${x.error?`|err:${x.error}`:""}`;
+    const key = `${x.id}|r${revision}|${x.kind}${x.closed ? `.${x.closed}` : ""}|${open ? `o${x.steps?.length ?? 1}.${shown}` : ""}|${x.text?.length ?? x.code?.length ?? 0}|${x.from ? 1 : 0}${x.failed ? 1 : 0}${x.late ? 1 : 0}${x.waiting ? 1 : 0}${x.images ? 1 : 0}${x.files?.length ?? 0}|${x.paths?.length ?? 0}${x.paths?.every((p) => this.views[p]) ? "v" : ""}|${(x.pills ?? []).map((p) => p.emoji + (p.you ? 1 : 0) + (p.agent ? 1 : 0)).join("")}|${x.bar ? "b" : ""}${x.kind === "artifact" ? `|a${x.version ?? ""}${x.line ? "l" : ""}${x.pending ? "p" : ""}${x.peek ? `k${x.peek.paths.filter((p) => this.views[p]).length}.${x.peek.text.length}` : ""}` : ""}${x.kind === "tasknews" ? `|${x.accept ? "a" : ""}:${x.at ?? 0}` : ""}${x.kind === "cardstrip" ? `|cs${x.sig}${x.first ? "F" : ""}${x.last ? "L" : ""}` : ""}|${x.clip ? `c${x.clip}` : ""}${x.open ? "o" : ""}${x.kind === "day" ? x.text : ""}|${x.top0 ? "T" : ""}${x.bot0 ? "B" : ""}${x.h ?? ""}${found}${x.error?`|err:${x.error}`:""}`;
     const state = this.rowRevisions.get(x.id);
     // The existing keys pass supplies a cheap change counter. Fresh rows/spaced
     // arrays and Conversation rebuilds alone must not restart deferred progress.
@@ -3774,23 +4186,25 @@ export default class Chat extends View {
     switch (x.kind) {
       case "end": return 10;
       case "top": case "loading": case "note": return 36;
-      case "brief": return this.opened.has(x.id) ? (x.who ? 46 + lines(x.text, w - 50) * 20 : 32 + lines(x.text, w) * 19) : 20;
+      case "brief": return (this.opened.has(x.id)||!!x.find?.hits.length) ? (x.who ? 46 + lines(x.text, w - 50) * 20 : 32 + lines(x.text, w) * 19) : 20;
       case "replyref": return 22;
       case "chips": return 30;
       case "imgs": return this.fitThumbs(x.paths).h + 8;
       case "video": return 24;
       case "codehead": return 34;
-      case "code": return 16 + (x.error?44:0) + (x.clip ?? String(x.display??x.code).split("\n").length * 19);
-      case "diagram": return 16 + chartHeight(x.drawing,diagramAvailable(this.width,this.column(),x.side));
+      case "code": return 16 + (x.error?44:0) + (x.clip ?? lines(x.display??x.code,w-24) * 19);
+      case "diagram": return 18 + (x.bot0?0:6) + chartHeight(x.drawing,diagramAvailable(this.width,this.column(),x.side));
       case "fold": case "queued": return 26;
       case "day": return 18;
       case "user": case "pending": return 30 + (x.clip??lines(x.text, w * 0.8 - 24) * 20) + (x.from ? 17 : 0) + ((x.images || x.files?.length) ? 20 : 0);
       case "agent": return 30 + (x.clip ?? lines(x.text, w * 0.8 - 24) * 21);
       case "tools": return this.opened.has(x.id) ? 26 + x.steps.length * 19 : 20;
       case "artifact": return x.pending || x.line ? 20 : 62 + (x.peek?.paths?.some((p) => this.views[p]) ? fitThumbs(x.peek.paths.filter((p) => this.views[p]).map((p) => this.views[p]), PEEK_W - 22).h + 8 : 0) + (x.peek?.text ? 8 + Math.ceil((x.peek.text.length * 7) / (PEEK_W - 22)) * 18 : 0);
-      case "tasknews": return x.accept ? 26 : 20;
+      case "tasknews": return 34;
       case "cardstrip": {
         const s = x.s, edge = (x.first ? 10 : s.gap ?? 8) + (x.last ? 10 : 0);
+        const fixed = permissionHeight(s);
+        if (fixed !== null) return edge + fixed + (x.first ? 1 : 0) + (x.last ? 1 : 0);
         const h = s.kind === "title" || s.kind === "text" ? 18 * lines(s.text, w)
           : s.kind === "detail" ? 12 + 16 * Math.min(s.clip ? 11 : Infinity, s.lines?.length ?? 1)
           : { head: 18, controls: 24, option: 32 + (s.desc ? 16 : 0), review: 31, input: 32 }[s.kind] ?? 24;
@@ -3825,7 +4239,7 @@ export default class Chat extends View {
   bar(bar, t, bottom, hover) {
     const done = this.copied === bar.id;
     const icon = (a) => div().size(ACT).flex().items_center().justify_center().rounded(5).cursor_pointer()
-      .accessibility_label(a === "feature" ? "Create feature from this reply" : a)
+      .accessibility_label(a === "feature" ? "Create feature from this reply" : a === "discard" ? "Discard mistaken turn…" : a)
       .text_color(a === "feature" ? t.accent : done && a === "copy" ? t.foreground : t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
       .child(svg(`mods/chat/${done && a === "copy" ? "check" : ICONS[a]}.svg`).size(14));
     const pill = (p) => h_flex().w(PILL).h(PILL_H).gap(4).items_center().justify_center().rounded(PILL_H / 2).border_1().cursor_pointer()
@@ -3954,7 +4368,7 @@ export default class Chat extends View {
         if(!dirty)continue;
         Object.assign(entry,{revision,contentRevision,kind:row.kind,clip:row.clip,open,unfold,who,presentation:work.presentation,ready:false,token:entry.token+1});
         if(textChanged){entry.scan=null;entry.linked=null;}
-        if(['user','pending','agent','brief','ask'].includes(row.kind)&&(row.kind!=='brief'||open))work.pending.add(entry);
+        if(['user','pending','agent','brief','ask'].includes(row.kind)&&(row.kind!=='brief'||open||!!row.find?.hits.length))work.pending.add(entry);
         else {work.pending.delete(entry);this.retireLinkedMarkdown(work,entry);}
       }else{
         const next=cursor.sweep.next();
@@ -3998,8 +4412,9 @@ export default class Chat extends View {
         continue;
       }
       if(entry.linked===null){
+        if((entry.row.findHtml?.html??entry.row.find?.projection?.html)?.includes("<a href="))entry.linked=true;
         entry.scan??=chatLinkScan(entry.row.text);
-        chars+=scanChatLink(entry.scan,4096-chars);entry.linked=entry.scan.result;
+        if(entry.linked===null){chars+=scanChatLink(entry.scan,4096-chars);entry.linked=entry.scan.result;}
       }
       if(entry.linked===null){work.pending.add(entry);continue;}
       if(!entry.linked){
@@ -4021,7 +4436,7 @@ export default class Chat extends View {
       const views=new Map(),previous=entry.views,created=new Map();
       for(const [id,p] of collected){
         const old=previous?.get(id);
-        const view=old&&old.epoch===work.epoch&&old.text===p.text&&old.key===p.key?old.view:cx.new(LinkedMarkdown,p);
+        const view=old&&old.epoch===work.epoch&&old.text===p.text&&old.format===p.format&&old.key===p.key?old.view:cx.new(LinkedMarkdown,p);
         if(view!==old?.view)created.set(id,{view});
         views.set(id,{...p,view,epoch:work.epoch,token});
       }
@@ -4042,17 +4457,31 @@ export default class Chat extends View {
     if(!paused||work.retired.size||work.discarded.size)this.scheduleLinkedMarkdown(cx);
   }
 
-  linkedMarkdownView(row,id,text) {
+  linkedMarkdownView(row,id,text,format="markdown") {
     const work=this.linkMarkdownWork,entry=work?.rows.get(row.id),kept=entry?.views?.get(id);
     return entry?.ready&&kept?.epoch===work.epoch&&kept.token===entry.token&&kept.id===id&&
-      kept.text===text&&kept.key===(this.pickKey()??this.areaKey())&&this.linkedMarkdownCurrent(work,entry)?kept.view:null;
+      kept.text===text&&kept.format===format&&kept.key===(this.pickKey()??this.areaKey())&&this.linkedMarkdownCurrent(work,entry)?kept.view:null;
   }
 
   rowBare(x, t, pre = "") {
+    const f=this.findFor(x);
+    const colors=this.findColors(t),active=f&&this.findActive(x,f);
+    const plainHtml=(text,hits)=>findSpans(text,hits).map(sp=>sp.match?`<mark color="${sp.match===active?colors.active:colors.match}">${escapeHtml(sp.text)}</mark>`:escapeHtml(sp.text)).join('');
+    const plainChild=(text,id)=>f&&!f.projection&&!f.source&&f.hits[0]?.text&&String(text).startsWith(f.hits[0].text)
+      ?TextView.html(`${pre}find-plain-${id}`,`<span>${plainHtml(String(text),f.hits)}</span>`).scrollable(false).selectable(true):text;
+    const sourceContext=()=>{
+      const hit=active??f.hits[0], context=findContext(hit.text,hit,32);
+      return div().mt(4).p(4).h(52).overflow_hidden().rounded(5).border_1().border_color(t.border).text_size(11.5).text_color(t.foreground)
+        .child(div().text_color(t.dim).child(f.source?"Source match":"Match in formatted text"))
+        .child(TextView.html(`${pre}source-match-${x.id}`,`<span>${escapeHtml(context.before)}<mark color="${hit===active?colors.active:colors.match}">${escapeHtml(context.match.slice(0,160))}</mark>${escapeHtml(context.after)}</span>`).scrollable(false).selectable(true));
+    };
     const markdown=(id,text)=>{
-      if(this.collectMarkdown){this.collectMarkdown.set(id,{id,text,key:this.pickKey()??this.areaKey()});return div();}
-      const kept=this.linkedMarkdownView(x,id,text);
-      return kept?div().flex_none().child(kept):TextView.markdown(id,text).scrollable(false).selectable(true).flex_none();
+      const html=f?.projection&&!f.projection.limited?markedHtml(f.projection,f.hits,this.findColors(t),this.findActive(x,f)):x.findHtml?.html??null;
+      const format=html?'html':'markdown', content=html??text;
+      if(this.collectMarkdown){this.collectMarkdown.set(id,{id,text:content,format,key:this.pickKey()??this.areaKey()});return div();}
+      const kept=this.linkedMarkdownView(x,id,content,format);
+      const view=kept?div().flex_none().child(kept):TextView[format](id,content).scrollable(false).selectable(true).flex_none();
+      return (f?.source||f?.contextOnly)&&!this.collectMarkdown?v_flex().child(view).child(sourceContext()):view;
     };
     // A readable column, centered when the pane is wide.
     // At a block's edge a row drops its outer room there: spaced() puts the gap between blocks.
@@ -4066,13 +4495,13 @@ export default class Chat extends View {
       // accent's own text color on the full accent was too faint on light accents).
       div().max_w(most).flex_none().px(12).py(8).rounded(12).bg(t.accent + "33").border_1().border_color(t.accent + "4d")
         .text_color(t.foreground).when(faded, (el) => el.opacity(0.55))
-        .child(x.clip?this.clipped(t.accent+"33",x.clip,markdown(`${pre}chat-md-${x.id}`,this.findMark(typed(this.mentionsIn(shownLines(text,x.clip,most-24))))||" ").flex_none())
-          :markdown(`${pre}chat-md-${x.id}`, this.findMark(typed(this.mentionsIn(text))) || " ").flex_none()));
+        .child(x.clip?this.clipped(t.accent+"33",x.clip,markdown(`${pre}chat-md-${x.id}`,typed(this.mentionsIn(shownLines(text,x.clip,most-24)))||" ").flex_none())
+          :markdown(`${pre}chat-md-${x.id}`, typed(this.mentionsIn(text)) || " ").flex_none()));
     const theirs = (text) => h_flex().w_full().justify_start().child(
       div().max_w(most).flex_none().px(12).py(8).rounded(12).bg(t.raised).text_color(t.foreground)
         // Folded: only the lines that show (shownLines()), as their own view
-        .child(x.clip ? this.clipped(t.raised, x.clip, markdown(`${pre}chat-md-fold-${x.id}`, this.findMark(this.mentionsIn(shownLines(text, x.clip, most - 24))) || " ").flex_none())
-          : markdown(`${pre}chat-md-${x.id}`, this.findMark(this.mentionsIn(text)) || " ").flex_none()));
+        .child(x.clip ? this.clipped(t.raised, x.clip, markdown(`${pre}chat-md-fold-${x.id}`, this.mentionsIn(shownLines(text, x.clip, most - 24)) || " ").flex_none())
+          : markdown(`${pre}chat-md-${x.id}`, this.mentionsIn(text) || " ").flex_none()));
     const fileLine = (label) => h_flex().gap(5).items_center().text_size(12).text_color(t.dim)
       .child(svg("mods/chat/paperclip.svg").size(12).flex_none()).child(div().truncate().child(label));
     switch (x.kind) {
@@ -4111,7 +4540,7 @@ export default class Chat extends View {
           .child(div().flex_none().font_medium().text_color(t.foreground).child(k.ref ?? `#${k.id}`))
           .child(div().min_w(0).truncate().text_color(t.muted).child(k.title)))), 18, 3);
       case "brief": {
-        const open = this.opened.has(x.id);
+        const open = this.opened.has(x.id)||!!f;
         // Agent to agent, as a group chat (SHEP-12, SHEP-27): a message another agent sent ("Assistant on Mac mini ·
         // Home") or this one sent another ("Assistant → SHEP-4"). One quiet row like a news line: a speech bubble in the
         // accent, who (→ whom) a step stronger, its first words, its time; open, the sender's initial in place of the
@@ -4143,10 +4572,14 @@ export default class Chat extends View {
         return col(h_flex().w_full().py(QUIET_PY).gap(6).items_center().text_size(12.5).text_color(t.muted).rounded(8).cursor_pointer()
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           .child(svg(x.pics ? "mods/chat/paperclip.svg" : "mods/chat/play.svg").size(12).flex_none())
-          .child(div().min_w(0).truncate().child(x.pics ? x.text : videoLine(x.text))), 18, 2);
+          .child(div().min_w(0).truncate().child(plainChild(x.pics ? x.text : videoLine(x.text),x.id))), 18, 2);
       case "imgs":
-        return col(h_flex().w_full().gap(THUMB_GAP).items_start().when(!x.left, (el) => el.justify_end()).when(Boolean(x.left), (el) => el.justify_start()).when(Boolean(x.faded), (el) => el.opacity(0.55))
-          .children(this.fitThumbs(x.paths).boxes.map((b) => this.shot(t, b).cursor_pointer())), 18, 4);
+        return col(v_flex().w_full().gap(3)
+          .child(h_flex().w_full().gap(THUMB_GAP).items_start().when(!x.left, (el) => el.justify_end()).when(Boolean(x.left), (el) => el.justify_start()).when(Boolean(x.faded), (el) => el.opacity(0.55))
+            .children(this.fitThumbs(x.paths).boxes.map((b) => this.shot(t, b).cursor_pointer())))
+          .when(!!f?.imageNames,el=>el.children(x.paths.flatMap((path,part)=>{
+            const hits=f.hits.filter(h=>h.part===part);return hits.length?[TextView.html(`${pre}find-file-${x.id}-${part}`,`<span>${plainHtml(String(path).split('/').pop(),hits)}</span>`).scrollable(false).selectable(true)]:[];
+          }))),18,4);
       case "agent":
         return pad(theirs(x.text));
       case "codehead": {
@@ -4156,7 +4589,7 @@ export default class Chat extends View {
           .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.dim).child(x.lang || "code"));
         if(x.diagram) bar.child(div().w(DIAGRAM_SOURCE_W).h(22).flex_none().flex().items_center().justify_center()
           .rounded(6).cursor_pointer().text_size(12).text_color(t.muted).hover(st=>st.bg(t.hover).text_color(t.foreground))
-          .child(x.source?FLOW_WORDS.preview:FLOW_WORDS.source));
+          .child(x.findSource?"Search source":x.source?FLOW_WORDS.preview:FLOW_WORDS.source));
         bar.child(h_flex().when(x.diagram,el=>el.w(DIAGRAM_COPY_W).justify_center()).h(22).px(6).gap(5).items_center().rounded(6).cursor_pointer().text_size(12).text_color(done ? t.foreground : t.dim)
             .hover((st) => st.bg(t.hover).text_color(t.foreground))
             .child(svg(`mods/chat/${done ? "check" : "copy"}.svg`).size(12).flex_none()).child(done ? "Copied" : "Copy"));
@@ -4164,13 +4597,24 @@ export default class Chat extends View {
       }
       case "diagram": {
         const view=div().w_full().px(12).py(8).rounded_b(8).bg(t.surface).border_1().border_color(x.side==='user'?t.accent+'4d':t.border)
-          .child(nativeFlowchart(x.drawing,diagramAvailable(this.width,this.column(),x.side),t,`${pre}flow-${x.id}`,pre.startsWith('m')||!!this.collectMarkdown));
+           .child(nativeFlowchart(x.drawing,diagramAvailable(this.width,this.column(),x.side),t,`${pre}flow-${x.id}`,pre.startsWith('m')||!!this.collectMarkdown))
+          .when(!!f?.labels,el=>el.child(v_flex().pt(4).gap(3).text_size(12).text_color(t.foreground)
+            .child(div().text_size(11).text_color(t.dim).child("Matching diagram labels"))
+            .children(diagramLabelTexts(x.drawing).flatMap((label,part)=>{const hits=f.hits.filter(h=>h.part===part);return hits.length?[TextView.html(`${pre}label-${x.id}-${part}`,`<span>${plainHtml(label,hits)}</span>`).scrollable(false).selectable(true)]:[];}))));
         return col(x.side==='user'?h_flex().w_full().justify_end().child(div().w_full().max_w(most).child(view)):view,18,0).pb(x.bot0?0:6);
       }
       case "code": {
         // folded, only the lines that show and one under the fade (as shownLines())
         const all = (x.display??x.code).split("\n");
-        const lines = v_flex().w_full().flex_none().children((x.clip ? all.slice(0, Math.ceil(x.clip / 19) + 1) : all).map((l) => div().min_h(19).child(l || " ")));
+        if(x.findChunk&&all.at(-1)==="")all.pop();
+        let offset=0;
+        const colors=this.findColors(t),active=f&&this.findActive(x,f);
+        const lines = v_flex().w_full().flex_none().children((x.clip ? all.slice(0, Math.ceil(x.clip / 19) + 1) : all).map(l=>{
+          const start=offset;offset+=l.length+1;
+          if(!f||!l)return div().min_h(19).child(l||" ");
+          const spans=findSpans(l,f.hits,start);
+          return h_flex().flex_wrap().min_h(19).children(spans.map(sp=>div().when(!!sp.match,el=>el.text_bg(sp.match===active?colors.active:colors.match)).child(sp.text)));
+        }));
         const view=div().w_full().px(12).py(8).rounded_b(8).bg(t.surface).border_1().border_color(x.side==='user'?t.accent+'4d':t.border).overflow_hidden()
           .when(Boolean(x.error),el=>el.child(div().pb(8).text_size(12).text_color(t.muted).child(x.error)))
           .child(div().w_full().font_family(settings().font_family ?? "JetBrains Mono").text_size(12.5).text_color(t.foreground)
@@ -4196,17 +4640,17 @@ export default class Chat extends View {
       case "cardstrip":
         // One strip of a card waiting on the person (strips.js): its presses come through
         // clickRow(), by where they were.
-        return col(strips.strip(t, x.s, x.first, x.last, pre), 18, 0);
+        return col(strips.strip(t, x.s, x.first, x.last, pre), COLUMN_PAD, 0);
       case "pilot":
         // An Autopilot wake: why it woke and, once it shows, how it went; quiet, as a closed ask.
         return col(h_flex().w_full().py(QUIET_PY).gap(6).items_center().text_size(12).text_color(t.dim)
           .child(svg("mods/chat/rocket.svg").size(12).flex_none())
-          .child(div().min_w(0).truncate().child(x.text)), 18, 0);
+          .child(div().min_w(0).truncate().child(plainChild(x.text,x.id))), 18, 0);
       case "askend":
         // A closed ask: what it asked and how it went, quiet (the card itself is gone).
         return col(h_flex().w_full().py(QUIET_PY).gap(6).items_center().text_size(12).text_color(t.dim)
           .child(svg("mods/chat/check.svg").size(12).flex_none())
-          .child(div().min_w(0).truncate().child(x.text)), 18, 0);
+          .child(div().min_w(0).truncate().child(plainChild(x.text,x.id))), 18, 0);
       case "artifact": {
         const icon = (n) => svg("mods/artifacts/artifacts.svg").size(n).flex_none();
         // A "Published" line opens its artifact (clickRow): the pointer and a hover say so.
@@ -4219,7 +4663,7 @@ export default class Chat extends View {
         const head = h_flex().w_full().gap(10).items_center()
           .child(div().size(32).flex_none().flex().items_center().justify_center().rounded(8).bg(t.raised).text_color(t.muted).child(icon(16)))
           .child(v_flex().flex_1().min_w(0).gap(1)
-            .child(div().font_medium().text_color(t.foreground).truncate().child(x.title))
+            .child(div().font_medium().text_color(t.foreground).truncate().child(plainChild(x.title,x.id)))
             .child(div().text_size(12).text_color(t.dim).child(artifactLine(x.version))))
           .child(h_flex().h(28).px(10).flex_none().items_center().rounded(7).border_1().border_color(t.input).bg(t.background)
             .text_size(12.5).font_medium().text_color(t.foreground).child("Open"));
@@ -4240,15 +4684,18 @@ export default class Chat extends View {
         const dot = (c) => div().size(8).flex_none().rounded(4).bg(c);
         const mark = x.mark === "ready" ? tick(green()) : x.mark === "done" ? tick(t.dim)
           : dot(x.mark === "started" ? amber() : x.mark === "needs" ? (x.live ? red() : t.dim) : t.dim);
+        // The timestamp has its own line; the task's words keep their width.
+        // Review stays at the right edge, outside the details, with the same list hit target.
         return col(h_flex().w_full().px(6).py(QUIET_PY).gap(6).items_center().rounded(RADIUS.card).cursor_pointer()
           .text_size(TEXT.label).text_color(t.dim).hover((s) => s.bg(t.hover))
           .child(h_flex().w(14).h(14).flex_none().items_center().justify_center().child(mark))
-          .child(div().flex_none().font_medium().text_color(t.muted).child(x.ref))
-          .child(div().flex_none().text_color(x.live ? red() : t.muted).child(x.what))
-          .when(Boolean(x.text), (el) => el.child(div().flex_none().child("·")).child(div().flex_1().min_w(0).truncate().child(x.text)))
-          .when(!x.text, (el) => el.child(div().flex_1()))
-          // The Tasks panel's own Accept (ui.js: primary, 20 in a row's line); its press comes
-          // through clickRow().
+          .child(v_flex().flex_1().min_w(0).gap(0)
+            .child(h_flex().w_full().gap(6).items_center()
+              .child(div().flex_none().font_medium().text_color(t.muted).child(x.ref))
+              .child(div().flex_none().text_color(x.live ? red() : t.muted).child(x.what))
+              .when(Boolean(x.text), (el) => el.child(div().flex_none().child("·")).child(div().flex_1().min_w(0).truncate().child(plainChild(x.text,x.id))))
+              .when(!x.text, (el) => el.child(div().flex_1())))
+            .child(div().w_full().text_size(11).text_color(t.dim).child(newsDateTime(x.at).label)))
           .when(Boolean(x.accept), (el) => el.child(this.acceptButton(x.busy)
             .when(!x.busy, (el) => el.cursor_pointer().hover((s) => s.opacity(0.88))))), 12, 0);
       }
@@ -4259,7 +4706,7 @@ export default class Chat extends View {
             .child(x.closed === "answered" ? WORDS.askedAnswered : x.closed ? WORDS.askedClosed : WORDS.asked))
           .child(div().text_color(x.closed ? t.muted : t.foreground).child(markdown(`${pre}chat-md-${x.id}`, x.text))));
       case "error":
-        return pad(div().w_full().text_size(12.5).text_color(t.blocked).child(x.text));
+        return pad(div().w_full().text_size(12.5).text_color(t.blocked).child(f?TextView.html(`${pre}error-${x.id}`,`<span>${plainHtml(x.text,f.hits)}</span>`).scrollable(false).selectable(true):x.text));
       case "tools": {
         const open = this.opened.has(x.id);
         return col(v_flex().w_full().px(6).py(QUIET_PY).rounded(7).cursor_pointer()
@@ -4299,12 +4746,19 @@ export default class Chat extends View {
     } else if (row.kind === "codehead") {
       const off=this.edges().right-4-(this.press?.x??-1);
       if(row.diagram&&off>=DIAGRAM_COPY_W&&off<=DIAGRAM_COPY_W+DIAGRAM_SOURCE_W){
+        if(row.findSource)return;
         this.historyRevision=(this.historyRevision??0)+1;
         const sources=this.diagramSources??=new Set();
         if(sources.has(key))sources.delete(key);
         else { sources.add(key); if(sources.size>96)sources.delete(sources.values().next().value); }
         this.pinned=false;
       }else this.copy(row.code,row.id,cx);
+    }
+    else if (row.kind === "diagram") {
+      // The preview and its Expand action are one list-routed target, not a
+      // nested scrolling/focus surface. Ignore the blank beside a user card.
+      const right=this.edges().right, left=right-diagramCardWidth(this.width,this.column(),row.side);
+      if(!this.pressMoved&&this.press?.x>=left&&this.press.x<=right)this.openDiagram(row);
     }
     else if (row.kind === "queued" && this.kind === "claude" && !this.steering) this.sendQueuedNow(cx);
     else if (row.kind === "pending" && row.failed) { const p = this.pending.find((x) => x.id === row.id); if (p?.msg) this.retry(p, cx); }
@@ -4316,17 +4770,19 @@ export default class Chat extends View {
       const off = (this.width + inner) / 2 - 6 - (this.press?.x ?? -1);
       if (row.accept && off >= -2 && off <= (this.cardW.get("accept") ?? ACCEPT) + 2) this.acceptTask(row, cx);
       // Needs you with its card open just under it: the card takes the keys.
-      else if (row.asks) { const a = (this.wasks ?? []).find((w) => w.ref === row.ref && !w.secret); if (a) this.workerCards.pressed(a); }
-      else this.openTask(row.taskId, row.task);
+      else if (row.asks) { const a = (this.wasks ?? []).find((w) => w.ref === row.ref && !w.secret && row.task?.live?.some(a => a.address === w.terminal)); if (a) this.workerCards.pressed(a,this.history?.snapshot); }
+      else if (row.task) this.openTask(row.taskId, row.task);
+      else toast({ title: "Task did not open", body: "This older news line cannot identify the exact task. Open it from the task list.", level: "error" });
     }
     else if (row.kind === "cardstrip") {
+      if (row.permission) return; // Permission rows require a fresh frame-bound press.
       // Which of the strip's controls the press was on (rows take no handlers: strips.js hit()).
       const c = strips.hit(row.s, this.press?.x, strips.innerOf(this.edges()), this.cardW);
       if (row.ask) row.owner?.pressed(row.ask);
       if (c?.kind === "input") (c.state ?? null)?.focus();
       else c?.fn?.(cx);
     }
-    else if (row.kind === "brief") { this.historyRevision=(this.historyRevision??0)+1; if (this.opened.has(key)) this.opened.delete(key); else this.opened.add(key); }
+    else if (row.kind === "brief") { if(this.findFor(row))return; this.historyRevision=(this.historyRevision??0)+1; if (this.opened.has(key)) this.opened.delete(key); else this.opened.add(key); }
     else if (row.kind === "fold") {
       // Only on its words (as rowBare() draws them: the column's edge, the bubble's padding in).
       const off = (this.press?.x ?? -1) - this.edges().left - 12;
@@ -4341,7 +4797,7 @@ export default class Chat extends View {
       const off = this.edges().right - (this.press?.x ?? -1);
       const j = Math.floor(off / (TASK + TASK_GAP));
       const k = row.tasks[row.tasks.length - 1 - j];
-      if (off >= 0 && off % (TASK + TASK_GAP) <= TASK && k) this.openTask(k.id);
+      if (off >= 0 && off % (TASK + TASK_GAP) <= TASK && k) this.openTask(k.id, k);
     }
     else if (row.kind === "imgs") {
       // Thumbnails, right-aligned (the person's) or left (the agent's): which one the press was on (rows take no
@@ -4645,8 +5101,9 @@ export default class Chat extends View {
         .child(ghost(`queued-now-${m.id}`, WORDS.sendNow,(cx) => this.sendQueued(m, cx)))
         .child(ghost(`queued-edit-${m.id}`, "Edit", (cx) => this.editQueued(m, cx)))
         .child(div().id(`queued-x-${m.id}`).size(22).flex_none().flex().items_center().justify_center().rounded(6).cursor_pointer().text_color(t.dim)
+          .accessibility_label("Withdraw unsent message")
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
-          .on_click((_e, cx) => { cx.stop_propagation(); this.queue = this.queue.filter((x) => x !== m); this.saveSoon(cx); cx.notify(); })
+          .on_click((_e, cx) => { cx.stop_propagation(); if (this.takeQueued(m)) this.saveSoon(cx); cx.notify(); })
           .child(svg("mods/chat/x.svg").size(12)))));
   }
 
@@ -4741,14 +5198,28 @@ export default class Chat extends View {
 
   // The pane's size as the window reports it, kept at zoom 1 (the column's width, the rows' wrap).
   paneSize(size) {
+    this.paneMeasured = Number.isFinite(size.width) && size.width > 0;
+    this.rawPaneSize = {width: size.width, height: size.height};
+    this.paneZoom = zoomOf();
     const w = unzoom(size.width);
     if (Math.abs(w - this.width) > 1) this.width = w;
     this.height = unzoom(size.height);
   }
 
+  syncPaneZoom() {
+    // The physical pane can keep its size when zoom changes, with no size
+    // event. Normalize the last reported bounds before laying out controls.
+    if (this.rawPaneSize && this.paneZoom !== zoomOf()) this.paneSize(this.rawPaneSize);
+  }
+
   // A press on the chat: where in the pane at zoom 1 (x, y: what the hit tests compare with the layout), and as the
   // window said it (rx, ry: with pressWin, where the pane sits in the window, for what opens over it).
   notePress(e) {
+    // The body's press bubbles here too. A press elsewhere must not leave an
+    // earlier list coordinate armed for a later item callback.
+    const p = this.permissionPress;
+    if (p?.fresh && p.position && p.position.x === e.position?.x && p.position.y === e.position?.y) p.fresh = false;
+    else this.permissionPress = null;
     const x = e.local_position?.x, y = e.local_position?.y;
     this.press = { x: unzoom(x), y: unzoom(y), rx: x, ry: y, at: Date.now() };
   }
@@ -4823,6 +5294,26 @@ export default class Chat extends View {
       }
       cx.notify();
     }));
+  }
+
+  findDiagram(rows,matches=this.findMatches(rows)) {
+    const match=this.findRow(matches),row=match&&rows[match.index];
+    return row?.result?.drawing?row:null;
+  }
+
+  expandFindDiagram(rows) {
+    if(this.history?.snapshot&&(!this.historyCurrent(this.history.snapshot)||this.history.snapshot.rows!==rows))return;
+    const row=this.findDiagram(rows);
+    if(row)this.openDiagram(row);
+  }
+
+  openDiagram(row) {
+    const drawing=row.drawing??row.result?.drawing;
+    if(!drawing)return;
+    // The modal owns its input and camera; the conversation/list remains where
+    // it is. Pass prepared plain geometry, not a second parsing/layout job.
+    openOverlay({mod:"chat-flowchart",kind:"dialog",modal:true,frame:"none",width:0.92,height:0.9,
+      props:{drawing,code:row.code}});
   }
 
   // The viewer (mods/chat-image) on these images, from the i-th.
@@ -5185,19 +5676,36 @@ export default class Chat extends View {
     // Never over a text selection (GitHub #916, SHEP-192): a drag over the messages selects them, and the box taking the
     // keyboard then made Ctrl+C copy nothing. The timers check again when they fire: a drag can start after they're set.
     const dialog = dialogHolds(shared(KEY_HOLDER));
+    // A click in a card intentionally gives its keyboard sink the keys. A
+    // delayed composer refocus (including on the first focus of the pane)
+    // must not steal Escape from a still-open permission card.
+    const cardFocused = () => [this.cards, this.workerCards, this.codexCards].some(c => {
+      const ask = c?.keyed;
+      if (ask?.words?.kind !== "permission" || !c.focus?.is_focused?.()) return false;
+      if (c.keyedFrame && (c.keyedFrame.owner !== this.history || c.keyedFrame.scope !== this.history?.scope ||
+          !equal(c.keyedFrame.scope,this.historyIdentity()))) return false;
+      return c === this.cards ? this.asks?.includes(ask) && !this.replyingAsks?.has(ask.id)
+        : c === this.workerCards && this.wasks?.includes(ask) && !this.answeredAsks?.has(ask.id);
+    });
+    if(this.finding){
+      if(paneFocused&&!dialog&&!this.pressMoved&&!this.wasFocused)cx.timer.after(0,()=>{
+        if(this.finding&&!this.historyClosed&&!this.pressMoved&&!cardFocused()&&!dialogHolds(shared(KEY_HOLDER)))this.findBox.focus();
+      });
+      return;
+    }
     if (paneFocused && showsBox && !dialog && !this.pressMoved && (!this.wasFocused || !this.hadBox)) {
-      cx.timer.after(0, () => { if (!this.pressMoved && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
-      cx.timer.after(600, () => { if (!this.pressMoved && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
+      cx.timer.after(0, () => { if (!this.historyClosed && !this.finding && !this.pressMoved && !cardFocused() && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
+      cx.timer.after(600, () => { if (!this.historyClosed && !this.finding && !this.pressMoved && !cardFocused() && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
     }
     // The pane focused again (a command, a click on its header) can leave the box without the
     // keyboard: give it back, unless the person just pressed something inside the chat.
     // Not while the keyboard is somewhere else in the window that isn't a pane (#633): a task's chat, the list or its
     // search in the Tasks panel (shared "keyboard.holder", keyHolder()); Herdr still counts this pane as focused then.
-    else if (paneFocused && showsBox && !this.call && !this.pressMoved && this.focused === false && Date.now() - (this.press?.at ?? 0) > 1500
+    else if (paneFocused && showsBox && !this.call && !this.pressMoved && !cardFocused() && this.focused === false && Date.now() - (this.press?.at ?? 0) > 1500
       && !keysElsewhere(liveHolder(shared(KEY_HOLDER)), this.areaKey())
       && Date.now() - (this.refocusAt ?? 0) > 1000) {
       this.refocusAt = Date.now();
-      cx.timer.after(0, () => this.box.focus());
+      cx.timer.after(0, () => { if (!this.historyClosed && !this.finding && !this.pressMoved && !cardFocused() && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
     }
   }
 
@@ -5266,6 +5774,11 @@ export default class Chat extends View {
     if (rr && pk && rr.pane === pk && rr.at !== this.restartReqAt && Date.now() - rr.at < 5000) {
       this.restartReqAt = rr.at;
       cx.timer.after(0, (cx) => { this.applyPick(rr.pick, cx); cx.notify(); });
+    }
+    const dr = shared("chat.discardreq");
+    if (dr && pk && dr.pane === pk && dr.at !== this.discardReqAt && Date.now() - dr.at < 10000) {
+      this.discardReqAt = dr.at;
+      cx.timer.after(0, (cx) => this.openDiscard(dr, cx));
     }
     // The header's Terminal on a chat with no agent yet (pane-chat): start it, then show its
     // terminal. Shared "chat.startreq" = { pane, at }.
@@ -5348,8 +5861,9 @@ export default class Chat extends View {
     const root = v_flex().id("chat").size_full().bg(t.background).text_color(t.foreground).text_size(13)
       .on_size_change((size, cx) => {
         const before = `${this.width}|${this.height}`;
+        const measured = this.paneMeasured;
         this.paneSize(size);
-        if (before === `${this.width}|${this.height}`) return;
+        if (measured && before === `${this.width}|${this.height}`) return;
         if (this.pinned) this.stick = true;
         this.noteArea(null);
         cx.notify();
@@ -5390,8 +5904,11 @@ export default class Chat extends View {
     if (this.phase === "unsupported") return root.child(this.notice(t, this.resumeMissing ? "Couldn’t resume this conversation" : WORDS.unsupported,
       this.resumeMissing ? "Codex couldn’t find the saved session in its original account. Open Terminal to inspect the error." : WORDS.unsupportedBody, [open]));
     if (this.phase === "none") return root.child(this.notice(t, WORDS.notFound, WORDS.notFoundBody, [open]));
+    if (this.phase === "history-unavailable") return root.child(this.notice(t, "Retained conversation unavailable",
+      "Codex’s saved history segments could not be verified. Open Terminal to see the conversation from Codex itself.", [open]));
     if ((this.phase === "finding" && !starting) || this.phase === "ended") return root.child(this.notice(t, this.swapping ? WORDS.restarting : WORDS.opening, null));
 
+    this.syncPaneZoom();
     this.sizeBox();
     // An Assistant's chat: its tasks' workers' asks, before the rows (their live rows say so).
     this.wasks = this.workerAsks(cx);
@@ -5412,6 +5929,7 @@ export default class Chat extends View {
     if(!prepared)return root.when(this.finding,el=>el.child(this.findBar(t,[])))
       .child(this.notice(t, WORDS.opening, this.error??null)).child(this.composer(t,st));
     const {rows,keys,sizes,index:rowIndex}=prepared;
+    const paintedPermissions = new Map();
     const event=fn=>this.historyEvent(prepared,fn);
     // Scrolling/hover remain available while replacement rows are prepared.
     // Actions and measurements still require the exact current presentation.
@@ -5431,10 +5949,11 @@ export default class Chat extends View {
       if (!this.artsTick) { this.artsTick = true; cx.timer.after(3500, (cx) => { this.artsTick = false; this.historySourceRevision=(this.historySourceRevision??0)+1; cx.notify(); }); }
     }
     // Find: the current match's row comes into view once per step.
-    const found = this.finding ? prepared.found : [];
+    this.syncFind(prepared);
+    const found = this.finding&&prepared.findQuery===this.findQuery() ? prepared.found : [];
     const current = found.length ? this.findRow(found) : null;
-    if (this.findJump && current) { this.findJump = false; this.pinned = false; this.scroll.scroll_to_item(current.index, "center"); }
-    const lit = prepared.lit;
+    if (this.findJump && current) { this.findJump = false; this.pinned = false; this.reanchor=false; this.scroll.scroll_to_item(current.index, "center"); }
+    const lit = found.length?prepared.lit:new Set();
     this.needViews(this.files.filter(f=>f.image).map(f=>f.path),cx);
     if(this.mediaSnapshot!==prepared){
       this.mediaSnapshot=prepared;
@@ -5466,7 +5985,7 @@ export default class Chat extends View {
           if (was && Math.abs(was - h) > 0.5 && this.pinned) { this.stick = true; cx.notify(); }
         }))
         // How far down the list a press was, for the action bands (rows take no handlers).
-        .on_mouse_down("left", event((e) => { this.bodyPress = unzoom(e.local_position?.y); }))
+        .on_mouse_down("left", (e,cx) => this.noteHistoryPress(prepared,e,cx,paintedPermissions))
         // Hover repaint follows message boundaries; moving within a long reply does not remeasure it.
         .on_mouse_move(viewport((e, cx) => {
           const row=rows[prepared.geometry.at((this.scrollTop??0)+unzoom(e.local_position?.y??0))];
@@ -5475,6 +5994,7 @@ export default class Chat extends View {
         }))
         .on_hover((hovered, cx) => { if (!hovered) { this.hoverBand = null; cx.notify(); } })
         .on_scroll_wheel(viewport((e, cx) => {
+          this.permissionPress = null;
           const y = e.delta?.y ?? 0;
           // Where the list is scrolled to, as near as known (the list doesn't say): wheel moves it.
           const movement = viewportScroll(this.scrollTop, y, prepared.total, Math.max(0, (this.listH ?? 0) - 8));
@@ -5488,6 +6008,7 @@ export default class Chat extends View {
           // A deferred frame owes the host one element per requested row even
           // after a newer snapshot commits. Painting is not an approval action.
           if(!this.historyVisible(prepared))return [];
+          const permissionCurrent = this.permissionContextCurrent(prepared);
           if(this.historyCurrent(prepared)){
             this.range = range;
             if (rows.length && !(range.end > range.start)) this.blank = true;
@@ -5497,29 +6018,36 @@ export default class Chat extends View {
           }
           return rows.slice(range.start, range.end).map((x, j) => {
             const flash = this.flash && (x.id === this.flash.id || String(x.id).startsWith(`${this.flash.id}:`));
+            const presented = this.permissionPresentation(prepared,x,permissionCurrent);
+            if (x.permission) {
+              // Row eligibility is for a mouse press; the most recent paint
+              // of any strip in the same card is for its keyboard sink.
+              paintedPermissions.set(x.id,presented===x);
+              paintedPermissions.set(x.blk,presented===x);
+            }
             return div().relative().w_full().h(sizes[range.start + j]).when(!x.bar || x.kind === "band", (el) => el.overflow_hidden())
               // Find: rows with matches tinted, the current one more.
               .when(lit.has(x.id), (el) => el.child(div().absolute().inset_0().rounded(10).bg(t.accent + (current?.id === x.id ? "38" : "14"))))
               // Ids carry the width's generation, as the measurer's do: a reply's words keep the
               // width they were first laid out at, so after a resize (a restart's first narrow
               // frames) they'd stay narrow and tall, spilling under the next row.
-              .child(this.row(x, t, `v${prepared.generation}-${prepared.revisions?.get(x.id)?.revision??0}-`))
+              .child(this.row(presented, t, `v${prepared.generation}-${prepared.revisions?.get(x.id)?.revision??0}-`))
               .when(Boolean(flash), (el) => el.child(div().id(`flash-${x.id}`).absolute().inset_0().rounded(10).bg(t.accent + "26")
                 .opacity(this.flash.on ? 1 : 0).transition("opacity", { duration: 1100, easing: "ease-out" })));
           });
         })
           .track_scroll(this.scroll).size_full()
           .on_item_secondary_click(event((key,e,cx)=>{const row=rowIndex.get(key);this.clipboardMenu("reply",e,cx,this.clipboardText(row));}))
-          .on_item_click(event((key, cx) => this.clickRow(key, rows, cx, sizes))))
+          .on_item_click((key,cx) => this.historyRowClick(prepared,key,cx,sizes)))
         .child(Scrollbar.vertical("chat-rows").absolute().inset_0())
         .child(this.measurer(rows, keys, t))
         // Cards' controls measured (strips.js hit()), and where question cards' keys come in.
         .child(strips.measure(t, prepared.strips, this.cardW, (cx) => cx.notify(), unzoom)
           .child(div().id("mw-accept").flex_none().on_size_change((size, cx) => { const w = unzoom(size.width); if (this.cardW.get("accept") !== w) { this.cardW.set("accept", w); cx.notify(); } })
             .child(this.acceptButton(false))))
-        .child(this.cards.sink("own",()=>this.historyCurrent(prepared)))
-        .child(this.workerCards.sink("worker",()=>this.historyCurrent(prepared)))
-        .child(this.codexCards.sink("codex",()=>this.historyCurrent(prepared)))
+        .child(this.cards.sink("own",ask=>this.historyKeyCurrent(prepared,ask,this.cards,paintedPermissions)))
+        .child(this.workerCards.sink("worker",ask=>this.historyKeyCurrent(prepared,ask,this.workerCards,paintedPermissions)))
+        .child(this.codexCards.sink("codex",ask=>this.historyKeyCurrent(prepared,ask,this.codexCards,paintedPermissions)))
         .when(!this.pinned, (el) => {
           // Scrolled up: a card waiting below what's shown is pointed to; else the newest.
           const below = prepared.cards.filter(i=>i >= (this.range?.end??rows.length));

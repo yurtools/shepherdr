@@ -6,7 +6,7 @@ const constants=source.match(/const UNREAD_APPROVAL = [^\n]+\nconst approvalTitl
 function method(name:string){const at=source.indexOf(`  ${name}(`),a=at<0?source.indexOf(`  async ${name}(`):at;if(a<0)throw Error('Missing method '+name);return source.slice(a,source.indexOf('\n  }',a)+4);}
 function local(text:string|null,previous:any[]=[]){
  const ended:any[]=[];let alerts=0;
- const C=new Function('exec','readTextFile','words','permissionStatus',`${constants}; return class {${method('readAsks')}}`)(async()=>({stdout:'t1.123.456.json\n'}),async(path:string)=>path.endsWith('.json')&&path.includes('/req/')?text:null,()=>({kind:'permission',title:'Real command'}),permissionStatus);
+ const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`${constants}; return class {${method('readAsks')}}`)(async()=>({stdout:'t1.123.456.json\n'}),async(path:string)=>path.endsWith('.json')&&path.includes('/req/')?text:null,()=>({kind:'permission',title:'Real command'}),permissionStatus,requestHash);
  const v:any=new C();v.addr='t1';v.askDir='/synthetic';v.asks=previous;v.cards={keep(){}};v.askEnded=(...a:any[])=>ended.push(a);v.askAlert=()=>alerts++;
  return {v,ended,get alerts(){return alerts}};
 }
@@ -18,13 +18,23 @@ test('a genuinely malformed approval uses agent-neutral wording',async()=>{
 });
 test('closing a request during its Advice read cannot leave a live native card',async()=>{
  const req={tool_name:'Bash',tool_input:{command:'git status'}},id='t1.123.456';let closed=false;
- const C=new Function('exec','readTextFile','words','permissionStatus',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:id+'.json\n'}),async(path:string)=>{
+ const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:id+'.json\n'}),async(path:string)=>{
   if(path.endsWith('.advice')){closed=true;return null;}
   if(path.includes('/ans/'))return closed?'{}':null;
   if(path.endsWith('.json'))return JSON.stringify(req);
   return null;
- },()=>({kind:'permission',title:'Run: git status'}),permissionStatus);
+ },()=>({kind:'permission',title:'Run: git status'}),permissionStatus,requestHash);
  const v:any=new C();Object.assign(v,{addr:'t1',askDir:'/fixture',asks:[],cards:{keep(){}},askEnded(){},askAlert(){}});
+ await v.readAsks({notify(){}});expect(v.asks).toEqual([]);
+});
+test('a late local permission read cannot publish into a replaced conversation on the same terminal',async()=>{
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},id='t1.123.456';
+ let v:any;
+ const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:id+'.json\n'}),async(path:string)=>{
+  if(path.endsWith('.advice')){v.readEpoch++;return null;}
+  return path.includes('/req/')&&path.endsWith('.json')?JSON.stringify(req):null;
+ },()=>({kind:'permission',title:'Synthetic file'}),permissionStatus,requestHash);
+ v=new C();Object.assign(v,{addr:'t1',readEpoch:1,askDir:'/fixture',asks:[],cards:{keep(){}},askAlert(){},askEnded(){}});
  await v.readAsks({notify(){}});expect(v.asks).toEqual([]);
 });
 test('a readable approval retains its actual command title',async()=>{
@@ -45,7 +55,7 @@ test('old persisted fallback titles become neutral without dropping approval out
 test('a visible native card refreshes status without re-alerting while the Assistant reviews',async()=>{
  const req={tool_name:'Bash',tool_input:{command:'git status'}},id='t1.123.456';
  let metadata:any={version:1,request_hash:requestHash(req),state:'checking'},exists=true,answered=false,alerts=0,changes=0;
- const C=new Function('exec','readTextFile','words','permissionStatus',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:exists?id+'.json\n':''}),async(path:string)=>path.includes('/ans/')?(answered?'{}':null):path.endsWith('.status')?JSON.stringify(metadata):exists?JSON.stringify(req):null,()=>({kind:'permission',title:'Run: git status'}),permissionStatus);
+ const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:exists?id+'.json\n':''}),async(path:string)=>path.includes('/ans/')?(answered?'{}':null):path.endsWith('.status')?JSON.stringify(metadata):exists?JSON.stringify(req):null,()=>({kind:'permission',title:'Run: git status'}),permissionStatus,requestHash);
  const v:any=new C();v.addr='t1';v.askDir='/fixture';v.asks=[];v.cards={keep(){}};v.askEnded=()=>{};v.askAlert=()=>alerts++;
  const cx={notify(){changes++}};
  await v.readAsks(cx);expect(v.asks[0].approval.state).toBe('checking');expect(alerts).toBe(0);

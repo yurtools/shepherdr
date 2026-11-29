@@ -293,6 +293,14 @@ export interface TaskAgent {
   note: string
 }
 
+export interface TaskUsage {
+  state: 'current' | 'stale' | 'unavailable'
+  at: number | null
+  cpu_pct: number | null
+  rss_bytes: number | null
+  coverage?: 'scope+tree' | 'tree'
+}
+
 export interface Task {
   ref?: string
   feature?: string
@@ -308,6 +316,8 @@ export interface Task {
   place: string
   /** second line in lists */
   sub?: string
+  /** Host-sampled task-owned process usage, only while Working. */
+  usage?: TaskUsage
   /** Working: the minutes left under its row's dot, in the window's words ("6m", "<1m", "2h"), once its agent gave them;
    *  Scheduled: the time until it starts ("6h", "2d") */
   left?: string
@@ -361,7 +371,7 @@ export interface Task {
   pinned?: number
   /** the shared browser (the browser plugin), for a task not merged: whether it works on its machine, and if not why */
   browser?: { ready: boolean; hint?: string }
-  /** what its row says it is in (3.0's Tasks): the space working in its list's folder, else the list's name */
+  /** its recorded owning space's name, else the source list's name */
   listName?: string
 }
 
@@ -560,6 +570,9 @@ export interface Message {
   updated?: number
   /** plain text (yours) or markdown (the agent's) */
   text?: string
+  /** Provider turn + item identity for the exact latest Codex prompt, not a
+   * display-row offset. The server revalidates before opening rewind. */
+  discard?: string
   /** "Answered “Rerun CI on main?”" */
   answered?: string
   /** answered on the question's copy in a space's chat: a link there */
@@ -595,7 +608,8 @@ export interface Message {
    *  to: whom, on a message this chat's own agent sent another (from is then itself: "Assistant" → "SHEP-4") */
   brief?: { label: string; bare?: boolean; from?: string; to?: string }
   /** 3.0's task news line in an Assistant's chat (core/chat-view.js newsWords): its mark, what happened, the rest;
-   *  live: still needs you (red); accept: the newest ready line of a task still Ready */
+   *  live: still needs you (red); accept: the newest ready line of a task still Ready.
+   *  Message.at is this event's recorded timestamp, absent when it wasn't recorded. */
   news?: { task: string; ref: string; mark: 'started' | 'needs' | 'ready' | 'done' | 'other'; what: string; text: string; live?: boolean; accept?: boolean }
   /** the agent's own question as the log has it (3.0's "Asked you" box): open, answered, or closed without one */
   asked?: 'open' | 'answered' | 'dismissed'
@@ -860,6 +874,9 @@ export interface Chat {
    *  as the chat scrolls up ("Loading earlier…") */
   top?: boolean
   earlier?: boolean
+  historyLimited?: boolean
+  /** Opaque identity of the current retained log, not its path. */
+  historyKey?: string
   /** 3.0's working line over the box: what it does now (empty: "Working"); waits: only waiting (a clock, no spinner) */
   doing?: string
   waits?: boolean
@@ -869,7 +886,7 @@ export interface Chat {
   /** a note at the conversation's end (a lost session being started again) */
   note?: string
   /** 3.0's notice instead of the conversation: opening it, not a chat agent, its log not found, its agent ended */
-  notice?: 'opening' | 'unsupported' | 'none' | 'ended' | 'gone'
+  notice?: 'opening' | 'unsupported' | 'none' | 'ended' | 'gone' | 'history-unavailable'
   /** the turn that runs now: how far it got and its step on now, drawn as one quiet line at the end of the chat */
   live?: TurnActivity
   /** what it started in the background that still runs: subagents, shells, headless agents */

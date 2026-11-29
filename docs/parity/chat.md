@@ -13,7 +13,8 @@ Window: `mods/chat/main.js` (W), `mods/chat/cards.js`, `mods/chat-models/main.js
 
 Shared: `core/chat-view.js` holds the chat's fixed words (`WORDS`), a message's time (`clock`), the band's actions
 (`bandActs`), who sent a message (`senderName`), a brief's label (`briefLabel`), a task's news line (`newsWords`,
-`newsTimeline`), which artifact a publish made (`resolveArtifacts`), image sizes (`fitThumbs`) and day lines
+`newsEventsPlan`, `newsTimeline`, `newsDateTime`), which artifact a publish made (`resolveArtifacts`), image sizes
+(`fitThumbs`) and day lines
 (`dayLabel`). The window's chat reads them (W imports `./core/chat-view.js`, `mods/chat/days.js` re-exports), the web
 reads them (R, A, F, fold.tsx, days.ts) and the service builds the chat's rows with them (D). `core/chat-view.test.js`
 checks the rules and that no word of `WORDS` is typed out again in W or `web/plugins/chat/*`. A tools row's summary is
@@ -51,7 +52,7 @@ State: ✓ matches, ◇ web-only form (why), ✗ still differs (why).
 | Started from a slot with your words | W:2428 the template part a "New session" row, your words a bubble | D `firstTask()` reads the same data/chat-first/<slot>.txt: "New session" row, then your words | ✓ |
 | Tools row | W:2793 "› Read a file, ran a command" (core summary), opens to each step's line and the first lines it printed | A:316 TurnLine + A:332 ToolSteps (D `activity.summary`, `api/activity` → `results()`) | ✓ (showed raw "Description: command" rows) |
 | Quiet lines sit tight | W spaced(): tools, briefs, news, artifact lines one block, 16px between blocks | C:1084 quiet runs grouped, `gap-4` between blocks | ✓ |
-| Task news line | W:2764 mark (green tick ready, grey tick done, amber started, red needs while live), REF, what, "·", words; Review (opens the Accept card) at the right while Ready | R:138 NewsRow (D `news`, core `newsWords`/`newsTimeline` incl. start/ready/done from the task's record) | ✓ (was a bordered 2.1 card with raw text) |
+| Task news line | W mark (green tick ready, grey tick done, amber started, red needs while live), REF, what, "·", words; full local date/time and UTC offset below; Review at the right while Ready | R NewsRow (D `news`, core `newsEventsPlan`/`newsWords`/`newsDateTime`); space and owning Feature chats | ✓; logged news uses its log time, record-only start/ready/done use the recorded transition, and missing dates are labelled rather than guessed |
 | Accept on a Ready line | W:2838 opens the Accept card | R:138 → `openAccept` | ✓ |
 | Artifact card / line | W:2748 latest: card "Artifact · v3" + Open, then its first pictures and lines (core/recipe.js `preview`; `cover` first); earlier: "Published X v2" | plugins/artifacts ArtifactCard → PreviewCard (D emits `artifact` via core `resolveArtifacts`; the same `preview`), Show more opens it in place, Show less folds it | ◇ the window's card opens its artifact over the chat pane (no in-place expand) and previews only this machine's artifacts |
 | Artifact publishing | W:2807 "Publishing an artifact…" | R:164 PublishingRow (D `publishing`) | ✓ |
@@ -68,7 +69,7 @@ State: ✓ matches, ◇ web-only form (why), ✗ still differs (why).
 | Notice buttons Close / Close chat / Back to tasks | W close the chat pane | none | ◇ the web has no chat pane to close: the sidebar or Back leaves it |
 | "No agent to show" | W a chat pane tied to no agent | none | ◇ every web chat is an agent's or a space's Assistant chat |
 | Scrolled up | W:3688 pill "Latest", or "1 question below" with a red dot that goes to the card | C:2510 the same pill and words (`questionsBelow`), unread count kept | ✓ |
-| Find matches lit | W tinted rows | F CSS highlights on the words | ◇ the browser's text highlight |
+| Find matches lit | W parsed text marks, source spans, active readout | F CSS range highlights on the words | See [Find limits and native navigation](../chat-find.md) |
 
 ## Message actions (the band under a message)
 
@@ -159,12 +160,15 @@ State: ✓ matches, ◇ web-only form (why), ✗ still differs (why).
 
 ## Find (Ctrl+F)
 
+The occurrence-based search, earlier-page bounds and native/web rendering
+boundaries are described in [Find in Chat](../chat-find.md).
+
 | Element | Window | Web | State |
 |---|---|---|---|
-| Box | W:1578 magnifier, "Find in chat" | F:42 WORDS.find | ✓ |
-| Count | W "2 of 7", "No matches" | F "2 of 7", WORDS.noMatches | ✓ |
+| Box | W magnifier, "Find in chat" | F WORDS.find; Chat header button for touch | ✓ |
+| Count | W occurrence "2 of 7", "No matches", partial/loaded status | F same occurrence counter and partial status | ✓ |
 | Search earlier | W "Search earlier" ("Loading…") while pages are left | F:108 same (action `earlier`) | ✓ (was missing) |
-| Up, down, close; Enter, Shift+Enter, Esc | W | F | ✓ |
+| Up, down, close; Enter, Shift+Enter, F3, Shift+F3, Esc | W | F | ✓ |
 
 ## Dictation and calls
 

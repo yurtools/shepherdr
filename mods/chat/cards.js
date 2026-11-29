@@ -132,12 +132,25 @@ export class AskCards {
     for (const b of q?.boxes ?? []) b?.release();
     this.states.delete(ask.id);
     this.open.delete(ask.id);
-    if (this.keyed?.id === ask.id) this.keyed = null;
+    if (this.keyed?.id === ask.id) this.keyed = this.keyedFrame = null;
   }
 
   // Drops the state of asks no longer there.
   keep(ids) {
     for (const id of [...this.states.keys(), ...this.open]) if (!ids.includes(id)) this.drop({ id });
+    if (this.keyed && !ids.includes(this.keyed.id)) this.keyed = this.keyedFrame = null;
+  }
+
+  // The own-request reader replaces its objects on a status refresh. Keep
+  // the same keyboard handle on that exact permission; never carry a keyed
+  // card over to another payload, machine, or conversation generation.
+  refreshPermissionFocus(asks) {
+    const old = this.keyed;
+    if (old?.words?.kind !== "permission") return;
+    this.keyed = asks.find(a => a.words.kind === "permission" && a.id === old.id && old.requestHash &&
+      a.requestHash === old.requestHash && a.sourceAddress === old.sourceAddress &&
+      a.sourceEpoch === old.sourceEpoch && a.machine === old.machine) ?? null;
+    if (!this.keyed) this.keyedFrame = null;
   }
 
   // Words written in the chat's box instead of on the card. One question left to answer takes
@@ -168,15 +181,16 @@ export class AskCards {
 
   // A press on one of this ask's strips: its card takes the keys (Esc; a questions card's arrows,
   // Tab, digits too).
-  pressed(ask) {
+  pressed(ask, plan = null) {
     this.keyed = ask;
+    this.keyedFrame = plan ? {owner: plan.owner, scope: plan.scope} : null;
     this.focus.focus();
   }
 
   // Where the keys come in: out of sight, outside the list (rows take no handlers).
   sink(name, current = () => true) {
     return div().id(`ask-keys-${name}`).absolute().size(0).track_focus(this.focus)
-      .on_key_down((e, cx) => { if (current() && this.keyed) this.key(this.keyed, e, cx); });
+      .on_key_down((e, cx) => { if (this.keyed && current(this.keyed)) this.key(this.keyed, e, cx); });
   }
 
   key(ask, e, cx) {

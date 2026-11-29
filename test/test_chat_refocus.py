@@ -27,8 +27,13 @@ const focusCalls = [], findCalls = [];
 const timers = [];
 const self = Object.assign({ box: { focus: () => focusCalls.push(1) }, findBox:{focus:()=>findCalls.push(1)}, wasFocused: false, hadBox: false,
   focused: false, call: null, press: null, refocusAt: 0, areaKey: () => "pane" }, input.self);
+const ask = { id: "synthetic", words: {kind: "permission"} };
+let cardFocused = Boolean(input.self.cardFocused);
+self.cards = {keyed: ask, focus: {is_focused: () => cardFocused}};
+self.asks = input.self.cardRemoved ? [] : [ask];
 const cx = { timer: { after: (ms, fn) => timers.push([ms, fn]) } };
 obj.refocus.call(self, input.paneFocused, input.showsBox, cx);
+if (input.self.focusCardAfterScheduling) cardFocused = true;
 for (const [, fn] of timers) fn();
 console.log(JSON.stringify({ focus: focusCalls.length, find: findCalls.length }));
 """
@@ -75,6 +80,14 @@ class RefocusKeepsSelection(unittest.TestCase):
         self.assertEqual(run(state, field="find"), 0)
         self.assertEqual(run({**state, "wasFocused": False}, field="find"), 1)
         self.assertEqual(run({**state, "wasFocused": False}), 0)
+
+    def test_delayed_first_focus_timers_leave_permission_card_keyboard_alone(self):
+        self.assertEqual(run({"focusCardAfterScheduling": True}), 0)
+
+    def test_periodic_composer_refocus_respects_the_live_permission_sink(self):
+        state = {"wasFocused": True, "hadBox": True, "focused": False, "cardFocused": True}
+        self.assertEqual(run(state), 0)
+        self.assertEqual(run({**state, "cardRemoved": True}), 1)
 
 
 class ChatTracksDrags(unittest.TestCase):

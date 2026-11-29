@@ -68,6 +68,11 @@ Assistant or Space Assistant. A yellow warning sign marks a decision for you;
 checking and review have quiet clock and Assistant icons. The text stays visible.
 The card briefly explains manual mode, an unmatched rule, an Assistant asking
 you, or unavailable/expired review when known. You can still take over manually.
+In native Chat, the permission controls keep their own hit areas and can wrap
+onto additional rows in a narrow pane. While the displayed card is being
+replaced, the controls are dimmed and its header shows **Updating controls…**.
+Wait for the current card rather than clicking a previous request. This is
+only the native presentation; the request and the approval rules are unchanged.
 Older machines without status metadata say **Approval status unavailable**.
 Native Codex handoffs close with **Sent to Codex Auto-review · final result not
 reported**; they do not claim Codex allowed or denied the action.

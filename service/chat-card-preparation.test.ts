@@ -164,10 +164,19 @@ function slot(h: any, row: any, label: string) {
   throw Error('Missing synthetic slot');
 }
 
-function down(h: any, plan: any, x: number, zoom = 1, width = h.v.width) {
+function paint(h:any,plan:any) {
+  const painted = new Map();
+  for (const row of plan.rows.filter((r:any)=>r.permission)) {
+    const live=h.v.permissionPresentation(plan,row)===row;
+    painted.set(row.id,live);painted.set(row.blk,live);
+  }
+  return painted;
+}
+
+function down(h: any, plan: any, x: number, zoom = 1, width = h.v.width, painted = paint(h,plan)) {
   const e = {position: {x: 100 + x * zoom, y: 200}, local_position: {x: x * zoom, y: 10 * zoom},
     bounds: {width: width * zoom}};
-  h.v.noteHistoryPress(plan,e);
+  h.v.noteHistoryPress(plan,e,h.cx,painted);
   h.v.notePress(e); // the same down event bubbles to the pane
 }
 
@@ -228,6 +237,23 @@ test('permission slots reject gaps, margins, absent or stale press coordinates, 
   h.v.width=150;h.v.column=()=>240;h.update();
   expect(h.v.rows().some((r:any)=>r.s?.key==='permission-narrow')).toBe(true);
   expect(h.v.rows().some((r:any)=>r.s?.kind==='permission-controls')).toBe(false);
+});
+
+test('a disabled painted permission frame stays inert even if it becomes current before click delivery', () => {
+  const h=host(),ask=permission();h.v.asks=[ask];h.v.wasks=[];h.update();
+  const plan=h.v.history.snapshot,row=actionRow(plan,ask,'Allow once'), x=slot(h,row,'Allow once').center;
+  h.v.paneMeasured=false;
+  const disabled=paint(h,plan);
+  expect(disabled.get(row.id)).toBe(false);
+  h.v.paneMeasured=true; // same width; old paint is still on screen
+  down(h,plan,x,1,h.v.width,disabled);
+  h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);
+  expect(h.f.sent).toHaveLength(0);
+  down(h,plan,x);
+  h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);
+  expect(h.f.sent).toHaveLength(1);
+  expect(h.v.historyKeyCurrent(plan,ask,h.v.cards,disabled)).toBe(false);
+  expect(h.v.historyKeyCurrent(plan,ask,h.v.cards,paint(h,plan))).toBe(true);
 });
 
 test('long permission detail expands and folds on the first press of the visible link after scrolling', () => {

@@ -3659,7 +3659,7 @@ export default class Chat extends View {
       ? {...row, s: unavailablePermissionStrip(row.s)} : row;
   }
 
-  noteHistoryPress(plan, e, cx) {
+  noteHistoryPress(plan, e, cx, paintedPermissions) {
     this.permissionPress = null;
     if (this.historyCurrent(plan)) this.bodyPress = unzoom(e.local_position?.y);
     const width = unzoom(e.bounds?.width), x = unzoom(e.local_position?.x);
@@ -3671,9 +3671,13 @@ export default class Chat extends View {
       if (this.rawPaneSize) this.rawPaneSize = {...this.rawPaneSize, width: e.bounds.width};
       cx?.notify(); return;
     }
-    if (this.permissionContextCurrent(plan) && Number.isFinite(width) && Number.isFinite(x) &&
+    if (this.paneMeasured && this.permissionContextCurrent(plan) && Number.isFinite(width) && Number.isFinite(x) &&
         Math.abs(width - this.width) <= 1 && x >= 0 && x < width) {
-      this.permissionPress = {plan, width, x, column: this.column(), zoom: zoomOf(), position: e.position, fresh: true};
+      // A transition can finish between a disabled paint and the click.
+      // Capture the enabled rows of the *pressed* frame, not merely the
+      // request state at delivery time. Scrolling uses the same list key.
+      const enabled = new Set([...(paintedPermissions??[])].filter(([,live])=>live).map(([key])=>key));
+      this.permissionPress = {plan, width, x, column: this.column(), zoom: zoomOf(), position: e.position, enabled, fresh: true};
     }
   }
 
@@ -3688,7 +3692,7 @@ export default class Chat extends View {
     // Coordinates come from that same list's parent, not a previous pane click.
     const pressed = press?.plan.index.get(key);
     const current = this.currentPermissionRow(plan, row);
-    if (!press || this.pressMoved || press.zoom !== zoomOf() || press.column !== this.column() ||
+    if (!press?.enabled.has(key) || this.pressMoved || press.zoom !== zoomOf() || press.column !== this.column() ||
         Math.abs(press.width - this.width) > 1 || !current ||
         this.currentPermissionRow(press.plan, pressed) !== current) {
       cx.notify(); return;
@@ -3702,12 +3706,15 @@ export default class Chat extends View {
     cx.notify();
   }
 
-  historyKeyCurrent(plan, ask, owner) {
+  historyKeyCurrent(plan, ask, owner, paintedPermissions) {
     if (!this.historyCurrent(plan)) return false;
     if (ask.words?.kind !== "permission") return true;
-    if (owner.keyedFrame?.owner !== plan.owner || owner.keyedFrame.scope !== plan.scope) return false;
+    if (owner.keyedFrame?.owner !== plan.owner || owner.keyedFrame?.scope !== plan.scope) return false;
     const row = plan?.index.get(`cs:card:${ask.id}:head`);
     const current = this.currentPermissionRow(plan, row);
+    // If this frame painted the keyed card as updating, it is not a live
+    // keyboard target either. Off-screen current cards may retain focus.
+    if (paintedPermissions?.get(row?.blk) === false) return false;
     return !!current && current.ask === ask && current.owner === owner && exactPayload(current.permission);
   }
 
@@ -5922,6 +5929,7 @@ export default class Chat extends View {
     if(!prepared)return root.when(this.finding,el=>el.child(this.findBar(t,[])))
       .child(this.notice(t, WORDS.opening, this.error??null)).child(this.composer(t,st));
     const {rows,keys,sizes,index:rowIndex}=prepared;
+    const paintedPermissions = new Map();
     const event=fn=>this.historyEvent(prepared,fn);
     // Scrolling/hover remain available while replacement rows are prepared.
     // Actions and measurements still require the exact current presentation.
@@ -5977,7 +5985,7 @@ export default class Chat extends View {
           if (was && Math.abs(was - h) > 0.5 && this.pinned) { this.stick = true; cx.notify(); }
         }))
         // How far down the list a press was, for the action bands (rows take no handlers).
-        .on_mouse_down("left", (e,cx) => this.noteHistoryPress(prepared,e,cx))
+        .on_mouse_down("left", (e,cx) => this.noteHistoryPress(prepared,e,cx,paintedPermissions))
         // Hover repaint follows message boundaries; moving within a long reply does not remeasure it.
         .on_mouse_move(viewport((e, cx) => {
           const row=rows[prepared.geometry.at((this.scrollTop??0)+unzoom(e.local_position?.y??0))];
@@ -6010,13 +6018,20 @@ export default class Chat extends View {
           }
           return rows.slice(range.start, range.end).map((x, j) => {
             const flash = this.flash && (x.id === this.flash.id || String(x.id).startsWith(`${this.flash.id}:`));
+            const presented = this.permissionPresentation(prepared,x,permissionCurrent);
+            if (x.permission) {
+              // Row eligibility is for a mouse press; the most recent paint
+              // of any strip in the same card is for its keyboard sink.
+              paintedPermissions.set(x.id,presented===x);
+              paintedPermissions.set(x.blk,presented===x);
+            }
             return div().relative().w_full().h(sizes[range.start + j]).when(!x.bar || x.kind === "band", (el) => el.overflow_hidden())
               // Find: rows with matches tinted, the current one more.
               .when(lit.has(x.id), (el) => el.child(div().absolute().inset_0().rounded(10).bg(t.accent + (current?.id === x.id ? "38" : "14"))))
               // Ids carry the width's generation, as the measurer's do: a reply's words keep the
               // width they were first laid out at, so after a resize (a restart's first narrow
               // frames) they'd stay narrow and tall, spilling under the next row.
-              .child(this.row(this.permissionPresentation(prepared,x,permissionCurrent), t, `v${prepared.generation}-${prepared.revisions?.get(x.id)?.revision??0}-`))
+              .child(this.row(presented, t, `v${prepared.generation}-${prepared.revisions?.get(x.id)?.revision??0}-`))
               .when(Boolean(flash), (el) => el.child(div().id(`flash-${x.id}`).absolute().inset_0().rounded(10).bg(t.accent + "26")
                 .opacity(this.flash.on ? 1 : 0).transition("opacity", { duration: 1100, easing: "ease-out" })));
           });
@@ -6030,9 +6045,9 @@ export default class Chat extends View {
         .child(strips.measure(t, prepared.strips, this.cardW, (cx) => cx.notify(), unzoom)
           .child(div().id("mw-accept").flex_none().on_size_change((size, cx) => { const w = unzoom(size.width); if (this.cardW.get("accept") !== w) { this.cardW.set("accept", w); cx.notify(); } })
             .child(this.acceptButton(false))))
-        .child(this.cards.sink("own",ask=>this.historyKeyCurrent(prepared,ask,this.cards)))
-        .child(this.workerCards.sink("worker",ask=>this.historyKeyCurrent(prepared,ask,this.workerCards)))
-        .child(this.codexCards.sink("codex",ask=>this.historyKeyCurrent(prepared,ask,this.codexCards)))
+        .child(this.cards.sink("own",ask=>this.historyKeyCurrent(prepared,ask,this.cards,paintedPermissions)))
+        .child(this.workerCards.sink("worker",ask=>this.historyKeyCurrent(prepared,ask,this.workerCards,paintedPermissions)))
+        .child(this.codexCards.sink("codex",ask=>this.historyKeyCurrent(prepared,ask,this.codexCards,paintedPermissions)))
         .when(!this.pinned, (el) => {
           // Scrolled up: a card waiting below what's shown is pointed to; else the newest.
           const below = prepared.cards.filter(i=>i >= (this.range?.end??rows.length));

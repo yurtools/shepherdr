@@ -122,3 +122,17 @@ test('exact read-only observation treats malformed or replaced data as unknown o
  expect(permissionObservation(body,requestHash({...req,session_id:'replacement'}))).toEqual({state:'replaced'});
  expect(permissionPending(undefined)).toBe(false);
 });
+
+test('even a newer unchanged observation fences an older conflicting result',()=>{
+ const f=fixture();f.j.begin(key,'advice',person);
+ const pending={...person,advice:{state:'pending',text:'Waiting for advice',requestHash:hash}};
+ f.see({state:'open',approval:pending});
+ f.advance(1);const old=f.j.observation(key);
+ f.advance(1);f.see({state:'open',approval:pending}); // no visible change
+ expect(f.j.reconcile(old,{state:'open',approval:{...pending,advice:{...pending.advice,state:'busy'}}})).toBe(false);
+ expect(f.entry().advice.statusState).toBe('pending');
+ expect(permissionBlocked(f.entry(),'advice')).toBe(true);
+ f.advance(1);f.see({state:'open',approval:{...pending,advice:{...pending.advice,state:'busy'}}});
+ expect(permissionFeedback(f.entry(),'advice')).toBe('Assistant busy; no decision sent.');
+ expect(permissionBlocked(f.entry(),'advice')).toBe(false);
+});

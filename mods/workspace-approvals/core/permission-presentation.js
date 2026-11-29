@@ -8,6 +8,7 @@ const ACTIVE = ['sending', 'delivered', 'uncertain'];
 export const DELIVERY_LIMIT = 30_000; // longer than the bounded helper/remote calls
 const CONFIRM_LIMIT = 8_000;
 const RETAIN = 24 * 60 * 60_000;
+let observationOrder = 0;
 export const permissionKey = (id, hash, machine = null) => id && hash ? JSON.stringify([machine ? `${machine}/${id}` : id, hash]) : null;
 export const permissionLane = action => action === 'advice' ? 'advice' : 'decision';
 const infoWaiting = r => r?.phase === 'confirmed' && ['processing','pending','assistant','unknown'].includes(r.statusState);
@@ -32,7 +33,10 @@ export function permissionFeedback(entry, lane) {
   if (r.phase === 'grant-unknown') return 'Rule outcome unknown. Check saved rules.';
   if (r.phase === 'retry') return `${names[r.action]} not confirmed. Still waiting; you can retry.`;
   if (r.phase === 'confirmed' && r.statusState === 'unknown') return `${names[r.action]} status unavailable; checking…`;
-  if (r.phase === 'confirmed') return r.action === 'advice' ? infoWaiting(r) ? 'Advice requested; no decision sent.' : 'Advice status updated. No decision sent.' : infoWaiting(r) ? 'Review requested; waiting for the Assistant.' : 'Assistant review status updated.';
+  if (r.phase === 'confirmed') {
+    if (r.action === 'advice') return ({ready:'Advice received; no decision sent.', busy:'Assistant busy; no decision sent.', unavailable:'Advice unavailable; no decision sent.', expired:'Advice timed out; you can ask again.'})[r.statusState] ?? 'Advice requested; no decision sent.';
+    return infoWaiting(r) ? 'Review requested; waiting for the Assistant.' : 'Request is waiting for your decision.';
+  }
   return '';
 }
 
@@ -71,14 +75,14 @@ export function permissionJournal(read, write, now = Date.now) {
   // Take the attempt versions BEFORE beginning an authoritative read. Even
   // an older read completing after a new click cannot reconcile that click.
   const version = r => r ? `${r.token}:${r.revision}` : null;
-  const observation = key => ({key, at:now(), decision:version(get(key)?.decision), advice:version(get(key)?.advice)});
+  const observation = key => ({key, at:now(), order:++observationOrder, decision:version(get(key)?.decision), advice:version(get(key)?.advice)});
   const reconcile = (probe, value) => {
     const entry = get(probe.key);
     if (!entry || entry.closed || !value) return false;
-    const next = {...entry}; let changed = false;
+    const next = {...entry}; let changed = false, observed = false;
     for (const lane of ['decision','advice']) {
       const r = entry[lane];
-      if (!r || version(r) !== probe[lane] || probe.at < r.changed || !ACTIVE.includes(r.phase) && !infoWaiting(r)) continue;
+      if (!r || version(r) !== probe[lane] || probe.at < r.changed || probe.at < (r.seenAt ?? -1) || probe.at === r.seenAt && probe.order <= r.seenOrder || !ACTIVE.includes(r.phase) && !infoWaiting(r)) continue;
       const at = now();
       if (value.state === 'closed' || value.state === 'replaced') {
         put(probe.key, {...entry, closed:true}); return true;
@@ -87,11 +91,16 @@ export function permissionJournal(read, write, now = Date.now) {
         next[lane] = {...r,statusState:'unknown',revision:r.revision+1,changed:at}; changed = true; continue;
       }
       if (value.state !== 'open') continue;
+      // Record even an unchanged newer observation: an older read finishing
+      // later must not regress the status simply because the newer one was
+      // a no-op. These watermarks are non-authoritative presentation data.
+      const seen = {seenAt:probe.at,seenOrder:probe.order};
+      next[lane] = {...r,...seen}; observed = true;
       const info = r.action === 'advice' || r.action === 'review';
       const statusState = r.action === 'advice' ? value.approval?.advice?.state : value.approval?.state;
       if (infoWaiting(r)) {
         const state = statusState ?? 'unknown';
-        if (state !== r.statusState) { next[lane] = {...r,statusState:state,revision:r.revision+1,changed:at}; changed = true; }
+        if (state !== r.statusState) { next[lane] = {...r,...seen,statusState:state,revision:r.revision+1,changed:at}; changed = true; }
         continue;
       }
       // A changed information sidecar/decision status is the authority, not
@@ -101,9 +110,9 @@ export function permissionJournal(read, write, now = Date.now) {
       if (!phase && !value.active && (r.phase === 'delivered' ? probe.at >= r.changed + CONFIRM_LIMIT : r.settled || probe.at >= r.started + DELIVERY_LIMIT)) {
         phase = r.action === 'grant' ? 'grant-unknown' : 'retry';
       }
-      if (phase) { next[lane] = {...r, phase, revision:r.revision+1, changed:at, ...(phase === 'confirmed' ? {statusState} : {}), ...(phase === 'grant-unknown' ? {grantUnknown:true} : {})}; changed = true; }
+      if (phase) { next[lane] = {...r, ...seen, phase, revision:r.revision+1, changed:at, ...(phase === 'confirmed' ? {statusState} : {}), ...(phase === 'grant-unknown' ? {grantUnknown:true} : {})}; changed = true; }
     }
-    if (changed) put(probe.key,next);
+    if (changed || observed) put(probe.key,next);
     return changed;
   };
   // A missing observation is NOT evidence that the request is still open or

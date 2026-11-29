@@ -18,8 +18,8 @@ export const permissionBlocked = (entry, action) => !!entry?.closed || ACTIVE.in
 export const permissionPending = entry => !entry?.closed && ['decision','advice'].some(lane => ACTIVE.includes(entry?.[lane]?.phase) || infoWaiting(entry?.[lane]));
 const proofOf = (status, action) => requestHash(action === 'advice' ? status?.advice ?? null : status ? {state: status.state, text: status.text, detail: status.detail} : null);
 const infoKnown = (status, action) => action === 'advice' ? !!status?.advice : ['assistant','processing','person'].includes(status?.state);
-const names = {allow:'Allow once', deny:'Deny', dismiss:'Dismiss', terminal:'Answer in terminal', grant:'Allow for this task', review:'Ask Assistant', advice:'Advice'};
-const sending = {allow:'Sending Allow once…', deny:'Sending Deny…', dismiss:'Sending dismissal…', terminal:'Sending terminal handoff…', grant:'Saving task rules…', review:'Requesting Assistant review…', advice:'Requesting advice…'};
+const names = {allow:'Allow once', deny:'Deny', dismiss:'Dismiss', terminal:'Answer in terminal', grant:'Save rule', review:'Ask Assistant', advice:'Advice'};
+const sending = {allow:'Sending Allow once…', deny:'Sending Deny…', dismiss:'Sending dismissal…', terminal:'Sending terminal handoff…', grant:'Saving approval rules…', review:'Requesting Assistant review…', advice:'Requesting advice…'};
 
 export function permissionFeedback(entry, lane) {
   if (entry?.closed) return lane === 'decision' ? 'Request no longer waiting.' : '';

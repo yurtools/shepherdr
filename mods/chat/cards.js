@@ -179,7 +179,7 @@ export class AskCards {
       }
     }
     if (ask.words.kind !== "permission") this.drop(ask);
-    this.host.reply(ask, deny(`The person didn't use the card and wrote in the chat instead: ${text}`), cx);
+    return this.host.reply(ask, deny(`The person didn't use the card and wrote in the chat instead: ${text}`), cx);
   }
 
   submit(ask, cx) {

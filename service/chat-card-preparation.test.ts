@@ -422,3 +422,10 @@ test('the first native press paints pending feedback in the retained rows, locks
   journal.reconcile(journal.observation(key),{state:'closed'});
   expect(h.v.permissionPresentation(plan,feedback).s.text).toBe('Request no longer waiting.');
 });
+
+test('a permission text reply that loses the submission race retains its card focus and reports refusal',()=>{
+ const h=host(),ask=permission();h.v.asks=[ask];h.v.wasks=[];h.update();
+ const cards=h.v.cards;cards.pressed(ask,h.v.history.snapshot);cards.host.reply=()=>false;
+ expect(cards.replyWith(ask,'Synthetic note',h.cx)).toBe(false);
+ expect(cards.keyed).toBe(ask);expect(h.v.asks).toEqual([ask]);
+});

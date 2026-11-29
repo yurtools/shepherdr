@@ -1798,8 +1798,9 @@ export default class Chat extends View {
       if (ask.words.kind === 'permission' && permissionBlocked(nativePermission(ask,this.machine),'deny')) {
         this.box.set_value(msg.text); this.box.focus(); this.saveSoon(cx); cx.notify(); return;
       }
+      const accepted=this.cards.replyWith(ask,msg.text,cx);
+      if(accepted===false){this.box.set_value(msg.text);this.box.focus();this.saveSoon(cx);cx.notify();return;}
       this.replied = [...this.replied.slice(-20), { id: msg.id, text: msg.text, at: Date.now() }];
-      this.cards.replyWith(this.asks[0], msg.text, cx);
       return;
     }
     // Herdr tag lines before the words: the message it replies to, the tasks it mentions.

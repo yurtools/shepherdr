@@ -48,7 +48,8 @@ test('the message action layer is confined to the band and does not cover clicka
  const Row=new Function('div',`return class { ${method(source,'row')} }`)(()=>element('div'));
  const v:any=new Row();v.rowBare=()=>element('TextView');v.bar=()=>element('bar');
  const row=v.row({kind:'agent',bar:{of:'message',box:{top:4,h:26}}},{},'v');
- expect(row.kids[0].kind).toBe('TextView');expect(row.kids[1].kind).toBe('bar');expect(row.kids[1].calls.some((c:any)=>c[0]==='inset_0')).toBe(false);
+ // Even a stale content row carrying bar metadata must never paint it.
+ expect(row.kind).toBe('TextView');expect(row.kids).toEqual([]);
 });
 const document=readFileSync(new URL('../mods/workspace-document/main.js',import.meta.url),'utf8');
 test('source navigation switches from highlighted/preview content to the editor at the requested line',()=>{

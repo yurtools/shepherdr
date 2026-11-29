@@ -30,7 +30,7 @@ import { measuredHeight, viewportScroll, hoverMessage, measureOrder, pendingMark
 // dictates (dictate.js) and keeps an unsent draft per agent in data/chat-drafts. Under it,
 // the model button says what the agent runs on and opens a picker (mods/chat-models) to restart it with other
 // choices (agent.js). A voice call (voice.ts, run beside the app) talks about this chat.
-// Hovering a message shows its actions in a small bar over its top corner: react, reply (quote),
+// Hovering a message shows its actions in the band below it: react, reply (quote),
 // copy, and rewind (the CLI's own) or fork.
 // As Shepherdr's chat (docs/chat.md): a CLI stopped on its own first screen (trust, theme, sign
 // in) shows it as a card to answer here (screens.js; a task worker's also in its Assistant's
@@ -3784,7 +3784,7 @@ export default class Chat extends View {
             for(const [i,c] of chunks.entries()){
               yield;
               rows.push({...row,id:i?`${row.id}:find-md:${i}`:row.id,findRoot:row.id,text:c.source,findHtml:c.projection,
-                top0:i?false:row.top0,bot0:i<chunks.length-1?false:row.bot0,bar:i===chunks.length-1?row.bar:undefined});
+                top0:i?false:row.top0,bot0:i<chunks.length-1?false:row.bot0});
             }
             continue;
           }
@@ -3966,12 +3966,11 @@ export default class Chat extends View {
         const chips = this.mentioned(x.text);
         if (chips.length) out.push({ kind: "chips", id: `tc:${x.id}`, tasks: chips.map((t) => ({ ...t, ref: taskRef(t) })) });
         if (x.paths?.length) out.push({ kind: "imgs", id: `i:${x.id}`, paths: x.paths });
-        // Its actions in a band row under it (the row above draws them too: band()).
+        // Its actions belong only to the band row under the message's block.
         if (x.text) {
           const bar = { id: `b:${x.id}`, of: x.id, target: x.text, text: x.text, side: "user", at: x.at, pills: this.pills(x.id),
             acts: bandActs("user", x.text, { from: x.from, discard: discard?.id === x.id && !(i === first && ft) }),
             ...(discard?.id === x.id && !(i === first && ft) ? { discard: discard.token } : {}) };
-          out[out.length - 1] = { ...out[out.length - 1], bar };
           out.push({ kind: "band", id: `ab:${x.id}`, bar });
         }
         yield* block(from, x.id);
@@ -4006,7 +4005,6 @@ export default class Chat extends View {
         if (!(working && i === items.length - 1) && out.length > first) {
           const bar = { id: `b:${x.id}`, of: x.id, target: x.text, text: x.text, side: "agent", at: x.at, pills: this.pills(x.id),
             acts: [...bandActs("agent", x.text, { fork: Boolean(this.kind) }), ...(this.kind ? ["feature"] : [])] };
-          out[out.length - 1] = { ...out[out.length - 1], bar };
           out.push({ kind: "band", id: `ab:${x.id}`, bar });
         }
         yield* block(first, x.id);
@@ -4215,23 +4213,19 @@ export default class Chat extends View {
   }
 
   // One row of the conversation. Rows are drawn inside the list's layout: no handlers here,
-  // clicks come through the list's on_item_click. A message's last row carries its actions in
-  // a band below it, in a layer over the whole row that shows while the pointer is on the row:
-  // the row's own hover, so it is always the message under the pointer (the list redraws as
-  // the pointer moves, so the hover follows it), and its room is always kept, so nothing moves.
+  // Clicks come through the list's on_item_click. Only the band row paints
+  // message actions, at the same position the list uses for their hit targets.
+  // Never paint a second copy below the content's intrinsic height: that height
+  // can differ from the virtual row's reserved height while Markdown settles.
+  // The list tracks the hovered message by block id, including its content rows.
   row(x, t, pre = "") {
+    if (x.kind !== "band") return this.rowBare(x, t, pre);
     const keep = this.keepIcons === x.bar?.of || this.hoverBand === x.bar?.of;
     // The band row: its pills always; the rest while the pointer is on it.
     const box = x.bar?.box ?? { top: 0, h: ACT_ROW };
-    if (x.kind === "band") return div().relative().w_full().h(x.h)
+    return div().relative().w_full().h(x.h)
       .child(this.bar(x.bar, t, x.h - box.top - box.h, false))
       .child(div().absolute().inset_0().opacity(keep ? 1 : 0).hover((s) => s.opacity(1)).child(this.bar(x.bar, t, x.h - box.top - box.h, true)));
-    const el = this.rowBare(x, t, pre);
-    if (!x.bar) return el;
-    // The message's last row: the same actions drawn just below it, in the band row's place,
-    // while the pointer is on the message (its row isn't clipped: see the list).
-    return div().relative().w_full().child(el)
-      .child(this.bar(x.bar, t, -box.top - box.h, true).opacity(keep ? 1 : 0).hover((s) => s.opacity(1)));
   }
 
   // A band's parts at barLayout()'s places: the hover ones (time, icons, the smiley) or the
@@ -6025,7 +6019,7 @@ export default class Chat extends View {
               paintedPermissions.set(x.id,presented===x);
               paintedPermissions.set(x.blk,presented===x);
             }
-            return div().relative().w_full().h(sizes[range.start + j]).when(!x.bar || x.kind === "band", (el) => el.overflow_hidden())
+            return div().relative().w_full().h(sizes[range.start + j]).overflow_hidden()
               // Find: rows with matches tinted, the current one more.
               .when(lit.has(x.id), (el) => el.child(div().absolute().inset_0().rounded(10).bg(t.accent + (current?.id === x.id ? "38" : "14"))))
               // Ids carry the width's generation, as the measurer's do: a reply's words keep the

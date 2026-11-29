@@ -49,6 +49,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   explicitly instead of relying on whichever pane currently has focus.
 - `herdr-app ls` lists terminal panes only and omits `TabInfo.named`; use native `spaces()`/`panes()` (including
   `tab.panes`) to verify single-artifact tabs, and verify the installed `artifact.js` identity before repairing names.
+- For missing linked spaces, compare redacted `herdr-app ls` and machine-scoped `doc.get` counts; failed
+  `workspace.role.starts` receipts and finished shell records distinguish Assistant-start cleanup from discovery.
+  Never confirm a disposable first-tab close: last-tab close deletes its space.
 - After reboot, a kept Feature terminal can retain `state=live` and its role/chat labels while its foreground is Bash;
   inspect bounded core metadata and the saved Feature session before treating it as an available Assistant.
 - For a restored native Feature test, `herdr-app do tab.select --id <verified-tab>` selects its space and tab directly,

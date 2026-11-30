@@ -134,6 +134,14 @@ herdr-artifact's own copy when they run a command there (the copy already there 
 `herdr-secret install --on`. So a half-done copy never reaches every machine. Turning the Other machines add-on off stops the
 sync too.
 
+Linking a machine is enough to open its spaces and terminals; the Other machines add-on is not
+required for that. If its Assistant instructions or agent are missing, a new space keeps its
+first terminal and the sidebar still shows the space. To enable Assistants there, check the
+installed tools with `herdr-task machines sync --check <machine>`, then (if you want to install
+them on that machine) run `herdr-task machines sync <machine>` from the installed Yurherdr.
+The chosen agent must also be installed and signed in on that machine. Turning automatic sync
+back on is optional.
+
 ## What Yurherdr contacts
 
 Yurherdr only talks to what you set up yourself. In the background it contacts:

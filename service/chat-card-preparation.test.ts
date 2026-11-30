@@ -429,3 +429,46 @@ test('a permission text reply that loses the submission race retains its card fo
  expect(cards.replyWith(ask,'Synthetic note',h.cx)).toBe(false);
  expect(cards.keyed).toBe(ask);expect(h.v.asks).toEqual([ask]);
 });
+
+for (const role of ['coordinator','feature','worker']) test(`${role}: worker progress keeps permission information, secret input and keyed focus in the same timeline`, () => {
+  const copied = role !== 'worker', feature = role === 'feature' ? 'feature-a' : null;
+  const ask = copied ? permission('worker.1.1',{terminal:'worker',ref:'TASK-1',sourceAddress:undefined}) : permission();
+  const listed = {id:ask.id,terminal:ask.terminal,requestHash:ask.requestHash,approval:ask.approval};
+  const h = host(key => key === 'inbox.asks' && copied ? [listed] : null);
+  const task = {id:1,key:'repo#1',ref:'TASK-1',folder:'/repo',space:'space',feature,title:'Task',status:'working',started:1772946000000,
+    live:[{address:'worker',status:'working'}],report:{text:'Working',left:10}};
+  const unrelated = {...task,id:2,key:'repo#2',ref:'TASK-2',space:'other',live:[{address:'other-worker',status:'working'}]};
+  delete h.v.workerTasks; delete h.v.newsPlan;
+  h.v.role = role; h.v.feature = feature; h.v.t.labels = {'herdr.role':role,'herdr.space':'space'};
+  h.v.tasks = [task,unrelated]; h.v.spaceTasks = copied ? [task,unrelated] : undefined;
+  h.v.asks = copied ? [] : [ask]; h.v.wasks = copied ? [ask] : [];
+  h.v.shownAsks = new Map([[ask.id,ask]]); h.v.answeredAsks = new Set(); h.v.codexCard = () => null;
+  const secret = {address:'fixture',name:'SYNTHETIC',why:'Fixture only'};
+  h.v.sasks = [secret]; h.v.secretCards.prepare([secret],h.cx); h.drain(); h.update();
+  const p = h.v.history.snapshot, owner = copied ? h.v.workerCards : h.v.cards;
+  const row = actionRow(p,ask,'Deny'), secretRow = p.index.get('cs:card:s:SYNTHETIC:box');
+  expect(secretRow.s.state).toBeDefined();
+  expect(p.rows.some((r:any)=>r.ask===ask&&r.s.key==='information-note')).toBe(true);
+  owner.pressed(ask,p);
+  const keyedFrame = owner.keyedFrame, input = secretRow.s.state;
+  for(let i=0;i<4;i++) {
+    const next = [task,unrelated].map(t=>({...t,report:{text:'Work update',left:9-i},live:t.live.map(a=>({...a,status:i%2?'idle':'working'}))}));
+    h.v.tasks = structuredClone(next); if(copied)h.v.spaceTasks = structuredClone(next);
+    h.update();
+    expect(h.v.history.snapshot===p).toBe(true);
+    expect(h.v.permissionPresentation(p,row)).toBe(row);
+    expect(h.v.historyKeyCurrent(p,ask,owner)).toBe(true);
+    expect(owner.keyedFrame).toBe(keyedFrame);
+    expect(p.index.get(secretRow.id).s.state).toBe(input);
+  }
+  // A changed approval does need a new presentation; old controls cannot act.
+  const nextApproval = {...ask.approval,state:'assistant',text:'Waiting for review'};
+  ask.approval = nextApproval; listed.approval = nextApproval;
+  if(!copied)h.v.asks = [{...ask}];
+  h.request(); expect(h.v.history.snapshot===p).toBe(true);
+  expect(h.v.permissionPresentation(p,row).s.ctls.every((c:any)=>c.disabled)).toBe(true);
+  h.drain(); expect(h.v.history.snapshot!==p).toBe(true);
+  const next = h.v.history.snapshot;
+  expect(next.rows.some((r:any)=>r.s?.text==='Waiting for review')).toBe(true);
+  expect(next.index.get(secretRow.id).s.state).toBe(input);
+});

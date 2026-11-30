@@ -4,6 +4,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { Conversation } from "../core/chat-log.js";
 import * as CV from "../core/chat-view.js";
+import { taskLink } from "../mods/chat/task-timeline.js";
 import { Compat } from "./compat.ts";
 
 const source = readFileSync(new URL("../mods/chat/main.js", import.meta.url), "utf8");
@@ -11,7 +12,7 @@ const method = (name: string) => {
   const at = source.indexOf(`  ${name}(`);
   return source.slice(at, source.indexOf("\n  }", at) + 4);
 };
-const Native = new Function(...Object.keys(CV), `return class { ${method("*newsPlan")} ${method("taskSig")} }`)(...Object.values(CV));
+const Native = new Function(...Object.keys(CV), "taskLink", `return class { ${method("*newsPlan")} ${method("taskSig")} }`)(...Object.values(CV), taskLink);
 const ms = (s: string) => Date.parse(s);
 const started = ms("2024-12-31T23:55:00Z"), needs = ms("2025-01-01T05:15:00Z"),
   ready = ms("2025-01-01T14:35:00Z"), readyAgain = ms("2025-01-02T15:40:00Z"),

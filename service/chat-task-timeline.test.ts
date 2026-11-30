@@ -1,0 +1,168 @@
+import { expect, test } from 'bun:test';
+import { historyHost } from './chat-preparation.test';
+import { deferred } from './chat-flicker.test';
+import { element } from './fake-gpui';
+
+const at = 1772946000000;
+const messages = () => Array.from({ length: 160 }, (_, i) => ({
+  id: `m${i}`, kind: i % 3 ? 'agent' : 'user', at: at + i * 1000,
+  text: `Message ${i}\n${'A paragraph with [notes](/repo/notes.md).\n'.repeat(i % 5 ? 8 : 70)}`,
+}));
+const task = (ref: string, space: string, feature: string | null, id: number) => ({
+  ref, space, feature, id, key: `repo#${id}`, folder: '/repo', title: `Task ${id}`, started: at + 2000,
+  status: 'working', state: 'running', why: '', report: { text: 'Checking', left: 15, done: 20 },
+  live: [{ address: `worker-${id}`, status: 'working', role: 'worker' }], subagents: [],
+});
+function fixture(role: string, pinned: boolean) {
+  const h = historyHost(messages());
+  delete h.v.newsPlan; delete h.v.workerTasks;
+  const feature = role === 'feature' ? 'feature-a' : null;
+  const own = task('TEST-1', 'space-a', feature, 1);
+  const other = task('TEST-2', 'space-b', 'feature-b', 2);
+  h.v.role = role; h.v.feature = feature;
+  h.v.t.labels = { 'herdr.role': role, 'herdr.space': 'space-a' };
+  h.v.tasks = [own, other]; h.v.spaceTasks = role === 'worker' ? undefined : [own, other];
+  let scrolls = 0, paints = 0, measureDraws = 0, focusCalls = 0;
+  h.v.scroll = { scroll_to_bottom() { scrolls++; }, scroll_to_item() { scrolls++; } };
+  Object.assign(h.v, { pinned, focused: pinned, pressMoved: !pinned, measureGen: 3, wasFocused: true, hadBox: true,
+    box: { focus() { focusCalls++; } } });
+  h.v.row = (_row: any, _theme: any, prefix: string) => { if (prefix.startsWith('m')) measureDraws++; else paints++; return element(); };
+  const step = () => { h.request(); h.drain(); h.v.follow_bottom(h.v.rows()); };
+  step();
+  const plan = h.v.history.snapshot;
+  h.v.range = { start: 20, end: 26 }; h.v.scrollTop = plan.geometry.sum(20) + 4;
+  const render = () => {
+    const p = h.v.history.snapshot, drawn = deferred(h, p)(h.v.range);
+    h.v.measurer(p.rows, p.keys, {});
+    h.v.refocus(true, true, h.cx);
+    h.drain();
+    return drawn;
+  };
+  const metrics = () => ({ ...h.stats, scrolls, paints, measureDraws, focusCalls, generation: h.v.measureGen });
+  return { ...h, step, render, metrics, own, other, plan };
+}
+
+for (const role of ['coordinator', 'feature', 'worker']) for (const pinned of [true, false]) {
+  test(`${role} ${pinned ? 'pinned' : 'unpinned'}: worker-only snapshots retain the prepared list`, () => {
+    const h = fixture(role, pinned), p = h.plan, start = h.metrics(), top = h.v.scrollTop, scroll = h.v.scroll;
+    // A measured, already settled row. Equivalent input allocations and the
+    // fields actually returned by herdr-task list are deliberately varied.
+    const key = p.keys[20]; h.v.heights.set(key, 108); h.v.measuredAt.set(key, 1); p.measure(p.rows[20].id, key, 108, 1);
+    let commits = 0, previous = p, validActions = 0;
+    const oldPaint = deferred(h, p), action = h.v.historyEvent(p, () => validActions++);
+    for (let n = 0; n < 5; n++) {
+      const next = [h.own, h.other].map((t, i) => ({ ...t, report: { text: `Checking ${n}`, left: 14-n, done: 30+n },
+        live: t.live.map(k => ({ ...k, status: n % 2 ? 'idle' : 'working' })), subagents: [{ address: `helper-${i}`, status: 'working' }] }));
+      h.v.tasks = JSON.parse(JSON.stringify(next));
+      if (role !== 'worker') h.v.spaceTasks = JSON.parse(JSON.stringify(next));
+      h.step();
+      const current = h.v.history.snapshot;
+      commits += Number(current !== previous); previous = current;
+      expect(h.render()).toHaveLength(6);
+      expect(oldPaint(h.v.range)).toHaveLength(6);
+      action();
+    }
+    const end = h.metrics();
+    console.log('task-only metrics', JSON.stringify({ role, pinned, rows: p.rows.length, commits, keys: end.keys - start.keys,
+      guesses: end.guesses - start.guesses, scrolls: end.scrolls - start.scrolls, paints: end.paints - start.paints,
+      measureDraws: end.measureDraws-start.measureDraws, focusCalls: end.focusCalls-start.focusCalls,
+      notifies: end.notifies - start.notifies, generations: end.generation-start.generation }));
+    expect(h.v.history.snapshot === p).toBe(true);
+    expect(h.v.history.snapshot.rows).toBe(p.rows); expect(h.v.history.snapshot.keys).toBe(p.keys);
+    expect(h.v.history.snapshot.sizes).toBe(p.sizes);
+    expect(end.keys).toBe(start.keys); expect(end.guesses).toBe(start.guesses);
+    expect(end.scrolls).toBe(start.scrolls); expect(end.generation).toBe(start.generation);
+    expect(h.v.scroll).toBe(scroll); expect(h.v.pinned).toBe(pinned); expect(h.v.focused).toBe(pinned);
+    expect(validActions).toBe(5); expect(end.focusCalls).toBe(start.focusCalls);
+    expect(h.v.historyCurrent(p)).toBe(true); expect(h.v.range).toEqual({ start: 20, end: 26 });
+    expect(h.v.scrollTop).toBe(top); expect(p.sizes[20]).toBe(108);
+  });
+}
+
+for (const role of ['coordinator', 'feature']) test(`${role}: a visible ready-row change does only local history work`, () => {
+  const h = fixture(role, true);
+  const ready = { ...h.own, status: 'ready', ready_at: at + 3000, summary: 'Ready for review' };
+  h.v.spaceTasks = [ready, h.other]; h.step();
+  const p = h.v.history.snapshot, row = p.rows.find((r: any) => r.kind === 'tasknews' && r.accept);
+  expect(row).toBeDefined(); const before = h.metrics();
+  h.v.spaceTasks = [{ ...ready, status: 'deferred' }, h.other]; h.step();
+  const next = h.v.history.snapshot, after = h.metrics();
+  console.log('visible task metrics', JSON.stringify({ role, rows: p.rows.length, keys: after.keys-before.keys,
+    guesses: after.guesses-before.guesses, reusedRows: next.rows.filter((r: any, i: number) => r === p.rows[i]).length,
+    scrolls: after.scrolls-before.scrolls, generations: after.generation-before.generation }));
+  expect(next.index.get(row.id).accept).toBe(false);
+  expect(next.rows.filter((r: any, i: number) => r === p.rows[i]).length).toBe(p.rows.length - 1);
+  expect(after.keys - before.keys).toBeLessThanOrEqual(1);
+  expect(after.scrolls).toBe(before.scrolls);
+  expect(next.keys.filter((k: string, i: number) => k !== p.keys[i])).toHaveLength(1);
+});
+
+for (const role of ['coordinator', 'feature', 'worker']) test(`${role}: unrelated progress cannot starve real messages, edited stream text or tool activity`, () => {
+  const h = fixture(role, false);
+  const churn = (n: number) => {
+    const raw = [h.own, { ...h.other, status: n % 2 ? 'ready' : 'needs', ready_at: at + 100000, report: { left: n } }];
+    h.v.tasks = structuredClone(raw);
+    if (role !== 'worker') h.v.spaceTasks = structuredClone(raw);
+  };
+  const original = h.plan, range = { ...h.v.range }, top = h.v.scrollTop;
+  churn(1); h.step(); expect(h.v.history.snapshot === original).toBe(true);
+  h.v.status = () => 'working';
+  let stream = { id: 'stream', kind: 'agent', text: 'First stream text', at: at + 200000 };
+  h.v.conv = { items: [...messages(), stream] }; h.request();
+  for (let n = 0; n < 5; n++) { churn(n); h.request(); h.one(); }
+  h.drain(); const first = h.v.history.snapshot;
+  expect(first.index.get('stream').text).toBe(stream.text); expect(first.index.get('ab:stream')).toBeUndefined();
+  const oldKey = first.keys[first.positions.get('stream')];
+  stream = { ...stream, text: 'Other stream text' }; // same number of characters
+  h.v.conv = { items: [...messages(), stream, { id: 'tool', kind: 'tools', at: at + 201000,
+    steps: [{ id: 'call', line: 'Read synthetic notes', out: 10 }] }] };
+  churn(6); h.step(); const second = h.v.history.snapshot;
+  expect(second.index.get('stream').text).toBe(stream.text);
+  expect(second.keys[second.positions.get('stream')]).not.toBe(oldKey);
+  expect(second.index.get('tool').steps[0].line).toBe('Read synthetic notes');
+  h.v.status = () => 'idle'; h.step(); const settled = h.v.history.snapshot;
+  expect(settled.index.get('ab:stream')).toBeDefined();
+  expect(settled.keys[settled.positions.get('m1')]).toBe(original.keys[original.positions.get('m1')]);
+  expect(h.v.pinned).toBe(false); expect(h.v.range).toEqual(range); expect(h.v.scrollTop).toBe(top);
+  expect(h.v.measureGen).toBe(3);
+});
+
+test('a task-news refresh refuses the old Review click, not an unrelated reply press', () => {
+  const h = fixture('feature', false);
+  const ready = { ...h.own, status: 'ready', ready_at: at + 3000 };
+  h.v.spaceTasks = [ready, h.other]; h.step();
+  const p = h.v.history.snapshot, row = p.rows.find((r: any) => r.accept);
+  const clicks: string[] = []; h.v.clickRow = (key: string) => clicks.push(key);
+  h.v.spaceTasks = [{ ...ready, report: { text: 'Checks complete' } }, h.other];
+  h.request(); h.v.historyRowClick(p, row.id, h.cx, p.sizes); expect(clicks).toEqual([row.id]); h.drain();
+  h.v.spaceTasks = [{ ...ready, status: 'deferred' }, h.other];
+  h.v.historyRowClick(p, row.id, h.cx, p.sizes);
+  h.v.historyRowClick(p, 'm1', h.cx, p.sizes); expect(clicks).toEqual([row.id, 'm1']);
+  h.step(); const next = h.v.history.snapshot;
+  h.v.historyRowClick(p, 'm1', h.cx, p.sizes); expect(clicks).toHaveLength(2);
+  h.v.historyRowClick(next, 'm1', h.cx, next.sizes); expect(clicks).toHaveLength(3);
+});
+
+test('a synthetic new news event changes ordering, and Find refreshes changed news text', () => {
+  const h = fixture('coordinator', false);
+  const ready = { ...h.own, status: 'ready', ready_at: at + 3000, summary: 'Initial result' };
+  h.v.spaceTasks = [ready, h.other]; h.step(); const p = h.v.history.snapshot;
+  expect(p.rows.some((r: any) => r.kind === 'tasknews' && r.what === 'ready')).toBe(true);
+  const done = { ...ready, status: 'done', done_at: at + 5000 };
+  h.v.spaceTasks = [done, h.other]; h.request(); expect(h.v.history.snapshot === p).toBe(true);
+  h.drain(); let next = h.v.history.snapshot;
+  expect(next.rows.filter((r: any) => r.kind === 'tasknews').map((r: any) => r.what)).toEqual(['started', 'ready', 'done']);
+  expect(next.rows.filter((r: any) => r.kind === 'tasknews').map((r: any) => r.at)).toEqual([at + 2000, at + 3000, at + 5000]);
+  h.v.findQuery = () => 'Updated result'; h.step(); expect(h.v.history.snapshot.findTotal).toBe(0);
+  h.v.spaceTasks = [{ ...done, summary: 'Updated result' }, h.other]; h.step(); next = h.v.history.snapshot;
+  expect(next.findTotal).toBe(1); expect(next.index.get(next.found[0].id).text).toBe('Updated result');
+});
+
+test('changes with no rendered news difference keep the same transaction and never force bottom scroll', () => {
+  const h = fixture('coordinator', true), p = h.plan, before = h.metrics();
+  // A task that is already started still has no ready line; an irrelevant
+  // summary or transition of a task in another space has nothing to paint.
+  h.v.spaceTasks = [{ ...h.own, summary: 'Not ready' }, { ...h.other, status: 'ready', ready_at: at+10000 }];
+  h.step(); expect(h.v.history.snapshot === p).toBe(true);
+  expect(h.metrics().scrolls).toBe(before.scrolls); expect(h.metrics().keys).toBe(before.keys);
+});

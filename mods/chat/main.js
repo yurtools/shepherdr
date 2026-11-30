@@ -60,6 +60,7 @@ import * as strips from "./strips.js";
 import { columnEdges, innerOf as permissionInner, permissionLayout, permissionHeight, permissionHit, COLUMN_PAD } from "./permission-layout.js";
 import { nativePermission, startNativePermission, stopNativeAdvice, pollNativePermission } from "./permission-progress.js";
 import { permissionBlocked } from "./core/permission-presentation.js";
+import { taskLink, taskTimelineInputs } from "./task-timeline.js";
 import { permissionBinding, permissionTaskKey, matchesPermission, matchesInbox, exactPayload, unavailablePermissionStrip, presentPermissionStrip } from "./permission-interaction.js";
 import { button, red, green, amber, H, RADIUS, TEXT, toast, toastWho, plainError } from "./ui.js";
 import { openViewer, noteChatArea } from "./artview.js";
@@ -2481,7 +2482,8 @@ export default class Chat extends View {
       const next=[...now,...(tasks(old)??[])];
       if(JSON.stringify(next)!==JSON.stringify(this.tasks)){
         this.tasks=next;
-        this.taskMentionStamp=JSON.stringify(next.map(x=>[x.ref,x.folder,x.title,x.archived]));
+        this.taskMentionStamp=JSON.stringify(next.map(x=>[x.ref,x.folder,x.title,!!x.archived]));
+        this.historyTaskInputs();
       }
     }
   }
@@ -2549,18 +2551,21 @@ export default class Chat extends View {
       if (Array.isArray(d)) {
         const next = d.flatMap((g) => (g.tasks ?? []).map((x) => ({ ...x, folder: g.folder }))).filter(x => !this.feature || x.feature === this.feature);
         const signature = JSON.stringify(next);
-        // This runs outside render. An unchanged eight-second response must not
-        // invalidate news, mentions and every retained Markdown row on a repaint.
+        // Keep the complete list for the composer and review dialog. History
+        // invalidation uses only the presentation dependencies below.
         if (signature !== this.spaceTasksPayload) {
           this.spaceTasksPayload = signature; this.spaceTasks = next;
-          this.spaceTaskMentionStamp=JSON.stringify(next.map(x=>[x.ref,x.folder,x.title,x.archived]));
+          this.spaceTaskMentionStamp=JSON.stringify(next.map(x=>[x.ref,x.folder,x.title,!!x.archived]));
+          this.historyTaskInputs();
         }
       }
     } catch {}
   }
 
   taskSig() {
-    return (this.spaceTasks ?? []).map((x) => `${x.ref}:${x.folder ?? ""}:${x.space ?? ""}:${x.feature ?? ""}:${x.status}:${x.why ?? ""}:${x.report?.text ?? ""}:${x.report?.left ?? ""}:${x.started ?? ""}:${x.ready_at ?? ""}:${x.done_at ?? ""}`).join("|");
+    // Notify for changes to the full list (including Review and composer
+    // suggestions). A notification is not itself a history invalidation.
+    return this.spaceTasksPayload ?? JSON.stringify(this.spaceTasks ?? []);
   }
 
   // The lines: { inline: news item id → its row, extra: [{ at, row }] }. Herdr's news to the
@@ -2599,7 +2604,7 @@ export default class Chat extends View {
       const asks = Boolean(x) && (this.wasks ?? []).some(a => a.ref === e.ref && (byRef.get(e.ref) || x.live?.some(w => w.address === a.terminal)));
       const live = Boolean(x) && last.get(key) === e && (e.event === "needs-you" || e.event === "failed") && (x.status === "needs" || asks);
       const accept = lastReady.get(key) === e && x?.status === "ready" && !asks;
-      const row = { kind: "tasknews", id: e.id, at: e.at, ref: e.ref, task: x ?? null, taskId: x?.id ?? null, folder: x?.folder ?? null, title: x?.title ?? "",
+      const row = { kind: "tasknews", id: e.id, at: e.at, ref: e.ref, task: taskLink(x), taskId: x?.id ?? null, folder: x?.folder ?? null, title: x?.title ?? "",
         ...newsWords(e, x), live, asks: live && asks, accept, busy: accept && this.accepting.has(e.ref) };
       if (e.made) extra.push({ at: e.at, row }); else inline.set(e.id, row);
     }
@@ -3630,12 +3635,18 @@ export default class Chat extends View {
       this.t?.labels?.["herdr.task"],this.t?.labels?.["herdr.role"],this.t?.labels?.["herdr.space"],this.t?.labels?.["herdr.coordinator.space"]];
   }
 
+  historyTaskInputs() {
+    const sources=[this.tasks,this.spaceTasks,this.assistant(),this.feature,this.machine];
+    if(!equal(this.historyTaskMemo?.sources,sources))this.historyTaskMemo={sources, ...taskTimelineInputs(...sources)};
+    return this.historyTaskMemo;
+  }
+
   historyContext() {
-    const screens=shared("chat.screens")??{},by=this.workerTasks();
-    const screenSig=JSON.stringify([this.addr,...by.keys()].map(addr=>screens[addr]??null));
+    const screens=shared("chat.screens")??{},by=this.workerTasks(), tasks=this.historyTaskInputs();
+    const screenSig=JSON.stringify([this.addr,...by.keys()].filter(addr=>screens[addr]?.length).map(addr=>[addr,screens[addr]]));
     const machineSig=JSON.stringify(Object.entries(shared("spaces-chat")?.machines??{}).map(([id,m])=>[id,m.name]));
     return [this.addr,this.path,this.kind,this.role,this.feature,this.pickKey()??this.areaKey(),
-      this.width,this.column(),zoomOf(),this.findQuery(),this.tasks,this.spaceTasks,this.reach,
+      this.width,this.column(),zoomOf(),this.findQuery(),tasks.links,tasks.workers,this.reach,
       this.historyRevision??0,this.firstTask,this.taskRef,this.machine,this.t?.template,this.t?.cwd,this.t?.foreground?.cwd,
       this.t?.labels?.["herdr.task"],this.t?.labels?.["herdr.role"],this.t?.labels?.["herdr.space"],this.t?.labels?.["herdr.coordinator.space"],
       screenSig,machineSig,this.asks,
@@ -3646,7 +3657,9 @@ export default class Chat extends View {
   }
 
   historyStamp() {
-    return [this.conv,this.end,this.start,this.pending,this.pending?.length,this.replied,this.note,
+    // News is first so the planner can distinguish a news-only refresh from
+    // new messages, card state, activity or other source changes.
+    return [this.historyTaskInputs().news,this.conv,this.end,this.start,this.pending,this.pending?.length,this.replied,this.note,
       this.status(),this.arts,this.askEnds,this.loadingEarlier,this.historySourceRevision??0,
       this.cards?.revision,this.workerCards?.revision,this.codexCards?.revision,this.secretCards?.revision,
       dayOf(Date.now())];
@@ -3739,7 +3752,9 @@ export default class Chat extends View {
     const press = this.permissionPress; this.permissionPress = null;
     const row = plan?.index.get(key);
     if (!row?.permission) {
-      if (this.historyCurrent(plan)) this.clickRow(key, plan.rows, cx, sizes);
+      // News-only refreshes leave the rest of the committed layout interactive,
+      // but an old Review/Needs-you action must not act on a new task state.
+      if (this.historyCurrent(plan) && (row?.kind !== "tasknews" || plan.source?.[0] === this.historyTaskInputs().news)) this.clickRow(key, plan.rows, cx, sizes);
       return;
     }
     // The native list names the row actually pressed, not a scroll estimate.
@@ -3805,8 +3820,11 @@ export default class Chat extends View {
         this.linkRowsRevision=work.snapshot.linkRevision;
         this.taskOrder=work.snapshot.taskOrder;this.needsAt=work.snapshot.needsAt;
         if(work.snapshot.seenNew)this.seenNew={...this.seenNew,...work.snapshot.seenNew};
-        this.preparingHistory=null;this.stick=true;cx.notify();
+        this.preparingHistory=null;
+        if(work.snapshot.follow!==false)this.stick=true;
+        cx.notify();
       }
+      if(!work.busy)this.preparingHistory=null;
       this.scheduleHistory(cx);
     }));
   }
@@ -3821,11 +3839,20 @@ export default class Chat extends View {
     host.status=()=>st;host.findQuery=()=>q;host.column=()=>column;
     host.pressScreen=this.pressScreen?.bind(this);host.toTerminal=this.toTerminal?.bind(this);
     host.pending=[];host.replied=[];host.rowRevisions=new Map();host.newsMemo=null;
+    const previous=this.history.snapshot, source=this.history.running.source;
+    // A task-news-only change does not change message text, folds, linked
+    // Markdown, permission bindings or layout context. If the news stays in
+    // the same slots, replace only the changed rows and their measurement keys.
+    if(previous?.context===this.history.context && previous.source && !q &&
+      previous.source[0]!==source[0] && equal(previous.source.slice(1),source.slice(1))) {
+      const patched=yield* this.patchTaskNews(host,previous,source);
+      if(patched)return patched;
+    }
     for(const p of this.pending??[]){yield;host.pending.push({...p});}
     for(const p of this.replied??[]){yield;host.replied.push({...p});}
     for(const [id,state] of this.rowRevisions??[]){yield;host.rowRevisions.set(id,{...state});}
     const plan=new PreparedHistory();plan.owner=this.history;plan.context=this.history.context;plan.scope=this.history.scope;
-    plan.generation=this.measureGen??0;plan.findQuery=q;this.preparingHistory=plan;
+    plan.generation=this.measureGen??0;plan.findQuery=q;plan.source=source;plan.newsRows=new Map();this.preparingHistory=plan;
     const base=yield* host.rowPlan();
     let rows=base;
     if(q){rows=[];
@@ -3877,11 +3904,58 @@ export default class Chat extends View {
         if(row.peek)for(const path of row.peek.paths){yield;plan.paths.push(path);}
       }
       if(row.kind==="cardstrip"){plan.strips.push(row.s);if(row.first)plan.cards.push(i);}
+      if(row.kind==="tasknews")plan.newsRows.set(row.id,row);
     }
     plan.hasArtifacts=false;
     for(const item of host.conv?.items??[]){yield;if(item.kind==="artifact")plan.hasArtifacts=true;}
     plan.revisions=host.rowRevisions;plan.linkRevision=host.linkRowsRevision;
     plan.taskOrder=host.taskOrder;plan.needsAt=host.needsAt;plan.seenNew=host.seenNew;
+    return plan;
+  }
+
+  *patchTaskNews(host,previous,source) {
+    const news=yield* host.newsPlan(host.conv?.items??[]), next=new Map(news.inline);
+    for(const e of news.extra){yield;next.set(e.row.id,e.row);}
+    // Insertions/removals or a moved event need a new ordering and day/gap
+    // rows. Use the existing cooperative full planner for those cases.
+    if(next.size!==previous.newsRows?.size)return null;
+    const changed=new Map();
+    for(const [id,row] of next){
+      yield;
+      const old=previous.newsRows.get(id);
+      if(!old||old.at!==row.at)return null;
+      const updated={...row,top0:old.top0,bot0:old.bot0};
+      if(JSON.stringify(updated)!==JSON.stringify(old))changed.set(id,updated);
+    }
+    if(!changed.size){previous.source=source;return previous;}
+    const plan=Object.assign(new PreparedHistory(),previous,{source,follow:false,seenNew:null,rows:[],keys:[],index:new Map(),newsRows:new Map(),revisions:new Map()});
+    host.rowRevisions=plan.revisions;
+    for(const [id,state] of previous.revisions){yield;plan.revisions.set(id,changed.has(id)?{...state}:state);}
+    for(let i=0;i<previous.rows.length;i++){
+      yield;
+      const old=previous.rows[i], row=changed.get(old.id)??old;
+      const key=row===old?previous.keys[i]:host.key(row);
+      plan.rows.push(row);plan.keys.push(key);plan.index.set(row.id,row);
+      if(row.kind==="tasknews")plan.newsRows.set(row.id,row);
+    }
+    // Copy the most recent geometry only after the bounded row/index pass;
+    // measurements can have arrived in the meantime. Keep other rows' exact
+    // sizes, settling timestamps and missing-height state.
+    plan.geometry=previous.geometry.copy();plan.missing=previous.missing.copy();plan.recent=previous.recent.copy();
+    for(const [id] of changed){
+      const i=plan.positions.get(id), key=plan.keys[i];
+      if(key===previous.keys[i])continue;
+      if(this.heights.has(key)){
+        const h=this.heights.get(key);plan.follow ||= h!==plan.sizes[i];
+        plan.measure(id,key,h,this.measuredAt.get(key)??0);
+      }else{
+        // News is a fixed-height/truncated strip; its old reserve is a better
+        // interim estimate than jumping to an unmeasured height. Remeasure it.
+        plan.missing.set(i,1);plan.recent.set(i,0);
+      }
+    }
+    plan.taskOrder=host.taskOrder;plan.needsAt=host.needsAt;
+    this.preparingHistory=plan;
     return plan;
   }
 
@@ -4019,7 +4093,7 @@ export default class Chat extends View {
           if(fold)out.push({kind:'fold',id:`fold:${x.id}`,of:x.id,open:fold.open});
         }
         const chips = this.mentioned(x.text);
-        if (chips.length) out.push({ kind: "chips", id: `tc:${x.id}`, tasks: chips.map((t) => ({ ...t, ref: taskRef(t) })) });
+        if (chips.length) out.push({ kind: "chips", id: `tc:${x.id}`, tasks: chips.map((t) => ({ ...taskLink(t), ref: taskRef(t) })) });
         if (x.paths?.length) out.push({ kind: "imgs", id: `i:${x.id}`, paths: x.paths });
         // Its actions belong only to the band row under the message's block.
         if (x.text) {
@@ -4822,7 +4896,7 @@ export default class Chat extends View {
       const off = (this.width + inner) / 2 - 6 - (this.press?.x ?? -1);
       if (row.accept && off >= -2 && off <= (this.cardW.get("accept") ?? ACCEPT) + 2) this.acceptTask(row, cx);
       // Needs you with its card open just under it: the card takes the keys.
-      else if (row.asks) { const a = (this.wasks ?? []).find((w) => w.ref === row.ref && !w.secret && row.task?.live?.some(a => a.address === w.terminal)); if (a) this.workerCards.pressed(a,this.history?.snapshot); }
+      else if (row.asks) { const a = (this.wasks ?? []).find((w) => w.ref === row.ref && !w.secret && permissionTaskKey(this.workerTasks().get(w.terminal)) === permissionTaskKey(row.task)); if (a) this.workerCards.pressed(a,this.history?.snapshot); }
       else if (row.task) this.openTask(row.taskId, row.task);
       else toast({ title: "Task did not open", body: "This older news line cannot identify the exact task. Open it from the task list.", level: "error" });
     }
@@ -6021,7 +6095,7 @@ export default class Chat extends View {
       });
     }
     // What sits under the list (an ask card, the working line) changes its height: stay on the newest.
-    const below = `${this.asks.length}|${this.sasks.map((a) => a.name + (a.kept ? "+" : "")).join(",")}|${this.wasks.map((a) => a.id).join(",")}|${[this.addr, ...this.workerTasks().keys()].map((a) => openCard(a)?.id ?? "").join("")}|${st}|${this.focused}|${this.queue.length}|${Boolean(this.call)}|${this.files.length}|${Boolean(this.quote)}`;
+    const below = `${this.asks.length}|${this.sasks.map((a) => a.name + (a.kept ? "+" : "")).join(",")}|${this.wasks.map((a) => a.id).join(",")}|${[this.addr, ...this.workerTasks().keys()].map((a) => openCard(a)?.id).filter(Boolean).join(",")}|${st}|${this.focused}|${this.queue.length}|${Boolean(this.call)}|${this.files.length}|${Boolean(this.quote)}`;
     if (below !== this.below) { this.below = below; if (this.pinned) this.stick = true; }
     this.follow_bottom(rows);
     // Following the newest, the list sits at its end: the scroll position is exactly that.

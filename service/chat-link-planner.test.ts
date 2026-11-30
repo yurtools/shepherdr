@@ -5,6 +5,8 @@ import * as find from '../core/chat-find.js';
 import * as findMarkdown from '../core/chat-find-markdown.js';
 import {literal,initialOf,clock,imagesLine,WORDS} from '../core/chat-view.js';
 import * as mentions from '../core/mentions.js';
+import { equal } from '../core/chat-preparation.js';
+import { taskTimelineInputs } from '../mods/chat/task-timeline.js';
 import {element,built} from './fake-gpui';
 
 // Exercise the actual window methods without Chat.init(), live APIs or a window.
@@ -20,13 +22,13 @@ function host(){
  const stats={chars:0,scans:0,collects:0,notifies:0,reads:0,reconciled:0,cleanup:0};
  const div=()=>element('div');
  let reload:any=[];const execs:any[]=[];
- const dependencies:any={exec:async(...args:any[])=>{execs.push(args);return {stdout:JSON.stringify(reload)};},...links,...find,...findMarkdown,literal,initialOf,clock,imagesLine,WORDS,mentions,div,h_flex:div,v_flex:div,svg:div,
+ const dependencies:any={exec:async(...args:any[])=>{execs.push(args);return {stdout:JSON.stringify(reload)};},...links,...find,...findMarkdown,literal,initialOf,clock,imagesLine,WORDS,mentions,equal,taskTimelineInputs,div,h_flex:div,v_flex:div,svg:div,
   LINE_H:21,QUIET_PY:1,BgJobs:class {},LinkedMarkdown:class {},zoomOf:()=>v.zoom,
   taskRef:(x:any)=>x?.ref??String(x?.id),TextView:{markdown:(id:string,text:string)=>{const el=element('markdown');el.id(id).child(text);return el;},html:(id:string,text:string)=>{const el=element('html');el.id(id).child(text);return el;}},
   scanChatLink:(scan:any,limit:number)=>{stats.scans++;const n=links.scanChatLink(scan,limit);stats.chars+=n;return n;},
  };
  const helpers=source.slice(source.indexOf('const wrapLines ='),source.indexOf('const ICONS ='))+'\n'+source.match(/^const typed = .*$/m)![0];
- const methods=['loadTasks','loadSpaceTasks','taskSig','key','projectFind', 'findData','findFor','findActive','findColors','mentionsIn','mentionableTasks','rowBare','clearHistory','reset','close','linkedMarkdownStamp','linkedMarkdownInputs','linkedMarkdownCurrent','retireLinkedMarkdown','drainLinkedMarkdown','disposeLinkedMarkdown','reconcileLinkedMarkdown','clearLinkedMarkdown','prepareLinkedMarkdown','scheduleLinkedMarkdown','stepLinkedMarkdown','linkedMarkdownView'].map(method).join('\n');
+ const methods=['loadTasks','loadSpaceTasks','assistant','historyTaskInputs','taskSig','key','projectFind', 'findData','findFor','findActive','findColors','mentionsIn','mentionableTasks','rowBare','clearHistory','reset','close','linkedMarkdownStamp','linkedMarkdownInputs','linkedMarkdownCurrent','retireLinkedMarkdown','drainLinkedMarkdown','disposeLinkedMarkdown','reconcileLinkedMarkdown','clearLinkedMarkdown','prepareLinkedMarkdown','scheduleLinkedMarkdown','stepLinkedMarkdown','linkedMarkdownView'].map(method).join('\n');
  const C=new Function(...Object.keys(dependencies),`${helpers};return class {${methods}}`)(...Object.values(dependencies));
  const v:any=new C();
  Object.assign(v,{measureGen:1,width:1200,zoom:1,columnWidth:1000,opened:new Set(),unfolded:new Set(),rowRevisions:new Map(),results:new Map(),views:{},query:'',route:'pane',end:0,pending:[],replied:[]});

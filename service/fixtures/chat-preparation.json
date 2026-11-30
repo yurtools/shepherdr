@@ -32,10 +32,7 @@
         "ref": "PROJECT-1",
         "id": 1,
         "title": "A task",
-        "space": "space",
-        "status": "ready",
-        "started": 1772945999000,
-        "ready_at": 1772946003000
+        "space": "space"
       },
       "taskId": 1,
       "folder": null,
@@ -270,10 +267,7 @@
         "ref": "PROJECT-1",
         "id": 1,
         "title": "A task",
-        "space": "space",
-        "status": "ready",
-        "started": 1772945999000,
-        "ready_at": 1772946003000
+        "space": "space"
       },
       "taskId": 1,
       "folder": null,

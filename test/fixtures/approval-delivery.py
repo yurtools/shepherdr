@@ -1,4 +1,4 @@
-"""Drive real policy/helper persistence with fake hc and text-provider transport; never run the proposed command."""
+"""Drive real policy/helper persistence with fake hc and worker lifecycle; never launch or execute a reviewed command."""
 import importlib.util, json, os, sys, threading
 from pathlib import Path
 from unittest import mock
@@ -36,18 +36,20 @@ def fixture(folder):
   handback=A.read(path.with_suffix('.status'))
   review_before=(A.store()/'pending'/path.name).read_bytes()
   advice_pending=None
-  def complete(_key,evidence):
+  def complete(job,meta):
    nonlocal advice_pending
    advice_pending=A.read(path.with_suffix('.advice'))
    assert advice_pending['state']=='pending'
+   evidence=D.W.E.evidence(req)
    assert evidence['stages'][0]['program']=='cp'
    assert 'report.txt' not in json.dumps(evidence)
    return {'explanation':'Copies a file; it may replace the destination.',
            'risks':'May write outside the intended project.',
            'uncertainties':'Source and destination details were withheld.',
            'recommendation':'Check the original request before deciding.'}
-  with mock.patch.object(D.P,'credential',return_value='fixture-key'),mock.patch.object(D.P,'complete',side_effect=complete),mock.patch.object(A,'resolve_reviewer',side_effect=AssertionError('Advice must not resolve an owner')):
-   assert call('advice','--request',str(path),'--terminal','fixture-worker','--hash',A.status_key(req))['state']=='ready'
+  with mock.patch.object(D.W,'start',return_value='fixture-advisor'),mock.patch.object(D.W,'inspect',return_value={'address':'fixture-advisor'}),mock.patch.object(D.W,'observe',side_effect=complete),mock.patch.object(D.W,'stop'),mock.patch.object(A,'resolve_reviewer',side_effect=AssertionError('Advice must not resolve an owner')):
+   assert call('advice','--request',str(path),'--terminal','fixture-worker','--hash',A.status_key(req))['state']=='processing'
+   D.worker_pass();D.worker_pass()
   assert not (path.parent.parent/'ans'/path.name).exists()
   assert review_before==(A.store()/'pending'/path.name).read_bytes()
   assert A.read(path.with_suffix('.status'))==handback

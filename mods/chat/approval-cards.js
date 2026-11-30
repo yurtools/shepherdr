@@ -12,7 +12,7 @@ const cancelling = new Set();
 export function cancelAdviceControl(ask,host){
  const advice=ask.approval?.advice, attempt=advice?.attempt;
  const bound={...ask,terminal:ask.terminal??host.terminal?.(),machine:ask.machine??host.machine?.()};
- const independent=advice?.source==='independent';
+ const independent=['worker','independent'].includes(advice?.source);
  const legacy=advice && !independent;
  const disabled=Boolean(bound.machine)||!independent||!['processing','pending'].includes(advice?.state);
  return {id:`ask-stop-advice-${ask.id}`,label:legacy?'Stop advice wait':'Cancel advice',look:'link',

@@ -133,7 +133,7 @@ test('closing immediately saves review policy to its captured space, without sav
 test('cancel independent Advice uses the original attempt even in another native view; no decision is sent', async()=>{
  const id='worker.123.4',attempt='1'.repeat(32),req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},hash=requestHash(req);
  const base={version:1,request_hash:hash,request_id:id};
- const approval=permissionStatus(req,{...base,state:'person',reason:'manual'},{...base,source:'independent',state:'pending',attempt,expires:Date.now()/1000+14},id);
+ const approval=permissionStatus(req,{...base,state:'person',reason:'manual'},{...base,source:'worker',state:'pending',attempt,expires:Date.now()/1000+14},id);
  const cards=new AskCards({terminal:()=> 'worker',reply(){throw Error('Must not answer')},startPermission}, {});
  const ask={id,req,words:words(req),approval};
  const strips:any[]=cards.strips(ask);

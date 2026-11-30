@@ -121,7 +121,7 @@ class ApprovalInformation(unittest.TestCase):
    self.assertFalse(D.ticket_path(self.path.stem).exists())
    self.assertFalse((A.store()/'pending'/self.path.name).exists())
    A.hc_get.side_effect=lookup
-   with mock.patch.object(D.P,'credential',return_value=None):self.assertEqual(self.click('advice')['state'],'unavailable')
+   self.assertEqual(self.click('advice')['state'],'processing')
    self.click('review')
    self.assertEqual([c.args[0][:3] for c in hc.call_args_list],[['hc','send','assistant']])
   ctx=A.read(self.path.with_suffix('.context'))

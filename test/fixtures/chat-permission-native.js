@@ -42,9 +42,10 @@ export default class Fixture extends View {
   init(){this.examples=[example(640,604,false),example(300,264,false,"advice"),example(640,604,false,"allow","delivered"),example(300,264,false,"deny","uncertain"),example(640,604,true),
     example(640,604,false,null,null,{label:'Distinct busy owner',review:{state:'assistant',reviewer:'feature',delivery:'sent',owner_availability:'busy'},advice:{state:'busy',delivery:'not-sent',owner_availability:'busy'}}),
     example(300,264,false,null,null,{label:'Delivery failed',review:{state:'person',reason:'review-unavailable',delivery:'failed'},advice:{state:'unavailable',delivery:'failed'}}),
-    example(640,604,false,null,null,{label:'Independent advice pending',review:{state:'person',reason:'manual'},advice:{source:'independent',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'pending',expires:Date.now()/1000+14}}),
-    example(300,264,false,null,null,{label:'Independent advice returned',review:{state:'person',reason:'manual'},advice:{source:'independent',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'ready',summary:'Normally reads a file; target withheld.',detail:'Risks: Unknown data. Unknowns: Path and contents. Recommendation: Check the original request.'}}),
-    example(300,264,false,null,null,{label:'Independent advice unavailable',review:{state:'person',reason:'manual'},advice:{source:'independent',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'unavailable'}})
+    example(640,604,false,null,null,{label:'Advice worker pending',review:{state:'person',reason:'manual'},advice:{source:'worker',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'pending',expires:Date.now()/1000+14}}),
+    example(300,264,false,null,null,{label:'Advice worker returned',review:{state:'person',reason:'manual'},advice:{source:'worker',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'ready',summary:'Normally reads a file; target withheld.',detail:'Risks: Unknown data. Unknowns: Path and contents. Recommendation: Check the original request.'}}),
+    example(300,264,false,null,null,{label:'Advice worker unavailable',review:{state:'person',reason:'manual'},advice:{source:'worker',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'unavailable'}}),
+    ...['processing','failed','expired','cancelled'].map(state=>example(300,264,false,null,null,{label:`Worker advice ${state}`,review:{state:'person',reason:'manual'},advice:{source:'worker',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state,expires:Date.now()/1000+180}}))
     ];}
   render(){
     return v_flex().gap(12).children(this.examples.map(({visible,width,column,stale,label},i)=>{

@@ -1800,7 +1800,7 @@ export function PermissionInformation({ q, progress }: { q: Question; progress: 
   const local = q.permissionLocal === true && !!progress.key
   const adviceBusy = !local || progress.blocked('advice') || ['processing','pending','ready'].includes(q.approval.advice?.state ?? '')
   const reviewBusy = !local || progress.blocked('review') || ['processing','assistant'].includes(q.approval.state)
-  const independent = q.approval.advice?.source === 'independent'
+  const independent = ['worker','independent'].includes(q.approval.advice?.source ?? '')
   const canCancel = local && independent && !!attempt && !cancelling && ['processing','pending'].includes(q.approval.advice?.state ?? '')
   const canStop = !!progress.entry?.advice && progress.blocked('advice') && !progress.entry.advice.stopped && !progress.entry.closed && progress.entry.advice.statusState !== 'ready'
   const request = (command:'advice'|'review') => {

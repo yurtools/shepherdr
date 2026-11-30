@@ -830,6 +830,21 @@ def registered_worktree(main, path):
     return None
 
 
+def worker_command(argv, space, folder, approval_mode=None):
+    """Normal worker's launch hooks and provider permission settings."""
+    from .approvals import launch_argv
+    return launch_argv(own_argv(argv, folder), bare(space), "worker", folder, approval_mode)
+
+
+def agent_process_command(cmd, folder, name, labels, rel, key=None, transient=False):
+    """The same interactive, low-priority worker process, with its lifecycle
+    selected by the caller. A transient worker has no task browser or kept shell.
+    """
+    env = ["env", f"HERDR_BROWSER_TASK={key}"] if key else ["env", "-u", "HERDR_BROWSER_TASK"]
+    return ["hc", "run", "--bg", "--json", "--rm" if transient else "--keep", "--cwd", folder, "--name", name,
+            *labels, *rel, "--", *low_priority(clean_env([*env, *in_shell(cmd)]), name)]
+
+
 def launch(s, task, argv, space, message=None, parent=None, resume=None, role=None):
     """Starts one agent for the task with no tab or pane of its own (a space can hold thousands
     of tasks): an hc child of `parent`, which parent_for() makes the space's coordinator, reached
@@ -844,11 +859,10 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
         resume = bind_account(resume)
         validate_account(resume)
     cmd = list(resume or argv)
-    if not role:
-        cmd = own_argv(cmd, folder_for(s, task))
     from .approvals import launch_argv
     approval_mode = task.get("approval_mode")
-    cmd = launch_argv(cmd, bare(space), "reviewer" if role else "worker", folder_for(s, task), approval_mode)
+    folder = folder_for(s, task)
+    cmd = launch_argv(cmd, bare(space), "reviewer", folder, approval_mode) if role else worker_command(cmd, space, folder, approval_mode)
     if message:
         cmd = cmd + [message]
     labels = ["--label", f"herdr.task={key}", "--label", f"herdr.task.space={bare(space)}",
@@ -868,8 +882,7 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     rel = ["--parent", parent, "--outlive-parent"] if parent else ["--no-parent"]
     name = agent_name(s, task, "review" if role else None)
     # HERDR_BROWSER_TASK: which task's browser herdr-browser drives (HERD-57), for it and its children.
-    r = run(["hc", "run", "--bg", "--json", "--keep", "--cwd", folder_for(s, task), "--name", name,
-             *labels, *rel, "--", *low_priority(clean_env(["env", f"HERDR_BROWSER_TASK={key}", *in_shell(cmd)]), name)])
+    r = run(agent_process_command(cmd, folder, name, labels, rel, key))
     try:
         out = json.loads(r.stdout)
     except ValueError:

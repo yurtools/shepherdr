@@ -170,7 +170,8 @@ test.each([
   const flag = control(els, label);
   expect(call(flag, 'text_color')).toBe(t.dim);
   expect(flag.kids[0].kind).toBe('mods/chat/flag.svg');
-  expect(call(flag, 'tooltip')).toBe(label);
+  // SHEP-25: the accessible label describes the action, without hover tooltips.
+  expect(call(flag, 'tooltip')).toBeUndefined();
   expect(call(flag, 'selected')).toBeUndefined();
   expect(call(flag, 'pressed')).toBeUndefined();
   for (const name of [label, 'copy', 'fork', 'reply', 'react']) {

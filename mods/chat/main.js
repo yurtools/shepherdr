@@ -4289,7 +4289,6 @@ export default class Chat extends View {
     const done = this.copied === bar.id;
     const icon = (a) => div().id(`${bar.id}:${a}`).size(ACT).flex().items_center().justify_center().rounded(5).cursor_pointer()
       .accessibility_label(a === "feature" ? "Create feature from this reply" : a === "discard" ? "Discard mistaken turn…" : a)
-      .when(a === "feature", (el) => el.tooltip("Create feature from this reply"))
       .text_color(done && a === "copy" ? t.foreground : t.dim)
       .hover((s) => s.bg(t.hover).text_color(t.foreground))
       .focus((s) => s.bg(t.hover).text_color(t.foreground))

@@ -4287,9 +4287,13 @@ export default class Chat extends View {
   // pills, each drawn in its own layer, so the pills stay while the rest fades in and out.
   bar(bar, t, bottom, hover) {
     const done = this.copied === bar.id;
-    const icon = (a) => div().size(ACT).flex().items_center().justify_center().rounded(5).cursor_pointer()
+    const icon = (a) => div().id(`${bar.id}:${a}`).size(ACT).flex().items_center().justify_center().rounded(5).cursor_pointer()
       .accessibility_label(a === "feature" ? "Create feature from this reply" : a === "discard" ? "Discard mistaken turn…" : a)
-      .text_color(a === "feature" ? t.accent : done && a === "copy" ? t.foreground : t.dim).hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .when(a === "feature", (el) => el.tooltip("Create feature from this reply"))
+      .text_color(done && a === "copy" ? t.foreground : t.dim)
+      .hover((s) => s.bg(t.hover).text_color(t.foreground))
+      .focus((s) => s.bg(t.hover).text_color(t.foreground))
+      .active((s) => s.bg(t.hover).text_color(t.foreground).opacity(0.8))
       .child(svg(`mods/chat/${done && a === "copy" ? "check" : ICONS[a]}.svg`).size(14));
     const pill = (p) => h_flex().w(PILL).h(PILL_H).gap(4).items_center().justify_center().rounded(PILL_H / 2).border_1().cursor_pointer()
       .when(p.you, (el) => el.bg(t.accent + "26").border_color(t.accent))

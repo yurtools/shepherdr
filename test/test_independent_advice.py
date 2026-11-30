@@ -466,6 +466,16 @@ class WorkerContract(unittest.TestCase):
             with self.assertRaises(ValueError):W.observe(self.job,{**meta,'labels':{W.LABEL:'other'}})
             self.assertEqual(session.call_count,1)
 
+    def test_legacy_event_tail_can_lose_start_without_losing_the_first_turn(self):
+        start,prompt,reply,end=self.modern_rows()
+        event={'type':'event_msg','payload':{'type':'user_message','message':W.brief(self.req,self.attempt)}}
+        startup={'type':'turn_context','payload':{'data':'x'*65536}}
+        self.assertEqual(W.result(self.log([start,startup,event,reply,end]),self.attempt),RESULT)
+        event['payload']['turn_id']='turn-1'
+        self.assertEqual(W.result(self.log([start,startup,event,reply,end]),self.attempt),RESULT)
+        event['payload']['turn_id']='wrong-turn'
+        self.assertIsNone(W.result(self.log([start,startup,event,reply,end]),self.attempt))
+
     def test_current_session_and_bounded_tail_are_required(self):
         rows=self.modern_rows()
         meta=self.meta_for_observe()

@@ -223,13 +223,24 @@ def result(log, attempt, session=None):
                 if not isinstance(turn, str) or not turn:
                     return None
             elif subtype in ('task_complete', 'turn_aborted'):
-                if subtype == 'turn_aborted' or not turn or payload.get('turn_id') != turn or closed:
+                ended = payload.get('turn_id')
+                if subtype == 'turn_aborted' or closed or not isinstance(ended, str) or not ended:
+                    return None
+                # Legacy user_message has no native turn ID. If its start
+                # fell out of the tail, the sole marked prompt and core's
+                # first completed turn still bind it to this completion.
+                if turn is None and 'event' in prompt_formats:
+                    turn = ended
+                if ended != turn:
                     return None
                 closed = True
             if subtype != 'user_message':
                 continue
-            if payload.get('turn_id') is not None and payload['turn_id'] != turn:
-                return None
+            user_turn = payload.get('turn_id')
+            if user_turn is not None:
+                if not isinstance(user_turn, str) or not user_turn or (turn is not None and user_turn != turn):
+                    return None
+                turn = user_turn
             user = payload.get('message')
             if not isinstance(user, str):
                 raise ValueError('Invalid user record')

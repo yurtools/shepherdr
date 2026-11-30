@@ -134,6 +134,15 @@ herdr-artifact's own copy when they run a command there (the copy already there 
 `herdr-secret install --on`. So a half-done copy never reaches every machine. Turning the Other machines add-on off stops the
 sync too.
 
+To check or retry just one linked machine, use `herdr-task machines sync --check <machine>` or
+`herdr-task machines sync <machine>`. The check reads the installed hashes and links; the sync
+transfers only missing or older files, in bounded requests over the existing herdr-core link.
+It verifies the complete staged transfer before replacing helpers, and checks the resulting
+files before recording the version. A failed or interrupted transfer can be retried with the
+same command: custom templates and newer copies remain protected. “Failed” means a request,
+transfer or install failed; “can't reach” means the link is no longer connected. A rejected
+request does not by itself mean the machine is offline.
+
 Linking a machine is enough to open its spaces and terminals; the Other machines add-on is not
 required for that. If its Assistant instructions or agent are missing, a new space keeps its
 first terminal and the sidebar still shows the space. To enable Assistants there, check the

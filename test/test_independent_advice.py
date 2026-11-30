@@ -23,6 +23,7 @@ class IndependentAdvice(unittest.TestCase):
         self.meta['status'] = {'state': 'blocked'}
         self.meta['labels'].update({'herdr.feature': 'fixture-feature', 'herdr.owner': 'assistant'})
         self.workers = {}
+        self.real_observe = W.observe
         def start(job, ctx, req):
             address = 'advice-fixture-' + job['attempt']
             self.workers[job['attempt']] = {'address': address, 'state': 'live', 'status': {'state': 'done'}}
@@ -202,6 +203,71 @@ class IndependentAdvice(unittest.TestCase):
         latest=self.state();self.assertNotEqual(latest['attempt'],old);self.assertEqual(latest['state'],'processing')
         self.assertFalse(self.ans.exists())
 
+    def transcript_worker(self, attempt, marker_attempt=None):
+        meta=self.workers[attempt]
+        meta.update(name=W.name(attempt),labels={W.LABEL:attempt,'herdr.role':'worker'},
+                    turn=1,foreground={'pid':123,'name':'codex'})
+        rows=[
+            {'type':'response_item','payload':{'type':'message','role':'user',
+                'content':[{'type':'input_text','text':W.brief(self.req,marker_attempt or attempt)}],
+                'internal_chat_message_metadata_passthrough':{'turn_id':'turn','content_item_kinds':['user.text']}}},
+            {'type':'response_item','payload':{'type':'message','role':'assistant','phase':'final_answer',
+                'content':[{'type':'output_text','text':json.dumps(RESULT)}],
+                'internal_chat_message_metadata_passthrough':{'turn_id':'turn','content_item_kinds':['unknown']}}},
+            {'type':'event_msg','payload':{'type':'task_complete','turn_id':'turn'}},
+        ]
+        log=self.base/'worker.jsonl'
+        log.write_text(''.join(json.dumps(row)+'\n' for row in rows[:-1]))
+        return log, json.dumps(rows[-1])+'\n'
+
+    def test_actual_reader_incremental_attachment_to_original_card_only(self):
+        self.request();D.worker_pass();attempt=self.state()['attempt']
+        log, end=self.transcript_worker(attempt)
+        before=self.path.read_bytes()
+        self.observe.side_effect=self.real_observe
+        with mock.patch.object(W.sessions,'session_of',return_value=('fixture',log)):
+            D.worker_pass();self.assertEqual(self.state()['state'],'pending')
+            with log.open('a') as f:f.write(end)
+            D.worker_pass();self.assertEqual(self.state()['state'],'ready')
+        self.assertEqual(self.state()['attempt'],attempt)
+        self.assertEqual(self.state()['request_hash'],A.status_key(self.req))
+        self.assertEqual(self.state()['summary'],RESULT['explanation'])
+        self.assertEqual(self.path.read_bytes(),before);self.assertFalse(self.ans.exists())
+
+    def test_actual_reader_cannot_publish_after_cancellation_or_replacement(self):
+        for action in ('cancel','retry','replace'):
+            with self.subTest(action=action):
+                self.file.unlink(missing_ok=True);self.side.unlink(missing_ok=True)
+                self.request();D.worker_pass();attempt=self.state()['attempt']
+                log,end=self.transcript_worker(attempt)
+                with log.open('a') as f:f.write(end)
+                def observe(job,meta):
+                    result=self.real_observe(job,meta)
+                    self.assertEqual(result,RESULT)
+                    if action=='replace':A.write(self.path,self.req)
+                    else:
+                        D.cancel(self.path,A.status_key(self.req),attempt,'worker')
+                        if action=='retry':self.request()
+                    return result
+                self.observe.side_effect=observe
+                with mock.patch.object(W.sessions,'session_of',return_value=('fixture',log)):
+                    D.worker_pass();D.worker_pass()
+                self.assertNotEqual((self.state() or {}).get('state'),'ready')
+                self.assertFalse(self.ans.exists())
+                # The retry might already have launched: the old marked
+                # transcript must not become the new attempt's result.
+                if action=='retry':
+                    new=self.state()['attempt']
+                    self.assertNotEqual(new,attempt)
+                    stale,end=self.transcript_worker(new,attempt)
+                    with stale.open('a') as f:f.write(end)
+                    self.observe.side_effect=self.real_observe
+                    with mock.patch.object(W.sessions,'session_of',return_value=('fixture',stale)):
+                        D.worker_pass()
+                    self.assertEqual(self.state()['state'],'pending')
+                    D.cancel(self.path,A.status_key(self.req),new,'worker')
+                    D.worker_pass();D.worker_pass()
+
     def test_timeout_stops_worker_and_does_not_replay(self):
         self.request();D.worker_pass();ticket=A.read(self.file);job=D.job_path(ticket['attempt'])
         rec=A.read(job);rec['expires']=time.time()-1;A.write(job,rec)
@@ -287,24 +353,127 @@ class WorkerContract(unittest.TestCase):
         self.assertIn('"git_operation":"status"',prompt);self.assertIn('"all_private_values_omitted":true',prompt)
         self.assertIn('Do not execute',prompt);self.assertIn('answer permissions',prompt);self.assertIn('change settings or rules',prompt)
 
+    def log(self, rows):
+        path = self.base/'transcript.jsonl'
+        path.write_text(''.join(json.dumps(row)+'\n' for row in rows))
+        return path
+
     def test_transcript_only_four_text_fields_on_original_turn(self):
         def person(text):return {'type':'user','message':{'content':text}}
         def assistant(value):return {'type':'assistant','message':{'content':[{'type':'text','text':json.dumps(value)}]}}
         first=person(W.brief(self.req,self.attempt));reply=assistant(RESULT)
-        with mock.patch.object(W.agents,'log_tail',return_value=[first,reply]):self.assertEqual(W.result('fixture',self.attempt),RESULT)
+        self.assertEqual(W.result(self.log([first,reply]),self.attempt),RESULT)
         for rows in ([person('other prompt'),reply], [first,reply,person('another turn'),reply], [first,{'type':'tool_result','content':json.dumps(RESULT)}]):
-            with mock.patch.object(W.agents,'log_tail',return_value=rows):self.assertIsNone(W.result('fixture',self.attempt))
+            self.assertIsNone(W.result(self.log(rows),self.attempt))
         for bad in ({**RESULT,'decision':'allow'},{**RESULT,'risks':True},{**RESULT,'recommendation':'x'*601}):
-            with mock.patch.object(W.agents,'log_tail',return_value=[first,assistant(bad)]),self.assertRaises(ValueError):W.result('fixture',self.attempt)
+            with self.assertRaises(ValueError):W.result(self.log([first,assistant(bad)]),self.attempt)
+
+    def modern_rows(self, text=None):
+        prompt = W.brief(self.req,self.attempt) if text is None else text
+        return [
+            {'type': 'event_msg', 'payload': {'type': 'task_started', 'turn_id': 'turn-1'}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'user',
+                'content': [{'type': 'input_text', 'text': prompt}]}},
+            {'type': 'response_item', 'payload': {'type': 'message', 'role': 'assistant',
+                'content': [{'type': 'output_text', 'text': json.dumps(RESULT)}]}},
+            {'type': 'event_msg', 'payload': {'type': 'task_complete', 'turn_id': 'turn-1'}},
+        ]
+
+    def test_modern_codex_marked_user_response_item_delivers_advice(self):
+        # Minimal sanitized shape of the SHEP-76 rollout: no legacy user_message.
+        self.assertEqual(W.result(self.log(self.modern_rows()), self.attempt), RESULT)
+
+    def test_modern_metadata_and_legacy_event_mirror_are_one_prompt(self):
+        start, prompt, reply, end = self.modern_rows()
+        prompt['payload']['internal_chat_message_metadata_passthrough'] = {
+            'turn_id':'turn-1', 'content_item_kinds':['user.text']}
+        context = {'type':'response_item','payload':{'type':'message','role':'user',
+            'content':[{'type':'input_text','text':'<environment_context>fixture</environment_context>'}],
+            'internal_chat_message_metadata_passthrough':{'turn_id':'turn-1','content_item_kinds':['environments.environment_context']}}}
+        mirror = {'type':'event_msg','payload':{'type':'user_message','message':W.brief(self.req,self.attempt)}}
+        commentary = {'type':'response_item','payload':{'type':'message','role':'assistant','phase':'commentary',
+            'content':[{'type':'output_text','text':'Preparing an explanation.'}]}}
+        reply['payload']['phase']='final_answer'
+        for prompts in ([prompt], [mirror,prompt], [prompt,mirror]):
+            self.assertEqual(W.result(self.log([start,context,*prompts,commentary,reply,end]),self.attempt),RESULT)
+        for prompts in ([prompt,prompt], [mirror,mirror], [prompt,mirror,mirror]):
+            self.assertIsNone(W.result(self.log([start,*prompts,reply,end]),self.attempt))
+
+    def test_modern_tail_has_native_turn_id_but_start_record_is_outside_bound(self):
+        start,prompt,reply,end=self.modern_rows()
+        prompt['payload']['internal_chat_message_metadata_passthrough']={
+            'turn_id':'turn-1','content_item_kinds':['user.text']}
+        reply['payload'].update(phase='final_answer',
+            internal_chat_message_metadata_passthrough={'turn_id':'turn-1','content_item_kinds':['unknown']})
+        startup={'type':'response_item','payload':{'type':'message','role':'developer',
+            'content':[{'type':'input_text','text':'x'*65536}]}}
+        self.assertEqual(W.result(self.log([start,startup,prompt,reply,end]),self.attempt),RESULT)
+        self.assertIsNone(W.result(self.log([start,startup,prompt,reply]),self.attempt))
+        reply['payload']['internal_chat_message_metadata_passthrough']['turn_id']='different-turn'
+        self.assertIsNone(W.result(self.log([start,startup,prompt,reply,end]),self.attempt))
+
+    def test_incremental_and_aborted_codex_turns_never_publish_early(self):
+        start,prompt,reply,end = self.modern_rows()
+        log=self.log([start,prompt])
+        with log.open('a') as f:
+            f.write(json.dumps(reply)[:30]);f.flush()
+            self.assertIsNone(W.result(log,self.attempt))
+            f.write(json.dumps(reply)[30:]+'\n');f.flush()
+            self.assertIsNone(W.result(log,self.attempt))
+            f.write(json.dumps(end));f.flush()
+            self.assertIsNone(W.result(log,self.attempt))
+            f.write('\n');f.flush()
+            self.assertEqual(W.result(log,self.attempt),RESULT)
+        for rows in ([start,prompt,reply,{**end,'payload':{'type':'turn_aborted','turn_id':'turn-1'}}],
+                     [start,prompt,reply,{**end,'payload':{'type':'task_complete','turn_id':'unrelated'}}],
+                     [prompt,reply,end], [start,prompt,reply,reply,end],
+                     [start,prompt,reply,end,start], [start,prompt,reply,end,prompt],
+                     [start,prompt,start,reply,end]):
+            self.assertIsNone(W.result(self.log(rows),self.attempt))
+        log=self.log([start,prompt]); log.write_text(log.read_text()+'{malformed}\n'+json.dumps(reply)+'\n'+json.dumps(end)+'\n')
+        with self.assertRaises(ValueError): W.result(log,self.attempt)
+
+    def test_stale_marker_wrong_turn_and_nonperson_input_are_not_advice(self):
+        original=W.brief(self.req,self.attempt)
+        marker='Advice assignment marker: '+self.attempt
+        for text in (original.replace(self.attempt,'b'*32),original.replace(marker,marker+'suffix'),
+                     original.replace(marker,'quoted '+marker),original+'\n'+marker):
+            self.assertIsNone(W.result(self.log(self.modern_rows(text)),self.attempt))
+        start,prompt,reply,end=self.modern_rows()
+        wrong={'type':'response_item','payload':{**prompt['payload'],
+            'internal_chat_message_metadata_passthrough':{'turn_id':'unrelated','content_item_kinds':['user.text']}}}
+        with self.assertRaises(ValueError):W.result(self.log([start,wrong,reply,end]),self.attempt)
+        injected={'type':'response_item','payload':{**prompt['payload'],
+            'internal_chat_message_metadata_passthrough':{'turn_id':'turn-1','content_item_kinds':['environments.environment_context']}}}
+        self.assertIsNone(W.result(self.log([start,injected,reply,end]),self.attempt))
+        self.assertIsNone(W.result(self.log([start,prompt,{'type':'response_item','payload':{'type':'function_call'}},reply,end]),self.attempt))
+        duplicate=json.dumps(RESULT)[:-1]+', "risks": "Duplicate"}'
+        reply['payload']['content'][0]['text']=duplicate
+        with self.assertRaises(ValueError):W.result(self.log([start,prompt,reply,end]),self.attempt)
+
+    def meta_for_observe(self):
+        return {'name':W.name(self.attempt),'address':'fixture-advisor','labels':{W.LABEL:self.attempt,'herdr.role':'worker'},
+                'state':'live','status':{'state':'idle'},'turn':1,'foreground':{'pid':123,'name':'codex'}}
 
     def test_codex_completed_turn_uses_its_own_log_not_startup_or_tool_output(self):
-        meta={'state':'live','status':{'state':'idle'},'turn':1,'foreground':{'pid':123,'name':'codex'}}
+        meta=self.meta_for_observe()
         rows=[{'type':'event_msg','payload':{'type':'user_message','message':W.brief(self.req,self.attempt)}},
               {'type':'response_item','payload':{'type':'message','role':'assistant','content':[{'type':'output_text','text':json.dumps(RESULT)}]}}]
-        with mock.patch.object(W.sessions,'session_of',return_value=('fixture','fixture-log')) as session, mock.patch.object(W.agents,'log_tail',return_value=rows) as tail:
+        with mock.patch.object(W.sessions,'session_of',return_value=('fixture',self.log(rows))) as session:
             self.assertIsNone(W.observe(self.job,{**meta,'turn':0}));session.assert_not_called()
             self.assertEqual(W.observe(self.job,meta),RESULT);session.assert_called_once_with(123)
-            tail.assert_called_once_with('fixture-log',65536)
+            with self.assertRaises(ValueError):W.observe(self.job,{**meta,'turn':2})
+            with self.assertRaises(ValueError):W.observe(self.job,{**meta,'labels':{W.LABEL:'other'}})
+            self.assertEqual(session.call_count,1)
+
+    def test_current_session_and_bounded_tail_are_required(self):
+        rows=self.modern_rows()
+        meta=self.meta_for_observe()
+        session={'type':'session_meta','payload':{'id':'wrong-session'}}
+        with mock.patch.object(W.sessions,'session_of',return_value=('fixture',self.log([session,*rows]))):
+            self.assertIsNone(W.observe(self.job,meta))
+        # A large transcript that loses the initial user prompt cannot attach.
+        self.assertIsNone(W.result(self.log([*rows[:2],{'type':'reasoning','data':'x'*65536},*rows[2:]]),self.attempt))
 
     def test_worker_identity_fences_other_terminal_and_never_reads_blocked_worker(self):
         meta={'name':W.name(self.attempt),'address':'fixture-advisor','labels':{W.LABEL:self.attempt,'herdr.role':'worker'},'state':'live','status':{'state':'blocked'}}

@@ -32,7 +32,7 @@ export function connectionRow(t, name, status, collapsed, act) {
 // existing link's local login command. This does not need a selected tab or
 // place a terminal in any space. The app closes the dialog when the PTY ends.
 export function openLoginTerminal(address, name) {
-  openOverlay({ kind: "dialog", width: 640, height: 300, layout: {
+  openOverlay({ kind: "dialog", key: `machine-login-${address}`, width: 640, height: 300, layout: {
     type: "column", children: [
       { type: "block", size: { px: 38 }, content: { mod: "spaces-chat", props: { view: "login-bar", name } } },
       { type: "block", content: { terminal: address } },
@@ -44,7 +44,7 @@ export function loginBar(t, name, close) {
   return h_flex().size_full().px(10).gap(8).items_center().bg(t.raised)
     .child(v_flex().flex_1().min_w(0)
       .child(div().text_size(TEXT.body).text_color(t.foreground).truncate().child(`Reconnect ${name}`))
-      .child(div().text_size(TEXT.id).text_color(t.muted).child("Answer prompts here. Ctrl+C cancels.")))
+      .child(div().text_size(TEXT.id).text_color(t.muted).child("Authenticate here. Ctrl+C cancels.")))
     .child(Button.new("login-close").h(24).px(8).rounded(RADIUS.control).flex_none().text_size(TEXT.label)
       .text_color(t.foreground).accessibility_label("Hide login terminal").tab_stop(true).cursor_pointer()
       .hover(s => s.bg(t.hover)).focus(s => s.border_1().border_color(t.accent))

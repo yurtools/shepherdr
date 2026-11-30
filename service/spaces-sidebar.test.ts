@@ -182,7 +182,7 @@ describe("Machine status and reconnect in the left sidebar", () => {
     await pending;
     expect(commands[2].slice(commands[2].indexOf("--") + 1)).toEqual(["hc", "machine", "login", "--", a.name]);
     expect(overlays).toHaveLength(1);
-    expect(overlays[0]).toMatchObject({ kind: "dialog", layout: { type: "column", children: [
+    expect(overlays[0]).toMatchObject({ kind: "dialog", key: "machine-login-t7", layout: { type: "column", children: [
       { content: { mod: "spaces-chat", props: { view: "login-bar", name: a.name } } }, { content: { terminal: "t7" } },
     ] } });
     expect(nativeActions).toEqual([]);

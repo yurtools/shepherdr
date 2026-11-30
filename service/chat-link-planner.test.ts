@@ -148,7 +148,7 @@ test('stream revisions coalesce and leave stable rows and partial scans alone',(
 
 test('changes before the next draw cannot collect or publish stale work',()=>{
  for(const mutate of [(h:any)=>h.v.query='doc',(h:any)=>h.v.width--,(h:any)=>h.v.zoom++, (h:any)=>h.v.route='other',
-  (h:any)=>h.v.spaceTasks=[],(h:any)=>h.v.end++,(h:any)=>h.v.conv={items:[]},(h:any)=>h.v.pending.push(md('new')),
+  (h:any)=>h.v.spaceTasks=[],(h:any)=>h.v.conv={items:[]},(h:any)=>h.v.pending.push(md('new')),
   (h:any)=>h.v.opened.add('one'),(h:any)=>h.v.unfolded.add('one'),(h:any)=>h.v.rowRevisions.set('one',{revision:99,contentRevision:99})]){
   const h=host(),row=md();h.prepare([row]);mutate(h);h.one();expect(h.stats.collects).toBe(0);expect(h.views.length).toBe(0);
   h.prepare([row]);h.drain();expect(h.lookup(row)).not.toBeNull();
@@ -193,7 +193,7 @@ test('collection restores its state on error and rechecks context before and aft
 
 test('a source update during collection pauses work until draw without losing unchanged pending rows',()=>{
  const h=host(),rows=[md(),md('two')];h.prepare(rows);const bare=h.v.rowBare;
- h.v.rowBare=(...args:any[])=>{const result=bare(...args);h.v.end++;return result;};
+ h.v.rowBare=(...args:any[])=>{const result=bare(...args);h.v.conv={items:[md('new-source')]};return result;};
  h.one();expect(h.views.length).toBe(0);expect(h.jobs.length).toBe(0);
  h.v.rowBare=bare;h.prepare(rows);h.drain();expect(h.lookup(rows[0])).not.toBeNull();expect(h.lookup(rows[1])).not.toBeNull();
 });
@@ -314,3 +314,10 @@ test('same-size replacement by a previously removed ID still reconciles membersh
  h.prepare([b,c]);expect(h.lookup(a)).toBeNull();h.drain();
  expect(h.lookup(c)).not.toBeNull();expect(h.v.linkMarkdownWork.rows.has('a')).toBe(false);
 });
+
+ test('bookkeeping-only tail offsets do not pause an in-flight linked-Markdown collection',()=>{
+  const h=host(),row=md();h.prepare([row]);const bare=h.v.rowBare;
+  h.v.rowBare=(...args:any[])=>{const result=bare(...args);h.v.end++;return result;};
+  h.drain();expect(h.lookup(row)).not.toBeNull();const view=h.lookup(row),stats={...h.stats};
+  h.v.end++;h.prepare([row],false);h.drain();expect(h.lookup(row)).toBe(view);expect(h.stats).toEqual(stats);
+ });

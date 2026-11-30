@@ -162,7 +162,23 @@ test('changes with no rendered news difference keep the same transaction and nev
   const h = fixture('coordinator', true), p = h.plan, before = h.metrics();
   // A task that is already started still has no ready line; an irrelevant
   // summary or transition of a task in another space has nothing to paint.
-  h.v.spaceTasks = [{ ...h.own, summary: 'Not ready' }, { ...h.other, status: 'ready', ready_at: at+10000 }];
+  h.v.spaceTasks = [{ ...h.own, status: 'needs', summary: 'Not ready' }, { ...h.other, status: 'ready', ready_at: at+10000 }];
   h.step(); expect(h.v.history.snapshot === p).toBe(true);
   expect(h.metrics().scrolls).toBe(before.scrolls); expect(h.metrics().keys).toBe(before.keys);
+});
+
+for (const role of ['coordinator','feature','worker']) test(`${role}: log bookkeeping bytes alone do not rebuild displayed history`, async () => {
+  const h=fixture(role,true), p=h.plan, conv=h.v.conv, before=h.metrics();
+  h.v.records=[];h.v.readEpoch=1;h.v.end=100;h.step();
+  const stable=h.v.history.snapshot, start=h.metrics();
+  // Actual pull() path: the reader advanced through bytes that LOG omitted.
+  for(let i=1;i<=3;i++){
+    h.v.log=async()=>({code:0,stdout:`T ${100+i*10} ${h.v.end} ${100+i*10}\n`});
+    await h.v.pull(h.cx);expect(h.v.end).toBe(100+i*10);expect(h.v.conv).toBe(conv);
+    h.step();
+  }
+  const end=h.metrics();
+  console.log('bookkeeping metrics',JSON.stringify({role, rows:p.rows.length,keys:end.keys-start.keys,guesses:end.guesses-start.guesses,scrolls:end.scrolls-start.scrolls}));
+  expect(h.v.history.snapshot===stable).toBe(true);expect(end.keys).toBe(start.keys);expect(end.scrolls).toBe(start.scrolls);
+  expect(h.v.measureGen).toBe(before.generation);
 });

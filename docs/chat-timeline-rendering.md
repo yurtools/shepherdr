@@ -47,7 +47,11 @@ names rather than task progress (the existing linked-Markdown planner); the
 news-only pass preserves that revision. A real message/stream edit still uses
 the Conversation source revision and exact text revision; command/tool
 activity in the conversation, own agent status, card revisions, screens, and
-media continue through the existing paths. No poll was delayed. The existing
+media continue through the existing paths. Another measured invalidation was
+`pull()` advancing the byte offset through log records the reader omitted:
+`conv` stayed immutable but `end` invalidated history and linked Markdown. The
+byte cursor remains part of read-transaction checks, not presentation identity.
+No poll was delayed. The existing
 refocus logic protects a selection, Find and the permission keyboard sink;
 no-op task changes do not clear them. Actual viewport or geometry changes
 still follow the existing anchor and pin behavior.
@@ -77,7 +81,12 @@ not a claim that the host stops painting on notifications. A Ready → Deferred
 change on an existing line prepares 1 instead of 521 keys, makes no new height
 estimates rather than 521, retains 520 of 521 row objects, and requests no
 bottom-follow rather than one. All eight before assertions fail; after they
-pass. The worker's folder-task reader is loaded on discovery, not periodically
+pass. Three bookkeeping-only tail reads on the actual `pull()` path prepared 1,557
+keys/estimates (Assistant/Feature) or 1,551 (worker), and requested bottom-follow
+three times when pinned. With the byte cursor removed from presentation
+identity they prepare zero keys/estimates and request zero scrolls; the read
+cursor still advances and the same Conversation remains published. The
+worker's folder-task reader is loaded on discovery, not periodically
 like an Assistant's space list; the worker fixture exercises the same native
 history invalidation when task metadata is refreshed.
 

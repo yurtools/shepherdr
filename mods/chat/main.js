@@ -3659,7 +3659,10 @@ export default class Chat extends View {
   historyStamp() {
     // News is first so the planner can distinguish a news-only refresh from
     // new messages, card state, activity or other source changes.
-    return [this.historyTaskInputs().news,this.conv,this.end,this.start,this.pending,this.pending?.length,this.replied,this.note,
+    // A tail read can advance its byte cursor through records the log reader
+    // deliberately omits. The immutable Conversation, not the byte offset,
+    // identifies the displayed source.
+    return [this.historyTaskInputs().news,this.conv,this.start,this.pending,this.pending?.length,this.replied,this.note,
       this.status(),this.arts,this.askEnds,this.loadingEarlier,this.historySourceRevision??0,
       this.cards?.revision,this.workerCards?.revision,this.codexCards?.revision,this.secretCards?.revision,
       dayOf(Date.now())];
@@ -4391,7 +4394,7 @@ export default class Chat extends View {
   }
 
   linkedMarkdownInputs() {
-    return [this.conv,this.end,this.pending,this.pending?.length,this.replied];
+    return [this.conv,this.pending,this.pending?.length,this.replied];
   }
 
   linkedMarkdownCurrent(work,entry=null,token=entry?.token) {

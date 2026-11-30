@@ -32,9 +32,11 @@ function run(role) {
   const changed={...task,report:{text:'Synthetic update',left:3},live:[{...task.live[0],status:'working'}]};
   host.tasks=[changed];if(role!=='worker')host.spaceTasks=[changed];
   const quiet=prepare(), k1=keys;
+  host.end=2; // the reader's byte cursor, with no new Conversation
+  const cursor=prepare(), k2=keys;
   host.spaceTasks=role==='worker'?undefined:[{...changed,status:'deferred'}];
   const after=prepare();
-  return {role,host,before,quiet,after,metrics:`${role}: quiet snapshot retained=${quiet===before}; quiet keys=${k1-k0}; ready-change keys=${keys-k1}; generation=${after.generation}`};
+  return {role,host,before,quiet,after,metrics:`${role}: quiet snapshot retained=${quiet===before}; quiet keys=${k1-k0}; cursor retained=${cursor===quiet}; cursor keys=${k2-k1}; ready-change keys=${keys-k2}; generation=${after.generation}`};
 }
 export default class Fixture extends View {
   init(){this.cases=['coordinator','feature','worker'].map(run);}

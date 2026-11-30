@@ -220,10 +220,13 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     return compat.asks.observe(str(b.question,200),str(b.hash,64));
   }
   if (b?.type === 'permission-info') {
-    if (!compat.asks?.information || !['advice','review'].includes(b.command)) throw new Error('Choose Advice or Ask Assistant on a permission card.');
+    if (!compat.asks?.information || !['advice','review','cancel-advice'].includes(b.command)) throw new Error('Choose Advice or Ask Assistant on a permission card.');
     const id = str(b.question,200), hash = str(b.hash,64);
-    const run = () => compat.asks!.information!(id,hash,b.command,argv=>exec(hub,argv,null,20));
-    if (compat.asks.permissionOperation) await compat.asks.permissionOperation(id,hash,b.command,run); else await run();
+    if (b.command==='cancel-advice' && (typeof b.attempt!=='string' || !/^[a-f0-9]{32}$/.test(b.attempt))) throw new Error('Refresh the advice attempt before cancelling.');
+    const run = () => compat.asks!.information!(id,hash,b.command,argv=>exec(hub,argv,null,20),b.command==='cancel-advice'?b.attempt:undefined);
+    // Cancellation must not wait for (or share the lock of) the in-flight advice call.
+    if (b.command==='cancel-advice') await run();
+    else if (compat.asks.permissionOperation) await compat.asks.permissionOperation(id,hash,b.command,run); else await run();
     return {ok:true};
   }
   if (b?.type === "answer" && typeof b.question === "string" && b.question.startsWith("scr-")) {

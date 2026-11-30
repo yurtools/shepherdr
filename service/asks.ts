@@ -72,7 +72,7 @@ export class Asks {
     if (machine) {
       if (!this.hub) return {state:'unknown'};
       const r = await this.hub.call<{code:number;stdout:string}>('machine.exec',{on:machine,argv:['sh','-c',`${THERE}; set -- "$d" "$1"\n${PERMISSION_OBSERVE}`,'observe',local],timeout:10},15_000).catch(()=>null);
-      return r?.code === 0 ? {...permissionObservation(Buffer.from(r.stdout,'base64').toString('utf8'),hash),active} : {state:'unknown'};
+      return r?.code === 0 ? {...permissionObservation(Buffer.from(r.stdout,'base64').toString('utf8'),hash,local),active} : {state:'unknown'};
     }
     const path = join(dir(),'req',`${local}.json`), ans = join(dir(),'ans',`${local}.json`);
     try {
@@ -81,7 +81,7 @@ export class Asks {
       const text = readFileSync(path,'utf8'), req = JSON.parse(text);
       if (requestHash(req) !== hash) return {state:'replaced'};
       const sidecar = (kind:string) => { try {return readFileSync(join(dir(),'req',`${local}.${kind}`),'utf8');} catch {return undefined;} };
-      const approval = permissionStatus(req,sidecar('status'),sidecar('advice'));
+      const approval = permissionStatus(req,sidecar('status'),sidecar('advice'),local);
       if (existsSync(ans) || !existsSync(path)) return {state:'closed'};
       if (readFileSync(path,'utf8') !== text) return {state:'unknown'};
       return {state:'open',approval,active};
@@ -149,7 +149,7 @@ export class Asks {
           try {
             const req = JSON.parse(body);
             if (this.remoteClosed.has(permissionKey(id,requestHash(req))!)) continue;
-            const old = this.open.get(id), approval = permissionStatus(req, statuses.get(local), advice.get(local));
+            const old = this.open.get(id), approval = permissionStatus(req, statuses.get(local), advice.get(local), local);
             const next = { id, terminal: `${m}/${local.split(".")[0]}`, at: old?.at ?? askAt(local), req, words: words(req), approval, machine: m, local };
             if (JSON.stringify(old) !== JSON.stringify(next)) { this.open.set(id, next); changed = true; }
           } catch {}
@@ -183,7 +183,7 @@ export class Asks {
         let metadata; try { metadata = readFileSync(join(dir(), "req", `${id}.status`), "utf8"); } catch {}
         let advice; try { advice = readFileSync(join(dir(), "req", `${id}.advice`), "utf8"); } catch {}
         if (existsSync(join(dir(), "ans", n)) || !existsSync(join(dir(), "req", n))) continue;
-        next.set(id, { id, terminal: id.split(".")[0], at: this.open.get(id)?.at ?? statSync(join(dir(), "req", n)).mtimeMs, req, words: words(req), approval: permissionStatus(req, metadata, advice) });
+        next.set(id, { id, terminal: id.split(".")[0], at: this.open.get(id)?.at ?? statSync(join(dir(), "req", n)).mtimeMs, req, words: words(req), approval: permissionStatus(req, metadata, advice, id) });
       } catch {}
     }
     let changed = next.size !== this.open.size || [...next].some(([k, v]) => JSON.stringify(this.open.get(k)) !== JSON.stringify(v));
@@ -200,15 +200,17 @@ export class Asks {
   of(terminal: string) { return [...this.open.values()].filter((a) => a.terminal === terminal); }
 
   /** Informational requests never go through answer(), nor remove a pending card. */
-  async information(id: string, hash: string, command: 'advice' | 'review', run: (argv: string[]) => Promise<{code: number}>) {
+  async information(id: string, hash: string, command: 'advice' | 'review' | 'cancel-advice', run: (argv: string[]) => Promise<{code: number}>, attempt?: string) {
     const ask = this.open.get(id);
     if (!ask || ask.machine || ask.words?.kind !== 'permission') throw new Error('Use the original local execution permission card.');
     const path = join(dir(), 'req', `${id}.json`);
     let fresh; try { fresh = JSON.parse(readFileSync(path, 'utf8')); } catch {}
     if (!fresh || hash !== requestHash(ask.req) || hash !== requestHash(fresh) || existsSync(join(dir(), 'ans', `${id}.json`))) throw new Error('That request changed or closed. Refresh the card.');
-    const result = await run(['python3', join(appHome(), 'mods/chat/approval-policy.py'), command, '--request', path, '--terminal', ask.terminal, '--hash', hash]);
+    if (command === 'cancel-advice' && (!attempt || !/^[a-f0-9]{32}$/.test(attempt))) throw new Error('Refresh the advice attempt before cancelling.');
+    const result = await run(['python3', join(appHome(), 'mods/chat/approval-policy.py'), command, '--request', path, '--terminal', ask.terminal, '--hash', hash,
+      ...(command === 'cancel-advice' ? ['--attempt',attempt!] : [])]);
     this.read();
-    if (result.code !== 0) throw new Error('The Assistant could not receive this request. Refresh the card and try again.');
+    if (result.code !== 0) throw new Error('The information request could not be confirmed. Refresh the card and try again.');
   }
 
   /** Answers it as the window's card would: a permission or plan allowed or declined, a question's pick. */

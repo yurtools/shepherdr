@@ -133,7 +133,7 @@ async function readAsks() {
     let req; try { req = JSON.parse(await readTextFile(`${ASKS()}/req/${id}.json`)); } catch {}
     const metadata = await readTextFile(`${ASKS()}/req/${id}.status`).catch(() => null);
     const advice = await readTextFile(`${ASKS()}/req/${id}.advice`).catch(() => null);
-    return { id, terminal: id.split(".")[0], ...(req ? { requestHash: requestHash(req), approval: permissionStatus(req, metadata, advice) } : {}) };
+    return { id, terminal: id.split(".")[0], ...(req ? { requestHash: requestHash(req), approval: permissionStatus(req, metadata, advice, id) } : {}) };
   }));
   // Codex's (it waits on the hook) that came on screen as a terminal goes back to it; Claude's
   // terminal shows its prompt anyway, and releasing it would close its card on the web too.

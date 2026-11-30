@@ -788,8 +788,6 @@ def audit_result(req,ctx,out):
 def _evaluate(path, terminal=None):
  req,ctx=request_context(path,terminal)
  if not is_permission(req):return {'action':'wait','reason':'Plans and questions require their own answer.'}
- from . import approval_advice
- if approval_advice.own_command(req,ctx):return response('allow','Owning Assistant may submit information only.','advice-control')
  if own_feature_name(req,ctx):return response('allow','Feature Assistant may name its own feature.','feature-name')
  if own_review_command(req,ctx):return response('allow','Designated Assistant may submit this exact review decision.','review-control')
  saved=rules();opts=settings(ctx);missing=None

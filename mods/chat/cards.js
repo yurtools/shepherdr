@@ -1,5 +1,5 @@
 import { permissionFeedback } from "./core/permission-presentation.js";
-import { rememberedControls, adviceControl } from "./approval-cards.js";
+import { rememberedControls, adviceControl, cancelAdviceControl } from "./approval-cards.js";
 // The card that answers what Claude asks through the PermissionRequest hook (asks.js): a
 // permission or a plan (Allow / Deny), or questions (AskUserQuestion: steps, options, "Other…",
 // "Chat about this", one Submit). The chat shows it in the conversation where it was asked, as
@@ -87,7 +87,7 @@ export class AskCards {
         fn: (cx) => this.host.reply(ask,w.kind === "plan" ? deny("The person didn't approve this plan yet. Ask them what to change.") : deny(),cx) });
       if(status&&!w.unread)ctls.push(adviceControl(ask,this.host));
       out.push({ key: "actions", kind: "controls", align: "start", ctls });
-      if (status && !w.unread) out.push({key:'advice-wait',kind:'controls',ctls:[{id:`ask-stop-advice-${id}`,label:'Stop advice wait',look:'link',permissionAction:'stopAdvice',disabled:true,fn:cx=>{this.host.stopAdvice?.(ask);cx.notify();}}]});
+      if (status && !w.unread) out.push({key:'advice-wait',kind:'controls',ctls:[cancelAdviceControl(ask,this.host)]});
       if(w.kind==='permission'&&(ask.machine??this.host.machine?.()))out.push({key:'advice-remote',kind:'text',tone:'muted',text:'Advice and Assistant review require the original machine’s compatible permission card.'});
       const remembered=rememberedControls(ask,this.host);
       if(remembered.length){out.push({key:"rule-actions",kind:"controls",align:"start",ctls:remembered.slice(0,2)});out.push({key:"review-action",kind:"controls",align:"start",ctls:remembered.slice(2)});}

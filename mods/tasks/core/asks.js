@@ -67,7 +67,7 @@ function reviewReason(v, limit = 400) {
     .replace(/((?:token|password|secret|api[_-]?key|authorization|cookie|credential)["']?\s*[=:\s]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[redacted]').slice(0,limit);
 }
 export const ADVICE_NOTE = 'Advice only. The permission is still waiting; you can decide here.';
-export const INFORMATION_NOTE = 'Advice explains only. Ask Assistant requests a review that can allow, deny, or return the decision to you.';
+export const INFORMATION_NOTE = 'Independent Advice sends only a redacted operation description to OpenAI for explanation. Ask Assistant requests a review that can allow, deny, or return the decision to you.';
 const ADVICE_STATES = {
   processing: 'Finding the owning Assistant for advice…',
   unavailable: 'Advice is unavailable. You can try again or decide here.',
@@ -92,10 +92,30 @@ function adviceText(state, v, ownerType) {
   }
   return typeof state === 'string' && Object.hasOwn(ADVICE_STATES,state) ? ADVICE_STATES[state] : undefined;
 }
-export function permissionAdvice(req, metadata) {
+/** @param {string} [id] Original local hook ID (required for independent advice). */
+export function permissionAdvice(req, metadata, id) {
   let v; try { v = typeof metadata === 'string' ? JSON.parse(metadata) : metadata; } catch { return undefined; }
   if (v?.version !== 1 || v.request_hash !== requestHash(req)) return undefined;
   const state = ['processing','pending'].includes(v.state) && Number.isFinite(v.expires) && v.expires * 1000 <= Date.now() ? 'expired' : v.state === 'unavailable' && v.delivery === 'failed' ? 'failed' : v.state;
+  if (v.source === 'independent') {
+    if (!id || v.request_id !== id || typeof v.attempt !== 'string' || !/^[a-f0-9]{32}$/.test(v.attempt)) return undefined;
+    const info = {state, source:'independent', attempt:v.attempt, requestHash:v.request_hash,
+      note:'Advice only, based on redacted information. The permission is still waiting; you can decide here.'};
+    if (state === 'ready') {
+      const summary = reviewReason(v.summary), detail = reviewReason(v.detail, 2400);
+      return summary && detail ? {...info,text:summary,detail} : undefined;
+    }
+    const text = ({
+      processing:'Preparing an independent advice request…',
+      pending:'Independent reviewer is preparing advice. No command will run.',
+      unavailable:'Independent Advice is not configured on this machine. You can still decide or ask the Assistant.',
+      busy:'Both independent advice slots are in use. No advice was sent. Try again shortly.',
+      failed:'Independent Advice did not return a usable explanation. Try again or decide here.',
+      expired:'Independent Advice timed out. Try again or decide here.',
+      cancelled:'Independent Advice cancelled. No decision was sent.',
+    })[state];
+    return typeof text === 'string' ? {...info,text} : undefined;
+  }
   const owner = typeof v.owner === 'string' && /^[\w.-]+$/.test(v.owner) ? v.owner : undefined;
   const ownerType = ['feature','space'].includes(v.owner_type) ? v.owner_type : undefined;
   if (state === 'ready') {
@@ -105,9 +125,11 @@ export function permissionAdvice(req, metadata) {
   const text = adviceText(state, v, ownerType);
   return text ? { state, text, note: ADVICE_NOTE, ...(owner ? {owner} : {}), ...(ownerType ? {ownerType} : {}), requestHash: v.request_hash } : undefined;
 }
-export function permissionStatus(req, metadata, adviceMetadata) {
+/** @param {any} [adviceMetadata]
+ * @param {string} [id] Original local hook ID. */
+export function permissionStatus(req, metadata, adviceMetadata, id) {
   const value = decisionStatus(req, metadata);
-  const advice = value && permissionAdvice(req, adviceMetadata);
+  const advice = value && permissionAdvice(req, adviceMetadata, id);
   return advice ? { ...value, advice } : value;
 }
 function reviewProgress(v, who) {

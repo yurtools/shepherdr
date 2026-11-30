@@ -237,3 +237,14 @@ test('concurrent copied web submissions have one in-flight operation, while advi
  release();await Promise.all([first,advice]);expect(await asks.observe(id,hash)).toMatchObject({active:false});
  rmSync(join(dir,'req',`${id}.json`));
 });
+
+test('cancel independent advice accepts only a bound local request and attempt',async()=>{
+ const id='cancel.1700000000.1',req={tool_name:'Bash',tool_input:{command:'git status'}},hash=requestHash(req),attempt='1'.repeat(32);
+ put(id,req);const asks=new Asks();(asks as any).read();
+ const calls:string[][]=[];const run=async(argv:string[])=>{calls.push(argv);return{code:0}};
+ await asks.information(id,hash,'cancel-advice',run,attempt);
+ expect(calls[0]).toEqual(['python3',join(home,'mods/chat/approval-policy.py'),'cancel-advice','--request',join(dir,'req',id+'.json'),'--terminal','cancel','--hash',hash,'--attempt',attempt]);
+ await expect(asks.information(id,hash,'cancel-advice',run,'bad')).rejects.toThrow('attempt');
+ await expect(asks.information(id,'wrong','cancel-advice',run,attempt)).rejects.toThrow('changed or closed');
+ expect(calls).toHaveLength(1);expect(existsSync(join(dir,'ans',id+'.json'))).toBe(false);
+});

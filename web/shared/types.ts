@@ -423,7 +423,7 @@ export interface Question {
   title: string
   kind: 'Form' | 'Question' | 'Plan'
   /** Execution permission lifecycle; absent on ordinary questions, plans and older sources. */
-  approval?: { state: string; text: string; detail?: string; attention: boolean; advice?: { state: string; text: string; detail?: string; note: string; owner?: string; ownerType?: string; requestHash: string } }
+  approval?: { state: string; text: string; detail?: string; attention: boolean; advice?: { state: string; text: string; detail?: string; note: string; owner?: string; ownerType?: string; requestHash: string; source?: 'independent'; attempt?: string } }
   requestHash?: string
   permissionLocal?: boolean
   steps?: string[]
@@ -1263,6 +1263,7 @@ export interface Snapshot {
 export type Action =
   | { type: 'permission-state'; question: string; hash: string }
   | { type: 'permission-info'; question: string; hash: string; command: 'advice' | 'review' }
+  | { type: 'permission-info'; question: string; hash: string; command: 'cancel-advice'; attempt: string }
   | { type: 'evidence'; task: string }
   | { type: 'accept'; task: string; expect?: string; preceding?: string[] }
   | { type: 'later'; task: string; restore?: boolean }

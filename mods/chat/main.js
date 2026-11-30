@@ -846,7 +846,7 @@ export default class Chat extends View {
       let req = null;
       try { req = JSON.parse(text); } catch {}
       const w = req ? words(req) : { kind: "permission", title: UNREAD_APPROVAL, detail: "", unread: true };
-      const approval = permissionStatus(req, statuses.get(id), advice.get(id)), old = this.asks.find(a => a.id === id);
+      const approval = permissionStatus(req, statuses.get(id), advice.get(id), id), old = this.asks.find(a => a.id === id);
       kept.push({ id, req, words: w, approval, machine, sourceAddress: address, sourceEpoch: epoch,
         ...(w.kind === "permission" ? { requestHash: requestHash(req) } : {}) });
       if ((!old || old.approval?.attention === false) && approval?.attention !== false) added = true;
@@ -904,7 +904,7 @@ export default class Chat extends View {
         }
         continue;
       }
-      const approval = permissionStatus(req, metadata, advice), old = this.asks.find(a => a.id === id);
+      const approval = permissionStatus(req, metadata, advice, id), old = this.asks.find(a => a.id === id);
       kept.push({ id, req, words: w, approval, sourceAddress: address, sourceEpoch: epoch,
         ...(w.kind === "permission" ? { requestHash: requestHash(req) } : {}) });
       if ((!old || old.approval?.attention === false) && approval?.attention !== false) added = true;

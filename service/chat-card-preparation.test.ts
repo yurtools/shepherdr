@@ -20,7 +20,7 @@ function cards() {
   // Even the real permission control factories can be used here: their only
   // delivery/dialog dependencies are inert counters, never a helper process.
   const approval = new Function('appHome', 'approvalCall', 'approvalDialog', 'toast', 'plainError', 'requestHash',
-    strip('approval-cards.js') + '\nreturn {adviceControl,rememberedControls};')(
+    strip('approval-cards.js') + '\nreturn {adviceControl,cancelAdviceControl,rememberedControls};')(
     () => '/synthetic', async (command: string) => { sent.push([command]); return {}; },
     (_command: string, ask: any) => sent.push(['dialog', ask.id]), () => {}, String, asks.requestHash);
   const deps: any = { ...asks, ...presentation, InputState, div, ...approval };

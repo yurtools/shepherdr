@@ -54,6 +54,7 @@ export function presentPermissionStrip(s, entry) {
   let changed = false;
   const ctls = s.ctls.map(c => {
     if (c.permissionAction === 'stopAdvice') {
+      if (c.independent) return c; // authoritative attempt, even in another view
       const disabled = !entry.advice || entry.advice.stopped || !permissionBlocked(entry,'advice') || entry.advice.statusState === 'ready' || entry.closed;
       if (disabled === c.disabled) return c;
       changed = true; return {...c,disabled};

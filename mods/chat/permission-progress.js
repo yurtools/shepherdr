@@ -39,7 +39,7 @@ export function pollNativePermission(ask, machine, dir, cx) {
       const on = ask.machine ?? machine;
       const r = on ? await exec('hc',['exec','--on',on,'sh','-c',`d="\${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/chat-asks"; set -- "$d" "$1"\n${PERMISSION_OBSERVE}`, 'observe',ask.id],{timeout:15000})
         : await exec('sh',['-c',PERMISSION_OBSERVE,'observe',dir,ask.id],{timeout:10000});
-      if (journal.reconcile(probe,r.code === 0 ? permissionObservation(r.stdout,hash) : {state:'unknown'})) cx.notify();
+      if (journal.reconcile(probe,r.code === 0 ? permissionObservation(r.stdout,hash,ask.id) : {state:'unknown'})) cx.notify();
     } catch { if (journal.reconcile(probe,{state:'unknown'})) cx.notify(); } finally { if (probing.get(key) === started) probing.delete(key); }
   });
 }

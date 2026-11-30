@@ -16,6 +16,24 @@ Assistants, Feature Assistants, resumed sessions and **Beside** views. Use the
 existing **Chat / Terminal** switch to change views of the same running agent.
 Opening an already-open view focuses it and keeps its current selection.
 
+### Reconnect a linked machine
+
+In the native Spaces sidebar, **Needs login** means the local core reports that
+the existing SSH link needs to authenticate again. Click **Reconnect** on that
+machine's entry to open `hc machine login` in a local terminal over your current
+view. Answer any prompts in the terminal itself; press Ctrl+C there to cancel.
+If you close the view while login is still running, **Continue** reopens the same
+terminal. The status changes when the core reports a new state. If login ends
+without reconnecting, you can try again.
+
+**Connecting…** means the core is trying to connect. **Disconnected** means
+the link is not connected, but does not establish why. **Refresh** only checks
+the link status: the supported manual login command is for links that need
+login, not a general network or core repair. A different core answering on a
+linked machine needs separate attention. Reconnect does not remove or replace
+the link, change trust, close spaces, or stop their terminals. On a narrow sidebar
+rail the action has a compact symbol and a descriptive tooltip and accessible label.
+
 Feature status includes its live workers, so a waiting Feature Assistant with a
 working worker shows **Working · 1 worker**, rather than Paused. Worker Chat selects
 the main CLI conversation even when Codex also holds internal Auto-review logs.

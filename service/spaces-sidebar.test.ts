@@ -3,29 +3,8 @@
 // No window runs here, so gpui and herdr are stand-ins: an element's child()/children() refuse what herdr-app refuses.
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 import { fakeHerdr } from "./fake-herdr";
-import { fakeGpuiBase, fakeGpuiKit } from "./fake-gpui";
-
-const EL = Symbol("element");
-const ok = (v: unknown) => typeof v === "string" || typeof v === "number" || (v !== null && typeof v === "object" && (v as any)[EL]);
-function el(): any {
-  const self: any = new Proxy({ [EL]: true }, {
-    get(target, k) {
-      if (k === EL) return true;
-      if (k === "child") return (v: unknown) => {
-        if (!ok(v)) throw new TypeError(`child(value) expects an element, a string, or an entity from cx.new(Class, props); got ${v}`);
-        return self;
-      };
-      if (k === "children") return (vs: unknown[]) => {
-        for (const v of vs) if (!ok(v)) throw new TypeError(`children() got ${v}`);
-        return self;
-      };
-      if (k === "when") return (c: unknown, f: (e: any) => any) => (c ? f(self) : self);
-      if (k === "then") return undefined;
-      return (target as any)[k] ?? (() => self);
-    },
-  });
-  return self;
-}
+import { fakeGpuiBase, fakeGpuiKit, EL, built, byId, handler, element } from "./fake-gpui";
+const el = () => element();
 
 const shared = new Map<string, unknown>();
 // #1010: a linked machine's Autopilot file, read there (exec with { on }); this computer's through readTextFile.
@@ -53,7 +32,7 @@ const herdr = {
 mock.module("herdr", () => fakeHerdr(herdr));
 mock.module("gpui-kit", () => fakeGpuiKit({ View: class {}, div: el, svg: el, image: el }));
 mock.module("gpui-base", () => fakeGpuiBase({
-  v_flex: el, h_flex: el, Input: el, InputState: class {}, VirtualListScrollHandle: class {}, v_virtual_list: el, Scrollbar: el,
+  v_flex: el, h_flex: el, Button: { new: (id: string) => element("Button").id(id) }, Input: el, InputState: class {}, VirtualListScrollHandle: class {}, v_virtual_list: el, Scrollbar: el,
 }));
 (globalThis as any).localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 
@@ -134,5 +113,54 @@ describe("Autopilot rocket for a linked machine's spaces (GitHub #1010)", () => 
     await read(s); await read(s); await read(s);
     expect(s.pilots.has("vmb/sp1")).toBe(false);
     expect(s.pilotMark(liveSpaces[1], theme)).toBeNull();
+  });
+});
+
+
+describe("Machine status and reconnect in the left sidebar", () => {
+  const a = { name: "remote-a", id: "a", state: "needs_login" };
+  const b = { name: "remote-b", id: "b", state: "unreachable" };
+  const healthy = { name: "healthy", id: "c", state: "connected" };
+  const s3 = { ...space("remote-a/s3"), machine: a.name };
+  const make = () => {
+    shared.clear(); sidebarPx = 260; liveSpaces = [space("s1", true), s3];
+    machinesNow = [{ name: null, layout: "ready" }, { name: a.name, layout: "offline" }];
+    const s: any = new Spaces(); s.init({}, cx);
+    s.links.machines = [a, b, healthy]; s.links.read = true;
+    return s;
+  };
+  const text = (node: any): string[] => typeof node === "string" ? [node] : (node?.kids ?? []).flatMap(text);
+  const render = (s: any, narrow = false) => { built.length = 0; return s.grouped(theme, narrow); };
+  test("machine rows expose exact actions and accessible labels without changing selection or folding", () => {
+    const s = make(); render(s);
+    const login = byId("machine-reconnect-remote-a");
+    expect(text(byId("machine-connection-remote-a"))).toEqual(["Needs login", "Reconnect", "The link needs SSH login again."]);
+    expect(login.calls).toContainEqual(["accessibility_label", ["Reconnect remote-a. remote-a: Needs login. The link needs SSH login again."]]);
+    expect(login.calls).toContainEqual(["tab_stop", [true]]);
+    expect(text(byId("machine-reconnect-remote-b"))).toEqual(["Refresh"]);
+    expect(byId("machine-reconnect-healthy")).toBeUndefined();
+    const actions: unknown[] = [];
+    s.reconnectMachine = (m: unknown, intent: unknown) => { actions.push([m, intent]); };
+    let stopped = false;
+    handler(login, "on_click")!({}, { stop_propagation: () => { stopped = true; } });
+    expect(stopped).toBe(true); expect(actions).toEqual([[a, "login"]]);
+    expect(s.openOffline.size).toBe(0); expect(s.movingMachine).toBeUndefined();
+    expect(liveSpaces.find(sp => sp.active)?.id).toBe("s1");
+    expect(s.visible().map((r: any) => r.w.id)).toContain(s3.id);
+    s.openOffline.add(a.name); render(s);
+    expect(s.visible().map((r: any) => r.w.id)).toContain(s3.id);
+  });
+  test("narrow rail has a labelled action; pending and recovered rows update", () => {
+    const s = make(); render(s, true);
+    expect(text(byId("machine-reconnect-remote-a"))).toEqual(["↻"]);
+    expect(byId("machine-reconnect-remote-a").calls).toContainEqual(["tab_stop", [true]]);
+    s.links.busy.add(JSON.stringify([a.id, a.name])); render(s);
+    expect(text(byId("machine-reconnect-remote-a"))).toEqual(["Checking…"]);
+    expect(handler(byId("machine-reconnect-remote-a"), "on_click")).toBeUndefined();
+    s.links.busy.clear(); s.links.active.set(JSON.stringify([a.id, a.name]), "t7"); render(s);
+    expect(text(byId("machine-reconnect-remote-a"))).toEqual(["Continue"]);
+    s.links.machines = [{ ...a, state: "connected" }, b, healthy]; render(s);
+    expect(byId("machine-reconnect-remote-a")).toBeUndefined();
+    expect(byId("machine-add-remote-a")).toBeDefined();
   });
 });

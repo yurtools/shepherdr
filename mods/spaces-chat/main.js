@@ -8,7 +8,8 @@ import { BoundedWait, TIMEOUT, DISPOSED } from "./bounded-wait.js";
 // (Pin / Unpin in a space's menu, or a drag in and out). A machine header's right-click renames
 // it: the name and emoji the sidebar shows. A space nobody named reads after where it is
 // (nameOf: "Home", its repo, its folder); two with one name on a machine show their folder dim.
-// A machine that isn't connected reads "Offline", dimmed and folded, with no + or meter.
+// A machine that isn't connected is dimmed and folded, with its link status
+// and (for a link that needs login) a local interactive reconnect control.
 // Opened as an overlay (props.view), this mod is instead one of its menus (popups.js), the
 // rename and New section dialog (rename.js) or that dialog's icon picker (icon.js).
 
@@ -32,6 +33,8 @@ import { spaceName, gitTail, tilde, sharedNames, inOrder, withOrder, machinesInO
 import { coordinatorTab } from "./coordinator.js";
 import { WORKTREE_RE, SH } from "./core/paths.js";
 import { dirsReady } from "./dirs.js";
+import { MachineLinks } from "./machine-links.js";
+import { connectionRow } from "./machine-connection-row.js";
 
 const POPUPS = { add: Menu, space: Menu, section: Menu, icon: IconPicker, rename: Rename, machine: MachinePopup };
 
@@ -137,12 +140,13 @@ export default class Spaces extends View {
     this.over = null; // where it would land: "space:<id>", "section:<id>" (its end) or "top:<machine>"
     this.peek = null; // a folded section opened while a space is dragged over it
     this.unread = new Set(); // spaces whose Assistant has something new (unread.js)
-    this.machines = [];
+    this.links = new MachineLinks(hc, address => run("terminal.peek", { terminal: address }));
     this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
     this.openOffline = new Set(); // offline machines opened anyway (they start folded)
-    this.machinesRead = false; // hc machine ls answered once: a machine missing from it is offline
     this.refreshMachines(cx);
     cx.timer.every(15000, cx => this.refreshMachines(cx));
+    // Only status reads, not retries. Catch the end of a login promptly.
+    cx.timer.every(3000, cx => { if (this.links.pending) this.refreshMachines(cx); });
     // Each space on Autopilot, this computer's and linked machines' (herdr-task's ~/.local/share/shepherdr/tasks/.autopilot.json): "on", or "waking"
     // while a wake runs or waits for its Assistant; its row shows a mark (row()). Read every 5 s.
     this.pilots = new Map();
@@ -298,12 +302,15 @@ export default class Spaces extends View {
 
   refreshMachines(cx) {
     cx.spawn(async cx => {
-      try {
-        const r = await hc(["machine", "ls", "--json"]);
-        if (r.code === 0) { this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary); this.machinesRead = true; }
-      } catch {}
+      await this.links.refresh();
       cx.notify();
     });
+  }
+
+  reconnectMachine(machine, intent, cx) {
+    // The guard is set synchronously by act, before the first await. Each
+    // machine has its own attempt, and Continue only shows its existing PTY.
+    cx.spawn(async cx => { await this.links.act(machine, intent, () => cx.notify()); });
   }
 
   // One look at a time, each place once however often it was asked for meanwhile.
@@ -438,10 +445,10 @@ export default class Spaces extends View {
     // A machine's spaces: those in no section first, then its sections (the rail has none).
     const body = (m, mine) => (collapsed ? mine.map(draw) : this.sectioned(m, all.filter((r) => (r.w.machine ?? null) === m), t));
     // the other machines as hc lists them (as the web app's), then any only a space names
-    const remote = [...new Set([...this.machines.map(m => m.name), ...rows.map(r => r.w.machine).filter(Boolean)])];
+    const remote = [...new Set([...this.links.machines.map(m => m.name), ...rows.map(r => r.w.machine).filter(Boolean)])];
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
-      return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
+      return layout === "loading" || (!layout && this.links.machines.some(k => k.name === m && k.state === "connected"))
         || spaces().some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => div().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(8).flex().items_center().text_size(TEXT.label).text_color(t.dim).child(collapsed ? "…" : "Loading…");
@@ -452,11 +459,12 @@ export default class Spaces extends View {
     this.machineOrder = machineNames;
     return [...pinned, ...machineNames.flatMap((m) => {
       const mine = rows.filter((r) => (r.w.machine ?? null) === m);
-      const machine = this.machines.find(k => k.name === m);
+      const machine = this.links.machines.find(k => k.name === m);
       // Not known yet (hc hasn't answered): neither connected nor offline.
-      const state = !m ? "connected" : machine?.state ?? (this.machinesRead ? "unreachable" : null);
+      const state = !m ? "connected" : machine?.state ?? (this.links.read ? "unreachable" : null);
       const connected = state === "connected";
       const offline = state !== null && !connected;
+      const connection = this.links.status(machine, state);
       // Offline, it starts folded; a click opens it for now.
       const folded = offline ? !this.openOffline.has(m) : this.folded.has(m);
       const health = this.stats?.[m ?? ""];
@@ -464,9 +472,10 @@ export default class Spaces extends View {
       const out = this.pressed && (sectionOf(this.pressed) || data().pinned.includes(this.pressed)) && this.over === `top:${m}`;
       // The machine's header: its group's title (12, medium, the text color), above its sections
       // and spaces. Connected: its + (New space, New section) and its meter; a red dot only when its
-      // health couldn't be read. Offline: the word, dimmed, nothing else.
+      // health couldn't be read. Offline: its status and action directly below.
       const head = h_flex().relative().id(`machine-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 2 : 8).gap(7).items_center()
         .rounded(RADIUS.card).text_size(TEXT.label).font_medium().text_color(offline ? t.dim : t.foreground)
+        .when(collapsed, el => el.tooltip(`${machineLook(m).name}${connection ? ` · ${connection.label}: ${connection.reason}` : ""}`))
         .cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => {
           if (offline) this.openOffline.has(m) ? this.openOffline.delete(m) : this.openOffline.add(m);
@@ -489,7 +498,6 @@ export default class Spaces extends View {
           ? div().w(14).flex_none().flex().justify_center().text_size(12).when(offline, el => el.opacity(0.5)).child(machineLook(m).icon)
           : svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(14).flex_none().text_color(offline ? t.dim : t.muted))
         .when(!collapsed, el => el.child(div().flex_1().min_w(0).truncate().child(machineLook(m).name))
-          .when(offline, el => el.child(div().flex_none().font_normal().child(state === "connecting" ? "Connecting\u2026" : "Offline")))
           // + (New space or New section, there) hugging its one meter. HERD-70.
           .when(connected, el => el.child(h_flex().flex_none().gap(2).items_center()
             .child(div().id(`machine-add-${m ?? "local"}`).size(20).flex_none().flex().items_center().justify_center().rounded(RADIUS.control)
@@ -502,7 +510,8 @@ export default class Spaces extends View {
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim)));
       const own = !collapsed && sectionsOf(m).length;
       // An empty machine is just its header: its + makes a space.
-      return [head, ...(folded ? [] : mine.length || own ? body(m, mine) : loading(m) ? [loadingRow(m)] : [])];
+      return [head, ...(connection ? [connectionRow(t, m, connection, collapsed, (intent, cx) => this.reconnectMachine(machine, intent, cx))] : []),
+        ...(folded ? [] : mine.length || own ? body(m, mine) : loading(m) ? [loadingRow(m)] : [])];
     })];
   }
 

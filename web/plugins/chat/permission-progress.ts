@@ -1,0 +1,66 @@
+// All mounted copies (timeline, worker card, Needs you) read one journal.
+// Reload/reconnect never repeats a request: it resumes a read-only probe.
+import { useEffect, useSyncExternalStore } from 'react'
+import { HttpError } from '@client/uploads.ts'
+import { act } from '@client/kernel.ts'
+import { permissionJournal, permissionKey, permissionPending, permissionBlocked, permissionFeedback } from '@core/permission-presentation.js'
+import type { Action, Question } from '@shared/types.ts'
+
+const STORE = 'shepherdr.permission-progress'
+let fallback: Record<string, unknown> = {}, memoryOnly = false
+const listeners = new Set<() => void>()
+const signal = () => { for (const fn of listeners) fn() }
+const read = () => { if (memoryOnly) return fallback; try { return JSON.parse(localStorage.getItem(STORE) || '{}') } catch { return fallback } }
+const write = (value: Record<string, unknown>) => {
+  fallback = value
+  try { localStorage.setItem(STORE, JSON.stringify(value)) } catch { memoryOnly = true }
+  signal()
+}
+const journal = permissionJournal(read,write)
+const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listeners.delete(fn) } }
+if (typeof window !== 'undefined') window.addEventListener('storage',e=>{if(e.key===STORE)signal()})
+
+const probing = new Set<string>()
+async function reconcile(key: string, q: Question) {
+  if (!permissionPending(journal.get(key)) || probing.has(key) || !q.requestHash) return
+  journal.expire(key)
+  const probe = journal.observation(key)
+  probing.add(key)
+  try {
+    const value = await act({type:'permission-state',question:q.id,hash:q.requestHash},AbortSignal.timeout(16_000))
+    journal.reconcile(probe,value)
+  } catch { journal.reconcile(probe,{state:'unknown'}) }
+  finally { probing.delete(key) }
+}
+
+type PermissionAction = 'allow' | 'deny' | 'dismiss' | 'terminal' | 'review' | 'advice'
+export function usePermissionProgress(q: Question) {
+  const key = q.requestHash && q.sent === undefined && !q.closed ? permissionKey(q.id,q.requestHash) : null
+  const version = useSyncExternalStore(subscribe,()=>JSON.stringify(journal.get(key) ?? null),()=> 'null')
+  const entry = JSON.parse(version)
+  const pending = permissionPending(entry)
+  useEffect(()=>{
+    if (!key || !pending) return
+    void reconcile(key,q)
+    const timer = setInterval(()=>void reconcile(key,q),3000)
+    return ()=>clearInterval(timer)
+  },[key,pending])
+  const start = async (action: PermissionAction, body: Action) => {
+    if (!key) return false
+    const attempt = journal.begin(key,action,q.approval)
+    if (!attempt) return false
+    try {
+      const value = await act(body,AbortSignal.timeout(25_000))
+      const delivered = value?.ok === true
+      journal.finish(attempt,delivered?'delivered':value?.ok===false?'failed':'uncertain')
+      return delivered
+    } catch(e) {
+      journal.finish(attempt, e instanceof Error && ['TimeoutError','AbortError'].includes(e.name) ? 'timeout' : e instanceof HttpError && e.status===400 && q.permissionLocal === true ? 'failed' : 'uncertain')
+      return false
+    } finally { void reconcile(key,q) }
+  }
+  return {key,entry,start,blocked:(action: PermissionAction)=>permissionBlocked(entry,action),
+    decision:permissionFeedback(entry,'decision'), advice:permissionFeedback(entry,'advice'),
+    stopAdvice:()=>journal.stopAdvice(key)}
+}
+export type PermissionProgress = ReturnType<typeof usePermissionProgress>

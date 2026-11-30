@@ -58,7 +58,9 @@ import { asPerson } from "./core/person.js";
 import { AskCards, linkCtl } from "./cards.js";
 import * as strips from "./strips.js";
 import { columnEdges, innerOf as permissionInner, permissionLayout, permissionHeight, permissionHit, COLUMN_PAD } from "./permission-layout.js";
-import { permissionBinding, permissionTaskKey, matchesPermission, matchesInbox, exactPayload, unavailablePermissionStrip } from "./permission-interaction.js";
+import { nativePermission, startNativePermission, stopNativeAdvice, pollNativePermission } from "./permission-progress.js";
+import { permissionBlocked } from "./core/permission-presentation.js";
+import { permissionBinding, permissionTaskKey, matchesPermission, matchesInbox, exactPayload, unavailablePermissionStrip, presentPermissionStrip } from "./permission-interaction.js";
 import { button, red, green, amber, H, RADIUS, TEXT, toast, toastWho, plainError } from "./ui.js";
 import { openViewer, noteChatArea } from "./artview.js";
 import { KEY_HOLDER, holdKeys, keysElsewhere, dialogHolds, liveHolder } from "./keyholder.js";
@@ -226,7 +228,7 @@ tmp="$d/ans/$1.$$.tmp"; printf '%s' "$3" > "$tmp" || exit 1
 ln "$tmp" "$d/ans/$1.json"; result=$?; rm -f "$tmp"; [ "$result" = 0 ] || exit 3
 [ -z "$2" ] || printf '%s\\n' "$2" > "$d/end/$1"`;
 async function answerRemote(machine, id, text, how, req) {
-  const r = await exec("hc", ["exec", "--on", machine, "sh", "-c", REMOTE_ANSWER, "x", id, how ?? "", text, JSON.stringify(req)]);
+  const r = await exec("hc", ["exec", "--on", machine, "sh", "-c", REMOTE_ANSWER, "x", id, how ?? "", text, JSON.stringify(req)], {timeout:15000});
   if (r.code !== 0) throw new Error('The request closed or could not be answered.');
 }
 // The person's words keep the line breaks they typed: markdown joins single lines, so each one
@@ -494,6 +496,9 @@ export default class Chat extends View {
     // Question cards: their state per ask, and the keyboard for their arrows and digits.
     this.cards = new AskCards({
       terminal: () => this.addr, machine: () => this.machine,
+      presentation: ask => nativePermission(ask,this.machine),
+      startPermission: (ask,action,cx,run) => startNativePermission(ask,this.machine,action,cx,run),
+      stopAdvice: ask => stopNativeAdvice(ask,this.machine),
       reply: (ask, text, cx) => this.reply(ask, text, cx),
       toTerminal: () => this.toTerminal(),
       chatAbout: () => this.box.focus(),
@@ -501,6 +506,9 @@ export default class Chat extends View {
     // An Assistant's chat: its tasks' workers' asks on the same cards (workerAsks()). Shown ones
     // by id, the requests being read, those answered here (until the hook lets them go).
     this.workerCards = new AskCards({
+      presentation: ask => nativePermission(ask,null),
+      startPermission: (ask,action,cx,run) => startNativePermission(ask,null,action,cx,run),
+      stopAdvice: ask => stopNativeAdvice(ask,null),
       reply: (ask, text, cx) => this.replyWorker(ask, text, cx),
       toTerminal: (ask) => openTaskThread(ask.terminal, ask.ref, ask.title, "terminal"),
       chatAbout: (ask) => openTaskThread(ask.terminal, ask.ref, ask.title, "chat"),
@@ -559,6 +567,12 @@ export default class Chat extends View {
       this.forgetHidden();
       if (this.call) return;
       ticks++;
+      // Compare only the cards in this chat. Copied views paint the same
+      // progress even when a different pane started the operation.
+      const permissionCards = [...this.asks, ...(this.wasks ?? [])].filter(a => a.words?.kind === 'permission' && a.req);
+      const progress = JSON.stringify(permissionCards.map(a => nativePermission(a, a.terminal ? null : this.machine)));
+      if (progress !== this.permissionProgressStamp) { this.permissionProgressStamp = progress; cx.notify(); }
+      if (ticks % 3 === 0) for (const a of permissionCards) pollNativePermission(a,a.terminal ? null : this.machine,this.askDir,cx);
       const rows = [...this.helpers(), ...this.jobs()];
       if (this.status() === "working" || rows.some((r) => Date.now() - (r.at ?? 0) < 61000) || (rows.length && ticks % 30 === 0)) cx.notify();
     });
@@ -810,7 +824,9 @@ export default class Chat extends View {
   async readRemoteAsks(cx) {
     const machine = this.machine, address = this.addr, local = address.slice(machine.length + 1);
     const epoch = this.readEpoch;
-    const r = await exec("hc", ["exec", "--on", machine, "sh", "-c", REMOTE_LIST, "x", local, ...this.asks.map((a) => a.id)]);
+    this.loadAskEnds();
+    const late=this.askEnds.filter(e=>e.how==="No longer waiting"&&Date.now()-(e.endedAt??0)<120000).map(e=>e.id);
+    const r = await exec("hc", ["exec", "--on", machine, "sh", "-c", REMOTE_LIST, "x", local, ...new Set([...this.asks.map(a=>a.id),...late])],{timeout:15000});
     if (r.code !== 0 || this.machine !== machine || this.addr !== address || this.readEpoch !== epoch || this.historyClosed) return;
     const reqs = new Map(), ends = new Map(), statuses = new Map(), advice = new Map();
     for (const line of String(r.stdout ?? "").split("\n")) {
@@ -821,11 +837,11 @@ export default class Chat extends View {
       else if (kind === "advice") advice.set(id, rest.join("\t"));
       else if (kind === "end" && rest.join("\t").trim()) ends.set(id, rest.join("\t").trim());
     }
+    for(const id of late)if(ends.has(id))this.updateAskEnd(id,ends.get(id),cx);
     const kept = [];
     for (const a of this.asks.filter((a) => !reqs.has(a.id))) this.askEnded(a, ends.get(a.id) || "No longer waiting");
     let added = false;
     for (const [id, text] of reqs) {
-      if (this.replyingAsks?.has(id)) continue;
       if (!text.trim()) continue;
       let req = null;
       try { req = JSON.parse(text); } catch {}
@@ -849,7 +865,8 @@ export default class Chat extends View {
     const current = () => this.addr === address && this.readEpoch === epoch && !this.machine && !this.historyClosed;
     // Each request is named <terminal>.<time>.<hook pid>: one whose hook was killed (Claude or
     // Codex stopped it) is gone, so drop its file.
-    const r = await exec("sh", ["-c", 'cd "$1/req" 2>/dev/null || exit 0; for f in "$2".*.json; do [ -f "$f" ] || continue; [ -f "../ans/$f" ] && continue; p=${f%.json}; p=${p##*.}; if kill -0 "$p" 2>/dev/null; then echo "$f"; else rm -f "$f" "${f%.json}.status" "${f%.json}.context"; fi; done; true', "x", this.askDir, this.addr]);
+    const r = await exec("sh", ["-c", '[ -d "$1/req" ] || exit 0; cd "$1/req" 2>/dev/null || exit 4; for f in "$2".*.json; do [ -f "$f" ] || continue; [ -f "../ans/$f" ] && continue; p=${f%.json}; p=${p##*.}; if kill -0 "$p" 2>/dev/null; then echo "$f"; else rm -f "$f" "${f%.json}.status" "${f%.json}.context"; fi; done; true', "x", this.askDir, this.addr]);
+    if (r.code != null && r.code !== 0) return;
     const ids = r.stdout.split("\n").filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5));
     if (!current()) return;
     const kept = [];
@@ -862,11 +879,14 @@ export default class Chat extends View {
     }
     let added = false;
     for (const id of ids) {
-      if (this.replyingAsks?.has(id)) continue;
       const text = await readTextFile(`${this.askDir}/req/${id}.json`).catch(() => null);
       // Auto-review can hand off and remove the request after it was listed.
       // A missing request is already closed, not an unreadable new approval.
-      if (text === null) continue;
+      if (text === null) {
+        const old=this.asks.find(a=>a.id===id);
+        if(old&&current()){const how=(await readTextFile(`${this.askDir}/end/${id}`).catch(()=>null))?.trim();if(current())this.askEnded(old,how||"No longer waiting");}
+        continue;
+      }
       let req = null;
       try { req = JSON.parse(text ?? ""); } catch {}
       // Unreadable here: it can only be allowed in the terminal.
@@ -874,7 +894,16 @@ export default class Chat extends View {
       const metadata = await readTextFile(`${this.askDir}/req/${id}.status`).catch(() => null);
       const advice = await readTextFile(`${this.askDir}/req/${id}.advice`).catch(() => null);
       // Recheck after the async reads: a handoff/answer may have closed it in between.
-      if (await readTextFile(`${this.askDir}/ans/${id}.json`).catch(() => null) !== null || await readTextFile(`${this.askDir}/req/${id}.json`).catch(() => null) !== text) continue;
+      const answered=await readTextFile(`${this.askDir}/ans/${id}.json`).catch(()=>null)!==null;
+      const fresh=await readTextFile(`${this.askDir}/req/${id}.json`).catch(()=>null);
+      if(answered || fresh!==text){
+        const old=this.asks.find(a=>a.id===id);
+        if(old&&(answered||fresh===null)&&current()){
+          const how=(await readTextFile(`${this.askDir}/end/${id}`).catch(()=>null))?.trim();
+          if(current())this.askEnded(old,how||"No longer waiting");
+        }
+        continue;
+      }
       const approval = permissionStatus(req, metadata, advice), old = this.asks.find(a => a.id === id);
       kept.push({ id, req, words: w, approval, sourceAddress: address, sourceEpoch: epoch,
         ...(w.kind === "permission" ? { requestHash: requestHash(req) } : {}) });
@@ -888,6 +917,25 @@ export default class Chat extends View {
       if (added) this.askAlert();
       cx.notify();
     }
+    await this.refreshAskEnds?.(cx,current);
+  }
+
+  async refreshAskEnds(cx,current) {
+    this.loadAskEnds();
+    const recent=this.askEnds.filter(e=>e.how==="No longer waiting"&&Date.now()-(e.endedAt??0)<120000);
+    for(const e of recent){
+      const how=(await readTextFile(`${this.askDir}/end/${e.id}`).catch(()=>null))?.trim();
+      if(!current())return;
+      if(how)this.updateAskEnd(e.id,how,cx);
+    }
+  }
+
+  updateAskEnd(id,how,cx){
+    this.loadAskEnds();
+    if(!this.askEnds.some(e=>e.id===id&&e.how==="No longer waiting"))return;
+    this.askEnds=this.askEnds.map(e=>e.id===id&&e.how==="No longer waiting"?{...e,how}:e);
+    try{localStorage.setItem(`askends:${this.addr}`,JSON.stringify(this.askEnds));}catch{}
+    cx.notify();
   }
 
   // A new ask: the agent waits on the person, as when it's blocked.
@@ -909,7 +957,7 @@ export default class Chat extends View {
   askEnded(ask, how) {
     this.loadAskEnds();
     if (ask.words.kind === "questions" || this.askEnds.some((e) => e.id === ask.id)) return;
-    this.askEnds = [...this.askEnds, { id: ask.id, title: ask.words.title, how, at: askAt(ask.id) }].slice(-20);
+    this.askEnds = [...this.askEnds, { id: ask.id, title: ask.words.title, how, at: askAt(ask.id), endedAt:Date.now() }].slice(-20);
     try { localStorage.setItem(`askends:${this.addr}`, JSON.stringify(this.askEnds)); } catch {}
   }
 
@@ -922,40 +970,35 @@ export default class Chat extends View {
 
   // The card's answer goes to the waiting hook; it prints it as Claude's decision.
   reply(ask, text, cx) {
+    const where = howAnswered(ask, text, this.thread || this.t?.labels?.["herdr.task"] ? "in the task's chat" : "in its chat");
+    if (ask.words.kind === "permission" && ask.req) {
+      if (!this.asks.includes(ask)) return false;
+      return this.submitPermission(ask,text,where,cx,false);
+    }
     this.asks = this.asks.filter((a) => a !== ask);
     const how = howAnswered(ask, text, "in the chat");
-    const permission = ask.words.kind === "permission" && ask.req;
-    if (permission) (this.replyingAsks ??= new Set()).add(ask.id);
-    if (how && !permission) this.askEnded(ask, how);
+    if (how) this.askEnded(ask, how);
     cx.notify();
-    // A task worker's ask may show in its Assistant's chat too: that copy reads how it went.
-    const where = howAnswered(ask, text, this.thread || this.t?.labels?.["herdr.task"] ? "in the task's chat" : "in its chat");
-    if (permission) cx.spawn(async cx => this.replyPermission(ask, text, where, cx));
-    else cx.spawn(async () => ask.machine ? answerRemote(ask.machine, ask.id, text, where, ask.req) : answerAsk(this.askDir, ask.id, text, where, ask.req));
+    cx.spawn(async () => ask.machine ? answerRemote(ask.machine, ask.id, text, where, ask.req) : answerAsk(this.askDir, ask.id, text, where, ask.req));
+    return true;
   }
 
-  // Only report our decision after the exclusive claim succeeded. In particular, a native
-  // handoff that won this race must keep its truthful quiet line rather than "Allowed".
-  async replyPermission(ask, text, how, cx, worker = false) {
-    let sent = false;
-    try {
-      if (ask.machine) await answerRemote(ask.machine, ask.id, text, how, ask.req);
-      else await answerAsk(this.askDir, ask.id, text, how, ask.req);
-      sent = true;
-    } catch {
-      if (!ask.machine && await readTextFile(`${this.askDir}/req/${ask.id}.json`).catch(() => null) !== null && await readTextFile(`${this.askDir}/ans/${ask.id}.json`).catch(() => null) === null) {
-        if (worker) { ask.answered = false; this.answeredAsks.delete(ask.id); }
-        else if (!this.asks.some(a => a.id === ask.id)) this.asks.push(ask);
-        this.replyingAsks?.delete(ask.id);
-        toast({title:'Permission was not answered',body:'Refresh the request and try again.',level:'error'});
-        cx.notify(); return;
+  // The exclusive claim remains the authority. Do not remove the card or
+  // manufacture a quiet outcome when delivery throws. Readers close it on
+  // authoritative disappearance/answer, independently of the transport.
+  submitPermission(ask,text,how,cx,worker) {
+    const action = !text ? 'terminal' : how?.startsWith('Dismissed') ? 'dismiss' : how?.startsWith('Allowed') ? 'allow' : 'deny';
+    const address = this.addr, epoch = this.readEpoch, machine = ask.machine ?? this.machine;
+    const hash = ask.requestHash ?? requestHash(ask.req);
+    return startNativePermission(ask,machine,action,cx,async () => {
+      if (machine) await answerRemote(machine,ask.id,text,how,ask.req);
+      else await answerAsk(this.askDir,ask.id,text,how,ask.req);
+      if (action === 'terminal' && this.addr === address && this.readEpoch === epoch && !this.historyClosed &&
+          !(worker ? [...this.shownAsks.values()] : this.asks).some(a=>a.id===ask.id && (a.requestHash??requestHash(a.req))!==hash)) {
+        if (worker) this.workerCards.host.toTerminal(ask); else this.toTerminal();
       }
-    }
-    const ended = !ask.machine ? (await readTextFile(`${this.askDir}/end/${ask.id}`).catch(() => null))?.trim() : null;
-    const outcome = ended || (sent ? how : null) || "No longer waiting";
-    this.replyingAsks?.delete(ask.id);
-    if (worker) this.workerAskEnded(ask, outcome); else this.askEnded(ask, outcome);
-    cx.notify();
+      return 'delivered';
+    });
   }
 
   // ---- a task worker's asks (an Assistant's chat) ---------------------------------------------
@@ -987,7 +1030,7 @@ export default class Chat extends View {
     // Inbox refreshes the request-bound status even when this card was read earlier.
     for (const a of listed) {
       const old = this.shownAsks.get(a.id);
-      if (old) old.approval = a.requestHash === old.requestHash ? a.approval : permissionStatus(old.req, undefined);
+      if (old && a.requestHash === old.requestHash) old.approval = a.approval;
     }
     const ids = new Set(listed.map((a) => a.id));
     for (const id of [...this.answeredAsks]) if (!ids.has(id)) this.answeredAsks.delete(id);
@@ -1012,8 +1055,9 @@ export default class Chat extends View {
           try { req = JSON.parse(text); } catch {}
           const w = req ? words(req) : { kind: "permission", title: UNREAD_APPROVAL, detail: "", unread: true };
           const hash = requestHash(req);
-          if ((shared("inbox.asks") ?? []).some((b) => b.id === a.id)) this.shownAsks.set(a.id, { id: a.id, terminal: a.terminal, req, requestHash: hash, words: w, approval: a.requestHash === hash ? a.approval : permissionStatus(req, undefined), ref: x.ref, title: x.title, at: this.shownAsks.get(a.id)?.at ?? Date.now() });
+          if ((shared("inbox.asks") ?? []).some((b) => b.id === a.id && b.terminal === a.terminal && (!b.requestHash || b.requestHash === hash))) this.shownAsks.set(a.id, { id: a.id, terminal: a.terminal, req, requestHash: hash, words: w, approval: a.requestHash === hash ? a.approval : permissionStatus(req, undefined), ref: x.ref, title: x.title, at: this.shownAsks.get(a.id)?.at ?? Date.now() });
         }
+        this.workerCards.refreshPermissionFocus?.([...this.shownAsks.values()]);
         cx.notify();
       }));
     }
@@ -1034,27 +1078,29 @@ export default class Chat extends View {
 
   // Answered on its card here: the same delivery as the worker's own chat (answerAsk()).
   replyWorker(ask, text, cx) {
+    const where = howAnswered(ask, text, "in the Assistant's chat");
+    if (ask.words.kind === "permission" && ask.req) {
+      if (this.shownAsks.get(ask.id) !== ask || !this.wasks?.includes(ask)) return false;
+      return this.submitPermission(ask,text,where,cx,true);
+    }
     this.answeredAsks.add(ask.id);
     ask.answered = true;
     const how = howAnswered(ask, text, "here");
-    const permission = ask.words.kind === "permission" && ask.req;
-    if (how && !permission) {
-      // Questions say what was answered (the worker's log isn't in this chat).
+    if (how) {
       let picked = "";
       try { picked = Object.values(JSON.parse(text).hookSpecificOutput?.decision?.updatedInput?.answers ?? {}).join("; "); } catch {}
       this.workerAskEnded(ask, picked ? `${how}: ${picked}` : how);
     }
     cx.notify();
-    const where = howAnswered(ask, text, "in the Assistant's chat");
-    if (permission) cx.spawn(async cx => this.replyPermission(ask, text, where, cx, true));
-    else cx.spawn(async () => answerAsk(this.askDir, ask.id, text, where, ask.req));
+    cx.spawn(async () => answerAsk(this.askDir, ask.id, text, where, ask.req));
+    return true;
   }
 
   // A worker's ask closed: its quiet line here, with its task.
   workerAskEnded(ask, how) {
     this.loadAskEnds();
     if (this.askEnds.some((e) => e.id === ask.id)) return;
-    this.askEnds = [...this.askEnds, { id: ask.id, title: `${ask.ref} · ${ask.words.title}`, how, at: this.afterNews(ask.ref, askAt(ask.id)) }].slice(-20);
+    this.askEnds = [...this.askEnds, { id: ask.id, title: `${ask.ref} · ${ask.words.title}`, how, at: this.afterNews(ask.ref, askAt(ask.id)), endedAt:Date.now() }].slice(-20);
     try { localStorage.setItem(`askends:${this.addr}`, JSON.stringify(this.askEnds)); } catch {}
   }
 
@@ -1748,8 +1794,13 @@ export default class Chat extends View {
     // A card asks (a question, a permission, a plan): the words answer it, as typing in the
     // CLI would (cards.js replyWith); the card's buttons still work too.
     if (this.asks.length && msg.text && !msg.files?.length) {
+      const ask = this.asks[0];
+      if (ask.words.kind === 'permission' && permissionBlocked(nativePermission(ask,this.machine),'deny')) {
+        this.box.set_value(msg.text); this.box.focus(); this.saveSoon(cx); cx.notify(); return;
+      }
+      const accepted=this.cards.replyWith(ask,msg.text,cx);
+      if(accepted===false){this.box.set_value(msg.text);this.box.focus();this.saveSoon(cx);cx.notify();return;}
       this.replied = [...this.replied.slice(-20), { id: msg.id, text: msg.text, at: Date.now() }];
-      this.cards.replyWith(this.asks[0], msg.text, cx);
       return;
     }
     // Herdr tag lines before the words: the message it replies to, the tasks it mentions.
@@ -3628,7 +3679,7 @@ export default class Chat extends View {
     if (owner === this.cards) {
       return ask.sourceAddress === this.addr && (ask.machine ?? null) === (this.machine ?? null)
         && ask.sourceEpoch === this.readEpoch
-        && !this.replyingAsks?.has(id) && this.asks.includes(ask)
+        && this.asks.includes(ask)
         && matchesPermission(binding, ask, owner, this.addr, this.machine);
     }
     if (owner !== this.workerCards || this.answeredAsks?.has(id) || ask.answered ||
@@ -3655,8 +3706,10 @@ export default class Chat extends View {
   }
 
   permissionPresentation(plan, row, contextCurrent) {
-    return row.permission && !this.currentPermissionRow(plan, row, contextCurrent)
-      ? {...row, s: unavailablePermissionStrip(row.s)} : row;
+    if (!row.permission) return row;
+    const current = this.currentPermissionRow(plan,row,contextCurrent);
+    const s = presentPermissionStrip(row.s,row.owner.host.presentation?.(row.ask));
+    return !current ? {...row,s:unavailablePermissionStrip(s)} : s === row.s ? row : {...row,s};
   }
 
   noteHistoryPress(plan, e, cx, paintedPermissions) {
@@ -3676,8 +3729,9 @@ export default class Chat extends View {
       // A transition can finish between a disabled paint and the click.
       // Capture the enabled rows of the *pressed* frame, not merely the
       // request state at delivery time. Scrolling uses the same list key.
-      const enabled = new Set([...(paintedPermissions??[])].filter(([,live])=>live).map(([key])=>key));
-      this.permissionPress = {plan, width, x, column: this.column(), zoom: zoomOf(), position: e.position, enabled, fresh: true};
+      const enabled = new Set([...(paintedPermissions??[])].filter(([,live])=>live===true).map(([key])=>key));
+      const actions = new Map([...(paintedPermissions??[])].filter(([,v])=>Array.isArray(v)));
+      this.permissionPress = {plan, width, x, column: this.column(), zoom: zoomOf(), position: e.position, enabled, actions, fresh: true};
     }
   }
 
@@ -3699,8 +3753,9 @@ export default class Chat extends View {
     }
     const inner = permissionInner(columnEdges(press.width, press.column));
     if (press.x < inner.left || press.x >= inner.right) return;
-    const control = permissionHit(current.s, press.x, inner);
-    if (control && !exactPayload(current.permission)) { cx.notify(); return; }
+    const control = permissionHit(presentPermissionStrip(current.s,current.owner.host.presentation?.(current.ask)), press.x, inner);
+    const painted = press.actions?.get(`${key}:actions`);
+    if (control && (painted && !painted.includes(control.id) || !exactPayload(current.permission))) { cx.notify(); return; }
     current.owner.pressed(current.ask, this.history.snapshot);
     control?.fn(cx);
     cx.notify();
@@ -5678,7 +5733,7 @@ export default class Chat extends View {
       if (ask?.words?.kind !== "permission" || !c.focus?.is_focused?.()) return false;
       if (c.keyedFrame && (c.keyedFrame.owner !== this.history || c.keyedFrame.scope !== this.history?.scope ||
           !equal(c.keyedFrame.scope,this.historyIdentity()))) return false;
-      return c === this.cards ? this.asks?.includes(ask) && !this.replyingAsks?.has(ask.id)
+      return c === this.cards ? this.asks?.includes(ask)
         : c === this.workerCards && this.wasks?.includes(ask) && !this.answeredAsks?.has(ask.id);
     });
     if(this.finding){
@@ -6016,8 +6071,10 @@ export default class Chat extends View {
             if (x.permission) {
               // Row eligibility is for a mouse press; the most recent paint
               // of any strip in the same card is for its keyboard sink.
-              paintedPermissions.set(x.id,presented===x);
-              paintedPermissions.set(x.blk,presented===x);
+              const live = !!this.currentPermissionRow(prepared,x,permissionCurrent);
+              paintedPermissions.set(x.id,live);
+              paintedPermissions.set(x.blk,live);
+              if (presented.s.ctls) paintedPermissions.set(`${x.id}:actions`,presented.s.ctls.filter(c=>!c.disabled&&c.fn).map(c=>c.id));
             }
             return div().relative().w_full().h(sizes[range.start + j]).overflow_hidden()
               // Find: rows with matches tinted, the current one more.

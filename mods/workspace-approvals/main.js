@@ -2,6 +2,8 @@ import { View, div } from 'gpui-kit';
 import { v_flex, h_flex, Input, InputState } from 'gpui-base';
 import { props, theme, appHome, closeOverlay } from 'herdr';
 import { approvalCall } from './approval.js';
+import { nativePermission,startNativePermission,pollNativePermission } from './permission-progress.js';
+import { permissionBlocked,permissionFeedback } from './core/permission-presentation.js';
 import { button, segmented, plainError } from './ui.js';
 import { keepKeys, dropKeys } from './keyholder.js';
 import { approvalOrigin, approvalDecision, RULE_SCOPES, RULE_LIFETIMES, approvalToolName, approvalRuleTitle, approvalRuleScope, approvalRuleLifetime } from './core/approval-history.js';
@@ -11,8 +13,11 @@ export default class Approvals extends View {
   this.holder=`dialog:approvals:${props()?.overlay??'manager'}`;keepKeys(this.holder);cx.timer.every(1500,()=>keepKeys(this.holder));
   this.handle=cx.focus_handle();this.handle.focus();this.prefix=InputState.new({placeholder:'Command prefix, for example git status'});this.prefix.on('change',(_e,cx)=>this.queuePreview(cx));
   this.load(cx);
+  if(this.mode==='grant'&&props()?.requestHash)cx.timer.every(3000,cx=>{const ask=this.liveAsk();if(ask){pollNativePermission(ask,null,`${appHome()}/data/chat-asks`,cx);cx.notify();}});
  }
- args(){const p=props()??{};return['--request',`${appHome()}/data/chat-asks/req/${p.id}.json`,...(p.terminal?['--terminal',p.terminal]:[])];}
+ args(){const p=props()??{};return['--request',`${appHome()}/data/chat-asks/req/${p.id}.json`,...(p.terminal?['--terminal',p.terminal]:[]),...(p.requestHash?['--hash',p.requestHash]:[])];}
+ liveAsk(){const p=props();return p?.id&&p.requestHash?{id:p.id,requestHash:p.requestHash,terminal:p.terminal}:null;}
+ progress(){const ask=this.liveAsk();return ask?nativePermission(ask,null):null;}
  chooseHistory(row,cx){if(this.busy)return;const version=this.invalidatePreview();this.busy=true;cx.spawn(async cx=>{try{
   const info=await approvalCall('history-inspect',['--id',row.id]);if(this.closed||version!==this.previewVersion)return;this.info=info;this.historyId=row.id;this.mode='history-grant';
   this.scope='task';this.match='exact';this.hours=1;this.stage=this.info.stage??0;this.decision=['allow','deny'].includes(row.decision)?row.decision:'allow';
@@ -24,7 +29,26 @@ export default class Approvals extends View {
   else{const out=await approvalCall(this.mode==='history'?'history':'list',p.space?['--space',p.space]:[]);if(this.closed||version!==this.previewVersion)return;this.rows=out.rows.reverse();}
   this.error=null;}catch(e){if(!this.closed&&version===this.previewVersion)this.error=plainError(e);}this.loading=false;if(!this.closed)cx.notify();});}
 
- action(command,args,cx){if(this.busy)return;this.busy=true;cx.spawn(async cx=>{try{const out=await approvalCall(command,args);if(command==='grant'&&!out.pending_stages)closeOverlay(props()?.overlay);else if(command==='history-grant'){this.notice='Rule saved for future matching requests.';this.backToHistory(cx);}else{this.notice=out.reason??'';this.load(cx);}this.error=null;}catch(e){this.error=plainError(e);}this.busy=false;cx.notify();});}
+ action(command,args,cx){
+  if(this.busy)return;
+  const ask=command==='grant'?this.liveAsk():null;
+  if(ask){
+   // The rule inspector stays on the exact displayed request; the same
+   // journal also makes its originating card and other copies busy.
+   startNativePermission(ask,null,'grant',cx,async cx=>{
+    this.busy=true;
+    try{
+     const out=await approvalCall(command,args);
+     if(!this.closed){this.notice=out.reason??'';this.error=null;if(out.pending_stages)this.load(cx);}
+     return ['wait','saved'].includes(out.action)?'saved':'delivered';
+    }catch(e){if(!this.closed)this.error=plainError(e);throw e;}
+    finally{this.busy=false;}
+   });
+   return;
+  }
+  this.busy=true;cx.spawn(async cx=>{try{const out=await approvalCall(command,args);if(command==='grant'&&!out.pending_stages)closeOverlay(props()?.overlay);else if(command==='history-grant'){this.notice='Rule saved for future matching requests.';this.backToHistory(cx);}else{this.notice=out.reason??'';this.load(cx);}this.error=null;}catch(e){this.error=plainError(e);}this.busy=false;cx.notify();});
+ }
+
  invalidatePreview(){this.previewVersion=(this.previewVersion??0)+1;this.previewing=true;this.preview=null;return this.previewVersion;}
  queuePreview(cx){const version=this.invalidatePreview();cx.notify();cx.spawn(async cx=>this.refreshPreview(cx,version));}
  async refreshPreview(cx,version=this.invalidatePreview()){
@@ -42,6 +66,7 @@ export default class Approvals extends View {
   .child(h_flex().items_center().gap(10).child(div().flex_1().font_semibold().text_size(17).child(this.mode==='history-grant'?'Create rule from history':this.mode==='grant'?'Remember this approval':this.mode==='history'?'Approval history':'Execution rules'))
     .child(button('approval-close','×',{kind:'plain',onClick:()=>closeOverlay(p.overlay)})))
   .when(this.loading,el=>el.child(div().text_color(t.dim).child('Loading…')))
+  .when(this.mode==='grant'&&!!this.liveAsk(),el=>el.child(div().text_size(12).text_color(t.muted).child(permissionFeedback(this.progress(),'decision'))))
   .when(Boolean(this.error),el=>el.child(div().p(8).text_size(12).text_color(t.blocked).child(this.error)))
   .when(Boolean(this.notice),el=>el.child(div().text_size(12).text_color(t.muted).child(this.notice)))
   .when(['grant','history-grant'].includes(this.mode)&&Boolean(this.info),el=>el.child(this.grantForm(t,cx)))
@@ -80,6 +105,6 @@ export default class Approvals extends View {
    .when(this.match==='tool',el=>el.child(div().text_size(12).child('Any arguments allows or denies all input variants of this exact tool identity. Other names and namespaces do not match.')))
    .child(div().text_size(11).text_color(t.dim).child('In inherited Ask me mode, saving activates Approved rules for this task/session for at most one day, or the rule’s shorter lifetime. Configured Assistant and Codex review modes and explicit task/session choices are kept. Forever keeps the rule, not the activation. Global, space and role defaults stay unchanged.'))
    .when(this.mode==='history-grant',el=>el.child(div().text_size(12).text_color(t.muted).child('Applies to future matching requests. Saving does not rerun or answer the original action.')))
-   .child(button('approval-save-rule',this.busy?'Saving…':this.mode==='history-grant'||future?'Save rule for future requests':pipeline?'Save command rule and check chain':'Save rule and check this request',{kind:'primary',disabled:this.busy||this.previewing||!this.preview?.valid,onClick:(_e,cx)=>this.action(this.mode==='history-grant'?'history-grant':'grant',[...(this.mode==='history-grant'?['--id',this.historyId]:this.args()),'--scope',this.scope,'--match',this.match,'--prefix',this.prefix.value(),'--hours',String(this.hours),'--decision',this.decision,...(pipeline?['--stage',String(this.stage)]:[]),...(this.mode==='history-grant'?[]:['--respond',...(this.info.request_hash?['--hash',this.info.request_hash]:[])])],cx)}));}
+   .child(button('approval-save-rule',this.busy?'Saving…':this.mode==='history-grant'||future?'Save rule for future requests':pipeline?'Save command rule and check chain':'Save rule and check this request',{kind:'primary',disabled:this.busy||this.previewing||!this.preview?.valid||(this.mode==='grant'&&permissionBlocked(this.progress(),'grant')),onClick:(_e,cx)=>this.action(this.mode==='history-grant'?'history-grant':'grant',[...(this.mode==='history-grant'?['--id',this.historyId]:this.args()),'--scope',this.scope,'--match',this.match,'--prefix',this.prefix.value(),'--hours',String(this.hours),'--decision',this.decision,...(pipeline?['--stage',String(this.stage)]:[]),...(this.mode==='history-grant'?[]:['--respond',...(this.info.request_hash?['--hash',this.info.request_hash]:[])])],cx)}));}
  close(){this.closed=true;this.invalidatePreview();this.prefix?.release();dropKeys(this.holder);}
 }

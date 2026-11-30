@@ -74,25 +74,30 @@ test('a worker card in its Feature Assistant chat refreshes from the inbox statu
  expect(v.workerAsks({})[0].approval.state).toBe('person');
 });
 
-test('a manual click losing to native handoff reports the handoff, never an invented allow',async()=>{
+test('a late native transport error cannot invent an outcome; the reader reports the handoff',async()=>{
  const outcomes:any[]=[];
- const C=new Function('answerAsk','readTextFile',`return class {${method('replyPermission')}}`)(async()=>{throw Error('claimed already')},async(path:string)=>path.includes('/end/')?'Sent to Codex Auto-review · final result not reported':null);
- const v:any=new C();v.askDir='/fixture';v.askEnded=(_ask:any,how:string)=>outcomes.push(how);
- await v.replyPermission({id:'one',req:{tool_name:'Bash'}},'allow','Allowed in the chat',{notify(){}});
- expect(outcomes).toEqual(['Sent to Codex Auto-review · final result not reported']);
+ const id='fixture.1.1', req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},hash=requestHash(req);
+ const ask={id,req,requestHash:hash,words:{kind:'permission',title:'Read a synthetic file'}};
+ const sourceMethods=['submitPermission','readAsks'].map(method).join('\n');
+ let done:Promise<any>;
+ const C=new Function('answerAsk','requestHash','startNativePermission','exec','readTextFile',`return class {${sourceMethods}}`)(async()=>{throw Error('claimed already')},requestHash,(_ask:any,_machine:any,_action:string,_cx:any,run:any)=>{done=run().catch(()=>{});return true;},async()=>({stdout:''}),async(path:string)=>path.includes('/end/')?'Sent to Codex Auto-review · final result not reported':null);
+ const v:any=new C();Object.assign(v,{addr:'fixture',askDir:'/fixture',asks:[ask],cards:{keep(){}},askEnded:(_a:any,how:string)=>outcomes.push(how),askAlert(){}});
+ v.submitPermission(ask,'allow','Allowed in the chat',{notify(){}},false);await done!;
+ expect(v.asks).toEqual([ask]);expect(outcomes).toEqual([]);
+ await v.readAsks({notify(){}});
+ expect(outcomes).toEqual(['Sent to Codex Auto-review · final result not reported']);expect(v.asks).toEqual([]);
 });
 
-test('own and worker permission replies notify with the spawned context, not the expired click context',async()=>{
- const C=new Function('howAnswered',`return class {${method('reply')} ${method('replyWorker')}}`)(()=> 'Denied');
- for(const worker of [false,true]){
-  let valid=true,notifications=0;const jobs:Promise<unknown>[]=[];
-  const ask={id:'request',words:{kind:'permission'},req:{tool_name:'Bash'}};
-  const inner={notify(){notifications++}};
-  const click={notify(){if(!valid)throw Error('expired click context')},spawn(fn:(cx:typeof inner)=>unknown){jobs.push(Promise.resolve().then(()=>fn(inner)))}};
-  const v:any=new C();Object.assign(v,{asks:[ask],answeredAsks:new Set(),replyPermission:async(_ask:any,_text:any,_how:any,cx:any,isWorker=false)=>{
-   await Promise.resolve();expect(isWorker).toBe(worker);cx.notify();
-  }});
-  if(worker)v.replyWorker(ask,'deny',click);else v.reply(ask,'deny',click);
-  valid=false;await Promise.all(jobs);expect(notifications).toBe(1);
- }
+test('native progress writes before scheduling and uses the still-valid spawned context for completion',async()=>{
+ const module=readFileSync(new URL('../lib/permission-progress.js',import.meta.url),'utf8').replace(/^import .*\n/gm,'').replace(/^export /gm,'');
+ const p=await import('../core/permission-presentation.js');let sharedState:any,active=true,sends=0,notifies=0;
+ const adapter=new Function('shared','setShared','requestHash',...Object.keys(p),module+'\nreturn {startNativePermission,nativePermission};')(()=>sharedState,(_k:string,v:any)=>{sharedState=v;},requestHash,...Object.values(p));
+ const ask={id:'fixture.1.1',req:{tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},approval:{state:'person',text:'Waiting for your decision'}};
+ const jobs:Promise<any>[]=[];
+ const cx={notify(){if(!active)throw Error('expired click context');notifies++;},spawn(fn:any){jobs.push(Promise.resolve().then(()=>fn({notify(){notifies++;}})));}};
+ expect(adapter.startNativePermission(ask,null,'deny',cx,async()=>{sends++;await Promise.resolve();return 'delivered';})).toBe(true);
+ expect(adapter.nativePermission(ask,null).decision.phase).toBe('sending');expect(sends).toBe(0);
+ expect(adapter.startNativePermission({...ask},null,'allow',cx,()=>{throw Error('duplicate');})).toBe(false);
+ active=false;await Promise.all(jobs);expect(sends).toBe(1);expect(notifies).toBe(2);
+ expect(adapter.nativePermission(ask,null).decision.phase).toBe('delivered');
 });

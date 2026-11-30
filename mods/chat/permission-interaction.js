@@ -1,3 +1,4 @@
+import { permissionBlocked, permissionFeedback } from "./core/permission-presentation.js";
 import { requestHash } from "./core/asks.js";
 
 const status = value => JSON.stringify(value ?? null);
@@ -41,4 +42,26 @@ export function unavailablePermissionStrip(s) {
   if (s.kind === "head") return {...s, updating: true};
   if (s.kind === "permission-controls") return {...s, ctls: s.ctls.map(c => ({...c, disabled: true, fn: null}))};
   return s;
+}
+
+// The geometry and callbacks are still the committed card's. Only the
+// presentation is drawn from the synchronous request journal, so feedback
+// need not wait for a fresh timeline preparation pass.
+export function presentPermissionStrip(s, entry) {
+  if (!entry) return s;
+  if (s.kind === 'permission-feedback') return {...s,text:permissionFeedback(entry,s.lane)};
+  if (s.kind !== 'permission-controls') return s;
+  let changed = false;
+  const ctls = s.ctls.map(c => {
+    if (c.permissionAction === 'stopAdvice') {
+      const disabled = !entry.advice || entry.advice.stopped || !permissionBlocked(entry,'advice') || entry.advice.statusState === 'ready' || entry.closed;
+      if (disabled === c.disabled) return c;
+      changed = true; return {...c,disabled};
+    }
+    if (c.permissionAction && permissionBlocked(entry,c.permissionAction) && !c.disabled) {
+      changed = true; return {...c,disabled:true};
+    }
+    return c;
+  });
+  return changed ? {...s,ctls} : s;
 }

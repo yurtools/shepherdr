@@ -1,5 +1,6 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
+import * as presentation from '../core/permission-presentation.js';
 import * as asks from '../core/asks.js';
 import { historyHost } from './chat-preparation.test';
 import { columnEdges, innerOf, PERMISSION_GAP, PERMISSION_HEIGHT } from '../mods/chat/permission-layout.js';
@@ -22,12 +23,12 @@ function cards() {
     strip('approval-cards.js') + '\nreturn {adviceControl,rememberedControls};')(
     () => '/synthetic', async (command: string) => { sent.push([command]); return {}; },
     (_command: string, ask: any) => sent.push(['dialog', ask.id]), () => {}, String, asks.requestHash);
-  const deps: any = { ...asks, InputState, div, ...approval };
+  const deps: any = { ...asks, ...presentation, InputState, div, ...approval };
   const { AskCards, headStrip } = new Function(...Object.keys(deps), strip('cards.js') + '\nreturn {AskCards,headStrip};')(...Object.values(deps));
   const secrets = { asksOf: () => [], levels: () => [{ scope: 'space', label: 'This space' }, { scope: 'machine', label: 'This machine' }],
     scopeKey: (level: any) => level.scope, keep: async () => {}, decline: async () => {} };
   const SecretCards = new Function('InputState', 'secrets', 'terminals', 'headStrip', 'green', strip('secret-card.js') + '\nreturn SecretCards;')(InputState, secrets, () => [], headStrip, () => '#000');
-  const owner = () => new AskCards({ reply: (...a: any[]) => sent.push(a), toTerminal() {}, chatAbout() {} }, { focus() {} });
+  const owner = () => new AskCards({ startPermission: (_ask:any,_action:string,cx:any,run:any) => cx.spawn(run), reply: (...a: any[]) => sent.push(a), toTerminal() {}, chatAbout() {} }, { focus() {} });
   return { owner, secret: new SecretCards(), inputs, handlers, sent };
 }
 
@@ -167,8 +168,9 @@ function slot(h: any, row: any, label: string) {
 function paint(h:any,plan:any) {
   const painted = new Map();
   for (const row of plan.rows.filter((r:any)=>r.permission)) {
-    const live=h.v.permissionPresentation(plan,row)===row;
+    const presented=h.v.permissionPresentation(plan,row),live=!!h.v.currentPermissionRow(plan,row);
     painted.set(row.id,live);painted.set(row.blk,live);
+    if (presented.s.ctls) painted.set(`${row.id}:actions`,presented.s.ctls.filter((c:any)=>!c.disabled&&c.fn).map((c:any)=>c.id));
   }
   return painted;
 }
@@ -387,4 +389,43 @@ test('remote permission information and rule actions stay disabled, and keyboard
   const fresh=h.v.asks[0];owner.pressed(fresh,plan);
   key({key:'escape'},{...h.cx,stop_propagation(){}});
   expect(h.f.sent).toHaveLength(1);expect(h.f.sent[0][0]).toBe(fresh);
+});
+
+test('the first native press paints pending feedback in the retained rows, locks duplicates and preserves focus',async()=>{
+  const h=host(), ask=permission();h.v.asks=[ask];h.v.wasks=[];
+  let entries:any={},now=1000,release!:()=>void,dispatches=0;
+  const journal=presentation.permissionJournal(()=>entries,(v:any)=>{entries=v;},()=>now);
+  const key=presentation.permissionKey(ask.id,ask.requestHash)!;
+  const hold=new Promise<void>(resolve=>{release=resolve;});
+  const owner=h.v.cards, copied=h.v.workerCards;
+  for(const o of [owner,copied])o.host.presentation=()=>journal.get(key);
+  owner.host.reply=(a:any,_text:string,cx:any)=>{
+    const attempt=journal.begin(key,'allow',a.approval);if(!attempt)return;
+    dispatches++;cx.notify();cx.spawn(async(cx:any)=>{await hold;journal.finish(attempt,'delivered');cx.notify();});
+  };
+  h.update();const plan=h.v.history.snapshot,row=actionRow(plan,ask,'Allow once'),center=slot(h,row,'Allow once').center;
+  const feedback=plan.rows.find((r:any)=>r.ask===ask&&r.s.key==='permission-feedback-decision');
+  const beforeSize=plan.sizes[plan.positions.get(feedback.id)];
+  const start=performance.now();down(h,plan,center);h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);
+  expect(h.v.permissionPresentation(plan,feedback).s.text).toBe('Sending Allow once…');
+  expect(performance.now()-start).toBeLessThan(100);
+  expect(plan.sizes[plan.positions.get(feedback.id)]).toBe(beforeSize);
+  expect(h.v.permissionPresentation(plan,row).s.ctls.find((c:any)=>c.label==='Allow once').disabled).toBe(true);
+  for(let i=0;i<10;i++){down(h,plan,center);h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);}
+  expect(dispatches).toBe(1);expect(owner.keyed).toBe(ask);
+  expect(copied.host.presentation(ask).decision.phase).toBe('sending');
+  // Advice is a separate lane; an independent request cannot overwrite this card.
+  expect(journal.begin(presentation.permissionKey('other',ask.requestHash),'advice',ask.approval)).not.toBeNull();
+  release();await Promise.all(h.pending);
+  expect(h.v.permissionPresentation(plan,feedback).s.text).toBe('Decision recorded: Allow once; checking request…');
+  expect(owner.keyed).toBe(ask);expect(h.v.asks).toEqual([ask]);
+  journal.reconcile(journal.observation(key),{state:'closed'});
+  expect(h.v.permissionPresentation(plan,feedback).s.text).toBe('Request no longer waiting.');
+});
+
+test('a permission text reply that loses the submission race retains its card focus and reports refusal',()=>{
+ const h=host(),ask=permission();h.v.asks=[ask];h.v.wasks=[];h.update();
+ const cards=h.v.cards;cards.pressed(ask,h.v.history.snapshot);cards.host.reply=()=>false;
+ expect(cards.replyWith(ask,'Synthetic note',h.cx)).toBe(false);
+ expect(cards.keyed).toBe(ask);expect(h.v.asks).toEqual([ask]);
 });

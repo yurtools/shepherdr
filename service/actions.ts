@@ -215,9 +215,15 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (!a) throw new Error("That chat isn't here any more.");
     return a;
   };
+  if (b?.type === 'permission-state') {
+    if (!compat.asks?.observe) return {state:'unknown'};
+    return compat.asks.observe(str(b.question,200),str(b.hash,64));
+  }
   if (b?.type === 'permission-info') {
     if (!compat.asks?.information || !['advice','review'].includes(b.command)) throw new Error('Choose Advice or Ask Assistant on a permission card.');
-    await compat.asks.information(str(b.question,200),str(b.hash,64),b.command,argv=>exec(hub,argv,null,20));
+    const id = str(b.question,200), hash = str(b.hash,64);
+    const run = () => compat.asks!.information!(id,hash,b.command,argv=>exec(hub,argv,null,20));
+    if (compat.asks.permissionOperation) await compat.asks.permissionOperation(id,hash,b.command,run); else await run();
     return {ok:true};
   }
   if (b?.type === "answer" && typeof b.question === "string" && b.question.startsWith("scr-")) {
@@ -239,11 +245,13 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   if (b?.type === "answer" && typeof b.question === "string") {
     // a hook ask's card (its id is the request's): answered as the window's card answers it
     if (!compat.asks) throw new Error("No questions here.");
-    await (compat.asks as any).answer(str(b.question, 200), { choice: typeof b.choice === "number" ? b.choice : undefined,
+    const id = str(b.question,200), hash = typeof b.hash === "string" ? str(b.hash,64) : undefined;
+    const run = () => (compat.asks as any).answer(id, { hash, choice: typeof b.choice === "number" ? b.choice : undefined,
       choices: Array.isArray(b.choices) ? b.choices.filter((n: unknown) => typeof n === "number") : undefined,
       note: typeof b.note === "string" ? b.note.slice(0, 4000) : undefined, other: typeof b.other === "string" ? b.other.slice(0, 4000) : undefined,
       answers: Array.isArray(b.answers) ? b.answers.slice(0, 20).map((x: unknown) => String(x ?? "").slice(0, 4000)) : undefined,
       terminal: b.terminal === true, talk: b.talk === true, dismiss: b.dismiss === true });
+    if (hash && compat.asks.permissionOperation) await compat.asks.permissionOperation(id,hash,'deny',run); else await run();
     return { ok: true };
   }
   if (b?.type === "react" && typeof b.chat === "string" && typeof b.message === "string" && typeof b.emoji === "string" && b.emoji.length <= 16) {

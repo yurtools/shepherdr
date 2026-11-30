@@ -1261,6 +1261,7 @@ export interface Snapshot {
 }
 
 export type Action =
+  | { type: 'permission-state'; question: string; hash: string }
   | { type: 'permission-info'; question: string; hash: string; command: 'advice' | 'review' }
   | { type: 'evidence'; task: string }
   | { type: 'accept'; task: string; expect?: string; preceding?: string[] }
@@ -1280,7 +1281,7 @@ export type Action =
   | { type: 'secret-saved'; chat: string; card: string; name: string; level: string }
   /** fromAlert: a notification's button, which answers only the card the chat still waits on (an old alert's can't
       answer what came after, or a card already settled in words) */
-  | { type: 'answer'; chat: string; question: string; choice: number; choices?: number[]; note?: string; other?: string; fromAlert?: boolean }
+  | { type: 'answer'; chat: string; question: string; choice: number; hash?: string; terminal?: boolean; dismiss?: boolean; choices?: number[]; note?: string; other?: string; fromAlert?: boolean }
   | { type: 'page-send'; chat: string; page: string; text: string }
   | { type: 'page-note'; chat: string; page: string; note: string; target?: string }
   /** an artifact's page sent something, you noted on it, or wrote about it in its viewer: to its keeper. By its place,

@@ -63,6 +63,8 @@ function body(t, s, pre) {
   switch (s.kind) {
     case "permission-space":
       return div().h(permissionHeight(s)).flex_none();
+    case "permission-feedback":
+      return div().w_full().h(permissionHeight(s)).overflow_hidden().text_size(TEXT.label).line_height("18px").text_color(t.muted).child(s.text);
     case "permission-controls":
       return h_flex().w_full().h(PERMISSION_HEIGHT).gap(PERMISSION_GAP).items_center().flex_none()
         .children(s.ctls.map(c => button(`${pre}${c.id}`, c.label, {

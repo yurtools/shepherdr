@@ -47,6 +47,7 @@ async function pressAdvice(){
 }
 try {
   await page.setViewportSize({width:1280,height:800});await page.goto(base);await visible('Synthetic permission fixture.');
+  await button('Request origin').click();await page.getByText('Working',{exact:true}).waitFor();
   let before=await reset({delay:5000});await pressAdvice();await disabled('Advice');await enabled('Allow once');await enabled('Deny');await enabled('Ask Assistant');
   await visible('Independent reviewer is preparing advice');await page.getByText('Independent reviewer is preparing advice',{exact:false}).first().scrollIntoViewIfNeeded();await shot('desktop-pending');
   const initial=(await fixture()).activity.length;assert.equal(initial-before.activity.length,1);

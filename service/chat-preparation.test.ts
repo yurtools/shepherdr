@@ -154,6 +154,49 @@ test('one reply paints one footer even when the virtual row and intrinsic conten
   h.v.keepIcons = band.blk; expect(opacity(h.v.row(band, {}))).toBe(1);
 });
 
+test.each([
+  ['dark', { dim: '#a1a1aa', foreground: '#f4f4f5', accent: '#f59e0b', hover: '#3f3f46' }],
+  ['light', { dim: '#71717a', foreground: '#18181b', accent: '#b45309', hover: '#e4e4e7' }],
+] as const)('the %s create-feature flag is a neutral action, not a selected state', (_name, t) => {
+  const conv = conversation([replyRecord(100, 'All sample checks passed.')]);
+  const h = historyHost(conv.items); h.v.conv = conv;
+  h.v.pills = () => [{ emoji: '✅', you: true }, { emoji: '🎉', agent: true }];
+  h.request(); h.drain(); const [band] = bandRows(h.v.history.snapshot.rows);
+  const label = 'Create feature from this reply';
+  const call = (el: any, name: string) => el.calls.find(([n]: any) => n === name)?.[1][0];
+  const control = (els: any[], name: string) => els.find(el => call(el, 'accessibility_label') === name);
+  const render = () => descendants(h.v.row(band, t));
+  let els = render();
+  const flag = control(els, label);
+  expect(call(flag, 'text_color')).toBe(t.dim);
+  expect(flag.kids[0].kind).toBe('mods/chat/flag.svg');
+  // SHEP-25: the accessible label describes the action, without hover tooltips.
+  expect(call(flag, 'tooltip')).toBeUndefined();
+  expect(call(flag, 'selected')).toBeUndefined();
+  expect(call(flag, 'pressed')).toBeUndefined();
+  for (const name of [label, 'copy', 'fork', 'reply', 'react']) {
+    const icon = control(els, name);
+    expect(call(icon, 'id')).toBe(`${band.bar.id}:${name === label ? 'feature' : name}`);
+    expect(call(icon, 'text_color')).toBe(t.dim);
+    for (const state of ['hover', 'focus', 'active']) {
+      const style = element('style'); call(icon, state)(style);
+      expect(call(style, 'bg')).toBe(t.hover);
+      expect(call(style, 'text_color')).toBe(t.foreground);
+      if (state === 'active') expect(call(style, 'opacity')).toBe(0.8);
+    }
+    // Virtual rows remain handler-free: the real hit test routes the action.
+    expect(icon.calls.some(([n]: any) => n.startsWith('on_'))).toBe(false);
+  }
+  h.v.copied = band.bar.id; els = render();
+  expect(call(control(els, label), 'text_color')).toBe(t.dim);
+  const copy = control(els, 'copy');
+  expect(call(copy, 'text_color')).toBe(t.foreground);
+  expect(copy.kids[0].kind).toBe('mods/chat/check.svg');
+  const selected = els.find(el => call(el, 'border_color') === t.accent);
+  expect(call(selected, 'bg')).toBe(t.accent + '26');
+  expect(descendants(selected).some(el => el.kids.includes('✅'))).toBe(true);
+});
+
 test('same words and clock in separate log records keep distinct bands and action targets', () => {
   const text = 'Repeated status.';
   const conv = conversation([replyRecord(100, text), replyRecord(200, text), replyRecord(300, 'Next status.')]);

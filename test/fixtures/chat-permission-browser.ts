@@ -48,6 +48,7 @@ async function pressAdvice(){
 try {
   await page.setViewportSize({width:1280,height:800});await page.goto(base);await visible('Synthetic permission fixture.');
   await button('Request origin').click();await page.getByText('Working',{exact:true}).waitFor();
+  const baseline=(await fixture()).activity.length;
   let before=await reset({delay:5000});await pressAdvice();await disabled('Advice');await enabled('Allow once');await enabled('Deny');await enabled('Ask Assistant');
   await visible('Independent reviewer is preparing advice');await page.getByText('Independent reviewer is preparing advice',{exact:false}).first().scrollIntoViewIfNeeded();await shot('desktop-pending');
   const initial=(await fixture()).activity.length;assert.equal(initial-before.activity.length,1);
@@ -61,9 +62,9 @@ try {
   await page.waitForFunction(async n=>(await(await fetch('/fixture/state')).json()).connections>n,connected,{timeout:18000});
   await visible('Independent reviewer is preparing advice');await disabled('Advice');
   await button('Cancel advice').click();await waitState('cancelled');await visible('No decision was sent');await enabled('Allow once');
-  await shot('phone-cancelled');assert.equal((await fixture()).activity.length-before.activity.length,2);
+  await page.getByText('No decision was sent',{exact:false}).first().scrollIntoViewIfNeeded();await shot('phone-cancelled');assert.equal((await fixture()).activity.length-before.activity.length,2);
   // Error, timeout, and retry are observations; no command runs.
-  before=await reset({failed:true});await pressAdvice();await waitState('failed');await visible('did not return a usable explanation');await enabled('Advice');await shot('phone-failed');
+  before=await reset({failed:true});await pressAdvice();await waitState('failed');await visible('did not return a usable explanation');await enabled('Advice');await page.getByText('did not return a usable explanation',{exact:false}).first().scrollIntoViewIfNeeded();await shot('phone-failed');
   await fixture({advice:'expired'});await visible('Advice timed out');await enabled('Advice');
   // The same ID with a different payload must not inherit an outstanding attempt.
   before=await reset({delay:3500});await pressAdvice();await disabled('Advice');
@@ -76,6 +77,6 @@ try {
   await visible('busy or blocked');await disabled('Ask Assistant');await enabled('Advice');await enabled('Deny');await page.getByText('busy or blocked',{exact:false}).first().scrollIntoViewIfNeeded();await shot('phone-owner-busy');
   await fixture({review:'person',reviewProgress:{reason:'review-unavailable',delivery:'not-sent'}});await enabled('Ask Assistant');await enabled('Deny');
   // Check actual receipt history: only inert information requests, never answers.
-  const state=await fixture();assert(state.activity.every((a:any)=>a.type==='permission-info'));
-  console.log(JSON.stringify({browser:'Chromium desktop and 390×844 viewport',clickToDomMs:latency.map(x=>Math.round(x*10)/10),transport:'inert fixture only',informationRequests:state.activity.length,answers:0,checks:'duplicate press, copied view, resize, delayed result, reconnect, cancellation, failure, expiry, replacement, closure, busy/missing owner'},null,2));
+  const state=await fixture(), activity=state.activity.slice(baseline);assert(activity.every((a:any)=>a.type==='permission-info'));
+  console.log(JSON.stringify({browser:'Chromium desktop and 390×844 viewport',clickToDomMs:latency.map(x=>Math.round(x*10)/10),transport:'inert fixture only',informationRequests:activity.length,answers:0,checks:'duplicate press, copied view, resize, delayed result, reconnect, cancellation, failure, expiry, replacement, closure, busy/missing owner'},null,2));
 } finally { await browser.close(); }

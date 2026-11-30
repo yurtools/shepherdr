@@ -51,6 +51,25 @@ running agents, including task workers. **Open** focuses their existing view;
 **Beside** shows the same session alongside the current pane. It does not launch
 another agent. **Sessions** below Spaces remains the saved local Codex history; **Features** is the default tab for named feature work.
 
+## Reconnect a linked machine
+
+In the native Spaces sidebar, **Needs login** means the local core reports that
+the existing SSH link needs to authenticate again. Click **Reconnect** on that
+machine's entry to open `hc machine login` in a local terminal over your current
+view. Answer authentication prompts in the terminal itself; press Ctrl+C there to cancel.
+If you close the view while login is still running, **Continue** reopens the same
+terminal. The status changes when the core reports a new state. If login ends
+without reconnecting, you can try again.
+
+**Connecting…** means the core is trying to connect. **Disconnected** means
+the link is not connected, but does not establish why. **Refresh** only checks
+the link status: the supported manual login command is for links that need
+login, not a general network or core repair. A different core answering on a
+linked machine needs separate attention. Reconnect does not remove or replace
+the link, change trust, close spaces, or stop their terminals. On a narrow sidebar
+rail the action uses a compact symbol (↻ to check or reconnect, › to continue)
+and an accessible description; expand the rail for the full words.
+
 ## Features
 
 The space Assistant is the ongoing conversation about the whole project. A

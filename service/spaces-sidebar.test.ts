@@ -3,29 +3,8 @@
 // No window runs here, so gpui and herdr are stand-ins: an element's child()/children() refuse what herdr-app refuses.
 import { beforeEach, describe, expect, mock, test } from "bun:test";
 import { fakeHerdr } from "./fake-herdr";
-import { fakeGpuiBase, fakeGpuiKit } from "./fake-gpui";
-
-const EL = Symbol("element");
-const ok = (v: unknown) => typeof v === "string" || typeof v === "number" || (v !== null && typeof v === "object" && (v as any)[EL]);
-function el(): any {
-  const self: any = new Proxy({ [EL]: true }, {
-    get(target, k) {
-      if (k === EL) return true;
-      if (k === "child") return (v: unknown) => {
-        if (!ok(v)) throw new TypeError(`child(value) expects an element, a string, or an entity from cx.new(Class, props); got ${v}`);
-        return self;
-      };
-      if (k === "children") return (vs: unknown[]) => {
-        for (const v of vs) if (!ok(v)) throw new TypeError(`children() got ${v}`);
-        return self;
-      };
-      if (k === "when") return (c: unknown, f: (e: any) => any) => (c ? f(self) : self);
-      if (k === "then") return undefined;
-      return (target as any)[k] ?? (() => self);
-    },
-  });
-  return self;
-}
+import { fakeGpuiBase, fakeGpuiKit, EL, built, byId, handler, element } from "./fake-gpui";
+const el = () => element();
 
 const shared = new Map<string, unknown>();
 // #1010: a linked machine's Autopilot file, read there (exec with { on }); this computer's through readTextFile.
@@ -36,6 +15,7 @@ const execImpl = async (_cmd: string, args: string[], opts?: { on?: string }) =>
   opts?.on && String(args?.[1] ?? "").includes(".autopilot.json") && farFiles[opts.on] != null
     ? { code: 0, stdout: farFiles[opts.on], stderr: "" } : { code: 1, stdout: "", stderr: "" };
 let sidebarPx = 260;
+const nativeActions: unknown[] = [], overlays: any[] = [];
 const space = (id: string, active = false) => ({ id, name: id, active, machine: null as string | null, tabs: [] as unknown[], folder: "/tmp/x" });
 let liveSpaces = [space("s1", true), space("s2")];
 const theme = new Proxy({}, { get: () => "#000000" });
@@ -43,7 +23,7 @@ const herdr = {
   agents: () => [], panes: () => [], terminals: () => [], spaces: () => liveSpaces,
   appHome: () => "/nonexistent-app", home: () => "/nonexistent-home",
   exec: async (cmd: string, args: string[], opts?: { on?: string }) => execImpl(cmd, args, opts), hc: async () => ({ code: 1, stdout: "", stderr: "" }),
-  run: () => {}, openOverlay: () => {}, closeOverlay: () => {}, notify: () => {}, playSound: () => {},
+  run: (...args: unknown[]) => { nativeActions.push(args); }, openOverlay: (spec: any) => { overlays.push(spec); }, closeOverlay: () => {}, notify: () => {}, playSound: () => {},
   shared: (k: string) => shared.get(k), setShared: (k: string, v: unknown) => { shared.set(k, v); },
   machines: () => machinesNow, focused: () => null, knownAgents: () => [], settings: () => ({}),
   readTextFile: async (path: string) => (path.endsWith("/.autopilot.json") ? localPilot : null), writeTextFile: async () => {}, watchFolder: () => {},
@@ -53,7 +33,7 @@ const herdr = {
 mock.module("herdr", () => fakeHerdr(herdr));
 mock.module("gpui-kit", () => fakeGpuiKit({ View: class {}, div: el, svg: el, image: el }));
 mock.module("gpui-base", () => fakeGpuiBase({
-  v_flex: el, h_flex: el, Input: el, InputState: class {}, VirtualListScrollHandle: class {}, v_virtual_list: el, Scrollbar: el,
+  v_flex: el, h_flex: el, Button: { new: (id: string) => element("Button").id(id) }, Input: el, InputState: class {}, VirtualListScrollHandle: class {}, v_virtual_list: el, Scrollbar: el,
 }));
 (globalThis as any).localStorage ??= { getItem: () => null, setItem: () => {}, removeItem: () => {} };
 
@@ -134,5 +114,79 @@ describe("Autopilot rocket for a linked machine's spaces (GitHub #1010)", () => 
     await read(s); await read(s); await read(s);
     expect(s.pilots.has("vmb/sp1")).toBe(false);
     expect(s.pilotMark(liveSpaces[1], theme)).toBeNull();
+  });
+});
+
+
+describe("Machine status and reconnect in the left sidebar", () => {
+  const a = { name: "remote-a", id: "a", state: "needs_login" };
+  const b = { name: "remote-b", id: "b", state: "unreachable" };
+  const healthy = { name: "healthy", id: "c", state: "connected" };
+  const s3 = { ...space("remote-a/s3"), machine: a.name };
+  const make = () => {
+    shared.clear(); sidebarPx = 260; liveSpaces = [space("s1", true), s3];
+    machinesNow = [{ name: null, layout: "ready" }, { name: a.name, layout: "offline" }];
+    const s: any = new Spaces(); s.init({}, cx);
+    // The same fixture can be replayed on the previous sidebar for the bug's
+    // before-check: it had only the machine list, not the controller.
+    if (s.links) { s.links.machines = [a, b, healthy]; s.links.read = true; }
+    else { s.machines = [a, b, healthy]; s.machinesRead = true; }
+    return s;
+  };
+  const text = (node: any): string[] => typeof node === "string" ? [node] : (node?.kids ?? []).flatMap(text);
+  const render = (s: any, narrow = false) => { built.length = 0; return s.grouped(theme, narrow); };
+  test("machine rows expose exact actions and accessible labels without changing selection or folding", () => {
+    const s = make(); render(s);
+    expect(text(byId("machine-remote-a"))).not.toContain("Offline");
+    const login = byId("machine-reconnect-remote-a");
+    expect(text(byId("machine-connection-remote-a"))).toEqual(["Needs login", "Reconnect", "The link needs SSH login again."]);
+    expect(login.calls).toContainEqual(["accessibility_label", ["Reconnect remote-a. remote-a: Needs login. The link needs SSH login again."]]);
+    expect(login.calls).toContainEqual(["tab_stop", [true]]);
+    expect(text(byId("machine-reconnect-remote-b"))).toEqual(["Refresh"]);
+    expect(byId("machine-reconnect-healthy")).toBeUndefined();
+    const actions: unknown[] = [];
+    s.reconnectMachine = (m: unknown, intent: unknown) => { actions.push([m, intent]); };
+    let stopped = false;
+    handler(login, "on_click")!({}, { stop_propagation: () => { stopped = true; } });
+    expect(stopped).toBe(true); expect(actions).toEqual([[a, "login"]]);
+    expect(s.openOffline.size).toBe(0); expect(s.movingMachine).toBeUndefined();
+    expect(liveSpaces.find(sp => sp.active)?.id).toBe("s1");
+    expect(s.visible().map((r: any) => r.w.id)).toContain(s3.id);
+    s.openOffline.add(a.name); render(s);
+    expect(s.visible().map((r: any) => r.w.id)).toContain(s3.id);
+  });
+  test("narrow rail has a labelled action; pending and recovered rows update", () => {
+    const s = make(); render(s, true);
+    expect(text(byId("machine-reconnect-remote-a"))).toEqual(["↻"]);
+    expect(byId("machine-reconnect-remote-a").calls).toContainEqual(["w", [20]]);
+    expect(byId("machine-reconnect-remote-a").calls).toContainEqual(["tab_stop", [true]]);
+    s.links.busy.add(JSON.stringify([a.id, a.name])); render(s);
+    expect(text(byId("machine-reconnect-remote-a"))).toEqual(["Checking…"]);
+    expect(handler(byId("machine-reconnect-remote-a"), "on_click")).toBeUndefined();
+    s.links.busy.clear(); s.links.active.set(JSON.stringify([a.id, a.name]), "t7"); render(s);
+    expect(text(byId("machine-reconnect-remote-a"))).toEqual(["Continue"]);
+    s.links.machines = [{ ...a, state: "connected" }, b, healthy]; render(s);
+    expect(byId("machine-reconnect-remote-a")).toBeUndefined();
+    expect(byId("machine-add-remote-a")).toBeDefined();
+  });
+  test("click routes a synthetic local login PTY into a dialog without a space or tab command", async () => {
+    const s = make(); render(s); overlays.length = 0; nativeActions.length = 0;
+    const commands: string[][] = [];
+    s.links.hc = async (args: string[]) => {
+      commands.push(args);
+      const value = args[0] === "machine" ? { machines: [a, b, healthy] } : args[0] === "ls" ? { terminals: [] } : { address: "t7" };
+      return { code: 0, stdout: JSON.stringify(value), stderr: "" };
+    };
+    let pending: Promise<void> | undefined;
+    const clickCx = { ...cx, spawn: (f: any) => { pending = f(clickCx); }, notify() {}, stop_propagation() {} };
+    handler(byId("machine-reconnect-remote-a"), "on_click")!({}, clickCx);
+    await pending;
+    expect(commands[2].slice(commands[2].indexOf("--") + 1)).toEqual(["hc", "machine", "login", "--", a.name]);
+    expect(overlays).toHaveLength(1);
+    expect(overlays[0]).toMatchObject({ kind: "dialog", key: "machine-login-t7", layout: { type: "column", children: [
+      { content: { mod: "spaces-chat", props: { view: "login-bar", name: a.name } } }, { content: { terminal: "t7" } },
+    ] } });
+    expect(nativeActions).toEqual([]);
+    expect(s.links.status(a, a.state).action).toBe("continue");
   });
 });

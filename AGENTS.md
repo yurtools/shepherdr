@@ -49,6 +49,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   explicitly instead of relying on whichever pane currently has focus.
 - `herdr-app ls` lists terminal panes only and omits `TabInfo.named`; use native `spaces()`/`panes()` (including
   `tab.panes`) to verify single-artifact tabs, and verify the installed `artifact.js` identity before repairing names.
+- For missing linked spaces, compare redacted `herdr-app ls` and machine-scoped `doc.get` counts; failed
+  `workspace.role.starts` receipts and finished shell records distinguish Assistant-start cleanup from discovery.
+  Never confirm a disposable first-tab close: last-tab close deletes its space.
 - After reboot, a kept Feature terminal can retain `state=live` and its role/chat labels while its foreground is Bash;
   inspect bounded core metadata and the saved Feature session before treating it as an available Assistant.
 - For a restored native Feature test, `herdr-app do tab.select --id <verified-tab>` selects its space and tab directly,
@@ -84,6 +87,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   before blaming the reader.
 - Codex 0.172.0 paginated revert creates rollouts with logical thread and physical generation UUIDs and exact
   parent byte/ordinal prefixes. Use the logical thread ID for resume and never concatenate discarded tails.
+- Real Codex Advice verification must cover marked `response_item/message/user` records as well as legacy
+  `event_msg/user_message` fixtures. A completed provider turn alone does not prove that the installed
+  Advice reader attached its reply to the original card.
 - A branch's web app with live data, the installed one untouched: `vite preview` of its build behind
   `tailscale serve --set-path`, proxying `/api` (changeOrigin, origin header) to the serving machine's `/shepherdr`
   (`shepherdr web status` says which). Put the Mac mini back on the release the same way from
@@ -145,6 +151,11 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - For safe native permission strip checks, use `test/fixtures/chat-permission-native.js` in a scratch mod
   with its mod-local imports and `core/asks.js`. It materializes inert callbacks without loading Chat
   or a policy helper; it does not exercise actual pointer events.
+- For the permission browser fixture, poll its loopback `/fixture/state` JSON and confirm the WebSocket
+  connection count on reconnect; an async `waitForFunction` predicate alone did not reliably establish the transition.
+- For Chat footer proof, copy `mods/chat` into scratch, rename its `main.js` to `chat.js`, copy
+  `test/fixtures/chat-footer-native.js` as `main.js`, and run `herdr-app check --print-spec`.
+  Count labels and clocks from the materialized description, not as evidence of native pixels or pointer events.
 - Check `herdr-app status` before deciding native UI proof is unavailable; `herdr-app shot <absolute path>` captures an
   existing window. Never start another window for a test. No ImageMagick here: crop proof screenshots with python3 PIL.
   Stop a background stub with `kill $(lsof -t -i:<port>)`, never

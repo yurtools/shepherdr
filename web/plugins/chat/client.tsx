@@ -16,6 +16,7 @@ import { extOf, isImage, isVideo } from '@shared/files.ts'
 import { modelCommand, modeName, taskChatId, type CardAsk, type Chat, type Choice, type MergeEvidence, type Message, type Place, type Question, type ReplyQuote, type SecretAsk, type UpdateCard } from '@shared/types.ts'
 import { sendsOnTap } from '@shared/alerts.ts'
 import { usePermissionProgress, type PermissionProgress } from './permission-progress.ts'
+import { INFORMATION_NOTE } from '@core/asks.js'
 import { buzz, ForkIcon, mine, openBar, openPicker, quick, react, RewindIcon } from '@plugins/reactions/client.tsx'
 import { EDGE } from '@client/gestures.ts'
 import { enterHint, sendsNow } from '@client/enter.ts'
@@ -1808,6 +1809,7 @@ export function PermissionInformation({ q, progress }: { q: Question; progress: 
       <button type="button" className={style} aria-disabled={reviewBusy} onClick={()=>request('review')}>Ask Assistant</button>
     </div>
     <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canStop} onClick={()=>{if(canStop)progress.stopAdvice()}}>Stop waiting for advice</button>
+    <p className="text-xs text-fg3">{INFORMATION_NOTE}</p>
     {!local ? <p className="text-xs text-fg3">Advice and Assistant review require the original machine’s compatible permission card.</p> : null}
   </div>
 }

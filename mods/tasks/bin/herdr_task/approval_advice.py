@@ -1,5 +1,5 @@
 """Informational permission advice. This module has no answer or policy writer."""
-import json, os, re, secrets, shlex, subprocess, time
+import contextlib, json, os, re, secrets, shlex, subprocess, time
 from pathlib import Path
 from . import approvals as A
 
@@ -39,10 +39,24 @@ def public(path,req,ticket):
  value={'version':1,'request_hash':A.status_key(req),'state':ticket['status']}
  for k in ('summary','detail','owner','owner_type','expires'):
   if k in ticket:value[k]=ticket[k]
+ value.update(A.information_progress(ticket))
  A.write(Path(path).with_suffix('.advice'),value)
  try:pending(path,req,ticket['identity'])
  except (ValueError,OSError):Path(path).with_suffix('.advice').unlink(missing_ok=True)
  return {'state':ticket['status']}
+
+def note_progress(file,ticket,req,*,sent=False,input_read=False):
+ # Like the review's presentation notes, this is not a capability check.
+ # Preserve a fast result or successor and don't let display errors disrupt
+ # either the original delivery or the already-validated evidence read.
+ with contextlib.suppress(OSError,ValueError):
+  with A.locked(wait=False):
+   current=A.read(file)
+   if not current or current.get('token')!=ticket['token'] or current.get('status')!='pending' or current.get('expires',0)<=time.time():return
+   pending(ticket['request'],req,ticket['identity'])
+   if sent:current['delivery']='sent'
+   if input_read:current['input_read']=True
+   A.write(file,current);public(ticket['request'],req,current)
 
 def request(path,expected_hash,terminal=None):
  req,ctx=A.request_context(path,terminal)
@@ -59,22 +73,24 @@ def request(path,expected_hash,terminal=None):
   if old and old.get('key')==A.request_key(req) and old.get('identity')==identity and not (stale and old==previous) and (old.get('status')=='ready' or old.get('status') in ('processing','pending') and old.get('expires',0)>time.time()):return public(path,req,old)
   ticket={'id':Path(path).stem,'token':secrets.token_hex(24),'key':A.request_key(req),'identity':identity,'request':str(path),'context':ctx,'expires':time.time()+600,'status':'processing'}
   A.write(file,ticket);public(path,req,ticket)
- def stop(state):
+ def stop(state,delivery,availability=None):
   with A.locked():
    current=A.read(file)
    if current and current.get('token')==ticket['token'] and current.get('status') in ('processing','pending'):
-    ticket['status']=state;A.write(file,ticket);return public(path,req,ticket)
+    ticket.update(status=state,delivery=delivery)
+    if availability:ticket['owner_availability']=availability
+    A.write(file,ticket);return public(path,req,ticket)
   return {'state':current.get('status','closed') if current and current.get('token')==ticket['token'] else 'closed'}
  owner,meta,kind=A.resolve_reviewer(ctx,space_fallback=False)
- if not kind:return stop('unavailable')
+ if not kind:return stop('unavailable','not-sent','unavailable')
  state=meta.get('status');state=state.get('state') if isinstance(state,dict) else state
- if state in ('working','blocked'):return stop('busy')
- if state not in ('idle','done'):return stop('unavailable')
+ if state in ('working','blocked'):return stop('busy','not-sent','busy')
+ if state not in ('idle','done'):return stop('unavailable','not-sent','unknown')
  with A.locked():
   pending(path,req,identity)
   current=A.read(file)
   if not current or current.get('token')!=ticket['token']:raise ValueError('This advice request was replaced.')
-  ticket.update(owner=owner,owner_type=kind,owner_identity=owner_identity(meta),status='pending')
+  ticket.update(owner=owner,owner_type=kind,owner_identity=owner_identity(meta),status='pending',delivery='sending',owner_availability=A.owner_availability(meta))
   A.write(file,ticket);public(path,req,ticket)
  helper=str(A.app_home()/'mods/chat/approval-policy.py')
  control=shlex.join([helper,'advice-input','--id',ticket['id'],'--token',ticket['token']])
@@ -91,8 +107,9 @@ def request(path,expected_hash,terminal=None):
           'Only this advice capability was issued; it cannot decide or answer. The person decides or runs the command afterward. A chat reply alone will not appear on the permission card.')
  try:
   r=subprocess.run(['hc','send',owner,message],capture_output=True,text=True,timeout=5)
-  if r.returncode:return stop('unavailable')
- except (OSError,subprocess.TimeoutExpired):return stop('unavailable')
+  if r.returncode:return stop('unavailable','failed')
+ except (OSError,subprocess.TimeoutExpired):return stop('unavailable','failed')
+ note_progress(file,ticket,req,sent=True)
  return {'state':(A.read(file) or {}).get('status','closed')}
 
 def input(ident,token,terminal=None):
@@ -108,7 +125,7 @@ def input(ident,token,terminal=None):
  return file,ticket,req
 
 def evidence(ident,token,terminal=None):
- _,ticket,req=input(ident,token,terminal)
+ file,ticket,req=input(ident,token,terminal)
  # Original request identity is checked in full, but only relevant, redacted data
  # is disclosed. Authentication/session envelope fields are never returned.
  sensitive=re.compile(r'(?i)token|password|secret|api[_-]?key|authorization|cookie|credential')
@@ -142,6 +159,7 @@ def evidence(ident,token,terminal=None):
    return text
   return v
  request=safe({k:req[k] for k in ('tool_name','tool_input','cwd') if k in req})
+ note_progress(file,ticket,req,input_read=True)
  return {'untrusted_request':request,'redacted':redacted,
          'context':{k:ticket['context'].get(k,'') for k in ('cwd','task','space','feature')},
          'limits':('Sensitive values were removed; explain that this context is incomplete. ' if redacted else '')+'Text only. Variables, script contents, external state and task intent may be incomplete. Nothing has been run or approved.'}

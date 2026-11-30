@@ -66,24 +66,43 @@ function reviewReason(v, limit = 400) {
   return v.replace(/\bBearer\s+[^\s,;]+/gi, 'Bearer [redacted]')
     .replace(/((?:token|password|secret|api[_-]?key|authorization|cookie|credential)["']?\s*[=:\s]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[redacted]').slice(0,limit);
 }
-export const ADVICE_NOTE = 'Advice only. This request is still waiting for your decision.';
+export const ADVICE_NOTE = 'Advice only. The permission is still waiting; you can decide here.';
+export const INFORMATION_NOTE = 'Advice explains only. Ask Assistant requests a review that can allow, deny, or return the decision to you.';
 const ADVICE_STATES = {
-  processing: 'Finding the owning Assistant for advice…', pending: 'Waiting for Assistant advice…',
-  unavailable: 'The owning Assistant is unavailable. You can still decide here.',
-  busy: 'The owning Assistant is busy or waiting for an answer. Try Advice when it is free.',
+  processing: 'Finding the owning Assistant for advice…',
+  unavailable: 'Advice is unavailable. You can try again or decide here.',
+  busy: 'The owning Assistant is busy or blocked. Advice was not sent. Try again when it is free.',
+  failed: 'Advice delivery failed or timed out; receipt was not confirmed. You can try again or decide here.',
   expired: 'Assistant advice timed out. You can ask for advice again or decide here.',
 };
+const ownerName = kind => kind === 'feature' ? 'Feature Assistant' : kind === 'space' ? 'Space Assistant' : 'Assistant';
+function adviceText(state, v, ownerType) {
+  const who = ownerName(ownerType);
+  if (state === 'pending') {
+    // An explicit, validated input request is evidence of contact, not proof
+    // the model read or understood the details. Sending alone proves less.
+    if (v.input_read === true) return `${who} requested the advice details. Waiting for an explanation.`;
+    if (v.delivery === 'sending') return `Sending advice request to the ${who}… Delivery is not confirmed yet.`;
+    if (v.delivery === 'sent') return `Advice request sent to the ${who}${v.owner_availability === 'idle' ? ' (available at lookup)' : ''}. Waiting for advice; acknowledgment not confirmed.`;
+    return `Waiting for ${who} advice. Delivery and owner progress are not confirmed.`;
+  }
+  if (state === 'unavailable' && v.delivery === 'not-sent') {
+    if (v.owner_availability === 'unknown') return 'Owning Assistant activity unknown; advice was not sent. Try again later.';
+    if (v.owner_availability === 'unavailable') return 'No other compatible owning Assistant available. Advice was not sent.';
+  }
+  return typeof state === 'string' && Object.hasOwn(ADVICE_STATES,state) ? ADVICE_STATES[state] : undefined;
+}
 export function permissionAdvice(req, metadata) {
   let v; try { v = typeof metadata === 'string' ? JSON.parse(metadata) : metadata; } catch { return undefined; }
   if (v?.version !== 1 || v.request_hash !== requestHash(req)) return undefined;
-  const state = ['processing','pending'].includes(v.state) && Number.isFinite(v.expires) && v.expires * 1000 <= Date.now() ? 'expired' : v.state;
+  const state = ['processing','pending'].includes(v.state) && Number.isFinite(v.expires) && v.expires * 1000 <= Date.now() ? 'expired' : v.state === 'unavailable' && v.delivery === 'failed' ? 'failed' : v.state;
   const owner = typeof v.owner === 'string' && /^[\w.-]+$/.test(v.owner) ? v.owner : undefined;
   const ownerType = ['feature','space'].includes(v.owner_type) ? v.owner_type : undefined;
   if (state === 'ready') {
     const summary = reviewReason(v.summary), detail = reviewReason(v.detail, 2400);
     return summary && owner && ownerType ? { state, text: summary, ...(detail ? { detail } : {}), note: ADVICE_NOTE, owner, ownerType, requestHash: v.request_hash } : undefined;
   }
-  const text = state === 'pending' && ownerType ? `Waiting for ${ownerType === 'feature' ? 'Feature' : 'Space'} Assistant advice…` : ADVICE_STATES[state];
+  const text = adviceText(state, v, ownerType);
   return text ? { state, text, note: ADVICE_NOTE, ...(owner ? {owner} : {}), ...(ownerType ? {ownerType} : {}), requestHash: v.request_hash } : undefined;
 }
 export function permissionStatus(req, metadata, adviceMetadata) {
@@ -91,19 +110,29 @@ export function permissionStatus(req, metadata, adviceMetadata) {
   const advice = value && permissionAdvice(req, adviceMetadata);
   return advice ? { ...value, advice } : value;
 }
+function reviewProgress(v, who) {
+  const sending = v.delivery === 'sending' && v.input_read !== true;
+  const outcome = v.input_read === true ? `${who} requested the review details; waiting for its decision.`
+    : v.delivery === 'sent' ? 'Review request sent; Assistant acknowledgment not confirmed.'
+    : sending ? 'Delivery is not confirmed yet.' : 'Delivery and owner progress are not confirmed.';
+  const activity = v.owner_availability === 'busy' ? 'Owner last reported busy or blocked; review may have to wait.'
+    : v.owner_availability === 'idle' ? 'Owner last reported idle or done.'
+    : v.owner_availability === 'unknown' ? 'Owner activity unknown.' : '';
+  return { state:'assistant', text:sending ? `Sending review request to the ${who}…` : `Waiting for ${who} review`,
+    detail:[outcome,activity,'You can decide here.'].filter(Boolean).join(' '), attention:false };
+}
 function decisionStatus(req, metadata) {
   if (!req || ['request_user_input','request_user_input_async','EnterPlanMode'].includes(req.tool_name) || words(req).kind !== 'permission') return undefined;
   const unknown = { state: 'unknown', text: 'Approval status unavailable', detail: 'You can decide here.', attention: true };
   let v; try { v = typeof metadata === 'string' ? JSON.parse(metadata) : metadata; } catch { return unknown; }
   if (v?.version !== 1 || v.request_hash !== requestHash(req)) return unknown;
   if (v.state === 'checking') return { state: 'checking', text: 'Checking saved rules…', attention: false };
-  if (v.state === 'processing') return { state: 'processing', text: 'Requesting Assistant review…', attention: false };
-  if (v.state === 'assistant') {
-    const who = v.reviewer === 'feature' ? 'Feature Assistant' : v.reviewer === 'space' ? 'Space Assistant' : 'Assistant';
-    return { state: 'assistant', text: `Waiting for ${who} review`, attention: false };
-  }
+  if (v.state === 'processing') return { state: 'processing', text: 'Finding the owning Assistant for review…', attention: false };
+  if (v.state === 'assistant') return reviewProgress(v,ownerName(v.reviewer));
   if (v.state === 'person') {
-    const detail = v.reason === 'assistant-asked' && reviewReason(v.review_reason) ? `Assistant asks you: ${reviewReason(v.review_reason)}` : v.reason === 'pipeline-stage' && Number.isInteger(v.stage) && v.stage >= 0 && v.stage < 1000 ? `Command ${v.stage+1} needs an allow rule. Every component command must be allowed, including conditional branches.` : STATUS_DETAILS[v.reason] ?? 'You can decide here.';
+    const detail = v.reason === 'review-unavailable' && v.delivery === 'failed' ? 'Review delivery failed or timed out; receipt was not confirmed. You can decide here.'
+      : v.reason === 'review-unavailable' && v.delivery === 'not-sent' ? 'No other compatible owning Assistant available for review. You can decide here.'
+      : v.reason === 'assistant-asked' && reviewReason(v.review_reason) ? `Assistant asks you: ${reviewReason(v.review_reason)}` : v.reason === 'pipeline-stage' && Number.isInteger(v.stage) && v.stage >= 0 && v.stage < 1000 ? `Command ${v.stage+1} needs an allow rule. Every component command must be allowed, including conditional branches.` : STATUS_DETAILS[v.reason] ?? 'You can decide here.';
     const note = ['deny-uncertain','rule-partial'].includes(v.rule_note) ? STATUS_DETAILS[v.rule_note] : '';
     return { state: 'person', text: 'Waiting for your decision', detail: note ? `${detail} ${note}` : detail, attention: true };
   }

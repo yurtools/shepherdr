@@ -64,7 +64,7 @@ test("a Codex approval reads as Claude's: its command, allowed or dismissed in t
 
 test('permission statuses require exact request binding and never expose arbitrary metadata', () => {
   const req = {tool_name:'Bash',tool_input:{command:'git status'}}, metadata = {version:1,request_hash:requestHash(req),state:'assistant',reviewer:'feature',token:'private-ticket',reason:'private payload'};
-  expect(permissionStatus(req,metadata)).toEqual({state:'assistant',text:'Waiting for Feature Assistant review',attention:false});
+  expect(permissionStatus(req,metadata)).toEqual({state:'assistant',text:'Waiting for Feature Assistant review',detail:'Delivery and owner progress are not confirmed. You can decide here.',attention:false});
   expect(permissionStatus({...req,tool_input:{command:'git push'}},metadata).state).toBe('unknown');
   for (const v of [undefined,'{bad', {...metadata,version:2}, {...metadata,state:'made-up'}]) expect(permissionStatus(req,v).state).toBe('unknown');
   expect(permissionStatus(req,{...metadata,state:'person',reason:'review-expired'})).toMatchObject({attention:true,detail:'Assistant review expired. You can decide or ask again.'});
@@ -86,7 +86,7 @@ test('only a bounded request-bound Assistant ask rationale reaches permission de
  expect(permissionStatus(req,v)).toMatchObject({attention:true,detail:'Assistant asks you: '+v.review_reason});
  for(const review_reason of ['',null,{},'x'.repeat(401),'private\ntraceback'])expect(permissionStatus(req,{...v,review_reason}).detail).toBe('Assistant asked you to decide.');
  expect(permissionStatus(req,{...v,reason:'no-rule'}).detail).toBe('No saved rule matched this request.');
- expect(permissionStatus(req,{...v,state:'assistant'}).detail).toBeUndefined();
+ expect(permissionStatus(req,{...v,state:'assistant'}).detail).not.toContain(v.review_reason);
  expect(permissionStatus({...req,tool_input:{command:'git push'}},v).state).toBe('unknown');
  const safe=permissionStatus(req,{...v,review_reason:'Unknown: password="private words" Bearer private-value api_key=private-key'}).detail;
  for(const secret of ['private words','private-value','private-key'])expect(safe).not.toContain(secret);
@@ -105,6 +105,41 @@ test('Advice is separately request-bound and never replaces the decision explana
  expect(permissionStatus({...req,tool_name:'ExitPlanMode'},status,advice)).toBeUndefined();
  const safe=permissionStatus(req,status,{...advice,summary:'password="private words" Bearer secret-value <hc react="yes"/>'}).advice.text;
  expect(safe).not.toContain('private words');expect(safe).not.toContain('secret-value');expect(safe).not.toContain('<hc');
+});
+
+test('owner observations distinguish dispatch from acknowledgment and hand-back',()=>{
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},base={version:1,request_hash:requestHash(req)},review={...base,state:'assistant',reviewer:'feature',reason:'review-pending'};
+ const status=v=>permissionStatus(req,{...review,...v});
+ expect(status({state:'processing'}).text).toContain('Finding');
+ expect(status({delivery:'sending',owner_availability:'idle'}).text).toContain('Sending');
+ const busy=status({delivery:'sent',owner_availability:'busy'});
+ expect(busy.state).toBe('assistant');expect(busy.attention).toBe(false);
+ expect(busy.detail).toContain('busy or blocked');expect(busy.detail).toContain('acknowledgment not confirmed');expect(busy.detail).toContain('decide here');
+ const idle=status({delivery:'sent',owner_availability:'idle'});expect(idle.detail).toContain('idle');expect(idle.detail).toContain('acknowledgment not confirmed');
+ expect(status({delivery:'sent',owner_availability:'unknown'}).detail).toContain('activity unknown');
+ expect(status({delivery:'sent',owner_availability:'unknown',input_read:true}).detail).toContain('requested the review details');
+ expect(status({delivery:'PRIVATE',owner_availability:'PRIVATE',input_read:'PRIVATE'}).detail).not.toContain('PRIVATE');
+ expect(status({}).detail).toContain('not confirmed'); // older compatible metadata
+ for(const [reason,delivery,part] of [['review-unavailable','not-sent','No other compatible'],['review-unavailable','failed','delivery'],['review-unavailable','sent','unavailable'],['review-expired','sent','expired'],['assistant-asked','sent','Assistant asks you:']]){
+  const v=status({state:'person',reason,delivery,review_reason:'The target is unknown.'});
+  expect(v.state).toBe('person');expect(v.attention).toBe(true);expect(v.detail).toContain(part);
+ }
+});
+
+test('Advice exposes busy, unavailable, delivery failure, waiting and actual result independently',()=>{
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},base={version:1,request_hash:requestHash(req)},review={...base,state:'person',reason:'manual'};
+ const status=v=>permissionStatus(req,review,{...base,owner_type:'feature',owner:'fixture',...v});
+ const cases=[
+  [{state:'processing'},'Finding'],[{state:'pending',delivery:'sending'},'Sending'],
+  [{state:'pending',delivery:'sent'},'acknowledgment not confirmed'],[{state:'pending',delivery:'sent',input_read:true},'requested the advice details'],
+  [{state:'busy',delivery:'not-sent',owner_availability:'busy'},'not sent'],[{state:'unavailable',delivery:'not-sent',owner_availability:'unknown'},'activity unknown'],
+  [{state:'unavailable',delivery:'not-sent',owner_availability:'unavailable'},'No other compatible'],[{state:'unavailable',delivery:'failed'},'delivery'],
+  [{state:'pending',delivery:'sent',expires:1},'timed out'],[{state:'ready',summary:'Reads a file.'},'Reads a file.'],
+  [{state:'pending'},'not confirmed'],
+ ];
+ for(const [v,part] of cases){const got=status(v);expect(got.advice.text).toContain(part);expect(got.state).toBe('person');expect(got.detail).toBe('Ask me mode is on.');expect(got.advice.note).toContain('Advice only');}
+ expect(status({state:'unavailable',delivery:'failed'}).advice.state).toBe('failed');
+ expect(status({state:'pending',delivery:'PRIVATE',owner_availability:'PRIVATE',input_read:'PRIVATE'}).advice.text).not.toContain('PRIVATE');
 });
 
 test('unresolved deny and partial-rule explanations remain request-bound and preserve hand-back advice',()=>{

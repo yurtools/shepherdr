@@ -13,7 +13,7 @@ import { rememberedControls, adviceControl } from "./approval-cards.js";
 
 import { div } from "gpui-kit";
 import { InputState } from "gpui-base";
-import { permissionStatus, allow, deny, answer, answers, annotationsOf, chatAbout, dismiss, release } from "./core/asks.js";
+import { permissionStatus, INFORMATION_NOTE, allow, deny, answer, answers, annotationsOf, chatAbout, dismiss, release } from "./core/asks.js";
 
 // A card's first strip. opts: { who ("Claude", "HERD-12"), asks (false: what follows `who`
 // instead, e.g. "Kept"), dot (its color; default red), links ([ctl] at the right) }.
@@ -91,6 +91,7 @@ export class AskCards {
       if(w.kind==='permission'&&(ask.machine??this.host.machine?.()))out.push({key:'advice-remote',kind:'text',tone:'muted',text:'Advice and Assistant review require the original machine’s compatible permission card.'});
       const remembered=rememberedControls(ask,this.host);
       if(remembered.length){out.push({key:"rule-actions",kind:"controls",align:"start",ctls:remembered.slice(0,2)});out.push({key:"review-action",kind:"controls",align:"start",ctls:remembered.slice(2)});}
+      if(status&&!w.unread)out.push({key:'information-note',kind:'text',tone:'muted',text:INFORMATION_NOTE});
     }
     return out;
   }

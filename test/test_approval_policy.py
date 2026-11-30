@@ -335,6 +335,109 @@ class ApprovalAdvice(unittest.TestCase):
   self.assertEqual(result['source'],'advice-control');self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
   self.assertEqual(A.read(D.ticket_path(ticket['id']))['status'],'pending')
 
+class OwnerAvailability(unittest.TestCase):
+ """Inert owner metadata and delivery, no real agent or permission answer."""
+ setUp=ApprovalPolicy.setUp
+ mode=ApprovalPolicy.mode
+ owner=ApprovalAdvice.owner
+ click=ApprovalAdvice.click
+ def state(self,lane):return A.read(self.path.with_suffix('.advice' if lane=='advice' else '.status'))
+ def reset_tickets(self):
+  for p in (D.ticket_path(self.path.stem),A.store()/'pending'/self.path.name):p.unlink(missing_ok=True)
+ def test_busy_requester_does_not_determine_distinct_owner_availability(self):
+  self.owner(True);self.meta['status']={'state':'blocked'}
+  for activity,expected,advice_state in [('idle','idle','pending'),({'state':'working'},'busy','busy'),('blocked','busy','busy'),(None,'unknown','unavailable')]:
+   with self.subTest(activity=activity):
+    self.reset_tickets();self.owner_meta['status']=activity
+    with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as calls:
+     self.click('advice');self.click('review')
+    advice,review=self.state('advice'),self.state('review')
+    self.assertEqual((advice['state'],advice['owner_availability']),(advice_state,expected))
+    self.assertEqual(advice['delivery'],'sent' if expected=='idle' else 'not-sent')
+    self.assertEqual((review['state'],review['delivery'],review['owner_availability']),('assistant','sent',expected))
+    self.assertFalse(review.get('input_read'));self.assertFalse(advice.get('input_read'))
+    self.assertEqual([c.args[0][:3] for c in calls.call_args_list],[['hc','send','assistant']]*(2 if expected=='idle' else 1))
+    self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
+ def test_self_or_missing_owner_is_never_reported_as_delivered(self):
+  for case in ('self','missing'):
+   with self.subTest(case=case):
+    self.reset_tickets();self.path.with_suffix('.context').unlink(missing_ok=True);self.owner(True)
+    if case=='self':self.meta['labels']['herdr.owner']='worker'
+    else:self.owner_meta.clear()
+    with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{"terminals":[]}')) as calls:
+     self.click('advice');self.click('review')
+    self.assertTrue(all(c.args[0][1]=='ls' for c in calls.call_args_list))
+    self.assertEqual((self.state('advice')['state'],self.state('advice')['delivery']),('unavailable','not-sent'))
+    self.assertEqual((self.state('review')['reason'],self.state('review')['delivery']),('review-unavailable','not-sent'))
+ def test_lookup_dispatch_receipt_and_validated_input_access_are_distinct(self):
+  self.owner(True);observed=[];original=A.hc_get.side_effect
+  def lookup(t):
+   if t=='assistant':
+    state=self.state('advice')
+    if state and state['state']=='processing':observed.append('finding')
+   return original(t)
+  A.hc_get.side_effect=lookup
+  def send(args,**kwargs):
+   state=self.state('advice') if not observed.count('sending') else self.state('review')
+   self.assertEqual(state['delivery'],'sending');self.assertFalse(state.get('input_read'))
+   observed.append('sending');return mock.Mock(returncode=0,stdout='{}')
+  with mock.patch.object(A.subprocess,'run',side_effect=send):self.click('advice');self.click('review')
+  self.assertIn('finding',observed);self.assertEqual(observed.count('sending'),2)
+  advice=A.read(D.ticket_path(self.path.stem));review=A.read(A.store()/'pending'/self.path.name)
+  self.assertEqual(self.state('advice')['delivery'],'sent');self.assertEqual(self.state('review')['delivery'],'sent')
+  # Validation alone is not an acknowledgment. Only the explicit evidence read is.
+  D.input(advice['id'],advice['token'],'assistant');A.review_input(review['id'],review['token'],'assistant')
+  self.assertFalse(self.state('advice').get('input_read'));self.assertFalse(self.state('review').get('input_read'))
+  with self.assertRaises(ValueError):D.evidence(advice['id'],advice['token'],'worker')
+  D.evidence(advice['id'],advice['token'],'assistant')
+  spec=importlib.util.spec_from_file_location('owner_ui',ROOT/'mods/chat/approval-policy.py');ui=importlib.util.module_from_spec(spec);spec.loader.exec_module(ui)
+  with mock.patch.dict(os.environ,{'HC_TERMINAL_ID':'assistant'}):ui.main(ui.parser().parse_args(['review-input','--id',review['id'],'--token',review['token']]))
+  A.review_status(self.path,self.req)
+  self.assertTrue(self.state('advice')['input_read']);self.assertTrue(self.state('review')['input_read'])
+  self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
+ def test_send_failure_and_expiry_remain_separate_from_review_result(self):
+  self.owner(True)
+  for failure in (mock.Mock(returncode=1,stdout=''),A.subprocess.TimeoutExpired('fixture',5)):
+   with self.subTest(failure=type(failure).__name__):
+    self.reset_tickets()
+    with mock.patch.object(A.subprocess,'run',side_effect=lambda *a,**kw: (_ for _ in ()).throw(failure) if isinstance(failure,Exception) else failure):
+     self.click('advice');self.click('review')
+    self.assertEqual((self.state('advice')['state'],self.state('advice')['delivery']),('unavailable','failed'))
+    self.assertEqual((self.state('review')['reason'],self.state('review')['delivery']),('review-unavailable','failed'))
+  self.reset_tickets()
+  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):self.click('advice');self.click('review')
+  review_path=A.store()/'pending'/self.path.name;review=A.read(review_path);review['expires']=time.time()-1;A.write(review_path,review)
+  A.review_status(self.path,self.req);self.assertEqual(self.state('review')['reason'],'review-expired')
+  self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
+ def test_review_reports_observed_activity_changes_without_resending(self):
+  self.owner(True);self.owner_meta['status']='working'
+  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as send:
+   self.click('review');self.assertEqual(self.state('review')['owner_availability'],'busy')
+   self.owner_meta['status']={'state':'idle'};A.review_status(self.path,self.req)
+   self.assertEqual(self.state('review')['owner_availability'],'idle')
+   self.assertFalse(self.state('review').get('input_read'))
+   self.owner_meta.clear();A.review_status(self.path,self.req)
+   self.assertEqual((self.state('review')['reason'],self.state('review')['delivery']),('review-unavailable','sent'))
+   send.assert_called_once()
+  self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
+ def test_presentation_note_never_breaks_a_validated_read_or_overwrites_a_result(self):
+  self.owner(True)
+  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):self.click('advice');self.click('review')
+  advice_file=D.ticket_path(self.path.stem);review_file=A.store()/'pending'/self.path.name
+  advice=A.read(advice_file);review=A.read(review_file)
+  with A.locked():
+   self.assertEqual(D.evidence(advice['id'],advice['token'],'assistant')['untrusted_request']['tool_input'],self.req['tool_input'])
+   A.note_review_progress(review_file,review,self.req,input_read=True)
+  self.assertFalse(self.state('advice').get('input_read'));self.assertFalse(A.read(review_file).get('input_read'))
+  D.submit(advice['id'],advice['token'],'Reads project files.',terminal='assistant')
+  # A late progress update cannot replace a ready explanation or another ticket.
+  D.note_progress(advice_file,advice,self.req,sent=True,input_read=True)
+  self.assertEqual(self.state('advice')['state'],'ready');self.assertEqual(self.state('advice')['summary'],'Reads project files.')
+  A.write(review_file,{**review,'token':'fixture-new-token'})
+  A.note_review_progress(review_file,review,self.req,input_read=True)
+  self.assertFalse(A.read(review_file).get('input_read'))
+  self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
+
 class ApprovalEnhancements(unittest.TestCase):
  setUp=ApprovalPolicy.setUp
  def test_redirected_exact_action_is_scoped_to_task_and_payload(self):

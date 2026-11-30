@@ -54,6 +54,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - For missing linked spaces, compare redacted `herdr-app ls` and machine-scoped `doc.get` counts; failed
   `workspace.role.starts` receipts and finished shell records distinguish Assistant-start cleanup from discovery.
   Never confirm a disposable first-tab close: last-tab close deletes its space.
+- For linked Assistant failures, compare the target's redacted `machines.stats.agents` and `workspace.role.starts`
+  in app `shared.json` with `command -v` and profile metadata through the existing hc link; a missing named
+  account is not a missing CLI.
 - After reboot, a kept Feature terminal can retain `state=live` and its role/chat labels while its foreground is Bash;
   inspect bounded core metadata and the saved Feature session before treating it as an available Assistant.
 - For a restored native Feature test, `herdr-app do tab.select --id <verified-tab>` selects its space and tab directly,

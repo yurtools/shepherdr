@@ -110,9 +110,9 @@ describe("Native machine reconnect lifecycle (synthetic core, no credential or r
     await s.act(a, "continue"); expect(f.launches()).toHaveLength(2); expect(f.peeks).toEqual([f.peeks[0], f.peeks[0]]);
   });
 
-  test("a peek error can reopen the same terminal; unrelated or remote terminals are ignored", async () => {
+  test("a dialog error can reopen the same terminal; unrelated or remote terminals are ignored", async () => {
     const a = link("remote"); const f = fixture(a); const s = host(f); f.peekFails = true;
-    await s.act(a, "login"); expect(status(s, a.name)?.action).toBe("continue");
+    await s.act(a, "login"); expect(status(s, a.name)).toMatchObject({ action: "continue", feedback: expect.stringContaining("Could not show") });
     f.peekFails = false; await s.act(a, "continue"); expect(f.launches()).toHaveLength(1);
     const original = f.terms[0]; f.terms = [{ ...original, address: `other/${original.address}` }, { ...original, name: "different" }, { ...original, labels: { ...original.labels, "shepherdr.machine-link": "other" } }];
     await s.refresh(); expect(status(s, a.name)?.action).toBe("login");

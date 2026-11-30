@@ -3,7 +3,7 @@
 import { View, div } from "gpui-kit";
 import { v_flex } from "gpui-base";
 import { connectionStatus } from "./machine-links.js";
-import { connectionRow } from "./machine-connection-row.js";
+import { connectionRow, loginBar } from "./machine-connection-row.js";
 
 const t = { foreground: "#f4f4f5", muted: "#d4d4d8", dim: "#a1a1aa", raised: "#27272a", input: "#52525b", hover: "#3f3f46", accent: "#f59e0b" };
 const inert = () => { throw Error("The fixture must not start a login or refresh"); };
@@ -25,6 +25,7 @@ export default class Fixture extends View {
       if (status) box.child(connectionRow(t, machine.name, status, false, inert));
       return box;
     })).child(v_flex().w(52).child(div().text_size(11).child("Rail"))
-      .child(connectionRow(t, "narrow", connectionStatus({ name: "narrow" }, "needs_login", false, false), true, inert)));
+      .child(connectionRow(t, "narrow", connectionStatus({ name: "narrow" }, "needs_login", false, false), true, inert)))
+      .child(div().w(260).h(38).child(loginBar(t, "demo-machine", inert)));
   }
 }

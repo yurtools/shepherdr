@@ -16,7 +16,7 @@ export function connectionStatus(machine, state, active, busy, feedback) {
   if (state === "connected" || state === null) return null;
   if (!machine) return { label: "Offline", reason: "This machine is not in the current core link list." };
   if (busy) return { label: "Checking…", reason: "Checking the existing link and login terminal.", action: "wait" };
-  if (active) return { label: "Login pending", reason: "Continue in the login terminal. Ctrl+C cancels the attempt.", action: "continue" };
+  if (active) return { label: "Login pending", reason: "Continue in the login terminal. Ctrl+C cancels the attempt.", action: "continue", feedback };
   if (state === "connecting") return { label: "Connecting…", reason: "The core is connecting. Wait for it to finish." };
   if (state === "needs_login") return {
     label: "Needs login", reason: "The link needs SSH login again.", action: "login", feedback,
@@ -30,9 +30,9 @@ export function connectionStatus(machine, state, active, busy, feedback) {
 }
 
 export class MachineLinks {
-  constructor(hc, peek) {
+  constructor(hc, showTerminal) {
     this.hc = hc;
-    this.peek = peek;
+    this.showTerminal = showTerminal;
     this.machines = [];
     this.read = false;
     this.active = new Map();
@@ -123,7 +123,7 @@ export class MachineLinks {
         }
         this.active.set(key, address);
       }
-      if (address) this.peek(address);
+      if (address) this.showTerminal(address, current.name);
     } catch {
       this.feedback.set(key, "Could not show the login terminal. Continue or try again.");
     } finally {

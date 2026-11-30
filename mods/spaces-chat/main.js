@@ -34,9 +34,9 @@ import { coordinatorTab } from "./coordinator.js";
 import { WORKTREE_RE, SH } from "./core/paths.js";
 import { dirsReady } from "./dirs.js";
 import { MachineLinks } from "./machine-links.js";
-import { connectionRow } from "./machine-connection-row.js";
+import { connectionRow, LoginBar, openLoginTerminal } from "./machine-connection-row.js";
 
-const POPUPS = { add: Menu, space: Menu, section: Menu, icon: IconPicker, rename: Rename, machine: MachinePopup };
+const POPUPS = { add: Menu, space: Menu, section: Menu, icon: IconPicker, rename: Rename, machine: MachinePopup, "login-bar": LoginBar };
 
 // Spaces with agents showing as a chat counted in their status.
 const spaces = spacesWithChats;
@@ -140,7 +140,7 @@ export default class Spaces extends View {
     this.over = null; // where it would land: "space:<id>", "section:<id>" (its end) or "top:<machine>"
     this.peek = null; // a folded section opened while a space is dragged over it
     this.unread = new Set(); // spaces whose Assistant has something new (unread.js)
-    this.links = new MachineLinks(hc, address => run("terminal.peek", { terminal: address }));
+    this.links = new MachineLinks(hc, openLoginTerminal);
     this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
     this.openOffline = new Set(); // offline machines opened anyway (they start folded)
     this.refreshMachines(cx);

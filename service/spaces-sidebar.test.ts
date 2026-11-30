@@ -15,6 +15,7 @@ const execImpl = async (_cmd: string, args: string[], opts?: { on?: string }) =>
   opts?.on && String(args?.[1] ?? "").includes(".autopilot.json") && farFiles[opts.on] != null
     ? { code: 0, stdout: farFiles[opts.on], stderr: "" } : { code: 1, stdout: "", stderr: "" };
 let sidebarPx = 260;
+const nativeActions: unknown[] = [], overlays: any[] = [];
 const space = (id: string, active = false) => ({ id, name: id, active, machine: null as string | null, tabs: [] as unknown[], folder: "/tmp/x" });
 let liveSpaces = [space("s1", true), space("s2")];
 const theme = new Proxy({}, { get: () => "#000000" });
@@ -22,7 +23,7 @@ const herdr = {
   agents: () => [], panes: () => [], terminals: () => [], spaces: () => liveSpaces,
   appHome: () => "/nonexistent-app", home: () => "/nonexistent-home",
   exec: async (cmd: string, args: string[], opts?: { on?: string }) => execImpl(cmd, args, opts), hc: async () => ({ code: 1, stdout: "", stderr: "" }),
-  run: () => {}, openOverlay: () => {}, closeOverlay: () => {}, notify: () => {}, playSound: () => {},
+  run: (...args: unknown[]) => { nativeActions.push(args); }, openOverlay: (spec: any) => { overlays.push(spec); }, closeOverlay: () => {}, notify: () => {}, playSound: () => {},
   shared: (k: string) => shared.get(k), setShared: (k: string, v: unknown) => { shared.set(k, v); },
   machines: () => machinesNow, focused: () => null, knownAgents: () => [], settings: () => ({}),
   readTextFile: async (path: string) => (path.endsWith("/.autopilot.json") ? localPilot : null), writeTextFile: async () => {}, watchFolder: () => {},
@@ -166,5 +167,25 @@ describe("Machine status and reconnect in the left sidebar", () => {
     s.links.machines = [{ ...a, state: "connected" }, b, healthy]; render(s);
     expect(byId("machine-reconnect-remote-a")).toBeUndefined();
     expect(byId("machine-add-remote-a")).toBeDefined();
+  });
+  test("click routes a synthetic local login PTY into a dialog without a space or tab command", async () => {
+    const s = make(); render(s); overlays.length = 0; nativeActions.length = 0;
+    const commands: string[][] = [];
+    s.links.hc = async (args: string[]) => {
+      commands.push(args);
+      const value = args[0] === "machine" ? { machines: [a, b, healthy] } : args[0] === "ls" ? { terminals: [] } : { address: "t7" };
+      return { code: 0, stdout: JSON.stringify(value), stderr: "" };
+    };
+    let pending: Promise<void> | undefined;
+    const clickCx = { ...cx, spawn: (f: any) => { pending = f(clickCx); }, notify() {}, stop_propagation() {} };
+    handler(byId("machine-reconnect-remote-a"), "on_click")!({}, clickCx);
+    await pending;
+    expect(commands[2].slice(commands[2].indexOf("--") + 1)).toEqual(["hc", "machine", "login", "--", a.name]);
+    expect(overlays).toHaveLength(1);
+    expect(overlays[0]).toMatchObject({ kind: "dialog", layout: { type: "column", children: [
+      { content: { mod: "spaces-chat", props: { view: "login-bar", name: a.name } } }, { content: { terminal: "t7" } },
+    ] } });
+    expect(nativeActions).toEqual([]);
+    expect(s.links.status(a, a.state).action).toBe("continue");
   });
 });

@@ -196,6 +196,8 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 
 ## Add-ons
 
+- `test_no_hover_tooltips` in `test/test_repo.py` enforces the existing no-hover-popup convention:
+  no native `.tooltip()` or web `title=` hover tooltips. Retain accessible labels for icon-only controls.
 - `lib/addons.json` lists every mod by add-on; a new mod goes in one (the tests check). Shared modules have one
   source in `lib/`: edit it, run `bin/sync-shared`. The add-ons' switches and how they work: [docs/addons.md](docs/addons.md).
 - Mod names, the layout's node ids and `keys.json` contexts are what people's state and keys hang on: change them

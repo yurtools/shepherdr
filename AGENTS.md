@@ -90,6 +90,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - Real Codex Advice verification must cover marked `response_item/message/user` records as well as legacy
   `event_msg/user_message` fixtures. A completed provider turn alone does not prove that the installed
   Advice reader attached its reply to the original card.
+  A bounded transcript tail can omit `task_started`; bind native user and assistant turn IDs to `task_complete`.
+  Verify attachment with an exact scratch attempt's observer result and `core/asks.js` `permissionAdvice`,
+  without creating a live permission request.
 - A branch's web app with live data, the installed one untouched: `vite preview` of its build behind
   `tailscale serve --set-path`, proxying `/api` (changeOrigin, origin header) to the serving machine's `/shepherdr`
   (`shepherdr web status` says which). Put the Mac mini back on the release the same way from

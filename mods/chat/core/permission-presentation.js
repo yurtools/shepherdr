@@ -153,13 +153,14 @@ for kind in status advice; do if [ -f "$d/req/$n.$kind" ]; then printf '%s\\t' "
 if [ -f "$d/ans/$n.json" ] || [ ! -f "$f" ]; then printf 'closed\\n'; exit 0; fi
 [ "$(cat "$f")" = "$before" ] || exit 4`;
 
-export function permissionObservation(body, hash) {
+/** @param {string} [id] Original local hook ID. */
+export function permissionObservation(body, hash, id) {
   const lines = String(body ?? '').split('\n');
   if (lines.includes('closed')) return {state:'closed'};
   const fields = Object.fromEntries(lines.filter(line => line.includes('\t')).map(line => [line.slice(0,line.indexOf('\t')),line.slice(line.indexOf('\t')+1)]));
   try {
     const req = JSON.parse(fields.req);
     if (requestHash(req) !== hash) return {state:'replaced'};
-    return {state:'open',approval:permissionStatus(req,fields.status,fields.advice)};
+    return {state:'open',approval:permissionStatus(req,fields.status,fields.advice,id)};
   } catch { return {state:'unknown'}; }
 }

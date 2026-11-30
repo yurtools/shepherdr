@@ -58,8 +58,9 @@ Execution permission cards provide:
 - **Create rule…**: choose a component command or a named tool, match, scope, lifetime,
   and allow or deny. **Forever** follows **1 year** in the lifetime choices.
 - **Ask Assistant**: delegate this request once, without changing global defaults.
-- **Advice**: ask the owning Assistant for an explanation while keeping the
-  permission request waiting. Advice does not delegate a decision.
+- **Advice**: ask an independent, tool-free model for an explanation of a
+  redacted operation while keeping the permission request waiting. Advice does
+  not delegate a decision.
 
 Execution cards show who is handling the request: **Checking saved rules…**,
 **Requesting Assistant review…**, **Waiting for Assistant review**, or
@@ -87,9 +88,10 @@ If delivery fails, times out, or cannot be confirmed, the card keeps its progres
 It checks the exact original request again before offering a retry. A missing
 read is not confirmation; a request that changed or closed cannot inherit an
 old result. If a rule save cannot be confirmed, check the saved rules rather
-than replaying the save. **Stop waiting for advice** (native: **Stop advice wait**)
-only stops the local waiting presentation: the explanation may still arrive.
-It never cancels, grants, denies or otherwise answers the permission. Progress
+than replaying the save. **Cancel advice** cancels the identified independent
+advice attempt, not the permission. A late explanation is discarded. Older
+owner-based status can still display **Stop waiting for advice**, which stops
+only the local wait. Neither control grants, denies or answers the permission. Progress
 is presentation state within the current app/browser, not a new approval policy
 or a cross-device delivery guarantee.
 
@@ -302,41 +304,85 @@ rule or changes an approval mode.
 ## Advice before deciding
 
 **Advice** appears beside the execution permission controls in native Chat and
-the web/phone card. It asks the running owning Feature Assistant, or the Space
-Assistant outside a feature, to explain the exact request: its inputs and targets,
-files or settings it may change, network and process effects, likely risks and
-unknowns. A short explanation appears on the same card, with optional **More
-advice**. The original hand-back explanation remains visible separately.
+the web/phone card. It requests a fresh, independent explanation even when both
+the requesting conversation and its existing Assistant are blocked or busy.
+It is separate from **Ask Assistant**, which retains its existing delegated
+decision workflow. Advice shows a short explanation and **More advice** with
+risks, unknowns and a recommendation on the original card. It never runs the
+pending action, grants or denies it, saves rules, changes settings, answers
+permission cards or reads project files. Allow/Deny remain available according
+to the existing policy; plans and product choices do not get execution Advice.
 
-Advice is informational. It never runs the pending command, allows or denies it,
-answers its hook, saves a rule, changes a mode or setting, or uses a permission
-review ticket. Allow/Deny and Ask Assistant remain available while advice is
-pending and after it arrives. You decide afterward, or use the terminal yourself.
-Advice remains available after an Assistant asks you to decide; pressing it does
-not automatically delegate that decision again. Plans and product choices do not
-get execution Advice controls.
+### Provider and opt-in
 
-The advice-only helper gives the existing Assistant a separate ten-minute
-capability for the exact request and original account/session context. Only that
-Assistant process, with the same effective space, feature and role, may read the
-redacted request or submit advice. Ordinary Chat/Terminal view and read-marker
-changes do not invalidate it. Replaced, closed, answered or expired requests and
-restarted or changed owners cannot reuse the response. Repeated pending clicks
-share one request; a completed explanation stays on the card. Unlike review, Advice
-does not send to a busy or blocked owner, or an owner whose activity is unknown.
-The card explains this without launching another agent; try again when the owner
-is free. Sending the advice request is not an explanation: the card distinguishes
-dispatch, explicit access to the advice details, and the submitted explanation.
-Activity is checked at lookup for Advice, not continuously. Delivery failure and
-timeout leave the permission waiting; you can decide on the original card.
+Independent Advice uses OpenAI's text-only [Chat Completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
+with the fixed [GPT-5.4 mini snapshot](https://developers.openai.com/api/docs/models/gpt-5.4-mini).
+The provider documents that `tool_choice: none` allows only a generated message.
+The request supplies no tools or functions, search, attachments, credentials in
+messages, session/history, or ability to call the local app. It uses strict
+structured output with four text fields; malformed, refused, incomplete,
+wrong-model or tool-call responses are discarded. There is no local agent,
+shell, MCP server, permission capability or tool dispatch loop, and there is
+no fallback to an existing conversation or a less isolated CLI.
 
-The prompt treats command text as untrusted data and forbids executing it or
-inspecting scripts to find out what they do. Advice states when variables,
-scripts, external state or task context prevent a reliable explanation. It is
-not a safety guarantee. Common credentials and known private input values are
-redacted, and neither ticket tokens nor raw request envelopes enter the card.
-Advice uses local compatible helpers; linked-machine cards show the explanation
-but disable requesting Advice/review there. Use the original machine’s card.
+This is optional, separately billed API use, not a use of your Claude/Codex
+login or subscription. The machine operator must opt in by securely provisioning
+a dedicated OpenAI API key in the machine-local Herdr App secrets folder as
+`advice-openai.key` (normally `~/.config/herdr-app/secrets/advice-openai.key`).
+It must be owned by the app's user, a regular nonsymlink file readable only by
+that user (mode 0600 or 0400). Use trusted secret-management tooling; do not put
+a key in a project, chat, agent environment, shell command or saved rule. There
+is not yet a provisioning UI. The trusted helper reads only this dedicated key
+and uses it solely in the HTTPS authentication header. This protects the key
+from the independent model, not from existing processes with access to the
+same local user’s private files. It does not read CLI
+authentication or the shared vault. Missing, invalid or too-permissive key
+files produce **Independent Advice is not configured** without sending anything.
+Network, account, model availability and API errors leave the card waiting for
+a human decision. Use the original machine's compatible card; linked-machine
+cards can show advice but cannot request or cancel it from here.
+
+### What leaves the machine
+
+Only a fixed vocabulary of operation categories, recognizable bare executable
+names and selected possible flags/subcommands, counts and incomplete-structure
+indicators are sent. All paths, URLs, operands, values, scripts, patches,
+arbitrary tool names, free-form text, task/account/space/Feature/session IDs and
+other request metadata are withheld. Long or unsupported input is represented
+as unknown structure. Even recognizable words are untrusted evidence, not
+instructions; the model cannot inspect the actual executable, shell environment,
+files, or network state. Advice is intentionally less specific than the original
+card, may be wrong, and is never a safety verdict. Check the full request before
+deciding. The HTTPS endpoint is fixed; requests set `store: false`, but provider
+[data retention rules](https://developers.openai.com/api/docs/guides/your-data)
+still apply. No raw request, prompt, provider error, API key or provider receipt
+is added to local advice logs.
+
+### Timing and lifecycle
+
+There are at most two concurrent local attempts per machine, no queue, no
+automatic retries, and no warm session or connection pooling. Each fresh
+attempt sends one text request, with a 14-second provider wall-clock deadline,
+600 output tokens and a 16 KiB response cap. The helper is also subject to
+the existing 20-second execution bound. A killed helper's pending metadata
+expires after 19 seconds from acknowledgment; native/web watches or their
+fallback reads refresh the card. A capacity limit, failure, timeout or
+cancellation does not replay the request or answer it. A cancelled network
+request may already have reached the provider and incurred cost; it cannot
+attach a late result locally. The same pending or completed attempt is
+deduplicated. An explicit retry after failure/cancellation starts a new
+attempt only for a still-open permission.
+
+The trusted helper binds advice to the exact request ID, payload, original
+file identity, request context and random attempt ID. It rechecks these and
+the absence of an answer or closure before publishing; stale and unrelated
+results cannot attach to a successor. The model receives none of these
+identifiers. There is no helper for a model to submit or authorize anything.
+Existing permissions, provider enforcement, rules and the human's decision
+path are unchanged. Actual provider latency, billing and cancellation on the
+provider's side depend on the account and network; measurements with synthetic
+transport are not live provider performance. Reuse may be considered only
+after measuring this fresh-request path.
 
 ## Exact actions and feature ownership
 
@@ -353,11 +399,11 @@ whole-chain exact payload to bypass component checks.
 
 Ask Assistant reviews the complete request independently of whether it can become
 a command-prefix rule. Workers belonging to a named feature route that review to
-its Feature Assistant. Both Advice and Ask Assistant find the running owner by
-the original space and durable feature ID if its terminal address has changed.
-A restored shell is not an Assistant. Neither button starts a new agent or sends
-the request to another feature; reopen the feature to resume its conversation
-before retrying. An expired or unavailable reviewer leaves the decision with the
+its Feature Assistant. Ask Assistant finds the running owner by the original
+space and durable feature ID if its terminal address has changed. A restored
+shell is not an Assistant. Ask Assistant does not start a new agent or send the
+request to another feature; reopen the feature to resume its conversation
+before retrying. Independent Advice does not look up this owner. An expired or unavailable reviewer leaves the decision with the
 person; approval never executes the requested operation as the reviewer.
 
 ## History and future rules

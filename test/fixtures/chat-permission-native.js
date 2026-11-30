@@ -23,7 +23,7 @@ function example(width, column, stale, action=null, result=null, ownerState=null
     approval:{state:"person", text:"Waiting for your decision", attention:true}};
   if(ownerState){
     const base={version:1,request_hash:requestHash(req)};
-    ask.approval=permissionStatus(req,{...base,...ownerState.review},{...base,...ownerState.advice});
+    ask.approval=permissionStatus(req,{...base,...ownerState.review},{...base,...ownerState.advice},ask.id);
   }
   let data={};const journal=permissionJournal(()=>data,v=>{data=v;});
   const key=permissionKey(ask.id,requestHash(req));
@@ -41,7 +41,11 @@ function example(width, column, stale, action=null, result=null, ownerState=null
 export default class Fixture extends View {
   init(){this.examples=[example(640,604,false),example(300,264,false,"advice"),example(640,604,false,"allow","delivered"),example(300,264,false,"deny","uncertain"),example(640,604,true),
     example(640,604,false,null,null,{label:'Distinct busy owner',review:{state:'assistant',reviewer:'feature',delivery:'sent',owner_availability:'busy'},advice:{state:'busy',delivery:'not-sent',owner_availability:'busy'}}),
-    example(300,264,false,null,null,{label:'Delivery failed',review:{state:'person',reason:'review-unavailable',delivery:'failed'},advice:{state:'unavailable',delivery:'failed'}})];}
+    example(300,264,false,null,null,{label:'Delivery failed',review:{state:'person',reason:'review-unavailable',delivery:'failed'},advice:{state:'unavailable',delivery:'failed'}}),
+    example(640,604,false,null,null,{label:'Independent advice pending',review:{state:'person',reason:'manual'},advice:{source:'independent',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'pending',expires:Date.now()/1000+14}}),
+    example(300,264,false,null,null,{label:'Independent advice returned',review:{state:'person',reason:'manual'},advice:{source:'independent',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'ready',summary:'Normally reads a file; target withheld.',detail:'Risks: Unknown data. Unknowns: Path and contents. Recommendation: Check the original request.'}}),
+    example(300,264,false,null,null,{label:'Independent advice unavailable',review:{state:'person',reason:'manual'},advice:{source:'independent',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'unavailable'}})
+    ];}
   render(){
     return v_flex().gap(12).children(this.examples.map(({visible,width,column,stale,label},i)=>{
       const rows = visible.map((s,j)=>h_flex().w_full().justify_center().child(div().w_full().max_w(column+2*COLUMN_PAD).px(COLUMN_PAD)

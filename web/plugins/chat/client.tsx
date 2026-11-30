@@ -1792,14 +1792,28 @@ function PermissionFeedback({progress,lane}:{progress:PermissionProgress;lane:'d
 }
 
 export function PermissionInformation({ q, progress }: { q: Question; progress: PermissionProgress }) {
+  const [cancelState,setCancelState] = useState<{attempt:string;phase:'sending'|'failed'}|null>(null)
+  const attempt = q.approval?.advice?.attempt
+  const cancelling = cancelState?.attempt === attempt && cancelState?.phase === 'sending'
+  const cancelError = cancelState?.attempt === attempt && cancelState?.phase === 'failed' && q.approval?.advice?.state==='pending'
   if (!q.approval) return null
   const local = q.permissionLocal === true && !!progress.key
   const adviceBusy = !local || progress.blocked('advice') || ['processing','pending','ready'].includes(q.approval.advice?.state ?? '')
   const reviewBusy = !local || progress.blocked('review') || ['processing','assistant'].includes(q.approval.state)
+  const independent = q.approval.advice?.source === 'independent'
+  const canCancel = local && independent && !!attempt && !cancelling && ['processing','pending'].includes(q.approval.advice?.state ?? '')
   const canStop = !!progress.entry?.advice && progress.blocked('advice') && !progress.entry.advice.stopped && !progress.entry.closed && progress.entry.advice.statusState !== 'ready'
   const request = (command:'advice'|'review') => {
     if (!local || (command==='advice'?adviceBusy:reviewBusy)) return
     void progress.start(command,{type:'permission-info',question:q.id,hash:q.requestHash!,command})
+  }
+  const cancel = async () => {
+    if (!canCancel || !attempt || !q.requestHash) return
+    setCancelState({attempt,phase:'sending'})
+    try {
+      const result = await act({type:'permission-info',question:q.id,hash:q.requestHash,command:'cancel-advice',attempt},AbortSignal.timeout(25_000))
+      setCancelState(current=>current?.attempt===attempt?(result?.ok===true?null:{attempt,phase:'failed'}):current)
+    } catch { setCancelState(current=>current?.attempt===attempt?{attempt,phase:'failed'}:current) }
   }
   const style = 'press rounded-row border border-line2 px-3 py-2 text-accent aria-disabled:opacity-40'
   return <div className="flex flex-col gap-1">
@@ -1808,7 +1822,10 @@ export function PermissionInformation({ q, progress }: { q: Question; progress: 
       <button type="button" className={style} aria-disabled={adviceBusy} onClick={()=>request('advice')}>Advice</button>
       <button type="button" className={style} aria-disabled={reviewBusy} onClick={()=>request('review')}>Ask Assistant</button>
     </div>
-    <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canStop} onClick={()=>{if(canStop)progress.stopAdvice()}}>Stop waiting for advice</button>
+    {q.approval.advice && !independent
+      ? <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canStop} onClick={()=>{if(canStop)progress.stopAdvice()}}>Stop waiting for advice</button>
+      : <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canCancel} onClick={()=>void cancel()}>{cancelling?'Cancelling advice…':'Cancel advice'}</button>}
+    {cancelError ? <p role="status" className="text-xs text-work">Cancellation not confirmed. Refresh or try again.</p> : null}
     <p className="text-xs text-fg3">{INFORMATION_NOTE}</p>
     {!local ? <p className="text-xs text-fg3">Advice and Assistant review require the original machine’s compatible permission card.</p> : null}
   </div>

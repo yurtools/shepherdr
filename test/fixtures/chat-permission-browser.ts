@@ -1,0 +1,80 @@
+// Real Chromium interaction against chat-permission-web.ts, no real answers.
+// Use only the existing task browser, a loopback fixture and its inert routes.
+import assert from 'node:assert/strict';
+import { chromium } from 'playwright-core';
+import { join } from 'node:path';
+const [cdp, base, shots] = process.argv.slice(2);
+assert(cdp && /^http:\/\/127\.0\.0\.1:\d+$/.test(base));
+const browser = await chromium.connectOverCDP(cdp);
+const page = browser.contexts().flatMap(c => c.pages()).find(p => new URL(p.url()).origin === base);
+assert(page, 'Open the loopback permission fixture in the task browser first');
+const fixture = async (body?: Record<string,unknown>) => {
+  const r = body ? await page.request.post(base+'/fixture/control',{data:body}) : await page.request.get(base+'/fixture/state');
+  assert(r.ok());return r.json();
+};
+const button=(name:string)=>page.getByRole('button',{name,exact:true});
+const feedback=(lane:string)=>page.locator(`[data-permission-feedback=${lane}]`);
+const visible=async (piece:string)=>page.getByText(piece,{exact:false}).first().waitFor({state:'visible'});
+const waitState=async(expected:string)=>{
+  await page.waitForFunction(async expected=>(await(await fetch('/fixture/state')).json()).adviceState===expected,expected,{timeout:20000});
+};
+const enabled=async(name:string)=>{await page.waitForFunction(name=>[...document.querySelectorAll('button')].some(b=>b.textContent?.trim()===name&&!b.disabled&&b.getAttribute('aria-disabled')!=='true'),name);};
+const disabled=async(name:string)=>{await page.waitForFunction(name=>[...document.querySelectorAll('button')].some(b=>b.textContent?.trim()===name&&b.getAttribute('aria-disabled')==='true'),name);};
+const shot=async(name:string)=>{if(shots)await page.screenshot({path:join(shots,name+'.png')});};
+const reset=async(extra:Record<string,unknown>={})=>{
+  await fixture({replace:true,closed:false,unreachable:false,failed:false,delay:2000,...extra});
+  const s=await fixture();await visible(`Read synthetic-${s.generation}.txt`);await enabled('Advice');
+  return s;
+};
+const latency: number[]=[];
+async function pressAdvice(){
+  await page.evaluate(()=>{
+    const node=document.querySelector('[data-permission-feedback=advice]')!;
+    const old=node.textContent;
+    document.addEventListener('click',()=>{
+      const start=performance.now();
+      const observer=new MutationObserver(()=>{if(node.textContent===old)return;Object.assign(window,{fixtureLatency:performance.now()-start});observer.disconnect();});
+      observer.observe(node,{childList:true,subtree:true,characterData:true});
+    },{once:true,capture:true});
+    Object.assign(window,{fixtureLatency:null});
+  });
+  const box=await button('Advice').boundingBox();assert(box);
+  await button('Advice').click();
+  await page.waitForFunction(()=>typeof (window as any).fixtureLatency==='number');
+  latency.push(await page.evaluate(()=>(window as any).fixtureLatency));
+  // Physical extra click on the same control while its async request is pending.
+  const current=await button('Advice').boundingBox();assert(current);await page.mouse.click(current.x+current.width/2,current.y+current.height/2);
+}
+try {
+  await page.setViewportSize({width:1280,height:800});await page.goto(base);await visible('Synthetic permission fixture.');
+  let before=await reset({delay:5000});await pressAdvice();await disabled('Advice');await enabled('Allow once');await enabled('Deny');await enabled('Ask Assistant');
+  await visible('Independent reviewer is preparing advice');await page.getByText('Independent reviewer is preparing advice',{exact:false}).first().scrollIntoViewIfNeeded();await shot('desktop-pending');
+  const initial=(await fixture()).activity.length;assert.equal(initial-before.activity.length,1);
+  await button('Copied view').click();await visible('Read synthetic-'+before.generation+'.txt');await disabled('Advice');await enabled('Deny');
+  await page.setViewportSize({width:390,height:844});await visible('Independent reviewer is preparing advice');await shot('phone-copy-pending');
+  await waitState('ready');await visible('This is a synthetic explanation');await enabled('Deny');await page.getByText('This is a synthetic explanation',{exact:false}).first().scrollIntoViewIfNeeded();await shot('phone-copy-result');
+  assert.equal((await fixture()).activity.length,initial);
+  // A fresh connection sees the current request and existing journal, not a replay.
+  before=await reset({delay:8000});await pressAdvice();await disabled('Advice');
+  const connected=(await fixture()).connections;await fixture({disconnect:true});
+  await page.waitForFunction(async n=>(await(await fetch('/fixture/state')).json()).connections>n,connected,{timeout:18000});
+  await visible('Independent reviewer is preparing advice');await disabled('Advice');
+  await button('Cancel advice').click();await waitState('cancelled');await visible('No decision was sent');await enabled('Allow once');
+  await shot('phone-cancelled');assert.equal((await fixture()).activity.length-before.activity.length,2);
+  // Error, timeout, and retry are observations; no command runs.
+  before=await reset({failed:true});await pressAdvice();await waitState('failed');await visible('did not return a usable explanation');await enabled('Advice');await shot('phone-failed');
+  await fixture({advice:'expired'});await visible('Advice timed out');await enabled('Advice');
+  // The same ID with a different payload must not inherit an outstanding attempt.
+  before=await reset({delay:3500});await pressAdvice();await disabled('Advice');
+  await reset();await page.waitForTimeout(3600);assert.equal((await fixture()).adviceState,'');await enabled('Advice');
+  assert.equal(await feedback('advice').textContent(),'Advice does not decide permission.');
+  before=await reset({delay:3500});await pressAdvice();await fixture({closed:true});await visible('request no longer waiting');
+  await button('Advice').waitFor({state:'detached'});await page.waitForTimeout(3600);assert.equal((await fixture()).adviceState,'pending');
+  // Existing owner review is independent of the information lane.
+  await reset({review:'assistant',reviewProgress:{reviewer:'feature',delivery:'sent',owner_availability:'busy',reason:'review-pending'}});
+  await visible('busy or blocked');await disabled('Ask Assistant');await enabled('Advice');await enabled('Deny');await page.getByText('busy or blocked',{exact:false}).first().scrollIntoViewIfNeeded();await shot('phone-owner-busy');
+  await fixture({review:'person',reviewProgress:{reason:'review-unavailable',delivery:'not-sent'}});await enabled('Ask Assistant');await enabled('Deny');
+  // Check actual receipt history: only inert information requests, never answers.
+  const state=await fixture();assert(state.activity.every((a:any)=>a.type==='permission-info'));
+  console.log(JSON.stringify({browser:'Chromium desktop and 390×844 viewport',clickToDomMs:latency.map(x=>Math.round(x*10)/10),transport:'inert fixture only',informationRequests:state.activity.length,answers:0,checks:'duplicate press, copied view, resize, delayed result, reconnect, cancellation, failure, expiry, replacement, closure, busy/missing owner'},null,2));
+} finally { await browser.close(); }

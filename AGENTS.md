@@ -87,6 +87,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   before blaming the reader.
 - Codex 0.172.0 paginated revert creates rollouts with logical thread and physical generation UUIDs and exact
   parent byte/ordinal prefixes. Use the logical thread ID for resume and never concatenate discarded tails.
+- Real Codex Advice verification must cover marked `response_item/message/user` records as well as legacy
+  `event_msg/user_message` fixtures. A completed provider turn alone does not prove that the installed
+  Advice reader attached its reply to the original card.
 - A branch's web app with live data, the installed one untouched: `vite preview` of its build behind
   `tailscale serve --set-path`, proxying `/api` (changeOrigin, origin header) to the serving machine's `/shepherdr`
   (`shepherdr web status` says which). Put the Mac mini back on the release the same way from

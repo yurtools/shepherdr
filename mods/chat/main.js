@@ -2112,6 +2112,8 @@ export default class Chat extends View {
       const spec = { slot: this.slot, pane, tab: rec?.tab, role: this.role, template, space, folder,
         settings: this.choice?.sel ?? props()?.settings, featureRecord, task };
       try {
+        if (this.choice?.data && !Object.keys(this.choice.data.menus).length)
+          throw new Error("No supported agents installed on this machine.");
         if(this.role==='feature')spec.featureRecord=await workspaceCall('feature-get',{id:this.feature});
         address = await startRole(spec);
       }
@@ -2163,10 +2165,12 @@ export default class Chat extends View {
         let kept = null;
         try { kept = JSON.parse(localStorage.getItem(`choice:${this.slot}`) ?? "null"); } catch {}
         const st = props()?.settings ?? kept;
-        const sel = st?.agent && data.menus[st.agent] ? { perm: data.permDefault[st.agent], effort: null, fast: false, ...st } : { ...data.defaults };
+        // A saved assignment on a linked machine is not permission to switch
+        // to a different CLI or account when that assignment is unavailable.
+        const sel = st?.agent ? { perm: data.permDefault[st.agent], effort: null, fast: false, ...st } : data.defaults ? { ...data.defaults } : null;
         this.choice = { sel, data, key: this.choice.key };
-        if(sel.agent==='codex') { const selected=await agent.profilePick(sel,space?.machine??null); this.skills=await slash.skills(space?.machine??null,props()?.folder??space?.folder,(await agent.profiles(space?.machine??null)).find(p=>p.id===sel.profile)?.home??data.codexDefaults?.home);this.cmds=await slash.commands('codex',space?.machine??null,space?.folder); }
-      } catch { this.choice = null; }
+        if(sel?.agent==='codex' && !choices.choiceIssue(data,sel)) { const selected=await agent.profilePick(sel,space?.machine??null); this.skills=await slash.skills(space?.machine??null,props()?.folder??space?.folder,(await agent.profiles(space?.machine??null)).find(p=>p.id===sel.profile)?.home??data.codexDefaults?.home);this.cmds=await slash.commands('codex',space?.machine??null,space?.folder); }
+      } catch { if (!this.choice?.data) this.choice = null; }
       cx.notify();
     });
   }
@@ -5543,6 +5547,8 @@ export default class Chat extends View {
     const now = JSON.stringify(this.choice.sel);
     if (this.choice.saved !== undefined && now !== this.choice.saved && this.slot) try { localStorage.setItem(`choice:${this.slot}`, now); } catch {}
     this.choice.saved = now;
+    const issue = choices.choiceIssue(this.choice.data, this.choice.sel);
+    if (issue) return choices.modelButton(t, this.choice, {}, cx);
     return h_flex().gap(3).items_center().flex_wrap().children(this.accountControls(t, true, true));
   }
 
@@ -5627,7 +5633,7 @@ export default class Chat extends View {
         .child(this.button('chat-project-file', '@ File', null, 'ghost', t, cx => this.openProjectFile(cx)))
         .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(t.blocked).child(rec === "idle" ? this.dict.error ?? "" : ""))
         .when(Boolean(this.addr), (el) => el.children(this.pickParts(t, true)))
-        .when(!this.addr && this.phase === "fresh" && Boolean(this.choice?.sel) && Boolean(cx), (el) => el.child(this.freshPick(t, cx)))
+        .when(!this.addr && this.phase === "fresh" && Boolean(this.choice?.data) && Boolean(cx), (el) => el.child(this.freshPick(t, cx)))
         .when(addonOn("voice"), (el) => el.child(this.round("chat-mic", "mods/chat/mic.svg", t, "ghost", (cx) => this.toggleDictation(cx))))
         // Always Send (SHEP-108): quiet with nothing to send, filled once there is. A call is with
         // Shepherdr itself, from the top of the sidebar (SHEP-105), never from a chat's box.

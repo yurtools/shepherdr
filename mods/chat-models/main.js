@@ -47,7 +47,9 @@ export default class ModelMenu extends View {
     this.preset = Boolean(pre);
     this.permOpen = false;
     this.settingsMode = p.mode === "settings";
-    this.tab = this.sel.agent;
+    // A saved role can refer to an agent not installed on this machine.
+    // Show the available models without changing the saved choice until picked.
+    this.tab = p.menus?.[this.sel.agent] ? this.sel.agent : Object.keys(p.menus ?? {})[0];
     this.cursor = 0; // the row ↑/↓ are on, among the list's models
     this.picks = parsePicks("");
     this.handle = cx.focus_handle();

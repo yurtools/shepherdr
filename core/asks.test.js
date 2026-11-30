@@ -156,10 +156,10 @@ test('unresolved deny and partial-rule explanations remain request-bound and pre
 test('independent advice is exact-id and payload bound, has explicit failure and leaves the decision separate',()=>{
  const req={tool_name:'Bash',tool_input:{command:'git status --short'},session_id:'fixture'};
  const id='fixture.1.2', hash=requestHash(req), status={version:1,request_hash:hash,state:'person',reason:'assistant-asked',review_reason:'The target needs your choice.'};
- const base={version:1,request_hash:hash,request_id:id,source:'independent',attempt:'a'.repeat(32),expires:Date.now()/1000+14};
+ const base={version:1,request_hash:hash,request_id:id,source:'worker',attempt:'a'.repeat(32),expires:Date.now()/1000+14};
  const result={...base,state:'ready',summary:'Lists changed files.',detail:'Risks: Unknown executable. Unknowns: Operands omitted. Recommendation: Check the card.'};
  const got=permissionStatus(req,status,result,id);
- expect(got.advice).toMatchObject({state:'ready',source:'independent',attempt:base.attempt,requestHash:hash,text:result.summary,detail:result.detail});
+ expect(got.advice).toMatchObject({state:'ready',source:'worker',attempt:base.attempt,requestHash:hash,text:result.summary,detail:result.detail});
  expect(got.advice.owner).toBeUndefined();
  expect(got.detail).toContain(status.review_reason);
  expect(got.advice.note).toContain('redacted');
@@ -167,9 +167,12 @@ test('independent advice is exact-id and payload bound, has explicit failure and
   expect(permissionStatus(req,status,invalid,id).advice).toBeUndefined();
  expect(permissionStatus(req,status,result,'other').advice).toBeUndefined();
  expect(permissionStatus({...req,session_id:'replacement'},status,result,id).advice).toBeUndefined();
- for(const [state,text] of [['pending','Independent reviewer'],['busy','slots'],['unavailable','not configured'],['cancelled','cancelled'],['failed','usable explanation'],['expired','timed out']]){
+ for(const [state,text] of [['pending','Advice worker'],['busy','slots'],['unavailable','Could not start'],['cancelled','cancelled'],['failed','usable explanation'],['expired','timed out']]){
   const v=permissionStatus(req,status,{...base,state},id);
   expect(v.advice.text).toContain(text);expect(v.state).toBe('person');
  }
  expect(permissionStatus(req,status,{...base,state:'pending',expires:1},id).advice.state).toBe('expired');
+ // Older attempt metadata stays readable without pretending it launched a worker.
+ const legacy=permissionStatus(req,status,{...base,source:'independent',state:'pending'},id).advice;
+ expect(legacy.source).toBe('independent');expect(legacy.text).not.toContain('worker');
 });

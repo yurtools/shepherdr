@@ -15,9 +15,12 @@ const fixture = async (body?: Record<string,unknown>) => {
 const button=(name:string)=>page.getByRole('button',{name,exact:true});
 const feedback=(lane:string)=>page.locator(`[data-permission-feedback=${lane}]`);
 const visible=async (piece:string)=>page.getByText(piece,{exact:false}).first().waitFor({state:'visible'});
-const waitState=async(expected:string)=>{
-  await page.waitForFunction(async expected=>(await(await fetch('/fixture/state')).json()).adviceState===expected,expected,{timeout:20000});
+const waitFixture=async(predicate:(state:any)=>boolean,description:string)=>{
+  const until=Date.now()+20000;
+  while(Date.now()<until){if(predicate(await fixture()))return;await Bun.sleep(50);}
+  assert.fail(`Fixture did not reach ${description}`);
 };
+const waitState=(expected:string)=>waitFixture(state=>state.adviceState===expected,expected);
 const enabled=async(name:string)=>{await page.waitForFunction(name=>[...document.querySelectorAll('button')].some(b=>b.textContent?.trim()===name&&!b.disabled&&b.getAttribute('aria-disabled')!=='true'),name);};
 const disabled=async(name:string)=>{await page.waitForFunction(name=>[...document.querySelectorAll('button')].some(b=>b.textContent?.trim()===name&&b.getAttribute('aria-disabled')==='true'),name);};
 const shot=async(name:string)=>{if(shots)await page.screenshot({path:join(shots,name+'.png')});};
@@ -50,27 +53,28 @@ try {
   await button('Request origin').click();await page.getByText('Working',{exact:true}).waitFor();
   const baseline=(await fixture()).activity.length;
   let before=await reset({delay:5000});await pressAdvice();await disabled('Advice');await enabled('Allow once');await enabled('Deny');await enabled('Ask Assistant');
-  await visible('Independent reviewer is preparing advice');await page.getByText('Independent reviewer is preparing advice',{exact:false}).first().scrollIntoViewIfNeeded();await shot('desktop-pending');
+  await visible('Preparing an Advice worker');
+  await visible('Advice worker is preparing an explanation');await page.getByText('Advice worker is preparing an explanation',{exact:false}).first().scrollIntoViewIfNeeded();await shot('desktop-pending');
   const initial=(await fixture()).activity.length;assert.equal(initial-before.activity.length,1);
   await button('Copied view').click();await visible('Read synthetic-'+before.generation+'.txt');await disabled('Advice');await enabled('Deny');
-  await page.setViewportSize({width:390,height:844});await visible('Independent reviewer is preparing advice');await shot('phone-copy-pending');
+  await page.setViewportSize({width:390,height:844});await visible('Advice worker is preparing an explanation');await shot('phone-copy-pending');
   await waitState('ready');await visible('This is a synthetic explanation');await enabled('Deny');await page.getByText('This is a synthetic explanation',{exact:false}).first().scrollIntoViewIfNeeded();await shot('phone-copy-result');
   assert.equal((await fixture()).activity.length,initial);
   // A fresh connection sees the current request and existing journal, not a replay.
   before=await reset({delay:8000});await pressAdvice();await disabled('Advice');
   const connected=(await fixture()).connections;await fixture({disconnect:true});
-  await page.waitForFunction(async n=>(await(await fetch('/fixture/state')).json()).connections>n,connected,{timeout:18000});
-  await visible('Independent reviewer is preparing advice');await disabled('Advice');
+  await waitFixture(state=>state.connections>connected,'a new websocket connection');
+  await visible('Advice worker is preparing an explanation');await disabled('Advice');
   await button('Cancel advice').click();await waitState('cancelled');await visible('No decision was sent');await enabled('Allow once');
   await page.getByText('No decision was sent',{exact:false}).first().scrollIntoViewIfNeeded();await shot('phone-cancelled');assert.equal((await fixture()).activity.length-before.activity.length,2);
   // Error, timeout, and retry are observations; no command runs.
   before=await reset({failed:true});await pressAdvice();await waitState('failed');await visible('did not return a usable explanation');await enabled('Advice');await page.getByText('did not return a usable explanation',{exact:false}).first().scrollIntoViewIfNeeded();await shot('phone-failed');
   await fixture({advice:'expired'});await visible('Advice timed out');await enabled('Advice');
   // The same ID with a different payload must not inherit an outstanding attempt.
-  before=await reset({delay:3500});await pressAdvice();await disabled('Advice');
+  before=await reset({delay:3500});await pressAdvice();await disabled('Advice');await waitState('pending');
   await reset();await page.waitForTimeout(3600);assert.equal((await fixture()).adviceState,'');await enabled('Advice');
   assert.equal(await feedback('advice').textContent(),'Advice does not decide permission.');
-  before=await reset({delay:3500});await pressAdvice();await fixture({closed:true});await visible('request no longer waiting');
+  before=await reset({delay:3500});await pressAdvice();await waitState('pending');await fixture({closed:true});await visible('request no longer waiting');
   await button('Advice').waitFor({state:'detached'});await page.waitForTimeout(3600);assert.equal((await fixture()).adviceState,'pending');
   // Existing owner review is independent of the information lane.
   await reset({review:'assistant',reviewProgress:{reviewer:'feature',delivery:'sent',owner_availability:'busy',reason:'review-pending'}});

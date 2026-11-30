@@ -92,6 +92,13 @@ native runtime check, copy `mods/chat` to a scratch directory and replace its
 `herdr-app check <scratch> --print-spec`. This materializes eager controls with
 inert callbacks; it does not measure native layout, paint or pointer events.
 
+`test/test_independent_advice.py` exercises the Advice broker with a simulated
+normal worker start, transcript, core status and cleanup. It also checks the
+real worker argument builder against throwaway account settings. The actual
+worker, provider and reviewed request are never executed. `test/fixtures/approval-delivery.py`
+passes the resulting request-bound metadata through the native inbox and web
+card converters; this checks that the decision path remains separate.
+
 After building, start the loopback-only `bun test/fixtures/chat-permission-web.ts
 web/dist 19570` fixture, and open `http://127.0.0.1:19570` in the task browser.
 Run `bun test/fixtures/chat-permission-browser.ts <task-browser-cdp-url>

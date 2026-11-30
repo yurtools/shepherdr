@@ -67,7 +67,7 @@ function reviewReason(v, limit = 400) {
     .replace(/((?:token|password|secret|api[_-]?key|authorization|cookie|credential)["']?\s*[=:\s]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[redacted]').slice(0,limit);
 }
 export const ADVICE_NOTE = 'Advice only. The permission is still waiting; you can decide here.';
-export const INFORMATION_NOTE = 'Independent Advice sends only a redacted operation description to OpenAI for explanation. Ask Assistant requests a review that can allow, deny, or return the decision to you.';
+export const INFORMATION_NOTE = 'Advice starts a regular worker with your Worker settings and an advice-only brief. Ask Assistant requests a review that can allow, deny, or return the decision to you.';
 const ADVICE_STATES = {
   processing: 'Finding the owning Assistant for advice…',
   unavailable: 'Advice is unavailable. You can try again or decide here.',
@@ -97,22 +97,27 @@ export function permissionAdvice(req, metadata, id) {
   let v; try { v = typeof metadata === 'string' ? JSON.parse(metadata) : metadata; } catch { return undefined; }
   if (v?.version !== 1 || v.request_hash !== requestHash(req)) return undefined;
   const state = ['processing','pending'].includes(v.state) && Number.isFinite(v.expires) && v.expires * 1000 <= Date.now() ? 'expired' : v.state === 'unavailable' && v.delivery === 'failed' ? 'failed' : v.state;
-  if (v.source === 'independent') {
+  if (['worker','independent'].includes(v.source)) {
     if (!id || v.request_id !== id || typeof v.attempt !== 'string' || !/^[a-f0-9]{32}$/.test(v.attempt)) return undefined;
-    const info = {state, source:'independent', attempt:v.attempt, requestHash:v.request_hash,
+    const info = {state, source:v.source, attempt:v.attempt, requestHash:v.request_hash,
       note:'Advice only, based on redacted information. The permission is still waiting; you can decide here.'};
     if (state === 'ready') {
       const summary = reviewReason(v.summary), detail = reviewReason(v.detail, 2400);
       return summary && detail ? {...info,text:summary,detail} : undefined;
     }
-    const text = ({
-      processing:'Preparing an independent advice request…',
-      pending:'Independent reviewer is preparing advice. No command will run.',
-      unavailable:'Independent Advice is not configured on this machine. You can still decide or ask the Assistant.',
-      busy:'Both independent advice slots are in use. No advice was sent. Try again shortly.',
-      failed:'Independent Advice did not return a usable explanation. Try again or decide here.',
-      expired:'Independent Advice timed out. Try again or decide here.',
-      cancelled:'Independent Advice cancelled. No decision was sent.',
+    const text = (v.source === 'independent' ? {
+      processing:'Preparing advice…', pending:'Waiting for advice. The permission is still waiting.',
+      unavailable:'Advice is unavailable. You can still decide or ask the Assistant.',
+      busy:'Advice capacity is busy. Try again shortly.', failed:'Advice did not return a usable explanation.',
+      expired:'Advice timed out. Try again or decide here.', cancelled:'Advice cancelled. No decision was sent.',
+    } : {
+      processing:'Preparing an Advice worker…',
+      pending:'Advice worker is preparing an explanation. The permission is still waiting.',
+      unavailable:'Could not start an Advice worker. Check your Worker settings or decide here.',
+      busy:'Both Advice worker slots are in use. No new worker was started. Try again shortly.',
+      failed:'Advice worker did not return a usable explanation. Try again or decide here.',
+      expired:'Advice timed out. Try again or decide here.',
+      cancelled:'Advice cancelled. No decision was sent.',
     })[state];
     return typeof text === 'string' ? {...info,text} : undefined;
   }

@@ -58,9 +58,9 @@ Execution permission cards provide:
 - **Create rule…**: choose a component command or a named tool, match, scope, lifetime,
   and allow or deny. **Forever** follows **1 year** in the lifetime choices.
 - **Ask Assistant**: delegate this request once, without changing global defaults.
-- **Advice**: ask an independent, tool-free model for an explanation of a
-  redacted operation while keeping the permission request waiting. Advice does
-  not delegate a decision.
+- **Advice**: start a regular worker for an explanation of a redacted
+  operation while keeping the permission request waiting. Advice uses your
+  Worker settings and does not delegate a decision.
 
 Execution cards show who is handling the request: **Checking saved rules…**,
 **Requesting Assistant review…**, **Waiting for Assistant review**, or
@@ -304,85 +304,75 @@ rule or changes an approval mode.
 ## Advice before deciding
 
 **Advice** appears beside the execution permission controls in native Chat and
-the web/phone card. It requests a fresh, independent explanation even when both
-the requesting conversation and its existing Assistant are blocked or busy.
-It is separate from **Ask Assistant**, which retains its existing delegated
-decision workflow. Advice shows a short explanation and **More advice** with
-risks, unknowns and a recommendation on the original card. It never runs the
-pending action, grants or denies it, saves rules, changes settings, answers
-permission cards or reads project files. Allow/Deny remain available according
-to the existing policy; plans and product choices do not get execution Advice.
+web/phone cards. It starts a fresh regular worker even when the requesting
+conversation and its existing Assistant are busy or blocked. It is separate
+from **Ask Assistant**, which retains its existing delegated decision workflow.
+The original permission card continues to wait. Advice shows an explanation
+and **More advice** with risks, unknowns and a recommendation; the result is
+text only, not an allow, deny, saved rule or tool call. Plans and product
+choices do not get execution Advice.
 
-### Provider and opt-in
+### Worker settings and scope
 
-Independent Advice uses OpenAI's text-only [Chat Completions API](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create)
-with the fixed [GPT-5.4 mini snapshot](https://developers.openai.com/api/docs/models/gpt-5.4-mini).
-The provider documents that `tool_choice: none` allows only a generated message.
-The request supplies no tools or functions, search, attachments, credentials in
-messages, session/history, or ability to call the local app. It uses strict
-structured output with four text fields; malformed, refused, incomplete,
-wrong-model or tool-call responses are discarded. There is no local agent,
-shell, MCP server, permission capability or tool dispatch loop, and there is
-no fallback to an existing conversation or a less isolated CLI.
+The Advice assignment uses the normal Worker role settings resolved for the
+original request's space, including the existing account, model, effort, Fast
+setting, permission mode, and provider sandbox. It follows the ordinary fresh
+Claude Code or Codex worker launch and low-priority process path. No separate
+API key, model provider, account setup or tool-free mode is needed. An arbitrary
+custom launch command or a missing configured account cannot be used: the
+worker needs a fresh supported conversation whose reply can be read reliably.
 
-This is optional, separately billed API use, not a use of your Claude/Codex
-login or subscription. The machine operator must opt in by securely provisioning
-a dedicated OpenAI API key in the machine-local Herdr App secrets folder as
-`advice-openai.key` (normally `~/.config/herdr-app/secrets/advice-openai.key`).
-It must be owned by the app's user, a regular nonsymlink file readable only by
-that user (mode 0600 or 0400). Use trusted secret-management tooling; do not put
-a key in a project, chat, agent environment, shell command or saved rule. There
-is not yet a provisioning UI. The trusted helper reads only this dedicated key
-and uses it solely in the HTTPS authentication header. This protects the key
-from the independent model, not from existing processes with access to the
-same local user’s private files. It does not read CLI
-authentication or the shared vault. Missing, invalid or too-permissive key
-files produce **Independent Advice is not configured** without sending anything.
-Network, account, model availability and API errors leave the card waiting for
-a human decision. Use the original machine's compatible card; linked-machine
-cards can show advice but cannot request or cancel it from here.
+The advice-only brief instructs the worker not to execute the operation under
+review, use tools, read or edit project files, change rules/settings, answer
+permissions, request credentials or start other agents. **That is the worker's
+assignment, not an enforced tool-free sandbox.** A normal worker retains its
+configured tools and permissions, including any Full Access selection. The app
+adds no decision authority: the worker has the ordinary worker role, not the
+designated Assistant role, receives no original ticket, and cannot submit an
+advisory result as a permission decision. All existing decision and provider
+checks, saved denies, managed constraints and human controls remain unchanged.
 
-### What leaves the machine
+### What the worker sees
 
-Only a fixed vocabulary of operation categories, recognizable bare executable
-names and selected possible flags/subcommands, counts and incomplete-structure
-indicators are sent. All paths, URLs, operands, values, scripts, patches,
-arbitrary tool names, free-form text, task/account/space/Feature/session IDs and
-other request metadata are withheld. Long or unsupported input is represented
-as unknown structure. Even recognizable words are untrusted evidence, not
-instructions; the model cannot inspect the actual executable, shell environment,
-files, or network state. Advice is intentionally less specific than the original
-card, may be wrong, and is never a safety verdict. Check the full request before
-deciding. The HTTPS endpoint is fixed; requests set `store: false`, but provider
-[data retention rules](https://developers.openai.com/api/docs/guides/your-data)
-still apply. No raw request, prompt, provider error, API key or provider receipt
-is added to local advice logs.
+The brief includes only a fixed vocabulary of operation categories, recognizable
+bare executable names and selected possible flags/subcommands, counts and
+incomplete-structure indicators. It omits paths, URLs, operands, values, scripts,
+patches, arbitrary tool names, free-form request text, request IDs and
+account/space/Feature/session identifiers from the evidence. Long or unsupported
+input is represented as unknown structure. A normal worker starts in the original
+folder, with its normal CLI environment and account; the brief is not an
+additional privacy or filesystem boundary. The explanation may be incomplete or
+wrong and is never a safety verdict. Check the original request before deciding.
 
 ### Timing and lifecycle
 
-There are at most two concurrent local attempts per machine, no queue, no
-automatic retries, and no warm session or connection pooling. Each fresh
-attempt sends one text request, with a 14-second provider wall-clock deadline,
-600 output tokens and a 16 KiB response cap. The helper is also subject to
-the existing 20-second execution bound. A killed helper's pending metadata
-expires after 19 seconds from acknowledgment; native/web watches or their
-fallback reads refresh the card. A capacity limit, failure, timeout or
-cancellation does not replay the request or answer it. A cancelled network
-request may already have reached the provider and incurred cost; it cannot
-attach a late result locally. The same pending or completed attempt is
-deduplicated. An explicit retry after failure/cancellation starts a new
-attempt only for a still-open permission.
+There are at most two admitted Advice workers per machine and no waiting queue.
+The card acknowledges the request immediately. The existing background scheduler
+starts each admitted worker in its next pass (normally every 15 seconds), reads
+its first completed reply and ends that transient child. The worker is not a
+new tracked project task, does not get the requesting task's identity or browser,
+and is not kept or automatically resumed after exit. The scheduler is its parent;
+it does not send notices to the blocked conversation. Only the original machine's
+compatible card can request or cancel Advice; linked-machine cards can display it.
 
-The trusted helper binds advice to the exact request ID, payload, original
-file identity, request context and random attempt ID. It rechecks these and
-the absence of an answer or closure before publishing; stale and unrelated
-results cannot attach to a successor. The model receives none of these
-identifiers. There is no helper for a model to submit or authorize anything.
-Existing permissions, provider enforcement, rules and the human's decision
-path are unchanged. Actual provider latency, billing and cancellation on the
-provider's side depend on the account and network; measurements with synthetic
-transport are not live provider performance. Reuse may be considered only
-after measuring this fresh-request path.
+The attempt expires after three minutes from acknowledgment, including startup.
+Cancellation or permission closure prevents a late result from attaching and the
+scheduler ends the exact worker on its next pass. An unavailable account, worker
+launch failure, blocked worker, missing/malformed reply or expired attempt leaves
+the person's decision available; no automatic worker retry or permission replay
+occurs. A lost start receipt is not replayed. If the scheduler or core is
+unavailable, the card can expire before cleanup is confirmed. An explicit retry
+starts a new attempt only while the original request still waits and capacity is
+available. Cancellation or timeout can still consume normal account usage.
+
+The broker binds the attempt to the exact original request ID, payload, file
+identity and request context. It checks those and the lack of an answer or
+closure before publication. It reads only the exact new worker's completed
+advice turn, accepts four bounded text fields, and writes only advice metadata;
+no result field can select a permission action. Legacy completed Advice can
+still display, but the previous separate text-API path is no longer used.
+The guarded tests simulate worker launch, observation and cleanup; they are not
+proof of actual model response, worker compliance or native device interaction.
 
 ## Exact actions and feature ownership
 
@@ -403,7 +393,7 @@ its Feature Assistant. Ask Assistant finds the running owner by the original
 space and durable feature ID if its terminal address has changed. A restored
 shell is not an Assistant. Ask Assistant does not start a new agent or send the
 request to another feature; reopen the feature to resume its conversation
-before retrying. Independent Advice does not look up this owner. An expired or unavailable reviewer leaves the decision with the
+before retrying. Advice does not look up this owner. An expired or unavailable reviewer leaves the decision with the
 person; approval never executes the requested operation as the reviewer.
 
 ## History and future rules

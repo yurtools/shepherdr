@@ -642,6 +642,13 @@ def one_pass(report):
     waits for a tick that holds the lock rather than skipping: the window's (or the service's)
     tick also comes every 15 s, and once in step with it a round that gave way skipped every time
     (SHEP-34: no autopilot or automations ran for as long as they stayed in step)."""
+    # Advice jobs are bounded and have their own lock. They don't wait for
+    # a busy Assistant or hold the task-list lock during worker lifecycle I/O.
+    try:
+        from .approval_advice import schedule_worker_pass
+        schedule_worker_pass()
+    except Exception:
+        print("Advice worker pass could not finish; will reconcile next round.", flush=True)
     lock = open(os.path.join(STORE, ".tick.lock"), "a")
     if not take_lock(lock, LOCK_WAIT_S):
         lock.close()

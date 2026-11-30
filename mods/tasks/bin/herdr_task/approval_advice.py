@@ -1,7 +1,7 @@
 """Trusted request broker for independent Advice. No decision or policy writer.
 
-The remote model only sees advice_provider.evidence(), never a ticket or
-capability. The only accepted result is four bounded text fields. Nothing
+The regular Advice worker receives redacted evidence, never an approval
+ticket or capability. The only accepted result is four bounded text fields. Nothing
 from the model is used as an argument to a command or policy operation.
 """
 import contextlib
@@ -9,19 +9,18 @@ import fcntl
 import os
 import re
 import secrets
-import signal
 import stat
+import threading
 import time
 from pathlib import Path
 
-from . import approvals as A, advice_provider as P
+from . import approvals as A, advice_worker as W
 
 SLOTS = 2
 ACTIVE = ('processing', 'pending')
-POLL = .25
-# UI helpers have a 20s limit. The provider's 14s wall-clock limit leaves time
-# for initial request/context lookup and publishing. Expiry also covers a killed helper.
-EXPIRY = 19
+# A normal interactive worker may need time to start and finish its first turn.
+# The scheduler watches it independently of the UI helper's delivery bound.
+EXPIRY = 180
 
 
 def ticket_path(ident):
@@ -89,16 +88,6 @@ def state_lock():
         yield
 
 
-@contextlib.contextmanager
-def slot():
-    with contextlib.ExitStack() as stack:
-        for i in range(SLOTS):
-            if stack.enter_context(lock(f'.independent-slot-{i}')):
-                yield True
-                return
-        yield False
-
-
 def original(path, expected_hash, terminal):
     path = local_request(path)
     req = A.read(path)
@@ -117,7 +106,7 @@ def original(path, expected_hash, terminal):
 
 
 def same(ticket, identity, ctx, req):
-    return (ticket and ticket.get('source') == 'independent' and ticket.get('identity') == identity
+    return (ticket and ticket.get('source') in ('worker', 'independent') and ticket.get('identity') == identity
             and ticket.get('context') == ctx and ticket.get('key') == A.request_key(req))
 
 
@@ -135,7 +124,7 @@ def public(path, req, ticket):
     except (ValueError, OSError):
         discard(path, ticket)
         return {'state': 'closed'}
-    value = {'version': 1, 'request_hash': A.status_key(req), 'source': 'independent',
+    value = {'version': 1, 'request_hash': A.status_key(req), 'source': ticket['source'],
              'request_id': path.stem, 'attempt': ticket['attempt'], 'state': ticket['status'], 'expires': ticket['expires']}
     for k in ('summary', 'detail', 'reason'):
         if k in ticket:
@@ -147,49 +136,6 @@ def public(path, req, ticket):
         discard(path, ticket)
         return {'state': 'closed'}
     return {'state': ticket['status']}
-
-
-class Stopped(Exception):
-    pass
-
-
-def current(path, file, ticket):
-    if (path.is_symlink() or stamp(path) != ticket['identity'] or
-            (path.parent.parent/'ans'/path.name).exists() or (path.parent.parent/'end'/path.stem).exists()):
-        raise ValueError('Request closed or changed.')
-    latest = A.read(file)
-    if not latest or latest.get('attempt') != ticket['attempt'] or latest.get('status') not in ACTIVE:
-        raise Stopped()
-    if time.time() >= ticket['expires']:
-        raise TimeoutError()
-
-
-def bounded_call(key, evidence, check):
-    """The helper is a fresh CLI process, on its main thread (Unix/macOS).
-    A socket timeout alone doesn't bound DNS or a slow-drip response. A periodic
-    wall-clock alarm interrupts blocking I/O and checks cancel/closed state.
-    No background worker, signal to an agent, or provider-side retry.
-    """
-    deadline = time.monotonic() + P.LIMIT
-    def poll(_signum, _frame):
-        try:
-            if time.monotonic() >= deadline:
-                raise TimeoutError()
-            check()
-            signal.setitimer(signal.ITIMER_REAL, min(POLL, max(.001, deadline-time.monotonic())))
-        except Exception:
-            signal.setitimer(signal.ITIMER_REAL, 0)
-            raise
-    old = signal.signal(signal.SIGALRM, poll)
-    try:
-        check()
-        signal.setitimer(signal.ITIMER_REAL, min(POLL, P.LIMIT))
-        result = P.complete(key, evidence)
-        poll(None, None)
-        return result
-    finally:
-        signal.setitimer(signal.ITIMER_REAL, 0)
-        signal.signal(signal.SIGALRM, old)
 
 
 def finish(path, req, file, ticket, state, **extra):
@@ -211,51 +157,191 @@ def finish(path, req, file, ticket, state, **extra):
         return public(path, req, latest)
 
 
+def jobs_dir():
+    return A.store() / 'advice' / 'jobs'
+
+
+def job_path(attempt):
+    if not re.fullmatch(r'[a-f0-9]{32}', attempt):
+        raise ValueError('Invalid advice attempt.')
+    return jobs_dir() / (attempt + '.json')
+
+
+def jobs():
+    # There are never more than SLOTS admitted jobs. Keep the durable cleanup
+    # record even if the permission hook has already removed its ticket.
+    return [p for p in jobs_dir().glob('*.json') if re.fullmatch(r'[a-f0-9]{32}', p.stem)]
+
+
 def request(path, expected_hash, terminal=None):
     path, req, ctx, identity = original(path, expected_hash, terminal)
     file = ticket_path(path.stem)
-    with slot() as available:
-        with state_lock():
-            pending(path, req, identity, ctx)
-            old = A.read(file)
-            if same(old, identity, ctx, req) and (old.get('status') == 'ready' or
-                    old.get('status') in ACTIVE and old.get('expires', 0) > time.time()):
-                return public(path, req, old)
-            ticket = {'source': 'independent', 'attempt': secrets.token_hex(16),
-                      'key': A.request_key(req), 'identity': identity, 'context': ctx,
-                      'expires': time.time()+EXPIRY, 'status': 'processing'}
-            key = P.credential(A.app_home()/'secrets/advice-openai.key')
-            if not key:
-                ticket.update(status='unavailable', reason='not-configured')
-            elif not available:
-                ticket.update(status='busy', reason='capacity')
-            else:
-                ticket['status'] = 'pending'
-            A.write(file, ticket)
-            published = public(path, req, ticket)
-        if published['state'] != 'pending':
-            return published
-        def check():
-            current(path, file, ticket)
+    with state_lock():
+        pending(path, req, identity, ctx)
+        old = A.read(file)
+        if same(old, identity, ctx, req) and (old.get('status') == 'ready' or
+                old.get('status') in ACTIVE and old.get('expires', 0) > time.time()):
+            return public(path, req, old)
+        ticket = {'source': 'worker', 'attempt': secrets.token_hex(16),
+                  'key': A.request_key(req), 'identity': identity, 'context': ctx,
+                  'expires': time.time()+EXPIRY, 'status': 'processing'}
+        if len(jobs()) >= SLOTS:
+            ticket.update(status='busy', reason='capacity')
+        else:
+            # Publish a durable job first. If interrupted before the ticket
+            # exists, the scheduler will discard this unlaunched job.
+            A.write(job_path(ticket['attempt']), {'id': path.stem, 'attempt': ticket['attempt'],
+                      'phase': 'queued', 'expires': ticket['expires']})
+        A.write(file, ticket)
+        return public(path, req, ticket)
+
+
+def bound(job):
+    try:
+        path = local_request(A.app_home()/'data/chat-asks/req'/(job['id']+'.json'))
+    except ValueError:
+        return None
+    file = ticket_path(job['id'])
+    ticket = A.read(file)
+    req = A.read(path)
+    if not ticket or ticket.get('attempt') != job['attempt'] or ticket.get('source') != 'worker' or ticket.get('status') not in ACTIVE:
+        return None
+    try:
+        pending(path, req, ticket['identity'], ticket['context'])
+        if A.request_key(req) != ticket['key']:
+            raise ValueError('Request changed')
+    except (ValueError, OSError):
+        discard(path, ticket)
+        return None
+    return path, req, file, ticket
+
+
+def cleanup(file, job):
+    # A queued job never started a worker. A launched or uncertain job is
+    # retained until core confirms the exact worker is gone. No name-only kill.
+    if job['phase'] == 'queued':
+        file.unlink(missing_ok=True)
+        return
+    meta = W.inspect(job)
+    if meta == {}:
+        # A timed-out launch might still be arriving at core. Keep checking
+        # the durable attempt label for its entire original lifetime, without
+        # replaying it. Known pre-launch errors use the queued cleanup path.
+        if job['phase'] != 'launching' or time.time() >= job['expires']:
+            file.unlink(missing_ok=True)
+    elif meta is not None:
+        job.update(phase='stopping', address=meta['address'])
+        A.write(file, job)
+        W.stop(job, meta)
+
+
+def advance(file, job):
+    # This is called only by the scheduler, under its Advice pass lock. Do not
+    # hold the state lock across launch, log reads, or worker cleanup; a person
+    # can cancel or decide while any of those are underway.
+    with state_lock():
+        active = bound(job)
+        if active and job['phase'] == 'queued' and time.time() < job['expires']:
+            job['phase'] = 'launching'
+            A.write(file, job)
+            starting = True
+        else:
+            starting = False
+    if not active:
+        cleanup(file, job)
+        return
+    path, req, ticket_file, ticket = active
+    if time.time() >= job['expires']:
+        finish(path, req, ticket_file, ticket, 'expired')
+        cleanup(file, job)
+        return
+    if starting:
         try:
-            result = bounded_call(key, P.evidence(req), check)
-            # Treat the result as inert, untrusted text; only fixed fields reach
-            # the sidecar. The API response cannot select a request or action.
-            if set(result) != set(P.FIELDS):
-                raise ValueError('Invalid advice')
-            fields = {k: A.public_review_reason(result[k], req, {}, limit=400 if k == 'explanation' else 600) for k in P.FIELDS}
-            if not all(fields.values()):
-                raise ValueError('Invalid advice')
-            detail = ' '.join(f'{label}: {fields[k]}' for k, label in (
-                ('risks', 'Risks'), ('uncertainties', 'Unknowns'), ('recommendation', 'Recommendation')))
-            return finish(path, req, file, ticket, 'ready', summary=fields['explanation'], detail=detail)
-        except TimeoutError:
-            return finish(path, req, file, ticket, 'expired')
-        except Stopped:
-            return finish(path, req, file, ticket, 'cancelled')
+            job['address'] = W.start(job, ticket['context'], req)
+        except W.Unavailable:
+            job['phase'] = 'queued'
+            A.write(file, job)
+            finish(path, req, ticket_file, ticket, 'unavailable')
+            cleanup(file, job)
+            return
         except Exception:
-            # Do not expose any exception details, provider errors or credentials.
-            return finish(path, req, file, ticket, 'failed')
+            # An ambiguous launch receipt is never replayed. The durable
+            # attempt label lets a later pass reap an orphan if one appeared.
+            finish(path, req, ticket_file, ticket, 'unavailable')
+            cleanup(file, job)
+            return
+        job['phase'] = 'running'
+        A.write(file, job)
+        state = finish(path, req, ticket_file, ticket, 'pending')['state']
+        if state != 'pending':
+            cleanup(file, job)
+        return
+    if job['phase'] != 'running':
+        # Scheduler restart after claiming launch but before receipt. No second
+        # worker is started; reconcile the uncertainty and clean up that label.
+        finish(path, req, ticket_file, ticket, 'failed')
+        cleanup(file, job)
+        return
+    meta = W.inspect(job)
+    if meta is None:
+        return  # core unavailable; expiry and cleanup still apply
+    try:
+        if not meta:
+            raise ValueError('Worker no longer running')
+        result = W.observe(job, meta)
+        if result is None:
+            return
+        if set(result) != set(W.FIELDS) or any(not isinstance(result[k], str) for k in W.FIELDS):
+            raise ValueError('Invalid advice')
+        fields = {k: A.public_review_reason(result[k], req, {}, limit=400 if k == 'explanation' else 600) for k in W.FIELDS}
+        if not all(fields.values()):
+            raise ValueError('Invalid advice')
+        detail = ' '.join(f'{label}: {fields[k]}' for k, label in (
+            ('risks', 'Risks'), ('uncertainties', 'Unknowns'), ('recommendation', 'Recommendation')))
+        finish(path, req, ticket_file, ticket, 'ready', summary=fields['explanation'], detail=detail)
+    except Exception:
+        finish(path, req, ticket_file, ticket, 'failed')
+    cleanup(file, job)
+
+
+def worker_pass():
+    files = jobs()
+    if not files:
+        return
+    with lock('.worker-pass') as acquired:
+        if not acquired:
+            return
+        for file in files[:SLOTS]:
+            job = A.read(file)
+            if not isinstance(job, dict) or job.get('attempt') != file.stem or not re.fullmatch(r'[\w.-]+', str(job.get('id', ''))):
+                continue
+            try:
+                advance(file, job)
+            except (OSError, ValueError, KeyError, TypeError):
+                # Missing/changed requests or a busy state lock are retried on
+                # the next pass. Do not disclose request or provider details.
+                continue
+
+
+_pass_thread = None
+
+
+def schedule_worker_pass():
+    """One bounded Advice pass at a time, outside the normal scheduler's
+    critical path. A slow core receipt must not delay other tasks' news or
+    merge checks. Durable jobs survive a scheduler re-exec.
+    """
+    global _pass_thread
+    if not jobs() or _pass_thread is not None and _pass_thread.is_alive():
+        return
+    def run():
+        try:
+            worker_pass()
+        except Exception:
+            # No provider, request or account details in scheduler output.
+            pass
+    _pass_thread = threading.Thread(target=run, name='advice-worker-pass', daemon=True)
+    _pass_thread.start()
 
 
 def cancel(path, expected_hash, attempt, terminal=None):

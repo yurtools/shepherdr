@@ -148,6 +148,8 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - For safe native permission strip checks, use `test/fixtures/chat-permission-native.js` in a scratch mod
   with its mod-local imports and `core/asks.js`. It materializes inert callbacks without loading Chat
   or a policy helper; it does not exercise actual pointer events.
+- For the permission browser fixture, poll its loopback `/fixture/state` JSON and confirm the WebSocket
+  connection count on reconnect; an async `waitForFunction` predicate alone did not reliably establish the transition.
 - For Chat footer proof, copy `mods/chat` into scratch, rename its `main.js` to `chat.js`, copy
   `test/fixtures/chat-footer-native.js` as `main.js`, and run `herdr-app check --print-spec`.
   Count labels and clocks from the materialized description, not as evidence of native pixels or pointer events.

@@ -36,7 +36,8 @@ test('real helper hand-back race and Advice persistence reach native and web con
    expect(forwarded.approval).toEqual(web.approval);
    expect(web.approval.detail).toBe('Assistant asks you: '+f.rationale);
    expect(web.requestHash).toBe(f.requestHash);
-   expect(web.approval.advice).toMatchObject({requestHash:f.requestHash,owner:'fixture-owner',ownerType:'feature'});
+   expect(web.approval.advice).toMatchObject({requestHash:f.requestHash,source:'independent',attempt:f.advice.attempt});
+   expect(web.approval.advice.owner).toBeUndefined();
    expect(web.choices.map((c:any)=>c.label)).toEqual(['Allow','Deny']);
    expect(existsSync(join(f.app,'data/chat-asks/ans',f.id+'.json'))).toBe(false);
    return web;

@@ -472,6 +472,10 @@ def sync_machine(machine, m, op="install", force=False):
                         # A lost link may leave a private temp directory behind.
                         # A retry uses a new attempt, never these partial bytes.
                         pass
+        if op == "install" and state != "source":
+            # The install may have succeeded even if its reply was lost.
+            # Repair local self-copy markers from the verified hashes on a
+            # subsequent no-op sync; a read-only check doesn't change them.
             phase = "record sync"
             for f in m["files"]:
                 mark = {".local/bin/herdr-task": STORE, f"{ARTIFACT_HOME}/bin/herdr-artifact": WHERE.path("artifacts")}.get(f["path"])
@@ -487,6 +491,12 @@ def sync_machine(machine, m, op="install", force=False):
 def _mark(path, digest):
     """herdr-task's and herdr-artifact's own --on keep these: with the right one they don't
     install themselves again."""
+    try:
+        with open(path, "rb") as f:
+            if f.read() == digest.encode("ascii"):
+                return
+    except OSError:
+        pass
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(digest)

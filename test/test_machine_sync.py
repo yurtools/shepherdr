@@ -254,6 +254,28 @@ class Sync(unittest.TestCase):
         self.assertEqual(self.sync()["state"], "current")
         self.assert_complete("alpha", machines.manifest())
 
+    def test_lost_install_reply_repairs_local_markers_without_copying(self):
+        def lost(name, payload, r):
+            if payload["op"] == "install":
+                self.assertEqual(r.returncode, 0)
+                return self.rejection("hc: connection lost after install")
+            return r
+
+        self.after = lost
+        m = machines.manifest()
+        self.assertEqual(self.sync()["state"], "failed")
+        self.assert_complete("alpha", m)
+        mark = self.store / ".remote/alpha"
+        self.assertFalse(mark.exists())
+        self.after = None
+        self.calls.clear()
+        self.assertEqual(self.sync(op="check")["state"], "current")
+        self.assertFalse(mark.exists())
+        self.assertEqual(self.sync()["changed"], [])
+        self.assertEqual([op for _, op, _ in self.calls], ["check", "check"])
+        f = next(f for f in m["files"] if f["path"] == ".local/bin/herdr-task")
+        self.assertEqual(mark.read_text(), hashlib.sha1(f["data"]).hexdigest())
+
     def test_repair_partial_and_preserve_newer_custom_own_copies(self):
         self.assertEqual(self.sync()["state"], "current")
         home = self.homes["alpha"]

@@ -414,7 +414,7 @@ def main():
     ma = sub.add_parser("machines", help="other machines: keep the task tools in step there (sync), and what each machine reaches (reach)").add_subparsers(dest="machines")
     c = ma.add_parser("sync", help="install or update herdr-task, its helpers and the role templates on every connected machine (current ones are skipped)")
     c.add_argument("machine", nargs="*", help="only these machines (default: every connected one)")
-    c.add_argument("--check", action="store_true", help="only report each machine: current, out of date (and what), or can't reach; exits 1 unless all are current")
+    c.add_argument("--check", action="store_true", help="only report each machine: current, holds the source, out of date, failed, or can't reach; exits 1 unless all are current or hold the source")
     c.add_argument("--force", action="store_true", help="also replace a template someone changed there, or a newer copy")
     c.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     c.add_argument("--json", action="store_true")

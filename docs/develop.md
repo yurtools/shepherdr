@@ -80,6 +80,36 @@ GitHub runs these and more on every pull request (`.github/workflows/check.yml`)
 needs the window's runtime and runs a mod's `init()` for real (it can reach the live app): only on a person's
 machine, and never for `shepherdr-settings` (its init pushes settings to other machines).
 
+### Permission-card interaction checks
+
+Use the inert fixtures, not a live request. The native preparation tests in
+`service/chat-card-preparation.test.ts` cover own and copied worker cards, stale
+frames, first-click dispatch, geometry changes, keyboard focus, and delayed
+feedback. `core/permission-presentation.test.js` exercises the shared journal,
+including independent requests, retries, and stale observations. For a hidden
+native runtime check, copy `mods/chat` to a scratch directory and replace its
+`main.js` with `test/fixtures/chat-permission-native.js`; run
+`herdr-app check <scratch> --print-spec`. This materializes eager controls with
+inert callbacks; it does not measure native layout, paint or pointer events.
+
+`test/test_independent_advice.py` exercises the Advice broker with a simulated
+normal worker start, transcript, core status and cleanup. It also checks the
+real worker argument builder against throwaway account settings. The actual
+worker, provider and reviewed request are never executed. `test/fixtures/approval-delivery.py`
+passes the resulting request-bound metadata through the native inbox and web
+card converters; this checks that the decision path remains separate.
+
+After building, start the loopback-only `bun test/fixtures/chat-permission-web.ts
+web/dist 19570` fixture, and open `http://127.0.0.1:19570` in the task browser.
+Run `bun test/fixtures/chat-permission-browser.ts <task-browser-cdp-url>
+http://127.0.0.1:19570 <optional-screenshot-directory>` with its existing
+browser. The script checks desktop and phone-sized Chromium views, duplicate
+presses, retained copies, reconnect, cancellation, errors, expiry, replacement
+and closure. It reports click-to-DOM latency (not physical display latency)
+and counts only inert transport calls. It never answers an actual permission
+or contacts a model. A real native gesture or model response requires separate
+evidence; passing these fixtures does not certify either.
+
 ## Parity check (a machine that runs these mods by hand)
 
 ```bash

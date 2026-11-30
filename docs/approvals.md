@@ -58,8 +58,9 @@ Execution permission cards provide:
 - **Create rule…**: choose a component command or a named tool, match, scope, lifetime,
   and allow or deny. **Forever** follows **1 year** in the lifetime choices.
 - **Ask Assistant**: delegate this request once, without changing global defaults.
-- **Advice**: ask the owning Assistant for an explanation while keeping the
-  permission request waiting. Advice does not delegate a decision.
+- **Advice**: start a regular worker for an explanation of a redacted
+  operation while keeping the permission request waiting. Advice uses your
+  Worker settings and does not delegate a decision.
 
 Execution cards show who is handling the request: **Checking saved rules…**,
 **Requesting Assistant review…**, **Waiting for Assistant review**, or
@@ -68,6 +69,32 @@ Assistant or Space Assistant. A yellow warning sign marks a decision for you;
 checking and review have quiet clock and Assistant icons. The text stays visible.
 The card briefly explains manual mode, an unmatched rule, an Assistant asking
 you, or unavailable/expired review when known. You can still take over manually.
+In native Chat, the permission controls keep their own hit areas and can wrap
+onto additional rows in a narrow pane. While the displayed card is being
+replaced, the controls are dimmed and its header shows **Updating controls…**.
+Wait for the current card rather than clicking a previous request. This is
+only the native presentation; the request and the approval rules are unchanged.
+Native and web cards acknowledge a press immediately and retain the request,
+including its original details and focus, until it closes or changes. While a
+decision is being delivered, other decision controls on that request are dimmed;
+Advice has its own progress and does not disable the person's decision controls.
+A copy in the Assistant's Chat or Needs you shares progress with the original
+card in the same app/browser. Changing views or reloading does not resend an
+operation. A delivery receipt is not evidence that a command ran successfully;
+**Decision recorded** means the request's answer was recorded, not its execution
+result. Advice and Assistant review receipts wait for request-bound status.
+
+If delivery fails, times out, or cannot be confirmed, the card keeps its progress.
+It checks the exact original request again before offering a retry. A missing
+read is not confirmation; a request that changed or closed cannot inherit an
+old result. If a rule save cannot be confirmed, check the saved rules rather
+than replaying the save. **Cancel advice** cancels the identified independent
+advice attempt, not the permission. A late explanation is discarded. Older
+owner-based status can still display **Stop waiting for advice**, which stops
+only the local wait. Neither control grants, denies or answers the permission. Progress
+is presentation state within the current app/browser, not a new approval policy
+or a cross-device delivery guarantee.
+
 Older machines without status metadata say **Approval status unavailable**.
 Native Codex handoffs close with **Sent to Codex Auto-review · final result not
 reported**; they do not claim Codex allowed or denied the action.
@@ -251,14 +278,20 @@ permission hook; it does not execute the requested command or broaden the agent'
 sandbox. If review is unavailable, uncertain or cannot finish, use the original
 permission card to decide. An uncertain review shows its specific, bounded and
 redacted explanation on that card, with Allow/Deny and the yellow attention mark.
-Polling retains the review state while the reviewer is being located and while
-its decision is pending. Assistant allow/deny outcomes identify the Assistant
-and its rationale; an allow means permission was sent, not that execution succeeded.
+The card distinguishes finding an owner, sending the request, and waiting for a
+review. A distinct eligible Assistant can receive a review while busy or blocked;
+the card shows its last reported activity, not a claim that it is reviewing.
+A successful send does not confirm the Assistant has started or acknowledged the
+review. When the designated Assistant explicitly requests the full review details,
+the card can report that access, but that is still not a decision. If activity or
+delivery is unknown, the card says so. Assistant allow/deny outcomes identify the
+Assistant and its rationale; an allow means permission was sent, not that execution
+succeeded. The original card remains the place to make a manual decision.
 
 A poll already in flight cannot replace a newer Assistant hand-back with a
 waiting-for-review message. The specific explanation stays with the original
 request through card refresh and reopen in native Chat and the web app.
-Review timeout, unavailable Assistant, changed policy and unreadable policy have
+Review timeout, unavailable Assistant, unconfirmed delivery, changed policy and unreadable policy have
 separate explanations; none claims the Assistant made a decision it did not make.
 
 Requests too large to inline are read in full through a private ticket-bound
@@ -271,37 +304,75 @@ rule or changes an approval mode.
 ## Advice before deciding
 
 **Advice** appears beside the execution permission controls in native Chat and
-the web/phone card. It asks the running owning Feature Assistant, or the Space
-Assistant outside a feature, to explain the exact request: its inputs and targets,
-files or settings it may change, network and process effects, likely risks and
-unknowns. A short explanation appears on the same card, with optional **More
-advice**. The original hand-back explanation remains visible separately.
+web/phone cards. It starts a fresh regular worker even when the requesting
+conversation and its existing Assistant are busy or blocked. It is separate
+from **Ask Assistant**, which retains its existing delegated decision workflow.
+The original permission card continues to wait. Advice shows an explanation
+and **More advice** with risks, unknowns and a recommendation; the result is
+text only, not an allow, deny, saved rule or tool call. Plans and product
+choices do not get execution Advice.
 
-Advice is informational. It never runs the pending command, allows or denies it,
-answers its hook, saves a rule, changes a mode or setting, or uses a permission
-review ticket. Allow/Deny and Ask Assistant remain available while advice is
-pending and after it arrives. You decide afterward, or use the terminal yourself.
-Advice remains available after an Assistant asks you to decide; pressing it does
-not automatically delegate that decision again. Plans and product choices do not
-get execution Advice controls.
+### Worker settings and scope
 
-The advice-only helper gives the existing Assistant a separate ten-minute
-capability for the exact request and original account/session context. Only that
-Assistant process, with the same effective space, feature and role, may read the
-redacted request or submit advice. Ordinary Chat/Terminal view and read-marker
-changes do not invalidate it. Replaced, closed, answered or expired requests and
-restarted or changed owners cannot reuse the response. Repeated pending clicks
-share one request; a completed explanation stays on the card. Busy, blocked or
-unavailable owners are reported without launching another agent; try again when
-the owner is free. Delivery failure and timeout leave the permission waiting.
+The Advice assignment uses the normal Worker role settings resolved for the
+original request's space, including the existing account, model, effort, Fast
+setting, permission mode, and provider sandbox. It follows the ordinary fresh
+Claude Code or Codex worker launch and low-priority process path. No separate
+API key, model provider, account setup or tool-free mode is needed. An arbitrary
+custom launch command or a missing configured account cannot be used: the
+worker needs a fresh supported conversation whose reply can be read reliably.
 
-The prompt treats command text as untrusted data and forbids executing it or
-inspecting scripts to find out what they do. Advice states when variables,
-scripts, external state or task context prevent a reliable explanation. It is
-not a safety guarantee. Common credentials and known private input values are
-redacted, and neither ticket tokens nor raw request envelopes enter the card.
-Advice uses local compatible helpers; linked-machine cards show the explanation
-but disable requesting Advice/review there. Use the original machine’s card.
+The advice-only brief instructs the worker not to execute the operation under
+review, use tools, read or edit project files, change rules/settings, answer
+permissions, request credentials or start other agents. **That is the worker's
+assignment, not an enforced tool-free sandbox.** A normal worker retains its
+configured tools and permissions, including any Full Access selection. The app
+adds no decision authority: the worker has the ordinary worker role, not the
+designated Assistant role, receives no original ticket, and cannot submit an
+advisory result as a permission decision. All existing decision and provider
+checks, saved denies, managed constraints and human controls remain unchanged.
+
+### What the worker sees
+
+The brief includes only a fixed vocabulary of operation categories, recognizable
+bare executable names and selected possible flags/subcommands, counts and
+incomplete-structure indicators. It omits paths, URLs, operands, values, scripts,
+patches, arbitrary tool names, free-form request text, request IDs and
+account/space/Feature/session identifiers from the evidence. Long or unsupported
+input is represented as unknown structure. A normal worker starts in the original
+folder, with its normal CLI environment and account; the brief is not an
+additional privacy or filesystem boundary. The explanation may be incomplete or
+wrong and is never a safety verdict. Check the original request before deciding.
+
+### Timing and lifecycle
+
+There are at most two admitted Advice workers per machine and no waiting queue.
+The card acknowledges the request immediately. The existing background scheduler
+starts each admitted worker in its next pass (normally every 15 seconds), reads
+its first completed reply and ends that transient child. The worker is not a
+new tracked project task, does not get the requesting task's identity or browser,
+and is not kept or automatically resumed after exit. The scheduler is its parent;
+it does not send notices to the blocked conversation. Only the original machine's
+compatible card can request or cancel Advice; linked-machine cards can display it.
+
+The attempt expires after three minutes from acknowledgment, including startup.
+Cancellation or permission closure prevents a late result from attaching and the
+scheduler ends the exact worker on its next pass. An unavailable account, worker
+launch failure, blocked worker, missing/malformed reply or expired attempt leaves
+the person's decision available; no automatic worker retry or permission replay
+occurs. A lost start receipt is not replayed. If the scheduler or core is
+unavailable, the card can expire before cleanup is confirmed. An explicit retry
+starts a new attempt only while the original request still waits and capacity is
+available. Cancellation or timeout can still consume normal account usage.
+
+The broker binds the attempt to the exact original request ID, payload, file
+identity and request context. It checks those and the lack of an answer or
+closure before publication. It reads only the exact new worker's completed
+advice turn, accepts four bounded text fields, and writes only advice metadata;
+no result field can select a permission action. Legacy completed Advice can
+still display, but the previous separate text-API path is no longer used.
+The guarded tests simulate worker launch, observation and cleanup; they are not
+proof of actual model response, worker compliance or native device interaction.
 
 ## Exact actions and feature ownership
 
@@ -318,11 +389,11 @@ whole-chain exact payload to bypass component checks.
 
 Ask Assistant reviews the complete request independently of whether it can become
 a command-prefix rule. Workers belonging to a named feature route that review to
-its Feature Assistant. Both Advice and Ask Assistant find the running owner by
-the original space and durable feature ID if its terminal address has changed.
-A restored shell is not an Assistant. Neither button starts a new agent or sends
-the request to another feature; reopen the feature to resume its conversation
-before retrying. An expired or unavailable reviewer leaves the decision with the
+its Feature Assistant. Ask Assistant finds the running owner by the original
+space and durable feature ID if its terminal address has changed. A restored
+shell is not an Assistant. Ask Assistant does not start a new agent or send the
+request to another feature; reopen the feature to resume its conversation
+before retrying. Advice does not look up this owner. An expired or unavailable reviewer leaves the decision with the
 person; approval never executes the requested operation as the reviewer.
 
 ## History and future rules

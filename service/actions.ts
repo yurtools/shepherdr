@@ -8,6 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { sendBody, steerNow, messageBody, refusal, reactionLine, mentionedIn, taskTag } from "../core/send.js";
 import { kindOf } from "../core/chat-reader.js";
+import { discardableTurn, FIND, LOG, records } from "../core/chat-log.js";
 import { WORDS } from "../core/chat-view.js";
 import { settle } from "../core/pending.js";
 import * as AGa from "../core/agents.js";
@@ -18,7 +19,7 @@ const { READ, withMove, withSection, withoutSection, withSectionName, withIcon, 
 import type { Compat } from "./compat.ts";
 import { worktreeAct } from "./worktrees.ts";
 import { layoutScript } from "./layout-scripts.ts";
-import { noteFailed, once } from "./send-once.ts";
+import { noteFailed, noteWithdrawn, once, wasWithdrawn } from "./send-once.ts";
 import { execTemplate } from "./spaces.ts";
 import * as MA from "../core/machine-add.js";
 import { exec } from "./model.ts";
@@ -214,9 +215,18 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (!a) throw new Error("That chat isn't here any more.");
     return a;
   };
+  if (b?.type === 'permission-state') {
+    if (!compat.asks?.observe) return {state:'unknown'};
+    return compat.asks.observe(str(b.question,200),str(b.hash,64));
+  }
   if (b?.type === 'permission-info') {
-    if (!compat.asks?.information || !['advice','review'].includes(b.command)) throw new Error('Choose Advice or Ask Assistant on a permission card.');
-    await compat.asks.information(str(b.question,200),str(b.hash,64),b.command,argv=>exec(hub,argv,null,20));
+    if (!compat.asks?.information || !['advice','review','cancel-advice'].includes(b.command)) throw new Error('Choose Advice or Ask Assistant on a permission card.');
+    const id = str(b.question,200), hash = str(b.hash,64);
+    if (b.command==='cancel-advice' && (typeof b.attempt!=='string' || !/^[a-f0-9]{32}$/.test(b.attempt))) throw new Error('Refresh the advice attempt before cancelling.');
+    const run = () => compat.asks!.information!(id,hash,b.command,argv=>exec(hub,argv,null,20),b.command==='cancel-advice'?b.attempt:undefined);
+    // Cancellation must not wait for (or share the lock of) the in-flight advice call.
+    if (b.command==='cancel-advice') await run();
+    else if (compat.asks.permissionOperation) await compat.asks.permissionOperation(id,hash,b.command,run); else await run();
     return {ok:true};
   }
   if (b?.type === "answer" && typeof b.question === "string" && b.question.startsWith("scr-")) {
@@ -238,11 +248,13 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   if (b?.type === "answer" && typeof b.question === "string") {
     // a hook ask's card (its id is the request's): answered as the window's card answers it
     if (!compat.asks) throw new Error("No questions here.");
-    await (compat.asks as any).answer(str(b.question, 200), { choice: typeof b.choice === "number" ? b.choice : undefined,
+    const id = str(b.question,200), hash = typeof b.hash === "string" ? str(b.hash,64) : undefined;
+    const run = () => (compat.asks as any).answer(id, { hash, choice: typeof b.choice === "number" ? b.choice : undefined,
       choices: Array.isArray(b.choices) ? b.choices.filter((n: unknown) => typeof n === "number") : undefined,
       note: typeof b.note === "string" ? b.note.slice(0, 4000) : undefined, other: typeof b.other === "string" ? b.other.slice(0, 4000) : undefined,
       answers: Array.isArray(b.answers) ? b.answers.slice(0, 20).map((x: unknown) => String(x ?? "").slice(0, 4000)) : undefined,
       terminal: b.terminal === true, talk: b.talk === true, dismiss: b.dismiss === true });
+    if (hash && compat.asks.permissionOperation) await compat.asks.permissionOperation(id,hash,'deny',run); else await run();
     return { ok: true };
   }
   if (b?.type === "react" && typeof b.chat === "string" && typeof b.message === "string" && typeof b.emoji === "string" && b.emoji.length <= 16) {
@@ -444,9 +456,17 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   }
   if ((b?.type === "held-now" || b?.type === "held-drop") && typeof b.cid === "string") {
     // a queued message (the window's Send now and ×): sent at once, or taken back unsent
-    const m = held.find((x) => x.cid === b.cid);
-    if (!m) throw new Error("That message has gone in already.");
-    if (b.type === "held-drop") held.splice(held.indexOf(m), 1);
+    const a = chat(b.chat), cid = str(b.cid, 80);
+    const m = held.find((x) => x.cid === cid && x.addr === a && x.hub === hub);
+    if (b.type === "held-drop" && wasWithdrawn(a, cid)) return { ok: true, withdrawn: true };
+    if (!m) throw new Error("That message is no longer held. It may already have reached the agent. Check the conversation.");
+    if (b.type === "held-drop") {
+      // No await between finding the queue entry and taking it: the drain
+      // claims entries synchronously before beginning delivery.
+      noteWithdrawn(a, cid);
+      held.splice(held.indexOf(m), 1);
+      return { ok: true, withdrawn: true };
+    }
     else { m.now = true; drain(); }
     return { ok: true };
   }
@@ -533,6 +553,33 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       if (next !== bar) await compat.shared.set("spaces-chat", next);
     }
     return { ok: true };
+  }
+  if (b?.type === "discard-latest" && typeof b.chat === "string" && typeof b.message === "string" && typeof b.token === "string") {
+    // The person confirms the actual rewind in Codex's own terminal. No keys
+    // or history writes here: verify the exact latest turn and original writer,
+    // then let the page open that terminal, not a second agent.
+    const a = chat(b.chat), reader = compat.reader?.(a), path = reader?.path;
+    const pid = reader?.pid, session = sessionOf("codex", path);
+    if (reader?.kind !== "codex" || reader.pinned || !pid || !session || !path) throw new Error("That Codex conversation isn't live.");
+    if (reader.historyMode !== "paginated") throw new Error("This Codex history format does not support native turn revert.");
+    const check = async () => {
+      if (chat(b.chat) !== a || held.some(m => m.addr === a && m.hub === hub)) throw new Error("The chat changed or has queued messages. Try again once they are withdrawn or settled.");
+      const r = await hc(["get", a, "--json"]);
+      let t: any = null; try { t = JSON.parse(r.stdout); } catch {}
+      if (r.code || t?.state !== "live" || kindOf(t) !== "codex" || t.foreground?.pid !== pid ||
+          !["idle", "done"].includes(t.status?.state)) throw new Error("Stop the original agent and wait until it is idle.");
+    };
+    await check();
+    const machine = a.includes("/") ? a.split("/")[0] : null;
+    const f = await exec(hub, ["sh", "-c", FIND, "chat", "codex", String(pid)], machine);
+    if (f.code || f.stdout.trim() !== path) throw new Error("The active session changed. Select the latest prompt again.");
+    const log = await exec(hub, ["sh", "-c", LOG, "log", "page", path, "999999999999999", "200"], machine);
+    const parsed = records(log.stdout);
+    const latest = !log.code && parsed.head[3] === "paginated" && discardableTurn(parsed.records, session);
+    if (!latest || !latest.closed || latest.id !== b.message || latest.token !== b.token)
+      throw new Error("That is no longer the latest completed or interrupted turn.");
+    await check();
+    return { ok: true, terminal: true };
   }
   if (b?.type === "rewind" && typeof b.chat === "string" && typeof b.message === "string") {
     // the CLI's own rewind on that message, as the window's: Claude Code's /rewind lists the prompts newest last (Up

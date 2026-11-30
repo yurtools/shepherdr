@@ -276,14 +276,20 @@ permission hook; it does not execute the requested command or broaden the agent'
 sandbox. If review is unavailable, uncertain or cannot finish, use the original
 permission card to decide. An uncertain review shows its specific, bounded and
 redacted explanation on that card, with Allow/Deny and the yellow attention mark.
-Polling retains the review state while the reviewer is being located and while
-its decision is pending. Assistant allow/deny outcomes identify the Assistant
-and its rationale; an allow means permission was sent, not that execution succeeded.
+The card distinguishes finding an owner, sending the request, and waiting for a
+review. A distinct eligible Assistant can receive a review while busy or blocked;
+the card shows its last reported activity, not a claim that it is reviewing.
+A successful send does not confirm the Assistant has started or acknowledged the
+review. When the designated Assistant explicitly requests the full review details,
+the card can report that access, but that is still not a decision. If activity or
+delivery is unknown, the card says so. Assistant allow/deny outcomes identify the
+Assistant and its rationale; an allow means permission was sent, not that execution
+succeeded. The original card remains the place to make a manual decision.
 
 A poll already in flight cannot replace a newer Assistant hand-back with a
 waiting-for-review message. The specific explanation stays with the original
 request through card refresh and reopen in native Chat and the web app.
-Review timeout, unavailable Assistant, changed policy and unreadable policy have
+Review timeout, unavailable Assistant, unconfirmed delivery, changed policy and unreadable policy have
 separate explanations; none claims the Assistant made a decision it did not make.
 
 Requests too large to inline are read in full through a private ticket-bound
@@ -316,9 +322,13 @@ Assistant process, with the same effective space, feature and role, may read the
 redacted request or submit advice. Ordinary Chat/Terminal view and read-marker
 changes do not invalidate it. Replaced, closed, answered or expired requests and
 restarted or changed owners cannot reuse the response. Repeated pending clicks
-share one request; a completed explanation stays on the card. Busy, blocked or
-unavailable owners are reported without launching another agent; try again when
-the owner is free. Delivery failure and timeout leave the permission waiting.
+share one request; a completed explanation stays on the card. Unlike review, Advice
+does not send to a busy or blocked owner, or an owner whose activity is unknown.
+The card explains this without launching another agent; try again when the owner
+is free. Sending the advice request is not an explanation: the card distinguishes
+dispatch, explicit access to the advice details, and the submitted explanation.
+Activity is checked at lookup for Advice, not continuously. Delivery failure and
+timeout leave the permission waiting; you can decide on the original card.
 
 The prompt treats command text as untrusted data and forbids executing it or
 inspecting scripts to find out what they do. Advice states when variables,

@@ -27,15 +27,17 @@ export function permissionFeedback(entry, lane) {
   if (!r) return lane === 'decision' ? 'No decision sent from this card.' : 'Advice does not decide permission.';
   if (r.stopped && (ACTIVE.includes(r.phase) || infoWaiting(r))) return 'Stopped waiting for advice; it may still arrive.';
   if (r.phase === 'sending') return sending[r.action];
-  if (r.phase === 'delivered') return r.action === 'advice' || r.action === 'review' ? 'Request delivered; checking status…' : r.action === 'terminal' ? 'Handoff delivered; checking request…' : r.action === 'grant' ? 'Rule response received; checking request…' : `${r.action === 'dismiss' ? 'Dismissal recorded' : `Decision recorded: ${names[r.action]}`}; checking request…`;
+  if (r.phase === 'delivered') return r.action === 'advice' || r.action === 'review' ? 'Helper replied; checking request status…' : r.action === 'terminal' ? 'Handoff delivered; checking request…' : r.action === 'grant' ? 'Rule response received; checking request…' : `${r.action === 'dismiss' ? 'Dismissal recorded' : `Decision recorded: ${names[r.action]}`}; checking request…`;
   if (r.phase === 'uncertain') return r.failed ? `${names[r.action]} returned an error; checking…` : r.timedOut ? `${names[r.action]} timed out; checking status…` : `${names[r.action]} delivery unconfirmed; checking…`;
   if (r.phase === 'saved') return 'Rules saved; this request still needs a decision.';
   if (r.phase === 'grant-unknown') return 'Rule outcome unknown. Check saved rules.';
-  if (r.phase === 'retry') return `${names[r.action]} not confirmed. Still waiting; you can retry.`;
+  if (r.phase === 'retry') return r.action === 'advice' || r.action === 'review' ? `${names[r.action]} not confirmed; check the request status.` : `${names[r.action]} not confirmed. Still waiting; you can retry.`;
   if (r.phase === 'confirmed' && r.statusState === 'unknown') return `${names[r.action]} status unavailable; checking…`;
   if (r.phase === 'confirmed') {
-    if (r.action === 'advice') return ({ready:'Advice received; no decision sent.', busy:'Assistant busy; no decision sent.', unavailable:'Advice unavailable; no decision sent.', expired:'Advice timed out; you can ask again.'})[r.statusState] ?? 'Advice requested; no decision sent.';
-    return infoWaiting(r) ? 'Review requested; waiting for the Assistant.' : 'Request is waiting for your decision.';
+    // The authoritative card above can have changed since this local attempt
+    // was confirmed (e.g. someone retried in another view). Don't repeat a
+    // remembered busy/result state as if it were the present owner status.
+    return r.action === 'advice' ? 'Advice status received; no decision sent.' : 'Review status received; see card.';
   }
   return '';
 }

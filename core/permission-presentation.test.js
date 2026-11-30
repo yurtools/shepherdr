@@ -78,7 +78,7 @@ test('a successful transport is not a command result, nor enough to retry a stil
 
 test('information receipts without metadata do not say review/advice succeeded',()=>{
  const f=fixture(), a=f.j.begin(key,'advice',person);f.j.finish(a,'delivered');f.see();
- expect(permissionFeedback(f.entry(),'advice')).toBe('Request delivered; checking status…');
+ expect(permissionFeedback(f.entry(),'advice')).toBe('Helper replied; checking request status…');
  expect(permissionBlocked(f.entry(),'advice')).toBe(true);
  const pending={...person,advice:{state:'pending',text:'Waiting for advice',requestHash:hash}};
  f.see({state:'open',approval:pending});expect(f.entry().advice.statusState).toBe('pending');
@@ -133,6 +133,6 @@ test('even a newer unchanged observation fences an older conflicting result',()=
  expect(f.entry().advice.statusState).toBe('pending');
  expect(permissionBlocked(f.entry(),'advice')).toBe(true);
  f.advance(1);f.see({state:'open',approval:{...pending,advice:{...pending.advice,state:'busy'}}});
- expect(permissionFeedback(f.entry(),'advice')).toBe('Assistant busy; no decision sent.');
+ expect(permissionFeedback(f.entry(),'advice')).toBe('Advice status received; no decision sent.');
  expect(permissionBlocked(f.entry(),'advice')).toBe(false);
 });

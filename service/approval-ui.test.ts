@@ -89,6 +89,27 @@ test('Advice binds the original hash and keeps Allow Deny and Ask Assistant avai
  ask.approval=permissionStatus(req,metadata,{...advice,state:'ready',summary:'Copies the file.',detail:'The destination may already exist.'});
  const ready:any[]=cards.strips(ask);expect(ready.find((s:any)=>s.key==='status-detail').text).toContain(metadata.review_reason);
 });
+test('native cards visibly distinguish Advice not sent from review waiting on a busy owner',()=>{
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},base={version:1,request_hash:requestHash(req)};
+ const review={...base,state:'assistant',reviewer:'feature',reason:'review-pending',delivery:'sent',owner_availability:'busy'};
+ const advice={...base,state:'busy',delivery:'not-sent',owner_availability:'busy'};
+ const click=()=>{throw Error('fixture must never send')};
+ const cards=new AskCards({reply:click,startPermission:click},{});
+ const ask={id:'fixture.1',req,words:words(req),approval:permissionStatus(req,review,advice)};
+ const strips:any[]=cards.strips(ask);
+ expect(strips.find(s=>s.key==='status-detail').text).toContain('acknowledgment not confirmed');
+ expect(strips.find(s=>s.key==='status-detail').text).toContain('busy or blocked');
+ expect(strips.find(s=>s.key==='advice-summary').text).toContain('Advice was not sent');
+ expect(strips.find(s=>s.key==='information-note').text).toContain('return the decision to you');
+ const actions=strips.find(s=>s.key==='actions').ctls;
+ expect(actions.filter((c:any)=>['Allow once','Deny','Advice'].includes(c.label)).every((c:any)=>!c.disabled)).toBe(true);
+ expect(strips.find(s=>s.key==='review-action').ctls[0].disabled).toBe(true);
+ ask.approval=permissionStatus(req,{...review,state:'person',reason:'review-unavailable',delivery:'failed'},{...advice,state:'unavailable',delivery:'failed'});
+ const failed:any[]=cards.strips(ask);
+ expect(failed.find(s=>s.key==='status-detail').text).toContain('Review delivery failed');
+ expect(failed.find(s=>s.key==='advice-summary').text).toContain('Advice delivery failed');
+ expect(failed.find(s=>s.key==='review-action').ctls[0].disabled).toBe(false);
+});
 test('the approval manager holds and releases dialog keyboard ownership',()=>{
  const c:any=new Approvals(),cx:any={focus_handle:()=>({focus(){}}),spawn(){},timer:{every(){}}};c.init({},cx);expect(state.get('keyboard.holder').who).toContain('dialog:approvals:');c.close();expect(state.get('keyboard.holder').who).toBeNull();
 });

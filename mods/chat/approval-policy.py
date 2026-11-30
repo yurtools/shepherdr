@@ -104,8 +104,10 @@ def main(a):
   return A.review_ticket(a.request,req,ctx,True)
  if a.command=='decide':return A.decide(a.id,a.token,a.decision,a.reason)
  if a.command=='review-input':
-  _,ticket,req=A.review_input(a.id,a.token)
-  return {'request':req,'context':ticket['context'],'policy':A.settings(ticket['context']).get('policy')}
+  file,ticket,req=A.review_input(a.id,a.token)
+  result={'request':req,'context':ticket['context'],'policy':A.settings(ticket['context']).get('policy')}
+  A.note_review_progress(file,ticket,req,input_read=True)
+  return result
  if a.command in ('list','history'):
   if a.command=='history':return {'rows':A.history_rows(a.space)}
   rows=A.rules()

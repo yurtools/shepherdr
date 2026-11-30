@@ -24,6 +24,8 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   `git archive` of the tree, since `herdr_task` lives beside `bin/`.
 - Run full Python installer discovery after the web build finishes: it copies `web/dist`, and Vite replaces
   that directory during builds, so running both at once can break the copy.
+- For helper sync regression tests, `test/test_machine_sync.py` enforces the serialized stdin ceiling and executes
+  the actual `INSTALL` script in isolated scratch homes; build web first to include the real viewer fixture.
 - If sandbox-injected `.agents`/`.codex`/`.aws` entries break installer source copies, test a clean `git archive`
   of the tested commit without `node_modules`; do not copy injected entries or weaken home guards.
 - herdr-browser's library check: `test/test_herdr_browser_libs.py` fakes ldd and agent-browser; a real missing-library

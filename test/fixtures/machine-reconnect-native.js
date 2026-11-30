@@ -24,7 +24,7 @@ export default class Fixture extends View {
       const box = v_flex().child(div().h(28).px(8).text_size(12).text_color(t.foreground).child(name));
       if (status) box.child(connectionRow(t, machine.name, status, false, inert));
       return box;
-    })).child(v_flex().w(52).child(div().text_size(11).child("Rail"))
+    })).child(v_flex().w(28).child(div().text_size(11).child("Rail"))
       .child(connectionRow(t, "narrow", connectionStatus({ name: "narrow" }, "needs_login", false, false), true, inert)))
       .child(div().w(260).h(38).child(loginBar(t, "demo-machine", inert)));
   }

@@ -67,7 +67,8 @@ the link status: the supported manual login command is for links that need
 login, not a general network or core repair. A different core answering on a
 linked machine needs separate attention. Reconnect does not remove or replace
 the link, change trust, close spaces, or stop their terminals. On a narrow sidebar
-rail the action has a compact label (Login, Open or Check) and an accessible description.
+rail the action uses a compact symbol (↻ to check or reconnect, › to continue)
+and an accessible description; expand the rail for the full words.
 
 ## Features
 

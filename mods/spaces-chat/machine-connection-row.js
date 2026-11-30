@@ -4,7 +4,9 @@ import { closeOverlay, openOverlay, props, theme } from "herdr";
 import { RADIUS, TEXT } from "./ui.js";
 
 const buttonWords = { login: "Reconnect", continue: "Continue", refresh: "Refresh", wait: "Checking…" };
-const railWords = { login: "Login", continue: "Open", refresh: "Check", wait: "…" };
+// Linux's collapsed rail is only 44 px wide before its list padding. Use a
+// one-character control there; its full action and reason stay accessible.
+const railWords = { login: "↻", continue: "›", refresh: "↻", wait: "…" };
 
 // The machine entry's second line is separate from the draggable/folding
 // header. The action therefore cannot select a space or start a header drag.
@@ -16,7 +18,8 @@ export function connectionRow(t, name, status, collapsed, act) {
   if (!collapsed) detail.child(div().flex_1().min_w(0).text_size(TEXT.label).text_color(t.muted).child(label));
   if (action) {
     const words = buttonWords[action];
-    detail.child(Button.new(`machine-reconnect-${name}`).flex_none().h(24).px(collapsed ? 4 : 7).rounded(RADIUS.control)
+    detail.child(Button.new(`machine-reconnect-${name}`).flex_none().h(24).px(collapsed ? 0 : 7).rounded(RADIUS.control)
+      .when(collapsed, el => el.w(20).justify_center())
       .border_1().border_color(t.input).bg(t.raised).text_color(t.foreground).text_size(TEXT.label)
       .accessibility_label(`${words} ${name}. ${description}`).tab_stop(action !== "wait")
       .disabled(action === "wait").when(action !== "wait", el => el.cursor_pointer().hover(s => s.bg(t.hover))

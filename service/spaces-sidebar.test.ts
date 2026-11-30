@@ -157,7 +157,8 @@ describe("Machine status and reconnect in the left sidebar", () => {
   });
   test("narrow rail has a labelled action; pending and recovered rows update", () => {
     const s = make(); render(s, true);
-    expect(text(byId("machine-reconnect-remote-a"))).toEqual(["Login"]);
+    expect(text(byId("machine-reconnect-remote-a"))).toEqual(["↻"]);
+    expect(byId("machine-reconnect-remote-a").calls).toContainEqual(["w", [20]]);
     expect(byId("machine-reconnect-remote-a").calls).toContainEqual(["tab_stop", [true]]);
     s.links.busy.add(JSON.stringify([a.id, a.name])); render(s);
     expect(text(byId("machine-reconnect-remote-a"))).toEqual(["Checking…"]);

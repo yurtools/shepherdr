@@ -475,7 +475,7 @@ export default class Spaces extends View {
       // health couldn't be read. Offline: its status and action directly below.
       const head = h_flex().relative().id(`machine-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 2 : 8).gap(7).items_center()
         .rounded(RADIUS.card).text_size(TEXT.label).font_medium().text_color(offline ? t.dim : t.foreground)
-        .when(collapsed, el => el.tooltip(`${machineLook(m).name}${connection ? ` · ${connection.label}: ${connection.reason}` : ""}`))
+        .when(collapsed, el => el.accessibility_label(`${machineLook(m).name}${connection ? ` · ${connection.label}: ${connection.reason}` : ""}`))
         .cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => {
           if (offline) this.openOffline.has(m) ? this.openOffline.delete(m) : this.openOffline.add(m);

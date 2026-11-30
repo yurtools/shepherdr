@@ -126,13 +126,17 @@ describe("Machine status and reconnect in the left sidebar", () => {
     shared.clear(); sidebarPx = 260; liveSpaces = [space("s1", true), s3];
     machinesNow = [{ name: null, layout: "ready" }, { name: a.name, layout: "offline" }];
     const s: any = new Spaces(); s.init({}, cx);
-    s.links.machines = [a, b, healthy]; s.links.read = true;
+    // The same fixture can be replayed on the previous sidebar for the bug's
+    // before-check: it had only the machine list, not the controller.
+    if (s.links) { s.links.machines = [a, b, healthy]; s.links.read = true; }
+    else { s.machines = [a, b, healthy]; s.machinesRead = true; }
     return s;
   };
   const text = (node: any): string[] => typeof node === "string" ? [node] : (node?.kids ?? []).flatMap(text);
   const render = (s: any, narrow = false) => { built.length = 0; return s.grouped(theme, narrow); };
   test("machine rows expose exact actions and accessible labels without changing selection or folding", () => {
     const s = make(); render(s);
+    expect(text(byId("machine-remote-a"))).not.toContain("Offline");
     const login = byId("machine-reconnect-remote-a");
     expect(text(byId("machine-connection-remote-a"))).toEqual(["Needs login", "Reconnect", "The link needs SSH login again."]);
     expect(login.calls).toContainEqual(["accessibility_label", ["Reconnect remote-a. remote-a: Needs login. The link needs SSH login again."]]);
@@ -152,7 +156,7 @@ describe("Machine status and reconnect in the left sidebar", () => {
   });
   test("narrow rail has a labelled action; pending and recovered rows update", () => {
     const s = make(); render(s, true);
-    expect(text(byId("machine-reconnect-remote-a"))).toEqual(["↻"]);
+    expect(text(byId("machine-reconnect-remote-a"))).toEqual(["Login"]);
     expect(byId("machine-reconnect-remote-a").calls).toContainEqual(["tab_stop", [true]]);
     s.links.busy.add(JSON.stringify([a.id, a.name])); render(s);
     expect(text(byId("machine-reconnect-remote-a"))).toEqual(["Checking…"]);

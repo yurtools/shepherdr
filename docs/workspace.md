@@ -32,7 +32,7 @@ the link status: the supported manual login command is for links that need
 login, not a general network or core repair. A different core answering on a
 linked machine needs separate attention. Reconnect does not remove or replace
 the link, change trust, close spaces, or stop their terminals. On a narrow sidebar
-rail the action has a compact symbol and a descriptive tooltip and accessible label.
+rail the action has a compact label (Login, Open or Check) and an accessible description.
 
 Feature status includes its live workers, so a waiting Feature Assistant with a
 working worker shows **Working · 1 worker**, rather than Paused. Worker Chat selects

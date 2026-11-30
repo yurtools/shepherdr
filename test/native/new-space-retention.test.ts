@@ -86,7 +86,7 @@ const { default: Sidebar } = await import('../../mods/spaces-chat/main.js');
 const { Model } = await import('../../service/model.ts');
 const cx: any = { timer: { every() {}, after() {} }, spawn() {}, notify() {} };
 const grouped = (sidebar: any) => sidebar.grouped(theme, false).map((row: any) => row.calls.find(([name]: any) => name === 'id')?.[1][0]);
-const newSidebar = () => { const s: any = new Sidebar(); s.init({}, cx); s.machines = [{ name: remote, state: connected ? 'connected' : 'unreachable' }]; s.machinesRead = true; return s; };
+const newSidebar = () => { const s: any = new Sidebar(); s.init({}, cx); s.links.machines = [{ name: remote, state: connected ? 'connected' : 'unreachable' }]; s.links.read = true; return s; };
 const closeCalls = () => calls.filter(c => c[0] === 'tab.close');
 const existingLocal = () => structuredClone(document(null));
 
@@ -125,7 +125,8 @@ test('missing remote Assistant template must not delete the newly created space 
   connected = false;
   await refresh([]);
   expect(snapshot.spaces.spaces.map((s: any) => s.id)).toEqual(['sp1']);
-  expect(grouped(newSidebar())).toEqual(['machine-local', 'space-sp1', 'machine-linked']);
+  expect(grouped(newSidebar())).toEqual(['machine-local', 'space-sp1', 'machine-linked', 'machine-connection-linked']);
+  expect(document(remote).spaces.find(s => s.id === local(id))?.tabs.map(t => t.id)).toEqual(['tab2']);
   connected = true;
   await refresh([remote]); await refresh([remote]);
   expect(snapshot.spaces.spaces.map((s: any) => s.id)).toEqual(['sp1', 'linked/sp1', id]);

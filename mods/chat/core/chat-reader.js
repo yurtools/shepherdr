@@ -7,6 +7,7 @@
 import { FIND, LOG, Conversation, records, resultText } from "./chat-log.js";
 import { BgJobs } from "./bg-jobs.js";
 import { FIND_LIMITS } from "./chat-find.js";
+import { foregroundKind } from "./remote-session.js";
 
 export const PAGE = 200;
 export const KEEP = 2000;
@@ -55,7 +56,7 @@ export class ChatReader {
   // Finds the log of the agent this terminal runs now (t: its herdr-core record). -> true when it changed.
   async locate(t) {
     if (this.pinned) return false;
-    const kind = kindOf(t);
+    const kind = this.machine ? foregroundKind(t) : kindOf(t);
     const pid = t?.foreground?.pid;
     if (!kind || !pid) { const was = this.state; if (was !== "none") { this.reset(); this.state = "none"; } return was !== "none"; }
     const same = this.path && this.kind === kind && this.pid === pid;

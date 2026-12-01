@@ -73,12 +73,13 @@ def kids(pid):
     return out
 
 
-def session_of(pid):
+def session_of(pid, strict=False, kind=None):
     """(session id, log path) of the agent process pid (or a child), as mods/chat/log.js finds it:
     Claude Code names its session in ~/.claude/sessions/<pid>.json; Codex holds its rollout open."""
+    candidates = set()
     for p in [str(pid)] + kids(pid):
         j = os.path.join(HOME, ".claude", "sessions", p + ".json")
-        if os.path.isfile(j):
+        if kind != "codex" and os.path.isfile(j):
             try:
                 with open(j) as f:
                     sid = json.load(f).get("sessionId")
@@ -91,8 +92,12 @@ def session_of(pid):
                     f = os.path.join(base, d, sid + ".jsonl")
                     if os.path.isfile(f):
                         log = f
-                        break
-                return sid, log
+                        if strict:
+                            candidates.add((sid, f))
+                        else:
+                            break
+                if not strict:
+                    return sid, log
         files = []
         fd = f"/proc/{p}/fd"
         if os.path.isdir(fd):
@@ -113,7 +118,7 @@ def session_of(pid):
                     pass
         elif shutil.which("lsof"):
             files = [l[1:] for l in run(["lsof", "-p", p, "-Fn"]).stdout.split("\n") if l.startswith("n")]
-        for f in files:
+        for f in files if kind != "claude" else []:
             m = re.search(r"/rollout-.*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jsonl$", f)
             if m:
                 try:
@@ -126,8 +131,11 @@ def session_of(pid):
                         continue
                 except (OSError,ValueError):
                     continue
-                return m.group(1), f
-    return None, None
+                if strict:
+                    candidates.add((m.group(1), f))
+                else:
+                    return m.group(1), f
+    return next(iter(candidates)) if len(candidates) == 1 else (None, None)
 
 
 def refresh_sessions(s, task, live):

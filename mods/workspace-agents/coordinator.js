@@ -18,6 +18,7 @@ import { chatPane, chatLabel, featureViews } from "./core/spaces.js";
 import { logSpace } from "./spacelog.js";
 import { toast, plainError } from "./ui.js";
 import { startRole, withRoleView } from './role-launch.js';
+import { remoteTerminal, reopenRemote, foregroundKind } from './core/remote-session.js';
 
 // "vm/tb12" -> ["vm", "tb12"]; this machine's ids have no prefix.
 const split = (id) => (id?.includes("/") ? [id.split("/")[0], id.split("/").slice(1).join("/")] : ["", id]);
@@ -173,8 +174,10 @@ const machineReady = (name) => machines().find((m) => (m.name ?? null) === (name
 function runningAssistant(space, ps = panes()) {
   const id = String(space.id).split("/").pop(), machine = space.machine ?? "";
   const shown = (k) => ps.some((p) => p.terminal === k.address || (p.mod === "chat" && p.pane === chatPane(k)));
-  return terminals().find((k) => isCoordinator(k) && split(k.address)[0] === machine && !shown(k)
-    && [k.labels?.["herdr.coordinator.space"], k.labels?.["herdr.space"]].includes(id)) ?? null;
+  const owners=terminals().filter((k) => isCoordinator(k) && split(k.address)[0] === machine && !shown(k)
+    && [k.labels?.["herdr.coordinator.space"], k.labels?.["herdr.space"]].includes(id));
+  if(machine&&owners.length>1)throw new Error("More than one remote Assistant claims this space. Reopen the correct conversation deliberately.");
+  return owners[0]??null;
 }
 
 // Opens a space's coordinator tab in Terminal, first in the space, starting or adopting
@@ -184,7 +187,10 @@ function runningAssistant(space, ps = panes()) {
 export async function openCoordinator(space, show = true, settings = null) {
   const present = coordinatorTab(space);
   if (present) {
-    if (show) { run('space.select', { id: space.id }); run('tab.select', { id: present.id }); }
+    if (show) {
+      if(space.machine){const owner=coordinatorIn(present.id);if(owner)try{const before=await remoteTerminal(hc,owner.address);if(!foregroundKind(before.t))await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},owner.address,before.stamp);}catch(e){toast({title:"Remote Assistant is not ready",body:plainError(e),level:"error"});}}
+      run('space.select', { id: space.id }); run('tab.select', { id: present.id });
+    }
     return present.id;
   }
   if (space.machine && !machineReady(space.machine)) {
@@ -194,7 +200,7 @@ export async function openCoordinator(space, show = true, settings = null) {
   }
   // Keep one slot through delayed terminals()/panes() snapshots and overlapping opens.
   const opening = shared('coordinator.opening') ?? {};
-  const slot = opening[space.id] ?? `coord-${space.id}-${Math.random().toString(36).slice(2, 10)}`;
+  let slot = opening[space.id] ?? `coord-${space.id}-${Math.random().toString(36).slice(2, 10)}`;
   setShared('coordinator.opening', { ...opening, [space.id]: slot });
   try {
     await loadProjectRoots();
@@ -202,6 +208,8 @@ export async function openCoordinator(space, show = true, settings = null) {
     // Unless the New space dialog chose, the coordinator runs what Shepherdr settings say for the space.
     if (!settings) settings = shepherdrFor(await readShepherdr(), space.id).coordinator;
     const running = runningAssistant(space);
+    if(space.machine&&running?.labels?.["herdr.chat.slot"]){slot=running.labels["herdr.chat.slot"];setShared("coordinator.opening",{...(shared("coordinator.opening")??{}),[space.id]:slot});}
+    if(space.machine&&running){const before=await remoteTerminal(hc,running.address);if(!foregroundKind(before.t)){if(!show)throw new Error("Reopen the remote Assistant deliberately to resume its saved conversation.");await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},running.address,before.stamp);}}
     const terminal = running?.address ?? await startRole({ role: 'coordinator', template: 'assistant', space, folder, slot, settings });
     return await withRoleView(async () => {
       const was = focused();

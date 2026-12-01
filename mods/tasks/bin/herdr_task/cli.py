@@ -484,6 +484,10 @@ def main():
     c = cmd("sandbox", cmd_sandbox, "whether Codex's sandbox (bwrap) can start on this machine, and the fix for it when it can't "
             "(asked once and kept; --check asks again)", id=False)
     c.add_argument("--check", action="store_true", help="ask again now")
+    from .revive import cmd_remote_session
+    c = sub.add_parser("_remote-session")
+    c.add_argument("request")
+    c.set_defaults(fn=cmd_remote_session, json=True)
     c = sub.add_parser("_track")
     c.add_argument("id")
     c.add_argument("address")

@@ -37,6 +37,7 @@ mock.module('herdr',()=>fakeHerdr({
    calls.push(['approval',m,args.slice(3)]);
    return okay({argv:JSON.parse(args[args.indexOf('--argv')+1])});
   }
+  if(bin==='hc'&&args[0]==='ls')return okay({terminals:[]});
   if(bin==='git')return okay('/manager');
   if(bin==='herdr-app'){
    calls.push(['app',args]);
@@ -44,7 +45,12 @@ mock.module('herdr',()=>fakeHerdr({
   }
   return okay();
  },
- hc:async (args:string[])=>{if(args[0]==='run'){runs.push(args);return okay({address:'t1',first_message:{sent:true}});}return okay({terminals:[]});}
+ hc:async (args:string[])=>{
+  if(args[0]==='machine')return okay({machines:links.filter(x=>x.name).map(x=>({name:x.name,id:`core-${x.name}`,state:x.layout==='ready'?'connected':'offline'}))});
+  if(args[0]==='run'){runs.push(args);return okay({address:'t1',first_message:{sent:true}});}
+  if(args[0]==='get'&&runs.length){const call=runs.at(-1);const labels=Object.fromEntries(call.flatMap((a:string,i:number)=>a==='--label'?[call[i+1].split('=')]:[]));const cwd=call[call.indexOf('--cwd')+1];return okay({address:args[1],state:'live',pid:101,created_ms:1,cwd,foreground:{name:'codex',pid:102,cwd},status:{app:'codex',state:'idle'},labels});}
+  return okay({terminals:[]});
+ }
 }));
 const {default:Settings}=await import('../../mods/shepherdr-settings/main.js');
 const S=await import('../../mods/shepherdr-settings/settings.js');
@@ -228,4 +234,16 @@ test('a reply from an earlier scope and delayed save cannot change the newly sel
  await delayed[0](cx);
  expect(cfg.spaces[other.id].coordinator).toEqual({agent:'claude',model:'opus'});
  expect(cfg.spaces[manager.id].coordinator).toEqual(missing);
+});
+
+test('a verified remote role receipt is reused, but an old or replaced-core receipt cannot authorize another launch',async()=>{
+  const spec=request(primary);
+  expect(await R.startRole(spec)).toBe('remote-a/t1');
+  expect(await R.startRole(spec)).toBe('remote-a/t1');
+  expect(runs).toHaveLength(1);
+  const receipts=state.get('workspace.role.starts');
+  const key=Object.keys(receipts)[0];
+  receipts[key].core='old-core';
+  await expect(R.startRole(spec)).rejects.toThrow('not verified');
+  expect(runs).toHaveLength(1);
 });

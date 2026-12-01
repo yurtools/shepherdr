@@ -8,6 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { sendBody, steerNow, messageBody, refusal, reactionLine, mentionedIn, taskTag } from "../core/send.js";
 import { kindOf } from "../core/chat-reader.js";
+import { remoteChatIo, remoteConnection, remoteTerminal, reopenRemote, expectedStamp, foregroundKind, sameSession, REMOTE_UNREADY } from "../core/remote-session.js";
 import { discardableTurn, FIND, LOG, records } from "../core/chat-log.js";
 import { WORDS } from "../core/chat-view.js";
 import { settle } from "../core/pending.js";
@@ -49,7 +50,8 @@ async function sendNow(hub: Hub, b: any, compat: Compat, again = false) {
   if (!text && !(Array.isArray(b.attachments) && b.attachments.length)) throw new Error("nothing to send");
   const t = hub.terminals.get(a);
   if (!t || t.state !== "live") throw new Error("That agent isn't running.");
-  const io = { hc: asPerson(hub), sleep: (ms: number) => Bun.sleep(ms), status: () => (hub.terminals.get(a) as any)?.status?.state ?? null };
+  const io = chatIo(hub,a,t,compat.reader?.(a));
+  if(io.verify)await io.verify();
   // files sent with it: their paths after the words, as the window's chat sends them (copied first to another machine)
   const sent: string[] = Array.isArray(b.attachments) ? b.attachments : [];
   // never some of them quietly
@@ -71,7 +73,7 @@ async function sendNow(hub: Hub, b: any, compat: Compat, again = false) {
     const cid = typeof b.cid === "string" ? b.cid.slice(0, 80) : undefined;
     // once it goes: the chat knows it again by its words (its id and files), so the page sees it went in
     const note = () => { if (cid) compat.noteSend?.(a, { cid, text, files: sent, at: Date.now() }); };
-    held.push({ addr: a, kind: kindOf(t) ?? "", body, hub, cid, note });
+    held.push({ addr: a, kind: kindOf(t) ?? "", body, hub, cid, note, io });
     drain();
     return { ok: true, waiting: true, waitsFor: "turn" };
   }
@@ -86,7 +88,7 @@ async function sendNow(hub: Hub, b: any, compat: Compat, again = false) {
 }
 
 // Messages held until their agent is free, sent in order, each once.
-const held: { addr: string; kind: string; body: string; hub: Hub; cid?: string; now?: boolean; note?: () => void }[] = [];
+const held: { addr: string; kind: string; body: string; hub: Hub; cid?: string; now?: boolean; note?: () => void; io: ReturnType<typeof chatIo> }[] = [];
 let draining: ReturnType<typeof setInterval> | null = null, busy = false;
 function drain() {
   draining ??= setInterval(async () => {
@@ -97,6 +99,7 @@ function drain() {
       for (const m of [...held]) {
         const st = (m.hub.terminals.get(m.addr) as any)?.status?.state;
         const alive = m.hub.terminals.get(m.addr)?.state === "live";
+        if(m.io.verify)try{await m.io.verify();}catch{held.splice(held.indexOf(m),1);if(m.cid)noteFailed(m.addr,m.cid,REMOTE_UNREADY);continue;}
         if (alive && !m.now && (st === "working" || st === "blocked")) continue;
         const i = held.indexOf(m);
         if (i < 0) continue;
@@ -104,7 +107,7 @@ function drain() {
         // one that can't go now is told to its page (Chat.failed: Not sent, with Retry), never dropped quietly
         if (alive) m.note?.();
         const r: any = alive
-          ? await sendBody({ hc: asPerson(m.hub), sleep: (ms: number) => Bun.sleep(ms), status: () => (m.hub.terminals.get(m.addr) as any)?.status?.state ?? null }, m.addr, m.kind, m.body).catch((e: Error) => ({ code: 1, stderr: e.message }))
+          ? await sendBody(m.io, m.addr, m.kind, m.body).catch((e: Error) => ({ code: 1, stderr: e.message }))
           : { code: 1, stderr: "That agent isn't running." };
         if (r.code !== 0 && m.cid) noteFailed(m.addr, m.cid, refusal(r).message, !!r.stuck);
       }
@@ -113,22 +116,6 @@ function drain() {
     }
     if (!held.length && draining) { clearInterval(draining); draining = null; }
   }, 1000);
-}
-
-// An Assistant's first message for a space whose machine is offline (the window's chat does the same): kept here and
-// sent again, so the Assistant starts there once the machine is back. One per space, the latest words; a day at most.
-const starts = new Map<string, { b: any; hub: Hub; compat: Compat; at: number }>();
-let startTimer: ReturnType<typeof setInterval> | null = null;
-function startWhenBack() {
-  startTimer ??= setInterval(async () => {
-    const up = new Set((await addedMachines()).filter((m: any) => m.state === "connected").map((m: any) => m.name));
-    for (const [space, w] of [...starts]) {
-      const machine = space.split("/")[0];
-      if (Date.now() - w.at > 86_400_000) starts.delete(space);
-      else if (up.has(machine)) { starts.delete(space); await act(w.hub, w.b, w.compat).catch(() => null); }
-    }
-    if (!starts.size && startTimer) { clearInterval(startTimer); startTimer = null; }
-  }, 15_000);
 }
 
 // An Assistant whose CLI showed a screen of its own (trust this folder) before hc could hand it its first message: the
@@ -140,7 +127,7 @@ function firstWhenIdle(hub: Hub, addr: string, text: string) {
     if (!t || t.state !== "live" || (t.turn ?? 0) > 0 || Date.now() > until) return clearInterval(timer);
     if (t.status?.state !== "idle") return;
     clearInterval(timer);
-    await hub.send(addr, text);
+    if(!addr.includes("/"))await hub.send(addr, text);
   }, 2000);
 }
 
@@ -168,6 +155,30 @@ export async function findMachines(go: boolean) {
 
 // hc for core/send.js, its sends as the person's (Hub.send: no <hc from=…> tag on another machine)
 const asPerson = (hub: Hub) => (args: string[]) => args[0] === "send" ? hub.send(args[1], args[2]) : hc(args);
+function chatIo(hub:Hub,a:string,t:any,reader?:any){
+  const base={hc:asPerson(hub),send:(addr:string,text:string,condition:"idle"|"working")=>hub.send(addr,text,condition),sleep:(ms:number)=>Bun.sleep(ms),status:()=>hub.terminals.get(a)?.status?.state??null};
+  if(!a.includes('/'))return remoteChatIo(base,a,kindOf(t));
+  // Use the same live service connection for the link/terminal check and send.
+  // The rest of the service may reconnect; an in-flight message may not.
+  const epoch=hub.connectionEpoch;
+  const checked=async(args:string[])=>{
+    if(!hub.connected||epoch!==hub.connectionEpoch)return {code:1,stdout:'',stderr:REMOTE_UNREADY};
+    try{
+      const result=args[0]==='machine'?await hub.call('machine.list'):args[0]==='get'?await hub.call('terminal.get',{terminal:args[1]}):null;
+      if(epoch!==hub.connectionEpoch)return {code:1,stdout:'',stderr:REMOTE_UNREADY};
+      return result?{code:0,stdout:JSON.stringify(result),stderr:''}:base.hc(args);
+    }catch{return {code:1,stdout:'',stderr:REMOTE_UNREADY};}
+  };
+  const expectedPid=reader?.pid,expectedPath=reader?.path,kind=reader?.kind??kindOf(t);
+  const checkSession=async (current:any)=>{
+    if(expectedPid&&current.foreground?.pid!==expectedPid)return false;
+    if(!expectedPath||!kind||!sessionOf(kind,expectedPath))return true;
+    const found=await exec(hub,['sh','-c',FIND,'chat',kind,String(current.foreground.pid)],a.split('/')[0]);
+    return found.code===0&&sameSession(kind,expectedPath,found.stdout.trim().split('\n').pop());
+  };
+  const io=remoteChatIo({...base,hc:checked,checkSession,send:(addr:string,text:string,condition:"idle"|"working")=>epoch===hub.connectionEpoch?hub.send(addr,text,condition):Promise.resolve({code:1,stdout:'',stderr:REMOTE_UNREADY})},a,kind,expectedStamp(t));
+  return io;
+}
 
 /** The machines added (hc machine ls), as Add machine marks them: not the temporary ones. */
 async function addedMachines() {
@@ -241,7 +252,8 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     const a = chat(b.chat);
     const item = (compat.reader?.(a)?.conv?.items ?? []).find((x: any) => x.kind === "ask" && x.id === b.question.slice(3));
     if (!item?.questions?.length || item.closed) throw new Error("That question was answered already.");
-    const why = await answerCodex(hc, a, item.questions, b);
+    const io=chatIo(hub,a,hub.terminals.get(a),compat.reader?.(a));
+    const why = await answerCodex(io.hc, a, item.questions, b);
     if (why) throw new Error(why);
     return { ok: true };
   }
@@ -264,7 +276,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (!item?.text) throw new Error("That message isn't in the chat any more.");
     const mine = (r.conv.reactions.get(b.message) ?? []).some((x: any) => x.by === "you" && x.emoji === b.emoji);
     if ((hub.terminals.get(a) as any)?.status?.state === "blocked") throw new Error("It's asking you something: answer that first.");
-    const res = await hub.send(a, reactionLine(b.emoji, item.text, !mine));
+    const res = await chatIo(hub,a,hub.terminals.get(a),r).hc(["send",a,reactionLine(b.emoji,item.text,!mine)]);
     if (res.code !== 0) throw new Error(refusal(res).message);
     return { ok: true };
   }
@@ -588,8 +600,9 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (t?.status?.state === "working") throw new Error("The agent is working: stop it first, then rewind.");
     const users = (r?.conv?.items ?? []).filter((x: any) => x.kind === "user" && !x.from && !/^\//.test(x.text ?? ""));
     const i = users.findIndex((u: any) => u.id === b.message), back = i < 0 ? 1 : users.length - i;
-    if ((kindOf(t) ?? "claude") === "claude") { await hub.send(a, "/rewind"); await Bun.sleep(700); await hc(["keys", a, ...Array(back).fill("up")]); }
-    else { await hc(["keys", a, "esc", "esc"]); await Bun.sleep(500); if (back > 1) await hc(["keys", a, ...Array(back - 1).fill("left")]); }
+    const io=chatIo(hub,a,t,r);if(io.verify)await io.verify();
+    if ((kindOf(t) ?? "claude") === "claude") { const sent=await io.hc(["send",a,"/rewind"]);if(sent.code)throw new Error(refusal(sent).message);await Bun.sleep(700); await io.hc(["keys", a, ...Array(back).fill("up")]); }
+    else { await io.hc(["keys", a, "esc", "esc"]); await Bun.sleep(500); if (back > 1) await io.hc(["keys", a, ...Array(back - 1).fill("left")]); }
     return { ok: true, terminal: true };
   }
   if (b?.type === "earlier" && typeof b.chat === "string") {
@@ -627,11 +640,11 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     const files = Array.isArray(b.attachments) && !sp.machine ? b.attachments.filter((p: unknown) => typeof p === "string" && p.startsWith(attachDir() + "/") && !p.includes("/../")) : [];
     const task = [text, ...files].join("\n\n");
     // its machine offline: it waits (the web shows it waiting to be reached) and starts once the machine is back
-    if (sp.machine && !(await addedMachines()).some((m: any) => m.name === sp.machine && m.state === "connected")) {
-      const was = starts.get(space)?.b.text;
-      starts.set(space, { b: { ...b, text: was ? `${was}\n\n${text}` : text }, hub, compat, at: Date.now() });
-      startWhenBack();
-      return { ok: true, waiting: true };
+    if(sp.machine){
+      await remoteConnection(hc,`${sp.machine}/t0`);
+      const listed=await exec(hub,['hc','ls','--all','--json','--label',`herdr.coordinator.space=${bare}`,'--label','herdr.role=coordinator'],sp.machine);
+      let rows;try{rows=JSON.parse(listed.stdout).terminals;}catch{}
+      if(listed.code||!Array.isArray(rows)||rows.length)throw new Error(REMOTE_UNREADY);
     }
     const labels = slot
       ? ["--label", `herdr.chat=${SP.chatLabel(rec.pane)}`, "--label", `herdr.chat.slot=${slot}`, "--label", `herdr.chat.origin=slot:${slot}`, "--label", "herdr.role=coordinator",
@@ -646,13 +659,19 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     // what the person asked, for its chat to show apart from the template (the window's data/chat-first)
     const first = join(appHome(), "data", "chat-first");
     const addr = sp.machine && !String(out.address).includes("/") ? `${sp.machine}/${out.address}` : String(out.address);
-    if (out.first_message?.sent === false && tpl.words) firstWhenIdle(hub, addr, `${tpl.words}\n\n${task}`);
+    if (out.first_message?.sent === false && tpl.words) {if(sp.machine)throw new Error("The remote Assistant started but did not take the message. Your text is retained; reopen and retry deliberately.");firstWhenIdle(hub, addr, `${tpl.words}\n\n${task}`);}
     try { mkdirSync(first, { recursive: true }); writeFileSync(writable(join(first, `${String(slot ?? addr).replace(/[^\w.-]/g, "_")}.txt`)), text); } catch {}
     return { ok: true, started: true };
+  }
+  if(b?.type==="remote-reopen"&&typeof b.chat==="string"){
+    const a=chat(b.chat);if(!a.includes("/"))throw new Error(REMOTE_UNREADY);
+    await reopenRemote({hc,exec:(machine:string,args:string[])=>exec(hub,args,machine,35)},a);
+    return {ok:true};
   }
   if (b?.type === "send" && typeof b.chat === "string") {
     // what it replies to (2.1 names the message by id) and the tasks it mentions, as the window's chat sends them
     const a = chat(b.chat), r = compat.reader?.(a);
+    if(a.includes("/") && b.remoteHistory && r?.historyKey!==b.remoteHistory)throw new Error(REMOTE_UNREADY);
     const quoted = typeof b.reply === "string" ? r?.conv?.items?.find((x: any) => x.id === b.reply)?.text ?? null : null;
     const tags = mentionedIn(String(b.text ?? ""), compat.tasksFor(b.chat)).map((x: any) => taskTag(x, x.ref ?? `#${x.id}`)).join("");
     b = { ...b, addr: a, quote: quoted, tags };
@@ -705,7 +724,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       // Send now on a message in Claude Code's own queue (#662): its Ctrl+Enter, only while its screen offers it
       const a = addr(b.addr), t = hub.terminals.get(a);
       if (!t || t.state !== "live") throw new Error("That agent isn't running.");
-      const io = { hc: asPerson(hub), sleep: (ms: number) => Bun.sleep(ms), status: () => (hub.terminals.get(a) as any)?.status?.state ?? null };
+      const io=chatIo(hub,a,t,compat.reader?.(a));
       if (!(await steerNow(io, a))) throw new Error(WORDS.notNow);
       return { ok: true };
     }

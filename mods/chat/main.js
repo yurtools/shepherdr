@@ -54,7 +54,8 @@ import { WORDS, clock, bgGroups, subagentsOf, subagentWord, senderName, briefLab
 // Sending the person's words, as the web app does (core/send.js).
 import { refusal, taskTag, messageBody, replyInstead, steerNow, reactionLine, mentionedIn, sendTyped, SETTLE } from "./core/send.js";
 // hc whose send goes as the person, with no caller: never "Another agent" on another machine (SHEP-3, core/person.js).
-import { asPerson } from "./core/person.js";
+import { asPerson, sendAsPerson } from "./core/person.js";
+import { foregroundKind, remoteChatIo, reopenRemote, terminalStamp, sameSession, REMOTE_UNREADY } from "./core/remote-session.js";
 import { AskCards, linkCtl } from "./cards.js";
 import * as strips from "./strips.js";
 import { columnEdges, innerOf as permissionInner, permissionLayout, permissionHeight, permissionHit, COLUMN_PAD } from "./permission-layout.js";
@@ -728,6 +729,7 @@ export default class Chat extends View {
     if (this.host) return this.host.close(cx);
     this.clearHistory(true);
     const cleanup = this.clearLinkedMarkdown(true, cx);
+    if(this.machine)await this.saveDraft().catch(()=>{});
     this.box.release();
     this.findBox.release();
     this.scroll.release();
@@ -750,6 +752,10 @@ export default class Chat extends View {
     this.files = Array.isArray(d.files) ? d.files : [];
     this.quote = d.quote ?? null;
     this.queue = Array.isArray(d.queue) ? d.queue : [];
+    if(this.machine){
+      if(Array.isArray(d.remoteFailed))this.pending.push(...d.remoteFailed.map(p=>({...p,failed:p.failed??REMOTE_UNREADY})));
+      for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});
+    }
     cx.notify();
   }
 
@@ -759,9 +765,9 @@ export default class Chat extends View {
   }
 
   async saveDraft() {
-    const d = { text: this.box.value(), files: this.files, quote: this.quote, queue: this.queue };
+    const d = { text: this.box.value(), files: this.files, quote: this.quote, queue: this.queue, ...(this.machine?{remoteFailed:this.pending.filter(p=>!p.delivered&&p.msg)}:{}) };
     this.markTyping(!!(d.text.trim() || d.files.length || d.quote));
-    const empty = !d.text.trim() && !d.files.length && !d.quote && !d.queue.length;
+    const empty = !d.text.trim() && !d.files.length && !d.quote && !d.queue.length && !d.remoteFailed?.length;
     try {
       if (empty) { if (await fs.exists(this.draftFile)) await fs.unlink(this.draftFile); return; }
       await fs.mkdir(`${appHome()}/data/chat-drafts`, { recursive: true });
@@ -1247,12 +1253,14 @@ export default class Chat extends View {
     if (!d) return;
     const qs = ask.item.questions, map = d.updatedInput?.answers;
     cx.spawn(async (cx) => {
-      const screen = (await hc(["read", this.addr]).catch(() => null))?.stdout ?? "";
+      const address=this.addr,io=this.sendIo(cx);
+      const screen = (await io.hc(["read", address]).catch(() => null))?.stdout ?? "";
       if (!codexOnScreen(screen, qs)) { toast({ title: "Codex", body: "Its screen shows something else now: answer it in the terminal.", level: "alert" }); return; }
       const steps = map ? codexSteps(qs, qs.map((q) => map[q.text] ?? "")) : [{ keys: ["esc"] }];
+      if(this.machine&&steps?.some(st=>st.paste!==undefined)){toast({title:"Answer in Terminal",body:"Free text cannot be safely pasted into a blocked remote agent. Your answer is kept."});return;}
       for (const st of steps ?? []) {
-        if (st.paste !== undefined) await hc(["send", "--force", this.addr, st.paste]).catch(() => null);
-        else await hc(["keys", this.addr, ...st.keys]).catch(() => null);
+        if (st.paste !== undefined) await hc(["send", "--force", address, st.paste]).catch(() => null);
+        else {const r=await io.hc(["keys", address, ...st.keys]).catch(() => null);if(this.machine&&r?.code!==0)return;}
         await cx.sleep(150);
       }
       cx.notify();
@@ -1283,7 +1291,7 @@ export default class Chat extends View {
   // Did the agent at `addr` stop because the session it resumed is gone ("No conversation
   // found")? Then a new one starts by itself. Looked at once per agent.
   async checkLost(addr, cx, t = null) {
-    if (this.companion) return false; // recovery belongs to the original view
+    if (this.companion || addr.includes("/")) return false; // remote recovery is explicit and exact
     if (this.lostTried.has(addr)) return false;
     this.lostTried.add(addr);
     if (!t) { try { t = JSON.parse((await hc(["get", addr, "--json"])).stdout || "null"); } catch {} }
@@ -1365,7 +1373,12 @@ export default class Chat extends View {
     // the original launch prompt in argv (and foreground.argv), not an error diagnostic.
     const failed = r.code !== 0 || Boolean(t?.error);
     const gone = failed && /not_found|no terminal|not found/i.test(`${t && !t.error ? "" : r.stdout}\n${r.stderr}`);
-    if (!gone && (failed || !t)) return;
+    if (!gone && (failed || !t)) { if(this.machine){this.remoteUnavailable=true;this.set("unsupported",cx);for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});this.saveSoon(cx);} return; }
+    if(this.machine && !this.thread && foregroundKind(t) && this.t?.address===address && (this.t.created_ms!==t.created_ms||this.t.pid!==t.pid||this.t.labels?.["herdr.role"]!==t.labels?.["herdr.role"]||this.t.labels?.["herdr.coordinator.space"]!==t.labels?.["herdr.coordinator.space"])) {this.remoteUnavailable=true;this.set("unsupported",cx);return;}
+    if(this.machine && !this.thread && !foregroundKind(t)){
+      this.remoteUnavailable=true;this.set("unsupported",cx);for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});this.saveSoon(cx);return;
+    }
+    if(this.machine && foregroundKind(t) && this.remoteUnavailable)return; // an explicit reopen clears the refusal
     if(this.role==='feature'&&!this.thread&&!this.companion){
       const record=this.currentFeature();
       if(gone||!runningFeatureAssistant({...t,address},record)){
@@ -1417,7 +1430,7 @@ export default class Chat extends View {
     const pane = this.lastPane ?? (this.slot && this.slotRec()?.pane) ?? null;
     if (!this.thread && !this.inner && !this.companion && !this.swapping && !t.labels?.["herdr.chat"] && pane && !panes().some((p) => p.terminal === this.addr)
       && panes().some((p) => p.pane === pane && p.mod === "chat")) await hc(["label", this.addr, `herdr.chat=${chatLabel(pane)}`]);
-    const kind = KINDS[t.status?.app] ?? KINDS[t.foreground?.name];
+    const kind = this.machine ? foregroundKind(t) : KINDS[t.status?.app] ?? KINDS[t.foreground?.name];
     // Back at its shell because the session it resumed is gone: a new agent starts there.
     if (!kind) { if (!(await this.checkLost(this.addr, cx, t))) this.set("unsupported", cx); return; }
     this.t = t;
@@ -1467,6 +1480,11 @@ export default class Chat extends View {
       this.pinned = true;
     }
     rememberChatSession(this, cx);
+    // Record live remote ownership before any later reconnect loses its foreground.
+    if(this.machine && !this.historical && !this.companion && this.path && this.remoteSaved !== `${address}|${pid}|${this.path}` && !this.remoteSaving && Date.now()-(this.remoteAttempt??0)>15000){
+      const signature=`${address}|${pid}|${this.path}`;this.remoteSaving=true;this.remoteAttempt=Date.now();
+      cx.spawn(async()=>{try{await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},address,terminalStamp(t));this.remoteSaved=signature;}catch{}finally{this.remoteSaving=false;}});
+    }
   }
 
   // Shows another terminal from now on (the agent was restarted).
@@ -1533,7 +1551,7 @@ export default class Chat extends View {
     // theirs, as sent from here (core/chat-view.js ownWords).
     for (const u of users) if (this.own?.has(u.id)) delete u.from;
     if (!this.pending?.length) return;
-    const matches = (u, p) => (u.at ?? 0) >= p.at - 5000 &&
+    const matches = (u, p) => !p.notAttempted && (u.at ?? 0) >= p.at - 5000 &&
       (same(u.text, p.sent) || (p.match && norm(u.text).includes(p.match)) || (!p.match && u.images));
     for (const id of ownWords(users, this.pending, matches)) {
       (this.own ??= new Set()).add(id);
@@ -1654,7 +1672,7 @@ export default class Chat extends View {
     try { for (;;) {
       try {
         if (!this.path || Date.now() - last > 4000) { last = Date.now(); await this.locate(cx); }
-        if(this.role==='feature'&&this.phase==='unsupported') { await cx.sleep(2000); continue; }
+        if((this.role==='feature'||this.machine)&&this.phase==='unsupported') { await cx.sleep(2000); continue; }
         if (this.phase === "ended" && !this.swapping) {
           // A thread stays open on its notice; ✕ closes it.
           if (this.thread || this.companion) return;
@@ -1690,8 +1708,8 @@ export default class Chat extends View {
         if (this.firstSend && k?.status?.state === "idle" && !openCard(this.addr)) {
           const text = this.firstSend;
           this.firstSend = null;
-          const sent = await personHc(["send", this.addr, text]).catch(() => null);
-          if (sent?.code !== 0) this.firstSend = text;
+          const sent = await this.sendIo(cx).hc(["send", this.addr, text]).catch(() => null);
+          if (sent?.code !== 0) { if(this.machine){this.note={id:"remote-first",text:REMOTE_UNREADY};if(!this.box.value().trim())this.box.set_value(text);this.saveSoon(cx);}else this.firstSend = text; }
         }
         this.alerts(cx);
         this.drainQueue(cx);
@@ -1720,6 +1738,7 @@ export default class Chat extends View {
   // Enter: now (while the agent works, it takes it mid-turn). Ctrl+Enter while it
   // works: held, and sent by itself once it is free.
   send(cx, hold = false) {
+    if(this.machine && this.phase!=="ready"){toast({title:"Remote conversation is not ready",body:REMOTE_UNREADY});return;}
     if (this.clipboardPaste) { toast({ title: 'Paste is still loading', body: 'Wait for the attachment to appear, then send.' }); return; }
     // A picked "#space" goes as its mention, which names its target (core/mentions.js).
     const text = mentions.expandTasks(mentions.expand(this.box.value().trim(), this.picked), this.pickedTasks);
@@ -1728,7 +1747,7 @@ export default class Chat extends View {
     // Also while the agent asks in its terminal: the words answer it there (deliver()).
     if (!text && !this.files.length) return;
     if((this.kind??this.choice?.sel?.agent)==='codex' && /^\/(status|skills)\s*$/.test(text) && this.files.length){toast({title:'Remove attachments to run this command',body:'Your draft and files are retained.'});return;}
-    const msg = { id: `m${Date.now()}`, text, files: this.files, quote: this.quote };
+    const msg = { id: `m${Date.now()}`, text, files: this.files, quote: this.quote, ...(this.machine ? { remoteTarget:terminalStamp(this.t) } : {}) };
     this.box.set_value("");
     // If the textarea still adds Enter's new line after this, take it out again.
     cx.timer.after(30, () => { if (!this.box.value().trim()) this.box.set_value(""); });
@@ -1767,7 +1786,7 @@ export default class Chat extends View {
     if(this.status()==='working'||this.asks.length||openCard(this.addr)) {
       toast({title:'Run /status in Terminal',body:'Finish the current turn or answer the pending prompt first.'});this.toTerminal();return;
     }
-    cx.spawn(async()=>{const r=await personHc(['send',this.addr,'/status']);if(r?.code)toast({title:'Status did not open',body:r.stderr??'Try /status in Terminal.'});else this.toTerminal();});
+    cx.spawn(async()=>{const r=await this.sendIo(cx).hc(['send',this.addr,'/status']);if(r?.code)toast({title:'Status did not open',body:r.stderr??'Try /status in Terminal.'});else this.toTerminal();});
   }
 
   // A held message goes once the agent stops working (and isn't asking something).
@@ -1776,13 +1795,19 @@ export default class Chat extends View {
     const st = this.status();
     if (st === "working" || st === "blocked" || this.asks.length || openCard(this.addr) || this.pending.some((p) => !p.failed && !p.late)) return;
     const msg = this.queue.shift();
-    if (msg.raw) personHc(["send", this.addr, msg.text]);
+    if (msg.raw) this.sendIo(cx,this.addr,this.kind,msg.remoteTarget).hc(["send", this.addr, msg.text]);
     else this.deliver(msg, cx);
     this.saveSoon(cx);
     cx.notify();
   }
 
-  deliver(msg, cx) {
+  deliver(msg, cx, verified = false) {
+    if(this.machine && this.addr && !verified){
+      const address=this.addr,io=this.sendIo(cx,address,this.kind,msg.remoteTarget);
+      cx.spawn(async(cx)=>{try{const target=await io.verify();if(this.addr!==address)throw new Error(REMOTE_UNREADY);msg.remoteTarget=target.stamp;this.deliver(msg,cx,true);}catch{
+        this.pending.push({id:`pending-${msg.id}`,text:msg.text,at:Date.now(),msg,failed:REMOTE_UNREADY,notAttempted:true});this.saveSoon(cx);cx.notify();
+      }});return;
+    }
     // /model never reaches the CLI by any way in (held, or sent by another mod): send() says why.
     if ((this.kind??this.choice?.sel?.agent) === 'codex' && /^\/skills\s*$/.test(msg.text??'')) { this.box.set_value('$'); this.box.focus(); cx.notify(); return; }
     if ((this.kind??this.choice?.sel?.agent) === 'codex' && /^\/status\s*$/.test(msg.text??'')) { this.nativeStatus(cx); return; }
@@ -1796,6 +1821,7 @@ export default class Chat extends View {
     // CLI would (cards.js replyWith); the card's buttons still work too.
     if (this.asks.length && msg.text && !msg.files?.length) {
       const ask = this.asks[0];
+      if(this.machine&&ask.item){this.pending.push({id:`pending-${msg.id}`,text:msg.text,at:Date.now(),msg,failed:"Use Terminal to answer this remote question safely. Your text is kept.",notAttempted:true});this.saveSoon(cx);cx.notify();return;}
       if (ask.words.kind === 'permission' && permissionBlocked(nativePermission(ask,this.machine),'deny')) {
         this.box.set_value(msg.text); this.box.focus(); this.saveSoon(cx); cx.notify(); return;
       }
@@ -1812,32 +1838,37 @@ export default class Chat extends View {
     this.pending.push(p);
     const menu = msg.files.length ? null : slash.opensMenu(this.kind, msg.text);
     if (menu) this.note = { id: `note-${msg.id}`, text: `/${menu} opens a menu in the terminal. Switching to it.` };
+    const address=this.addr,kind=this.kind,machine=this.machine,io=this.sendIo(cx,address,kind,msg.remoteTarget);
     cx.spawn(async (cx) => {
       let r;
       try {
-        const paths = await attach.deliver(msg.files, this.addr, this.machine);
+        if(io.verify)await io.verify();
+        if(this.addr!==address)throw new Error(REMOTE_UNREADY);
+        const paths = await attach.deliver(msg.files, address, machine);
         p.sent = [body, ...paths].filter(Boolean).join("\n\n");
+        if(this.addr!==address)throw new Error(REMOTE_UNREADY);
         // (a message with pictures: its Enter again if Claude Code lost it, sendTyped(); one that stayed in its box
         // last time gets only its Enter now, never typed twice)
-        r = await sendTyped(this.sendIo(cx), this.addr, this.kind, p.sent, SETTLE, !!msg.stuck);
+        r = await sendTyped(io, address, kind, p.sent, SETTLE, !!msg.stuck);
         msg.stuck = !!r.stuck;
         // Its own dialog is open in its terminal (a question or a permission with no card
         // here): the words answer it the "Reply instead…" way.
-        if (r.code !== 0 && refusal(r).kind === "blocked" && (this.kind === "claude" || this.kind === "codex")) r = await this.replyInstead(p.sent, cx);
+        if (r.code !== 0 && refusal(r).kind === "blocked" && (this.kind === "claude" || this.kind === "codex")) r = await replyInstead(io,address,p.sent);
       } catch (e) {
         r = { code: 1, stderr: String(e?.message ?? e) };
       }
       // Kept as a bubble that sends again when pressed (clickRow), so nothing is lost.
       this.historySourceRevision=(this.historySourceRevision??0)+1;
-      if (r.code !== 0) { p.failed = refusal(r).message; cx.notify(); return; }
+      if (r.code !== 0) { p.failed = refusal(r).message; this.saveSoon(cx); cx.notify(); return; }
       // In the agent's terminal now: it's sent. The log has it only once taken, so it shows as
       // sent from here.
       this.historySourceRevision=(this.historySourceRevision??0)+1;
       p.delivered = true;
+      if(this.machine)this.saveSoon(cx);
       cx.notify();
       // Mid-turn, Claude Code holds a typed message until its turn ends ("ctrl+enter to send
       // now"): send it now, so the agent takes it at once (it steers).
-      if (this.kind === "claude") await this.steerNow(cx);
+      if (kind === "claude") await steerNow(io,address);
       if (menu) {
         // A command with its own menu: show it where it works, the terminal.
         await cx.sleep(900);
@@ -1863,8 +1894,11 @@ export default class Chat extends View {
   }
 
   // What core/send.js needs from here: hc, a sleep, the agent's status now.
-  sendIo(cx) {
-    return { hc: personHc, sleep: (ms) => cx.sleep(ms), status: () => this.status() };
+  sendIo(cx,address=this.addr,kind=this.kind,expected=this.machine?terminalStamp(this.t):null) {
+    const path=this.path;
+    const io={ hc: personHc, send:(a,text,condition)=>sendAsPerson({hc,exec},a,text,condition), sleep: (ms) => cx.sleep(ms), status: () => this.status(),
+      ...(address?.includes('/')&&kind&&agent.sessionOf(kind,path)?{checkSession:async t=>{const f=await exec("sh",["-c",FIND,"chat",kind,String(t.foreground.pid)],{on:address.split('/')[0]});return f.code===0&&sameSession(kind,path,f.stdout.trim().split('\n').pop());}}:{}) };
+    return remoteChatIo(io,address,kind,expected);
   }
 
   // A message that didn't go, pressed: it goes again.
@@ -1878,6 +1912,7 @@ export default class Chat extends View {
 
   retry(p, cx) {
     this.pending = this.pending.filter((x) => x !== p);
+    if(this.machine && p.msg)p.msg.remoteTarget=terminalStamp(this.t);
     this.deliver(p.msg, cx);
   }
 
@@ -1908,7 +1943,7 @@ export default class Chat extends View {
   // A held message sent at once (the agent takes it mid-turn).
   sendQueued(msg, cx) {
     if (!this.takeQueued(msg)) return;
-    if (msg.raw) personHc(["send", this.addr, msg.text]);
+    if (msg.raw) this.sendIo(cx,this.addr,this.kind,msg.remoteTarget).hc(["send", this.addr, msg.text]);
     else this.deliver(msg, cx);
     this.saveSoon(cx);
   }
@@ -2027,6 +2062,11 @@ export default class Chat extends View {
       const owners=terminals().filter(k=>runningFeatureAssistant(k,this.currentFeature()));
       return owners.length===1?owners[0].address:null;
     }
+    const space=props()?.space??this.slotRec()?.space;
+    if(space?.includes('/')){
+      const [machine,id]=space.split('/');const owners=terminals().filter(x=>x.state==='live'&&x.address.startsWith(`${machine}/`)&&x.labels?.['herdr.chat.slot']===this.slot&&x.labels?.['herdr.role']===this.role&&x.labels?.['herdr.coordinator.space']===id);
+      return owners.length===1?owners[0].address:null;
+    }
     return terminals().find((x) => x.state === "live" && x.labels?.["herdr.chat.slot"] === this.slot)?.address ?? null;
   }
 
@@ -2073,7 +2113,7 @@ export default class Chat extends View {
     if (this.phase === 'starting') return;
     if (this.slotAgent()) {
       this.adoptSlot(cx);
-      if (msg) this.queue.push(msg);
+      if (msg) {if(this.machine){this.pending.push({id:`pending-${msg.id}`,text:msg.text,at:Date.now(),msg,failed:REMOTE_UNREADY,notAttempted:true});this.saveSoon(cx);}else this.queue.push(msg);}
       if (thenTerminal) this.toTerminal();
       return;
     }
@@ -2094,13 +2134,13 @@ export default class Chat extends View {
     const featureRecord = this.feature ? this.currentFeature() : this.featureRecord;
     if (this.feature) task = featureTask(featureRecord ?? { id: this.feature }, task);
     const p = msg ? { id: `pending-${msg.id}`, text: msg.text, replyTo: msg.quote ? excerpt(msg.quote.text, 80) : null, files: msg.files.filter((f) => !f.image).map((f) => f.name),
-      paths: msg.files.filter((f) => f.image).map((f) => f.path), at: Date.now(), sent: task, match: norm(msg.text).slice(0, 60) || null } : { failed: null };
+      paths: msg.files.filter((f) => f.image).map((f) => f.path), at: Date.now(), sent: task, match: norm(msg.text).slice(0, 60) || null, ...(machine ? {msg} : {}) } : { failed: null };
     if (msg) this.pending.push(p);
     // Its machine offline: said plainly under the message, which starts it once the machine is
     // back (adoptSlot); nothing is lost meanwhile.
     if (machine && !online(machine)) {
-      if (msg) Object.assign(p, { waiting: WORDS.offline(machine), machine, msg });
-      else toast({ title: `${machine} is offline`, body: "Its Assistant starts when it's back." });
+      if (msg) {this.pending=this.pending.filter(x=>x!==p);this.box.set_value(msg.text);this.files=msg.files;this.quote=msg.quote;this.saveSoon(cx);toast({title:"Remote machine is offline",body:"Your draft is kept. Send again when connected."});}
+      else toast({ title: `${machine} is offline`, body: "Try opening it again when connected." });
       cx.notify();
       return;
     }
@@ -2121,25 +2161,27 @@ export default class Chat extends View {
       catch (error) {
         p.failed = String(error.message ?? error);
         toast({ title: "Assistant did not start", body: p.failed, level: "error" });
-        if (msg) { this.pending = this.pending.filter(x => x !== p); if (!this.box.value().trim()) this.box.set_value(msg.text); }
+        if (msg) { this.pending = this.pending.filter(x => x !== p); if (!this.box.value().trim()) {this.box.set_value(msg.text);this.files=msg.files;this.quote=msg.quote;}this.saveSoon(cx); }
         this.phase = "fresh"; cx.notify(); return;
       }
       // Another view may have won the shared launch. Its first prompt is already in flight;
       // retain this Chat's message to deliver afterwards rather than start again or lose it.
-      if (msg && roleStart(spec)?.task !== task) { this.pending = this.pending.filter(x => x !== p); this.queue.push(msg); }
+      if (msg && roleStart(spec)?.task !== task) { this.pending = this.pending.filter(x => x !== p); if(machine){this.pending.push({...p,msg,failed:REMOTE_UNREADY});this.saveSoon(cx);}else this.queue.push(msg); }
       // Remember what the person asked: the agent's first message is the template's words with it.
       if (msg) {
         this.firstTask = msg.text;
         fs.mkdir(`${appHome()}/data/chat-first`, { recursive: true }).then(() => fs.writeFile(this.firstFile, msg.text)).catch(() => {});
       }
+      if(machine&&msg&&roleStart(spec)?.task===task)p.delivered=true;
       this.addr = address;
       this.machine = this.addr.includes("/") ? this.addr.split("/")[0] : null;
       await this.flag();
       this.phase = "finding";
       this.wasFocused = false;
-      if (machine && msg?.files.length) {
-        // On another machine: the files once the agent runs there.
-        cx.spawn(async () => { const paths = await attach.deliver(msg.files, this.addr, this.machine).catch(() => []); if (paths.length) await personHc(["send", this.addr, paths.join("\n")]); });
+      if (machine && msg?.files.length && roleStart(spec)?.task === task) {
+        // The message was taken but attachments have not been delivered. Keep
+        // them in the composer rather than replaying them after a reconnect.
+        this.files=[...this.files,...msg.files];this.saveSoon(cx);
       }
       cx.spawn(async (cx) => this.follow(cx));
       cx.spawn(async (cx) => this.watchAsks(cx));
@@ -2690,7 +2732,23 @@ export default class Chat extends View {
 
   // Restart Assistant, after its agent ended (GitHub #1039): the same conversation resumed, with its flags, parked
   // behind this chat, which follows it (as the model picker's restart does).
+  reopenRemoteChat(cx) {
+    if(this.remoteReopening||!this.addr)return;
+    const address=this.addr;this.remoteReopening=true;this.remoteError=null;cx.notify();
+    cx.spawn(async(cx)=>{try{
+      const t=await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},address);
+      if(this.addr!==address)throw new Error(REMOTE_UNREADY);
+      const saved=JSON.parse(t.labels?.["herdr.resume"]??"null");
+      if(this.path&&agent.sessionOf(this.kind,this.path)&&saved?.session!==agent.sessionOf(this.kind,this.path))throw new Error(REMOTE_UNREADY);
+      this.t=t;this.remoteUnavailable=false;this.path=null;this.reset();this.set("finding",cx);
+      // Pending/held text is never replayed by reopening. Leave it for explicit Retry.
+      for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});
+      this.saveSoon(cx);await this.locate(cx);
+    }catch(e){this.remoteError=String(e.message??e);this.set("unsupported",cx);}finally{this.remoteReopening=false;cx.notify();}});
+  }
+
   restartAssistant(cx) {
+    if(this.machine){this.reopenRemoteChat(cx);return;}
     if(this.role==='feature'){featureRequest(this.feature);return;}
     const mine = this.myPane() ?? this.lastPane;
     if (this.restarting || !mine || !this.addr) return;
@@ -2861,9 +2919,9 @@ export default class Chat extends View {
     const line = reactionLine(emoji, text, on);
     const st = this.status();
     if (st === "blocked" || this.asks.length) {
-      this.queue.push({ id: `r${Date.now()}`, text: line, files: [], quote: null, raw: true, label: on ? `${emoji} reaction` : `${emoji} reaction removed` });
+      this.queue.push({ id: `r${Date.now()}`, text: line, files: [], quote: null, raw: true, ...(this.machine?{remoteTarget:terminalStamp(this.t)}:{}), label: on ? `${emoji} reaction` : `${emoji} reaction removed` });
       this.saveSoon(cx);
-    } else personHc(["send", this.addr, line]);
+    } else this.sendIo(cx).hc(["send", this.addr, line]);
     cx.notify();
   }
 
@@ -2929,7 +2987,7 @@ export default class Chat extends View {
     const back = i < 0 ? 1 : users.length - i;
     cx.spawn(async (cx) => {
       if (this.kind === "claude") {
-        await personHc(["send", this.addr, "/rewind"]);
+        await this.sendIo(cx).hc(["send", this.addr, "/rewind"]);
         await cx.sleep(700);
         await hc(["keys", this.addr, ...Array(back).fill("up")]);
       } else {
@@ -6034,6 +6092,8 @@ export default class Chat extends View {
     if (this.phase === "ended" && !this.swapping) return root.child(this.notice(t, WORDS.agentEnded, null, [
       this.button("chat-close", "Close chat", null, "secondary", t, () => this.closeSelf())]));
     const open = this.button("chat-open-terminal", WORDS.openTerminal,"mods/workspace-chrome/terminal.svg", "primary", t, () => this.toTerminal());
+    if(this.machine&&this.phase==="unsupported"&&!this.historical)return root.child(this.notice(t,"Remote conversation is not ready",this.remoteError??"The agent is not verified. Your draft is kept; reopening never sends it.",[
+      this.button("chat-reopen-remote",this.remoteReopening?"Reopening…":"Reopen conversation",null,"primary",t,cx=>this.reopenRemoteChat(cx)),open])).child(this.composer(t,this.status(),cx));
     if (this.phase === "unsupported"&&this.role==='feature') return root.child(this.notice(t,this.resumeMissing?'Couldn’t resume this conversation':'Feature Assistant is stopped',this.resumeMissing?'The saved session was not found. No new conversation was started.':'Resume its saved conversation with its original account.',[
       this.button('chat-resume-feature','Resume Feature Assistant',null,'primary',t,()=>featureRequest(this.feature))]));
     if (this.phase === "unsupported") return root.child(this.notice(t, this.resumeMissing ? "Couldn’t resume this conversation" : WORDS.unsupported,

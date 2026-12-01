@@ -573,3 +573,22 @@ options are retained when available; folder history restores the recorded model,
 thinking level and basic permissions, defaulting to workspace write with approval
 when older logs contain no permission metadata. Session availability depends on
 the original CLI logs still existing and the original account remaining configured.
+
+### Reopening a remote conversation after a restart
+
+A linked machine may still show a kept terminal and its old Assistant or Chat labels
+when the program in front is now a shell. Those labels do not mean its agent is
+running. Chat sends check the current linked core, terminal and foreground agent
+before delivering text, including a held message and a retry. A refused message
+stays available for a deliberate Retry; opening a conversation does not resend it.
+
+Use **Reopen conversation** in a stopped remote Chat, or switch the retained agent
+terminal to Chat. With the updated machine-local helper and a verified saved session,
+this resumes the original conversation in its recorded folder and account. A running
+agent is reused. If the session, owner, account or link cannot be verified, the
+conversation stays stopped; no replacement conversation is invented. Older records
+that lack the session or its ownership identity cannot be used to guess a resume.
+Terminal mode remains available for deliberate manual inspection or input. Free-text
+answers to a blocked remote Codex question use Terminal, because the core has no
+conditional send for that blocked state. These checks do not add remote Feature
+Assistant creation or account setup.

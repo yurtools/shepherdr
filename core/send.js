@@ -8,6 +8,7 @@
 
 import { excerpt } from "./chat-log.js";
 import { split } from "./mentions.js";
+import { remoteMachine, remoteFailure } from "./remote-session.js";
 
 // hc's refusal, in words: { kind ("blocked": its own dialog is open), message }.
 export function refusal(r) {
@@ -55,7 +56,9 @@ export function messageBody({ text, quote = null, tags = "" }) {
 
 // The agent waits on its own dialog: Esc closes it, then the words go once it takes typing again.
 export async function replyInstead(io, addr, text) {
-  await io.hc(["keys", addr, "esc"]);
+  if(remoteMachine(addr)&&!io.verify)return remoteFailure();
+  const closed=await io.hc(["keys", addr, "esc"]);
+  if(remoteMachine(addr)&&closed?.code!==0)return remoteFailure();
   let r;
   for (let i = 0; i < 10; i++) {
     await io.sleep(300);
@@ -69,10 +72,11 @@ export async function replyInstead(io, addr, text) {
 // (pressed on an empty prompt it would do something else). Also a queued message's own Send now (#662), for one left
 // in its queue when the screen didn't offer it in time. -> whether it was pressed.
 export async function steerNow(io, addr) {
+  if(remoteMachine(addr)&&!io.verify)return false;
   for (let i = 0; i < 4; i++) {
     await io.sleep(i ? 300 : 150);
     const r = await io.hc(["read", addr, "--lines", "40"]).catch(() => null);
-    if (/ctrl\+enter to send now/i.test(r?.stdout ?? "")) { await io.hc(["keys", addr, "ctrl+enter"]); return true; }
+    if (/ctrl\+enter to send now/i.test(r?.stdout ?? "")) { const key=await io.hc(["keys", addr, "ctrl+enter"]); return !remoteMachine(addr)||key?.code===0; }
     if (io.status() !== "working") return false;
   }
   return false;
@@ -144,7 +148,7 @@ export async function settleBox(io, addr, body, opts = SETTLE) {
     await io.sleep(opts.every);
   }
   const box = await boxOf(io, addr);
-  if (box === undefined) return !seen;
+  if (box === undefined) return !seen && !remoteMachine(addr);
   return box === null || !holds(box, body);
 }
 
@@ -155,11 +159,14 @@ export async function settleBox(io, addr, body, opts = SETTLE) {
 // box is watched until it is clear (settleBox). again: its last send stayed in the box; if the box
 // holds exactly it still, it gets Enter, never typed twice. -> hc's result; stuck: still in the box.
 export async function sendTyped(io, addr, kind, body, opts = SETTLE, again = false) {
+  if(remoteMachine(addr)){if(!io.verify)return remoteFailure();try{await io.verify();}catch{return remoteFailure();}}
   if (kind !== "claude") return io.hc(["send", addr, body]);
   if (again) {
     const box = await boxOf(io, addr);
+    if(remoteMachine(addr)&&box===undefined)return remoteFailure();
     if (holds(box, body, true)) {
-      await io.hc(["keys", addr, "enter"]).catch(() => null);
+      const key=await io.hc(["keys", addr, "enter"]).catch(() => null);
+      if(remoteMachine(addr)&&key?.code!==0)return remoteFailure();
       const ok = await settleBox(io, addr, body, opts);
       return ok ? { code: 0, stdout: "{}", stderr: "" } : { code: 1, stdout: "", stderr: STUCK, stuck: true };
     }

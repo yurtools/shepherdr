@@ -36,6 +36,14 @@ mock.module('herdr', () => fakeHerdr({
   run: (name: string, data: any) => { if (name === 'space.select') selected = data.id; },
   hc: async (args: string[]) => {
     calls.push(['hc', args]);
+    if(args[0]==='machine')return ok({machines:[{name:remote,id:'fixture-core',state:connected?'connected':'offline'}]});
+    if(args[0]==='get'){
+      const launch=calls.filter(c=>c[0]==='hc'&&c[1][0]==='run').at(-1)?.[1];
+      if(!launch)return no('missing terminal');
+      const labels=Object.fromEntries(launch.flatMap((a:string,i:number)=>a==='--label'?[launch[i+1].split('=')]:[]));
+      const cwd=launch[launch.indexOf('--cwd')+1];
+      return ok({address:args[1],state:'live',created_ms:1,pid:11,cwd,foreground:{name:'codex',pid:12,cwd},status:{app:'codex',state:'idle'},labels});
+    }
     if (args[0] === 'run') return ok({ address: 'assistant', first_message: { sent: true } });
     return ok();
   },
@@ -48,6 +56,7 @@ mock.module('herdr', () => fakeHerdr({
     }
     if (bin === 'git') return { code: 1, stdout: '', stderr: '' };
     if (bin === 'hc') {
+      if (args[0] === 'ls') return ok({terminals:[]});
       if (args[0] === 'get') return ok({ state: 'live', foreground: { argv: ['bash'] } });
       if (args[0] === 'read') return ok(usedShell ? '$ echo work\nwork\n$\n$' : '$');
     }

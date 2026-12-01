@@ -11,6 +11,8 @@ export class Hub {
   private listeners = new Set<Listener>();
   terminals = new Map<string, CoreTerminal>();
   up = false;
+  connectionEpoch = 0;
+  get connected() { return this.client !== null; }
 
   constructor(private binary = process.env.SHEPHERDR_HC || "hc") {}
 
@@ -33,11 +35,11 @@ export class Hub {
    *  as the sender, and another machine's core wraps a message from one in <hc from="<core>/ppid:…"> ("Another agent").
    *  Sent with none, it lands as plain input from the person, here and on any machine. -> hc send's own result shape:
    *  code 0, else its error ({ error: { kind, message } }) on stderr, for core/send.js's refusal(). */
-  async send(terminal: string, text: string): Promise<{ code: number; stdout: string; stderr: string }> {
+  async send(terminal: string, text: string, condition?: "idle" | "working"): Promise<{ code: number; stdout: string; stderr: string }> {
     const fail = (kind: string | null, message: string) => ({ code: 1, stdout: "", stderr: JSON.stringify({ error: { kind, message } }) });
     if (!this.client) return fail("unavailable", "herdr-core isn't answering here.");
     // it waits for a person to pause typing there (~3 s), so longer than a plain call
-    try { return { code: 0, stdout: JSON.stringify(await this.call("terminal.send", { terminal, text }, 120_000)), stderr: "" }; }
+    try { return { code: 0, stdout: JSON.stringify(await this.call("terminal.send", { terminal, text, ...(condition ? { if: condition } : {}) }, 120_000)), stderr: "" }; }
     catch (e: any) { return fail(e?.kind ?? null, e?.message ?? String(e)); }
   }
 
@@ -48,8 +50,9 @@ export class Hub {
         const c = await CoreClient.endpoint({ binary: this.binary });
         const snap = await c.subscribe((n) => this.event(n));
         this.terminals = new Map(snap.terminals.map((t) => [t.address, t]));
-        c.onDisconnect(() => { if (this.client === c) { this.client = null; this.up = false; this.emit({ type: "reset" }); void this.core(); } });
+        c.onDisconnect(() => { if (this.client === c) { this.client = null; this.up = false; this.connectionEpoch++; this.emit({ type: "reset" }); void this.core(); } });
         this.client = c;
+        this.connectionEpoch++;
         this.up = true;
         this.emit({ type: "reset" });
         return c;

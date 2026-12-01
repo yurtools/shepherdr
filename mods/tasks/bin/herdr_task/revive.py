@@ -13,14 +13,15 @@ chat shows as a New session. Each machine's tick does its own terminals only, un
 lock, so one agent never comes back twice."""
 
 import json
+import fcntl
 import os
 import re
 import shlex
 
-from .base import HOME, hc_json, now, run, SHELLS, Fail
+from .base import HOME, STORE, hc_json, now, run, SHELLS, Fail
 from .agents import agent_running, status_word
 from .sessions import session_of
-from .settings import ASSISTANT_TEMPLATES, bind_account, validate_account
+from .settings import ASSISTANT_TEMPLATES, bind_account, validate_account, codex_launch, codex_home
 from .launch import CLEAN_ENV
 
 LABEL = "herdr.resume"
@@ -298,10 +299,36 @@ def revive_pass(report):
     core gave a plain shell."""
     d = hc_json("ls") or {}
     mine = [k for k in d.get("terminals") or [] if "/" not in k.get("address", "") and k.get("state") == "live"]
-    terms = [x for x in (hc_json("get", k["address"]) for k in mine) if x and watched(x)]
+    terms = [x for x in (hc_json("get", k["address"]) for k in mine) if x and (watched(x) or (x.get("labels") or {}).get(REMOTE) or (x.get("keep") and foreground_kind(x)))]
     running, back = set(), []
+    core = None
     for k in terms:
         rec = read_record(k)
+        remote = (k.get("labels") or {}).get(REMOTE)
+        if remote:
+            if not core:
+                core = (hc_json("server", "status") or {}).get("core", {}).get("id")
+            if remote == core and foreground_kind(k):
+                try:
+                    new = capture_remote(k,remote)
+                    running.add(new["session"])
+                    if rec != new:
+                        write_record(k,new)
+                except Fail:
+                    pass
+            continue
+        if not watched(k):
+            if not core:
+                core = (hc_json("server", "status") or {}).get("core", {}).get("id")
+            if core:
+                try:
+                    new = capture_remote(k,core)
+                    running.add(new["session"])
+                    if rec != new:
+                        write_record(k,new)
+                except Fail:
+                    pass
+            continue
         if agent_running(k):
             new = record_of(k)
             if new:
@@ -332,3 +359,196 @@ def revive_pass(report):
         # Marked as handled before anything else looks: the next tick types nothing here again.
         write_record(k, rec)
         report.setdefault("revived", []).append({"terminal": k["address"], "how": how, "session": rec.get("session")})
+
+
+# Remote conversation recovery is explicit. Its marker keeps the legacy local
+# automatic revival policy from replacing an exact remote conversation. Both
+# paths serialize on .tick.lock; neither treats a successful paste as readiness.
+REMOTE = "herdr.resume.remote"
+BINDING = ("herdr.space", "herdr.coordinator.space", "herdr.task.space", "herdr.role",
+           "herdr.feature", "herdr.task", "herdr.chat.slot", "herdr.chat.origin",
+           "herdr.chat", "herdr.tab", "herdr.coordinator.tab")
+# View labels can legitimately change when Chat and Terminal swap. The stable
+# ownership still must match the exact saved conversation.
+OWNER = BINDING[:8]
+UNREADY = "Cannot verify the saved remote conversation. No new conversation was started."
+
+def foreground_kind(k):
+    fg = k.get("foreground") or {}
+    kind = {"codex":"codex", "claude":"claude", "claude-code":"claude"}.get(fg.get("name"))
+    app = (k.get("status") or {}).get("app") if isinstance(k.get("status"), dict) else None
+    if k.get("state") != "live" or not fg.get("pid") or (app and {"codex":"codex", "claude":"claude", "claude-code":"claude"}.get(app) != kind):
+        return None
+    return kind
+
+def ownership(k):
+    return {key:(k.get("labels") or {}).get(key) for key in OWNER}
+
+def stamp(k, address):
+    fg = k.get("foreground") or {}
+    return {"address":address, "created":k.get("created_ms"), "pid":k.get("pid"),
+            "foreground":fg.get("pid"), "kind":foreground_kind(k), "cwd":fg.get("cwd"),
+            "folder":k.get("cwd"), "binding":{key:(k.get("labels") or {}).get(key) for key in BINDING}}
+
+def saved_account(rec):
+    kind, argv, log = rec.get("kind"), rec.get("argv"), rec.get("log")
+    if kind not in ("codex", "claude") or not isinstance(argv, list) or not argv or not all(isinstance(a,str) for a in argv) or not isinstance(log,str):
+        raise Fail(UNREADY)
+    if not os.path.isfile(log) or not os.path.isabs(log):
+        raise Fail("The exact saved session is missing. No new conversation was started.")
+    sid = rec.get("session")
+    if not isinstance(sid,str) or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",sid):
+        raise Fail(UNREADY)
+    parsed, base = base_argv(argv)
+    if parsed != kind or base != argv:
+        raise Fail(UNREADY)
+    if kind == "codex":
+        homes = [a[11:] for a in argv if a.startswith("CODEX_HOME=")]
+        if len(homes) != 1 or not os.path.isabs(homes[0]) or not os.path.isdir(homes[0]) or not os.path.realpath(log).startswith(os.path.realpath(os.path.join(homes[0], "sessions")) + os.sep):
+            raise Fail("The saved Codex account cannot be verified on this machine.")
+        # No guessed profile or credentials inherited from the holder.
+        validate_account(argv)
+        if homes[0] != os.path.join(HOME, ".codex"):
+            try:
+                with open(os.path.join(os.environ.get("HERDR_APP_HOME") or os.path.join(HOME,".config","herdr-app"),"data","agent-profiles.json")) as stream:
+                    profiles = [p for p in json.load(stream).get("profiles", []) if p.get("agent") == "codex" and p.get("home") == homes[0]]
+                if len(profiles) != 1:
+                    raise ValueError()
+            except (OSError, ValueError, TypeError, AttributeError):
+                raise Fail("The saved Codex account is missing or ambiguous.")
+        # The exact logical UUID is in the filename and session metadata.
+        if not re.search(r"-" + re.escape(sid) + r"(?:_[0-9a-fA-F-]{36})?\.jsonl$", log):
+            raise Fail(UNREADY)
+        try:
+            with open(log, encoding="utf-8") as stream:
+                meta = json.loads(stream.readline(1048576)).get("payload", {})
+            if meta.get("id") != sid or meta.get("cwd") != rec.get("cwd") or (isinstance(meta.get("source"),dict) and "subagent" in meta["source"]):
+                raise ValueError()
+        except (OSError, ValueError, AttributeError):
+            raise Fail(UNREADY)
+        at = next(i for i,a in enumerate(argv) if kind_of(a) == kind)
+        return [*codex_launch(homes[0])[:-1], *argv[at:]]
+    # Claude has one supported default account in this workspace. Don't infer a
+    # custom account from a project name or fall back to a different log.
+    from .sessions import project_dir
+    if os.path.realpath(log) != os.path.realpath(os.path.join(project_dir(rec.get("cwd") or ""),sid+".jsonl")):
+        raise Fail("The saved Claude Code account or project cannot be verified.")
+    return argv
+
+def capture_remote(k, core):
+    kind = foreground_kind(k)
+    if not kind:
+        raise Fail(UNREADY)
+    pid = k["foreground"]["pid"]
+    sid, log = session_of(pid, strict=True, kind=kind)
+    rec = record_of(k)
+    if not rec or not sid or (sid,log) != (rec.get("session"),rec.get("log")) or rec.get("kind") != kind or rec.get("cwd") != k.get("cwd"):
+        raise Fail(UNREADY)
+    rec.update(core=core, owner=ownership(k), created=k.get("created_ms"), agent_pid=pid)
+    saved_account(rec)
+    previous = read_record(k)
+    if previous and previous.get("core"):
+        if previous.get("core") != core or previous.get("created") != rec["created"] or previous.get("owner") != rec["owner"] or previous.get("cwd") != rec["cwd"]:
+            raise Fail(UNREADY)
+        # A replacement process / claimed resume may never overwrite the
+        # original record with an unrelated conversation or account. A /clear
+        # inside the same live process is the person's deliberate new session.
+        if previous.get("how") or previous.get("pid") != rec["pid"] or previous.get("agent_pid") != pid:
+            if previous.get("kind") != kind or previous.get("session") != sid or (kind == "codex" and codex_home(previous.get("argv") or []) != codex_home(rec["argv"])):
+                raise Fail(UNREADY)
+    return rec
+
+def remote_session(request):
+    address = request.get("terminal")
+    expected = request.get("stamp")
+    core = (hc_json("server", "status") or {}).get("core", {}).get("id")
+    if not core or core != request.get("core") or not isinstance(address,str) or not re.fullmatch(r"t[0-9a-z]+",address) or not isinstance(expected,dict) or not str(expected.get("address","")).endswith("/"+address):
+        raise Fail(UNREADY)
+    k = hc_json("get",address)
+    if not k or k.get("address") != address or stamp(k,expected["address"]) != expected or k.get("state") != "live":
+        raise Fail(UNREADY)
+    # Mark even an unverifiable old shell: never let the scheduler invent a
+    # new conversation for this remote owner after an explicit reopen.
+    if run(["hc","label",address,f"{REMOTE}={core}"]).returncode != 0:
+        raise Fail(UNREADY)
+    if foreground_kind(k):
+        rec = capture_remote(k,core)
+        latest = hc_json("get",address)
+        if not latest or stamp(latest,expected["address"]) != expected:
+            raise Fail(UNREADY)
+        if not write_record(k,rec):
+            raise Fail(UNREADY)
+        return {"kind":rec["kind"], "session":rec["session"], "pid":k["foreground"]["pid"], "cwd":rec["cwd"]}
+    if request.get("captureOnly"):
+        raise Fail(UNREADY)
+    rec = read_record(k)
+    # A genuine keep-recovery replaces the terminal's root process. An agent
+    # intentionally exited back to the SAME shell must remain stopped. Old
+    # receipts lacking the exact record or owner cannot authorize a launch.
+    if not restarted(k) or not bare_shell(k) or (k.get("foreground") or {}).get("name") not in ("bash","sh","zsh","dash","ksh") or not rec or not rec.get("pid") or rec["pid"] == k.get("pid") or rec.get("how") or rec.get("core") != core or rec.get("created") != k.get("created_ms") or rec.get("owner") != ownership(k) or rec.get("cwd") != k.get("cwd") or rec.get("cwd") != (k.get("foreground") or {}).get("cwd") or not os.path.isdir(rec["cwd"]):
+        raise Fail(UNREADY)
+    argv = saved_account(rec)
+    if (k.get("labels") or {}).get("herdr.task") and (task_of(k) or {}).get("state") not in ("running","ready"):
+        raise Fail("This task's agent was stopped. Resume the task deliberately instead.")
+    rows = hc_json("ls")
+    if not rows or not isinstance(rows.get("terminals"),list):
+        raise Fail(UNREADY)
+    for row in rows["terminals"]:
+        other = row.get("address")
+        if not other or other == address or "/" in other or row.get("state") != "live":
+            continue
+        t = hc_json("get",other)
+        if not t:
+            raise Fail(UNREADY)
+        if foreground_kind(t) == rec["kind"]:
+            sid, _ = session_of(t["foreground"]["pid"],strict=True,kind=rec["kind"])
+            if not sid or sid == rec["session"]:
+                raise Fail("Cannot rule out a second copy of the saved session. No agent was started.")
+    latest = hc_json("get",address)
+    if not latest or stamp(latest,expected["address"]) != expected or read_record(latest) != rec:
+        raise Fail(UNREADY)
+    # Persist the claim BEFORE launch: a timeout/failed connection is NOT a
+    # reason to send another launch line. No CUT/FRESH message is appended.
+    claim = dict(rec, pid=k["pid"], how="remote-resume", sent=now())
+    if not write_record(k,claim):
+        raise Fail(UNREADY)
+    latest = hc_json("get",address)
+    if not latest or stamp(latest,expected["address"]) != expected or read_record(latest) != claim:
+        raise Fail(UNREADY)
+    line = shell_line(k["argv"][0],rec["cwd"],env_of(k),resume_argv(rec["kind"],argv,rec["session"]),not rec.get("shell"))
+    if run(["hc","send",address,line],env=without_caller()).returncode != 0:
+        raise Fail("Remote resume could not be confirmed. Inspect its terminal before retrying.")
+    import time
+    for _ in range(30):
+        t = hc_json("get",address)
+        if not t or t.get("state") != "live" or t.get("pid") != k.get("pid") or t.get("created_ms") != k.get("created_ms") or ownership(t) != ownership(k):
+            raise Fail(UNREADY)
+        if foreground_kind(t) == rec["kind"]:
+            # The CLI can appear before opening its rollout. Wait for the
+            # machine-local writer rather than accepting a launch receipt.
+            if not session_of(t["foreground"]["pid"],strict=True,kind=rec["kind"])[0]:
+                time.sleep(.3)
+                continue
+            current = capture_remote(t,core)
+            if current["session"] != rec["session"] or current["cwd"] != rec["cwd"] or (rec["kind"] == "codex" and codex_home(current["argv"]) != codex_home(rec["argv"])):
+                raise Fail(UNREADY)
+            if not write_record(t,current):
+                raise Fail(UNREADY)
+            return {"kind":current["kind"],"session":current["session"],"pid":t["foreground"]["pid"],"cwd":current["cwd"]}
+        time.sleep(.3)
+    raise Fail("The remote agent did not become ready. Check its terminal, then reopen deliberately.")
+
+def cmd_remote_session(args):
+    os.makedirs(STORE,exist_ok=True)
+    with open(os.path.join(STORE,".tick.lock"),"a") as lock:
+        try:
+            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        except OSError:
+            raise Fail("Remote recovery is busy. Try reopening in a moment.")
+        try:
+            request = json.loads(args.request)
+        except ValueError:
+            raise Fail(UNREADY)
+        if not isinstance(request,dict):
+            raise Fail(UNREADY)
+        print(json.dumps(remote_session(request)))

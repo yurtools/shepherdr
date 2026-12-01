@@ -92,7 +92,7 @@ class ApprovalPolicy(unittest.TestCase):
   A.write(self.path,{**self.req,'tool_input':{'command':'tool --token secret-value'}})
   with self.assertRaisesRegex(ValueError,'credentials'):A.grant(self.path)
   A.audit(self.req,A.request_context(self.path)[1],'allow','By user','user');self.assertTrue(A.read(A.store()/'history.json'))
-class ApprovalAdvice(unittest.TestCase):
+class ApprovalInformation(unittest.TestCase):
  setUp=ApprovalPolicy.setUp
  mode=ApprovalPolicy.mode
  def owner(self,feature=False):
@@ -102,10 +102,6 @@ class ApprovalAdvice(unittest.TestCase):
    self.meta['labels'].update({'herdr.owner':'assistant','herdr.feature':'feature-one'})
    self.owner_meta['labels']['herdr.feature']='feature-one'
   A.hc_get.side_effect=lambda t:self.owner_meta if t=='assistant' else self.meta
- def request(self):
-  with mock.patch.object(D.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as send:
-   result=D.request(self.path,A.status_key(A.read(self.path)),'worker')
-  return A.read(D.ticket_path(self.path.stem)),send,result
  def click(self,command):
   spec=importlib.util.spec_from_file_location('feature_approval_ui',ROOT/'mods/chat/approval-policy.py');ui=importlib.util.module_from_spec(spec);spec.loader.exec_module(ui)
   return ui.main(ui.parser().parse_args([command,'--request',str(self.path),'--terminal','worker','--hash',A.status_key(A.read(self.path))]))
@@ -125,9 +121,9 @@ class ApprovalAdvice(unittest.TestCase):
    self.assertFalse(D.ticket_path(self.path.stem).exists())
    self.assertFalse((A.store()/'pending'/self.path.name).exists())
    A.hc_get.side_effect=lookup
-   self.assertEqual(self.click('advice')['state'],'pending')
+   self.assertEqual(self.click('advice')['state'],'processing')
    self.click('review')
-   self.assertEqual([c.args[0][:3] for c in hc.call_args_list],[['hc','send','assistant'],['hc','send','assistant']])
+   self.assertEqual([c.args[0][:3] for c in hc.call_args_list],[['hc','send','assistant']])
   ctx=A.read(self.path.with_suffix('.context'))
   self.assertEqual((ctx['feature'],ctx['space'],ctx['task'],ctx['reviewer']),('feature-one','space','TASK-1','assistant'))
   self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
@@ -146,7 +142,7 @@ class ApprovalAdvice(unittest.TestCase):
   self.assertEqual(A.read(self.path.parent.parent/'ans'/self.path.name),A.response('deny')['response'])
   self.assertFalse(self.path.with_suffix('.context').exists())
   row=A.history_rows()[-1];self.assertEqual(row['decision'],'deny');self.assertFalse(row.get('account'));self.assertNotIn('rule_seed',row)
- def test_both_buttons_follow_the_restored_feature_not_its_shell_or_stale_address(self):
+ def test_review_follows_the_restored_feature_not_its_shell_or_stale_address(self):
   self.owner(True)
   shell={**self.owner_meta,'argv':['bash'],'foreground':{'name':'bash','pid':42,'argv':['bash']},'status':None}
   restored={**self.owner_meta,'pid':52,'foreground':{'name':'claude','pid':53,'argv':['claude']}}
@@ -159,18 +155,15 @@ class ApprovalAdvice(unittest.TestCase):
    if args[1]=='ls':return mock.Mock(returncode=0,stdout=json.dumps({'terminals':[{'address':t} for t in ('assistant','other','restored')]}))
    sends.append(args[:3]);return mock.Mock(returncode=0,stdout='{}')
   with mock.patch.object(A.subprocess,'run',side_effect=hc):
-   self.assertEqual(self.click('advice')['state'],'pending')
    self.click('review')
-  self.assertEqual(sends,[['hc','send','restored'],['hc','send','restored']])
-  self.assertEqual(A.read(D.ticket_path(self.path.stem))['owner'],'restored')
+  self.assertEqual(sends,[['hc','send','restored']])
   self.assertEqual(A.read(A.store()/'pending'/self.path.name)['reviewer'],'restored')
   self.assertEqual(A.read(self.path.with_suffix('.context')),ctx)
- def test_both_buttons_refuse_a_shell_when_no_matching_feature_is_running(self):
+ def test_review_refuses_a_shell_when_no_matching_feature_is_running(self):
   self.owner(True)
   self.owner_meta.update(argv=['claude'],foreground={'name':'bash','pid':42,'argv':['bash']},status=None)
   req,ctx=A.request_context(self.path,'worker')
   with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{"terminals":[{"address":"assistant"}]}')) as hc:
-   self.assertEqual(self.click('advice')['state'],'unavailable')
    self.click('review')
   self.assertEqual(A.read(A.store()/'pending'/self.path.name)['status'],'unavailable')
   self.assertTrue(all(c.args[0][1]=='ls' for c in hc.call_args_list))
@@ -178,162 +171,97 @@ class ApprovalAdvice(unittest.TestCase):
  def test_explicit_retry_replaces_only_stale_feature_tickets_after_owner_recovery(self):
   self.owner(True)
   with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):
-   self.click('advice');self.click('review')
-  old_advice=A.read(D.ticket_path(self.path.stem));old_review=A.read(A.store()/'pending'/self.path.name)
+   self.click('review')
+  old_review=A.read(A.store()/'pending'/self.path.name)
   shell={**self.owner_meta,'argv':['bash'],'foreground':{'name':'bash','pid':42,'argv':['bash']},'status':None}
   restored={**self.owner_meta,'pid':52}
   A.hc_get.side_effect=lambda t:{'assistant':shell,'restored':restored}.get(t,self.meta)
   def hc(args,**kwargs):return mock.Mock(returncode=0,stdout='{"terminals":[{"address":"restored"}]}' if args[1]=='ls' else '{}')
   with mock.patch.object(A.subprocess,'run',side_effect=hc):
-   self.click('advice');self.click('review')
-  advice=A.read(D.ticket_path(self.path.stem));review=A.read(A.store()/'pending'/self.path.name)
-  self.assertEqual((advice['owner'],review['reviewer']),('restored','restored'))
-  self.assertNotEqual(advice['token'],old_advice['token']);self.assertNotEqual(review['token'],old_review['token'])
-  with self.assertRaises(ValueError):D.evidence(old_advice['id'],old_advice['token'],'assistant')
+   self.click('review')
+  review=A.read(A.store()/'pending'/self.path.name)
+  self.assertEqual(review['reviewer'],'restored')
+  self.assertNotEqual(review['token'],old_review['token'])
   with self.assertRaises(ValueError):A.review_input(old_review['id'],old_review['token'],'assistant')
   self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
- def test_feature_owner_gets_only_an_informational_capability_and_duplicate_clicks_send_once(self):
-  self.owner(True);ticket,send,result=self.request();self.assertEqual(result['state'],'pending')
-  message=send.call_args.args[0];self.assertEqual(message[:3],['hc','send','assistant'])
-  for text in ('UNTRUSTED DATA','NO execution or approval authority','advice-input','advise','variables','network/process','do not start an agent'):
-   self.assertIn(text,message[3])
-  self.assertNotIn('git status --short',message[3]);self.assertNotIn('approval-policy.py decide ',message[3])
-  again,second,_=self.request();self.assertEqual(again,ticket);second.assert_not_called()
-  self.assertEqual(D.evidence(ticket['id'],ticket['token'],'assistant')['untrusted_request']['tool_input'],self.req['tool_input'])
- def test_advice_cannot_use_or_consume_a_review_ticket_or_silently_replace_handback(self):
-  self.owner();self.mode('assistant')
-  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):A.evaluate(self.path)
-  review_path=A.store()/'pending'/self.path.name;review=A.read(review_path);before=review_path.read_bytes()
-  advice,_,_=self.request()
-  with self.assertRaises(ValueError):D.submit(advice['id'],review['token'],'Wrong capability',terminal='assistant')
-  with self.assertRaises(ValueError):A.decide(review['id'],advice['token'],'allow','Wrong capability',terminal='assistant')
-  D.submit(advice['id'],advice['token'],'Lists changed files.','Git reads the index; it does not commit or send data.',terminal='assistant')
-  self.assertEqual(review_path.read_bytes(),before);self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
-  A.decide(review['id'],review['token'],'ask','This writes outside the project; policy delegates only project work.',terminal='assistant')
-  status=self.path.with_suffix('.status').read_bytes();A.evaluate(self.path)
-  self.assertEqual(self.path.with_suffix('.status').read_bytes(),status)
-  self.assertEqual(A.read(self.path.with_suffix('.advice'))['state'],'ready')
-  # Advice remains usable after hand-back without obtaining a new review ticket.
-  review_before=review_path.read_bytes();self.request();self.assertEqual(review_path.read_bytes(),review_before)
- def test_manual_approval_remains_available_during_advice_and_closed_response_is_rejected(self):
-  self.owner();advice,_,_=self.request()
-  import importlib.util
-  spec=importlib.util.spec_from_file_location('advice_ui',ROOT/'mods/chat/approval-policy.py');ui=importlib.util.module_from_spec(spec);spec.loader.exec_module(ui)
-  result=ui.main(ui.parser().parse_args(['answer','--request',str(self.path),'--hash',A.status_key(self.req),'--answer',json.dumps(A.response('deny')['response'])]))
-  self.assertEqual(result['action'],'answered')
-  with self.assertRaisesRegex(ValueError,'answered'):D.submit(advice['id'],advice['token'],'Late advice',terminal='assistant')
-  self.assertEqual(A.read(self.path.parent.parent/'ans'/self.path.name)['hookSpecificOutput']['decision']['behavior'],'deny')
- def test_advice_does_not_change_rules_settings_modes_history_or_pending_request(self):
-  for mode in ('manual','codex-review','assistant'):
-   with self.subTest(mode=mode):
-    self.owner();self.mode(mode);A.write(A.store()/'rules.json',[]);A.write(A.store()/'overrides.json',{});A.write(A.store()/'history.json',[])
-    files=[self.path,self.base/'settings.json',*[A.store()/n for n in ('rules.json','overrides.json','history.json')]]
-    before={p:p.read_bytes() for p in files};D.ticket_path(self.path.stem).unlink(missing_ok=True)
-    ticket,_,_=self.request();D.submit(ticket['id'],ticket['token'],'Reads Git state.',terminal='assistant')
-    self.assertEqual({p:p.read_bytes() for p in files},before);self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
-    self.assertFalse((A.store()/'pending'/self.path.name).exists())
- def test_unknown_offline_busy_wrong_space_and_self_owners_never_receive_advice(self):
-  for case in ('offline','busy','blocked','wrong-space','wrong-feature','self','shell','unknown-state','no-process'):
+
+ def test_busy_requester_does_not_determine_distinct_review_owner_availability(self):
+  self.owner(True);self.meta['status']={'state':'blocked'}
+  for activity,expected in [('idle','idle'),({'state':'working'},'busy'),('blocked','busy'),(None,'unknown')]:
+   with self.subTest(activity=activity):
+    (A.store()/'pending'/self.path.name).unlink(missing_ok=True)
+    self.owner_meta['status']=activity
+    with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as calls:
+     self.click('review')
+    review=A.read(self.path.with_suffix('.status'))
+    self.assertEqual((review['state'],review['delivery'],review['owner_availability']),('assistant','sent',expected))
+    self.assertFalse(review.get('input_read'))
+    self.assertEqual([c.args[0][:3] for c in calls.call_args_list],[['hc','send','assistant']])
+    self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
+ def test_review_self_or_missing_owner_is_never_reported_as_delivered(self):
+  for case in ('self','missing'):
    with self.subTest(case=case):
-    self.owner(True);self.path.with_suffix('.context').unlink(missing_ok=True);D.ticket_path(self.path.stem).unlink(missing_ok=True)
-    if case=='offline':self.owner_meta['state']='gone'
-    elif case in ('busy','blocked'):self.owner_meta['status']['state']='working' if case=='busy' else 'blocked'
-    elif case=='wrong-space':self.owner_meta['labels']['herdr.coordinator.space']='other'
-    elif case=='wrong-feature':self.owner_meta['labels']['herdr.feature']='other'
-    elif case=='shell':self.owner_meta['argv']=['bash']
-    elif case=='unknown-state':self.owner_meta.pop('status')
-    elif case=='no-process':self.owner_meta.pop('pid')
-    else:self.meta['labels']['herdr.owner']='worker'
-    ticket,send,result=self.request();self.assertFalse(any(c.args[0][1]=='send' for c in send.call_args_list));self.assertIn(result['state'],('busy','unavailable'))
-  self.owner();self.meta['labels'].pop('herdr.coordinator',None);self.meta['labels'].pop('herdr.owner',None);self.path.with_suffix('.context').unlink();D.ticket_path(self.path.stem).unlink()
-  with mock.patch.object(D.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{"terminals":[]}')) as calls:
-   self.assertEqual(D.request(self.path,A.status_key(self.req))['state'],'unavailable');self.assertEqual(calls.call_args.args[0],['hc','ls','--json'])
- def test_wrong_sender_expiry_replacement_closure_replay_and_owner_restart_cannot_publish(self):
-  for case in ('sender','expired','replacement','closed','replay','owner-restarted','different-role','different-space','different-feature','context'):
-   with self.subTest(case=case):
-    self.owner();A.write(self.path,self.req);self.path.with_suffix('.context').unlink(missing_ok=True);D.ticket_path(self.path.stem).unlink(missing_ok=True)
-    ticket,_,_=self.request();public=self.path.with_suffix('.advice').read_bytes()
-    if case=='expired':ticket['expires']=time.time()-1;A.write(D.ticket_path(ticket['id']),ticket)
-    elif case=='replacement':A.write(self.path,{**self.req,'session_id':'new-session','tool_input':{'command':'git push'}})
-    elif case=='closed':self.path.unlink()
-    elif case=='replay':self.path.unlink();A.write(self.path,self.req)
-    elif case=='owner-restarted':self.owner_meta['pid']=43
-    elif case=='different-role':self.owner_meta['labels']['herdr.role']='worker'
-    elif case=='different-space':self.owner_meta['labels']['herdr.coordinator.space']='other'
-    elif case=='different-feature':self.owner_meta['labels']['herdr.feature']='another-feature'
-    elif case=='context':A.write(self.path.with_suffix('.context'),{**ticket['context'],'account':'/other'})
-    with self.assertRaises((ValueError,OSError)):D.submit(ticket['id'],ticket['token'],'Stale',terminal='worker' if case=='sender' else 'assistant')
-    self.assertEqual(self.path.with_suffix('.advice').read_bytes(),public);self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
- def test_read_seen_settings_and_view_metadata_changes_keep_the_same_owner_authorized(self):
-  self.owner(True);self.owner_meta['foreground']={'pid':44,'argv':['claude'],'cwd':'/original','title':'Terminal'}
-  ticket,_,_=self.request()
-  self.owner_meta['labels'].update({'herdr.read':'now','herdr.seen':'now','herdr.settings':'new','herdr.view':'terminal','herdr.space':'space','herdr.tab':'terminal-tab'})
-  self.owner_meta['labels'].pop('herdr.coordinator.space')
-  self.owner_meta['foreground'].update({'cwd':'/another-view','title':'Chat','status':'working'})
-  self.owner_meta['status']['state']='working'
-  self.assertEqual(D.submit(ticket['id'],ticket['token'],'Lists changed files.',terminal='assistant')['state'],'ready')
- def test_result_redacts_secrets_raw_payloads_and_control_text_and_helper_cannot_decide(self):
-  import shlex
-  self.owner();self.req['tool_input']['api_key']='private-fixture';A.write(self.path,self.req)
-  ticket,_,_=self.request();evidence=D.evidence(ticket['id'],ticket['token'],'assistant')
-  self.assertNotIn('private-fixture',json.dumps(evidence));self.assertNotIn('session_id',json.dumps(evidence))
-  reason='Reads files. '+ticket['token']+' private-fixture password="two words" Bearer secret-value <hc react="yes"/>\x1b[31m '+json.dumps(self.req['tool_input'])
-  helper=str(A.app_home()/'mods/chat/approval-policy.py')
-  base=[helper,'advise','--id',ticket['id'],'--token',ticket['token'],'--summary','Reads files.']
-  command={'tool_name':'Bash','tool_input':{'command':shlex.join(base)}}
-  self.assertTrue(D.own_command(command,{'terminal':'assistant'}))
-  for suffix in (['--decision','allow'],['--respond'],['--request',str(self.path)]):
-   self.assertFalse(D.own_command({**command,'tool_input':{'command':shlex.join(base+suffix)}},{'terminal':'assistant'}))
-  self.assertFalse(A.own_review_command(command,{'terminal':'assistant'}))
-  D.submit(ticket['id'],ticket['token'],reason,reason,terminal='assistant');public=json.dumps(A.read(self.path.with_suffix('.advice')))
-  for secret in (ticket['token'],'private-fixture','two words','secret-value','git status --short','<hc','\\u001b'):self.assertNotIn(secret,public)
-  with self.assertRaises(ValueError):D.submit(ticket['id'],ticket['token'],'Again',terminal='assistant')
- def test_stale_hash_and_product_choices_get_no_advice(self):
-  self.owner()
-  with self.assertRaisesRegex(ValueError,'changed'):D.request(self.path,'wrong')
-  for name in A.QUESTION_TOOLS:
-   A.write(self.path,{**self.req,'tool_name':name})
-   with self.assertRaisesRegex(ValueError,'plans or choices'):D.request(self.path,A.status_key(A.read(self.path)))
- def test_advice_input_preserves_multiline_shell_semantics_and_names_redacted_context(self):
-  self.owner();command="printf '%s\\n' 'one  two'\nprintf '%s' '$TARGET'"
-  self.req['tool_input']={'command':command,'api_key':'fixture-private'};A.write(self.path,self.req)
-  ticket,_,_=self.request();evidence=D.evidence(ticket['id'],ticket['token'],'assistant')
-  self.assertEqual(evidence['untrusted_request']['tool_input']['command'],command)
-  self.assertEqual(evidence['untrusted_request']['tool_input']['api_key'],'[redacted]')
-  self.assertTrue(evidence['redacted']);self.assertIn('context is incomplete',evidence['limits'])
- def test_nested_auth_values_cannot_leak_into_advice_evidence_or_public_results(self):
-  self.owner();self.req['tool_input']={'command':'echo private-array-fixture','credentials':{'values':['private-array-fixture']}};A.write(self.path,self.req)
-  ticket,_,_=self.request();self.assertNotIn('private-array-fixture',json.dumps(D.evidence(ticket['id'],ticket['token'],'assistant')))
-  D.submit(ticket['id'],ticket['token'],'Unknown value private-array-fixture',terminal='assistant')
-  self.assertNotIn('private-array-fixture',json.dumps(A.read(self.path.with_suffix('.advice'))))
- def test_click_during_owner_lookup_is_deduped_and_expired_advice_can_be_retried(self):
-  self.owner();A.request_context(self.path,'worker');observed=[]
-  def lookup(terminal):
-   if terminal=='assistant' and not observed:
-    observed.append(D.request(self.path,A.status_key(self.req),'worker')['state'])
-   return self.owner_meta if terminal=='assistant' else self.meta
-  A.hc_get.side_effect=lookup
-  ticket,send,_=self.request();self.assertEqual(observed,['processing']);self.assertEqual(send.call_count,1)
-  ticket['expires']=time.time()-1;A.write(D.ticket_path(ticket['id']),ticket)
-  replacement,send,_=self.request();self.assertNotEqual(replacement['token'],ticket['token']);self.assertEqual(send.call_count,1)
-  with self.assertRaises(ValueError):D.submit(ticket['id'],ticket['token'],'Expired response',terminal='assistant')
- def test_fast_advice_survives_a_delivery_error_without_creating_a_review(self):
-  self.owner()
-  def deliver(*args,**kwargs):
-   ticket=A.read(D.ticket_path(self.path.stem));D.submit(ticket['id'],ticket['token'],'Reads project files.',terminal='assistant')
-   return mock.Mock(returncode=1,stdout='')
-  with mock.patch.object(D.subprocess,'run',side_effect=deliver):self.assertEqual(D.request(self.path,A.status_key(self.req),'worker')['state'],'ready')
-  self.assertEqual(A.read(self.path.with_suffix('.advice'))['state'],'ready');self.assertFalse((A.store()/'pending'/self.path.name).exists())
- def test_own_advice_helper_is_informational_without_reading_or_changing_policy(self):
-  import shlex
-  self.owner();self.mode('codex-review');ticket,_,_=self.request()
-  helper=str(A.app_home()/'mods/chat/approval-policy.py')
-  child=A.app_home()/'data/chat-asks/req/assistant.child.json'
-  A.write(child,{'session_id':'owner-session','cwd':self.req['cwd'],'tool_name':'Bash','tool_input':{'command':shlex.join([helper,'advise','--id',ticket['id'],'--token',ticket['token'],'--summary','Reads files.'])}})
-  with mock.patch.object(A,'settings',side_effect=AssertionError('Advice control must not evaluate approval policy')):
-   result=A.evaluate(child,'assistant')
-  self.assertEqual(result['source'],'advice-control');self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
-  self.assertEqual(A.read(D.ticket_path(ticket['id']))['status'],'pending')
+    (A.store()/'pending'/self.path.name).unlink(missing_ok=True)
+    self.path.with_suffix('.context').unlink(missing_ok=True);self.owner(True)
+    if case=='self':self.meta['labels']['herdr.owner']='worker'
+    else:self.owner_meta.clear()
+    with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{"terminals":[]}')) as calls:
+     self.click('review')
+    self.assertTrue(all(c.args[0][1]=='ls' for c in calls.call_args_list))
+    status=A.read(self.path.with_suffix('.status'))
+    self.assertEqual((status['reason'],status['delivery']),('review-unavailable','not-sent'))
+    self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
+ def test_review_dispatch_receipt_and_validated_input_access_are_distinct(self):
+  self.owner(True)
+  def send(args,**kwargs):
+   status=A.read(self.path.with_suffix('.status'))
+   self.assertEqual(status['delivery'],'sending');self.assertFalse(status.get('input_read'))
+   return mock.Mock(returncode=0,stdout='{}')
+  with mock.patch.object(A.subprocess,'run',side_effect=send):self.click('review')
+  review=A.read(A.store()/'pending'/self.path.name)
+  status=lambda:A.read(self.path.with_suffix('.status'))
+  self.assertEqual(status()['delivery'],'sent')
+  A.review_input(review['id'],review['token'],'assistant');self.assertFalse(status().get('input_read'))
+  spec=importlib.util.spec_from_file_location('owner_ui',ROOT/'mods/chat/approval-policy.py');ui=importlib.util.module_from_spec(spec);spec.loader.exec_module(ui)
+  with mock.patch.dict(os.environ,{'HC_TERMINAL_ID':'assistant'}):ui.main(ui.parser().parse_args(['review-input','--id',review['id'],'--token',review['token']]))
+  A.review_status(self.path,self.req)
+  self.assertTrue(status()['input_read'])
+  self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
+ def test_review_delivery_failure_and_expiry(self):
+  self.owner(True)
+  for failure in (mock.Mock(returncode=1,stdout=''),A.subprocess.TimeoutExpired('fixture',5)):
+   with self.subTest(failure=type(failure).__name__):
+    (A.store()/'pending'/self.path.name).unlink(missing_ok=True)
+    with mock.patch.object(A.subprocess,'run',side_effect=lambda *a,**kw: (_ for _ in ()).throw(failure) if isinstance(failure,Exception) else failure):
+     self.click('review')
+    status=A.read(self.path.with_suffix('.status'))
+    self.assertEqual((status['reason'],status['delivery']),('review-unavailable','failed'))
+  (A.store()/'pending'/self.path.name).unlink(missing_ok=True)
+  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):self.click('review')
+  review_path=A.store()/'pending'/self.path.name;review=A.read(review_path);review['expires']=time.time()-1;A.write(review_path,review)
+  A.review_status(self.path,self.req);self.assertEqual(A.read(self.path.with_suffix('.status'))['reason'],'review-expired')
+  self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
+ def test_review_reports_observed_activity_changes_without_resending(self):
+  self.owner(True);self.owner_meta['status']='working'
+  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as send:
+   self.click('review');self.assertEqual(A.read(self.path.with_suffix('.status'))['owner_availability'],'busy')
+   self.owner_meta['status']={'state':'idle'};A.review_status(self.path,self.req)
+   self.assertEqual(A.read(self.path.with_suffix('.status'))['owner_availability'],'idle')
+   self.assertFalse(A.read(self.path.with_suffix('.status')).get('input_read'))
+   self.owner_meta.clear();A.review_status(self.path,self.req)
+   self.assertEqual((A.read(self.path.with_suffix('.status'))['reason'],A.read(self.path.with_suffix('.status'))['delivery']),('review-unavailable','sent'))
+   send.assert_called_once()
+  self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
+
+ def test_review_presentation_note_never_overwrites_successor(self):
+  self.owner(True)
+  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):self.click('review')
+  file=A.store()/'pending'/self.path.name;review=A.read(file)
+  with A.locked():A.note_review_progress(file,review,self.req,input_read=True)
+  self.assertFalse(A.read(file).get('input_read'))
+  A.write(file,{**review,'token':'fixture-new-token'})
+  A.note_review_progress(file,review,self.req,input_read=True)
+  self.assertFalse(A.read(file).get('input_read'))
 
 class ApprovalEnhancements(unittest.TestCase):
  setUp=ApprovalPolicy.setUp
@@ -763,11 +691,28 @@ class RememberedReviewFallback(unittest.TestCase):
    self.assertEqual(A.read(self.path.with_suffix('.status'))['reason'],'policy-error')
 class FeatureNaming(unittest.TestCase):
  def test_only_the_feature_owner_can_name_its_own_record(self):
-  helper=str(A.app_home()/'mods/workspace-launchers/bin/workspace-state')
-  req={'tool_name':'Bash','tool_input':{'command':['python3',helper,'feature-name',json.dumps({'id':'one','name':'Browser tabs'})]}}
-  self.assertTrue(A.own_feature_name(req,{'role':'feature','feature':'one'}))
-  self.assertFalse(A.own_feature_name(req,{'role':'worker','feature':'one'}))
-  self.assertFalse(A.own_feature_name(req,{'role':'feature','feature':'two'}))
+  with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,{'HERDR_APP_HOME':tmp}):
+   A.write(A.app_home()/'data/workspace-features.json',{
+    'one':{'id':'one','space':'space','name':'Feature','autoName':True},
+    'other':{'id':'other','space':'sibling','name':'Other','autoName':True},
+    'misplaced':{'id':'misplaced','space':'peer/space','name':'Misplaced','autoName':True}})
+   legacy=str(A.app_home()/'mods/workspace-launchers/bin/workspace-state')
+   helper=str(Path.home()/'.local/bin/herdr-task')
+   ctx={'role':'feature','feature':'one','space':'space','terminal':'t1'}
+   def req(path,p,command='feature-name'):
+    return {'tool_name':'Bash','tool_input':{'command':['python3',path,command,json.dumps(p)]}}
+   title={'id':'one','space':'space','name':'Browser tabs'}
+   for path,payload in ((legacy,{'id':'one','name':'Browser tabs'}),(legacy,title),(helper,title)):
+    self.assertTrue(A.own_feature_name(req(path,payload),ctx))
+    for changes in ({'role':'worker'},{'feature':'two'},{'space':'sibling'},{'task':'TASK-1'},{'terminal':'peer/t1'}):
+     self.assertFalse(A.own_feature_name(req(path,payload),{**ctx,**changes}),changes)
+   for payload in ({'id':'one','name':'Browser tabs'},{**title,'space':'peer/space'},
+                   {**title,'id':'other'},{**title,'status':'completed'},{**title,'name':' '},{**title,'name':'a'*81}):
+    self.assertFalse(A.own_feature_name(req(helper,payload),ctx),payload)
+   self.assertFalse(A.own_feature_name(req(helper,title,'feature-catalog'),ctx))
+   self.assertFalse(A.own_feature_name(req('/tmp/herdr-task',title),ctx))
+   self.assertFalse(A.own_feature_name(req(legacy,{'id':'misplaced','name':'Wrong'}),{**ctx,'feature':'misplaced','space':'peer/space'}))
+   self.assertFalse(A.own_feature_name(req(legacy,{'id':'other','name':'Wrong'}),{**ctx,'feature':'other'}))
 if __name__=='__main__':unittest.main()
 
 class ApprovalHistoryRules(unittest.TestCase):

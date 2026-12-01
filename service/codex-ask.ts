@@ -20,6 +20,7 @@ export async function answerCodex(hc: Hc, addr: string, questions: any[], b: any
   const answers = questions.length > 1 ? (Array.isArray(b.answers) ? b.answers.map((x: unknown) => String(x ?? "")) : []) : [said(0) ?? ""];
   const steps = AS.codexSteps(questions, answers);
   if (!steps) throw new Error(questions.length > 1 ? "Answer every question first." : "Pick an answer first.");
+  if(addr.includes("/")&&steps.some(step=>step.paste!==undefined))return "Free text cannot be safely pasted into a blocked remote agent. Answer it in Terminal.";
   for (const step of steps) {
     const r = step.paste !== undefined ? await hc(["send", "--force", addr, step.paste]) : await hc(["keys", addr, ...step.keys]);
     if (r.code !== 0) return "It didn't go through: answer it in the terminal.";

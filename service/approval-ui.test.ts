@@ -9,6 +9,7 @@ const { rememberedControls }=await import('../mods/chat/approval-cards.js');
 const { AskCards }=await import('../mods/chat/cards.js');
 const { words, permissionStatus, requestHash }=await import('../core/asks.js');
 const { strip }=await import('../mods/chat/strips.js');
+const startPermission=(_ask:any,_action:string,cx:any,run:any)=>cx.spawn(run);
 const { default: Approvals }=await import('../mods/workspace-approvals/main.js');
 beforeEach(()=>{state.clear();writes=[];notices=[];commands=[];approvalResult={rows:[]};built.length=0;});
 test('Agents exposes a manual default plus role overrides without changing settings on render',()=>{
@@ -30,11 +31,11 @@ test('remembered execution grants are absent for plans/questions and bind the re
 });
 test('Ask Assistant button delegates the original request through the explicit helper route',async()=>{
  const ask={id:'worker.123.4',terminal:'worker',words:{kind:'permission'},req:{tool_name:'Bash',tool_input:{command:'git status | wc -l'}}};
- const review=rememberedControls(ask,{terminal:()=> 'assistant'}).find((c:any)=>c.label==='Ask Assistant')!;
+ const review=rememberedControls(ask,{terminal:()=> 'assistant',startPermission}).find((c:any)=>c.label==='Ask Assistant')!;
  approvalResult={action:'wait',reason:'Requesting Assistant review.'};
  await review.fn({spawn:async(fn:any)=>fn({notify(){}})});
  expect(commands).toHaveLength(1);
- expect(commands[0].slice(0,2)).toEqual(['python3',['/test-app/mods/chat/approval-policy.py','review','--request','/test-app/data/chat-asks/req/worker.123.4.json','--terminal','worker']]);
+ expect(commands[0].slice(0,2)).toEqual(['python3',['/test-app/mods/chat/approval-policy.py','review','--request','/test-app/data/chat-asks/req/worker.123.4.json','--terminal','worker','--hash',requestHash(ask.req)]]);
  const req=ask.req,approval=permissionStatus(req,{version:1,request_hash:requestHash(req),state:'person',reason:'assistant-asked',review_reason:'The script destination is unknown. Please choose.'})!;
  const cards=new AskCards({reply(){}},{}),strips:any[]=cards.strips({...ask,approval});
  expect(strips.find((s:any)=>s.key==='status-detail')?.text).toBe(approval.detail);
@@ -72,7 +73,7 @@ test('Advice binds the original hash and keeps Allow Deny and Ask Assistant avai
  const req={session_id:'original',tool_name:'Bash',tool_input:{command:'cp report /tmp/report'}},id='worker.123.4',hash=requestHash(req),replies:any[]=[];
  const metadata={version:1,request_hash:hash,state:'person',reason:'assistant-asked',review_reason:'This writes outside the project.'};
  const advice={version:1,request_hash:hash,state:'pending',owner:'owner',owner_type:'feature',expires:Date.now()/1000+600};
- const cards=new AskCards({terminal:()=> 'worker',reply:(_a:any,text:string)=>replies.push(text)},{});
+ const cards=new AskCards({terminal:()=> 'worker',startPermission,reply:(_a:any,text:string)=>replies.push(text)},{});
  const ask:any={id,req,words:words(req),approval:permissionStatus(req,metadata)};
  const initial:any[]=cards.strips(ask),controls=initial.find((s:any)=>s.key==='actions').ctls;
  await controls.find((c:any)=>c.label==='Advice').fn({spawn:async(fn:any)=>fn({notify(){}})});
@@ -88,20 +89,61 @@ test('Advice binds the original hash and keeps Allow Deny and Ask Assistant avai
  ask.approval=permissionStatus(req,metadata,{...advice,state:'ready',summary:'Copies the file.',detail:'The destination may already exist.'});
  const ready:any[]=cards.strips(ask);expect(ready.find((s:any)=>s.key==='status-detail').text).toContain(metadata.review_reason);
 });
+test('native cards visibly distinguish Advice not sent from review waiting on a busy owner',()=>{
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},base={version:1,request_hash:requestHash(req)};
+ const review={...base,state:'assistant',reviewer:'feature',reason:'review-pending',delivery:'sent',owner_availability:'busy'};
+ const advice={...base,state:'busy',delivery:'not-sent',owner_availability:'busy'};
+ const click=()=>{throw Error('fixture must never send')};
+ const cards=new AskCards({reply:click,startPermission:click},{});
+ const ask={id:'fixture.1',req,words:words(req),approval:permissionStatus(req,review,advice)};
+ const strips:any[]=cards.strips(ask);
+ expect(strips.find(s=>s.key==='status-detail').text).toContain('acknowledgment not confirmed');
+ expect(strips.find(s=>s.key==='status-detail').text).toContain('busy or blocked');
+ expect(strips.find(s=>s.key==='advice-summary').text).toContain('Advice was not sent');
+ expect(strips.find(s=>s.key==='information-note').text).toContain('return the decision to you');
+ const actions=strips.find(s=>s.key==='actions').ctls;
+ expect(actions.filter((c:any)=>['Allow once','Deny','Advice'].includes(c.label)).every((c:any)=>!c.disabled)).toBe(true);
+ expect(strips.find(s=>s.key==='review-action').ctls[0].disabled).toBe(true);
+ ask.approval=permissionStatus(req,{...review,state:'person',reason:'review-unavailable',delivery:'failed'},{...advice,state:'unavailable',delivery:'failed'});
+ const failed:any[]=cards.strips(ask);
+ expect(failed.find(s=>s.key==='status-detail').text).toContain('Review delivery failed');
+ expect(failed.find(s=>s.key==='advice-summary').text).toContain('Advice delivery failed');
+ expect(failed.find(s=>s.key==='review-action').ctls[0].disabled).toBe(false);
+});
 test('the approval manager holds and releases dialog keyboard ownership',()=>{
  const c:any=new Approvals(),cx:any={focus_handle:()=>({focus(){}}),spawn(){},timer:{every(){}}};c.init({},cx);expect(state.get('keyboard.holder').who).toContain('dialog:approvals:');c.close();expect(state.get('keyboard.holder').who).toBeNull();
 });
-test('task pipeline grants toast the returned deny or pending outcome, never an invented allow',async()=>{
+test('task pipeline grant feedback distinguishes a saved partial rule from a decision receipt',async()=>{
  for(const action of ['deny','wait','allow']){
-  notices=[];approvalResult={action,reason:'Actual pipeline result'};
-  const controls=rememberedControls({id:'fixture',words:{kind:'permission'},req:{tool_name:'Bash',tool_input:{command:'git status | wc -l'}}},{terminal:()=> 'fixture'});
-  await controls[0].fn({spawn:async(fn:any)=>fn({notify(){}})});
-  expect(notices[0].title).toBe(action==='deny'?'Request denied by a saved rule':action==='wait'?'Rules saved · request still waiting':'Allowed for this task/session');
-  expect(notices[0].body).toBe('Actual pipeline result');
+  approvalResult={action,reason:'Actual pipeline result'};
+  let outcome:any;
+  const req={tool_name:'Bash',tool_input:{command:'synthetic pipeline'}};
+  const controls=rememberedControls({id:'fixture',words:{kind:'permission'},req},{terminal:()=> 'fixture',startPermission:async(_a:any,_action:string,_cx:any,run:any)=>{outcome=await run();}});
+  await controls[0].fn({});
+  expect(outcome).toBe(action==='wait'?'saved':'delivered');
+  expect(commands.at(-1)[1]).toContain(requestHash(req));
  }
 });
 
 test('closing immediately saves review policy to its captured space, without saving stale scope text',async()=>{
  let saved:any;const view:any={scope:'first',approvalBoxScope:'first',approvalGeneration:0,approvalBox:{value:()=> 'Only local tests'},chain:()=>[{value:''}],target(next:any,scope:string){return(next.spaces[scope]??={})},drop(){},apply:async(fn:any)=>{const next:any={spaces:{}};await Promise.resolve();fn(next);saved=next;}};
  const done=approvalsFlush(view);view.scope='second';await done;expect(saved.spaces.first.approvals.policy).toBe('Only local tests');expect(saved.spaces.second).toBeUndefined();saved=null;await approvalsFlush(view);expect(saved).toBeNull();
+});
+
+test('cancel independent Advice uses the original attempt even in another native view; no decision is sent', async()=>{
+ const id='worker.123.4',attempt='1'.repeat(32),req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},hash=requestHash(req);
+ const base={version:1,request_hash:hash,request_id:id};
+ const approval=permissionStatus(req,{...base,state:'person',reason:'manual'},{...base,source:'worker',state:'pending',attempt,expires:Date.now()/1000+14},id);
+ const cards=new AskCards({terminal:()=> 'worker',reply(){throw Error('Must not answer')},startPermission}, {});
+ const ask={id,req,words:words(req),approval};
+ const strips:any[]=cards.strips(ask);
+ const cancel=strips.find(s=>s.key==='advice-wait').ctls[0];
+ expect(cancel.label).toBe('Cancel advice');expect(cancel.disabled).toBe(false);
+ expect(strips.find(s=>s.key==='actions').ctls.slice(0,2).every((c:any)=>!c.disabled)).toBe(true);
+ const remoteStrips:any[]=cards.strips({...ask,machine:'other'});
+ const remote=remoteStrips.find(s=>s.key==='advice-wait').ctls[0];
+ expect(remote.disabled).toBe(true);
+ await cancel.fn({spawn:async(fn:any)=>fn({notify(){}})});
+ expect(commands[0][1]).toEqual(['/test-app/mods/chat/approval-policy.py','cancel-advice','--request',`/test-app/data/chat-asks/req/${id}.json`,'--terminal','worker','--hash',hash,'--attempt',attempt]);
+ expect(commands).toHaveLength(1);
 });

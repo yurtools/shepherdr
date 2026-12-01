@@ -3,6 +3,8 @@ import { readFileSync } from 'node:fs';
 import { historyHost } from './chat-preparation.test';
 import { element } from './fake-gpui';
 import * as mentions from '../core/mentions.js';
+import { equal } from '../core/chat-preparation.js';
+import { taskTimelineInputs } from '../mods/chat/task-timeline.js';
 
 const source = readFileSync(new URL('../mods/chat/main.js', import.meta.url), 'utf8');
 const items = () => Array.from({ length: 320 }, (_, i) => ({ id: `m${i}`, kind: i % 3 ? 'agent' : 'user',
@@ -10,7 +12,7 @@ const items = () => Array.from({ length: 320 }, (_, i) => ({ id: `m${i}`, kind: 
 
 // Run the actual deferred native list callback after render has returned. This
 // verifies the one-element-per-requested-row contract, not GPUI scheduling.
-function deferred(h: any, prepared: any) {
+export function deferred(h: any, prepared: any) {
   const at = source.indexOf('(range) => {', source.indexOf('v_virtual_list("chat-rows"'));
   const end = source.indexOf('\n        })', at);
   const callback = source.slice(at, end + 10).replace(/\)$/, '');
@@ -81,13 +83,14 @@ test('updated project metadata preserves the same conversation; actual agent and
 
 function polling() {
   const method = (name: string) => {
-    const at = source.indexOf(`  async ${name}(`);
+    const at = source.search(new RegExp(`^  (?:async )?${name}\\(`, 'm'));
+    if (at < 0) return '';
     return source.slice(at, source.indexOf('\n  }', at) + 4);
   };
   let payload: any = { tasks: [{ ref: 'TEST-1', title: 'Test task', status: 'working' }], folder: '/repo' };
   let release: (() => void) | null = null, gate: Promise<void> | null = null;
-  const C = new Function('exec', 'mentions', 'spaces', `return class {${['loadTasks', 'loadReach', 'loadSpaceTasks'].map(method).join('\n')}}`)(
-    async () => { if (gate) await gate; return { code: 0, stdout: JSON.stringify(payload) }; }, mentions, () => []);
+  const C = new Function('exec', 'mentions', 'spaces', 'equal', 'taskTimelineInputs', `return class {${['loadTasks', 'loadReach', 'loadSpaceTasks', 'assistant', 'historyTaskInputs'].map(method).join('\n')}}`)(
+    async () => { if (gate) await gate; return { code: 0, stdout: JSON.stringify(payload) }; }, mentions, () => [], equal, taskTimelineInputs);
   const v: any = new C(); Object.assign(v, { addr: 'fixture', t: { cwd: '/repo' } });
   return { v, payload(value: any) { payload = value; }, pause() { gate = new Promise(resolve => { release = resolve; }); }, resume() { release?.(); release = null; gate = null; } };
 }
@@ -148,4 +151,30 @@ test('measurement recovery starts a new layout generation, and preparation error
   expect(h.v.error).toBe('synthetic preparation failure');expect(h.v.rows()).toBe(stable.rows);
   expect(h.v.historyCurrent(stable)).toBe(false);
   h.v.rowPlan=original;h.request();h.drain();expect(h.v.historyCurrent(h.v.history.snapshot)).toBe(true);
+});
+
+test('real task-list readers update composer data without replacing an unchanged role timeline', async () => {
+  for (const role of ['coordinator','feature','worker']) {
+    const h=historyHost(items()), p=polling();
+    Object.assign(h.v,{role,feature:role==='feature'?'feature-a':null});
+    h.v.t.labels={'herdr.role':role,'herdr.space':'space-a'};
+    h.v.loadTasks=p.v.loadTasks;h.v.loadSpaceTasks=p.v.loadSpaceTasks;
+    const row={id:1,key:'repo#1',ref:'TEST-1',folder:'/repo',title:'Test task',space:'space-a',feature:h.v.feature,status:'working',report:{text:'Checking',done:10,left:10},live:[{address:'worker',status:'working'}]};
+    const load=async(task:any)=>{
+      if(role==='worker'){
+        p.payload({folder:'/repo',tasks:[task]});await h.v.loadTasks();
+      }else{
+        p.payload([{folder:'/repo',tasks:[task]}]);await h.v.loadSpaceTasks();
+      }
+    };
+    await load(row);h.request();h.drain();const plan=h.v.history.snapshot, stats={...h.stats};
+    const source=role==='worker'?'tasks':'spaceTasks', original=h.v[source];
+    await load(structuredClone(row));expect(h.v[source]).toBe(original);
+    for(let i=0;i<5;i++){
+      await load({...row,report:{text:`Checking ${i}`,done:20+i,left:10-i},live:[{address:'worker',status:i%2?'idle':'working'}]});
+      expect(h.v[source][0].report.done).toBe(20+i);
+      expect(h.request()===plan).toBe(true);expect(h.v.historyCurrent(plan)).toBe(true);h.drain();
+    }
+    expect(h.stats).toEqual(stats);expect(h.v.history.snapshot===plan).toBe(true);
+  }
 });

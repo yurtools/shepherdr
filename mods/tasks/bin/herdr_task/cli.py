@@ -414,7 +414,7 @@ def main():
     ma = sub.add_parser("machines", help="other machines: keep the task tools in step there (sync), and what each machine reaches (reach)").add_subparsers(dest="machines")
     c = ma.add_parser("sync", help="install or update herdr-task, its helpers and the role templates on every connected machine (current ones are skipped)")
     c.add_argument("machine", nargs="*", help="only these machines (default: every connected one)")
-    c.add_argument("--check", action="store_true", help="only report each machine: current, out of date (and what), or can't reach; exits 1 unless all are current")
+    c.add_argument("--check", action="store_true", help="only report each machine: current, holds the source, out of date, failed, or can't reach; exits 1 unless all are current or hold the source")
     c.add_argument("--force", action="store_true", help="also replace a template someone changed there, or a newer copy")
     c.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     c.add_argument("--json", action="store_true")
@@ -484,6 +484,10 @@ def main():
     c = cmd("sandbox", cmd_sandbox, "whether Codex's sandbox (bwrap) can start on this machine, and the fix for it when it can't "
             "(asked once and kept; --check asks again)", id=False)
     c.add_argument("--check", action="store_true", help="ask again now")
+    from .revive import cmd_remote_session
+    c = sub.add_parser("_remote-session")
+    c.add_argument("request")
+    c.set_defaults(fn=cmd_remote_session, json=True)
     c = sub.add_parser("_track")
     c.add_argument("id")
     c.add_argument("address")

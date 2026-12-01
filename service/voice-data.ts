@@ -46,6 +46,7 @@ export const NOT_DATA: Record<string, string> = {
   "api:commands": "the / picker's command list above the message box",
   "api:reach": "the # picker's spaces above the message box (the same spaces as the snapshot's places)",
   "api:machines": "Find machines (Settings › Machines): reading it lists hosts nobody linked, pressing it logs in to them; only the person starts it (#967)",
+  "action:permission-state": "request-bound reconciliation for an in-flight card; its ordinary approval status is already in the chat snapshot",
   "action:earlier": "a chat's older messages: look chat reads further back itself",
 };
 
@@ -53,7 +54,7 @@ export const NOT_DATA: Record<string, string> = {
 export const WRITES = ["plugin", "limits-check", "send", "react", "secret", "secret-saved", "answer", "permission-info", "page-send", "page-note", "artifact-send",
   "artifact-note", "artifact-say", "artifact-delete", "browser-notes", "mode", "autopilot-run", "setting", "accept", "later", "close", "delete", "archive",
   "reopen", "task-resume", "schedule", "stop", "stop-job", "steer", "pin", "rename", "order", "move", "section", "space-remove", "space-commit",
-  "assistant-close", "tab-new", "tab-close", "tab-rename", "tab-switch", "tab-move", "restart", "model-pin", "rewind", "fork", "handback", "held-drop",
+  "assistant-close", "tab-new", "tab-close", "tab-rename", "tab-switch", "tab-move", "restart", "model-pin", "rewind", "discard-latest", "fork", "handback", "held-drop",
   "held-now", "read", "keys", "text", "dictation", "call", "machine-add", "machine-mac-open", "secrets-move", "serve-from", "pause", "usage",
   "automation", "effort", "model"];
 

@@ -3,10 +3,16 @@ import { readFileSync } from 'node:fs';
 import * as fences from '../core/chat-fences.js';
 import * as flow from '../core/chat-flowchart.js';
 import * as view from '../core/chat-view.js';
+import * as find from '../core/chat-find.js';
+import * as markdown from '../core/chat-find-markdown.js';
 import * as preparation from '../core/chat-preparation.js';
 import * as geometry from '../core/chat-layout.js';
 import { dayLabel, dayOf } from '../mods/chat/days.js';
-import { pilotLine } from '../core/chat-log.js';
+import { Conversation, pilotLine, records } from '../core/chat-log.js';
+import { element } from './fake-gpui';
+import * as permissionLayout from '../mods/chat/permission-layout.js';
+import * as permissionInteraction from '../mods/chat/permission-interaction.js';
+import * as taskTimeline from '../mods/chat/task-timeline.js';
 
 const source = readFileSync(new URL('../mods/chat/main.js', import.meta.url), 'utf8');
 function method(name: string) {
@@ -14,20 +20,25 @@ function method(name: string) {
   if (!match) return '';
   return source.slice(match.index, source.indexOf('\n  }', match.index) + 4);
 }
-const names = ['rows', 'rowPlan', 'spaced', 'spacedPlan', 'foldOf', 'key', 'guess', 'guessBare', 'findMatches', 'findRow',
-  'newsLines', 'newsPlan', 'resolveArts', 'resolveArtsPlan', 'timelineCards', 'timelinePlan',
-  'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory'];
-export function historyHost(items: any[], sharedRead: (key: string) => any = () => null) {
+const names = ['rows', 'rowPlan', 'spaced', 'spacedPlan', 'foldOf', 'key', 'guess', 'guessBare', 'projectFind', 'findData', 'findMatches', 'findRow', 'findOccurrence', 'syncFind', 'findStep', 'refreshFindLink',
+  'newsLines', 'newsPlan', 'resolveArts', 'resolveArtsPlan', 'timelineCards', 'timelinePlan', 'askTimelineCard',
+  'assistant', 'workerTasks', 'follow_bottom', 'measurer', 'refocus', 'pull', 'historyTaskInputs', 'patchTaskNews', 'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory',
+  'permissionContextCurrent', 'permissionBindingCurrent', 'currentPermissionRow', 'permissionPresentation', 'noteHistoryPress', 'historyRowClick', 'historyKeyCurrent', 'notePress',
+  'row', 'bar', 'barLayout', 'edges', 'hitBar', 'act'];
+export function historyHost(items: any[], sharedRead: (key: string) => any = () => null, zoom = () => 1) {
   const jobs: any[] = [], stats = { items: 0, keys: 0, guesses: 0, lookups: 0, notifies: 0 };
-  const dependencies: any = { ...fences, ...flow, ...view, ...geometry, ...preparation,
+  const dependencies: any = { ...fences, ...flow, ...view, ...geometry, ...preparation, ...find, ...markdown, ...permissionLayout, ...permissionInteraction, ...taskTimeline, permissionInner: permissionLayout.innerOf, typed: view.literal,
     // Pending/reply rows belong to "now". Keep calendar arithmetic real and the fixture clock fixed.
     Date: class extends Date { static now() { return 1795132800000; } },
-    dayLabel: (at: number) => `Day ${Math.floor(at / 86400000)}`, dayOf: (at: number) => Math.floor(at / 86400000) * 86400000, pilotLine,
+    dayLabel: (at: number) => `Day ${Math.floor(at / 86400000)}`, dayOf: (at: number) => Math.floor(at / 86400000) * 86400000, pilotLine, records,
     askAt: () => 1772946000000, openCard: () => null, assistant: () => false,
     linkCtl: (id: string, label: string, fn: any) => ({id,label,fn}),
-    inRender: (fn: any) => fn(), home: () => '/test-home', cardsOf: () => [], shared: sharedRead, zoomOf: () => 1, strips: { sig: () => '' } };
+    KEY_HOLDER: "keyboard.holder", dialogHolds: () => false, keysElsewhere: () => false, liveHolder: (x: any) => x,
+    inRender: (fn: any) => fn(), home: () => '/test-home', cardsOf: () => [], shared: sharedRead, zoomOf: zoom, unzoom: (n: any) => n == null ? n : n / zoom(), strips: { sig: () => '' },
+    div: () => element('div'), h_flex: () => element('h_flex'), v_flex: () => element('v_flex'), svg: (path: string) => element(path), addonOn: () => true };
   const C = new Function(...Object.keys(dependencies), `
-    const ACT=22,BAND_IN=4,ACT_ROW=26,GAP=16,QUIET_IN={top:5,bottom:6},FOLD=20,FOLD_TALL=28,LINE_H=21,PEEK_W=420;
+    const ACT=22,ACT_GAP=2,BAND_IN=4,ACT_ROW=26,GAP=16,QUIET_IN={top:5,bottom:6},FOLD=20,FOLD_TALL=28,LINE_H=21,PEEK_W=420;
+    ${source.slice(source.indexOf('const ICONS ='), source.indexOf('// A task\'s id as shown'))}
     const norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),taskRef=x=>x.ref;
     ${source.slice(source.indexOf('const wrapLines ='), source.indexOf('const ICONS ='))}
     ${source.slice(source.indexOf('function parts(text)'), source.indexOf('\nlet bound'))}
@@ -38,7 +49,7 @@ export function historyHost(items: any[], sharedRead: (key: string) => any = () 
     opened: new Set(), unfolded: new Set(), pending: [], replied: [], askEnds: [], asks: [], wasks: [], sasks: [],
     screenBusy: new Set(), screenErr: new Map(), accepting: new Set(), myReacts: new Map(),
     heights: new Map(), measuredAt: new Map(), rowRevisions: new Map(), results: new Map(), views: {},
-    t: { cwd: '/repo' }, phase: 'ready', status: () => 'blocked', column: () => 1000, findQuery: () => '', pickKey: () => 'pane',
+    t: { cwd: '/repo' }, phase: 'ready', paneMeasured: true, status: () => 'blocked', column: () => 1000, findQuery: () => '', pickKey: () => 'pane',
     resolveArts() { stats.lookups++; return new Map(); }, newsLines() { stats.lookups++; return { inline: new Map(), extra: [] }; },
     *resolveArtsPlan() { stats.lookups++; return new Map(); }, *newsPlan() { stats.lookups++; return { inline: new Map(), extra: [] }; },
     loadAskEnds() {}, workerTasks: () => new Map(), timelineCards: () => [], *timelinePlan() { return []; }, brief: () => null, pills: () => [], mentioned: () => [],
@@ -94,6 +105,191 @@ test('real media, artifact/news joins, cards, pending and action bands match the
   expect(actual).toEqual(JSON.parse(readFileSync(new URL('./fixtures/chat-preparation.json', import.meta.url), 'utf8')));
 });
 
+// Count the real row renderer's controls, not just the number of logical
+// band rows. Previously the bubble painted a second hover layer beyond its
+// own height, and only the band's layer had the always-visible feature flag.
+// These layers separate whenever an intrinsic Markdown height and the list's
+// reserved height disagree. The band is also the only row with a click target.
+function descendants(el: any): any[] {
+  return typeof el === 'object' && el?.kids ? [el, ...el.kids.flatMap(descendants)] : [];
+}
+function actionLabels(el: any) {
+  return descendants(el).flatMap(e => e.calls.filter(([name]: any) => name === 'accessibility_label').map(([,args]: any) => args[0]));
+}
+function paint(h: ReturnType<typeof historyHost>, row: any) {
+  h.v.hoverBand = row.blk;
+  h.v.rowBare = (r: any) => element(`content:${r.id}`);
+  return h.v.row(row, {}, 'fixture-');
+}
+const bandRows = (rows: any[]) => rows.filter(r => r.kind === 'band');
+const stamp = '2026-11-21T10:25:00Z';
+const logRecord = (off: number, payload: any) => ({ off, kind: 'J', data: JSON.stringify({ timestamp: stamp, type: 'response_item', payload }) });
+const replyRecord = (off: number, text: string) => logRecord(off, { type: 'message', role: 'assistant', content: [{ type: 'output_text', text }] });
+const conversation = (recs: any[], kind = 'codex') => { const c = new Conversation(kind); c.feed(recs); return c; };
+
+test('one reply paints one footer even when the virtual row and intrinsic content heights differ', () => {
+  const text = 'All sample checks passed.';
+  const conv = conversation([replyRecord(100, text)]);
+  const h = historyHost(conv.items); h.v.conv = conv; h.request(); h.drain();
+  const p = h.v.history.snapshot, body = p.index.get('a100'), band = p.index.get('ab:a100');
+  expect(bandRows(p.rows)).toHaveLength(1);
+  // A conservative list estimate of 54 px and a shorter (36 px) bubble.
+  // Before the fix, its negative-bottom layer was at 40 px, whereas the
+  // actual band's hover layer was at 58 px (both had the same clock).
+  p.measure(body.id, p.keys[p.positions.get(body.id)], 54, 1);
+  expect(p.geometry.sum(p.positions.get(band.id)) - p.geometry.sum(p.positions.get(body.id))).toBe(54);
+  const content = paint(h, body), footer = paint(h, band);
+  expect({ content: actionLabels(content), footer: actionLabels(footer).sort() }).toEqual({
+    content: [], footer: ['Create feature from this reply', 'copy', 'fork', 'react', 'reply'],
+  });
+  expect(body.bar).toBeUndefined();
+  const layout = h.v.barLayout(band.bar).parts;
+  expect(layout.filter((p: any) => p.what === 'time')).toHaveLength(1);
+  expect(layout.find((p: any) => p.what === 'feature').hover).toBe(false);
+  expect(band.bar).toMatchObject({ of: 'a100', target: text, text, at: Date.parse(stamp) });
+  // Hovering the bubble or band uses its block id, even while its measured
+  // height changes. The real band's hover layer reveals the controls, while
+  // feature and reaction pills remain in the non-hover layer.
+  const opacity = (el: any) => el.kids[1].calls.find(([name]: any) => name === 'opacity')[1][0];
+  h.v.hoverBand = body.blk; expect(opacity(h.v.row(band, {}))).toBe(1);
+  h.v.hoverBand = null; expect(opacity(h.v.row(band, {}))).toBe(0);
+  h.v.keepIcons = band.blk; expect(opacity(h.v.row(band, {}))).toBe(1);
+});
+
+test.each([
+  ['dark', { dim: '#a1a1aa', foreground: '#f4f4f5', accent: '#f59e0b', hover: '#3f3f46' }],
+  ['light', { dim: '#71717a', foreground: '#18181b', accent: '#b45309', hover: '#e4e4e7' }],
+] as const)('the %s create-feature flag is a neutral action, not a selected state', (_name, t) => {
+  const conv = conversation([replyRecord(100, 'All sample checks passed.')]);
+  const h = historyHost(conv.items); h.v.conv = conv;
+  h.v.pills = () => [{ emoji: '✅', you: true }, { emoji: '🎉', agent: true }];
+  h.request(); h.drain(); const [band] = bandRows(h.v.history.snapshot.rows);
+  const label = 'Create feature from this reply';
+  const call = (el: any, name: string) => el.calls.find(([n]: any) => n === name)?.[1][0];
+  const control = (els: any[], name: string) => els.find(el => call(el, 'accessibility_label') === name);
+  const render = () => descendants(h.v.row(band, t));
+  let els = render();
+  const flag = control(els, label);
+  expect(call(flag, 'text_color')).toBe(t.dim);
+  expect(flag.kids[0].kind).toBe('mods/chat/flag.svg');
+  // SHEP-25: the accessible label describes the action, without hover tooltips.
+  expect(call(flag, 'tooltip')).toBeUndefined();
+  expect(call(flag, 'selected')).toBeUndefined();
+  expect(call(flag, 'pressed')).toBeUndefined();
+  for (const name of [label, 'copy', 'fork', 'reply', 'react']) {
+    const icon = control(els, name);
+    expect(call(icon, 'id')).toBe(`${band.bar.id}:${name === label ? 'feature' : name}`);
+    expect(call(icon, 'text_color')).toBe(t.dim);
+    for (const state of ['hover', 'focus', 'active']) {
+      const style = element('style'); call(icon, state)(style);
+      expect(call(style, 'bg')).toBe(t.hover);
+      expect(call(style, 'text_color')).toBe(t.foreground);
+      if (state === 'active') expect(call(style, 'opacity')).toBe(0.8);
+    }
+    // Virtual rows remain handler-free: the real hit test routes the action.
+    expect(icon.calls.some(([n]: any) => n.startsWith('on_'))).toBe(false);
+  }
+  h.v.copied = band.bar.id; els = render();
+  expect(call(control(els, label), 'text_color')).toBe(t.dim);
+  const copy = control(els, 'copy');
+  expect(call(copy, 'text_color')).toBe(t.foreground);
+  expect(copy.kids[0].kind).toBe('mods/chat/check.svg');
+  const selected = els.find(el => call(el, 'border_color') === t.accent);
+  expect(call(selected, 'bg')).toBe(t.accent + '26');
+  expect(descendants(selected).some(el => el.kids.includes('✅'))).toBe(true);
+});
+
+test('same words and clock in separate log records keep distinct bands and action targets', () => {
+  const text = 'Repeated status.';
+  const conv = conversation([replyRecord(100, text), replyRecord(200, text), replyRecord(300, 'Next status.')]);
+  const h = historyHost(conv.items); h.v.conv = conv; h.v.pills = (id: string) => id === 'a200' ? [{ emoji: '✅', you: true }] : [];
+  h.request(); h.drain(); const p = h.v.history.snapshot, bands = bandRows(p.rows);
+  expect(bands.map(r => r.bar.of)).toEqual(['a100', 'a200', 'a300']);
+  expect(new Set(p.rows.map((r: any) => r.id)).size).toBe(p.rows.length);
+  expect(bands[0].bar.pills).toEqual([]); expect(bands[1].bar.pills).toEqual([{ emoji: '✅', you: true }]);
+  const calls: any[] = [];
+  h.v.copy = (text: string, id: string) => calls.push(['copy', text, id]);
+  h.v.openReactions = (bar: any) => calls.push(['react', bar.of, bar.target]);
+  h.v.featureFrom = (bar: any) => calls.push(['feature', bar.of, bar.target]);
+  h.v.fork = () => calls.push(['fork']); h.v.toggleReaction = (...args: any[]) => calls.push(['pill', ...args.slice(0, 3)]);
+  h.v.box = { focus() {} }; h.v.saveSoon = () => {};
+  const press = (row: any, what: string) => {
+    const part = h.v.barLayout(row.bar).parts.find((p: any) => p.what === what);
+    h.v.press = { x: part.x + part.w / 2, at: 1795132800000 };
+    expect(h.v.hitBar(p.index.get(row.bar.of))).toBeNull();
+    expect(h.v.hitBar(row)).toBe(what); h.v.act(row.bar, what, h.cx);
+  };
+  for (const row of bands) {
+    expect(actionLabels(paint(h, row))).toHaveLength(5);
+    expect(actionLabels(paint(h, p.index.get(row.bar.of)))).toEqual([]);
+    for (const what of ['copy', 'react', 'feature', 'fork', 'reply']) press(row, what);
+    expect(h.v.quote.text).toBe(row.bar.text);
+  }
+  press(bands[1], 'pill:✅');
+  expect(calls).toContainEqual(['copy', text, 'b:a100']); expect(calls).toContainEqual(['copy', text, 'b:a200']);
+  expect(calls).toContainEqual(['react', 'a200', text]); expect(calls).toContainEqual(['feature', 'a300', 'Next status.']);
+  expect(calls).toContainEqual(['pill', 'a200', text, '✅']); expect(calls.filter(c => c[0] === 'fork')).toHaveLength(3);
+});
+
+test('a person’s prompt and its attachment own one right-side footer; an unsent prompt has none', () => {
+  const at = Date.parse(stamp), text = 'Please check this picture.';
+  const h = historyHost([{ kind: 'user', id: 'u100', text, paths: ['/repo/sample.png'], images: 1, at },
+    { kind: 'user', id: 'u200', text: '/status', at }]);
+  h.v.pending = [{ id: 'pending', text: 'Not yet delivered.', waiting: true }];
+  h.request(); h.drain(); const p = h.v.history.snapshot, bands = bandRows(p.rows);
+  expect(bands.map(r => r.bar.of)).toEqual(['u100', 'u200']);
+  expect(bands[0].bar).toMatchObject({ side: 'user', target: text, at });
+  expect(actionLabels(paint(h, bands[0])).sort()).toEqual(['copy', 'react', 'reply', 'rewind']);
+  expect(actionLabels(paint(h, bands[1])).sort()).toEqual(['copy', 'react', 'reply']);
+  expect(actionLabels(paint(h, p.index.get('i:u100')))).toEqual([]);
+  expect(actionLabels(paint(h, p.index.get('pending')))).toEqual([]);
+  const parts = h.v.barLayout(bands[0].bar).parts;
+  expect(parts[0].what).toBe('time');
+  const rewind = parts.find((part: any) => part.what === 'rewind');
+  h.v.press = { x: rewind.x + rewind.w / 2, at: 1795132800000 };
+  expect(h.v.hitBar(bands[0])).toBe('rewind');
+  const targets: any[] = []; h.v.rewind = (bar: any) => targets.push(bar.of);
+  h.v.act(bands[0].bar, 'rewind', h.cx); expect(targets).toEqual(['u100']);
+});
+
+test('hidden tags, collapsed content, media and task activity do not acquire orphan footers', () => {
+  const long = 'Long sample.\n'.repeat(100), media = '![sample](/repo/sample.png)', code = '```js\nconst sample = 1;\n```';
+  const conv = conversation([replyRecord(100, '<hc no-reply/>'), replyRecord(200, '  \n '), replyRecord(300, '<hc suggest="next"/>'),
+    replyRecord(400, long), logRecord(500, { type: 'function_call', name: 'exec_command', call_id: 'fixture', arguments: '{"cmd":"pwd"}' }),
+    logRecord(600, { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<herdr-news task="DEMO-1" event="started">DEMO-1 started</herdr-news>' }] }),
+    replyRecord(700, media), replyRecord(800, code)]);
+  const h = historyHost(conv.items); h.v.conv = conv;
+  h.v.newsPlan = function* () { return { inline: new Map(conv.items.filter(x => x.kind === 'news').map(x => [x.id, { kind: 'tasknews', id: x.id, text: 'Task started' }])), extra: [] }; };
+  function check() {
+    h.request(); h.drain(); const p = h.v.history.snapshot;
+    expect(bandRows(p.rows).map(r => [r.bar.of, r.bar.text])).toEqual([['a400', long.trim()], ['a700', media], ['a800', code]]);
+    expect(p.rows.filter((r: any) => r.kind !== 'band' && r.bar)).toEqual([]);
+    expect(p.rows.some((r: any) => r.kind === 'tools')).toBe(true);
+    expect(p.rows.some((r: any) => r.kind === 'tasknews')).toBe(true);
+    expect(p.rows.some((r: any) => r.kind === 'imgs' && r.blk === 'a700')).toBe(true);
+    expect(p.rows.some((r: any) => r.kind === 'code' && r.blk === 'a800')).toBe(true);
+    return p;
+  }
+  expect(check().index.get('fold:a400').open).toBe(false);
+  h.v.unfolded.add('a400'); h.v.historyRevision = 1;
+  expect(check().index.get('fold:a400').open).toBe(true);
+});
+
+test('Claude same-message stream fragments and earlier-page rehydration keep a single final footer', () => {
+  const fragment = (off: number, id: string, text: string) => ({ off, kind: 'J', data: JSON.stringify({ type: 'assistant', timestamp: stamp, message: { id, content: [{ type: 'text', text }] } }) });
+  const earlier = fragment(50, 'earlier', 'Earlier reply.'), first = fragment(100, 'stream', 'First fragment.'), second = fragment(200, 'stream', 'Second fragment.');
+  const h = historyHost([]); h.v.kind = 'claude'; h.v.start = 100; h.v.status = () => 'working';
+  function publish(records: any[]) { h.v.conv = conversation(records, 'claude'); h.request(); h.drain(); return h.v.history.snapshot; }
+  expect(bandRows(publish([first]).rows)).toHaveLength(0);
+  expect(bandRows(publish([first, second]).rows)).toHaveLength(0);
+  h.v.status = () => 'idle'; const settled = publish([first, second]);
+  expect(bandRows(settled.rows).map(r => [r.id, r.bar.text])).toEqual([['ab:a100', 'First fragment.\n\nSecond fragment.']]);
+  h.v.start = 0; const restored = publish([earlier, first, second]);
+  expect(bandRows(restored.rows).map(r => r.id)).toEqual(['ab:a50', 'ab:a100']);
+  expect(restored.index.get('ab:a100').bar).toEqual(settled.index.get('ab:a100').bar);
+  expect(restored.rows.filter((r: any) => r.kind !== 'band' && r.bar)).toEqual([]);
+});
+
 test('cold native render queues the full preparation path without walking history', () => {
   const h = historyHost(large());
   h.request();
@@ -111,8 +307,8 @@ test('unchanged and hover render reuse all prepared rows, keys, estimates and in
 test('native history prepares user and assistant diagrams independently, retaining exact source and ordinary code',()=>{
   const at=1772946000000;
   const fence=(s:string,closed=true)=>'```mermaid\n'+s+(closed?'\n```':'');
-  const first='flowchart TD\n  A([Start]) --> B{Ready?}\n  B -->|Yes| C[Done]  ';
-  const second='graph LR; A --> B --> C';
+  const first='flowchart TD\n  A([Start]) --> B{Ready?}\n  B -->|Yes| C[Done]\n  C --> '+Array.from({length:12},(_,i)=>`V${i}[Step ${i}]`).join(' --> ')+'  ';
+  const second='graph LR; '+Array.from({length:13},(_,i)=>`H${i}[Step ${i}]`).join(' --> ');
   const incomplete='graph TD\nX --> Y';
   const items=[
     {kind:'agent',id:'agent',at,text:'Two diagrams:\n'+fence(first)+'\n'+fence(second)+'\n```js\nconst x = 42;\n```'},
@@ -138,6 +334,8 @@ test('native history prepares user and assistant diagrams independently, retaini
   const resized=h.v.rows().find((r:any)=>r.id===user.id);
   expect(resized.kind).toBe('diagram');
   expect(resized.drawing).toBe(user.drawing);
+  expect(h.v.guess(resized)).toBeLessThan(h.v.guess(user)+100);
+  expect(flow.fitFlowchart(resized.drawing,214).width).toBeLessThanOrEqual(214);
   const earlier=h.v.rows().find((r:any)=>r.blk==='stream'&&r.kind==='code');
   h.v.conv={items:items.map(x=>x.id==='stream'?{...x,text:fence(incomplete)}:x)};h.request();h.drain();
   const completed=h.v.rows().find((r:any)=>r.id===earlier.id);
@@ -172,7 +370,7 @@ test('every callback bounds all stages, and continuous fresh sources cannot star
 
 test('presentation changes retain painted rows but invalidate actions and work before the next draw', () => {
   for (const mutate of [(v: any) => v.width--, (v: any) => v.findQuery = () => 'Reply',
-    (v: any) => v.tasks = [], (v: any) => v.reach = {}, (v: any) => v.path = 'other',
+    (v: any) => v.tasks = [{ ref: 'NEW-1', title: 'New task' }], (v: any) => v.reach = {}, (v: any) => v.path = 'other',
     (v: any) => { v.unfolded.add('m0'); v.historyRevision++; }]) {
     const h = historyHost(large()); h.v.historyRevision = 0; h.request(); h.drain();
     const plan=h.v.history.snapshot;
@@ -265,7 +463,7 @@ test('old native event callbacks cannot act before redraw, after supersession, r
   h.request(); h.drain(); const final = h.v.historyEvent(h.v.history.snapshot, () => calls++);
   h.v.clearHistory(true); final(); expect(calls).toBe(1);
   // Test the actual integration uses the guard, rather than only its helper.
-  expect(source).toContain('.on_item_click(event('); expect(source).toContain('.on_item_secondary_click(event(');
+  expect(source).toContain('.on_item_click((key,cx) => this.historyRowClick(prepared,key,cx,sizes))'); expect(source).toContain('.on_item_secondary_click(event(');
   expect(source).toContain('if(prepared&&!this.historyCurrent(prepared))return;');
 });
 
@@ -275,4 +473,56 @@ test('Find uses prepared match counts and indexed match selection on every repai
  const p=h.v.history.snapshot;expect(p.findTotal).toBe(p.found.reduce((n:number,m:any)=>n+m.n,0));
  let offset=0;for(const match of p.found){h.v.findIdx=offset;expect(h.v.findRow(p.found)).toBe(match);offset+=match.n;}
  h.v.findIdx=p.findTotal+10;expect(h.v.findRow(p.found)).toBe(p.found.at(-1));
+});
+
+test('Find prepares literal occurrences, opens hidden source, keeps Copy and selects another hit after earlier pages',()=>{
+  const at=1772946000000;
+  const code=['const hit = 1;',...Array.from({length:40},(_,i)=>`// code line ${i}`),'const HIT = 2;'].join('\n');
+  const diagram='graph LR\nA[Review hit] --> B[Publish]  ';
+  const items=[{kind:'user',id:'u',text:'hit and HIT [a+b]',at},{kind:'agent',id:'a',text:'**hi**t `HIT`',at:at+1},
+    {kind:'agent',id:'c',text:'```js\n'+code+'\n```',at:at+2},{kind:'agent',id:'d',text:'```mermaid\n'+diagram+'\n```',at:at+3}];
+  const h=historyHost(items);h.v.findQuery=()=> 'hit';h.v.findIdx=0;h.request();h.drain();
+  let p=h.v.history.snapshot;expect(p.findTotal).toBe(7);
+  expect(p.found.filter((m:any)=>m.id.startsWith('c:'))).toHaveLength(2);
+  expect(p.rows.find((r:any)=>r.id==='c:h0').code).toBe(code);
+  expect(p.rows.find((r:any)=>r.id==='d:h0')).toMatchObject({source:true,findSource:true,code:diagram});
+  h.v.syncFind(p);for(let i=0;i<5;i++)h.v.findStep(1,p.rows,h.cx);
+  const selected=h.v.findSelected;expect(selected.text.slice(selected.start,selected.end)).toBe('HIT');expect(selected.id).toContain('c:c0');
+  h.v.conv={items:[{kind:'agent',id:'previous',text:'hit HIT',at:at-1000},...items]};h.request();h.drain();
+  p=h.v.history.snapshot;h.v.syncFind(p);expect(p.findTotal).toBe(9);expect(h.v.findSelected).toEqual(selected);expect(h.v.findIdx).toBe(7);
+  h.v.width=320;h.v.column=()=>284;h.request();h.drain();p=h.v.history.snapshot;h.v.syncFind(p);
+  expect(h.v.findSelected.text.slice(h.v.findSelected.start,h.v.findSelected.end)).toBe('HIT');expect(h.v.findSelected.ordinal).toBe(selected.ordinal);
+  h.v.findQuery=()=> '[a+b]';expect(h.v.findMatches(p.rows)).toEqual([]);h.request();h.drain();expect(h.v.history.snapshot.findTotal).toBe(1);
+  h.v.findQuery=()=> 'unavailable';h.request();h.drain();expect(h.v.history.snapshot.findTotal).toBe(0);
+  h.v.findQuery=()=> '';h.request();h.drain();p=h.v.history.snapshot;expect(p.rows.find((r:any)=>r.id==='d:c0').kind).toBe('diagram');expect(p.findTotal).toBe(0);
+  expect(items[0].text).toBe('hit and HIT [a+b]');
+});
+
+test('Find bounds occurrence storage and uses separate virtual rows for a long Markdown reply',()=>{
+  const at=1772946000000, long='first hit\n\n'+('A paragraph of retained text.\n\n'.repeat(80))+'**last hit**';
+  const h=historyHost([{kind:'agent',id:'long',text:long,at}]);h.v.findQuery=()=> 'hit';h.v.findIdx=0;h.request();h.drain();
+  let p=h.v.history.snapshot;expect(p.findTotal).toBe(2);expect(p.found[0].index).toBeLessThan(p.found[1].index);
+  expect(p.rows.find((r:any)=>r.kind==='band').bar.target).toBe(long);
+  h.v.conv={items:[{kind:'agent',id:'many',text:'x '.repeat(find.FIND_LIMITS.matches+100),at}]};h.v.findQuery=()=> 'x';h.request();h.drain();
+  p=h.v.history.snapshot;expect(p.findTotal).toBe(find.FIND_LIMITS.matches);expect(p.findLimited).toBe(true);
+});
+
+
+test('native rich Markdown and a file name keep their source and precise match context',()=>{
+  const at=1772946000000,table='| Key | Value |\n|---|---|\n| needle | |';
+  const h=historyHost([{kind:'agent',id:'table',text:table,at},{kind:'user',id:'image',text:'Picture',paths:['/synthetic/needle.png'],images:1,at:at+1}]);
+  h.v.findQuery=()=> 'needle';h.request();h.drain();const p=h.v.history.snapshot;
+  expect(p.findTotal).toBe(2);const rich=p.rows.find((r:any)=>r.id==='table');
+  expect(rich.text).toBe(table);expect(rich.find.contextOnly).toBe(true);expect(rich.find.projection).toBeUndefined();
+  expect(p.rows.find((r:any)=>r.kind==='imgs').find).toMatchObject({imageNames:true,hits:[{text:'needle.png',start:0,end:6}]});
+});
+
+
+test('Find keeps ordinary fenced source from a person on the person’s side',()=>{
+  const raw='My literal source:\n\n```js\nconst needle = 1;\n```';
+  const h=historyHost([{kind:'user',id:'person',text:raw,at:1772946000000}]);h.v.findQuery=()=> 'needle';h.request();h.drain();
+  const p=h.v.history.snapshot;expect(p.findTotal).toBe(1);
+  expect(p.rows.find((r:any)=>r.kind==='codehead')).toMatchObject({side:'user',code:'const needle = 1;'});
+  expect(p.rows.find((r:any)=>r.kind==='code')).toMatchObject({side:'user',code:'const needle = 1;'});
+  expect(p.rows.find((r:any)=>r.kind==='band').bar.target).toBe(raw);
 });

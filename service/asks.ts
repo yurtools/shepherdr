@@ -8,6 +8,7 @@ import { watch, readdirSync, readFileSync, writeFileSync, renameSync, existsSync
 import { join } from "node:path";
 import { DATA, appHome, writable } from "./paths.ts";
 import * as A from "../core/asks.js";
+import { PERMISSION_OBSERVE, permissionObservation, permissionKey, permissionLane } from "../core/permission-presentation.js";
 import type { Hub } from "./hub.ts";
 import { note as noteUsage } from "./usage.ts";
 
@@ -49,6 +50,43 @@ export class Asks {
   private hub: Hub | null = null;
   private watched: () => string[] = () => [];
   private polling = false;
+  private operations = new Set<string>();
+  // A remote listing that started before delivery may arrive after the
+  // answer receipt. Do not re-open that exact hook from its old listing.
+  private remoteClosed = new Map<string, number>();
+
+  async permissionOperation<T>(id: string, hash: string, action: string, run: () => Promise<T>) {
+    const key = `${permissionKey(id,hash)}:${permissionLane(action)}`;
+    if (this.operations.has(key)) throw new Error('That permission action is already being delivered.');
+    this.operations.add(key);
+    try { return await run(); } finally { this.operations.delete(key); }
+  }
+
+  /** A fresh, read-only reconciliation of the original hook. A cached open
+   * card or failed remote transport never counts as a fresh observation. */
+  async observe(id: string, hash: string) {
+    if (!/^[a-f0-9]{64}$/.test(hash)) return {state:'unknown'};
+    const [machine,local,...rest] = id.includes('/') ? id.split('/') : ['',id];
+    if (rest.length || !ID.test(local) || machine && !MACHINE.test(machine)) return {state:'unknown'};
+    const key = permissionKey(id,hash), active = this.operations.has(`${key}:decision`) || this.operations.has(`${key}:advice`);
+    if (machine) {
+      if (!this.hub) return {state:'unknown'};
+      const r = await this.hub.call<{code:number;stdout:string}>('machine.exec',{on:machine,argv:['sh','-c',`${THERE}; set -- "$d" "$1"\n${PERMISSION_OBSERVE}`,'observe',local],timeout:10},15_000).catch(()=>null);
+      return r?.code === 0 ? {...permissionObservation(Buffer.from(r.stdout,'base64').toString('utf8'),hash,local),active} : {state:'unknown'};
+    }
+    const path = join(dir(),'req',`${local}.json`), ans = join(dir(),'ans',`${local}.json`);
+    try {
+      if (!statSync(join(dir(),'req')).isDirectory()) return {state:'unknown'};
+      if (existsSync(ans) || !existsSync(path)) return {state:'closed'};
+      const text = readFileSync(path,'utf8'), req = JSON.parse(text);
+      if (requestHash(req) !== hash) return {state:'replaced'};
+      const sidecar = (kind:string) => { try {return readFileSync(join(dir(),'req',`${local}.${kind}`),'utf8');} catch {return undefined;} };
+      const approval = permissionStatus(req,sidecar('status'),sidecar('advice'),local);
+      if (existsSync(ans) || !existsSync(path)) return {state:'closed'};
+      if (readFileSync(path,'utf8') !== text) return {state:'unknown'};
+      return {state:'open',approval,active};
+    } catch { return {state:'unknown'}; }
+  }
 
   /** The closed asks of an agent, for its chat's quiet lines. */
   endsOf(terminal: string) { return this.ends.filter((e) => e.terminal === terminal); }
@@ -83,6 +121,7 @@ export class Asks {
     if (!this.hub || this.polling) return;
     this.polling = true;
     try {
+      for (const [k,at] of this.remoteClosed) if (Date.now()-at>60_000) this.remoteClosed.delete(k);
       const recent = (e: AskEnd) => e.how === "No longer waiting" && e.id.includes("/") && Date.now() - e.at < 120_000;
       const machines = new Set(this.watched().filter((a) => a.includes("/")).map((a) => a.split("/")[0]));
       // one open from a machine no page shows any more still closes once it says so
@@ -109,7 +148,8 @@ export class Asks {
           const id = `${m}/${local}`;
           try {
             const req = JSON.parse(body);
-            const old = this.open.get(id), approval = permissionStatus(req, statuses.get(local), advice.get(local));
+            if (this.remoteClosed.has(permissionKey(id,requestHash(req))!)) continue;
+            const old = this.open.get(id), approval = permissionStatus(req, statuses.get(local), advice.get(local), local);
             const next = { id, terminal: `${m}/${local.split(".")[0]}`, at: old?.at ?? askAt(local), req, words: words(req), approval, machine: m, local };
             if (JSON.stringify(old) !== JSON.stringify(next)) { this.open.set(id, next); changed = true; }
           } catch {}
@@ -143,15 +183,15 @@ export class Asks {
         let metadata; try { metadata = readFileSync(join(dir(), "req", `${id}.status`), "utf8"); } catch {}
         let advice; try { advice = readFileSync(join(dir(), "req", `${id}.advice`), "utf8"); } catch {}
         if (existsSync(join(dir(), "ans", n)) || !existsSync(join(dir(), "req", n))) continue;
-        next.set(id, { id, terminal: id.split(".")[0], at: this.open.get(id)?.at ?? statSync(join(dir(), "req", n)).mtimeMs, req, words: words(req), approval: permissionStatus(req, metadata, advice) });
+        next.set(id, { id, terminal: id.split(".")[0], at: this.open.get(id)?.at ?? statSync(join(dir(), "req", n)).mtimeMs, req, words: words(req), approval: permissionStatus(req, metadata, advice, id) });
       } catch {}
     }
-    const changed = next.size !== this.open.size || [...next].some(([k, v]) => JSON.stringify(this.open.get(k)) !== JSON.stringify(v));
+    let changed = next.size !== this.open.size || [...next].some(([k, v]) => JSON.stringify(this.open.get(k)) !== JSON.stringify(v));
     // gone: its quiet line, with how it went
     for (const [id, a] of this.open) if (!next.has(id)) this.ended(a);
     // the hook writes how a moment after the request goes: a line still saying "No longer waiting" learns it
     for (const e of this.ends) if (e.how === "No longer waiting" && Date.now() - e.at < 120_000) {
-      try { const how = readFileSync(join(dir(), "end", e.id), "utf8").trim(); if (how) e.how = how; } catch {}
+      try { const how = readFileSync(join(dir(), "end", e.id), "utf8").trim(); if (how) { e.how = how; changed = true; } } catch {}
     }
     this.open = next;
     if (changed) for (const fn of this.listeners) fn();
@@ -160,22 +200,25 @@ export class Asks {
   of(terminal: string) { return [...this.open.values()].filter((a) => a.terminal === terminal); }
 
   /** Informational requests never go through answer(), nor remove a pending card. */
-  async information(id: string, hash: string, command: 'advice' | 'review', run: (argv: string[]) => Promise<{code: number}>) {
+  async information(id: string, hash: string, command: 'advice' | 'review' | 'cancel-advice', run: (argv: string[]) => Promise<{code: number}>, attempt?: string) {
     const ask = this.open.get(id);
     if (!ask || ask.machine || ask.words?.kind !== 'permission') throw new Error('Use the original local execution permission card.');
     const path = join(dir(), 'req', `${id}.json`);
     let fresh; try { fresh = JSON.parse(readFileSync(path, 'utf8')); } catch {}
     if (!fresh || hash !== requestHash(ask.req) || hash !== requestHash(fresh) || existsSync(join(dir(), 'ans', `${id}.json`))) throw new Error('That request changed or closed. Refresh the card.');
-    const result = await run(['python3', join(appHome(), 'mods/chat/approval-policy.py'), command, '--request', path, '--terminal', ask.terminal, '--hash', hash]);
+    if (command === 'cancel-advice' && (!attempt || !/^[a-f0-9]{32}$/.test(attempt))) throw new Error('Refresh the advice attempt before cancelling.');
+    const result = await run(['python3', join(appHome(), 'mods/chat/approval-policy.py'), command, '--request', path, '--terminal', ask.terminal, '--hash', hash,
+      ...(command === 'cancel-advice' ? ['--attempt',attempt!] : [])]);
     this.read();
-    if (result.code !== 0) throw new Error('The Assistant could not receive this request. Refresh the card and try again.');
+    if (result.code !== 0) throw new Error('The information request could not be confirmed. Refresh the card and try again.');
   }
 
   /** Answers it as the window's card would: a permission or plan allowed or declined, a question's pick. */
-  async answer(id: string, a: { choice?: number; choices?: number[]; note?: string; other?: string; answers?: string[]; terminal?: boolean; talk?: boolean; dismiss?: boolean }) {
+  async answer(id: string, a: { choice?: number; choices?: number[]; note?: string; other?: string; answers?: string[]; terminal?: boolean; talk?: boolean; dismiss?: boolean; hash?: string }) {
     const ask = this.open.get(id);
     if (!ask) throw new Error("That question was answered already.");
     const w = ask.words;
+    if (w.kind === "permission" && a.hash !== undefined && a.hash !== requestHash(ask.req)) throw new Error("That request changed. Refresh before deciding.");
     let out: string;
     // the window's card links: "Answer in terminal" (no decision: the CLI asks in its terminal) and a questions card's
     // "Chat about this" (Claude hears the person wants to talk it over first)
@@ -206,11 +249,14 @@ export class Asks {
     const how = howAnswered(ask, out, "on the web");
     if (ask.machine) {
       const r = await this.hub?.call<{ code: number }>("machine.exec", { on: ask.machine, argv: ["sh", "-c", ANSWER, "sh", ask.local!, how ?? "", JSON.stringify(ask.req)], input: Buffer.from(out).toString("base64"), timeout: 10 }, 15_000).catch(() => null);
-      if (r?.code === 3) { this.open.delete(id); this.ended(ask); for (const fn of this.listeners) fn(); throw new Error("That question was answered already."); }
-      if (r?.code !== 0) throw new Error(`It didn't reach ${ask.machine}: try again.`);
-      this.open.delete(id);
-      this.ended(ask, how || undefined);
-      for (const fn of this.listeners) fn();
+      if (r?.code === 3) throw new Error("That request may have changed or been answered already. Refresh before deciding.");
+      if (r?.code !== 0) throw new Error(`Delivery to ${ask.machine} was not confirmed.`);
+      this.remoteClosed.set(permissionKey(id,requestHash(ask.req))!,Date.now());
+      const current = this.open.get(id);
+      if (current && requestHash(current.req) === requestHash(ask.req)) {
+        this.open.delete(id); this.ended(ask, how || undefined);
+        for (const fn of this.listeners) fn();
+      }
       return;
     }
     let fresh; try { fresh = JSON.parse(readFileSync(join(dir(), "req", `${id}.json`), "utf8")); } catch {}

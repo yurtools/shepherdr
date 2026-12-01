@@ -174,7 +174,22 @@ def status_key(req):
   return '{'+','.join(json.dumps(k,ensure_ascii=True)+':'+stable(v[k]) for k in sorted(v,key=lambda k:k.encode('utf-16-be','surrogatepass')))+'}'
  return hashlib.sha256(stable(req).encode()).hexdigest()
 
-def status(path, req, state, reason='', reviewer='', stage=None, review_reason='', rule_note=''):
+def information_progress(ticket, availability=None):
+ """Public observations only; never used in a policy or ticket eligibility check."""
+ value={}
+ if ticket.get('delivery') in ('sending','sent','failed','not-sent'):value['delivery']=ticket['delivery']
+ activity=availability if availability is not None else ticket.get('owner_availability')
+ if activity in ('idle','busy','unknown','unavailable'):value['owner_availability']=activity
+ if ticket.get('input_read') is True:value['input_read']=True
+ return value
+
+def owner_availability(meta):
+ # Only interpret the selected owner's observed core status. A working owner
+ # could be doing unrelated work; even an idle owner hasn't acknowledged us.
+ state=meta.get('status');state=state.get('state') if isinstance(state,dict) else state
+ return 'busy' if state in ('working','blocked') else 'idle' if state in ('idle','done') else 'unknown'
+
+def status(path, req, state, reason='', reviewer='', stage=None, review_reason='', rule_note='', progress=None):
  """Publish request-bound codes and sanitized review rationale, never private review data."""
  path=Path(path);answer=path.parent.parent/'ans'/path.name
  if read(path)!=req or answer.exists():return
@@ -183,17 +198,18 @@ def status(path, req, state, reason='', reviewer='', stage=None, review_reason='
  if isinstance(stage,int):value['stage']=stage
  if reason=='assistant-asked' and review_reason:value['review_reason']=review_reason
  if rule_note in ('deny-uncertain','rule-partial'):value['rule_note']=rule_note
+ if progress:value.update(information_progress(progress))
  write(path.with_suffix('.status'),value)
  # A late callback must not leave a live-looking status after the hook has closed.
  if read(path)!=req or answer.exists():
   with contextlib.suppress(FileNotFoundError):path.with_suffix('.status').unlink()
 
-def waiting(path, req, reason, detail, reviewer='', stage=None, review_reason=''):
+def waiting(path, req, reason, detail, reviewer='', stage=None, review_reason='', progress=None):
  old=read(Path(path).with_suffix('.status')) or {}
  if reason in ('deny-uncertain','rule-partial') and old.get('request_hash')==status_key(req) and old.get('reason')=='assistant-asked' and old.get('state')=='person':
   status(path,req,'person','assistant-asked',old.get('reviewer',''),review_reason=old.get('review_reason',''),rule_note=reason)
   return {'action':'wait','reason':detail}
- status(path,req,'processing' if reason=='review-requested' else 'assistant' if reason=='review-pending' else 'person',reason,reviewer,stage,review_reason)
+ status(path,req,'processing' if reason=='review-requested' else 'assistant' if reason=='review-pending' else 'person',reason,reviewer,stage,review_reason,progress=progress)
  return {'action':'wait','reason':detail}
 
 def review_status(path, req, retry_unavailable=False):
@@ -202,7 +218,9 @@ def review_status(path, req, retry_unavailable=False):
   ticket_path=store()/'pending'/(Path(path).stem+'.json')
   ticket=read(ticket_path)
   if not ticket or ticket.get('key')!=request_key(req):return None
-  available=reviewer_type(hc_get(ticket.get('reviewer')),ticket['context']) if ticket.get('status')=='pending' and ticket.get('expires',0)>time.time() else ''
+  pending=ticket.get('status')=='pending' and ticket.get('expires',0)>time.time()
+  meta=hc_get(ticket.get('reviewer')) if pending else {}
+  available=reviewer_type(meta,ticket['context']) if pending else ''
   with locked():
    if read(ticket_path)!=ticket:continue
    state=ticket.get('status')
@@ -212,12 +230,12 @@ def review_status(path, req, retry_unavailable=False):
     return waiting(path,req,code,('Assistant asks you: ' if code=='assistant-asked' else '')+reason,review_reason=reason)
    if state=='unavailable':
     if retry_unavailable:return None
-    return waiting(path,req,'review-unavailable','Assistant review is unavailable. You can decide here.')
+    return waiting(path,req,'review-unavailable','Assistant review is unavailable. You can decide here.',progress=information_progress(ticket,'unavailable'))
    if state in ('processing','pending'):
     if ticket.get('expires',0)<=time.time():return waiting(path,req,'review-expired','Assistant review expired. You can decide here or ask for review again.')
     if state=='processing':return waiting(path,req,'review-requested','Requesting Assistant review.')
-    if not available:return waiting(path,req,'review-unavailable','Assistant review is unavailable. You can decide here.')
-    return waiting(path,req,'review-pending','Waiting for Assistant review.',ticket.get('reviewer_type',''))
+    if not available:return waiting(path,req,'review-unavailable','Assistant review is unavailable. You can decide here.',progress=information_progress(ticket,'unavailable'))
+    return waiting(path,req,'review-pending','Waiting for Assistant review.',ticket.get('reviewer_type',''),progress=information_progress(ticket,owner_availability(meta)))
    return None
 def redact(text):
  text=re.sub(r'(?i)((?:token|password|secret|api[_-]?key|authorization)[=:\s]+)([^\s]+)',r'\1[redacted]',text)
@@ -601,6 +619,20 @@ def resolve_reviewer(ctx,space_fallback=True):
  except (OSError,ValueError,subprocess.TimeoutExpired):pass
  return next(iter(matches.values())) if len(matches)==1 else ('',{},'')
 
+def note_review_progress(file,ticket,req,*,sent=False,input_read=False):
+ """Best-effort observation of the existing send or explicit input read.
+ Never called from ticket validation or decision submission. A busy lock or
+ closed/superseded request simply leaves progress unconfirmed.
+ """
+ with contextlib.suppress(OSError,ValueError):
+  with locked(wait=False):
+   current=read(file);path=Path(ticket['request'])
+   if not current or current.get('token')!=ticket['token'] or current.get('status')!='pending' or current.get('expires',0)<=time.time():return
+   if read(path)!=req or (path.parent.parent/'ans'/path.name).exists():return
+   if sent:current['delivery']='sent'
+   if input_read:current['input_read']=True
+   write(file,current)
+
 def review_ticket(path, req, ctx, force=False):
  ticket_path=store()/'pending'/(Path(path).stem+'.json')
  previous=read(ticket_path) if force and ctx.get('feature') else None
@@ -617,23 +649,28 @@ def review_ticket(path, req, ctx, force=False):
  if reuse:return review_status(path,req)
  status(path,req,'processing','review-requested')
  opts,blocked=review_guard(req,ctx)
- def stop(code,reason,state='ask'):
+ def stop(code,reason,state='ask',delivery=None):
   with locked():
    current=read(ticket_path)
    if current and current.get('token')==ticket['token'] and current.get('status') in ('processing','pending'):
-    ticket.update(status=state,reason_code=code,reason=reason);write(ticket_path,ticket)
+    ticket.update(status=state,reason_code=code,reason=reason)
+    if delivery:ticket['delivery']=delivery
+    write(ticket_path,ticket)
   return review_status(path,req) or {'action':'wait','reason':'Assistant review already answered or closed.'}
  if blocked:return stop(*blocked)
- reviewer,_,kind=resolve_reviewer(ctx)
- if not reviewer:return stop('review-unavailable','No other running Assistant is available to review this request.','unavailable')
+ reviewer,meta,kind=resolve_reviewer(ctx)
+ if not reviewer:return stop('review-unavailable','No other running Assistant is available to review this request.','unavailable','not-sent')
  token=ticket['token'];ident=ticket['id']
  with locked():
   if read(path)!=req or (Path(path).parent.parent/'ans'/Path(path).name).exists():raise ValueError('This request has changed, closed or already been answered.')
   current=read(ticket_path)
   if not current or current.get('token')!=token:raise ValueError('This review was replaced. Use the current request.')
   if ticket['expires']<=time.time():return waiting(path,req,'review-expired','Assistant review expired. You can decide here or ask again.')
-  ticket.update(reviewer=reviewer,reviewer_type=kind,policy=opts.get('policy') or DEFAULT_POLICY,status='pending')
+  ticket.update(reviewer=reviewer,reviewer_type=kind,policy=opts.get('policy') or DEFAULT_POLICY,status='pending',delivery='sending')
   write(ticket_path,ticket)
+  # Publish dispatch separately from lookup, without depending on a UI write
+  # for delivery. A pending ticket remains exactly as eligible as before.
+  with contextlib.suppress(OSError,ValueError):status(path,req,'assistant','review-pending',kind,progress=information_progress(ticket,owner_availability(meta)))
  helper=app_home()/'mods/chat/approval-policy.py'
  message=('Shepherdr approval review (explicitly delegated by the person via approval settings or Ask Assistant). '
           'This is a permission review, not a request to execute the proposed action. Decide allow, deny, or ask. '
@@ -660,7 +697,8 @@ def review_ticket(path, req, ctx, force=False):
  except (OSError,subprocess.TimeoutExpired,ValueError):
   # Delivery may complete a decision before returning an error. Never restore it.
   current=read(ticket_path)
-  if current and current.get('token')==token and current.get('status')=='pending':return stop('review-unavailable','Assistant review is unavailable. You can decide here.','unavailable')
+  if current and current.get('token')==token and current.get('status')=='pending':return stop('review-unavailable','Assistant review is unavailable. You can decide here.','unavailable','failed')
+ else:note_review_progress(ticket_path,ticket,req,sent=True)
  # A very fast reviewer can already have answered during send. Never restore its pending state.
  return review_status(path,req) or {'action':'wait','reason':'Assistant review answered.'}
 
@@ -717,13 +755,22 @@ def own_review_command(req,ctx):
  except (ValueError,IndexError):return False
 
 def own_feature_name(req,ctx):
- if ctx.get('role')!='feature' or not ctx.get('feature'):return False
+ from .features import bare, owns_title, title_fields, parse_payload
+ ident,space=ctx.get('feature'),ctx.get('space')
+ if ctx.get('role')!='feature' or ctx.get('task') or not bare(ident) or not bare(space):return False
+ if not bare(ctx.get('terminal')):return False
  words=plain_command(shell_value(req)) or []
  if words and words[0] in ('python','python3'):words=words[1:]
- if len(words)!=3 or words[:2]!=[str(app_home()/'mods/workspace-launchers/bin/workspace-state'),'feature-name']:return False
+ if len(words)!=3 or words[1]!='feature-name':return False
  try:
-  value=json.loads(words[2])
-  return set(value)=={'id','name'} and value['id']==ctx['feature'] and isinstance(value['name'],str) and 0<len(value['name'].strip())<=80
+  value=parse_payload(words[2])
+  # Existing local prompts supplied only the ID. Resolve its space from the
+  # same durable record, not a guessed/default space or a qualified address.
+  if words[0]==str(app_home()/'mods/workspace-launchers/bin/workspace-state'):
+   if isinstance(value,dict) and set(value)=={'id','name'}:value={**value,'space':space}
+  elif words[0]!=str(Path.home()/'.local/bin/herdr-task'):return False
+  return (title_fields(value) and value['id']==ident and value['space']==space
+          and owns_title(app_home(),ident,space))
  except (ValueError,TypeError,KeyError):return False
 
 def evaluate(path, terminal=None, audit_decision=True):
@@ -750,8 +797,6 @@ def audit_result(req,ctx,out):
 def _evaluate(path, terminal=None):
  req,ctx=request_context(path,terminal)
  if not is_permission(req):return {'action':'wait','reason':'Plans and questions require their own answer.'}
- from . import approval_advice
- if approval_advice.own_command(req,ctx):return response('allow','Owning Assistant may submit information only.','advice-control')
  if own_feature_name(req,ctx):return response('allow','Feature Assistant may name its own feature.','feature-name')
  if own_review_command(req,ctx):return response('allow','Designated Assistant may submit this exact review decision.','review-control')
  saved=rules();opts=settings(ctx);missing=None

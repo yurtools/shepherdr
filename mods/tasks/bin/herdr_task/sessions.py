@@ -73,12 +73,13 @@ def kids(pid):
     return out
 
 
-def session_of(pid):
+def session_of(pid, strict=False, kind=None):
     """(session id, log path) of the agent process pid (or a child), as mods/chat/log.js finds it:
     Claude Code names its session in ~/.claude/sessions/<pid>.json; Codex holds its rollout open."""
+    candidates = set()
     for p in [str(pid)] + kids(pid):
         j = os.path.join(HOME, ".claude", "sessions", p + ".json")
-        if os.path.isfile(j):
+        if kind != "codex" and os.path.isfile(j):
             try:
                 with open(j) as f:
                     sid = json.load(f).get("sessionId")
@@ -91,30 +92,50 @@ def session_of(pid):
                     f = os.path.join(base, d, sid + ".jsonl")
                     if os.path.isfile(f):
                         log = f
-                        break
-                return sid, log
+                        if strict:
+                            candidates.add((sid, f))
+                        else:
+                            break
+                if not strict:
+                    return sid, log
         files = []
         fd = f"/proc/{p}/fd"
         if os.path.isdir(fd):
             for n in os.listdir(fd):
                 try:
-                    files.append(os.readlink(os.path.join(fd, n)))
-                except OSError:
+                    target = os.readlink(os.path.join(fd, n))
+                    if "/rollout-" in target and target.endswith(".jsonl"):
+                        # A referenced history segment may be open for reading.
+                        # The writable descriptor identifies the active generation.
+                        info = f"/proc/{p}/fdinfo/{n}"
+                        if os.path.isfile(info):
+                            with open(info) as stream:
+                                flags = next((line.split()[1] for line in stream if line.startswith("flags:")), None)
+                            if flags is None or int(flags, 8) & 3 not in (1, 2):
+                                continue
+                    files.append(target)
+                except (OSError, ValueError):
                     pass
         elif shutil.which("lsof"):
             files = [l[1:] for l in run(["lsof", "-p", p, "-Fn"]).stdout.split("\n") if l.startswith("n")]
-        for f in files:
-            m = re.search(r"/rollout-.*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$", f)
+        for f in files if kind != "claude" else []:
+            m = re.search(r"/rollout-.*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jsonl$", f)
             if m:
                 try:
                     with open(f, encoding='utf-8') as log:
-                        source=(json.loads(log.readline()).get('payload') or {}).get('source')
+                        meta=json.loads(log.readline()).get('payload') or {}
+                        source=meta.get('source')
                     if isinstance(source,dict) and 'subagent' in source:
+                        continue
+                    if meta.get('id') and meta['id'] != m.group(1):
                         continue
                 except (OSError,ValueError):
                     continue
-                return m.group(1), f
-    return None, None
+                if strict:
+                    candidates.add((m.group(1), f))
+                else:
+                    return m.group(1), f
+    return next(iter(candidates)) if len(candidates) == 1 else (None, None)
 
 
 def refresh_sessions(s, task, live):

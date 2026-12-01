@@ -549,10 +549,13 @@ function PageFrame({
 }
 
 /** the newest post of an artifact in a chat shows it; earlier ones fold to a line, so a chat never repeats big frames */
-function ArtifactCard({ msg, chat }: { msg: Message; chat: Chat; from: string }) {
+function ArtifactCard(props: { msg: Message; chat: Chat; from: string }) {
+  return props.msg.artifact ? <ArtifactPost {...props} /> : null
+}
+
+function ArtifactPost({ msg, chat }: { msg: Message; chat: Chat; from: string }) {
   const snap = useSnap()!
-  const post = msg.artifact
-  if (!post) return null
+  const post = msg.artifact!
   const machine = artifactChatMachine(snap, chat.key)
   const art = findArtifact(snap.artifacts, post.id, machine)
   const later = chat.messages.slice(chat.messages.indexOf(msg) + 1).some((m) => m.artifact?.id === post.id)

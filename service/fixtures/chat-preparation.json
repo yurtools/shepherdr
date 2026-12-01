@@ -26,15 +26,13 @@
     {
       "kind": "tasknews",
       "id": "tn:PROJECT-1:started:1772945999000",
+      "at": 1772945999000,
       "ref": "PROJECT-1",
       "task": {
         "ref": "PROJECT-1",
         "id": 1,
         "title": "A task",
-        "space": "space",
-        "status": "ready",
-        "started": 1772945999000,
-        "ready_at": 1772946003000
+        "space": "space"
       },
       "taskId": 1,
       "folder": null,
@@ -93,29 +91,6 @@
       "paths": [
         "/repo/user.png"
       ],
-      "bar": {
-        "id": "b:user",
-        "of": "user",
-        "target": "Hello\nPROJECT-1",
-        "text": "Hello\nPROJECT-1",
-        "side": "user",
-        "at": 1772946000000,
-        "pills": [
-          {
-            "emoji": "yes",
-            "you": true
-          }
-        ],
-        "acts": [
-          "reply",
-          "copy",
-          "rewind"
-        ],
-        "box": {
-          "top": 4,
-          "h": 22
-        }
-      },
       "blk": "user",
       "top0": false,
       "bot0": true
@@ -190,30 +165,6 @@
       "id": "v:media:0",
       "path": "/repo/demo.mp4",
       "text": "clip",
-      "bar": {
-        "id": "b:media",
-        "of": "media",
-        "target": "**Before:** ![chart](/repo/chart.png)\n\nA [clip](./demo.mp4).\n\n```js\nconst value = 1;\n```",
-        "text": "**Before:** ![chart](/repo/chart.png)\n\nA [clip](./demo.mp4).\n\n```js\nconst value = 1;\n```",
-        "side": "agent",
-        "at": 1772946001000,
-        "pills": [
-          {
-            "emoji": "yes",
-            "you": true
-          }
-        ],
-        "acts": [
-          "reply",
-          "copy",
-          "fork",
-          "feature"
-        ],
-        "box": {
-          "top": 4,
-          "h": 22
-        }
-      },
       "blk": "media",
       "top0": false,
       "bot0": true
@@ -268,30 +219,6 @@
       "id": "fold:long",
       "of": "long",
       "open": false,
-      "bar": {
-        "id": "b:long",
-        "of": "long",
-        "target": "A long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\n",
-        "text": "A long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\nA long answer with all its words.\n",
-        "side": "agent",
-        "at": 1772946002000,
-        "pills": [
-          {
-            "emoji": "yes",
-            "you": true
-          }
-        ],
-        "acts": [
-          "reply",
-          "copy",
-          "fork",
-          "feature"
-        ],
-        "box": {
-          "top": 4,
-          "h": 22
-        }
-      },
       "blk": "long",
       "top0": false,
       "bot0": true
@@ -334,15 +261,13 @@
     {
       "kind": "tasknews",
       "id": "news",
+      "at": 1772946003000,
       "ref": "PROJECT-1",
       "task": {
         "ref": "PROJECT-1",
         "id": 1,
         "title": "A task",
-        "space": "space",
-        "status": "ready",
-        "started": 1772945999000,
-        "ready_at": 1772946003000
+        "space": "space"
       },
       "taskId": 1,
       "folder": null,
@@ -507,26 +432,26 @@
     "g:top|r0|gap||0|000000|0||||16",
     "day:1772928000000|r0|day||9|000000|0|||Day 20520|TB",
     "g:day:1772928000000|r0|gap||0|000000|0||||11",
-    "tn:PROJECT-1:started:1772945999000|r0|tasknews||6|000000|0|||||TB",
+    "tn:PROJECT-1:started:1772945999000|r0|tasknews||6|000000|0|||:1772945999000||TB",
     "g:tn:PROJECT-1:started:1772945999000|r0|gap||0|000000|0||||5",
     "rr:user|r0|replyref||0|000000|0||||T",
     "user|r0|user||15|000000|1||||",
     "tc:user|r0|chips||0|000000|0||||",
-    "i:user|r0|imgs||0|000000|1||b||B",
+    "i:user|r0|imgs||0|000000|1||||B",
     "ab:user|r0|band||0|000000|0||b||26",
     "g:ab:user|r0|gap||0|000000|0||||16",
     "media:0|r0|agent||7|000000|0||||T",
     "media:h1|r0|codehead||16|000000|0||||",
     "media:c1|r0|code||16|000000|0||||",
     "i:media|r0|imgs||0|000000|1||||",
-    "v:media:0|r0|video||4|000000|0||b||B",
+    "v:media:0|r0|video||4|000000|0||||B",
     "ab:media|r0|band||0|000000|0||b||26",
     "g:ab:media|r0|gap||0|000000|0||||16",
     "long|r0|agent||2720|000000|0|||c420|T",
-    "fold:long|r0|fold||0|000000|0||b||B",
+    "fold:long|r0|fold||0|000000|0||||B",
     "ab:long|r0|band||0|000000|0||b||26",
     "g:ab:long|r0|gap||0|000000|0||||11",
-    "news|r0|tasknews||0|000000|0|||a||T",
+    "news|r0|tasknews||0|000000|0|||a:1772946003000||T",
     "sent|r0|brief||10|000000|0||||B",
     "g:sent|r0|gap||0|000000|0||||10",
     "art|r0|artifact||7|000000|0|||a1k0.9||TB",
@@ -550,7 +475,7 @@
     16,
     18,
     11,
-    20,
+    34,
     5,
     22,
     70,
@@ -569,7 +494,7 @@
     26,
     26,
     11,
-    26,
+    34,
     20,
     10,
     88,

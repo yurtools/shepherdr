@@ -86,3 +86,9 @@ test('Feature Assistant account choices override the Assistant account, includin
 test('Start feature uses a compact form instead of the launcher-manager dimensions',()=>{
  startFeature(ss[0]);expect(calls).toContainEqual(['overlay',expect.objectContaining({mod:'workspace-launchers',kind:'dialog',frame:'none',width:460,height:240,props:{mode:'feature',space:'space'}})]);
 });
+
+ test('remote Feature guard still refuses before creating a view or launching an agent',async()=>{
+  ss=[{id:'peer/space',machine:'peer',tabs:[]}];
+  await expect(openFeature({...record,space:'peer/space'})).rejects.toThrow('local spaces');
+  expect(calls).toEqual([]);
+ });

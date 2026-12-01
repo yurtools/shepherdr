@@ -29,7 +29,7 @@ import { insightsSummary } from "./voice-data.ts";
 import { Chats } from "./chats.ts";
 import { act, findMachines, hc as hcRun } from "./actions.ts";
 import { AgentWatch } from "./watch.ts";
-import { Compat, activity, newsKey, placeKey } from "./compat.ts";
+import { Compat, activity, placeKey } from "./compat.ts";
 import { keep, served as fileResponse, smaller } from "./media.ts";
 import { Asks } from "./asks.ts";
 import { Jobs } from "./jobs.ts";
@@ -327,15 +327,8 @@ const snapshotOf = (b: Parameters<NonNullable<typeof model.onBuild>>[0]) => live
   machines: (SPm.byMachineOrder as any)([{ name: me?.host ?? "this machine", here: true, state: "connected", coreId: host.me?.id }, ...b.known.map((m) => ({ name: m.name, here: false, state: m.state, coreId: host.machines.get(m.name)?.id ?? undefined }))],
     (SPm.machineOrderOf as any)(model.value("spaces-chat")), (m: { name: string; here: boolean }) => (m.here ? null : m.name)),
 })));
-// a task that moved on (accepted, done) changes its news lines in its Assistant's chat, whose conversation may not move:
-// open chats are told again (compat.chat reads the rows the snapshot just took)
-let newsWas: string | null = null;
-model.onBuild = (b) => {
-  snapshotOf(b);
-  const now = newsKey(b.rows);
-  if (newsWas !== null && now !== newsWas) live.chats?.refreshAll();
-  newsWas = now;
-};
+// Live reconciles watched chat dependencies after Compat takes the snapshot.
+model.onBuild = snapshotOf;
 model.start();
 
 // The Web add-on (Shepherdr settings > Window > Add-ons, Everywhere's "off" in ~/.config/shepherdr/settings.json): off, the web

@@ -24,6 +24,17 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
+# Feature operations never run the general --on/install/task dispatch or data migration.
+# The destination already has this bundle, supplied by the protected helper sync.
+if __name__ == "__main__":
+    feature_commands = ("feature-catalog", "feature-name")
+    if len(sys.argv) > 1 and sys.argv[1] in feature_commands:
+        from herdr_task.features import cli
+        sys.exit(cli(sys.argv[1], sys.argv[2:]))
+    if len(sys.argv) > 3 and sys.argv[1] == "--on" and sys.argv[3] in feature_commands:
+        # General --on would self-install the bundle, even for a read.
+        sys.exit("Feature operations use the installed owner helper through the existing link, not herdr-task --on.")
+
 # Shepherdr's data in its own folders: moved there once, before anything reads a path (herdr_task/layout.py).
 from herdr_task import layout  # noqa: E402
 

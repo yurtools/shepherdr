@@ -6,7 +6,7 @@ const constants=source.match(/const UNREAD_APPROVAL = [^\n]+\nconst approvalTitl
 function method(name:string){const at=source.indexOf(`  ${name}(`),a=at<0?source.indexOf(`  async ${name}(`):at;if(a<0)throw Error('Missing method '+name);return source.slice(a,source.indexOf('\n  }',a)+4);}
 function local(text:string|null,previous:any[]=[]){
  const ended:any[]=[];let alerts=0;
- const C=new Function('exec','readTextFile','words','permissionStatus',`${constants}; return class {${method('readAsks')}}`)(async()=>({stdout:'t1.123.456.json\n'}),async(path:string)=>path.endsWith('.json')&&path.includes('/req/')?text:null,()=>({kind:'permission',title:'Real command'}),permissionStatus);
+ const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`${constants}; return class {${method('readAsks')}}`)(async()=>({stdout:'t1.123.456.json\n'}),async(path:string)=>path.endsWith('.json')&&path.includes('/req/')?text:null,()=>({kind:'permission',title:'Real command'}),permissionStatus,requestHash);
  const v:any=new C();v.addr='t1';v.askDir='/synthetic';v.asks=previous;v.cards={keep(){}};v.askEnded=(...a:any[])=>ended.push(a);v.askAlert=()=>alerts++;
  return {v,ended,get alerts(){return alerts}};
 }
@@ -18,13 +18,23 @@ test('a genuinely malformed approval uses agent-neutral wording',async()=>{
 });
 test('closing a request during its Advice read cannot leave a live native card',async()=>{
  const req={tool_name:'Bash',tool_input:{command:'git status'}},id='t1.123.456';let closed=false;
- const C=new Function('exec','readTextFile','words','permissionStatus',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:id+'.json\n'}),async(path:string)=>{
+ const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:id+'.json\n'}),async(path:string)=>{
   if(path.endsWith('.advice')){closed=true;return null;}
   if(path.includes('/ans/'))return closed?'{}':null;
   if(path.endsWith('.json'))return JSON.stringify(req);
   return null;
- },()=>({kind:'permission',title:'Run: git status'}),permissionStatus);
+ },()=>({kind:'permission',title:'Run: git status'}),permissionStatus,requestHash);
  const v:any=new C();Object.assign(v,{addr:'t1',askDir:'/fixture',asks:[],cards:{keep(){}},askEnded(){},askAlert(){}});
+ await v.readAsks({notify(){}});expect(v.asks).toEqual([]);
+});
+test('a late local permission read cannot publish into a replaced conversation on the same terminal',async()=>{
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},id='t1.123.456';
+ let v:any;
+ const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:id+'.json\n'}),async(path:string)=>{
+  if(path.endsWith('.advice')){v.readEpoch++;return null;}
+  return path.includes('/req/')&&path.endsWith('.json')?JSON.stringify(req):null;
+ },()=>({kind:'permission',title:'Synthetic file'}),permissionStatus,requestHash);
+ v=new C();Object.assign(v,{addr:'t1',readEpoch:1,askDir:'/fixture',asks:[],cards:{keep(){}},askAlert(){},askEnded(){}});
  await v.readAsks({notify(){}});expect(v.asks).toEqual([]);
 });
 test('a readable approval retains its actual command title',async()=>{
@@ -45,7 +55,7 @@ test('old persisted fallback titles become neutral without dropping approval out
 test('a visible native card refreshes status without re-alerting while the Assistant reviews',async()=>{
  const req={tool_name:'Bash',tool_input:{command:'git status'}},id='t1.123.456';
  let metadata:any={version:1,request_hash:requestHash(req),state:'checking'},exists=true,answered=false,alerts=0,changes=0;
- const C=new Function('exec','readTextFile','words','permissionStatus',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:exists?id+'.json\n':''}),async(path:string)=>path.includes('/ans/')?(answered?'{}':null):path.endsWith('.status')?JSON.stringify(metadata):exists?JSON.stringify(req):null,()=>({kind:'permission',title:'Run: git status'}),permissionStatus);
+ const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:exists?id+'.json\n':''}),async(path:string)=>path.includes('/ans/')?(answered?'{}':null):path.endsWith('.status')?JSON.stringify(metadata):exists?JSON.stringify(req):null,()=>({kind:'permission',title:'Run: git status'}),permissionStatus,requestHash);
  const v:any=new C();v.addr='t1';v.askDir='/fixture';v.asks=[];v.cards={keep(){}};v.askEnded=()=>{};v.askAlert=()=>alerts++;
  const cx={notify(){changes++}};
  await v.readAsks(cx);expect(v.asks[0].approval.state).toBe('checking');expect(alerts).toBe(0);
@@ -64,25 +74,30 @@ test('a worker card in its Feature Assistant chat refreshes from the inbox statu
  expect(v.workerAsks({})[0].approval.state).toBe('person');
 });
 
-test('a manual click losing to native handoff reports the handoff, never an invented allow',async()=>{
+test('a late native transport error cannot invent an outcome; the reader reports the handoff',async()=>{
  const outcomes:any[]=[];
- const C=new Function('answerAsk','readTextFile',`return class {${method('replyPermission')}}`)(async()=>{throw Error('claimed already')},async(path:string)=>path.includes('/end/')?'Sent to Codex Auto-review · final result not reported':null);
- const v:any=new C();v.askDir='/fixture';v.askEnded=(_ask:any,how:string)=>outcomes.push(how);
- await v.replyPermission({id:'one',req:{tool_name:'Bash'}},'allow','Allowed in the chat',{notify(){}});
- expect(outcomes).toEqual(['Sent to Codex Auto-review · final result not reported']);
+ const id='fixture.1.1', req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},hash=requestHash(req);
+ const ask={id,req,requestHash:hash,words:{kind:'permission',title:'Read a synthetic file'}};
+ const sourceMethods=['submitPermission','readAsks'].map(method).join('\n');
+ let done:Promise<any>;
+ const C=new Function('answerAsk','requestHash','startNativePermission','exec','readTextFile',`return class {${sourceMethods}}`)(async()=>{throw Error('claimed already')},requestHash,(_ask:any,_machine:any,_action:string,_cx:any,run:any)=>{done=run().catch(()=>{});return true;},async()=>({stdout:''}),async(path:string)=>path.includes('/end/')?'Sent to Codex Auto-review · final result not reported':null);
+ const v:any=new C();Object.assign(v,{addr:'fixture',askDir:'/fixture',asks:[ask],cards:{keep(){}},askEnded:(_a:any,how:string)=>outcomes.push(how),askAlert(){}});
+ v.submitPermission(ask,'allow','Allowed in the chat',{notify(){}},false);await done!;
+ expect(v.asks).toEqual([ask]);expect(outcomes).toEqual([]);
+ await v.readAsks({notify(){}});
+ expect(outcomes).toEqual(['Sent to Codex Auto-review · final result not reported']);expect(v.asks).toEqual([]);
 });
 
-test('own and worker permission replies notify with the spawned context, not the expired click context',async()=>{
- const C=new Function('howAnswered',`return class {${method('reply')} ${method('replyWorker')}}`)(()=> 'Denied');
- for(const worker of [false,true]){
-  let valid=true,notifications=0;const jobs:Promise<unknown>[]=[];
-  const ask={id:'request',words:{kind:'permission'},req:{tool_name:'Bash'}};
-  const inner={notify(){notifications++}};
-  const click={notify(){if(!valid)throw Error('expired click context')},spawn(fn:(cx:typeof inner)=>unknown){jobs.push(Promise.resolve().then(()=>fn(inner)))}};
-  const v:any=new C();Object.assign(v,{asks:[ask],answeredAsks:new Set(),replyPermission:async(_ask:any,_text:any,_how:any,cx:any,isWorker=false)=>{
-   await Promise.resolve();expect(isWorker).toBe(worker);cx.notify();
-  }});
-  if(worker)v.replyWorker(ask,'deny',click);else v.reply(ask,'deny',click);
-  valid=false;await Promise.all(jobs);expect(notifications).toBe(1);
- }
+test('native progress writes before scheduling and uses the still-valid spawned context for completion',async()=>{
+ const module=readFileSync(new URL('../lib/permission-progress.js',import.meta.url),'utf8').replace(/^import .*\n/gm,'').replace(/^export /gm,'');
+ const p=await import('../core/permission-presentation.js');let sharedState:any,active=true,sends=0,notifies=0;
+ const adapter=new Function('shared','setShared','requestHash',...Object.keys(p),module+'\nreturn {startNativePermission,nativePermission};')(()=>sharedState,(_k:string,v:any)=>{sharedState=v;},requestHash,...Object.values(p));
+ const ask={id:'fixture.1.1',req:{tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},approval:{state:'person',text:'Waiting for your decision'}};
+ const jobs:Promise<any>[]=[];
+ const cx={notify(){if(!active)throw Error('expired click context');notifies++;},spawn(fn:any){jobs.push(Promise.resolve().then(()=>fn({notify(){notifies++;}})));}};
+ expect(adapter.startNativePermission(ask,null,'deny',cx,async()=>{sends++;await Promise.resolve();return 'delivered';})).toBe(true);
+ expect(adapter.nativePermission(ask,null).decision.phase).toBe('sending');expect(sends).toBe(0);
+ expect(adapter.startNativePermission({...ask},null,'allow',cx,()=>{throw Error('duplicate');})).toBe(false);
+ active=false;await Promise.all(jobs);expect(sends).toBe(1);expect(notifies).toBe(2);
+ expect(adapter.nativePermission(ask,null).decision.phase).toBe('delivered');
 });

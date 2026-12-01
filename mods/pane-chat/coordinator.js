@@ -18,6 +18,7 @@ import { chatPane, chatLabel, featureViews } from "./core/spaces.js";
 import { logSpace } from "./spacelog.js";
 import { toast, plainError } from "./ui.js";
 import { startRole, withRoleView } from './role-launch.js';
+import { remoteTerminal, reopenRemote, foregroundKind } from './core/remote-session.js';
 
 // "vm/tb12" -> ["vm", "tb12"]; this machine's ids have no prefix.
 const split = (id) => (id?.includes("/") ? [id.split("/")[0], id.split("/").slice(1).join("/")] : ["", id]);
@@ -173,36 +174,44 @@ const machineReady = (name) => machines().find((m) => (m.name ?? null) === (name
 function runningAssistant(space, ps = panes()) {
   const id = String(space.id).split("/").pop(), machine = space.machine ?? "";
   const shown = (k) => ps.some((p) => p.terminal === k.address || (p.mod === "chat" && p.pane === chatPane(k)));
-  return terminals().find((k) => isCoordinator(k) && split(k.address)[0] === machine && !shown(k)
-    && [k.labels?.["herdr.coordinator.space"], k.labels?.["herdr.space"]].includes(id)) ?? null;
+  const owners=terminals().filter((k) => isCoordinator(k) && split(k.address)[0] === machine && !shown(k)
+    && [k.labels?.["herdr.coordinator.space"], k.labels?.["herdr.space"]].includes(id));
+  if(machine&&owners.length>1)throw new Error("More than one remote Assistant claims this space. Reopen the correct conversation deliberately.");
+  return owners[0]??null;
 }
 
 // Opens a space's coordinator tab in Terminal, first in the space, starting or adopting
 // its Assistant on the space's machine. show: go to it; else restore the view. settings ({ agent, model, effort, fast, perm }, from the New space
 // dialog): what it starts with. A machine that's offline gets it once it's back (watchNewSpaces).
+// Returns the Assistant tab's id on success, null if it could not be opened yet.
 export async function openCoordinator(space, show = true, settings = null) {
   const present = coordinatorTab(space);
   if (present) {
-    if (show) { run('space.select', { id: space.id }); run('tab.select', { id: present.id }); }
-    return;
+    if (show) {
+      if(space.machine){const owner=coordinatorIn(present.id);if(owner)try{const before=await remoteTerminal(hc,owner.address);if(!foregroundKind(before.t))await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},owner.address,before.stamp);}catch(e){toast({title:"Remote Assistant is not ready",body:plainError(e),level:"error"});}}
+      run('space.select', { id: space.id }); run('tab.select', { id: present.id });
+    }
+    return present.id;
   }
   if (space.machine && !machineReady(space.machine)) {
     setShared("coordinator.pending", { ...(shared("coordinator.pending") ?? {}), [space.id]: { settings, at: Date.now() } });
     toast({ title: `${space.machine} is offline`, body: "Its Assistant starts when it's back." });
-    return;
+    return null;
   }
   // Keep one slot through delayed terminals()/panes() snapshots and overlapping opens.
   const opening = shared('coordinator.opening') ?? {};
-  const slot = opening[space.id] ?? `coord-${space.id}-${Math.random().toString(36).slice(2, 10)}`;
+  let slot = opening[space.id] ?? `coord-${space.id}-${Math.random().toString(36).slice(2, 10)}`;
   setShared('coordinator.opening', { ...opening, [space.id]: slot });
-  await loadProjectRoots();
-  const folder = folderOf(space);
-  // Unless the New space dialog chose, the coordinator runs what Shepherdr settings say for the space.
-  if (!settings) settings = shepherdrFor(await readShepherdr(), space.id).coordinator;
-  const running = runningAssistant(space);
   try {
+    await loadProjectRoots();
+    const folder = folderOf(space);
+    // Unless the New space dialog chose, the coordinator runs what Shepherdr settings say for the space.
+    if (!settings) settings = shepherdrFor(await readShepherdr(), space.id).coordinator;
+    const running = runningAssistant(space);
+    if(space.machine&&running?.labels?.["herdr.chat.slot"]){slot=running.labels["herdr.chat.slot"];setShared("coordinator.opening",{...(shared("coordinator.opening")??{}),[space.id]:slot});}
+    if(space.machine&&running){const before=await remoteTerminal(hc,running.address);if(!foregroundKind(before.t)){if(!show)throw new Error("Reopen the remote Assistant deliberately to resume its saved conversation.");await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},running.address,before.stamp);}}
     const terminal = running?.address ?? await startRole({ role: 'coordinator', template: 'assistant', space, folder, slot, settings });
-    await withRoleView(async () => {
+    return await withRoleView(async () => {
       const was = focused();
       try {
         await app('space.select', { id: space.id });
@@ -217,6 +226,7 @@ export async function openCoordinator(space, show = true, settings = null) {
           if (!space.active) run("space.select", { id: space.id });
           run("tab.select", { id: out.tab });
         }
+        return out.tab;
       } finally {
         if (!show && was) {
           if (was.space) await app('space.select', { id: was.space });
@@ -226,6 +236,7 @@ export async function openCoordinator(space, show = true, settings = null) {
     });
   } catch (e) {
     toast({ title: "Assistant didn't open", body: plainError(e), level: "error" });
+    return null;
   }
 }
 
@@ -289,8 +300,8 @@ export async function recentFolders(machine = null) {
 // `settings` is null, its Coordinator tab, started with those settings in Terminal; lands
 // in it. `icon`: the emoji the dialog picked (null: "#"), kept as the sidebar's Rename keeps it
 // (mods/spaces-chat sections.js setIcon). Resolves with the space id.
-// With a coordinator, the space has only its Coordinator tab: Herdr's first shell tab goes, while
-// it is still a fresh shell nobody used.
+// With a coordinator, Herdr's first shell tab goes only once its replacement is present, while
+// it is still a fresh shell nobody used. A space without an Assistant is still a usable space.
 export async function createSpace(folder, settings, machine = null, icon = null) {
   setShared("coordinator.creating", Date.now());
   // Named from the start, as Herdr would call it (the repo's name, else the folder's) but "Home" at home:
@@ -308,9 +319,8 @@ export async function createSpace(folder, settings, machine = null, icon = null)
     setShared("spaces-chat", { ...d, icons: { ...(d.icons ?? {}), [out.space]: icon } });
   }
   if (settings === null) return out.space;
-  await openCoordinator({ id: out.space, tabs: [], active: true, folder, machine }, true, settings);
-  if (out.terminal && out.tab && (await freshShell(out.terminal)))
-    await app("tab.close", { id: out.tab, confirmed: true }).catch(() => {});
+  const assistant = await openCoordinator({ id: out.space, tabs: [], active: true, folder, machine }, true, settings);
+  await closeInitialShell(out, assistant);
   return out.space;
 }
 
@@ -330,14 +340,30 @@ export async function makeHomeSpace(machine = null) {
   const was = focused();
   const out = await app("space.new", { folder: at, ...(machine ? { machine } : {}) });
   try {
-    await openCoordinator({ id: out.space, tabs: [], active: false, folder: at, machine }, false);
-    if (out.terminal && out.tab && (await freshShell(out.terminal)))
-      await app("tab.close", { id: out.tab, confirmed: true }).catch(() => {});
+    const assistant = await openCoordinator({ id: out.space, tabs: [], active: false, folder: at, machine }, false);
+    await closeInitialShell(out, assistant);
   } finally {
     if (was?.space) run("space.select", { id: was.space });
     if (was?.pane) run("pane.focus", { pane: was.pane });
   }
   return out.space;
+}
+
+// SHEP-75: starting an Assistant can fail (e.g. a linked machine has no role template).
+// Closing its only tab closes the space itself, including the machine's saved layout.
+// Verify the replacement in the current window, not a delayed mod snapshot or a launch receipt
+// alone. Never confirm a last-tab close: if the replacement disappears meanwhile, Herdr refuses.
+async function closeInitialShell(created, assistant) {
+  if (!assistant || assistant === created.tab || !created.tab || !created.terminal) return;
+  if (!(await freshShell(created.terminal))) return;
+  try {
+    const r = await exec("herdr-app", ["ls"]);
+    if (r.code !== 0) return;
+    const tabs = JSON.parse(r.stdout).spaces?.find(s => s.id === created.space)?.tabs ?? [];
+    const shell = tabs.find(t => t.id === created.tab);
+    if (!tabs.some(t => t.id === assistant) || shell?.terminals?.length !== 1 || shell.terminals[0].terminal !== created.terminal) return;
+    await app("tab.close", { id: created.tab });
+  } catch {} // unavailable or changed layout: keep the shell
 }
 
 // A shell nobody used: the shell itself in the foreground, at its first prompt (a line or two, or under a login message).

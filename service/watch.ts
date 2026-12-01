@@ -73,7 +73,7 @@ export class AgentWatch {
 
   // At its shell after a resume (its CLI no longer runs there), or ended with an error: looked at once.
   private lostCandidate(k: any) {
-    if (!k || this.tried.has(k.address)) return false;
+    if (!k || k.address.includes("/") || this.tried.has(k.address)) return false;
     const st = typeof k.status === "string" ? k.status : k.status?.state ?? null;
     return (k.state === "live" && !cliOf(k) && !st) || (k.state !== "live" && k.exit_code != null && k.exit_code !== 0);
   }

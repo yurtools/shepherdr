@@ -1,3 +1,4 @@
+import { sameRefs } from '@client/chat-state.ts'
 import { artifactChatMachine } from "@client/artifact-route.ts"
 // Chat: every agent, coordinator or reviewer, gets the same chat. Replies render markdown; question cards answer
 // a CLI's own menus; what you send shows at once and goes in at once, even mid-turn; only while the CLI shows a menu
@@ -6,7 +7,7 @@ import clsx from 'clsx'
 import * as SL from '@core/slash.js'
 const { typing: slashTyping, match: slashMatch } = SL as any
 import { openAccept } from '@client/screens/Accept.tsx'
-import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type ComponentType, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from 'react'
+import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ComponentType, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from 'react'
 import { act, chatName, definePlugin, getDraft, getState, goChat, has, holdReload, openArtifact, openItem, openNeeds, openTask, registry, setDraft, setOutbox, setUI, taskOf, useDraft, useSnap, useStore, useUI, type UI } from '@client/kernel.ts'
 import { anchorOf, keyOf, partsOf, placesOf, priorOf, reasonOf, SEND_TIMEOUT, type Outgoing } from '@client/outbox.ts'
 import { dropFiles, keepFile, keptFile, postFile, retrying, sweepFiles } from '@client/uploads.ts'
@@ -15,6 +16,8 @@ import { canDictate, dictate, dictSample, type Dictation } from '@client/dictati
 import { extOf, isImage, isVideo } from '@shared/files.ts'
 import { modelCommand, modeName, taskChatId, type CardAsk, type Chat, type Choice, type MergeEvidence, type Message, type Place, type Question, type ReplyQuote, type SecretAsk, type UpdateCard } from '@shared/types.ts'
 import { sendsOnTap } from '@shared/alerts.ts'
+import { usePermissionProgress, type PermissionProgress } from './permission-progress.ts'
+import { INFORMATION_NOTE } from '@core/asks.js'
 import { buzz, ForkIcon, mine, openBar, openPicker, quick, react, RewindIcon } from '@plugins/reactions/client.tsx'
 import { EDGE } from '@client/gestures.ts'
 import { enterHint, sendsNow } from '@client/enter.ts'
@@ -22,15 +25,17 @@ import { still, useArrive } from '@client/motion.ts'
 import { draggingFiles, dropped, named, pastedEvent } from './paste.ts'
 import { dayLabel } from './days.ts'
 import { FindBar, openFind } from './find.tsx'
+import { FindQuery, FindActive, useFindQuery } from './find-scope.ts'
+import { containsFind } from '@core/chat-find.js'
 import { Fold } from './fold.tsx'
 import { Markdown } from './markdown.tsx'
-import { MermaidMessage } from './flowchart.tsx'
+import { MermaidMessage, FlowchartOverlay } from './flowchart.tsx'
 import { answeredBy, cancelReply, canReply, isArtifact, jumpTo, startReply } from './reply.ts'
 import { typing, working } from './typing.ts'
 import { suggestionOf, suggestionsOn } from './suggest.ts'
 import { JobsSheet, JobsTag, NeedsYou, openSubagent, TurnLine, useSubagent, WorkingLine } from './activity.tsx'
 import { ClockIcon, CpuChipIcon, ExclamationTriangleIcon } from '@heroicons/react/16/solid'
-import { AskedRow, Band, BriefRow, Chips, EndedRow, ErrorRow, NoteRow, Notice, HeadRow, ImagesLine, NewsRow, onTerminal, PilotRow, PublishingRow, questionsBelow, ReplyLine, Thumbs, WORDS } from './rows.tsx'
+import { AskedRow, Band, BriefRow, Chips, DiscardDialog, EndedRow, ErrorRow, NoteRow, Notice, HeadRow, ImagesLine, NewsRow, onTerminal, PilotRow, PublishingRow, questionsBelow, ReplyLine, Thumbs, WORDS } from './rows.tsx'
 import { AgentLine, openModelMenu, openRestart, RestartSheet } from '@client/restart.tsx'
 import { Sheet, SheetClose } from '@client/Stack.tsx'
 import { expandPicked, forMarkdown, mentionItems, MentionList, pickable, takeItem, useReach, withChips, type Item } from './mentions.tsx'
@@ -56,7 +61,7 @@ export function From({ children }: { children: ReactNode }) {
 /** out: what you just sent, not back from the agent's log yet (last: its last bubble, which says when it failed);
  *  pics: the images sent with it, under its words as the window shows them; writing: the agent's newest reply while it
  *  works, which waits for its band */
-function Bubble({ msg, chat, from, out, last, pics, images, writing }: { msg: Message; chat: Chat; from: string; out?: Outgoing; last?: boolean; pics?: Message[]; images?: number; writing?: boolean }) {
+const Bubble = memo(function Bubble({ msg, chat, from, out, last, pics, images, writing }: { msg: Message; chat: Chat; from: string; out?: Outgoing; last?: boolean; pics?: Message[]; images?: number; writing?: boolean }) {
   const you = msg.who === 'you'
   // an artifact's card on its own is held, reacted to and replied to as a whole, like a bubble
   const art = isArtifact(msg)
@@ -102,7 +107,7 @@ function Bubble({ msg, chat, from, out, last, pics, images, writing }: { msg: Me
   const [width, setWidth] = useState(0)
   const shots = pics?.length ? (
     <Thumbs
-      files={pics.map((m) => ({ name: m.file!.alt || m.file!.name, path: m.file!.path, url: fileUrl(chat.key, m.file!.path, false, 'thumb'), caption: caption(m) }))}
+      files={pics.map((m) => ({ messageId:m.id, fileName:m.file!.name, name: m.file!.alt || m.file!.name, path: m.file!.path, url: fileUrl(chat.key, m.file!.path, false, 'thumb'), caption: caption(m) }))}
       chat={chat.key} you={you} faded={!!out && out.state === 'sending'} width={width}
       open={(i) => setUI({ photo: out ? { chat: chat.key, file: pics[i].file } : { chat: chat.key, msg: pics[i].id } })}
     />
@@ -141,6 +146,7 @@ function Bubble({ msg, chat, from, out, last, pics, images, writing }: { msg: Me
       {/* data-whole: the message with its parts (a question's card), which an alert's link brings into view */}
       <div
         data-whole={msg.id}
+        data-find-ignore={msg.waiting || out ? "" : undefined}
         data-chat={chat.key}
         className={clsx(
           'flex flex-col transition-opacity duration-200',
@@ -201,7 +207,7 @@ function Bubble({ msg, chat, from, out, last, pics, images, writing }: { msg: Me
                     return blocker ? <LinkButton onClick={() => jumpTo(chat.key, blocker.id, { card: true })}>Go to question</LinkButton> : null
                   })()}
                 </> : msg.waitsFor === 'queue' ? <InQueue chatKey={chat.key} /> : waitLine(msg.waitsFor)}</div> : null}
-                {msg.text ? <div ref={text} data-text>{you ? <YourText text={msg.text} chat={chat.key} /> : <Fold id={msg.id}><Markdown text={msg.text} chat={chat.key} /></Fold>}</div> : null}
+                {msg.text ? <div ref={text} data-text>{you ? <YourText text={msg.text} chat={chat.key} /> : <Fold id={msg.id} chat={chat.key}><Markdown text={msg.text} chat={chat.key} /></Fold>}</div> : null}
               </div>,
               true,
             )
@@ -234,23 +240,40 @@ function Bubble({ msg, chat, from, out, last, pics, images, writing }: { msg: Me
       </div>
     </>
   )
-}
+}, (a, b) => {
+  if (a.msg !== b.msg || a.from !== b.from || a.out !== b.out || a.last !== b.last || a.images !== b.images || a.writing !== b.writing ||
+      a.chat.key !== b.chat.key || a.chat.cli !== b.chat.cli || a.chat.historyKey !== b.chat.historyKey || !sameRefs(a.pics ?? [], b.pics ?? [])) return false
+  // These parts can consult the conversation (artifact supersession, a waiting
+  // message's blocking question, card actions). Do not memoize away context.
+  return !(a.msg.card || a.msg.question || a.msg.secret || a.msg.artifact || a.msg.waitsFor === 'menu') || a.chat === b.chat
+})
 
 /** held until the agent is free (Ctrl+Enter, a long press on Send): not in the conversation yet */
 const isHeld = (m: Message) => !!m.waiting && m.waitsFor === 'turn' && !!m.cid
-const heldOut = (o: Outgoing) => o.state !== 'failed' && (o.hold || o.waitsFor === 'turn')
+const heldOut = (o: Outgoing) => o.state === 'sending' ? !!o.hold : o.state === 'sent' && !!o.waiting && o.waitsFor === 'turn'
 
 /** the window's held messages (mods/chat queued()): a row each over the box, a clock, its words, "Queued · Sends when
  *  the agent is free", Send now, Edit (back in the box), × (taken back) */
 function Held({ chatKey }: { chatKey: string }) {
   const msgs = useStore((s) => s.chats[chatKey]?.messages)
   const outbox = useStore((s) => s.outbox)
-  const rows = new Map<string, { cid: string; text: string; files: string[] }>()
-  for (const m of msgs ?? []) if (isHeld(m)) rows.set(m.cid!, { cid: m.cid!, text: m.text ?? '', files: m.file ? [m.file.name] : [] })
-  for (const o of outbox) if (o.chat === chatKey && heldOut(o) && !rows.has(o.cid)) rows.set(o.cid, { cid: o.cid, text: o.text, files: o.files.map((f) => f.name) })
+  const [taking, setTaking] = useState<string | null>(null)
+  const rows = new Map<string, { cid: string; text: string; files: string[]; held: boolean }>()
+  for (const m of msgs ?? []) if (isHeld(m)) rows.set(m.cid!, { cid: m.cid!, text: m.text ?? '', files: m.file ? [m.file.name] : [], held: true })
+  for (const o of outbox) if (o.chat === chatKey && heldOut(o) && !rows.has(o.cid)) rows.set(o.cid, { cid: o.cid, text: o.text, files: o.files.map((f) => f.name), held: o.state === 'sent' })
   if (!rows.size) return null
   const ghost = 'flex h-[22px] shrink-0 items-center rounded-[6px] px-2 text-[0.75rem] font-medium text-fg2 hover:bg-hover hover:text-fg phone:h-9'
-  const take = (cid: string, then?: () => void) => void act({ type: 'held-drop', cid } as never).then(() => { removeOut(cid); then?.() }, () => { removeOut(cid); then?.() })
+  const take = async (cid: string, then?: () => void) => {
+    if (taking) return
+    setTaking(cid)
+    try {
+      const r = await act({ type: 'held-drop', chat: chatKey, cid } as never)
+      if (!r?.withdrawn) throw new Error('Withdrawal was not confirmed. Check the conversation.')
+      removeOut(cid)
+      then?.()
+    } catch (e) { alert(reasonOf(e)) }
+    finally { setTaking(null) }
+  }
   return (
     <div className="flex flex-col gap-1">
       {[...rows.values()].map((r) => (
@@ -258,11 +281,11 @@ function Held({ chatKey }: { chatKey: string }) {
           <ClockIcon aria-hidden className="size-3.5 shrink-0 fill-[var(--fg3)]" />
           <span className="flex min-w-0 flex-1 flex-col">
             <span className="truncate text-[0.78125rem] text-fg">{r.text || r.files.join(', ')}</span>
-            <span className="truncate text-[0.75rem] text-fg3">{WORDS.queued}</span>
+            <span className="truncate text-[0.75rem] text-fg3">{!r.held ? 'Waiting for delivery confirmation…' : taking === r.cid ? 'Withdrawing…' : WORDS.queued}</span>
           </span>
-          <button type="button" className={ghost} onClick={() => void act({ type: 'held-now', cid: r.cid } as never).catch(() => undefined)}>{WORDS.sendNow}</button>
-          <button type="button" className={ghost} onClick={() => take(r.cid, () => { const now = (getDraft(chatKey) ?? '').trim(); setDraft(chatKey, now ? `${r.text}\n\n${now}` : r.text); setUI({ focus: chatKey }) })}>Edit</button>
-          <button type="button" aria-label="Remove" className="grid size-[22px] shrink-0 place-items-center rounded-[6px] text-fg3 hover:bg-hover hover:text-fg phone:size-9" onClick={() => take(r.cid)}><XIcon className="size-3" /></button>
+          <button type="button" className={ghost} disabled={!r.held || !!taking} onClick={() => void act({ type: 'held-now', chat: chatKey, cid: r.cid } as never).catch((e) => alert(reasonOf(e)))}>{WORDS.sendNow}</button>
+          <button type="button" className={ghost} disabled={!r.held || !!taking} onClick={() => void take(r.cid, () => { const now = (getDraft(chatKey) ?? '').trim(); setDraft(chatKey, now ? `${r.text}\n\n${now}` : r.text); setUI({ focus: chatKey }) })}>Edit</button>
+          <button type="button" aria-label="Withdraw unsent message" disabled={!r.held || !!taking} className="grid size-[22px] shrink-0 place-items-center rounded-[6px] text-fg3 hover:bg-hover hover:text-fg disabled:opacity-50 phone:size-9" onClick={() => void take(r.cid)}><XIcon className="size-3" /></button>
         </div>
       ))}
     </div>
@@ -629,6 +652,7 @@ export const isPicture = (m: Message) => !!m.file && !m.text && !m.answered && i
  *  that can't play here (another machine's too big to bring, a kind the browser lacks) is a file tile to download */
 function VideoTile({ name, alt, chat, path, tucked }: { name: string; alt?: string; chat: string; path: string; tucked?: boolean }) {
   const [broken, setBroken] = useState(false)
+  const q=useFindQuery()
   if (broken) return <FileTile name={name} chat={chat} path={path} tucked={tucked} />
   return (
     <figure className={clsx('flex w-[min(100%,420px)] flex-col gap-1', tucked && tucks)}>
@@ -642,7 +666,8 @@ function VideoTile({ name, alt, chat, path, tucked }: { name: string; alt?: stri
         onError={() => setBroken(true)}
         className="block max-h-[360px] w-full rounded-[8px] bg-black outline-1 -outline-offset-1 outline-fg/10"
       />
-      <figcaption className="truncate px-0.5 text-[0.75rem] text-fg3 phone:text-[0.8125rem]">{alt || name}</figcaption>
+      <figcaption data-find-field className="truncate px-0.5 text-[0.75rem] text-fg3 phone:text-[0.8125rem]">{alt || name}</figcaption>
+      {q && alt && alt!==name && containsFind(name,q)?<div data-find-field className="text-xs text-fg2 break-all">{name}</div>:null}
     </figure>
   )
 }
@@ -656,7 +681,7 @@ function FileTile({ name, chat, path, tucked }: { name: string; chat: string; pa
           <FileIcon className={ic} />
         </span>
         <span className="min-w-0">
-          <span className="block truncate">{name}</span>
+          <span data-find-field className="block truncate">{name}</span>
           <span className="block text-[0.75rem] text-fg2 phone:text-[0.8125rem]">{ext ? `${ext.toUpperCase()} file` : 'File'}</span>
         </span>
       </a>
@@ -688,11 +713,11 @@ function Album({ msgs, chat, from, out, last: lastPart }: { msgs: Message[]; cha
     return () => ro.disconnect()
   }, [])
   return (
-    <div ref={box} data-slide className={clsx('flex w-full flex-col', you ? 'items-end' : 'items-start', 'transition-opacity duration-200', (msgs[0].waiting || out?.state === 'sending') && 'opacity-60')}>
+    <div ref={box} data-slide data-find-ignore={msgs[0].waiting||out?"":undefined} className={clsx('flex w-full flex-col', you ? 'items-end' : 'items-start', 'transition-opacity duration-200', (msgs[0].waiting || out?.state === 'sending') && 'opacity-60')}>
       {msgs[0].newSession ? <SessionLine /> : null}
       {msgs[0].reply ? <ReplyLine q={msgs[0].reply} chat={chat.key} you={you} /> : null}
       <Thumbs
-        files={msgs.map((m) => ({ name: m.file!.alt || m.file!.name, path: m.file!.path, url: fileUrl(chat.key, m.file!.path, false, 'thumb'), caption: caption(m) }))}
+        files={msgs.map((m) => ({ messageId:m.id, fileName:m.file!.name, name: m.file!.alt || m.file!.name, path: m.file!.path, url: fileUrl(chat.key, m.file!.path, false, 'thumb'), caption: caption(m) }))}
         chat={chat.key} you={you} width={width}
         open={(i) => setUI({ photo: out ? { chat: chat.key, file: msgs[i].file } : { chat: chat.key, msg: msgs[i].id } })}
       />
@@ -1143,7 +1168,7 @@ export function ReplyOnCard({ ask, reply, task, source }: { ask: CardAsk; reply:
     setBusy(true)
     setErr('')
     try {
-      const r = await act({ type: 'send', chat: ask.chat, text: text.trim(), reply: reply.id, human: true })
+      const r = await act({ type: 'send', chat: ask.chat, text: text.trim(), reply: reply.id, human: true, remoteHistory:getState().chats[ask.chat]?.historyKey })
       if (r?.ok === false) setErr(r.error ?? "That didn't go through.")
       else setText('')
     } catch {
@@ -1202,61 +1227,77 @@ function PrOnCard({ pr, className }: { pr: { number: number; url: string }; clas
   )
 }
 
-/** drawn again only when its chat, what you sent or the New line changes: never as you type */
+/** Each quiet line retains its own renderer when another line changes. */
+const QuietLine = memo(function QuietLine({ msg: m, chat }: { msg: Message; chat: string }) {
+  return <div data-msg={m.id} data-chat={chat} className="w-full">
+    {m.activity ? <TurnLine a={m.activity} chat={chat} /> : m.brief ? <BriefRow msg={m} /> : m.news ? <NewsRow msg={m} /> : m.ended ? <EndedRow msg={m} /> : m.pilot ? <PilotRow msg={m} /> : <PublishingRow />}
+  </div>
+})
+
+/** Footer reports and background jobs are not history. Keep their subscribers
+ *  outside the list's memo boundary; the tail receives the full current Chat. */
 const Messages = memo(function Messages({ chat, from }: { chat: Chat; from: string }) {
-  const outbox = useStore((s) => s.outbox)
-  type Item = { at: number; msg: Message; out?: Outgoing; last?: boolean } | { at: number; album: Message[]; out?: Outgoing; last?: boolean }
-  // held messages aren't in the conversation yet: they are rows over the box (Held), as the window's
-  const shown: Item[] = chat.messages.filter((m) => !isHeld(m)).map((msg) => ({ at: msg.at ?? 0, msg }))
-  shown.sort((a, b) => a.at - b.at)
-  // what you just sent, in one list with the rest: right after what was last when you sent it, so newer messages come
-  // under it and the chat keeps the order things were sent in (SHEP-93: one stuck at the bottom under everything
-  // newer). When it comes back it keeps its place in the list, so nothing is drawn again (a picture doesn't load twice)
-  const mine = outbox.filter((o) => o.chat === chat.key && !heldOut(o))
-  const places = placesOf(shown.map((it) => ('msg' in it ? { id: it.msg.id, cid: it.msg.cid } : { id: '' })), mine)
-  const extra = new Map<number, Item[]>()
-  for (const out of mine) {
-    const parts = partsOf(out, chat)
-    const at = places.get(out.cid)!
-    const list = extra.get(at) ?? extra.set(at, []).get(at)!
-    parts.forEach((msg, i) => list.push({ at: out.at, msg, out, last: i === parts.length - 1 }))
-  }
-  const items: Item[] = []
-  for (let i = 0; i <= shown.length; i++) {
-    items.push(...(extra.get(i) ?? []))
-    if (i < shown.length) items.push(shown[i])
-  }
-  // as the window's rows: images sent with words go under them (an album of their own when they came alone); the
-  // quiet lines (tools, a brief or another agent's message, task news, a publish on its way) sit tight together, one
-  // block; every block is the same gap from the next
-  type Quiet = { at: number; quiet: Message[] }
-  const rows: (Item | Quiet)[] = []
-  const pics = new Map<Message, Message[]>()
-  const imgLines = new Map<Message, number>()
-  const isQuiet = (m: Message) => !!(m.activity || m.brief || m.news || m.publishing || m.ended || m.pilot)
-  for (const it of items) {
-    const last = rows.at(-1)
-    if ('msg' in it && isQuiet(it.msg)) {
-      if (last && 'quiet' in last) last.quiet.push(it.msg)
-      else rows.push({ at: it.at, quiet: [it.msg] })
-      continue
+  const cached = useRef<Outgoing[]>([])
+  const mine = useStore(s => {
+    const next = s.outbox.filter(o => o.chat === chat.key && !heldOut(o))
+    if (!sameRefs(cached.current, next)) cached.current = next
+    return cached.current
+  })
+  const plan = useMemo(() => {
+    type Item = { at: number; msg: Message; out?: Outgoing; last?: boolean } | { at: number; album: Message[]; out?: Outgoing; last?: boolean }
+    // held messages aren't in the conversation yet: they are rows over the box (Held), as the window's
+    const shown: Item[] = chat.messages.filter((m) => !isHeld(m)).map((msg) => ({ at: msg.at ?? 0, msg }))
+    shown.sort((a, b) => a.at - b.at)
+    // what you just sent, in one list with the rest: right after what was last when you sent it, so newer messages come
+    // under it and the chat keeps the order things were sent in (SHEP-93: one stuck at the bottom under everything
+    // newer). When it comes back it keeps its place in the list, so nothing is drawn again (a picture doesn't load twice)
+    const places = placesOf(shown.map((it) => ('msg' in it ? { id: it.msg.id, cid: it.msg.cid } : { id: '' })), mine)
+    const extra = new Map<number, Item[]>()
+    for (const out of mine) {
+      const parts = partsOf(out, chat)
+      const at = places.get(out.cid)!
+      const list = extra.get(at) ?? extra.set(at, []).get(at)!
+      parts.forEach((msg, i) => list.push({ at: out.at, msg, out, last: i === parts.length - 1 }))
     }
-    const words = last && 'msg' in last && last.msg.text && !last.msg.card ? last.msg : null
-    const together = (m: Message) => !!words && words.who === m.who && words.at === m.at && words.cid === m.cid
-    // what goes under the words takes over their row's end: one on its way says how it goes under the last of it
-    // (SHEP-93: words with pictures that didn't go showed no Retry)
-    const under = () => { if (it.last) (last as Extract<Item, { msg: Message }>).last = true }
-    if ('msg' in it && it.msg.images && together(it.msg)) { imgLines.set(words!, it.msg.images); under(); continue }
-    if (!('msg' in it) || !isPicture(it.msg)) { rows.push(it); continue }
-    const m = it.msg
-    if (together(m)) { pics.set(words!, [...(pics.get(words!) ?? []), m]); under(); continue }
-    const prev = last && 'album' in last ? last.album.at(-1)! : null
-    if (prev && prev.who === m.who && !m.newSession && !!prev.waiting === !!m.waiting && m.at === prev.at && prev.cid === m.cid) {
-      const album = last as Extract<Item, { album: Message[] }>
-      album.album.push(m)
-      album.last = it.last
-    } else rows.push({ at: it.at, album: [m], out: it.out, last: it.last })
-  }
+    const items: Item[] = []
+    for (let i = 0; i <= shown.length; i++) {
+      items.push(...(extra.get(i) ?? []))
+      if (i < shown.length) items.push(shown[i])
+    }
+    // as the window's rows: images sent with words go under them (an album of their own when they came alone); the
+    // quiet lines (tools, a brief or another agent's message, task news, a publish on its way) sit tight together, one
+    // block; every block is the same gap from the next
+    type Quiet = { at: number; quiet: Message[] }
+    const rows: (Item | Quiet)[] = []
+    const pics = new Map<Message, Message[]>()
+    const imgLines = new Map<Message, number>()
+    const isQuiet = (m: Message) => !!(m.activity || m.brief || m.news || m.publishing || m.ended || m.pilot)
+    for (const it of items) {
+      const last = rows.at(-1)
+      if ('msg' in it && isQuiet(it.msg)) {
+        if (last && 'quiet' in last) last.quiet.push(it.msg)
+        else rows.push({ at: it.at, quiet: [it.msg] })
+        continue
+      }
+      const words = last && 'msg' in last && last.msg.text && !last.msg.card ? last.msg : null
+      const together = (m: Message) => !!words && words.who === m.who && words.at === m.at && words.cid === m.cid
+      // what goes under the words takes over their row's end: one on its way says how it goes under the last of it
+      // (SHEP-93: words with pictures that didn't go showed no Retry)
+      const under = () => { if (it.last) (last as Extract<Item, { msg: Message }>).last = true }
+      if ('msg' in it && it.msg.images && together(it.msg)) { imgLines.set(words!, it.msg.images); under(); continue }
+      if (!('msg' in it) || !isPicture(it.msg)) { rows.push(it); continue }
+      const m = it.msg
+      if (together(m)) { pics.set(words!, [...(pics.get(words!) ?? []), m]); under(); continue }
+      const prev = last && 'album' in last ? last.album.at(-1)! : null
+      if (prev && prev.who === m.who && !m.newSession && !!prev.waiting === !!m.waiting && m.at === prev.at && prev.cid === m.cid) {
+        const album = last as Extract<Item, { album: Message[] }>
+        album.album.push(m)
+        album.last = it.last
+      } else rows.push({ at: it.at, album: [m], out: it.out, last: it.last })
+    }
+    return { rows, pics, imgLines }
+  }, [chat.messages, mine])
+  const { rows, pics, imgLines } = plan
   // the agent's newest reply while it works: it may still be writing it, so its band waits
   const tail = chat.messages.findLast((m) => !m.question && !m.secret)
   const writing = chat.working && tail?.who === 'agent' && tail.text && !tail.brief && !tail.news ? tail.id : null
@@ -1299,17 +1340,15 @@ const Messages = memo(function Messages({ chat, from }: { chat: Chat; from: stri
               {'quiet' in it ? (
                 <div data-quiet className="flex w-full flex-col">
                   {it.quiet.map((m) => (
-                    <div key={m.id} data-msg={m.id} data-chat={chat.key} className="w-full">
-                      {m.activity ? <TurnLine a={m.activity} chat={chat.key} /> : m.brief ? <BriefRow msg={m} /> : m.news ? <NewsRow msg={m} /> : m.ended ? <EndedRow msg={m} /> : m.pilot ? <PilotRow msg={m} /> : <PublishingRow />}
-                    </div>
+                    <QuietLine key={m.id} msg={m} chat={chat.key} />
                   ))}
                 </div>
               ) : 'album' in it ? (
                 <Album msgs={it.album} chat={chat} from={from} out={it.out} last={it.last} />
               ) : it.msg.error ? (
-                <ErrorRow msg={it.msg} />
+                <div data-chat={chat.key} data-msg={it.msg.id}><ErrorRow msg={it.msg} /></div>
               ) : it.msg.asked ? (
-                <AskedRow msg={it.msg} />
+                <div data-chat={chat.key} data-msg={it.msg.id}><AskedRow msg={it.msg} /></div>
               ) : it.msg.images ? (
                 <ImagesLine n={it.msg.images} />
               ) : (
@@ -1320,12 +1359,18 @@ const Messages = memo(function Messages({ chat, from }: { chat: Chat; from: stri
         )
       })}
       {chat.note ? <NoteRow text={chat.note} /> : null}
-      {registry.chatTail.map(({ View }, i) => (
-        <View key={i} chat={chat} from={from} />
-      ))}
+      <ChatTail chatKey={chat.key} from={from} />
     </div>
   )
-})
+}, (a, b) => a.from === b.from && a.chat.key === b.chat.key && a.chat.historyKey === b.chat.historyKey &&
+  a.chat.messages === b.chat.messages && a.chat.cli === b.chat.cli && a.chat.working === b.chat.working &&
+  a.chat.top === b.chat.top && a.chat.earlier === b.chat.earlier && a.chat.historyLimited === b.chat.historyLimited && a.chat.note === b.chat.note)
+
+function ChatTail({ chatKey, from }: { chatKey: string; from: string }) {
+  const chat = useChat(chatKey)
+  return chat ? registry.chatTail.map(({ View }, i) => <View key={i} chat={chat} from={from} />) : null
+}
+
 
 
 /* ---------- question cards: forms, a CLI's own questions, plans ---------- */
@@ -1334,7 +1379,7 @@ const Messages = memo(function Messages({ chat, from }: { chat: Chat; from: stri
  *  question mark, or a list for a plan. The title wraps onto as many lines as it needs, the mark on its first line */
 type CardSource = { id: string; title?: string }
 
-export function CardShell({ title, plan, icon, action, source, head, neutral, children }: { title: string; plan?: boolean; icon?: ComponentType<{ className?: string }>; action?: ReactNode; source?: CardSource; head?: { who: string; links: { label: string; fn: () => void }[]; dismiss?: () => void }; neutral?: boolean; children: ReactNode }) {
+export function CardShell({ title, plan, icon, action, source, head, neutral, children }: { title: string; plan?: boolean; icon?: ComponentType<{ className?: string }>; action?: ReactNode; source?: CardSource; head?: { who: string; links: { label: string; fn: () => void; disabled?: boolean }[]; dismiss?: () => void }; neutral?: boolean; children: ReactNode }) {
   const Icon = icon ?? (plan ? PlanIcon : QuestionIcon)
   // Esc while the card has the focus (a press on it) dismisses it, as Esc in the CLI's own prompt; not while typing in it
   const esc = head?.dismiss
@@ -1353,7 +1398,7 @@ export function CardShell({ title, plan, icon, action, source, head, neutral, ch
           {neutral ? null : <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-need" />}
           <span className="min-w-0 flex-1 truncate font-medium text-fg2">{`${head.who} asks`}</span>
           {head.links.map((l) => (
-            <button key={l.label} type="button" onClick={l.fn} className="relative shrink-0 text-fg3 hover:text-fg hover:underline">
+            <button key={l.label} type="button" aria-disabled={l.disabled || undefined} onClick={l.disabled ? undefined : l.fn} className="relative shrink-0 text-fg3 aria-disabled:opacity-40 hover:text-fg hover:underline">
               {l.label}
               {/* a finger's reach on a touch screen */}
               <span aria-hidden="true" className="absolute top-1/2 left-1/2 hidden size-[max(100%,2.75rem)] -translate-1/2 coarse:block" />
@@ -1379,13 +1424,19 @@ export function CardShell({ title, plan, icon, action, source, head, neutral, ch
 /** a hook ask's card header, as the window's: whose ask ("Claude asks"), "Answer in terminal" (no decision here:
  *  the CLI asks in its terminal, which then shows) and "Dismiss" (or Esc on the card: closed without an answer, as Esc
  *  in the CLI's prompt; the agent hears it was declined and carries on). A CLI's start screen has no Dismiss. */
-function askHead(q: Question, chat: Chat) {
-  const dismiss = q.press ? undefined : () => void act({ type: 'answer', chat: chat.key, question: q.id, dismiss: true } as never).catch(() => undefined)
-  const last = dismiss ? [{ label: 'Dismiss', fn: dismiss }] : []
-  // a task worker's, in its Assistant's chat: headed by its task, its own chat a link (no terminal link)
-  if (q.by) return { who: q.by.ref, links: [{ label: 'Open chat', fn: () => goChat(q.by!.chat) }, ...last], dismiss }
-  const terminal = () => void act({ type: 'answer', chat: chat.key, question: q.id, terminal: true } as never).then(() => openTerminal(chat.key), () => undefined)
-  return { who: chat.cli === 'codex' ? 'Codex' : 'Claude', links: [{ label: 'Answer in terminal', fn: terminal }, ...last], dismiss }
+function askHead(q: Question, chat: Chat, progress?: PermissionProgress, current = () => true) {
+  const controlled = !!progress?.key
+  const dismiss = q.press ? undefined : () => {
+    if (controlled) void progress!.start('dismiss',{type:'answer',chat:chat.key,question:q.id,hash:q.requestHash,choice:-1,dismiss:true})
+    else void act({ type:'answer',chat:chat.key,question:q.id,dismiss:true } as never).catch(()=>undefined)
+  }
+  const last = dismiss ? [{label:'Dismiss',fn:dismiss,disabled:controlled && progress!.blocked('dismiss')}] : []
+  if (q.by) return {who:q.by.ref,links:[{label:'Open chat',fn:()=>goChat(q.by!.chat)},...last],dismiss}
+  const terminal = () => {
+    if (controlled) void progress!.start('terminal',{type:'answer',chat:chat.key,question:q.id,hash:q.requestHash,choice:-1,terminal:true}).then(ok=>{if(ok && current())openTerminal(chat.key)})
+    else void act({type:'answer',chat:chat.key,question:q.id,terminal:true} as never).then(()=>openTerminal(chat.key),()=>undefined)
+  }
+  return {who:chat.cli==='codex'?'Codex':'Claude',links:[{label:'Answer in terminal',fn:terminal,disabled:controlled && progress!.blocked('terminal')},...last],dismiss}
 }
 
 /** a questions card's "Chat about this": no answer; the agent hears the person wants to talk it over, and the box
@@ -1566,15 +1617,20 @@ function StepsCard({ q, chat, source, steady }: { q: Question & { parts: NonNull
 /** steady: in Needs you, the card keeps its height while it sends */
 export function QuestionCard(props: { q: Question; chat: Chat; msg: string; from: string; source?: CardSource; steady?: boolean }) {
   const { q } = props
-  return q.parts && q.parts.length > 1 ? <StepsCard {...props} q={{ ...q, parts: q.parts }} /> : <OneQuestionCard {...props} />
+  return q.parts && q.parts.length > 1 ? <StepsCard {...props} q={{ ...q, parts: q.parts }} /> : <OneQuestionCard key={q.requestHash ?? q.id} {...props} />
 }
 
 function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; chat: Chat; msg: string; from: string; source?: CardSource; steady?: boolean }) {
+  const progress = usePermissionProgress(q)
+  const mounted = useRef(true)
+  useEffect(()=>{mounted.current=true;return()=>{mounted.current=false}},[])
+  const permission = !!progress.key
   const [sel, setSel] = useState<number[]>([])
   // half-typed notes survive a reload
-  const [note, setNote] = useDraft(`card:${chat.key}:${q.id}`)
-  const [other, setOther] = useDraft(`card-other:${chat.key}:${q.id}`)
-  const [busy, setBusy] = useState(false)
+  const [note, setNote] = useDraft(`card:${chat.key}:${q.id}${q.requestHash ? `:${q.requestHash}` : ""}`)
+  const [other, setOther] = useDraft(`card-other:${chat.key}:${q.id}${q.requestHash ? `:${q.requestHash}` : ""}`)
+  const [localBusy, setBusy] = useState(false)
+  const busy = localBusy || permission && progress.blocked('deny')
   const sending = useRef(false)
   const [composing, setComposing] = useState(false)
   const [err, setErr] = useState('')
@@ -1588,9 +1644,13 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
   const immediate = (tap && !composing && !note && !other || q.press === true) && !sent
   const choose = (j: number) => setSel(q.multi ? (sel.includes(j) ? sel.filter((x) => x !== j) : [...sel, j]) : [j])
   const send = async (reject = false, choice = sel[0] ?? -1) => {
-    if (sent || sending.current) return
+    if (sent || busy || sending.current) return
     // sending a plan back needs a note: the box says so and takes the focus
     if (needNote && !note.trim()) return noteRef.current?.focus()
+    if (permission) {
+      await progress.start(reject || choice !== 0 ? 'deny' : 'allow',{type:'answer',chat:chat.key,question:q.id,hash:q.requestHash,choice:reject?-1:choice,note:note.trim()||undefined})
+      return
+    }
     sending.current = true
     setBusy(true)
     setErr('')
@@ -1613,12 +1673,16 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
       }
     }
   }
+  useEffect(()=>{
+    if (q.requestHash && (sent || progress.entry?.closed)) {setNote('');setOther('')}
+  },[q.requestHash,sent,progress.entry?.closed])
   useEffect(() => {
     if (composing) noteRef.current?.focus()
   }, [composing])
   return (
-    <CardShell title={q.title} plan={q.kind === 'Plan'} source={source} neutral={!!q.approval} head={sent ? undefined : askHead(q, chat)}>
+    <CardShell title={q.title} plan={q.kind === 'Plan'} source={source} neutral={!!q.approval} head={sent ? undefined : askHead(q, chat, progress, ()=>mounted.current)}>
       {q.approval && !sent ? <PermissionStatus status={q.approval} /> : null}
+      {permission ? <PermissionFeedback progress={progress} lane="decision" /> : null}
       {q.screen ? <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs text-fg2">{q.press ? q.screen.split(/(https?:\/\/\S+)/).map((part, j) => j % 2 ? <a key={j} href={part} target="_blank" rel="noreferrer" className="text-accent">{part}</a> : part) : q.screen}</pre> : null}
       {q.terminal && !sent && has('terminal') ? <button type="button" className="text-left text-accent" onClick={() => openTerminal(chat.key)}>{WORDS.openTerminal}</button> : null}
       {q.evidence ? <Evidence e={q.evidence} open={!sent} chat={q.by?.chat ?? chat.key} /> : null}
@@ -1632,20 +1696,22 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
       ) : null}
       {q.choices.map((c, j) => {
         const on = sent ? q.sent === j : sel.includes(j)
-        const word = c.label
+        const word = permission && j === 0 ? 'Allow once' : c.label
         return (
           <button
             key={j}
             type="button"
             aria-pressed={immediate ? undefined : on}
-            disabled={sent || busy}
+            disabled={sent || !permission && busy}
+            aria-disabled={permission && busy || undefined}
             onClick={() => {
+              if (busy || sent) return
               if (immediate) {
                 setSel([j])
                 void send(false, j)
               } else choose(j)
             }}
-            className="group press relative flex min-h-10 w-full items-center gap-2.5 rounded-row px-3 py-2 text-left shadow-[inset_0_0_0_1px_var(--line2)] enabled:hover:bg-hover disabled:cursor-default disabled:opacity-40 aria-pressed:shadow-[inset_0_0_0_1.5px_var(--fg)] disabled:aria-pressed:opacity-100 coarse:min-h-11 phone:min-h-12"
+            className="group press relative flex min-h-10 w-full items-center gap-2.5 rounded-row px-3 py-2 text-left shadow-[inset_0_0_0_1px_var(--line2)] enabled:hover:bg-hover disabled:cursor-default disabled:opacity-40 aria-disabled:opacity-40 aria-pressed:shadow-[inset_0_0_0_1.5px_var(--fg)] disabled:aria-pressed:opacity-100 coarse:min-h-11 phone:min-h-12"
           >
             {immediate ? null : <span
               aria-hidden="true"
@@ -1665,7 +1731,7 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
           </button>
         )
       })}
-      {q.approval && !sent ? <PermissionInformation q={q} /> : null}
+      {q.approval && !sent ? <PermissionInformation q={q} progress={progress} /> : null}
       {sent || q.multi ? null : <OptionPreview choices={q.choices} picked={sel} />}
       {q.other && !sent ? (
         <input
@@ -1705,7 +1771,8 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
             <TextBox
               ref={noteRef}
               name="note"
-              disabled={busy}
+              disabled={!permission && busy}
+              readOnly={permission && busy}
               data-kept
               label="Note"
               className={noteBox}
@@ -1720,10 +1787,10 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
           <div className={clsx('flex items-center justify-end gap-2', steady && 'min-h-6')}>
             {err ? <span role="alert" className="mr-auto text-[0.75rem] text-need phone:text-[0.8125rem]">{err}</span> : null}
             {q.reject ? <button type="button" disabled={busy} onClick={() => send(true)}>{q.reject}</button> : null}
-            {!immediate ? <Primary soft disabled={busy || !picked} onClick={() => send()}>
+            {!immediate ? <Primary soft disabled={!picked || !permission && busy} aria-disabled={permission && busy || undefined} className="aria-disabled:opacity-40" onClick={() => {if(!busy)void send()}}>
               Send
             </Primary> : null}
-            {busy ? <span role="status" className="text-[0.8125rem] text-fg2">Sending…</span> : null}
+            {busy && !permission ? <span role="status" className="text-[0.8125rem] text-fg2">Sending…</span> : null}
           </div>
         </>
       )}
@@ -1747,27 +1814,47 @@ export function PermissionStatus({ status }: { status: NonNullable<Question['app
   </div>
 }
 
-export function PermissionInformation({ q }: { q: Question }) {
-  const [busy, setBusy] = useState(false), [error, setError] = useState('')
-  const sending = useRef(false)
-  const request = async (command: 'advice' | 'review') => {
-    if (sending.current || !q.requestHash) return
-    sending.current = true; setBusy(true); setError('')
-    try {
-      const result = await act({type:'permission-info',question:q.id,hash:q.requestHash,command})
-      if (result?.ok === false) setError(result.error ?? 'The Assistant could not receive this request.')
-    } catch { setError('The request may have changed or closed. Refresh the card and try again.') }
-    finally { sending.current = false; setBusy(false) }
-  }
+function PermissionFeedback({progress,lane}:{progress:PermissionProgress;lane:'decision'|'advice'}) {
+  return <p role="status" aria-live="polite" aria-atomic="true" data-permission-feedback={lane} className="min-h-10 text-[0.8125rem] text-pretty text-fg2">{progress[lane]}</p>
+}
+
+export function PermissionInformation({ q, progress }: { q: Question; progress: PermissionProgress }) {
+  const [cancelState,setCancelState] = useState<{attempt:string;phase:'sending'|'failed'}|null>(null)
+  const attempt = q.approval?.advice?.attempt
+  const cancelling = cancelState?.attempt === attempt && cancelState?.phase === 'sending'
+  const cancelError = cancelState?.attempt === attempt && cancelState?.phase === 'failed' && q.approval?.advice?.state==='pending'
   if (!q.approval) return null
-  const local = q.permissionLocal === true && !!q.requestHash
+  const local = q.permissionLocal === true && !!progress.key
+  const adviceBusy = !local || progress.blocked('advice') || ['processing','pending','ready'].includes(q.approval.advice?.state ?? '')
+  const reviewBusy = !local || progress.blocked('review') || ['processing','assistant'].includes(q.approval.state)
+  const independent = ['worker','independent'].includes(q.approval.advice?.source ?? '')
+  const canCancel = local && independent && !!attempt && !cancelling && ['processing','pending'].includes(q.approval.advice?.state ?? '')
+  const canStop = !!progress.entry?.advice && progress.blocked('advice') && !progress.entry.advice.stopped && !progress.entry.closed && progress.entry.advice.statusState !== 'ready'
+  const request = (command:'advice'|'review') => {
+    if (!local || (command==='advice'?adviceBusy:reviewBusy)) return
+    void progress.start(command,{type:'permission-info',question:q.id,hash:q.requestHash!,command})
+  }
+  const cancel = async () => {
+    if (!canCancel || !attempt || !q.requestHash) return
+    setCancelState({attempt,phase:'sending'})
+    try {
+      const result = await act({type:'permission-info',question:q.id,hash:q.requestHash,command:'cancel-advice',attempt},AbortSignal.timeout(25_000))
+      setCancelState(current=>current?.attempt===attempt?(result?.ok===true?null:{attempt,phase:'failed'}):current)
+    } catch { setCancelState(current=>current?.attempt===attempt?{attempt,phase:'failed'}:current) }
+  }
+  const style = 'press rounded-row border border-line2 px-3 py-2 text-accent aria-disabled:opacity-40'
   return <div className="flex flex-col gap-1">
+    <PermissionFeedback progress={progress} lane="advice" />
     <div className="flex flex-wrap gap-2">
-      <button type="button" className="press rounded-row border border-line2 px-3 py-2 text-accent disabled:opacity-40" disabled={!local || busy || ['processing','pending','ready'].includes(q.approval.advice?.state ?? '')} onClick={() => void request('advice')}>Advice</button>
-      <button type="button" className="press rounded-row border border-line2 px-3 py-2 text-accent disabled:opacity-40" disabled={!local || busy || ['processing','assistant'].includes(q.approval.state)} onClick={() => void request('review')}>Ask Assistant</button>
+      <button type="button" className={style} aria-disabled={adviceBusy} onClick={()=>request('advice')}>Advice</button>
+      <button type="button" className={style} aria-disabled={reviewBusy} onClick={()=>request('review')}>Ask Assistant</button>
     </div>
+    {q.approval.advice && !independent
+      ? <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canStop} onClick={()=>{if(canStop)progress.stopAdvice()}}>Stop waiting for advice</button>
+      : <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canCancel} onClick={()=>void cancel()}>{cancelling?'Cancelling advice…':'Cancel advice'}</button>}
+    {cancelError ? <p role="status" className="text-xs text-work">Cancellation not confirmed. Refresh or try again.</p> : null}
+    <p className="text-xs text-fg3">{INFORMATION_NOTE}</p>
     {!local ? <p className="text-xs text-fg3">Advice and Assistant review require the original machine’s compatible permission card.</p> : null}
-    {error ? <p role="alert" className="text-xs text-need">{error}</p> : null}
   </div>
 }
 
@@ -1842,6 +1929,22 @@ const gates = new Map<string, Promise<void>>()
 /** send one on its way: its files up first (each once, again by itself when the network cut it off), then the message,
  *  asked again with the same id while the network is the trouble (the server never sends it twice). It is "sent" only
  *  once the server says the agent has it; else it fails, its words and files kept for Retry (SHEP-93) */
+// Existing remote chats advertise their route. An empty remote Assistant has
+// a machine-qualified place key even before its first Chat snapshot arrives.
+const isRemoteChat = (key:string) => {
+  const state=getState(),chat=state.chats[key];
+  if(chat?.remote)return true;
+  if(key.startsWith('p:'))return key.slice(2).includes(':');
+  if(key.startsWith('t:'))return key.includes('/');
+  if(key.endsWith('/worker')){
+    const task=state.snap?.tasks.find(t=>t.id===taskChatId(key));
+    if(task)return !!task.reviewMachine;
+    // A local colliding task id starts with its encoded absolute folder, not
+    // a machine name. New outboxes also retain the explicit remote flag.
+    return key.includes(':')&&!key.startsWith('%2F')&&!key.startsWith('log:');
+  }
+  return false;
+};
 async function deliver(cid: string) {
   if (delivering.has(cid)) return
   const first = getState().outbox.find((x) => x.cid === cid)
@@ -1873,16 +1976,17 @@ async function deliver(cid: string) {
     if (standIns.length) patch(() => ({ files, up: undefined }))
     // a reload now would cut it off on its way
     const release = holdReload()
-    let r: { waiting?: boolean; waitsFor?: Outgoing['waitsFor']; at?: number }
+    let r: { waiting?: boolean; waitsFor?: Outgoing['waitsFor']; at?: number; withdrawn?: boolean }
     try {
-      r = (await retrying(
-        () => act({ type: 'send', chat: o.chat, text: o.text, attachments: files.map((f) => f.path), cid, reply: o.reply?.id, human: true, ...(o.hold ? { hold: true } : {}) } as never, AbortSignal.timeout(SEND_TIMEOUT)),
-        since,
-        { onWait },
-      )) as typeof r
+      const send=()=>act({ type: 'send', chat: o.chat, text: o.text, attachments: files.map((f) => f.path), cid, reply: o.reply?.id, human: true, ...(o.hold ? { hold: true } : {}), remoteHistory:o.remoteHistory } as never, AbortSignal.timeout(SEND_TIMEOUT))
+      // An interrupted remote request may have arrived, or the connection may
+      // now point to a retained shell. Keep the outbox and let the person retry.
+      r = (await ((o.remote||isRemoteChat(o.chat)) ? send() : retrying(send,since,{onWait}))) as typeof r
     } finally {
       release()
     }
+    // A delayed retry may encounter a withdrawal made on another device.
+    if (r?.withdrawn) { removeOut(cid); void dropFiles(standIns); return }
     // the chat may already show it waiting (queued) or gone in: that knows better than the answer
     const serverAt = typeof r?.at === 'number' ? r.at : undefined
     patch((x) => ({ state: 'sent', error: undefined, offline: undefined, up: undefined, serverAt, ...(x.queued || x.wentAt ? {} : { waiting: r?.waiting || undefined, waitsFor: (r?.waiting && r.waitsFor) || undefined }) }))
@@ -1905,7 +2009,7 @@ function retry(cid: string) {
   const s = getState()
   const o = s.outbox.find((x) => x.cid === cid)
   if (!o) return
-  const again: Outgoing = { ...o, cid: o.lost ? newCid() : o.cid, state: 'sending', error: undefined, lost: undefined, waiting: undefined, waitsFor: undefined, queued: undefined, serverAt: undefined, wentAt: undefined, busyAt: undefined, pastAt: undefined, offline: undefined, up: undefined, at: Date.now(), prior: priorOf(s.chats[o.chat]), after: anchorOf(s.chats[o.chat]), before: s.outbox.filter((x) => x.chat === o.chat && x.cid !== cid).map((x) => x.cid) }
+  const again: Outgoing = { ...o, remote:isRemoteChat(o.chat)||o.remote,remoteHistory:s.chats[o.chat]?.historyKey, cid: o.lost ? newCid() : o.cid, state: 'sending', error: undefined, lost: undefined, waiting: undefined, waitsFor: undefined, queued: undefined, serverAt: undefined, wentAt: undefined, busyAt: undefined, pastAt: undefined, offline: undefined, up: undefined, at: Date.now(), prior: priorOf(s.chats[o.chat]), after: anchorOf(s.chats[o.chat]), before: s.outbox.filter((x) => x.chat === o.chat && x.cid !== cid).map((x) => x.cid) }
   setOutbox((all) => all.map((x) => (x.cid === cid ? again : x)))
   void deliver(again.cid)
 }
@@ -2066,6 +2170,7 @@ function Composer({ chatKey, placeholder, cli, suggest = null }: { chatKey: stri
     const out: Outgoing = {
       cid: newCid(),
       chat: chatKey,
+      remote:isRemoteChat(chatKey),remoteHistory:getState().chats[chatKey]?.historyKey,
       text: t,
       files: files.map((f) => ({ name: f.name, path: f.path ?? f.name })),
       reply,
@@ -2467,7 +2572,10 @@ async function resume() {
       const kept = await keptFile(f.path)
       if (kept) previews.set(f.path, URL.createObjectURL(kept))
     }
-    if (o.state === 'sending') void deliver(o.cid)
+    if (o.state === 'sending') {
+      if(o.remote||isRemoteChat(o.chat))setOutbox(all=>all.map(x=>x.cid===o.cid?{...x,state:'failed',error:'Remote delivery was interrupted. Check the conversation before retrying.',offline:undefined}:x));
+      else void deliver(o.cid)
+    }
   }
 }
 if (typeof window !== 'undefined') setTimeout(() => void resume(), 0)
@@ -2956,13 +3064,18 @@ function ChatView({ chatKey, placeholder, unreachable }: { chatKey: string; plac
   const chat = useChat(chatKey)
   const snap = useSnap()
   const override = useUI((u) => registry.chatBody.find((b) => b.when(u, chatKey)))
+  const find = useUI(u => u.find?.chat === chatKey ? u.find : null)
+  const validFind = find && (!find.historyKey || !chat?.historyKey || find.historyKey === chat.historyKey) ? find : null
+  const findQuery = validFind?.q.trim() ?? ""
   if (override) return <override.View chatKey={chatKey} />
   // the window's notice instead of the conversation (opening, not a chat agent, not found, ended); a chat not heard
   // from yet is opening (a space's empty Assistant chat is its own state: no agent yet)
   const shown = chat?.notice ? chat : !chat && !chatKey.startsWith('p:') ? ({ key: chatKey, cli: '', messages: [], notice: 'opening' } as Chat) : null
-  if (shown) return <div className="flex min-h-0 flex-1 flex-col"><Notice chat={shown} resume={() => act({ type: 'task-resume', chat: chatKey } as never)} /></div>
+  if (shown) return <div className="flex min-h-0 flex-1 flex-col"><Notice chat={shown} resume={() => act({ type: shown.notice === 'remote-unready' ? 'remote-reopen' : 'task-resume', chat: chatKey } as never)} /></div>
   return (
     <DropFiles chatKey={chatKey}>
+      <FindQuery.Provider value={findQuery}>
+      <FindActive.Provider value={validFind?.id ?? null}>
       <FindBar chatKey={chatKey} />
       <StickToBottom key={chatKey} chatKey={chatKey}>
         {unreachable ? (
@@ -2975,6 +3088,8 @@ function ChatView({ chatKey, placeholder, unreachable }: { chatKey: string; plac
         <Messages chat={chat ?? { key: chatKey, cli: 'Claude Code', messages: [] }} from={from} />
       </StickToBottom>
       {chat?.finished && taskChatId(chatKey) ? <Ended chatKey={chatKey} /> : <Composer chatKey={chatKey} placeholder={placeholderOf(chatKey, chat, placeholder)} cli={chat?.cli ?? 'Claude Code'} suggest={suggestionOf(chat, suggestionsOn(snap?.settings))} />}
+      </FindActive.Provider>
+      </FindQuery.Provider>
     </DropFiles>
   )
 }
@@ -2987,6 +3102,7 @@ function DropFiles({ chatKey, children }: { chatKey: string; children: ReactNode
   return (
     <div
       data-drop
+      data-find-chat={chatKey}
       // its own stacking context: the Latest pill, the drop note and a message's menu layer over the chat only, so a
       // drawer, sheet or menu over the chat covers them all, whatever their z
       className="isolate relative flex min-h-0 flex-1 flex-col"
@@ -3032,6 +3148,18 @@ function DropFiles({ chatKey, children }: { chatKey: string; children: ReactNode
   )
 }
 
+function FindButton({ chatKey }: { chatKey: string }) {
+  const on = useUI(u => u.find?.chat === chatKey)
+  return <IconButton label={WORDS.find} pressed={on} onClick={() => openFind(chatKey)}><SearchIcon className={ic} /></IconButton>
+}
+function PlaceFind({ place }: { place: Place }) {
+  const ui = useUI()
+  const tab = ui.term && place.tabs?.find(t => t.term === ui.term)
+  const key = tab && ui.tabView?.[tab.term] === 'chat' ? tab.term : place.chat
+  if (registry.chatBody.some(body => body.when(ui,key))) return null
+  return <FindButton chatKey={key} />
+}
+
 /** a subagent's own chat (SHEP-54: a reviewer its worker started), opened from its row over the parent's box: the whole
  *  conversation, and a box to talk to it */
 function SubagentSheet() {
@@ -3042,6 +3170,7 @@ function SubagentSheet() {
     <Sheet label={j.title} onClose={close} panel="max-w-[720px] h-[min(85dvh,860px)]">
       <div className="flex shrink-0 items-center gap-2 px-4 pt-3 pb-2">
         <h2 className="min-w-0 flex-1 truncate text-[0.9375rem] font-medium phone:text-base">{j.title}</h2>
+        <FindButton chatKey={j.chat} />
         <SheetClose onClose={close} />
       </div>
       <div data-subagent-chat className="flex min-h-0 flex-1 flex-col">
@@ -3055,11 +3184,13 @@ export default definePlugin({
   name: 'chat',
   setup(reg) {
     reg.views.chat = ChatView
+    reg.placeHeader.push({ order: 16, View: PlaceFind })
+    reg.agentHeader.push({ order: 16, View: FindButton })
     // the window's lines under the conversation, over the box: working (Stop · Esc) or Needs you, then the helpers
     reg.composerAbove.push({ order: 5, View: WorkingLine }, { order: 6, View: NeedsYou }, { order: 8, View: Held })
     reg.composerAbove.push({ order: 10, View: JobsTag })
     onTerminal(openTerminal)
-    reg.overlays.push(JobsSheet, SubagentSheet)
+    reg.overlays.push(JobsSheet, SubagentSheet, FlowchartOverlay)
     reg.messageParts.push({ order: 60, View: ({ msg, chat, from }) => (msg.question ? <QuestionCard q={msg.question} chat={chat} msg={msg.id} from={from} /> : null) })
     reg.messageParts.push({ order: 61, View: ({ msg, chat }) => (msg.secret ? <SecretCard ask={msg.secret} chat={chat} source={msg.secret.by ? { id: msg.secret.by.ref, title: msg.secret.by.title } : undefined} /> : null) })
     reg.composerPlus = PlusMenu
@@ -3077,9 +3208,9 @@ export default definePlugin({
         return true
       },
     })
-    // 3.0 finds in a chat with Ctrl+F (its find bar), and restarts or switches an Assistant from its tab menu
-    // (coordinators): no Search or Restart items here
+    // Find also has a header button for touch users; Ctrl+F still opens it.
     reg.overlays.push(RestartSheet)
+    reg.overlays.push(DiscardDialog)
     reg.composerAbove.push({ order: 20, View: Attachments }, { order: 30, View: PlusMenu })
     reg.overlays.push(Photo)
     addEventListener('pointerdown', keepBox, true)

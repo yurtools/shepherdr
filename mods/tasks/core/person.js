@@ -7,7 +7,7 @@
 // Shared core: the source is core/person.js; bin/sync-shared copies it into the mods in lib/COPIES.
 
 // The one request line: terminal.send for addr with text, no caller.
-export const personRequest = (addr, text) => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "terminal.send", params: { terminal: addr, text } });
+export const personRequest = (addr, text, condition = null) => JSON.stringify({ jsonrpc: "2.0", id: 1, method: "terminal.send", params: { terminal: addr, text, ...(condition ? { if: condition } : {}) } });
 
 // hc connect's answer, in hc send's own result shape: code 0 with the result, else its error
 // ({ error: { kind, message } }) on stderr, for core/send.js's refusal(); null when there's no answer at all.
@@ -21,10 +21,11 @@ export function personResult(r) {
 }
 
 // Sends text to addr as the person. exec: herdr's exec(command, args). When hc connect gave no answer (no sh, an hc
-// without it), hc send instead: the words still go, named as before.
-export async function sendAsPerson({ hc, exec }, addr, text) {
-  const r = await exec("sh", ["-c", 'printf "%s\\n" "$1" | hc connect', "hc-send", personRequest(addr, text)]).catch(() => null);
-  return personResult(r) ?? hc(["send", addr, text]);
+// without it), hc send instead for unguarded local delivery. A conditional remote send
+// never falls back or resends if its acknowledgement was lost.
+export async function sendAsPerson({ hc, exec }, addr, text, condition = null) {
+  const r = await exec("sh", ["-c", 'printf "%s\\n" "$1" | hc connect', "hc-send", personRequest(addr, text, condition)]).catch(() => null);
+  return personResult(r) ?? (condition ? {code:1,stdout:"",stderr:"Remote delivery could not be confirmed. Check the conversation before retrying."} : hc(["send", addr, text]));
 }
 
 // hc for sending the person's words: its plain send (`hc send <t> <text>`) goes as the person, everything else as is.

@@ -8,6 +8,8 @@ export interface Outgoing {
   /** the screen's own id for it: the message comes back with it */
   cid: string
   chat: string
+  remote?: boolean
+  remoteHistory?: string
   text: string
   files: { name: string; path: string }[]
   /** the message it answers, and its quote to show at once */

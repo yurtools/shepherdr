@@ -49,9 +49,9 @@ export class Preparation {
         // A callback may invalidate or close its owner while preparing a row.
         if (this.closed || this.running !== work) break;
         if (next.done) {
+          changed = this.snapshot !== next.value;
           this.snapshot = next.value;
           this.running = null;
-          changed = true;
           break;
         }
       }
@@ -78,6 +78,9 @@ export const equal = (a, b) => !!a && !!b && a.length === b.length && a.every((v
 // sizes/reduce pass in render. The second tree locates unmeasured neighbours.
 export class PrefixIndex {
   constructor() { this.values = []; this.tree = [0]; }
+  copy() {
+    const out = new PrefixIndex(); out.values = this.values.slice(); out.tree = this.tree.slice(); return out;
+  }
   sum(end = this.values.length) {
     end = Number.isFinite(end) ? Math.max(0, Math.min(this.values.length, Math.floor(end))) : end === Infinity ? this.values.length : 0;
     let out = 0;
@@ -113,6 +116,9 @@ export class RecentIndex {
   constructor(count) {
     this.count=count;this.base=2**Math.ceil(Math.log2(count||1));this.tree=[];
   }
+  copy() {
+    const out = new RecentIndex(this.count); out.tree = this.tree.slice(); return out;
+  }
   set(index,at) {
     if(!Number.isInteger(index)||index<0||index>=this.count)return;
     let i=this.base+index;this.tree[i]=at;
@@ -133,7 +139,7 @@ export class PreparedHistory {
   constructor() {
     this.rows = []; this.keys = []; this.index = new Map(); this.positions = new Map();
     this.geometry = new PrefixIndex(); this.missing = new PrefixIndex(); this.recent = new RecentIndex(0);
-    this.paths = []; this.artifacts = []; this.strips = []; this.cards = []; this.found = []; this.findEnds = []; this.findTotal = 0; this.lit = new Set();
+    this.paths = []; this.artifacts = []; this.strips = []; this.cards = []; this.found = []; this.findEnds = []; this.findTotal = 0; this.lit = new Set(); this.findOffsets=new Map(); this.findById=new Map(); this.findLogical=new Map(); this.findLimited=false;
   }
   get sizes() { return this.geometry.values; }
   get total() { return this.geometry.sum(); }

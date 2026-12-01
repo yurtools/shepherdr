@@ -351,6 +351,16 @@ def revive_pass(report):
         elif restarted(k):
             back.append((k, rec))
     for k, rec in back:
+        from . import feature_tasks as FT
+        labels = k.get("labels") or {}
+        if FT.LABEL in labels:
+            task = FT.bound_worker(k)
+            if not task:
+                continue
+            try:
+                FT.parent(task,task["space"])
+            except Fail:
+                continue
         step = plan(k, rec, running)
         if not step:
             continue

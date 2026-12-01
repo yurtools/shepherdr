@@ -102,7 +102,7 @@ contain `features`, `feature`, or `capabilities`. Errors exit nonzero with
 
 | `op` | Additional fields | Result |
 | --- | --- | --- |
-| `capabilities` | none | `{catalog:1, featureTemplatePresent, approvalHelperPresent, nativeFreshStart:1, nativeSession:1, remoteLaunch:false}` |
+| `capabilities` | none | `{catalog:1, featureTemplatePresent, approvalHelperPresent, nativeFreshStart:1, nativeSession:1, nativeTasks:1, remoteLaunch:false}` |
 | `list` | none | All records for this bare space; no foreign rows |
 | `create` | `id`, optional `name`, `folder`, `settings`, `context`, `source`, `autoName` | New row: `status:"active"`, creation time, `started:false` |
 | `get` | `id` | Exact existing row |
@@ -196,7 +196,7 @@ compatible effective policy; `remoteLaunch:false` is intentional.
    to weaker settings. Do not weaken the existing ordinary Assistant contract.
    Bind bare labels on the owner and qualify view IDs only on the client.
    See [stage 2](feature-launch.md) for the callable operations and their remaining gates. Remote launch remains guarded until the recovery and ownership prerequisites are satisfied.
-2. **Stage 3 – recovery and task ownership:** [stage 3a](feature-session.md) adds gated provider capture, verified owner/restore and native views. Stage 3b still owns task/news/worker routes. Use the exact identity,
+2. **Stage 3 – recovery and task ownership:** [stage 3a](feature-session.md) adds gated provider capture, verified owner/restore and native views. [Stage 3b](feature-tasks.md) adds the gated owner-machine task/news/worker contract. Use the exact identity,
    guarded delivery and machine-local `herdr.resume`/revive contract from
    SHEP-89. Do not duplicate it. Update record metadata from a verified
    owner process/session/account, reject late observations and uncertain or

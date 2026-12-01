@@ -30,7 +30,7 @@ def _decision(s, t):
                           (not pr and not (merged_here(s, t) or in_base(s, t)))))
     # A missing branch/base must never look like evidence that the work was completed.
     ok, base_tip, _ = git(s.loc['folder'], 'rev-parse', '--verify', '--quiet', base) if wt else (True, None, '')
-    data = {k: t.get(k) for k in ('id', 'created', 'state', 'ready_at', 'head', 'branch', 'worktree', 'mode', 'space', 'feature', 'summary', 'details', 'proof', 'ready_turns')}
+    data = {k: t.get(k) for k in ('id', 'created', 'state', 'ready_at', 'head', 'branch', 'worktree', 'mode', 'space', 'feature', 'featureOwner', 'summary', 'details', 'proof', 'ready_turns')}
     dirty = git(t['worktree'], 'status', '--porcelain', '--untracked-files=no')[1] if wt and os.path.isdir(t['worktree']) else ''
     data.update(dirty=dirty, folder=s.loc['folder'], tip=tip, base=base, base_tip=base_tip if ok else None,
                 pr={k: pr.get(k) for k in ('repo', 'number', 'branch')} if pr else None,

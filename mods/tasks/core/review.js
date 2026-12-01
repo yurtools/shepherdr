@@ -1,13 +1,13 @@
+import { taskOwner, scopedTask } from "./task-owner.js";
 // Attention is independent of the workflow state: a deferred task is still Ready.
 export const deferred = (t) => t?.state === 'ready' && t.deferred_ready_at != null && t.deferred_ready_at === (t.ready_at ?? 0);
 const machine = (x) => x?.machine ?? null;
-const bare = (s) => String(s ?? '').split('/').pop();
 // A saved space identity wins over folder fallback; two spaces may share one repository.
 export function inReviewScope(scope, t) {
   if (!scope || machine(scope) !== machine(t)) return false;
-  const sameSpace = t.space ? bare(t.space) === bare(scope.space) : !!scope.folder && t.folder === scope.folder;
+  const sameSpace = t.space ? !!taskOwner([{ id: scope.space, machine: machine(scope) }], machine(t), t.space) : scope.kind === "space" && !!scope.folder && t.folder === scope.folder;
   if (!sameSpace) return false;
-  return scope.kind === 'feature' ? !!scope.feature && t.feature === scope.feature : scope.kind === 'space';
+  return scope.kind === 'feature' ? scopedTask(scope, t) : scope.kind === 'space';
 }
 export const reviewKey = (t) => JSON.stringify([machine(t), t.folder, t.ref]);
 export const reviewLabel = (items) => {

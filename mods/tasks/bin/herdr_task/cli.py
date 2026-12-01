@@ -152,6 +152,8 @@ def main():
     argv = sys.argv[1:]
     if argv[:1] == ["--on"] and len(argv) > 1:
         try:
+            if any(a.split("=",1)[0] in ("--feature-owner","--task-key") for a in argv[2:]):
+                raise Fail("Run scoped Feature commands on the verified owner’s installed helper, without --on.")
             return remote(argv[1], argv[2:])
         except Fail as e:
             if "--json" in argv:
@@ -173,6 +175,10 @@ def main():
             c.add_argument("id", help="task id (4, #4 or its key)")
         c.add_argument("--folder", help="the task folder (default: here)")
         c.add_argument("--json", action="store_true")
+        if name in ("list","show","start","resume","switch","fix","accept","later","edit","done","rm","reopen","unarchive"):
+            c.add_argument("--feature-owner", help=argparse.SUPPRESS)
+            if id:
+                c.add_argument("--task-key", help=argparse.SUPPRESS)
         c.set_defaults(fn=fn)
         return c
 
@@ -499,6 +505,8 @@ def main():
         p.print_help()
         return 1
     try:
+        if getattr(args,"task_key",None) and not getattr(args,"feature_owner",None):
+            raise Fail("A scoped task key requires its exact Feature owner.")
         rc = args.fn(args)
     except Fail as e:
         return _refused(args, str(e))

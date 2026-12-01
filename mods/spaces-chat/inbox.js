@@ -264,7 +264,7 @@ async function readTasksNow() {
       if (!kind) continue;
       const last = x.agents?.[x.agents.length - 1];
       tasks.push({ kind, machine, folder: g.folder, name: g.name, ref: x.ref ?? `#${x.id}`, title: x.title, attention: x.attention ?? null, why: x.why ?? null,
-        feature: x.feature ?? null, status: x.status, pr: x.pr ?? null, space: pre(machine, x.space), tab: pre(machine, x.tab), live: (x.live ?? []).map((a) => pre(machine, a.address)),
+        feature: x.feature ?? null, featureOwner: x.featureOwner ?? null, status: x.status, pr: x.pr ?? null, space: pre(machine, x.space), tab: pre(machine, x.tab), live: (x.live ?? []).map((a) => pre(machine, a.address)).filter(a=>a && (machine ? a.startsWith(machine+"/") && a.split("/").length===2 : !a.includes("/"))),
         merging: Boolean(x.merge_requested && x.live?.length), at: x.ready_at ?? last?.ended ?? last?.at ?? x.started ?? x.created ?? 0 });
     }
     const auto = await json(CLI(), [...on, "auto", "list", "--all", "--json"]);

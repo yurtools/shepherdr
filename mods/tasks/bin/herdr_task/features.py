@@ -120,6 +120,7 @@ def capabilities(root):
         "remoteLaunch": False,
         "nativeFreshStart": 1,
         "nativeSession": 1,
+        "nativeTasks": 1,
     }
 
 

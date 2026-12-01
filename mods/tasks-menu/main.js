@@ -18,6 +18,7 @@ import { props, closeOverlay, theme, shared, setShared, exec, appHome } from "he
 import { menuRow, heading, toast, TEXT } from "./ui.js";
 import { taskMenu } from "./core/menus.js";
 import { normalizeFilters, toggleFilter } from "./core/task-filters.js";
+import { scopedTaskCommand } from "./task-command.js";
 import { settle } from "./core/pending.js";
 
 // Shepherdr's GROUP_WORDS (core/tasks.js GROUP_BY).
@@ -61,8 +62,8 @@ function rowPick(p, key) {
     : ["edit", p.ref, ...(it.in ? ["--in", it.in] : ["--at", it.at])];
   // herdr-task, here or (--on) on the folder's machine; the list shows the change on its next read.
   const cli = (a) => exec(`${appHome()}/mods/tasks/bin/herdr-task`, a);
-  cli([...(p.machine ? ["--on", p.machine] : []), ...args, "--json", "--folder", p.folder])
-    .then((r) => settle(cli, r))
+  (p.featureOwner ? scopedTaskCommand({...p,key:p.taskKey},args) :
+    cli([...(p.machine ? ["--on", p.machine] : []), ...args, "--json", "--folder", p.folder]).then(r=>settle(cli,r)))
     .then((r) => {
       let out = null;
       try { out = JSON.parse(r.stdout || "null"); } catch {}

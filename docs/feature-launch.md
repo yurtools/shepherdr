@@ -171,9 +171,9 @@ reconciliation of the same reservation. It does not authorize a replacement.
   into reserved/dispatched phases; no expiry/replay or fresh session on lost
   history. The initial launch receipt stays immutable and unverified legacy
   session patches of native rows still refuse.
-- Stage 3a attaches the native entry points behind the disabled gate. Enable
-  them only after task ownership, news and worker approval routing use the exact
-  machine/space/Feature identity. The shared local slot/role receipt is not
+- Stage 3a attaches the native entry points behind the disabled gate. [Stage 3b](feature-tasks.md) supplies the gated
+  exact task ownership, news and worker approval routing contract. Enable
+  only after stage 4 and final acceptance. The shared local slot/role receipt is not
   the remote start authority. Recheck CLI hook trust, managed policy and
   native layout behavior on the accepted machines with permission; stage-2
   tests do not launch any real agent.

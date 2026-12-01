@@ -76,7 +76,7 @@ export interface PlaceTab {
  *  space (its home folder, ~), always first under it and never removed: its coordinator also keeps an eye on the
  *  machine, and the main machine's on every machine. Spaces are the only places with a chat. */
 export interface Place {
-  reviewScope?: { kind: 'space' | 'feature'; space: string; folder: string; machine: string | null; feature?: string; name?: string }
+  reviewScope?: { kind: 'space' | 'feature'; space: string; folder: string; machine: string | null; feature?: string; featureOwner?: FeatureTaskOwner; name?: string }
   id: string
   /** nobody named it: Herdr names it after its folder (its Rename field starts empty, this name its placeholder) */
   unnamed?: boolean
@@ -301,9 +301,12 @@ export interface TaskUsage {
   coverage?: 'scope+tree' | 'tree'
 }
 
+export interface FeatureTaskOwner { owner: string; space: string; feature: string; creation: string; request: string; session: string }
+
 export interface Task {
   ref?: string
   feature?: string
+  featureOwner?: FeatureTaskOwner
   reviewMachine?: string | null
   reviewSpace?: string
   /** short name, as people say it: GTM-15 */

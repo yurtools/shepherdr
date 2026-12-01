@@ -163,7 +163,8 @@ class Store:
     write: True (refused where nothing can be written), False (read only), or "try" (a read that
     saves what it learns when it can: show, list)."""
 
-    def __init__(self, loc, write=True):
+    def __init__(self, loc, write=True, expected=None):
+        self.expected = expected
         self.loc, self.write, self.best_effort = loc, bool(write), write == "try"
         self.slug, self.path = store_path(loc["folder"])
         self.dirty = self.read_only = False
@@ -190,6 +191,18 @@ class Store:
         except ValueError:
             raise Fail(f"{self.path} isn't valid JSON. Fix it first.")
         d = self.data
+        if self.expected:
+            scope, key, ref = self.expected
+            try:
+                t = self.find(ref)
+                if (d.get("folder") != self.loc["folder"] or self.key(t) != key
+                        or t.get("space") != scope["space"] or t.get("feature") != scope["feature"]
+                        or t.get("featureOwner") != scope):
+                    raise Fail("The exact Feature task no longer matches this list.")
+            except (Fail, KeyError, ValueError, TypeError):
+                if self.lock:
+                    self.lock.close()
+                raise Fail("The exact Feature task no longer matches this list.")
         d.setdefault("version", 1)
         if self.write and d.get("folder") not in (None, self.loc["folder"]) and os.path.exists(self.path):
             self.dirty = True   # its repo moved (moved_list): kept under its new folder from now on
@@ -359,6 +372,15 @@ def open_store(args, write=True):
         m = re.fullmatch(r"([A-Za-z]+[0-9]*)-[Aa]?[0-9]+", str(ref).strip())
         if m:
             folder = prefixes_in_use().get(m.group(1).upper())
+    expected = getattr(args,"feature_owner",None)
+    if expected is not None:
+        from . import feature_tasks as FT
+        scope = FT.verify_binding(expected)
+        key = getattr(args,"task_key",None)
+        loc = locate(folder) if folder else None
+        if not loc or loc["folder"] != folder or not key or not ref:
+            raise Fail("Scoped Feature tasks require the exact canonical folder and task key.")
+        return Store(loc,write,expected=(scope,key,ref))
     return Store(locate(folder), write)
 
 

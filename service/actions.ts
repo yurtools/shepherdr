@@ -17,6 +17,7 @@ import { answerCodex } from "./codex-ask.ts";
 const { sessionOf, forkArgv, liveTaskAgent, FORK_LIVE } = AGa as any;
 import * as SP from "../core/spaces.js";
 const { READ, withMove, withSection, withoutSection, withSectionName, withIcon, withMachineLook, withOrder, withMachineOrder, DELETED, deletedSection, withRestoredSection } = SP as any;
+import { sameFeatureBinding } from "../core/task-owner.js";
 import type { Compat } from "./compat.ts";
 import { worktreeAct } from "./worktrees.ts";
 import { layoutScript } from "./layout-scripts.ts";
@@ -193,6 +194,23 @@ async function addedMachines() {
 // still running there after a slow or dropped link: its real result, followed (core/pending.js, SHEP-227)
 const task = async (args: string[], folder: string, machine: string | null) =>
   settle((a: string[]) => run(["herdr-task", ...a]), await run(["herdr-task", ...(machine ? ["--on", machine] : []), ...args, "--folder", folder, "--json"]));
+
+async function scopedTaskCall(hub: Hub, compat: Compat, args: string[], folder: string, machine: string | null, ref: string, expected: any) {
+  const t = compat.taskByScope?.(machine, folder, ref);
+  if (!t?.featureOwner && !expected) return task(args, folder, machine);
+  if (!t?.featureOwner || !expected || !sameFeatureBinding(t.featureOwner,expected))
+    throw new Error("Use the verified Feature task route. The task owner could not be confirmed.");
+  const scope = ["--feature-owner", JSON.stringify(t.featureOwner), "--task-key", t.key];
+  if (machine) {
+    const link = await remoteConnection(hc, `${machine}/task`);
+    if (link.id !== t.featureOwner.owner) throw new Error("The Feature task belongs to another owner core.");
+    // The target helper verifies the owner and exact task under its own
+    // list lock. Old helpers refuse the scoped flags; no unscoped fallback.
+    return exec(hub, ["sh","-c",'exec "$HOME/.local/bin/herdr-task" "$@"',"feature-task",
+      ...args,...scope,"--folder",folder,"--json"],machine,120);
+  }
+  return run(["herdr-task",...args,...scope,"--folder",folder,"--json"]);
+}
 
 function str(v: unknown, max = 100_000) {
   if (typeof v !== "string" || v.length > max) throw new Error("bad input");
@@ -756,7 +774,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     }
     case "evidence": {
       const { ref, folder, machine } = taskOf(b);
-      const r = await task(["show", ref, "--evidence"], folder, machine);
+      const r = await scopedTaskCall(hub,compat,["show", ref, "--evidence"], folder, machine, ref,b.featureOwner);
       if (r.code !== 0) throw new Error(r.stderr.trim() || "herdr-task show failed");
       return JSON.parse(r.stdout);
     }
@@ -765,7 +783,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       if (b.expect != null && (typeof b.expect !== "string" || !/^[a-f0-9]{64}$/.test(b.expect))) throw new Error("Invalid review evidence. Refresh the card.");
       const preceding = b.preceding ?? [];
       if (!Array.isArray(preceding) || preceding.length > 200 || preceding.some((x: unknown) => typeof x !== "string" || !/^[a-f0-9]{64}$/.test(x))) throw new Error("Invalid preceding review results.");
-      const r = await task(["accept", ref, ...(b.expect ? ["--expect", b.expect] : []), ...preceding.flatMap((x: string) => ["--after-accept", x])], folder, machine);
+      const r = await scopedTaskCall(hub,compat,["accept", ref, ...(b.expect ? ["--expect", b.expect] : []), ...preceding.flatMap((x: string) => ["--after-accept", x])], folder, machine, ref,b.featureOwner);
       let out: any = null;
       try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error) throw new Error(out?.error || r.stderr.trim() || "herdr-task accept failed");
@@ -773,7 +791,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     }
     case "later": {
       const { ref, folder, machine } = taskOf(b);
-      const r = await task(["later", ref, ...(b.restore ? ["--restore"] : [])], folder, machine);
+      const r = await scopedTaskCall(hub,compat,["later", ref, ...(b.restore ? ["--restore"] : [])], folder, machine, ref,b.featureOwner);
       let out: any; try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error) throw new Error(out?.error || r.stderr.trim() || "Could not change Later.");
       return out;
@@ -781,7 +799,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     case "task-resume": {
       // an ended task's Resume (the window's): herdr-task starts its agent again on its session
       const { ref, folder, machine } = taskOf(b);
-      const r = await task(["resume", ref], folder, machine);
+      const r = await scopedTaskCall(hub,compat,["resume", ref], folder, machine, ref,b.featureOwner);
       let out: any = null;
       try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error || !out?.terminal) throw new Error(out?.error || r.stderr.trim().split("\n").pop() || "Its agent didn't start.");
@@ -792,7 +810,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       const { ref, folder, machine } = taskOf(b);
       const args = b.now ? ["start", ref, "--now"] : b.off ? ["edit", ref, "--at", ""]
         : typeof b.in === "string" ? ["edit", ref, "--in", str(b.in, 80)] : ["edit", ref, "--at", str(b.at, 80)];
-      const r = await task(args, folder, machine);
+      const r = await scopedTaskCall(hub,compat,args,folder,machine,ref,b.featureOwner);
       let out: any = null;
       try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error) return { ok: false, error: out?.error || r.stderr.trim().split("\n").pop() || "herdr-task refused it." };
@@ -802,7 +820,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     case "close": case "delete": case "archive": case "reopen": {
       if (b.type === "archive" && b.on !== false) throw new Error("Done tasks archive themselves: Settings › Tasks › Archive Done after.");
       const { ref, folder, machine } = taskOf(b);
-      const r = await task([b.type === "close" ? "done" : b.type === "delete" ? "rm" : b.type === "reopen" ? "reopen" : "unarchive", ref], folder, machine);
+      const r = await scopedTaskCall(hub,compat,[b.type === "close" ? "done" : b.type === "delete" ? "rm" : b.type === "reopen" ? "reopen" : "unarchive", ref], folder, machine, ref,b.featureOwner);
       let out: any = null;
       try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error) return { ok: false, error: out?.error || r.stderr.trim().split("\n").pop() || "herdr-task refused it." };

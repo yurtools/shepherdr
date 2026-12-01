@@ -852,6 +852,9 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     herdr.space, which Herdr gives a pane), herdr.agent, herdr.coordinator (its coordinator's tab,
     which keeps it under a restarted coordinator) and herdr.role=reviewer for a reviewer, kept
     apart from the task's agents. Returns its record."""
+    from . import feature_tasks as FT
+    if not task.get("feature") and FT.BINDING not in task and parent and ("/" in parent or not owns_tasks(hc_json("get", parent), space)):
+        parent = coordinator_in(space)
     key = s.key(task)
     argv = bind_account(argv)
     validate_account(argv)
@@ -865,15 +868,18 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     cmd = launch_argv(cmd, bare(space), "reviewer", folder, approval_mode) if role else worker_command(cmd, space, folder, approval_mode)
     if message:
         cmd = cmd + [message]
+    if task.get("feature") or FT.BINDING in task:
+        # Last owner check after account/folder/brief preparation.
+        parent = FT.parent(task, space, parent, hc=hc_json)
     labels = ["--label", f"herdr.task={key}", "--label", f"herdr.task.space={bare(space)}",
               "--label", f"herdr.agent={agent_key(argv)}", "--label", f"herdr.role={role or 'worker'}",
               "--label", f"herdr.owner={parent or ''}"]
-    parent_meta = hc_json("get", parent) if parent else None
-    # A durable task owner wins over stale terminal metadata after an Assistant restarts.
-    feature = task.get("feature") or ((parent_meta or {}).get("labels") or {}).get("herdr.feature")
+    # Only the task's durable record can label a worker as Feature-owned.
+    feature = task.get("feature")
     if feature:
-        task["feature"] = feature
         labels += ["--label", f"herdr.feature={feature}"]
+        if FT.BINDING in task:
+            labels += ["--label", f"{FT.LABEL}={json.dumps(task[FT.BINDING], separators=(',', ':'))}"]
     ctab = coordinator_tab(parent)
     if approval_mode:
         labels += ["--label", f"herdr.approval.mode={approval_mode}"]
@@ -882,6 +888,8 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     rel = ["--parent", parent, "--outlive-parent"] if parent else ["--no-parent"]
     name = agent_name(s, task, "review" if role else None)
     # HERDR_BROWSER_TASK: which task's browser herdr-browser drives (HERD-57), for it and its children.
+    if task.get("feature"):
+        FT.parent(task, space, parent, hc=hc_json)
     r = run(agent_process_command(cmd, folder, name, labels, rel, key))
     try:
         out = json.loads(r.stdout)
@@ -945,24 +953,30 @@ def owns_tasks(meta, space, feature=None):
     if bare(space) not in (labels.get("herdr.space"), labels.get("herdr.coordinator.space")):
         return False
     if feature:
-        return labels.get("herdr.role") == "feature" and labels.get("herdr.feature") == feature
+        from . import feature_tasks as FT
+        return FT.legacy_candidate(meta, meta.get("address"), space, feature)
     role = labels.get("herdr.role")
     return (role == "coordinator" or not role and meta.get("template") in ASSISTANT_TEMPLATES) and not labels.get("herdr.feature")
 
 
-def parent_for(parent, space, feature=None):
-    """Resolve ownership again at dispatch/resume; never adopt a worker or another feature."""
-    if parent and owns_tasks(hc_json('get', parent), space, feature):
+def parent_for(parent, space, feature=None, binding=None):
+    """Resolve ownership again; a supplied address cannot bypass verification."""
+    if feature or binding is not None:
+        from . import feature_tasks as FT
+        try:
+            return FT.owner(space, feature, binding, hc=hc_json)[0]
+        except Fail:
+            return None
+    if parent and "/" not in parent and owns_tasks(hc_json('get', parent), space):
         return parent
-    if feature:
-        caller = os.environ.get('HC_TERMINAL_ID')
-        if caller and owns_tasks(hc_json('get', caller), space, feature):
-            return caller
-        for k in (hc_json('ls', '--label', 'herdr.feature=' + feature) or {}).get('terminals', []):
-            meta=hc_json('get', k['address']) or {}
-            if owns_tasks(meta, space, feature): return k['address']
-        return None  # Never silently transfer feature work to the space Assistant.
     return coordinator_in(space)
+
+
+def task_parent(task, space, parent=None, explicit=None):
+    from . import feature_tasks as FT
+    if task.get("feature") or FT.BINDING in task:
+        return FT.parent(task, space, explicit, hc=hc_json)
+    return parent_for(parent, space)
 
 
 def agent_name(s, task, suffix=None):

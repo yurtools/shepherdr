@@ -163,8 +163,8 @@ label; changing its view cannot follow an unrelated same-slot agent.
   proof. A local owner window or transitive route without the accepted
   `remoteConnection`/qualified layout contract must stay guarded; never use
   local legacy resume or strip a route to guess an owner.
-- Stage 3b owns worker parent/news/settings, remote worker cards and task
-  approval routing. Use `verifiedOwner` / machine-local `feature_session.sync`
+- [Stage 3b](feature-tasks.md) provides the gated worker parent/news/settings,
+  remote worker availability and task approval routing contract. Use `verifiedOwner` / machine-local `feature_session.sync`
   (exact owner, space, Feature, launch request) before routing; neither a
   cache's `running`, a local slot, a generic `herdr.role=feature` label nor
   original launch receipt is availability. Do not use this tick eligibility

@@ -491,7 +491,7 @@ class Sync(unittest.TestCase):
         self.assertEqual(self.sync("alpha")["state"], "current")
         self.assert_complete("alpha", machines.manifest())
         self.assertEqual(catalog("alpha", "capabilities")["capabilities"], {
-            "catalog": 1, "featureTemplatePresent": True, "approvalHelperPresent": True, "remoteLaunch": False, "nativeFreshStart": 1, "nativeSession": 1})
+            "catalog": 1, "featureTemplatePresent": True, "approvalHelperPresent": True, "remoteLaunch": False, "nativeFreshStart": 1, "nativeSession": 1, "nativeTasks": 1})
         self.assertEqual(catalog("alpha", "create", id="same-id", name="Only alpha")["feature"]["name"], "Only alpha")
         self.assertFalse((self.homes["alpha"] / ".config/herdr-app/mods").exists())
         # A helper-only sender passes along the *installed* bundle and template

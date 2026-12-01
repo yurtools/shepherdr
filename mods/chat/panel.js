@@ -32,9 +32,9 @@ import { artifactCli } from "./artview.js";
 import { GREP, publishedIds, taskArtifacts } from "./core/task-artifacts.js";
 import { SH } from "./core/paths.js";
 import { dirs } from "./dirs.js";
-import { openWorkerView, showTaskMode, reconcileTaskPanel } from './task-view.js';
+import { openWorkerView, showTaskMode, reconcileTaskPanel, checkedTaskCore } from './task-view.js';
 import { activeTaskThread, threadIdentity, updateTaskThread } from './task-thread-state.js';
-import { liveTaskTerminal, taskOwner } from './core/task-owner.js';
+import { liveTaskTerminal, taskOwner, sameFeatureBinding } from './core/task-owner.js';
 
 // The task header's shared left edge, and task ids in the Tasks list's monospace (mods/tasks).
 const EDGE = 12, ID_FONT = "JetBrains Mono";
@@ -136,6 +136,15 @@ export class PanelHost {
     const k = cur?.key || null;
     let rec = null;
     if (k) {
+      if(cur.featureOwner) {
+        try{await checkedTaskCore(k.machine,cur.featureOwner);}
+        catch{
+          if(this.cur===cur&&wantId(activeTaskThread())===wantId(cur)){
+            this.rec=null;run("layout.select",{stack:BODY,child:CHAT});cx.notify();
+          }
+          return;
+        }
+      }
       let text, sample;
       if (k.machine) {
         // Same existing remote read, with the host's small aggregate cache appended.
@@ -152,8 +161,9 @@ export class PanelHost {
       try {
         const d = JSON.parse(text || "null");
         const t = d?.tasks?.find((x) => x.id === k.id);
-        rec = t && d.folder === k.folder && taskOwner([{ id: cur.space, machine: k.machine }], k.machine, t.space) && (t.feature ?? null) === (cur.feature ?? null) ? { ...t, slug: k.slug, folder: d.folder, machine: k.machine, ref: cur.task } : null;
+        rec = t && d.folder === k.folder && taskOwner([{ id: cur.space, machine: k.machine }], k.machine, t.space) && (t.feature ?? null) === (cur.feature ?? null) && sameFeatureBinding(t.featureOwner,cur.featureOwner) ? { ...t, slug: k.slug, folder: d.folder, machine: k.machine, ref: cur.task } : null;
       } catch {}
+      if(rec?.featureOwner)try{await checkedTaskCore(k.machine,rec.featureOwner);}catch{rec=null;}
       if (rec && this.head) {
         try { rec.usage = JSON.parse(sample || "null")?.[`${k.slug}#${k.id}`] ?? null; } catch { rec.usage = null; }
       }
@@ -216,7 +226,7 @@ export class PanelHost {
     const r = this.rec;
     if (!r || wantId(this.cur) !== wantId(activeTaskThread())) return;
     openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
-      props: { ref: r.ref, folder: r.folder, machine: r.machine ?? null, title: r.title } });
+      props: { ref: r.ref, folder: r.folder, machine: r.machine ?? null, title: r.title, featureOwner:r.featureOwner, key:`${r.slug}#${r.id}`, feature:r.feature,space:r.space } });
   }
 
   // Another worker asked for: the old chat is closed and released, a new one made for it.

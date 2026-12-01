@@ -8,7 +8,7 @@ from .base import APP_HOME, beside_store, git, hc_json, now, run, STORE, stop_no
 from .settings import AGENTS, argv_for, settings_for
 from .agents import fit, from_person, log_tail, said
 from .provider import provider_cut, provider_error
-from .launch import brief, launch, parent_for
+from .launch import brief, launch, task_parent
 
 
 # ---- which CLIs a machine can run -----------------------------------------------------------
@@ -219,7 +219,7 @@ def takeover(s, t, k, row, log, report):
     t["backup"] = {"from": running, "to": kind, "why": row["reason"], "at": now(), "from_address": k["address"], "state": "starting"}
     s.dirty = True
     try:
-        parent = parent_for((t["agents"][-1] if t.get("agents") else {}).get("parent"), space, t.get("feature"))
+        parent = task_parent(t, space, (t["agents"][-1] if t.get("agents") else {}).get("parent"))
         text = handover(s, t, running, kind, row["reason"], log) + "\n\n" + brief(s, t, parent, space, argv)
         a = launch(s, t, argv, space, text, parent=parent)
     except Exception as e:  # never a second try: the person decides

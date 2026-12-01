@@ -32,7 +32,7 @@ def is_helper(k, mine=()):
 def _live(key):
     d = hc_json("ls", "--label", f"herdr.task={key}") or {}
     live = [dict(k, labels=dict(k.get("labels") or {}, **{"herdr.task": key}))
-            for k in d.get("terminals", []) if k.get("state") == "live"]
+            for k in d.get("terminals", []) if k.get("state") == "live" and k.get("address") and "/" not in k["address"]]
     mine = {k.get("address") for k in live}
     return [(k, is_helper(k, mine)) for k in live]
 

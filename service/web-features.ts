@@ -217,7 +217,8 @@ export class WebFeatures {
               if(source.chat!==this.compat.last?.places.find(p=>p.id===place(s))?.chat && !this.entry(source.chat))throw new Error('Choose a reply from this owner space.');
               const parent=this.entry(source.chat);if(parent){if(place(parent.ref)!==place(s)||parent.ref.owner!==s.owner)throw new Error('Choose a reply from this owner space.');await this.verify(source.chat,reader);}
               fields=await c.replyHandoff(s,{address:a,path:reader.path,kind:reader.kind,items:reader.conv?.items,row:{id:source.message,side:'agent',text:source.text},pane:null});
-              if(this.compat.addrOf(source.chat)!==a||reader.historyKey!==source.history)throw new Error('The chosen conversation changed.');
+              const chosen=(reader.conv?.items??[]).filter((x:any)=>x.id===source.message);
+              if(this.compat.addrOf(source.chat)!==a||reader.historyKey!==source.history||chosen.length!==1||chosen[0].kind!=='agent'||chosen[0].text!==source.text)throw new Error('The chosen conversation or reply changed.');
               if(b.name) fields={...fields,name:b.name,autoName:false};
             } else if(typeof b.name!=='string'||!b.name.trim()||b.name.trim().length>80)throw new Error('Give the Feature a name (up to 80 characters).');
             const intent=newFeatureIntent(fields, (()=>{let first=true;return()=>{if(first){first=false;return b.id;}return b.request;};})());

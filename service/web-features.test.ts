@@ -78,3 +78,35 @@ test('exact worker terminal drill-in refuses a local twin, changed binding, or r
  term.labels['herdr.feature.binding']=JSON.stringify(row.featureOwner);term.foreground.name='bash';
  await expect(f.features.verifyWorker('alpha:SAME-1')).rejects.toThrow('worker changed');
 });
+
+test('explicit web reopen restores the original kept session; reconnect never invokes recovery or follows a stale address',async()=>{
+ const f=fixture();await f.features.refresh(a);
+ const first=await f.features.verify(key), oldSession=first.record.session, oldHome=first.record.home;
+ // Simulate an obsolete cached address; exact verification follows the
+ // owner record, not the web projection. Do not attach the stale address.
+ f.features.entry(key)!.live!.address='alpha/t99';
+ expect((await f.features.verify(key)).address).toBe('alpha/t1');
+ await f.features.refresh(a);expect(f.features.addr(key)).toBe('alpha/t1');
+ f.alphaTerm.foreground={name:'bash',pid:25,cwd:folder};f.alphaTerm.status={state:'idle'};
+ await f.features.refresh(a);expect(f.features.addr(key)).toBeNull();expect(f.recoveries).toEqual([]);
+ await f.features.action({type:'feature-reopen',key});
+ const current=await f.features.verify(key);expect(current.record.session).toBe(oldSession);expect(current.record.home).toBe(oldHome);expect(current.stamp.foreground).toBe(31);expect(f.features.addr(key)).toBe('alpha/t1');
+ expect(f.features.tabs('alpha/sp1')[0].term).toBe(key);expect(f.recoveries).toHaveLength(1);expect(f.launches).toEqual([]);
+ await f.features.action({type:'feature-reopen',key});expect(f.recoveries).toHaveLength(1);
+});
+
+test('missing owner layout and a foreign space cannot create a controller fallback row',async()=>{
+ const f=fixture(),body={type:'feature-create',target:a,id:newId,request:newRequest,name:'Named feature'};
+ await expect(f.features.action({...body,target:{...a,space:'other'}})).rejects.toThrow('owner or space');
+ f.setLayout(false);await expect(f.features.action(body)).rejects.toThrow('no saved space layout');
+ expect(f.launches).toEqual([]);expect(f.calls.every(x=>x.on==='alpha')).toBe(true);
+});
+
+
+test('late exact reply verification refuses a source row edited before the owner write',async()=>{
+ const f=fixture();let release!:()=>void;f.delayReply(new Promise<void>(r=>release=r));
+ const pending=f.features.action({type:'feature-create',target:a,id:newId,request:newRequest,name:'Chosen work',source:{chat:'p:alpha:sp1',history:'h1',message:'chosen',text:reply.text}});
+ await Bun.sleep(5);f.reader.conv.items=f.reader.conv.items.map(x=>x.id==='chosen'?{...x,text:'Changed reply'}:x);release();
+ await expect(pending).rejects.toThrow('reply changed');
+ expect(f.calls.some(x=>x.w.op==='create-native')).toBe(false);expect(f.launches).toEqual([]);
+});

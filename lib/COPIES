@@ -125,3 +125,6 @@ core/chat-find.js: chat
 core/chat-find-markdown.js: chat
 
 core/remote-session.js: chat pane-chat coordinator tabs-tasks menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tasks workspace-sessions workspace-launchers workspace-agents
+
+native-feature-routing.js: prompt-chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks chat workspace-sessions workspace-launchers pane-chat workspace-agents
+core/feature-gate.js: prompt-chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks chat workspace-sessions workspace-launchers pane-chat workspace-agents

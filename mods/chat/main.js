@@ -11,8 +11,9 @@ import { markdownProjection, markdownRanges, markedHtml, markdownChunks } from "
 import { flowchart, sourceForDisplay, chartHeight, FLOW_LIMITS, FLOW_WORDS } from './core/chat-flowchart.js';
 import { nativeFlowchart } from './flowchart.js';
 import { chatLink, chatLinkScan, scanChatLink } from './core/chat-links.js';
-import { startFeature, featureRequest, workspaceCall, REMOTE_FEATURES_GATED } from "./features.js";
-import { featureReply } from "./core/feature-launch.js";
+import { startFeature, featureRequest, workspaceCall, REMOTE_FEATURES_GATED, REMOTE_FEATURES_ENABLED, nativeRemoteFeatures } from "./features.js";
+import { linkedFeatureListing, nativeFeatureRef, queueNativeFeature, selectionStamp } from './native-feature-routing.js';
+import { featureReply, featureKey } from "./core/feature-launch.js";
 import { approvalArgv, answerPermission } from "./approval.js";
 import { measuredHeight, viewportScroll, hoverMessage, measureOrder, pendingMarkdownHeight, messageChunks } from "./core/chat-layout.js";
 // Chat: an agent's conversation as a chat, read from the agent's own session log, with a
@@ -56,7 +57,7 @@ import { WORDS, clock, bgGroups, subagentsOf, subagentWord, senderName, briefLab
 import { refusal, taskTag, messageBody, replyInstead, steerNow, reactionLine, mentionedIn, sendTyped, SETTLE } from "./core/send.js";
 // hc whose send goes as the person, with no caller: never "Another agent" on another machine (SHEP-3, core/person.js).
 import { asPerson, sendAsPerson } from "./core/person.js";
-import { foregroundKind, remoteChatIo, reopenRemote, terminalStamp, sameSession, REMOTE_UNREADY } from "./core/remote-session.js";
+import { foregroundKind, remoteChatIo, reopenRemote, terminalStamp, sameSession, remoteFailure, REMOTE_UNREADY } from "./core/remote-session.js";
 import { AskCards, linkCtl } from "./cards.js";
 import * as strips from "./strips.js";
 import { columnEdges, innerOf as permissionInner, permissionLayout, permissionHeight, permissionHit, COLUMN_PAD } from "./permission-layout.js";
@@ -349,13 +350,14 @@ export default class Chat extends View {
     if (this.inner) inner.chat = this;
     const P = this.inner ? _props : props();
     this.companion = P?.companion ?? null;
+    this.nativeFeatureBinding=P?.featureBinding??(this.companion&&companionRecords()[this.companion]?.featureBinding)??null;
     this.origin = P?.terminal ?? null;
     this.addr = (this.companion && boundAgent(companionRecords()[this.companion])?.address) || this.origin;
     // No agent yet (a Coordinator tab): it may have started one already (this slot's label).
     const initialLabels = P?.historical ? {} : terminals().find(k=>k.address===this.addr)?.labels ?? {};
     const oldSlot = P?.terminal && Object.values(shared('coordinator.slots')??{}).find(s=>s.feature&&s.legacyTerminal===P.terminal);
-    this.feature = P?.feature ?? P?.featureRecord?.id ?? initialLabels["herdr.feature"] ?? oldSlot?.feature ?? null;
-    this.role = P?.role ?? initialLabels["herdr.role"] ?? (initialLabels['herdr.task']?'worker':this.feature&&!P?.thread?'feature':null);
+    this.feature = this.nativeFeatureBinding?.id ?? P?.feature ?? P?.featureRecord?.id ?? initialLabels["herdr.feature"] ?? oldSlot?.feature ?? null;
+    this.role = (this.nativeFeatureBinding?'feature':null) ?? P?.role ?? initialLabels["herdr.role"] ?? (initialLabels['herdr.task']?'worker':this.feature&&!P?.thread?'feature':null);
     this.featureRecord = (this.addr?.includes('/')||P?.space?.includes('/')) ? null :
       (shared('workspace.features')??[]).find(r=>r.id===this.feature&&!r.misplaced&&!r.space?.includes('/')) ?? P?.featureRecord ?? null;
     this.slot = P?.slot ?? (this.role==='feature'&&this.feature ? `feature-${this.feature}` : null);
@@ -614,7 +616,8 @@ export default class Chat extends View {
     // Drafts and dictation belong to the agent's first address (its origin), so they survive
     // Chat ⇄ Terminal, restarts from here, and app restarts.
     const labels = this.historical ? {} : terminals().find((x) => x.address === this.addr)?.labels ?? {};
-    this.originKey = (this.companion && companionRecords()[this.companion]?.origin) || labels["herdr.chat.origin"] || (this.slot ? `slot:${this.slot}` : null) || this.addr || "none";
+    const nativeOrigin=this.nativeFeatureBinding?[this.nativeFeatureBinding.owner,this.nativeFeatureBinding.space,this.nativeFeatureBinding.id].map(x=>`${String(x).length}-${x}`).join('-'):null;
+    this.originKey = (nativeOrigin?`native-feature-${nativeOrigin}`:this.gatedFeature()?`unverified-feature-${this.addr??this.origin??this.feature}`:null) ?? ((this.companion && companionRecords()[this.companion]?.origin) || labels["herdr.chat.origin"] || (this.slot ? `slot:${this.slot}` : null) || this.addr || "none");
     this.typing = labels["herdr.typing"] ? { addr: this.addr, at: Number(labels["herdr.typing"]) || 0 } : null;
     this.dict = new Dictation(this.originKey);
     if (addonOn("voice")) warmAudio();
@@ -756,7 +759,7 @@ export default class Chat extends View {
     this.files = Array.isArray(d.files) ? d.files : [];
     this.quote = d.quote ?? null;
     this.queue = Array.isArray(d.queue) ? d.queue : [];
-    if(this.machine){
+    if(this.machine||this.gatedFeature()){
       if(Array.isArray(d.remoteFailed))this.pending.push(...d.remoteFailed.map(p=>({...p,failed:p.failed??REMOTE_UNREADY})));
       for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});
     }
@@ -769,7 +772,7 @@ export default class Chat extends View {
   }
 
   async saveDraft() {
-    const d = { text: this.box.value(), files: this.files, quote: this.quote, queue: this.queue, ...(this.machine?{remoteFailed:this.pending.filter(p=>!p.delivered&&p.msg)}:{}) };
+    const d = { text: this.box.value(), files: this.files, quote: this.quote, queue: this.queue, ...((this.machine||this.gatedFeature())?{remoteFailed:this.pending.filter(p=>!p.delivered&&p.msg)}:{}) };
     this.markTyping(!!(d.text.trim() || d.files.length || d.quote));
     const empty = !d.text.trim() && !d.files.length && !d.quote && !d.queue.length && !d.remoteFailed?.length;
     try {
@@ -783,6 +786,7 @@ export default class Chat extends View {
   // minute while they stay, removed once they're sent or cleared): Herdr's news and other
   // automatic messages wait for them (herdr-task's news.py, HERD-71).
   markTyping(on) {
+    if(this.gatedFeature())return;
     const addr = this.phase === "ended" ? null : this.addr, at = Date.now(), was = this.typing;
     if (on && addr && was?.addr === addr && at - was.at < 60000) return;
     if (!on && !was) return;
@@ -1362,6 +1366,7 @@ export default class Chat extends View {
       if (readOnly) throw new Error("Conversation is changing. Try again.");
       return false;
     }
+    if(this.gatedFeature()&&!this.historical)return this.locateNativeFeature(cx,readOnly);
     // A recorded history is not a live address, even if core has reused its name.
     if (this.historical) {
       const log = this.endedLog;
@@ -1521,6 +1526,53 @@ export default class Chat extends View {
       this.kind = kind;
       this.reset();
       this.pinned = true;
+    }
+  }
+
+  // Stage-2 native props retain the bare owner binding. A remote slot or
+  // label alone cannot nominate a conversation. The machine-local capture
+  // API proves the provider, process and account, including after recovery.
+  nativeFeatureTarget() {
+    const b=this.nativeFeatureBinding, machine=this.addr?.includes('/')?this.addr.split('/')[0]:null;
+    if(!REMOTE_FEATURES_ENABLED||!b||!machine||this.addr!==`${machine}/${b.terminal}`||this.feature!==b.id)
+      throw new Error(REMOTE_FEATURES_GATED);
+    return {scope:{machine,owner:b.owner,space:b.space},id:b.id,request:b.request};
+  }
+  async verifyNativeFeature(controller=nativeRemoteFeatures()) {
+    const {scope,id,request}=this.nativeFeatureTarget(),addr=this.addr;
+    const result=await controller.verifiedOwner(scope,id,request);
+    if(result.address!==addr||this.addr!==addr)throw new Error(REMOTE_UNREADY);
+    if(this.companion) {
+      const rec=companionRecords()[this.companion],p=panes().find(p=>p.pane===rec?.pane&&p.tab===rec?.tab&&p.mod==='chat');
+      if(rec?.featureKey!==featureKey(scope,id)||rec?.terminal!==addr||!p||!spaces().some(s=>s.id===`${scope.machine}/${scope.space}`&&s.tabs.some(t=>t.id===p.tab)))throw new Error(REMOTE_UNREADY);
+    } else {
+      const current=await controller.primary(scope,id,request);
+      if(current.view?.view!=='chat'||current.view?.address!==addr||this.myPane()!==current.view.pane||current.record.session!==result.record.session||JSON.stringify(current.record.sessionOwner)!==JSON.stringify(result.record.sessionOwner))throw new Error(REMOTE_UNREADY);
+    }
+    if(this.addr!==addr)throw new Error(REMOTE_UNREADY);
+    return result;
+  }
+  async locateNativeFeature(cx) {
+    const address=this.addr;
+    try {
+      const live=await this.verifyNativeFeature();
+      if(this.addr!==address)return;
+      const {record,terminal:t}=live;
+      if(this.path&&!sameSession(record.kind,this.path,record.log))throw new Error(REMOTE_UNREADY);
+      const changed=this.t?.pid!==t.pid||this.t?.foreground?.pid!==t.foreground?.pid||this.path!==record.log;
+      if(changed||this.remoteUnavailable) {
+        for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});
+        this.saveSoon(cx);
+      }
+      this.t=t;this.featureRecord=record;this.remoteUnavailable=false;this.remoteError=null;
+      this.argv=record.argv;this.dflt={home:record.home,model:record.settings?.model,effort:record.settings?.effort};
+      this.dfltFor=`${record.kind}|${t.foreground.pid}`;
+      if(changed||this.phase==='unsupported'){this.kind=record.kind;this.path=record.log;this.reset();this.pinned=true;this.set('finding',cx);}
+    }catch(e){
+      if(this.addr!==address)return;
+      this.remoteUnavailable=true;this.remoteError=String(e.message??e);this.set('unsupported',cx);
+      for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});
+      this.saveSoon(cx);
     }
   }
 
@@ -1853,7 +1905,7 @@ export default class Chat extends View {
   // Enter: now (while the agent works, it takes it mid-turn). Ctrl+Enter while it
   // works: held, and sent by itself once it is free.
   send(cx, hold = false) {
-    if(this.machine && this.phase!=="ready"){toast({title:"Remote conversation is not ready",body:REMOTE_UNREADY});return;}
+    if((this.machine||this.gatedFeature()) && this.phase!=="ready"){toast({title:"Remote conversation is not ready",body:REMOTE_UNREADY});return;}
     if (this.clipboardPaste) { toast({ title: 'Paste is still loading', body: 'Wait for the attachment to appear, then send.' }); return; }
     // A picked "#space" goes as its mention, which names its target (core/mentions.js).
     const text = mentions.expandTasks(mentions.expand(this.box.value().trim(), this.picked), this.pickedTasks);
@@ -2013,6 +2065,13 @@ export default class Chat extends View {
     const path=this.path;
     const io={ hc: personHc, send:(a,text,condition)=>sendAsPerson({hc,exec},a,text,condition), sleep: (ms) => cx.sleep(ms), status: () => this.status(),
       ...(address?.includes('/')&&kind&&agent.sessionOf(kind,path)?{checkSession:async t=>{const f=await exec("sh",["-c",FIND,"chat",kind,String(t.foreground.pid)],{on:address.split('/')[0]});return f.code===0&&sameSession(kind,path,f.stdout.trim().split('\n').pop());}}:{}) };
+    if(this.gatedFeature()){
+      if(!REMOTE_FEATURES_ENABLED||!address?.includes('/')||!this.nativeFeatureBinding)return {...io,verify:async()=>{throw new Error(REMOTE_UNREADY);},hc:async()=>remoteFailure()};
+      return remoteChatIo({...io,checkSession:async t=>{
+        const live=await this.verifyNativeFeature();
+        return live.address===address&&live.record.kind===kind&&sameSession(kind,path,live.record.log)&&JSON.stringify(terminalStamp(t))===JSON.stringify(live.stamp);
+      }},address,kind,expected);
+    }
     return remoteChatIo(io,address,kind,expected);
   }
 
@@ -2161,7 +2220,7 @@ export default class Chat extends View {
   // A linked Feature (or a stage-2 owner row) must never consult the
   // legacy ID-only local slot, even if a restored Chat has the same bare ID.
   gatedFeature() {
-    return this.role==='feature'&&Boolean(this.machine||this.addr?.includes('/')||this.origin?.includes('/')||
+    return Boolean(this.nativeFeatureBinding||this.t?.labels?.['herdr.feature.start'])||this.role==='feature'&&Boolean(this.machine||this.addr?.includes('/')||this.origin?.includes('/')||
       props()?.space?.includes('/')||this.lastPane?.includes('/')||this.featureRecord?.creation||this.t?.labels?.['herdr.feature.start']);
   }
   // This slot's live agent, if one was started.
@@ -2358,6 +2417,7 @@ export default class Chat extends View {
   // opened again by the agent's address after a reload (no slot here: the agent's labels name it,
   // #592). Read again only when the names it could be under change.
   loadFirst(cx, labels) {
+    if(this.gatedFeature())return; // no legacy slot's initial text or replay
     const keys = firstKeys({ slot: this.slot, labels, origin: this.originKey, addr: this.addr });
     const sig = keys.join("|");
     if (!keys.length || this.firstFor === sig) return;
@@ -2848,6 +2908,7 @@ export default class Chat extends View {
     // A thread's worker has no pane: the Tasks panel's header switches to its terminal there.
     if (this.thread) { if (!this.ended) requestWorkerTerminal(this.addr); return; }
     const mine = this.myPane();
+    if(this.gatedFeature()&&!this.companion){try{queueNativeFeature({...nativeFeatureRef(mine,this.addr),type:'swap',mode:'terminal'});}catch(e){toast({title:String(e.message??e),level:'info'});}return;}
     if (!mine) return;
     run("pane.focus", { pane: mine });
     run("pane-chat.toggle");
@@ -2860,6 +2921,7 @@ export default class Chat extends View {
 
   // The Coordinator tab's chat empty again, ready to start the next Assistant.
   startFresh() {
+    if(this.gatedFeature())return;
     this.endedAssistant = false;
     this.refreshRequest=null;this.refreshStatus=null;
     this.addr = null; this.path = null; this.reset(); this.phase = "fresh";
@@ -2868,10 +2930,17 @@ export default class Chat extends View {
   // Restart Assistant, after its agent ended (GitHub #1039): the same conversation resumed, with its flags, parked
   // behind this chat, which follows it (as the model picker's restart does).
   reopenRemoteChat(cx) {
-    if(this.role==='feature'){toast({title:REMOTE_FEATURES_GATED,level:'info'});return;}
+    if(this.gatedFeature()&&!REMOTE_FEATURES_ENABLED){toast({title:REMOTE_FEATURES_GATED,level:'info'});return;}
     if(this.remoteReopening||!this.addr)return;
     const address=this.addr;this.remoteReopening=true;this.remoteError=null;cx.notify();
     cx.spawn(async(cx)=>{try{
+      if(this.gatedFeature()){
+        const {scope,id,request}=this.nativeFeatureTarget(),controller=nativeRemoteFeatures();
+        await controller.restore(scope,id,request);
+        await controller.reconcile(scope,id,request);
+        await this.locateNativeFeature(cx);
+        return;
+      }
       const t=await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},address);
       if(this.addr!==address)throw new Error(REMOTE_UNREADY);
       const saved=JSON.parse(t.labels?.["herdr.resume"]??"null");
@@ -2884,7 +2953,7 @@ export default class Chat extends View {
   }
 
   restartAssistant(cx) {
-    if(this.machine&&this.role==='feature'){toast({title:REMOTE_FEATURES_GATED,level:'info'});return;}
+    if(this.gatedFeature()){this.reopenRemoteChat(cx);return;}
     if(this.machine){this.reopenRemoteChat(cx);return;}
     if(this.role==='feature'){featureRequest(this.feature);return;}
     const mine = this.myPane() ?? this.lastPane;
@@ -2918,6 +2987,7 @@ export default class Chat extends View {
   closeSelf() {
     if (this.inner) { backToTasks(); return; }
     const mine = this.myPane() ?? this.lastPane;
+    if(this.gatedFeature()&&!this.companion){try{queueNativeFeature({...nativeFeatureRef(mine,this.addr),type:'close'});}catch(e){toast({title:String(e.message??e),level:'info'});}return;}
     if (mine) { if (this.companion) closeCompanion(mine); else run("pane.close", { pane: mine }); }
   }
 
@@ -3179,7 +3249,16 @@ export default class Chat extends View {
     const space=spaces().find(s=>s.tabs.some(t=>t.id===tab));
     try {
       if(!space)throw new Error('The selected reply’s space is unavailable.');
-      if(space.machine||space.id.includes('/'))throw new Error(REMOTE_FEATURES_GATED);
+      if(space.machine||space.id.includes('/')){
+        if(!REMOTE_FEATURES_ENABLED)throw new Error(REMOTE_FEATURES_GATED);
+        const scope=linkedFeatureListing(space)?.scope,selection=selectionStamp(),address=this.addr,path=this.path,kind=this.kind,pane=this.myPane();
+        const exact={...row};
+        cx.spawn(async cx=>{try{
+          const handoff=await nativeRemoteFeatures().replyHandoff(scope,{address,path,kind,pane,row:exact,items:this.conv?.items??[]});
+          if(selectionStamp()!==selection||this.addr!==address||this.path!==path||JSON.stringify(featureReply(this.conv?.items??[],exact,agent.sessionOf(kind,path)))!==JSON.stringify(handoff))throw new Error('The chosen reply changed. Select it again.');
+          queueNativeFeature({type:'create',scope,handoff});
+        }catch(e){toast({title:'Feature did not start',body:String(e.message??e),level:'error'});}cx.notify();});return;
+      }
       const handoff=featureReply(this.conv?.items??[],row,agent.sessionOf(this.kind,this.path));
       startFeature(space,handoff.context,handoff.source);
     }catch(e){toast({title:'Feature did not start',body:String(e.message??e),level:'error'});}
@@ -3671,6 +3750,7 @@ export default class Chat extends View {
   // menu that chooses what it starts on), with the model named chosen. Without a picker (no
   // pane, no agent yet) it only says why nothing went.
   modelCommand(name, cx) {
+    if(this.gatedFeature()){toast({title:'Use the verified Feature account',body:'Changing this Feature’s agent is not enabled yet.',level:'info'});return;}
     const b = this.composerAt;
     if (this.phase === "fresh") {
       if (!this.choice?.sel || !this.choice?.data) return;

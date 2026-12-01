@@ -299,12 +299,25 @@ def revive_pass(report):
     core gave a plain shell."""
     d = hc_json("ls") or {}
     mine = [k for k in d.get("terminals") or [] if "/" not in k.get("address", "") and k.get("state") == "live"]
-    terms = [x for x in (hc_json("get", k["address"]) for k in mine) if x and (watched(x) or (x.get("labels") or {}).get(REMOTE) or (x.get("keep") and foreground_kind(x)))]
+    terms = [x for x in (hc_json("get", k["address"]) for k in mine) if x and (watched(x) or (x.get("labels") or {}).get(REMOTE) or (x.get("labels") or {}).get("herdr.feature.start") or (x.get("keep") and foreground_kind(x)))]
     running, back = set(), []
     core = None
     for k in terms:
         rec = read_record(k)
         remote = (k.get("labels") or {}).get(REMOTE)
+        # Native Feature rows are captured only through the exact catalog
+        # claim. Do not let generic capture overwrite their provider proof.
+        from . import feature_session
+        if feature_session.is_native(k) or ((k.get("labels") or {}).get("herdr.role") == "feature" and remote):
+            if not core:
+                core = (hc_json("server", "status") or {}).get("core", {}).get("id")
+            if core and remote == core and foreground_kind(k):
+                try:
+                    row = feature_session.capture_tick(k, core)
+                    running.add(row["session"])
+                except (Fail, OSError, ValueError, TypeError):
+                    pass
+            continue
         if remote:
             if not core:
                 core = (hc_json("server", "status") or {}).get("core", {}).get("id")
@@ -459,6 +472,22 @@ def capture_remote(k, core):
     return rec
 
 def remote_session(request):
+    # Native Feature recovery must verify the machine-owned claim before the
+    # shared recovery engine can act. Ordinary remote sessions are unchanged.
+    from . import feature_session
+    address = request.get("terminal")
+    if isinstance(address, str) and re.fullmatch(r"t[0-9a-z]+", address):
+        k = hc_json("get", address)
+        if k and (feature_session.is_native(k) or (k.get("labels") or {}).get("herdr.role") == "feature"):
+            core = request.get("core")
+            expected = request.get("stamp")
+            if not core or not isinstance(expected, dict) or not str(expected.get("address", "")).endswith("/" + address) or stamp(k, expected["address"]) != expected:
+                raise Fail(UNREADY)
+            return feature_session.reopen(k, core, request)
+    return _remote_session(request)
+
+
+def _remote_session(request, feature_authorized=False, feature_home=None):
     address = request.get("terminal")
     expected = request.get("stamp")
     core = (hc_json("server", "status") or {}).get("core", {}).get("id")
@@ -466,6 +495,8 @@ def remote_session(request):
         raise Fail(UNREADY)
     k = hc_json("get",address)
     if not k or k.get("address") != address or stamp(k,expected["address"]) != expected or k.get("state") != "live":
+        raise Fail(UNREADY)
+    if not feature_authorized and ((k.get("labels") or {}).get("herdr.feature.start") or (k.get("labels") or {}).get("herdr.role") == "feature"):
         raise Fail(UNREADY)
     # Mark even an unverifiable old shell: never let the scheduler invent a
     # new conversation for this remote owner after an explicit reopen.
@@ -488,6 +519,13 @@ def remote_session(request):
     if not restarted(k) or not bare_shell(k) or (k.get("foreground") or {}).get("name") not in ("bash","sh","zsh","dash","ksh") or not rec or not rec.get("pid") or rec["pid"] == k.get("pid") or rec.get("how") or rec.get("core") != core or rec.get("created") != k.get("created_ms") or rec.get("owner") != ownership(k) or rec.get("cwd") != k.get("cwd") or rec.get("cwd") != (k.get("foreground") or {}).get("cwd") or not os.path.isdir(rec["cwd"]):
         raise Fail(UNREADY)
     argv = saved_account(rec)
+    # A native Feature's owner preflight chose the explicit default Claude
+    # account. A recovered holder's inherited CLAUDE_CONFIG_DIR is not proof
+    # of that account. Keep the accepted exact-session launch, bind its home.
+    if feature_authorized and rec['kind'] == 'claude':
+        if feature_home != os.path.join(HOME, '.claude'):
+            raise Fail(UNREADY)
+        argv = ['env', 'CLAUDE_CONFIG_DIR=' + feature_home, *argv]
     if (k.get("labels") or {}).get("herdr.task") and (task_of(k) or {}).get("state") not in ("running","ready"):
         raise Fail("This task's agent was stopped. Resume the task deliberately instead.")
     rows = hc_json("ls")
@@ -531,6 +569,9 @@ def remote_session(request):
                 continue
             current = capture_remote(t,core)
             if current["session"] != rec["session"] or current["cwd"] != rec["cwd"] or (rec["kind"] == "codex" and codex_home(current["argv"]) != codex_home(rec["argv"])):
+                raise Fail(UNREADY)
+            latest = hc_json("get", address)
+            if not latest or stamp(latest, address) != stamp(t, address) or read_record(latest) != claim:
                 raise Fail(UNREADY)
             if not write_record(t,current):
                 raise Fail(UNREADY)

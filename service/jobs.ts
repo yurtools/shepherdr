@@ -15,6 +15,7 @@ import { join } from "node:path";
 import type { Hub } from "./hub.ts";
 import type { Host } from "./host.ts";
 import { HOME, appHome, where, writable } from "./paths.ts";
+import { nativeFeatureCandidate } from "../core/feature-gate.js";
 
 const asksDir = () => join(appHome(), "data", "chat-asks", "open");
 
@@ -48,7 +49,7 @@ export function agentMachines(terminals: Iterable<any>): string[] {
   const out = new Set<string>();
   for (const k of terminals) {
     const at = String(k?.address ?? "").indexOf("/");
-    if (at > 0 && k.state === "live" && (k.labels?.["herdr.role"] === "coordinator" || k.labels?.["herdr.resume"])) out.add(k.address.slice(0, at));
+    if (at > 0 && k.state === "live" && (k.labels?.["herdr.role"] === "coordinator" || k.labels?.["herdr.resume"] || nativeFeatureCandidate(k))) out.add(k.address.slice(0, at));
   }
   return [...out];
 }

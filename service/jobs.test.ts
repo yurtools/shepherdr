@@ -39,3 +39,15 @@ test("other machines running an Assistant or a revivable agent get ticked (it co
     { address: "plain/t5", state: "live", labels: {} },
   ]).sort()).toEqual(["box", "vm"]);
 });
+
+
+test("a native Feature before its first session capture gets only its owning machine ticked", () => {
+ const feature={"herdr.role":"feature","herdr.feature":"f","herdr.coordinator.space":"s","herdr.feature.start":"request","herdr.resume.remote":"owner","herdr.chat.slot":"feature-f","herdr.chat.origin":"slot:feature-f"};
+ expect(agentMachines([
+  {address:"feature-host/t1",state:"live",labels:feature},
+  {address:"ordinary-feature/t1",state:"live",labels:{"herdr.role":"feature","herdr.feature":"f"}},
+  {address:"worker/t1",state:"live",labels:{...feature,"herdr.task":"test#1"}},
+  {address:"bad-slot/t1",state:"live",labels:{...feature,"herdr.chat.slot":"feature-other"}},
+  {address:"t1",state:"live",labels:feature}
+ ])).toEqual(["feature-host"]);
+});

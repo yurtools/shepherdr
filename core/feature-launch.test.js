@@ -1,4 +1,5 @@
 import {test, expect} from 'bun:test';
+import {bindingOf,terminalStamp} from './remote-session.js';
 import {FeatureCatalog} from './feature-catalog.js';
 import {RemoteFeatureLaunch, REMOTE_FEATURES_ENABLED, featureReply, linkedFeatureScope, featureKey, nativeFeatureViews, primaryFeatureView, newFeatureIntent} from './feature-launch.js';
 import {assistantOf, featureViews} from './spaces.js';
@@ -15,7 +16,7 @@ const labels=(s=alpha)=>({'herdr.role':'feature','herdr.feature':'f1','herdr.cha
 const terminal=(s=alpha)=>({address:`${s.machine}/t1`,state:'live',created_ms:42,pid:10,cwd:folder,
  foreground:{name:'codex',pid:11,cwd:folder},status:{app:'codex',state:'idle'},labels:labels(s),keep:true});
 const record=()=>({id:'f1',space:'sp1',name:'Named Feature',folder,settings:{agent:'codex',profile:'owner-profile'},
- started:true,terminal:'t1',launch:{version:1,request,state:'running',kind:'codex',folder,home:'/owner/account',
+ creation:'digest-immutable',status:'active',started:true,terminal:'t1',launch:{version:1,request,state:'running',kind:'codex',folder,home:'/owner/account',
  receipt:{address:'t1',created:42,pid:10,foreground:11,kind:'codex',cwd:folder,folder}}});
 const ok = out => ({code:0,stdout:JSON.stringify(out),stderr:''});
 const reply = {id:'bar:reply',of:'reply',side:'agent',text:'Exact reply'};
@@ -45,7 +46,7 @@ function fixture() {
   other={name:'beta',state:'connected',id:beta.owner};
  const commands=[], requests=[], companions={};
  const spaces=[{id:'sp1',machine:null,tabs:[{id:'tb'}]},
-  {id:'alpha/sp1',machine:'alpha',active:true,tabs:[{id:'alpha/ordinary',name:'Ordinary'}]},
+  {id:'alpha/sp1',machine:'alpha',active:true,tabs:[{id:'alpha/ordinary',name:'Ordinary',active:true}]},
   {id:'beta/sp1',machine:'beta',tabs:[{id:'beta/tb'}]}];
  const panes=[{pane:'p1',tab:'tb',terminal:'t1'},{pane:'alpha/base',tab:'alpha/ordinary',terminal:'alpha/t8'},
   {pane:'beta/p1',tab:'beta/tb',terminal:'beta/t1'}];
@@ -63,14 +64,27 @@ function fixture() {
   const w=JSON.parse(argv.at(-1)); requests.push({on,w});
   if(w.owner!==alpha.owner)return ok({version:1,owner:beta.owner,space:'sp1',features:[{id:'f1',space:'sp1',name:'Beta'}]});
   let result={version:1,owner:alpha.owner,space:'sp1'};
-  if(w.op==='capabilities')result.capabilities={catalog:1,nativeFreshStart:1,remoteLaunch:false,featureTemplatePresent:true,approvalHelperPresent:true};
+  if(w.generation&&JSON.stringify(w.generation)!==JSON.stringify(rec.sessionOwner))throw Error('Stale Feature generation');
+  if(w.op==='capabilities')result.capabilities={catalog:1,nativeFreshStart:1,nativeSession:1,remoteLaunch:false,featureTemplatePresent:true,approvalHelperPresent:true};
   else if(w.op==='list')result.features=[rec];
   else if(w.op==='create-native')result.feature={...rec,started:false,context:w.context,source:w.source};
-  else if(w.op==='view-find')result.feature={...rec,observedView:observed};
-  else if(w.op==='view-reserve'){result.feature={...rec,viewGranted:!reserve,viewPending:w.token};reserve=true;}
+  else if(w.op==='session-sync'){
+   const stamp={...terminalStamp(t),address:'t1'},p=rec.sessionOwner??rec.launch.receipt;
+   const {binding,...identity}=stamp;
+   if(JSON.stringify(w.stamp)!==JSON.stringify(stamp)||JSON.stringify(identity)!==JSON.stringify(p))return {code:1,stdout:JSON.stringify({version:1,error:{code:'retained-unknown',message:'The Feature owner is not verified.'}})};
+   persistProvider(identity);
+   result.feature=rec;
+  }
+  else if(w.op==='view-find')result.feature=Array.isArray(observed)?{...rec,observedView:null,observedViews:observed}:{...rec,observedView:observed};
+  else if(w.op==='view-reserve'){
+   if(reserve){result.feature={...rec,viewGranted:false};}
+   else{rec={...rec,viewPending:w.token,viewPhase:'reserved'};result.feature={...rec,viewGranted:true};reserve=true;}
+  }
+  else if(w.op==='view-dispatch'){if(rec.viewPending!==w.token||rec.viewPhase!=='reserved')throw Error('Changed view claim');rec={...rec,viewPhase:'dispatched'};result.feature=rec;}
+  else if(w.op==='view-cancel'){if(rec.viewPending!==w.token||rec.viewPhase!=='reserved')throw Error('Changed view claim');const {viewPending,viewPhase,...rest}=rec;rec={...rest,viewRevision:(rec.viewRevision??0)+1};reserve=false;result.feature=rec;}
   else if(w.op==='view-bind'){
    if(!observed||w.tab!==observed.tab||w.pane!==observed.pane||w.view!==observed.view)throw Error('Owner layout differs');
-   rec={...rec,...observed,viewRevision:(rec.viewRevision??0)+1};reserve=false;
+   const {viewPending,viewPhase,...rest}=rec;rec={...rest,...observed,viewRevision:(rec.viewRevision??0)+1};reserve=false;
    t.labels['herdr.coordinator.tab']=w.tab;t.labels['herdr.chat']=w.view==='chat'?w.pane:'';
    result.feature=rec;
   }else if(w.op==='view-detach'){rec={...rec,tab:null,pane:null,viewRevision:rec.viewRevision+1};t.labels['herdr.chat']='';t.labels['herdr.coordinator.tab']='';result.feature=rec;}
@@ -80,12 +94,26 @@ function fixture() {
   else throw Error('Unexpected op '+w.op);
   return ok(result);
  });
+ const persistProvider=identity=>{
+  const argv=['env','CODEX_HOME=/owner/account','codex','--no-daemon'];
+  rec={...rec,session,kind:'codex',home:'/owner/account',log:path,argv,sessionOwner:identity,launch:{...rec.launch,state:'running'}};
+  t.labels['herdr.resume']=JSON.stringify({core:alpha.owner,owner:Object.fromEntries(Object.entries(bindingOf(t)).slice(0,8)),created:identity.created,pid:identity.pid,agent_pid:identity.foreground,kind:identity.kind,cwd:folder,session,log:path,argv});
+ };
+ const recover=async(on,args)=>{
+  commands.push(['recover',on,args[0]]);
+  if(on!==alpha.machine||args[1]!=='_remote-session')throw Error('Wrong owner helper');
+  const req=JSON.parse(args[2]);
+  if(req.core!==alpha.owner||req.terminal!=='t1'||!rec.sessionOwner||t.pid===rec.sessionOwner.pid||t.foreground.name!=='bash')return {code:1,stdout:'{}'};
+  t.foreground={name:'codex',pid:21,cwd:folder};t.status={app:'codex',state:'idle'};
+  const {binding,...identity}=terminalStamp(t);persistProvider({...identity,address:'t1'});
+  return ok({kind:'codex',session,pid:21,cwd:folder});
+ };
  const app=async (name,args)=>{
   commands.push([name,args]);
   if(name==='space.select'){spaces.forEach(s=>s.active=s.id===args.id);return {};}
   if(name==='terminal.keep'){
    const tab='alpha/feature-tab',pane='alpha/term';
-   if(!spaces[1].tabs.some(t=>t.id===tab))spaces[1].tabs.push({id:tab,name:'Codex',named:false});
+   if(!spaces[1].tabs.some(t=>t.id===tab))spaces[1].tabs.push({id:tab,name:'Codex',named:false,active:true});
    panes.push({tab,pane,terminal:args.terminal});t.keep=true;
    observed={tab:'feature-tab',pane:'term',view:'terminal'};
    return {tab,pane};
@@ -117,8 +145,8 @@ function fixture() {
   if(['tab.select','pane.focus','terminal.show'].includes(name))return {};
   throw Error('Unexpected native command '+name);
  };
- const views=nativeFeatureViews({app,hc,snapshot,registerCompanion:r=>companions[r.pane]=r});
- const io={...views,hc,catalog,sessionPath:async()=>path};
+ const views=nativeFeatureViews({app,hc,snapshot,registerCompanion:r=>companions[r.id??r.pane]=r,removeCompanion:id=>delete companions[id]});
+ const io={...views,hc,catalog,sessionPath:async()=>path,exec:async(on,args)=>recover(on,args)};
  return {controller:new RemoteFeatureLaunch(io),io,t,peer,local,rec:()=>rec,commands,requests,spaces,panes,link,other,worker,
   setRecord:r=>rec=r,setObserved:o=>observed=o,snapshot};
 }
@@ -224,4 +252,93 @@ test('new create and start intent allocates two independent IDs once and preserv
  expect(intent).toMatchObject({id:'feature-uuid',request:'request-uuid',context:'exact'});
  expect(Object.isFrozen(intent)).toBe(true);expect(Object.isFrozen(intent.source)).toBe(true);
  expect(ids).toEqual([]);
+});
+
+test('exact recovered owner retains durable ID, named tab, mode, provider and account without fresh start',async()=>{
+ const f=fixture(),c=f.controller;
+ const opened=await c.openPrimary(alpha,'f1',request,'first-view');
+ await c.swap(alpha,'f1',request,'chat');
+ const saved=f.rec(),before=f.commands.length;
+ f.t.pid=20;f.t.foreground={name:'bash',pid:20,cwd:folder};f.t.status=null;
+ await expect(c.restore(alpha,'f1',request,{resume:false})).rejects.toThrow('not ready');
+ expect(f.commands.slice(before).some(q=>q[0]==='recover')).toBe(false);
+ const result=await c.restore(alpha,'f1',request);
+ expect(result.record.session).toBe(saved.session);expect(result.record.home).toBe(saved.home);
+ expect(result.record.launch.receipt).toEqual(saved.launch.receipt);
+ expect(result.record.sessionOwner).toMatchObject({pid:20,foreground:21});
+ expect(result.record.id).toBe('f1');expect(result.address).toBe('alpha/t1');
+ await c.reconcile(alpha,'f1',request);
+ expect(f.rec().tab).toBe('feature-tab');expect(f.rec().view).toBe('chat');
+ expect(f.spaces[1].tabs.find(t=>t.id===opened.tab)).toMatchObject({name:'Named Feature',named:true});
+ expect(f.commands.slice(before).filter(q=>q[0]==='recover')).toHaveLength(1);
+ expect(f.commands.slice(before).some(q=>['tab.select','pane.focus','terminal.keep','tab.new'].includes(q[0]))).toBe(false);
+ await c.rename(alpha,'f1','Recovered name');await c.reconcileName(alpha,'f1',request);
+ expect(f.spaces[1].tabs.find(t=>t.id===opened.tab).name).toBe('Recovered name');
+ await c.swap(alpha,'f1',request,'terminal');
+ await c.beside(alpha,'f1',request,'alpha/base');
+ await c.closePrimary(alpha,'f1',request);
+ expect(f.t.keep).toBe(true);expect(f.t.pid).toBe(20);expect(f.t.foreground.pid).toBe(21);
+ expect(f.requests.filter(r=>r.w.op==='fresh-start')).toHaveLength(0);
+ expect(f.commands.some(q=>q[0]==='hc'&&['run','send','keys'].includes(q[1]))).toBe(false);
+ console.log('Recovered session: same named tab and Feature ID, exact new foreground, isolated Beside and close, no fresh start or replay.');
+});
+
+test('offline and a replaced route retain stale rows; retry verifies original owner only',async()=>{
+ const f=fixture(),c=f.controller;
+ await c.verifiedOwner(alpha,'f1',request);
+ expect((await c.list(alpha)).status).toBe('ok');
+ f.link.state='offline';const stale=await c.list(alpha);
+ expect(stale.stale).toBe(true);expect(stale.features[0].session).toBe(session);
+ await expect(c.restore(alpha,'f1',request)).rejects.toThrow();
+ f.link.state='connected';f.link.id='foreign-core';
+ await expect(c.restore(alpha,'f1',request)).rejects.toThrow('owner changed');
+ expect((await c.list(alpha)).stale).toBe(true);
+ f.link.id=alpha.owner;
+ expect((await c.restore(alpha,'f1',request)).record.session).toBe(session);
+ expect((await c.list(alpha)).stale).toBe(false);
+ expect(f.commands.some(q=>q[0]==='recover')).toBe(false);
+});
+
+test('late catalog response with changed foreground or stale provider label never opens or focuses',async()=>{
+ for(const change of [f=>f.t.foreground.pid++,f=>{const r=JSON.parse(f.t.labels['herdr.resume']);r.session='different';f.t.labels['herdr.resume']=JSON.stringify(r);},f=>{const r=JSON.parse(f.t.labels['herdr.resume']);r.argv=['codex'];f.t.labels['herdr.resume']=JSON.stringify(r);},f=>f.link.id='replaced']){
+  const f=fixture(),c=f.controller,call=f.io.catalog.call.bind(f.io.catalog);
+  f.io.catalog.call=async(...args)=>{const r=await call(...args);if(args[1]==='session-sync')change(f);return r;};
+  await expect(c.openPrimary(alpha,'f1',request,'late')).rejects.toThrow();
+  expect(f.commands.some(q=>['tab.new','terminal.keep','tab.select','pane.focus'].includes(q[0]))).toBe(false);
+ }
+});
+
+test('abandoned reservation cancels only before dispatch, uncertain open never replays',async()=>{
+ const f=fixture(),c=f.controller;
+ await c.verifiedOwner(alpha,'f1',request);
+ await c.call(alpha,'view-reserve',{id:'f1',request,revision:0,token:'abandoned',claim:1});
+ const observed=await c.reconcile(alpha,'f1',request);
+ expect(observed.view).toBeNull();expect(f.rec().viewPending).toBeUndefined();
+ await c.call(alpha,'view-reserve',{id:'f1',request,revision:1,token:'dispatched',claim:1});
+ await c.call(alpha,'view-dispatch',{id:'f1',request,revision:1,token:'dispatched'});
+ expect((await c.reconcile(alpha,'f1',request)).uncertainView).toBe(true);
+ await expect(c.openPrimary(alpha,'f1',request,'no-replay')).rejects.toThrow('already opening');
+ expect(f.commands.some(q=>q[0]==='terminal.keep'||q[0]==='tab.new')).toBe(false);
+ // Late exact layout observation binds the original claim, without opening or focusing.
+ f.spaces[1].tabs.push({id:'alpha/feature-tab',name:'Retained',named:true});
+ f.panes.push({pane:'alpha/term',tab:'alpha/feature-tab',terminal:'alpha/t1'});
+ f.setObserved({pane:'term',tab:'feature-tab',view:'terminal'});
+ await c.reconcile(alpha,'f1',request);
+ expect(f.rec().viewPending).toBeUndefined();expect(f.rec().tab).toBe('feature-tab');
+ expect(f.commands.some(q=>['tab.select','pane.focus','terminal.keep'].includes(q[0]))).toBe(false);
+});
+
+test('explicit interrupted swap finishes the exact old/new views in the named tab; final tab cannot close',async()=>{
+ const f=fixture(),c=f.controller;
+ const original=await c.openPrimary(alpha,'f1',request,'initial');
+ f.panes.push({pane:'alpha/chat',tab:original.tab,mod:'chat'});
+ f.setObserved([{tab:'feature-tab',pane:'term',view:'terminal'},{tab:'feature-tab',pane:'chat',view:'chat'}]);
+ await expect(c.reconcile(alpha,'f1',request)).rejects.toThrow('replacement is interrupted');
+ const view=await c.swap(alpha,'f1',request,'chat',original);
+ expect(view).toMatchObject({pane:'alpha/chat',tab:original.tab});
+ expect(f.t.keep).toBe(true);expect(f.commands.filter(q=>q[0]==='pane.split')).toHaveLength(0);
+ f.spaces[1].tabs=f.spaces[1].tabs.filter(t=>t.id===original.tab);
+ f.panes.splice(f.panes.findIndex(p=>p.pane==='alpha/base'),1);
+ await expect(c.closePrimary(alpha,'f1',request,view)).rejects.toThrow('Keep another tab');
+ expect(f.panes.some(p=>p.pane==='alpha/chat')).toBe(true);
 });

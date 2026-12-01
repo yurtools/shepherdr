@@ -5,6 +5,7 @@ import { panes, terminals, spaces } from "./live.js";
 import { chatPane, chatLabel } from "./core/spaces.js";
 import { startRole } from './role-launch.js';
 import { readShepherdr, shepherdrFor } from './coordinator.js';
+import { nativeFeatureRef, queueNativeFeature, REMOTE_FEATURES_GATED } from "./native-feature-routing.js";
 import { projectFolder } from './project-folder.js';
 const KEY = "workspace.companions";
 export const companionRecords = () => shared(KEY) ?? {};
@@ -15,17 +16,22 @@ export function companionFor(pane) {
 }
 export function boundAgent(record, all = terminals()) {
   if (!record) return null;
+  if(record.featureKey){
+    const b=record.featureBinding;return all.find(k=>k.state==='live'&&k.address===record.terminal&&k.labels?.['herdr.feature.start']===b?.request&&k.labels?.['herdr.resume.remote']===b?.owner&&k.labels?.['herdr.feature']===b?.id&&k.labels?.['herdr.coordinator.space']===b?.space)??null;
+  }
   return all.find(k => k.state === "live" && (k.address === record.terminal ||
     (record.slot && k.labels?.["herdr.chat.slot"] === record.slot) ||
     (record.origin && k.labels?.["herdr.chat.origin"] === record.origin))) ?? null;
 }
 export function companionAgent(id, terminal) {
   const records = companionRecords(), record = records[id];
-  if (!record || record.terminal === terminal) return;
+  if (!record || record.featureKey || record.terminal === terminal) return;
   setShared(KEY, { ...records, [id]: { ...record, terminal } });
   if (record.mode === "terminal") run("terminal.show", { pane: record.pane, terminal });
 }
 export function closeCompanion(pane) {
+  const native=companionFor(pane);
+  if(native?.featureKey){queueNativeFeature({type:'companion-close',scope:native.scope,id:native.featureBinding.id,request:native.featureBinding.request,companion:native.id,pane,tab:native.tab,terminal:native.terminal});return;}
   const records = { ...companionRecords() };
   for (const [id, r] of Object.entries(records)) if (r.pane === pane) delete records[id];
   setShared(KEY, records);
@@ -52,6 +58,7 @@ async function directionFor(pane) {
   } catch { return "down"; }
 }
 export async function companionMode(record, mode) {
+  if(record?.featureKey){queueNativeFeature({type:'companion-swap',scope:record.scope,id:record.featureBinding.id,request:record.featureBinding.request,companion:record.id,pane:record.pane,tab:record.tab,terminal:record.terminal,mode});return;}
   if (!record || (record.changing && Date.now() - record.changing < 5000)) return;
   const agent = boundAgent(record), old = panes().find(p => p.pane === record.pane);
   if (!old || (mode === "terminal" && !agent)) return;
@@ -126,9 +133,11 @@ export async function openBeside(pane, choice) {
   const at = panes().find(p => p.pane === pane);
   if (!at) throw new Error("The destination pane has closed.");
   let terminal = choice.terminal ?? boundAgent({ slot: choice.slot })?.address;
+  const source=choice.pane??panes().find(p=>p.terminal===terminal||p.pane===chatPane(terminals().find(k=>k.address===terminal)))?.pane;
+  const native=nativeFeatureRef(source,terminal);
+  if(native){queueNativeFeature({...native,type:'beside',destination:pane});return;}
   if (terminals().some(k=>k.address===terminal&&k.labels?.['herdr.role']==='feature'&&
-      (terminal?.includes('/')||k.labels?.['herdr.feature.start'])))
-    throw new Error('Linked Feature Assistants are not enabled yet.');
+      (terminal?.includes('/')||k.labels?.['herdr.feature.start'])))throw new Error(REMOTE_FEATURES_GATED);
   // Selecting an agent already beside this pane focuses it instead of adding a duplicate.
   const visible = panes().find(p => p.tab === at.tab && ((terminal && p.terminal === terminal) ||
     (terminal && chatPane(terminals().find(k => k.address === terminal)) === p.pane) ||
@@ -142,6 +151,7 @@ export async function openBeside(pane, choice) {
     if (!space) throw new Error('The Assistant’s space is no longer open.');
     if(space.machine&&slot.feature)throw new Error('Linked Feature Assistants are not enabled yet.');
     const record = slot.feature && (shared('workspace.features') ?? []).find(r => r.id === slot.feature);
+    if(record?.creation)throw new Error(REMOTE_FEATURES_GATED);
     if (slot.feature && !record) throw new Error('The feature is no longer available.');
     const role = record ? 'feature' : 'coordinator';
     let kept; try { kept = JSON.parse(localStorage.getItem(`choice:${choice.slot}`) ?? 'null'); } catch {}

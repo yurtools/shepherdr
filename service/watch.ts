@@ -73,7 +73,7 @@ export class AgentWatch {
 
   // At its shell after a resume (its CLI no longer runs there), or ended with an error: looked at once.
   private lostCandidate(k: any) {
-    if (!k || k.address.includes("/") || this.tried.has(k.address)) return false;
+    if (!k || k.address.includes("/") || k.labels?.["herdr.role"] === "feature" || k.labels?.["herdr.feature.start"] || this.tried.has(k.address)) return false;
     const st = typeof k.status === "string" ? k.status : k.status?.state ?? null;
     return (k.state === "live" && !cliOf(k) && !st) || (k.state !== "live" && k.exit_code != null && k.exit_code !== 0);
   }
@@ -83,6 +83,7 @@ export class AgentWatch {
     this.tried.add(addr);
     let t: any = null;
     try { t = JSON.parse((await this.hc(["get", addr, "--json"])).stdout || "null"); } catch {}
+    if (t?.labels?.["herdr.role"] === "feature" || t?.labels?.["herdr.feature.start"]) return;
     const kind = cliOf({ agent: (t?.argv ?? []).map((a: string) => String(a).split("/").pop()).find((a: string) => /^(claude|codex)$/.test(a)) });
     const fresh = kind ? freshArgv(kind, t?.argv) : null;
     if (!fresh || !t) return;
@@ -94,7 +95,12 @@ export class AgentWatch {
     if (done()) return;
     await Bun.sleep(20_000);
     const now: any = this.hub.terminals.get(addr);
-    if (done() || (now?.state === "live" && cliOf(now))) return;
+    if (done() || now?.labels?.["herdr.role"] === "feature" || now?.labels?.["herdr.feature.start"] || (now?.state === "live" && cliOf(now))) return;
+    // The service snapshot may have lagged while the window was waiting.
+    // Re-read before the generic fallback; no Feature gets FRESH text.
+    let latest: any;
+    try { latest=JSON.parse((await this.hc(["get",addr,"--json"])).stdout); } catch { return; }
+    if(!latest||latest.error||latest.labels?.["herdr.role"]==="feature"||latest.labels?.["herdr.feature.start"]||latest.pid!==t.pid||latest.created_ms!==t.created_ms)return;
     this.note(addr, WORDS.sessionGone);
     try {
       const named = /^([a-z][a-z0-9]*)-(\d+)(?:-|$)/.exec(t.name ?? "");

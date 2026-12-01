@@ -11,7 +11,8 @@ settings synchronization is implied.
 The [machine-owned catalog](feature-catalog.md) remains authoritative. The
 new `core/feature-launch.js` controller and `herdr_task/feature_launch.py`
 owner operations share its scope, locked atomic JSON map, existing trusted
-link and version-1 envelope. `nativeFreshStart:1` describes the new contract;
+link and version-1 envelope. `nativeFreshStart:1` describes the fresh-start contract; stage 3a adds
+[`nativeSession:1`](feature-session.md);
 `remoteLaunch:false` deliberately stays false. The native
 `nativeRemoteFeatures()` factory is gated by `REMOTE_FEATURES_ENABLED=false`;
 fixtures can supply an isolated IO implementation. **Do not flip the gate
@@ -133,8 +134,9 @@ claim, known pre-invocation failure or negative initial receipt is
 `failed`; an incomplete observation is `starting`; a verified finished
 receipt is `stopped`; a retained shell, ambiguous/missing history after an
 uncertain run, inconsistent receipt, or a changed process is
-`retained-unknown`. `running` in this contract is only the exact initial
-process (not recovered ownership). Link/transport errors and unsupported
+`retained-unknown`. `running` in the stage-2 initial receipt contract is only the exact initial
+process (not recovered ownership); stage 3a adds the separate verified
+`sessionOwner` current-generation proof. Link/transport errors and unsupported
 capability are distinct. List cache retains the last successful rows with a
 stale flag; `ok: features:[]` is authoritative empty, not offline or unknown.
 
@@ -163,16 +165,14 @@ reconciliation of the same reservation. It does not authorize a replacement.
   use SHEP-89 `bindingOf`, `terminalStamp/expectedStamp`, `sameSession`,
   `remoteTerminal`, `remoteChatIo`, `reopenRemote` and owner
   `_remote-session`/`herdr.resume.remote`. The owner start writes the
-  remote marker; it does **not** persist the provider capture, resume a
-  different foreground, or run a new recovery engine. Extend catalog
-  session metadata with verified compare-and-update against the exact owner,
-  claim and original session/account; unverified legacy session patches
-  of native rows are intentionally refused. Integrate explicit/reconnect
-  reconciliation, view transition interruption and abandoned view claim
-  resolution; no expiry/replay or fresh session on lost history.
-- Wire the guarded native +/reply/open/rename/status and scoped Sidebar,
-  Chat, Terminal, Beside and session lifecycle to the verified runtime only
-  after task ownership, news and worker approval routing use the exact
+  remote marker; [stage 3a](feature-session.md) now adds a separate verified
+  provider capture and current-generation proof, explicit exact recovery and
+  observation-only reconnect reconciliation. It also splits the view claim
+  into reserved/dispatched phases; no expiry/replay or fresh session on lost
+  history. The initial launch receipt stays immutable and unverified legacy
+  session patches of native rows still refuse.
+- Stage 3a attaches the native entry points behind the disabled gate. Enable
+  them only after task ownership, news and worker approval routing use the exact
   machine/space/Feature identity. The shared local slot/role receipt is not
   the remote start authority. Recheck CLI hook trust, managed policy and
   native layout behavior on the accepted machines with permission; stage-2

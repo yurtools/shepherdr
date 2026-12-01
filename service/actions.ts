@@ -8,7 +8,7 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { sendBody, steerNow, messageBody, refusal, reactionLine, mentionedIn, taskTag } from "../core/send.js";
 import { kindOf } from "../core/chat-reader.js";
-import { remoteChatIo, remoteConnection, remoteTerminal, reopenRemote, expectedStamp, foregroundKind, sameSession, REMOTE_UNREADY } from "../core/remote-session.js";
+import { remoteChatIo, remoteConnection, remoteTerminal, reopenRemote, expectedStamp, foregroundKind, sameSession, remoteFailure, REMOTE_UNREADY } from "../core/remote-session.js";
 import { discardableTurn, FIND, LOG, records } from "../core/chat-log.js";
 import { WORDS } from "../core/chat-view.js";
 import { settle } from "../core/pending.js";
@@ -155,8 +155,12 @@ export async function findMachines(go: boolean) {
 
 // hc for core/send.js, its sends as the person's (Hub.send: no <hc from=…> tag on another machine)
 const asPerson = (hub: Hub) => (args: string[]) => args[0] === "send" ? hub.send(args[1], args[2]) : hc(args);
+// Stage 4 owns remote Feature web lifecycle. A native owner row is not a
+// generic web agent destination (even if serving from its owner machine).
+const nativeFeatureWeb = (t:any,a:string) => !!t?.labels?.['herdr.feature.start'] || a.includes('/') && t?.labels?.['herdr.role']==='feature';
 function chatIo(hub:Hub,a:string,t:any,reader?:any){
   const base={hc:asPerson(hub),send:(addr:string,text:string,condition:"idle"|"working")=>hub.send(addr,text,condition),sleep:(ms:number)=>Bun.sleep(ms),status:()=>hub.terminals.get(a)?.status?.state??null};
+  if(nativeFeatureWeb(t,a))return {...base,verify:async()=>{throw new Error(REMOTE_UNREADY);},hc:async()=>remoteFailure()};
   if(!a.includes('/'))return remoteChatIo(base,a,kindOf(t));
   // Use the same live service connection for the link/terminal check and send.
   // The rest of the service may reconnect; an in-flight message may not.
@@ -171,6 +175,7 @@ function chatIo(hub:Hub,a:string,t:any,reader?:any){
   };
   const expectedPid=reader?.pid,expectedPath=reader?.path,kind=reader?.kind??kindOf(t);
   const checkSession=async (current:any)=>{
+    if(nativeFeatureWeb(current,a))return false;
     if(expectedPid&&current.foreground?.pid!==expectedPid)return false;
     if(!expectedPath||!kind||!sessionOf(kind,expectedPath))return true;
     const found=await exec(hub,['sh','-c',FIND,'chat',kind,String(current.foreground.pid)],a.split('/')[0]);
@@ -408,6 +413,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     // the model menu: what it runs on and its choices (model-menu: the window's, mods/chat-models); a restart on
     // another model, effort, speed, permission mode or CLI
     const a = chat(b.chat), reader = compat.reader?.(a);
+    if(nativeFeatureWeb(hub.terminals.get(a),a))throw new Error(REMOTE_UNREADY);
     if (b.type === "restart-info") return compat.agents.info(a, reader);
     if (b.type === "model-menu") return { ok: true, menu: await (compat.agents as any).menu(a, reader) };
     if (!["claude", "codex"].includes(b.kind)) throw new Error("Pick Claude Code or Codex.");
@@ -533,6 +539,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     // Code or Codex (no kind: as it runs now; an Assistant again from its template)
     const a = compat.addrOf(b.chat), t: any = a ? hub.terminals.get(a) : null;
     if (!a || !t) throw new Error("Its agent isn't running.");
+    if(nativeFeatureWeb(t,a))throw new Error(REMOTE_UNREADY);
     const known = await knownAgents(hub, compat, a.includes("/") ? a.split("/")[0] : null);
     const base = (s: unknown) => String(s ?? "").split(/[\\/]/).pop();
     const now = known.find((x) => x.kind === t.labels?.["herdr.agent"]) ?? known.find((x) => base(x.run?.[0]) === base(t.foreground?.argv?.[0] ?? t.argv?.[0]));
@@ -672,7 +679,8 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   }
   if(b?.type==="remote-reopen"&&typeof b.chat==="string"){
     const a=chat(b.chat);if(!a.includes("/"))throw new Error(REMOTE_UNREADY);
-    await reopenRemote({hc,exec:(machine:string,args:string[])=>exec(hub,args,machine,35)},a);
+    const before=await remoteTerminal(hc,a);if(nativeFeatureWeb(before.t,a))throw new Error(REMOTE_UNREADY);
+    await reopenRemote({hc,exec:(machine:string,args:string[])=>exec(hub,args,machine,35)},a,before.stamp);
     return {ok:true};
   }
   if (b?.type === "send" && typeof b.chat === "string") {

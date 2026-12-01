@@ -1356,7 +1356,7 @@ export default class Chat extends View {
   // The agent's process and its log, again every few seconds: a /clear, a resume or a new
   // agent started in the same terminal writes another file.
   async locate(cx, readOnly = false) {
-    if (this.swapping || this.historyClosed) {
+    if (this.swapping || this.historyClosed || (readOnly&&this.remoteReopening)) {
       if (readOnly) throw new Error("Conversation is changing. Try again.");
       return false;
     }
@@ -2838,6 +2838,7 @@ export default class Chat extends View {
   // The Coordinator tab's chat empty again, ready to start the next Assistant.
   startFresh() {
     this.endedAssistant = false;
+    this.refreshRequest=null;this.refreshStatus=null;
     this.addr = null; this.path = null; this.reset(); this.phase = "fresh";
   }
 

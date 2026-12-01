@@ -46,6 +46,26 @@ test('a rejected folder watch cannot permanently stop native automatic transcrip
   } finally {rmSync(dir,{recursive:true,force:true});}
 });
 
+test('a synchronous watch open error and a quiet watcher both fall back to the log',async()=>{
+  for(const mode of ['throw','quiet']){
+    const dir=mkdtempSync(join(tmpdir(),'chat-watch-fallback-')),path=join(dir,'fixture.jsonl');
+    try{
+      writeFileSync(path,line('First recorded reply'));
+      let opened=0;
+      const {v,cx}=host(path,()=>{
+        opened++;
+        appendFileSync(path,line('Reply without a folder event'));
+        v.historical=true;
+        if(mode==='throw')throw Error('watch open unavailable');
+        return new Promise(()=>{});
+      });
+      await v.follow(cx);
+      expect(v.conv.items.map((i:any)=>i.text)).toEqual(['First recorded reply','Reply without a folder event']);
+      expect(opened).toBe(1);
+    }finally{rmSync(dir,{recursive:true,force:true});}
+  }
+});
+
 test('a cold page does not advance into a partial record larger than its scan window',()=>{
   const dir=mkdtempSync(join(tmpdir(),'chat-partial-')),path=join(dir,'fixture.jsonl');
   try{
@@ -62,6 +82,7 @@ test('a cold page does not advance into a partial record larger than its scan wi
 
 // Real FIND with a synthetic Claude session registry, and real LOG. No live
 // core, terminal, provider process, HOME change in the parent, or permission.
+const claudeUser=(text:string,uuid:string)=>JSON.stringify({isSidechain:false,uuid,type:'user',message:{role:'user',content:text}})+'\n';
 const claudeLine=(text:string,uuid:string)=>JSON.stringify({isSidechain:false,type:'assistant',uuid,message:{role:'assistant',content:[{type:'text',text}]}})+'\n';
 function manualFixture(dir:string) {
   const pid=process.pid, id='11112222-3333-4444-5555-666677778888';
@@ -85,7 +106,7 @@ function manualFixture(dir:string) {
     reset(){throw Error('same session must not reset');}});
   const spawned:Promise<void>[]=[];
   Object.assign(cx,{spawn(fn:Function){spawned.push(fn(cx));}});
-  return{v,cx,path,terminal,spawned,counts:()=>({lookups,finds}),fail:()=>{failFind=true},recover:()=>{failFind=false}};
+  return{v,cx,path,terminal,spawned,registry,project,counts:()=>({lookups,finds}),fail:()=>{failFind=true},recover:()=>{failFind=false}};
 }
 
 test('native Refresh queues behind an older sample, coalesces clicks, and merges the newly recorded reply once',async()=>{
@@ -101,7 +122,7 @@ test('native Refresh queues behind an older sample, coalesces clicks, and merges
       return sample;
     };
     const auto=v.readLatest(cx,false);
-    appendFileSync(path,claudeLine('Latest message after Terminal use','two'));
+    appendFileSync(path,claudeUser('Recorded Terminal prompt','prompt')+claudeLine('Latest message after Terminal use','two'));
     v.refreshChat(cx);v.refreshChat(cx);
     expect(v.refreshStatus).toBe('Refreshing…');
     expect(h.spawned).toHaveLength(1);
@@ -109,7 +130,7 @@ test('native Refresh queues behind an older sample, coalesces clicks, and merges
     release();await auto;await h.spawned[0];
     expect(h.counts()).toEqual({lookups:1,finds:1});
     expect(reads).toBe(2);
-    expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Already recorded','Latest message after Terminal use']);
+    expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Already recorded','Recorded Terminal prompt','Latest message after Terminal use']);
     expect(v.refreshStatus).toBe('Recorded messages checked');
     expect(v.pinned).toBe(false);expect(v.scrollTop).toBe(42);expect(v.draft).toBe(draft);expect(v.asks).toBe(asks);
     expect(old.items).toHaveLength(1);
@@ -148,12 +169,12 @@ test('same-path replacement is read as a new page, never as an appended suffix',
   const dir=mkdtempSync(join(tmpdir(),'chat-refresh-inode-')),path=join(dir,'fixture.jsonl');
   try{
     writeFileSync(path,line('Original recorded history'));
-    const reader=new ChatReader({sh:async(_s,args)=>log(args.slice(1))},'fixture').fixed(path,'codex');
+    const reader=new ChatReader({sh:async(_s:string,args:string[])=>log(args.slice(1))},'fixture').fixed(path,'codex');
     expect(await reader.pull()).toBe(true);const key=reader.historyKey;
     renameSync(path,path+'.previous');
     writeFileSync(path,line('Replacement first message')+line('Replacement second message'));
     expect(await reader.pull(true)).toBe(true);
-    expect(reader.conv.items.map(i=>i.text)).toEqual(['Replacement first message','Replacement second message']);
+    expect(reader.conv!.items.map(i=>i.text)).toEqual(['Replacement first message','Replacement second message']);
     expect(reader.historyKey).not.toBe(key);expect(reader.pinned).toBe(true);
     expect(await reader.pull(true)).toBe(false);
   }finally{rmSync(dir,{recursive:true,force:true});}
@@ -163,13 +184,31 @@ test('an idle partial tail is not consumed until its newline arrives',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'chat-refresh-tail-')),path=join(dir,'fixture.jsonl');
   try{
     writeFileSync(path,line('First'));
-    const reader=new ChatReader({sh:async(_s,args)=>log(args.slice(1))},'fixture').fixed(path,'codex');
+    const reader=new ChatReader({sh:async(_s:string,args:string[])=>log(args.slice(1))},'fixture').fixed(path,'codex');
     await reader.pull();const end=reader.end,conv=reader.conv;
     const next=line('Late complete reply — unicode');
     appendFileSync(path,next.slice(0,-1));
     expect(await reader.pull()).toBe(false);expect(reader.end).toBe(end);expect(reader.conv).toBe(conv);
     appendFileSync(path,'\n');
     expect(await reader.pull()).toBe(true);expect(await reader.pull()).toBe(false);
-    expect(reader.conv.items.map(i=>i.text)).toEqual(['First','Late complete reply — unicode']);
+    expect(reader.conv!.items.map(i=>i.text)).toEqual(['First','Late complete reply — unicode']);
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+test('native Refresh re-resolves a provider-created session path without restarting the process',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'chat-refresh-new-session-'));
+  try{
+    const h=manualFixture(dir),{v,cx,registry,project}=h;
+    await v.pull(cx);const old=v.conv,epoch=v.readEpoch;
+    const id='99992222-3333-4444-5555-666677778888',next=join(project,id+'.jsonl');
+    writeFileSync(next,claudeLine('The new recorded conversation','new'));
+    writeFileSync(join(registry,process.pid+'.json'),JSON.stringify({sessionId:id}));
+    v.reset=()=>{v.readEpoch++;v.start=null;v.end=0;v.records=[];v.conv=null;v.logIdentity=null;};
+    v.refreshChat(cx);await h.spawned.at(-1);
+    expect(v.path).toBe(next);expect(v.readEpoch).toBe(epoch+1);
+    expect(v.conv.items.map((i:any)=>i.text)).toEqual(['The new recorded conversation']);
+    expect(old.items.map((i:any)=>i.text)).toEqual(['Already recorded']);
+    expect(v.refreshStatus).toBe('Recorded messages checked');
+    expect(h.counts()).toEqual({lookups:1,finds:1});
   }finally{rmSync(dir,{recursive:true,force:true});}
 });

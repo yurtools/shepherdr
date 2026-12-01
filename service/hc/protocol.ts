@@ -42,6 +42,24 @@ export interface CoreHello {
   features: string[]
 }
 
+/** Reboot-control discovery is independent of the ordinary terminal API.
+ * Version 1 deliberately has no supported action: neither a terminal address,
+ * status condition nor advertised method name is an exact-instance fence. */
+export interface RebootCapability {
+  version: 1
+  available: false
+  code: 'core-schema-unverified' | 'no-verified-exact-instance-contract'
+  reason: string
+}
+
+export function rebootCapability(hello: CoreHello, schema: { info: { version: string }; methods: { name: string }[] }): RebootCapability {
+  if (hello.generation !== CORE_GENERATION || !coreVersionAccepted(hello.version) || hello.version !== schema.info.version ||
+      !['terminal.list', 'terminal.get', 'server.status'].every(name => hello.methods.includes(name) && schema.methods.some(m => m.name === name))) {
+    return { version: 1, available: false, code: 'core-schema-unverified', reason: 'The owner core and its API schema could not be verified.' }
+  }
+  return { version: 1, available: false, code: 'no-verified-exact-instance-contract', reason: 'No verified core contract for exact-instance delivery, stop, exit evidence and no collateral.' }
+}
+
 /** CORE_MINIMUM or newer, part by part: 0.1.100 is newer than 0.1.14. Anything that is no version is refused. */
 export function coreVersionAccepted(version: unknown) {
   const parts = (text: string) => text.match(/^(\d+)\.(\d+)\.(\d+)(?:[-+]\S*)?$/)?.slice(1).map(Number)

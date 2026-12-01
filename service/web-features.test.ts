@@ -185,7 +185,7 @@ test('gated native Feature tabs cannot reappear as generic web tabs when parked 
  (c as any).terminalsOf=(addr:string)=>f.terms.get(addr);
  f.terms.set('t1',{...f.alphaTerm,address:'t1'});
  f.terms.set('t0',{address:'t0',state:'live',labels:{'herdr.role':'feature','herdr.feature':'legacy-local'}});
- const spaces=[...spacesFromDoc(root,'alpha'),...spacesFromDoc(root,null)];
+ const spaces=[...spacesFromDoc(root,'alpha' as any),...spacesFromDoc(root,null)];
  const snap=c.snapshot({host:'local',user:'Person',spaces,machines:[{name:'alpha',state:'connected',coreId:a.owner,here:false},{name:'local',state:'connected',here:true}],sections:[],rows:[]});
  expect(c.nativeFeatureTab('alpha/parked')).toBe(true);
  expect(c.nativeFeatureTab('parked')).toBe(true);

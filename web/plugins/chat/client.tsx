@@ -1931,7 +1931,20 @@ const gates = new Map<string, Promise<void>>()
  *  once the server says the agent has it; else it fails, its words and files kept for Retry (SHEP-93) */
 // Existing remote chats advertise their route. An empty remote Assistant has
 // a machine-qualified place key even before its first Chat snapshot arrives.
-const isRemoteChat = (key:string) => getState().chats[key]?.remote || (key.startsWith('p:')&&key.slice(2).includes(':')) || (key.startsWith('t:')&&key.includes('/')) || (key.endsWith('/worker')&&key.includes(':')&&!key.startsWith('log:'));
+const isRemoteChat = (key:string) => {
+  const state=getState(),chat=state.chats[key];
+  if(chat?.remote)return true;
+  if(key.startsWith('p:'))return key.slice(2).includes(':');
+  if(key.startsWith('t:'))return key.includes('/');
+  if(key.endsWith('/worker')){
+    const task=state.snap?.tasks.find(t=>t.id===taskChatId(key));
+    if(task)return !!task.reviewMachine;
+    // A local colliding task id starts with its encoded absolute folder, not
+    // a machine name. New outboxes also retain the explicit remote flag.
+    return key.includes(':')&&!key.startsWith('%2F')&&!key.startsWith('log:');
+  }
+  return false;
+};
 async function deliver(cid: string) {
   if (delivering.has(cid)) return
   const first = getState().outbox.find((x) => x.cid === cid)

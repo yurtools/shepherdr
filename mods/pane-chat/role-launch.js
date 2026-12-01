@@ -123,7 +123,7 @@ export async function startRole(spec) {
       setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, skipped:true, hadPreviousStart:true, at:Date.now() } });
       return null;
     }
-    setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, address, ...(core?{core}:{}), ...(started && firstSent!==false && !spec.featureRecord?.session ? { task: spec.task } : {}), at: Date.now() } });
+    setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, address, ...(core?{core}:{}), ...(started && (!spec.space?.machine || firstSent!==false) && !spec.featureRecord?.session ? { task: spec.task } : {}), at: Date.now() } });
     return address;
   } catch (error) {
     setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, pending: !!error.uncertain, ...(spec.featureRecord&&(hadPreviousStart||error.hadPreviousStart)?{hadPreviousStart:true}:{}), error: String(error.message ?? error), at: Date.now() } });

@@ -180,3 +180,6 @@ label; changing its view cannot follow an unrelated same-slot agent.
   provider login, prompt delivery, actual native pixels, native host action
   atomicity, real reboot, linked fleet deployment, or worker/task/news policy.
   No such live action was attempted in stage 3a.
+
+See [Stage 4 web lifecycle and final enabling gates](feature-web.md) for the
+callable service-only web view and its remaining acceptance boundary.

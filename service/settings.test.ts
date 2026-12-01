@@ -244,3 +244,36 @@ test("Feedback offers and its repo", () => {
   s.set("agents.feedback_repo", "", "all");
   expect(JSON.parse(readFileSync(file, "utf8")).everywhere?.agents).toBeUndefined();
 });
+
+test('Feature inherits the Assistant account until explicitly primary; selected role profile IDs survive save and only its machine body changes',async()=>{
+ const {pushBody}=await import('./settings.ts');
+ const s=new Settings();s.start();
+ const alpha={id:'alpha/sp5',name:'alpha',machine:'alpha',folder:'/same'}, beta={id:'beta/sp5',name:'beta',machine:'beta',folder:'/same'};
+ s.set('role.coordinator',JSON.stringify({agent:'codex',model:'gpt-5',profile:'alpha-account'}),alpha.id,alpha);
+ s.set('role.coordinator',JSON.stringify({agent:'claude',model:'sonnet'}),beta.id,beta);
+ expect(s.role(alpha.id,'feature').profile).toBe('alpha-account');
+ const before=JSON.parse(readFileSync(file,'utf8'));
+ s.set('role.feature',JSON.stringify({agent:'codex',model:'gpt-5',profile:'other-alpha'}),alpha.id,alpha);
+ expect(s.role(alpha.id,'feature').profile).toBe('other-alpha');
+ expect(pushBody(JSON.parse(readFileSync(file,'utf8')),'beta')).toBe(pushBody(before,'beta'));
+ s.set('role.feature',JSON.stringify({agent:'codex',model:'gpt-5',profile:null}),alpha.id,alpha);
+ expect(s.role(alpha.id,'feature')).not.toHaveProperty('profile');
+ expect(s.role(beta.id,'feature').agent).toBe('claude');
+ s.set('role.feature',null,alpha.id,alpha);
+ expect(s.role(alpha.id,'feature').profile).toBe('alpha-account');
+});
+
+test('deferred linked role push refuses a replacement core before touching its settings',async()=>{
+ const {ROLE_PUSH,PUSH}=await import('./settings.ts');
+ const root=mkdtempSync(join(tmpdir(),'role-push-')), target=join(root,'settings.json'), fake=join(root,'hc');
+ writeFileSync(fake,'#!/bin/sh\nprintf \'%s\\n\' \'{"core":{"id":"new-core"}}\'\n',{mode:0o755});
+ const before='{"pushed_from":"herdr-app","everywhere":{}}', after='{"pushed_from":"herdr-app","everywhere":{"feature":{"agent":"codex"}}}';
+ writeFileSync(target,before);
+ // Real checked push body, with the existing path resolver supplied its
+ // scratch destination and a fake owner-core command, never a live core.
+ const guard=ROLE_PUSH.slice(0,ROLE_PUSH.length-PUSH.length).replace('hc server status --json',`"${fake}" server status --json`);
+ const script=guard+PUSH.slice(PUSH.indexOf('f="$SHEP_SETTINGS";'));
+ const run=(owner:string)=>Bun.spawnSync(['sh','-c',script,'role-push',after,owner],{env:{...process.env,SHEP_SETTINGS:target}});
+ expect(run('old-core').exitCode).not.toBe(0);expect(readFileSync(target,'utf8')).toBe(before);
+ expect(run('new-core').exitCode).toBe(0);expect(readFileSync(target,'utf8').trim()).toBe(after);
+});

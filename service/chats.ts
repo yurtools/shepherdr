@@ -175,7 +175,7 @@ export class Chats {
         : remote ? (this.hub.connected?await this.hub.call('terminal.get',{terminal:addr}).catch(()=>null):null) : await withForeground(addr, this.hub.terminals.get(addr));
       if(force&&!f.reader.pinned&&(!t||t.address!==addr))throw new Error("Cannot verify the current agent. Try again.");
       let changed = await f.reader.locate(t,force);
-      if(!force&&remote&&f.reader.path&&foregroundKind(t)&&f.pages.size){
+      if(!force&&remote&&!t?.labels?.["herdr.feature.start"]&&!t?.labels?.["herdr.feature.binding"]&&t?.labels?.["herdr.role"]!=="feature"&&f.reader.path&&foregroundKind(t)&&f.pages.size){
         const signature=`${t.foreground.pid}|${f.reader.path}`;
         if(f.recoverySaved!==signature&&Date.now()-(f.recoveryAttempt??0)>15000){
           f.recoveryAttempt=Date.now();

@@ -1,3 +1,4 @@
+import { featureChat } from "@shared/feature-route.ts"
 import { sameRefs } from '@client/chat-state.ts'
 import { artifactChatMachine } from "@client/artifact-route.ts"
 // Chat: every agent, coordinator or reviewer, gets the same chat. Replies render markdown; question cards answer
@@ -1935,6 +1936,7 @@ const isRemoteChat = (key:string) => {
   const state=getState(),chat=state.chats[key];
   if(chat?.remote)return true;
   if(key.startsWith('p:'))return key.slice(2).includes(':');
+  if(featureChat(key))return true;
   if(key.startsWith('t:'))return key.includes('/');
   if(key.endsWith('/worker')){
     const task=state.snap?.tasks.find(t=>t.id===taskChatId(key));
@@ -2157,7 +2159,7 @@ function Composer({ chatKey, placeholder, cli, suggest = null }: { chatKey: stri
       setText('')
       const place = getState().snap?.places.find((p) => p.chat === chatKey)
       // as the window's: /model never reaches the CLI; it opens the model menu, that model chosen
-      if (getState().chats[chatKey]?.agent?.words) openModelMenu(chatKey, model)
+      if (!featureChat(chatKey)&&getState().chats[chatKey]?.agent?.words) openModelMenu(chatKey, model)
       else openRestart(chatKey, place?.name ?? taskChatId(chatKey) ?? chatKey, true, model)
       return
     }
@@ -2931,6 +2933,7 @@ function StickToBottom({ chatKey, children }: { chatKey: string; children: React
     }
     el.addEventListener('chat-jump', glide)
     return () => {
+      if(featureChat(chatKey))keepScroll()
       ro.disconnect()
       removeEventListener('app-resized', keep)
       removeEventListener('shepherdr:reloading', keepScroll)
@@ -2971,6 +2974,7 @@ function StickToBottom({ chatKey, children }: { chatKey: string; children: React
           if (left < AWAY) pinned.current ||= performance.now() > jumping.current
           else if (el.scrollTop < lastTop.current) pinned.current = false
           lastTop.current = el.scrollTop
+          if(featureChat(chatKey))scrollKeep(chatKey,pinned.current?0:Math.max(0,left))
           setAway(!pinned.current)
         }}
         onTouchStart={(e) => {
@@ -3039,7 +3043,7 @@ function placeholderOf(chatKey: string, chat: Chat | undefined, fallback: string
   if (chatKey.startsWith('p:')) return 'Message the Assistant'
   const task = taskChatId(chatKey)
   if (task) return `Message ${task}`
-  return chatKey.startsWith('t:') ? `Message ${({ claude: 'Claude Code', codex: 'Codex' } as Record<string, string>)[chat?.cli ?? ''] ?? 'the agent'}` : fallback
+  return featureChat(chatKey)?'Message the Feature Assistant':chatKey.startsWith('t:') ? `Message ${({ claude: 'Claude Code', codex: 'Codex' } as Record<string, string>)[chat?.cli ?? ''] ?? 'the agent'}` : fallback
 }
 
 /** a task whose agent has ended: the window's line and its Resume, in place of the message box */
@@ -3092,6 +3096,7 @@ function ChatView({ chatKey, placeholder, unreachable }: { chatKey: string; plac
   const from = useStore((s) => chatName(s.snap!, chatKey))
   const chat = useChat(chatKey)
   const snap = useSnap()
+  const boundWorker=chatKey.endsWith('/worker')&&!!snap?.tasks.find(t=>t.id===chatKey.slice(0,-7))?.featureOwner
   const override = useUI((u) => registry.chatBody.find((b) => b.when(u, chatKey)))
   const find = useUI(u => u.find?.chat === chatKey ? u.find : null)
   const validFind = find && (!find.historyKey || !chat?.historyKey || find.historyKey === chat.historyKey) ? find : null
@@ -3117,7 +3122,7 @@ function ChatView({ chatKey, placeholder, unreachable }: { chatKey: string; plac
         ) : null}
         <Messages chat={chat ?? { key: chatKey, cli: 'Claude Code', messages: [] }} from={from} />
       </StickToBottom>
-      {chat?.finished && taskChatId(chatKey) ? <Ended chatKey={chatKey} /> : <Composer chatKey={chatKey} placeholder={placeholderOf(chatKey, chat, placeholder)} cli={chat?.cli ?? 'Claude Code'} suggest={suggestionOf(chat, suggestionsOn(snap?.settings))} />}
+      {boundWorker?<div role="status" className="px-4 py-3 text-center text-xs text-fg2">Worker decisions and input are available only in its verified Terminal.</div>:chat?.finished && taskChatId(chatKey) ? <Ended chatKey={chatKey} /> : <Composer chatKey={chatKey} placeholder={placeholderOf(chatKey, chat, placeholder)} cli={chat?.cli ?? 'Claude Code'} suggest={suggestionOf(chat, suggestionsOn(snap?.settings))} />}
       </FindActive.Provider>
       </FindQuery.Provider>
     </DropFiles>

@@ -1,3 +1,4 @@
+import { parseFeatureRoute } from "@shared/feature-route.ts"
 // The app's own Back. Every screen it opens is a step in the browser's history: a place, a task, and the layers over
 // them (the places drawer, settings, search, a task's sheet, an artifact, a picture, Add a
 // project, a place's archived tasks). So iOS's swipe back, Android's back and the browser's Back go one step back inside the app (task, then
@@ -6,7 +7,7 @@
 import type { UI } from './kernel.ts'
 
 /** what of the screen is a step in the history */
-export type Screen = Pick<UI, 'place' | 'task' | 'tab' | 'sheet' | 'viewer' | 'settings' | 'search' | 'drawer' | 'photo' | 'adding' | 'archived'>
+export type Screen = Pick<UI, 'place' | 'task' | 'tab' | 'sheet' | 'viewer' | 'settings' | 'search' | 'drawer' | 'photo' | 'adding' | 'archived'> & Partial<Pick<UI,'term'|'tabView'>>
 
 /** the layers over a place or task, each its own step */
 const LAYERS = ['drawer', 'settings', 'search', 'sheet', 'viewer', 'photo', 'adding', 'archived'] as const
@@ -21,7 +22,7 @@ export interface Entry {
 
 export function screenOf(ui: Screen): Screen {
   const { place, task, tab, sheet, viewer, settings, search, drawer, photo, adding, archived } = ui
-  return { place, task, tab, sheet, viewer, settings, search, drawer, photo, adding, archived }
+  return { place, task, tab, sheet, viewer, settings, search, drawer, photo, adding, archived, ...(parseFeatureRoute(ui.term)?{term:ui.term,tabView:{[ui.term!]:ui.tabView?.[ui.term!]??'chat'}}:{}) }
 }
 
 /** settings: shut, a phone's list of sections, or a section */
@@ -72,6 +73,7 @@ export function urlOf(s: Screen, phone: boolean, path = location.pathname, slug:
   const q = new URLSearchParams()
   q.set('place', slug(s.place))
   if (s.task) q.set('task', s.task)
+  if(parseFeatureRoute(s.term)){q.set('feature',s.term!);if(s.tabView?.[s.term!]==='terminal')q.set('featureView','terminal')}
   if (phone && !s.task && s.tab !== 'chat') q.set('tab', s.tab)
   if (s.task && s.sheet) q.set('item', s.sheet)
   if (s.viewer) {
@@ -89,7 +91,9 @@ export const itemOfUrl = (id: string | null) => (id === 'files' || id === 'diff'
 /** a screen from an address the app didn't write (an old bookmark, a link): what it names, nothing else open */
 export function screenOfUrl(search: string, desktop: boolean, tabOf: (t: string | null) => UI['tab']): Partial<UI> {
   const q = new URLSearchParams(search)
+  const feature=q.get('feature');
   return {
+    ...(parseFeatureRoute(feature)?{term:feature,tabView:{[feature!]:q.get('featureView')==='terminal'?'terminal':'chat'}}:{}),
     place: q.get('place') ?? 'all',
     task: q.get('task'),
     tab: tabOf(q.get('tab')),

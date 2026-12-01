@@ -228,7 +228,7 @@ class FeatureCatalog(unittest.TestCase):
     def test_capability_is_explicit_and_does_not_launch_or_install(self):
         r = self.call("alpha", "capabilities")
         self.assertEqual(r["capabilities"], {"catalog": 1, "featureTemplatePresent": False,
-                                              "approvalHelperPresent": False, "remoteLaunch": False, "nativeFreshStart": 1, "nativeSession": 1, "nativeTasks": 1})
+                                              "approvalHelperPresent": False, "remoteLaunch": False, "nativeFreshStart": 1, "nativeSession": 1, "nativeTasks": 1, "webIntent": 1})
         self.assertFalse(self.app("alpha").exists())
         # Even with a template the helper cannot authorize launch yet.
         p = self.homes["alpha"] / ".config/herdr-core/templates/feature.md"

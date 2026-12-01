@@ -1,3 +1,4 @@
+import { agentTabChat, featureChat } from "@shared/feature-route.ts"
 // Terminal: an agent's live herdr terminal. A task's is an item of its side panel (a tab beside its chat on a desktop,
 // a sheet from the task header's ⋯ on a phone); a coordinator's flips its chat, from the Terminal row of its top-right
 // menu. Ctrl+` opens either on a desktop. Every key goes in, Esc too: in a coordinator's while it shows, in a task's
@@ -223,6 +224,11 @@ function Screen({ screen, stream, className, ...p }: { screen: TermScreen | unde
 }
 
 function TerminalView({ chatKey, panel }: { chatKey: string; panel?: boolean }) {
+  const route=useStore(s=>s.snap?.places.flatMap(p=>p.tabs??[]).find(t=>t.term===chatKey)?.feature);
+  if(featureChat(chatKey)&&route?.state!=='running')return <div role="status" className="flex flex-1 flex-col items-center justify-center gap-2 px-5 text-center text-sm text-fg2"><strong>Feature terminal unavailable</strong><span>{route?.error??'The owner’s current conversation is not verified.'}</span><button type="button" className="rounded-row bg-bubble px-3 py-2" onClick={()=>setUI(u=>({tabView:{...u.tabView,[chatKey]:'chat'}}))}>Open Chat</button></div>;
+  return <TerminalContent chatKey={chatKey} panel={panel}/>;
+}
+function TerminalContent({ chatKey, panel }: { chatKey: string; panel?: boolean }) {
   const ui = useUI()
   const screen = useStore((s) => s.terms[chatKey])
   const streaming = useStore((s) => s.snap?.terminalTransport === 'core')
@@ -304,9 +310,9 @@ function PlaceTerm({ place }: { place: Place }) {
   const ui = useUI()
   const tabsShown = useStore((s) => s.snap?.look?.tabs !== false)
   if (ui.device !== 'phone') return null
-  const other = !!ui.term?.startsWith('t:') && (place.tabs ?? []).some((t) => t.term === ui.term)
+  const other = !!agentTabChat(ui.term) && (place.tabs ?? []).some((t) => t.term === ui.term)
   const on = ui.term === place.chat
-  const go = (term: string | null) => setUI({ term, arts: null, menu: false, plus: null, pick: null })
+  const go = (term: string | null) => setUI(u=>({ term, ...(term&&featureChat(term)&&!u.tabView?.[term]?{tabView:{...u.tabView,[term]:"chat" as const}}:{}), arts: null, menu: false, plus: null, pick: null }))
   const tabs = [{ term: null as string | null, name: place.assistantTab?.name ?? 'Assistant', cli: place.assistantTab?.cli }, ...(place.tabs ?? [])]
   return (
     <>
@@ -344,7 +350,7 @@ function PlaceTerm({ place }: { place: Place }) {
 function ChatOrTerminal({ place }: { place: Place }) {
   const device = useUI((u) => u.device)
   const term = useUI((u) => u.term === place.chat)
-  const shown = useUI((u) => (u.term?.startsWith('t:') ? u.term : null))
+  const shown = useUI((u) => (agentTabChat(u.term) ? u.term : null))
   const view = useUI((u) => (shown ? u.tabView?.[shown] : undefined))
   if (device === 'phone') return null
   if (shown) {
@@ -383,7 +389,7 @@ export default definePlugin({
     reg.taskPanel.push({ id: 'terminal', order: 10, label: 'Terminal', Icon: TermIcon, View: ({ chatKey }) => <TerminalView chatKey={chatKey} panel /> })
     reg.chatBody.push({ when: termInPlace, View: TerminalView })
     // Shepherdr 3: one of the space's other tabs, in place of its chat (t:<terminal>)
-    reg.chatBody.push({ when: (ui) => !!ui.term?.startsWith('t:') && ui.tabView?.[ui.term] !== 'chat', View: ({ chatKey: _ }: { chatKey: string }) => <TerminalView chatKey={useUI((u) => u.term!)} /> })
+    reg.chatBody.push({ when: (ui) => !!agentTabChat(ui.term) && ui.tabView?.[ui.term] !== 'chat', View: ({ chatKey: _ }: { chatKey: string }) => <TerminalView chatKey={useUI((u) => u.term!)} /> })
     reg.keys.push({
       order: 0,
       handle: ({ e, ui, snap }) => {

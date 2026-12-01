@@ -1,3 +1,6 @@
+import { readRoleCatalog } from "./role-catalog.ts";
+import { webFeatures, requireWebFeatures } from "./web-features.ts";
+import { featureChat } from "../web/shared/feature-route.ts";
 // The Shepherdr service: one per machine, always on (user systemd / launchd). It does Shepherdr's background work
 // and serves the web app with its live updates, on 127.0.0.1 only; the tailnet reaches it through
 // tailscale serve --set-path /shepherdr (never funnel).
@@ -43,7 +46,7 @@ import { hearing, type HearIO, type Hearing } from "./voice-hear.ts";
 import { voiceTool, type VoiceIO, type Where } from "./voice-tools.ts";
 import { Artifacts } from "./artifacts.ts";
 import { TaskLogs } from "./task-logs.ts";
-import { Settings, onWritten, PUSH, pushBody } from "./settings.ts";
+import { Settings, onWritten, PUSH, ROLE_PUSH, pushBody } from "./settings.ts";
 import { Secrets, SecretsHome } from "./secrets.ts";
 import { Agents } from "./agents.ts";
 import { Machines } from "./machines.ts";
@@ -130,6 +133,8 @@ const ownLink = () => (me ? webLink(me.dns, hp) : null);
 const live = new Live(hub, store, () => me, VERSION, ownLink);
 const compat = new Compat();
 const model = new Model(hub, live);
+compat.features = webFeatures(hub,compat,()=>model.rebuild(),()=>!offList().includes("machines"));
+if(compat.features) setInterval(()=>compat.features?.refreshAll(),8000);
 live.chats = new Chats(hub);
 live.compat = compat;
 compat.reader = (a) => live.chats?.reader(a) ?? null;
@@ -269,7 +274,11 @@ setTimeout(() => void readDefaults(), 3000);
 setInterval(() => void readDefaults(), 10 * 60_000);
 // a change made on the web goes to the other machines' herdr-task as the window's does (one push at a time)
 let pushing: Promise<unknown> = Promise.resolve();
-onWritten((file) => { pushing = pushing.then(() => Promise.all(model.machineNames().map((m) => exec(hub, ["sh", "-c", PUSH, "sh", pushBody(file, m)], m).catch(() => null)))); });
+onWritten((file,previous,roleTarget) => {
+  pushing = pushing.then(() => Promise.all(model.machineNames()
+    .filter(m=>(!roleTarget||roleTarget.machine===m)&&(!previous||pushBody(previous,m)!==pushBody(file,m)))
+    .map(m=>exec(hub, ["sh","-c",roleTarget?ROLE_PUSH:PUSH,"sh",pushBody(file,m),...(roleTarget?[roleTarget.owner]:[])],m).catch(()=>null))));
+});
 settings.on(() => { model.rebuild(); void tailnet(); });
 settings.start();
 const artifacts = new Artifacts();
@@ -325,7 +334,7 @@ const snapshotOf = (b: Parameters<NonNullable<typeof model.onBuild>>[0]) => live
     windowSection((k) => model.value(k))], off: offList(), offPlugins: offPlugins(),
   // every machine the window's sidebar lists: one not connected reads "Offline" (or "Connecting…") under its header
   // in the order the person dragged them into (SHEP-153): this computer first until then
-  machines: (SPm.byMachineOrder as any)([{ name: me?.host ?? "this machine", here: true, state: "connected", coreId: host.me?.id }, ...b.known.map((m) => ({ name: m.name, here: false, state: m.state, coreId: host.machines.get(m.name)?.id ?? undefined }))],
+  machines: (SPm.byMachineOrder as any)([{ name: me?.host ?? "this machine", here: true, state: "connected", coreId: host.me?.id }, ...b.known.map((m) => ({ name: m.name, here: false, state: m.state, coreId: m.coreId ?? host.machines.get(m.name)?.id ?? undefined }))],
     (SPm.machineOrderOf as any)(model.value("spaces-chat")), (m: { name: string; here: boolean }) => (m.here ? null : m.name)),
 })));
 // Live reconciles watched chat dependencies after Compat takes the snapshot.
@@ -613,6 +622,16 @@ async function doAction(body: any): Promise<Response> {
       const sp = level !== "all" && !level.startsWith("m:") ? model.spaceById(level) : null;
       const folder = sp ? (await exec(hub, ["git", "-C", sp.folder || "~", "rev-parse", "--show-toplevel"], sp.machine ?? null).catch(() => null))?.stdout.trim() || sp.folder : null;
       let value = typeof body.value === "string" ? body.value : null;
+      let roleTarget: import('./settings.ts').RoleTarget|undefined;
+      if(body.key.startsWith('role.')&&sp?.machine){
+        if(offList().includes('machines'))throw new Error('Other machines is disabled.');
+        const catalog=await readRoleCatalog(hub,compat,level,body.owner);
+        if(catalog.readOnly)throw new Error('This owner keeps its own role settings. Change them on that machine.');
+        const pick=value===null?null:JSON.parse(value);
+        if(pick&&(!catalog.menus[pick.agent]||(pick.profile&&!catalog.profiles.some((p:any)=>p.id===pick.profile))))throw new Error('The chosen agent or account is unavailable on this machine.');
+        if(!catalog.owner)throw new Error('The owner core is not verified.');
+        roleTarget={machine:sp.machine,owner:catalog.owner};
+      }
       // Autopilot's schedule: herdr-task knows its words first (Custom…), as the window's
       if (body.key === "autopilot.every" && value !== null) value = await checkEvery(value);
       // Home Assistant's Make home space (and turning it on), as the window's: herdr-task's home round makes one
@@ -626,7 +645,7 @@ async function doAction(body: any): Promise<Response> {
           exec(hub, ["git", "-C", folder || sp.folder || "~", "show-ref", "--verify", "--quiet", ref], sp.machine ?? null).catch(() => null)))).some((r) => r?.code === 0);
         if (!there) return json({ ok: false, error: SC.BASE.missing(want) });
       }
-      settings.set(body.key, value, level, sp ? { id: sp.id, name: sp.name, machine: sp.machine ?? null, folder } : null);
+      settings.set(body.key, value, level, sp ? { id: sp.id, name: sp.name, machine: sp.machine ?? null, folder } : null,roleTarget);
       if (body.key.startsWith("autopilot.")) { await model.readAutopilot(); model.rebuild(); }
       return json({ ok: true });
     } catch (err) { return json({ ok: false, error: (err as Error).message }); }
@@ -655,7 +674,7 @@ async function doAction(body: any): Promise<Response> {
   if (body?.type === "role-info") {
     // Settings › Agents' model menu (the window's, settings mode): every installed CLI's models, levels, Fast and
     // permission modes, and the person's pinned and recent models
-    try { if (!settings.choices) await readDefaults(); return json({ ok: true, menus: settings.choices?.menus ?? {}, permDefault: settings.choices?.permDefault ?? {}, picks: (compat.agents as any).picks(), clis: await compat.agents!.choices(null) }); }
+    try { if(typeof body.level==='string')return json({ok:true,...await readRoleCatalog(hub,compat,body.level,body.owner)}); if (!settings.choices) await readDefaults(); return json({ ok: true, menus: settings.choices?.menus ?? {}, permDefault: settings.choices?.permDefault ?? {}, picks: (compat.agents as any).picks(), clis: await compat.agents!.choices(null) }); }
     catch (err) { return json({ ok: false, error: (err as Error).message }); }
   }
   try {
@@ -702,15 +721,32 @@ const server = Bun.serve<{ who: string }>({
     }
     if (path === "/api/terminal") {
       // a live terminal (2.1's terminal plugin): only a running one a chat names
-      const term = compat.addrOf(url.searchParams.get("chat") ?? "");
+      const key=url.searchParams.get("chat") ?? "";
+      let term = compat.addrOf(key), guard: (()=>Promise<boolean>)|undefined;
+      if(featureChat(key)) {
+        try {
+          const f=requireWebFeatures(compat.features), live=await f.verify(key), epoch=hub.connectionEpoch;
+          term=live.address;
+          guard=async()=>{try{const current=await f.verify(key);return hub.connectionEpoch===epoch&&current.address===term&&JSON.stringify(current.stamp)===JSON.stringify(live.stamp);}catch{return false;}};
+        }catch(err){return new Response((err as Error).message,{status:409});}
+      }
+      else if((key.endsWith('/worker')&&compat.taskOf(key.slice(0,-7))?.featureOwner)||typeof term==='string' && (hub.terminals.get(term)?.labels?.['herdr.feature.start']||hub.terminals.get(term)?.labels?.['herdr.feature.binding']||term.includes('/')&&hub.terminals.get(term)?.labels?.['herdr.role']==='feature')) {
+        try {
+          if(!key.endsWith('/worker'))throw new Error('Use the durable Feature or task route.');
+          const f=requireWebFeatures(compat.features),live=await f.verifyWorker(key.slice(0,-7)),epoch=hub.connectionEpoch;
+          term=live.address;guard=async()=>{try{const cur=await f.verifyWorker(key.slice(0,-7));return epoch===hub.connectionEpoch&&cur.address===term&&JSON.stringify(cur.stamp)===JSON.stringify(live.stamp);}catch{return false;}};
+        }catch(err){return new Response((err as Error).message,{status:409});}
+      }
       if (!term || term.startsWith("log:") || hub.terminals.get(term)?.state !== "live") return new Response("no such terminal", { status: 404 });
-      return srv.upgrade(req, { data: { who: pass.who, term } as any }) ? undefined : new Response("upgrade failed", { status: 400 });
+      return srv.upgrade(req, { data: { who: pass.who, term, guard } as any }) ? undefined : new Response("upgrade failed", { status: 400 });
     }
     if (path === "/api/voice") {
       // a voice call with Shepherdr (the Voice add-on, SHEP-105): from anywhere; chat, the chat whose call button
       // started it (its "here" while the screen shows no chat), if it is running
       if (offList().includes("voice")) return new Response("no calls here", { status: 404 });
-      const asked = (url.searchParams.get("chat") ?? "").slice(0, 300), addr = asked ? compat.addrOf(asked) : null;
+      const requested=url.searchParams.get("chat")??"";
+      if(featureChat(requested))return new Response('Voice calls are unavailable in linked Feature views.',{status:409});
+      const asked = requested.slice(0, 300), addr = asked ? compat.addrOf(asked) : null;
       const key = addr && !addr.startsWith("log:") ? asked : null;
       // SHEP-102: a page whose socket dropped (a locked phone) comes back to its call with the call's id
       const resume = (url.searchParams.get("resume") ?? "").slice(0, 64);
@@ -730,6 +766,7 @@ const server = Bun.serve<{ who: string }>({
       const key = url.searchParams.get("chat") ?? "", want = url.searchParams.get("path") ?? "";
       const upload = want.startsWith(ATTACH + "/") && !want.slice(ATTACH.length + 1).includes("/") && !!statSync(want, { throwIfNoEntry: false })?.isFile();
       const at = upload ? want : compat.fileOf(key, want);
+      if(!upload&&featureChat(key)){try{const a=compat.addrOf(key);if(!a||!compat.reader?.(a))throw new Error('Feature not open');const live=await requireWebFeatures(compat.features).verify(key,compat.reader?.(a));if(live.address!==a)throw new Error('Feature changed');}catch{return json({error:'Feature owner unavailable'},409);}}
       const addr = compat.addrOf(key) ?? "", on = !upload && addr.includes("/") ? addr.split("/")[0] : null;
       // (another machine's agent may name one in its home: ~/…, read there)
       if (!at || !(at.startsWith("/") || (on && at.startsWith("~/"))) || at.includes("/../") || (!on && !existsSync(at))) return json({ error: "not found" }, 404);
@@ -920,7 +957,7 @@ const server = Bun.serve<{ who: string }>({
       if (d.voice) noteUsage("feature", { from: "web", type: "voice-call" });
       if (d.voice) d.bridge = voiceCall(hub, { io: voiceIO, hear: hearIO, where: { client: "web", call: d.voice.key, machine: me?.host ?? null },
         who: String(d.who ?? "") }, page);
-      else if (d.term) d.bridge = terminalBridge(hub, d.term, page);
+      else if (d.term) d.bridge = terminalBridge(hub, d.term, page,d.guard);
       else if (d.browser) d.bridge = browserRelay(d.browser, page);
       else live.join(ws);
     },

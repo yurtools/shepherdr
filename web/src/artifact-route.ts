@@ -1,3 +1,4 @@
+import { parseFeatureRoute } from "@shared/feature-route.ts"
 import type { Snapshot } from '@shared/types.ts'
 import { artifactKey, findArtifact } from '@core/artifact-owner.js'
 
@@ -19,6 +20,7 @@ export function artifactRoute(snap: Snapshot, id: string, machine?: string | nul
 
 /** Machine identity from the message's own chat, never the selected space. */
 export function artifactChatMachine(snap: Snapshot, key: string): string | null | undefined {
+  const feature=parseFeatureRoute(key);if(feature)return feature.machine
   if (key.startsWith('t:')) return key.slice(2).includes('/') ? key.slice(2).split('/')[0] : null
   const task = snap.tasks.find((t) => key === t.agent?.chat || key.startsWith(`${t.id}/`))
   if (task) return task.reviewMachine ?? (task.on === snap.host ? null : task.on)

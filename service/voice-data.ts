@@ -49,6 +49,12 @@ export const NOT_DATA: Record<string, string> = {
   "action:permission-state": "request-bound reconciliation for an in-flight card; its ordinary approval status is already in the chat snapshot",
   "action:earlier": "a chat's older messages: look chat reads further back itself",
   "action:chat-refresh": "rechecks the open chat log; look chat already reads the conversation",
+  "action:feature-list": "the linked Feature catalog is projected in the web snapshot; no voice-owned launch or recovery",
+  "action:feature-create": "explicit scoped web create intent, not a voice action",
+  "action:feature-rename": "explicit scoped web record edit, not a voice action",
+  "action:feature-status": "explicit scoped web record edit, not a voice action",
+  "action:feature-reopen": "explicit scoped web session recovery, not a voice action",
+  "action:feature-start": "explicit continuation of the original web intent, not a voice action",
 };
 
 /** The web app's actions that change something (act, send or screen do them), not data to read. */

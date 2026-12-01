@@ -243,6 +243,8 @@ def launch_plan(root, row):
 def create_native(root, owner, space, payload):
     fields = {k: payload[k] for k in ("id", "name", "context", "source", "autoName") if k in payload}
     fields["space"] = space
+    if "request" in payload:
+        fields["request"] = F.identity(payload["request"], "fresh-start request")
     F.validate_create(fields)
     if len((fields.get("context") or "").encode()) > MAX_CONTEXT:
         refuse("invalid-request", "The Feature handoff is too large.")
@@ -263,6 +265,8 @@ def create_native(root, owner, space, payload):
         row = {k: fields[k] for k in F.CREATE if k in fields}
         row.update(id=fields["id"], space=space, name=F.title(fields.get("name", "New feature")),
                    creation=digest, created=int(time.time()*1000), status="active", started=False)
+        if "request" in fields:
+            row["launchIntent"] = fields["request"]
         records[row["id"]] = row
         F.atomic(root / "data/workspace-features.json", records)
         return row
@@ -426,6 +430,8 @@ def fresh_start(root, owner, space, ident, request):
     with F.writer(root, owner) as records:
         row = F.lookup(records, ident, space)
         launch = row.get("launch")
+        if row.get("launchIntent") and row["launchIntent"] != request:
+            refuse("claim-mismatch", "This Feature has a different durable create intent.")
         if launch:
             if launch.get("request") != request:
                 refuse("claim-mismatch", "This Feature already has a different fresh-start claim. Observe it instead.")

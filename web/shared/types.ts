@@ -58,6 +58,7 @@ export function nameProblem(name: string, taken: string[] = []): string | undefi
 export type TabState = 'working' | 'blocked' | 'done' | 'idle'
 /** a space's tab other than its Assistant's (Shepherdr 3's tab bar) */
 export interface PlaceTab {
+  feature?: { status: string; state: string; error?: string; stale: boolean }
   reviewScope?: Place["reviewScope"]
   id?: string
   name: string
@@ -76,6 +77,7 @@ export interface PlaceTab {
  *  space (its home folder, ~), always first under it and never removed: its coordinator also keeps an eye on the
  *  machine, and the main machine's on every machine. Spaces are the only places with a chat. */
 export interface Place {
+  featureCatalog?: { target: import("./feature-route.ts").FeatureTarget; status: string; stale: boolean; error?: string }
   reviewScope?: { kind: 'space' | 'feature'; space: string; folder: string; machine: string | null; feature?: string; featureOwner?: FeatureTaskOwner; name?: string }
   id: string
   /** nobody named it: Herdr names it after its folder (its Rename field starts empty, this name its placeholder) */
@@ -304,6 +306,7 @@ export interface TaskUsage {
 export interface FeatureTaskOwner { owner: string; space: string; feature: string; creation: string; request: string; session: string }
 
 export interface Task {
+  taskKey?: string
   ref?: string
   feature?: string
   featureOwner?: FeatureTaskOwner
@@ -565,6 +568,7 @@ export interface Reaction {
 }
 
 export interface Message {
+  featureReply?: boolean
   id: string
   who: 'you' | 'agent'
   /** the agent's suggested next message (its reply's last line): greyed out in the box until something is typed (SHEP-186) */
@@ -1049,7 +1053,7 @@ export interface RoleAgent {
   unset?: boolean
   other?: boolean
 }
-export interface AgentPick { agent: string; model?: string | null; effort?: string | null; fast?: boolean; perm?: string | null }
+export interface AgentPick { agent: string; profile?: string | null; model?: string | null; effort?: string | null; fast?: boolean; perm?: string | null }
 
 /** Settings › Agents' model menu, as the window's (mods/chat-models, settings mode; core/agents.js menuFor) */
 export interface ModelMenus {
@@ -1267,7 +1271,12 @@ export interface Snapshot {
   sections?: Section[]
 }
 
-export type Action =
+export type Action = (
+  | { type: 'feature-list'; target: import('./feature-route').FeatureTarget }
+  | { type: 'feature-create'; target: import('./feature-route').FeatureTarget; id: string; request: string; name: string; source?: { chat: string; history: string; message: string; text: string }; reconcileOnly?: boolean }
+  | { type: 'feature-rename'; key: string; name: string }
+  | { type: 'feature-status'; key: string; status: 'active' | 'completed' }
+  | { type: 'feature-reopen' | 'feature-start'; key: string }
   | { type: 'chat-refresh'; chat: string; historyKey?: string }
   | { type: 'permission-state'; question: string; hash: string }
   | { type: 'permission-info'; question: string; hash: string; command: 'advice' | 'review' }
@@ -1362,6 +1371,7 @@ export type Action =
   /** chats you have read, each up to its Snapshot.last as the screen saw it. Kept by the machine the screen talks to,
       never sent on to another */
   | { type: 'read'; chats: Record<string, number> }
+) & { featureOwner?: FeatureTaskOwner; taskKey?: string; owner?: string }
 
 /** an agent's terminal as herdr draws it: its recent lines (ANSI), and the pane's size in cells (none from an older
  *  machine) */

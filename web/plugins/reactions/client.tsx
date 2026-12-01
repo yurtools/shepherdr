@@ -1,3 +1,5 @@
+import { featureFromReply } from "@client/screens/Feature.tsx"
+import { featureChat } from "@shared/feature-route.ts"
 // Reactions, the way iMessage, WhatsApp, Telegram and Slack do them. On a touch screen, hold a message (or tap it
 // twice): it lifts out of the chat, which dims and blurs behind it, with your most used emoji above it and Reply, Copy
 // and Select text below (Reply alone for a file), all kept on screen. With a mouse, the smiley beside a message opens the bar next to it. + opens
@@ -393,7 +395,8 @@ function Lifted({ msg, chat }: { msg: Message; chat: string }) {
               </MenuItem>
               {/* Shepherdr 3: an agent's message forks the conversation into a new tab; yours rewinds it there (the CLI's own) */}
               {/* as the window's: Rewind on yours but a /command, Fork on the agent's */}
-              {msg.card || (msg.who !== 'agent' && msg.text?.trimStart().startsWith('/')) ? null : msg.who === 'agent' ? (
+              {msg.featureReply?<MenuItem onClick={()=>leave(()=>featureFromReply(chat,msg))}>Create Feature from reply</MenuItem>:null}
+              {featureChat(chat)||msg.card || (msg.who !== 'agent' && msg.text?.trimStart().startsWith('/')) ? null : msg.who === 'agent' ? (
                 <MenuItem icon={<ForkIcon className={ic} />} onClick={() => leave(() => void forkChat(chat).catch((e) => alert(e.message)))}>
                   Fork
                 </MenuItem>

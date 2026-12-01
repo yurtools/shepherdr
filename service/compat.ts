@@ -1,3 +1,5 @@
+import type { WebFeatures } from "./web-features.ts";
+import { featureChat } from "../web/shared/feature-route.ts";
 import { taskOwner, scopedTask, addressMachine } from "../core/task-owner.js";
 import { FIND_LIMITS } from "../core/chat-find.js";
 import { artifactOwner } from "../core/artifact-owner.js";
@@ -207,11 +209,13 @@ export class Compat {
   /** another machine's key -> the name people read for it (who sent a message: core/chat-view.js fromName) */
   machineNames = new Map<string, string>();
   /** chat key -> terminal address, from the last build */
+  features: WebFeatures | null = null;
   private chats = new Map<string, string>();
   /** task id -> where herdr-task finds it */
   private tasks = new Map<string, { ref: string; folder: string; machine: string | null; key: string; pin: string; where: Where; featureOwner?: any }>();
 
   taskOf(id: string) { return this.tasks.get(id) ?? null; }
+  taskRow(id:string) { const found=this.rows.filter(r=>taskId(r)===id);return found.length===1?found[0]:null; }
   taskByScope(machine: string | null, folder: string, ref: string) {
     const found = [...this.tasks.values()].filter(t=>t.machine===machine && t.folder===folder && t.ref===ref);
     return found.length===1 ? found[0] : null;
@@ -226,10 +230,12 @@ export class Compat {
   /** A space by its id: its folder and machine. */
   spaceOf(id: string) { const s = this.spaceList.find((x) => x.id === id); return s ? { id: s.id, folder: s.folder, machine: s.machine ?? null } : null; }
   /** Every space: its folder and machine (the worktree dialog's "open" marks). */
+  nativeFeatureTab(tab:string) { return this.spaceList.some(s=>(s.tabs??[]).some((t:any)=>t.id===tab&&(t.terminals??[]).some((a:string)=>{const k=(this as any).terminalsOf?.(a);return !!k?.labels?.['herdr.feature.start'];}))); }
   allSpaces() { return this.spaceList.map((s) => ({ id: s.id as string, folder: s.folder as string, machine: (s.machine ?? null) as string | null, ...((s as any).own ? { own: true } : {}) })); }
 
   /** The same scope used to project news and copied worker requests. */
   private chatScope(key: string, t: any, machine: string | null) {
+    if (featureChat(key)) { const scope=this.features?.taskScope(key); return { space: scope?.space ?? null, spaceRows: scope ? this.featureRows(scope) : [] }; }
     const labels = t?.labels ?? {};
     const feature = key.startsWith("t:") && labels["herdr.role"] === "feature" && !labels["herdr.task"] ? labels["herdr.feature"] : null;
     // Generic web terminal Chat is not a verified linked Feature route.
@@ -264,6 +270,7 @@ export class Compat {
 
   /** The tasks a chat's messages can mention (#HAT-1): its folder's, on its machine, as the window's chat has them. */
   tasksFor(chatKey: string) {
+    if(featureChat(chatKey)) return this.featureRows(this.features?.taskScope(chatKey)).map(r=>({ref:r.ref,id:r.id,taskId:taskId(r),title:r.title,folder:r.folder,state:r.section}));
     const t = chatKey.endsWith("/worker") ? this.rows.find((r) => taskId(r) === chatKey.slice(0, -7)) : null;
     const s = !t ? this.spaceList.find((x) => placeKey(x.id) === chatKey) : null;
     const machine = t ? t.machine ?? null : s?.machine ?? null, folder = t ? t.folder : s?.folder;
@@ -348,7 +355,7 @@ export class Compat {
   last: Snapshot | null = null;
   /** chat key -> the files its messages show (a chat's images): the only ones /api/file serves for it */
   files = new Map<string, Set<string>>();
-  fileOf(key: string, path: string) { return this.files.get(key)?.has(path) ? path : null; }
+  fileOf(key: string, path: string) { return (!featureChat(key)||this.features?.addr(key))&&this.files.get(key)?.has(path) ? path : null; }
   /** agent address -> what pages sent it lately (service/actions.ts): a message waiting in its CLI's queue is known
    *  again by its words, and shows with the page's id and files */
   sends = new Map<string, Sent[]>();
@@ -356,7 +363,7 @@ export class Compat {
     this.sends.set(addr, [...(this.sends.get(addr) ?? []).filter((x) => x.cid !== s.cid && Date.now() - x.at < 30 * 60_000), s].slice(-20));
   }
 
-  addrOf(key: string) { return this.chats.get(key) ?? null; }
+  addrOf(key: string) { return featureChat(key) ? this.features?.addr(key) ?? null : this.chats.get(key) ?? null; }
 
   snapshot(input: { host: string; user: string; machines: { name: string; here: boolean; state: string; coreId?: string }[]; spaces: Space[]; sections: any[]; rows: Row[]; artifacts?: any[]; settings?: SettingSection[]; off?: string[]; offPlugins?: string[]; automations?: any[] }): Snapshot {
     const { host, spaces, rows } = input;
@@ -364,6 +371,7 @@ export class Compat {
     this.rows = rows;
     this.rawArts = input.artifacts ?? [];
     this.spaceList = spaces;
+    this.features?.observe(spaces,input.machines);
     const chats = new Map<string, string>();
     this.machineNames = new Map();
     const machines: Machine[] = input.machines.map((m) => {
@@ -392,10 +400,11 @@ export class Compat {
         const e = known.find((a) => a.key === k?.labels?.["herdr.agent"]) ?? known.find((a) => Array.isArray(a.run) && base(a.run[0]) === base(k?.foreground?.argv?.[0] ?? k?.argv?.[0]));
         return e ? { key: e.key as string, name: e.name as string } : null;
       };
-      const tabs =(s.tabs ?? []).map((t: any) => ({ id: t.id, raw: t.name, addr: (t.terminals ?? [])[0] })).filter((t: any) => t.addr && t.addr !== s.assistant)
+      const tabs:any[] =(s.tabs ?? []).map((t: any) => ({ id: t.id, raw: t.name, addr: (t.terminals ?? [])[0] })).filter((t: any) => t.addr && t.addr !== s.assistant)
         .map((t: any) => {
-          chats.set(`t:${t.addr}`, t.addr);
           const k: any = (this as any).terminalsOf?.(t.addr), cli = kindOfTerm(k), agent = agentIn(k);
+          if(this.features && s.machine && k?.labels?.["herdr.feature.start"])return null;
+          chats.set(`t:${t.addr}`, t.addr);
           const prog = cli ? CLI_NAMES[cli] ?? cli : agent?.name ?? null;
           const reviewScope = !s.machine && !k?.labels?.["herdr.feature.start"] && k?.labels?.["herdr.role"] === "feature" && k.labels["herdr.feature"] && !k.labels["herdr.task"] ? { kind: "feature" as const,
             feature: k.labels["herdr.feature"], space: k.labels["herdr.coordinator.space"] ?? k.labels["herdr.space"] ?? s.id,
@@ -404,7 +413,9 @@ export class Compat {
             ...(cli ? { cli } : {}), ...(agent || cli ? { agent: agent?.key ?? cli } : {}), state: stateOf(k), where: shortHome(k?.foreground?.cwd ?? k?.cwd),
             // what its pane header calls it: the agent, else the program in front, else its title
             prog: prog ?? (k?.foreground?.name || k?.title || "Shell") };
-        });
+        }).filter(Boolean);
+      const featureCatalog=this.features?.listing(s.id);
+      if(featureCatalog) { for(const tab of this.features!.tabs(s.id)){ tabs.push(tab); const address=this.features!.addr(tab.term);if(address)chats.set(tab.term,address); } }
       // the Assistant's own tab (first in the bar): the tab its terminal or chat is in
       const ak: any = s.assistant ? (this as any).terminalsOf?.(s.assistant) : null;
       const atLabel = ak?.labels?.["herdr.coordinator.tab"] ?? ak?.labels?.["herdr.tab"];
@@ -421,7 +432,7 @@ export class Compat {
       // machine's too, as its own window shows it); the space's folder until it has one
       const live = ak?.foreground?.cwd ?? ak?.cwd;
       const cwd = live ? (s.machine ? SPc.tilde(live) : shortHome(live)) : null;
-      return { id: s.id, reviewScope: { kind: "space" as const, space: s.id, folder: s.folder, machine: s.machine ?? null, name }, name, ...(!s.name || s.name === "~" ? { unnamed: true } : {}), ...(s.icon ? { emoji: s.icon } : {}),...(s.git ? { git: s.git.linked ? "linked" : "main", repo: s.git.repo, gitName: s.git.name, branch: s.git.branch ?? null } : {}), ...(s.git?.linked ? { worktree: true } : {}), machine: s.machine ?? host, level: 0, status: AGENT[s.assistantStatus] ?? "idle", mode: s.autopilot ? "autopilot" : "regular", chat: key, header, where, ...(cwd ? { cwd } : {}), assistantTab, ...(s.pilot ? { pilot: headerPilot(s.pilot) } : {}),store: artifactStore(s as any), ...((s as any).changedAt ? { changedAt: (s as any).changedAt } : {}),...(tabs.length ? { tabs } : {}) };
+      return { id: s.id, ...(featureCatalog?{featureCatalog}:{}), reviewScope: { kind: "space" as const, space: s.id, folder: s.folder, machine: s.machine ?? null, name }, name, ...(!s.name || s.name === "~" ? { unnamed: true } : {}), ...(s.icon ? { emoji: s.icon } : {}),...(s.git ? { git: s.git.linked ? "linked" : "main", repo: s.git.repo, gitName: s.git.name, branch: s.git.branch ?? null } : {}), ...(s.git?.linked ? { worktree: true } : {}), machine: s.machine ?? host, level: 0, status: AGENT[s.assistantStatus] ?? "idle", mode: s.autopilot ? "autopilot" : "regular", chat: key, header, where, ...(cwd ? { cwd } : {}), assistantTab, ...(s.pilot ? { pilot: headerPilot(s.pilot) } : {}),store: artifactStore(s as any), ...((s as any).changedAt ? { changedAt: (s as any).changedAt } : {}),...(tabs.length ? { tabs } : {}) };
     });
 
     // every agent's own helper agents (SHEP-54): their chats open by t:<address>, as a tab's
@@ -440,7 +451,7 @@ export class Compat {
       if (r.worker) chats.set(`${id}/worker`, r.worker);
       else if (r.lastLog) chats.set(`${id}/worker`, `log:${r.machine ?? ""}|${r.lastLog.kind}|${r.lastLog.path}`);
       const t: Task = {
-        id, ref: r.ref, feature: r.feature ?? undefined, featureOwner: r.featureOwner ?? undefined, reviewMachine: r.machine ?? null, reviewSpace: placeOf(r) || r.space || undefined, name: r.title, status: SECTION[r.section] ?? "todo", place: placeOf(r), listName: placeName(r), age: r.started ? ago(r.started, false) : "",
+        id, ref: r.ref, taskKey:`${r.slug}#${r.id}`, feature: r.feature ?? undefined, featureOwner: r.featureOwner ?? undefined, reviewMachine: r.machine ?? null, reviewSpace: placeOf(r) || r.space || undefined, name: r.title, status: SECTION[r.section] ?? "todo", place: placeOf(r), listName: placeName(r), age: r.started ? ago(r.started, false) : "",
         state: r.section, on: r.machine ?? host, created: "", ...(r.folder ? { taskFolder: r.folder } : {}),
         // its latest news (ms), as Jump orders tasks newest first
         at: Math.max(0, ...[r.done_at, r.ready_at, r.started].filter((x: unknown): x is number => typeof x === "number")),
@@ -608,9 +619,10 @@ export class Compat {
     const messages: Message[] = [];
     let at = 0;
     const items: any[] = reader.conv?.items ?? [];
-    const discard = reader.kind === "codex" && reader.historyMode === "paginated" && !reader.pinned && t?.state === "live"
+    const discard = !featureChat(key) && !t?.labels?.["herdr.feature.binding"] && reader.kind === "codex" && reader.historyMode === "paginated" && !reader.pinned && t?.state === "live"
       ? CL.discardableTurn(reader.records, AGc.sessionOf("codex", reader.path)) : null;
     const machine = reader.machine ?? null;
+    const scopedWorker=!!t?.labels?.['herdr.feature.binding'];
     const st = typeof t?.status === "string" ? t.status : t?.status?.state ?? null;
     const term = (a: string) => (this as any).terminalsOf?.(a) ?? null;
     // an Assistant's chat: its space's tasks (as the window's newsLines(): Herdr's news in place, a start, ready or done
@@ -644,11 +656,11 @@ export class Compat {
     const mentionable = this.tasksFor(key);
     const own = this.chats.get(key);
     // what pages sent it, known again in the log: the page's id comes back on it
-    const sends = (own && this.sends.get(own)) || [], takenSends = new Set<string>();
+    const sends = (own && this.sends.get(featureChat(key)?key:own)) || [], takenSends = new Set<string>();
     const asking = !!own && (this.asks?.of(own) ?? []).some((a: any) => a.words?.kind === "questions");
     // Codex's own questions (request_user_input) waiting on its screen: a card that answers them there (SHEP-91), at
     // the end, in place of its "Asked you" box
-    const codexAsk = reader.kind === "codex" && st === "blocked"
+    const codexAsk = !featureChat(key) && !t?.labels?.["herdr.feature.binding"] && reader.kind === "codex" && st === "blocked"
       ? [...items].reverse().find((x: any) => x.kind === "ask") : null;
     const codexCard = codexAsk && !codexAsk.closed && codexAsk.questions?.length ? codexAsk : null;
     // an Assistant started from its chat with the person's words: what they asked (data/chat-first, as the window's)
@@ -703,7 +715,7 @@ export class Compat {
         // its own, as the person's are; only files a chat names are ever served (fileOf)
         const md = (CV as any).mediaIn(x.text, { cwd: t?.foreground?.cwd ?? t?.cwd ?? null, home: machine ? null : HOME }) as { text: string; media: { path: string; name: string; alt: string }[] };
         // the suggested next message it ends with (SHEP-186): the box shows it greyed out while nothing is typed
-        if (md.text || !md.media.length) messages.push({ id: x.id, who: "agent", text: md.text || x.text, at: x.at, ...reactions, ...(x.suggest ? { suggest: x.suggest } : {}) });
+        if (md.text || !md.media.length) messages.push({ id: x.id, who: "agent", text: md.text || x.text, at: x.at, ...reactions, ...(x.suggest ? { suggest: x.suggest } : {}), ...(this.features && machine && (key.startsWith("p:") || featureChat(key)) && md.text === x.text ? { featureReply: true } : {}) });
         for (const [n, m] of md.media.entries()) {
           (this.files.get(key) ?? this.files.set(key, new Set()).get(key)!).add(m.path);
           messages.push({ id: `${x.id}:m${n}`, who: "agent", at: x.at, file: { name: m.name, path: m.path, ...(m.alt ? { alt: m.alt } : {}) }, ...(md.text || n ? {} : reactions) } as Message);
@@ -739,17 +751,17 @@ export class Compat {
     const busy = st === "working" || st === "blocked";
     for (const q of busy ? reader.conv?.queued?.() ?? [] : []) {
       const words = (v: string) => v.replace(/\s+/g, " ").trim();
-      const s = (this.sends.get(addr ?? "") ?? []).find((x) => words(x.text) === words(q.text) && x.at <= q.at + 5000 && q.at - x.at < 10 * 60_000);
+      const s = (this.sends.get(featureChat(key)?key:addr??"") ?? []).find((x) => words(x.text) === words(q.text) && x.at <= q.at + 5000 && q.at - x.at < 10 * 60_000);
       const mark = { who: "you" as const, at: q.at, waiting: true, waitsFor: "queue" as const, ...(s ? { cid: s.cid } : {}) };
       if (q.text) messages.push({ id: q.id, text: q.text, ...mark } as Message);
       for (const [n, path] of (s?.files ?? []).entries()) messages.push({ id: `${q.id}:f${n}`, file: { name: path.split("/").pop() ?? "image", path }, ...mark } as Message);
       if (!s && q.images) messages.push({ id: `${q.id}:n`, images: q.images, ...mark } as Message);
     }
     // what the agent asks now, as cards at the end of its chat
-    for (const a of addr ? this.asks?.of(addr) ?? [] : []) messages.push({ id: `ask:${a.id}`, who: "agent", at: a.at, question: this.question(a, key) });
+    for (const a of addr && !featureChat(key) && !scopedWorker ? this.asks?.of(addr) ?? [] : []) messages.push({ id: `ask:${a.id}`, who: "agent", at: a.at, question: this.question(a, key) });
     if (codexCard) messages.push({ id: `ask:cq:${codexCard.id}`, who: "agent", at: codexCard.at ?? this.observedAt(reader, `ask:${codexCard.id}`), question: codexQuestion(codexCard, key) });
     const secrets = this.activeSecrets();
-    for (const a of secrets.filter((x) => x.address === addr)) messages.push({ id: `secret:${a.address}:${a.name}`, who: "agent", at: a.at, secret: this.secretAsk(a) } as Message);
+    for (const a of secrets.filter((x) => !featureChat(key) && !scopedWorker && x.address === addr)) messages.push({ id: `secret:${a.address}:${a.name}`, who: "agent", at: a.at, secret: this.secretAsk(a) } as Message);
     // asks that closed, as the window's quiet lines ("✓ Run: npm test · Allowed in the chat"); a question's own line is
     // its "Asked you" box, from the log
     const watch = (this as any).watch;
@@ -762,13 +774,12 @@ export class Compat {
         else messages.push(quiet(`se:${c.id}`, c.opened, `${ref ? `${ref} · ` : ""}${SCREEN.ended(c.cli, c.how)}`));
       }
     };
-    if (addr) screens(addr, null);
+    if (addr && !featureChat(key) && !scopedWorker) screens(addr, null);
     // an Assistant's chat: its tasks' workers' asks on their own cards, headed by their task (one per task, its oldest),
     // their secrets, their start screens, and how each closed
     if (space && !linkedLegacyFeature) for (const r of spaceRows.filter((r) => r.worker)) {
       if (r.featureOwner) {
-        if (r.section === "needs" && r.needs === "asks") messages.push(quiet(`worker-unavailable:${taskId(r)}`, r.started ?? 0,
-          `${r.ref} · Decision unavailable here. Open the worker’s own task conversation.`));
+        if (r.section === "needs" && r.needs === "asks") messages.push({id:`worker-unavailable:${taskId(r)}`,who:'agent',at:r.started??0,news:{task:taskId(r),ref:r.ref,mark:'needs',what:'Decision unavailable here',text:'Open the worker’s own task terminal.'}} as Message);
         continue;
       }
       const by = { ref: r.ref, title: r.title, chat: `${taskId(r)}/worker` };
@@ -793,13 +804,14 @@ export class Compat {
     try {
       // as the window's chat: the CLI's own settings fill what its arguments and log don't say; a resumed log's model
       // counts only once this process writes
-      const kind = reader.kind ?? "claude", dflt = (this.agents as any)?.cached?.(kind, machine) ?? {};
+      const kind = reader.kind ?? "claude", dflt = featureChat(key)?{}:(this.agents as any)?.cached?.(kind, machine) ?? {};
       let meta = reader.conv?.meta ?? {};
       if (t?.created_ms && meta.at && meta.at < t.created_ms) meta = { used: meta.used, window: meta.window };
       const c = current(kind, t?.foreground?.argv ?? t?.argv ?? [], meta, dflt);
       const row = rowFor(kind, c), label = menuFor(kind, {}).models.find((m: any) => m.id === row)?.name ?? modelName(c.model);
       // the window's model button (mods/chat pickParts): model, level, Fast
-      const words = [c.label ?? modelName(c.model), levelName(c.effort), c.fast ? "Fast" : null].filter(Boolean).join(" · ") || NAMES[kind] || "Agent";
+      const account=featureChat(key)?this.features?.entry(key)?.row.settings?.profile:null;
+      const words = [c.label ?? modelName(c.model) ?? (featureChat(key)?NAMES[kind]:null), levelName(c.effort), c.fast ? "Fast" : null, ...(featureChat(key)?[account||'Primary account']:[])].filter(Boolean).join(" · ") || NAMES[kind] || "Agent";
       agent = { kind, words, ...(c.model ? { model: c.model, modelLabel: label } : {}), ...(c.effort ? { effort: c.effort } : {}), ...(c.model ? { runtime: { model: c.model, modelLabel: label, ...(c.effort ? { effort: c.effort } : {}), speed: c.fast ? "fast" : "normal", source: "session", at: meta.at ?? t?.created_ms ?? 0 } } : {}) };
     } catch {}
     // the first row: the log's very start, or earlier pages to load as it scrolls up

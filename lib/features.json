@@ -102,7 +102,7 @@
       "addon": "core",
       "title": "Tabs in a space",
       "core": [
-        "spaces"
+        "spaces", "feature-catalog", "feature-launch", "feature-gate"
       ],
       "herdr": {
         "mods": [
@@ -111,17 +111,21 @@
       },
       "web": {
         "files": [
-          "plugins/terminal/client.tsx"
+          "plugins/terminal/client.tsx",
+          "src/screens/Feature.tsx",
+          "shared/feature-route.ts"
         ]
       },
       "forms": {
         "herdr": "Tab bar: Assistant first, counts, dots, drag, rename, close, + menu",
-        "desktop": "Tab strip under the space header",
+        "desktop": "Tab strip under the space header; gated linked Feature record view",
         "tablet": "Same, scrolls sideways",
         "phone": "Space title opens a tab switcher sheet"
       },
       "service": [
-        "compat.ts"
+        "compat.ts",
+        "feature-catalog.ts",
+        "web-features.ts"
       ]
     },
     {
@@ -263,6 +267,7 @@
       },
       "service": [
         "settings.ts",
+        "role-catalog.ts",
         "window.ts",
         "autopilot.ts"
       ]

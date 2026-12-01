@@ -1,3 +1,5 @@
+import { featureChat } from "../web/shared/feature-route.ts";
+import { requireWebFeatures } from "./web-features.ts";
 // What a web page may do, each the same way the window does it (the shared core, hc and herdr-task): send the
 // person's words to an agent, stop it, mark an Assistant read, accept a Ready task, read a task's evidence.
 // Anything else is refused. Inputs are checked here; commands run with argument lists, never a shell line.
@@ -45,13 +47,13 @@ const MACHINE = /^[\w.-]+$/;
 
 /** One page's message to its agent, its files' paths after its words. -> { ok, at } once it is in the agent's terminal
  *  (Claude Code's box clear: core/send.js settleBox), or { waiting } held for the agent's turn; else it throws. */
-async function sendNow(hub: Hub, b: any, compat: Compat, again = false) {
+async function sendNow(hub: Hub, b: any, compat: Compat, again = false, guarded?: {address:string;io:ReturnType<typeof chatIo>}) {
   const a = addr(b.addr);
   const text = str(b.text ?? "").trim();
   if (!text && !(Array.isArray(b.attachments) && b.attachments.length)) throw new Error("nothing to send");
   const t = hub.terminals.get(a);
   if (!t || t.state !== "live") throw new Error("That agent isn't running.");
-  const io = chatIo(hub,a,t,compat.reader?.(a));
+  const io = guarded?.io ?? chatIo(hub,a,t,compat.reader?.(a));
   if(io.verify)await io.verify();
   // files sent with it: their paths after the words, as the window's chat sends them (copied first to another machine)
   const sent: string[] = Array.isArray(b.attachments) ? b.attachments : [];
@@ -81,7 +83,7 @@ async function sendNow(hub: Hub, b: any, compat: Compat, again = false) {
   // when it began to go in, by this clock: the page knows it again in the chat by it (web/src/outbox.ts sameAs)
   const at = Date.now();
   // what it was, so the chat knows it again while it waits in the CLI's queue
-  if (typeof b.cid === "string") compat.noteSend?.(a, { cid: b.cid.slice(0, 80), text, files: sent, at });
+  if (typeof b.cid === "string") compat.noteSend?.(guarded?b.chat:a, { cid: b.cid.slice(0, 80), text, files: sent, at });
   const r: any = await sendBody(io, a, kindOf(t) ?? "", body, again);
   // (stuck: it stayed in Claude Code's box; sent again with this id it gets only its Enter: send-once.ts)
   if (r.code !== 0) throw Object.assign(new Error(refusal(r).message), { stuck: !!r.stuck });
@@ -195,13 +197,14 @@ async function addedMachines() {
 const task = async (args: string[], folder: string, machine: string | null) =>
   settle((a: string[]) => run(["herdr-task", ...a]), await run(["herdr-task", ...(machine ? ["--on", machine] : []), ...args, "--folder", folder, "--json"]));
 
-async function scopedTaskCall(hub: Hub, compat: Compat, args: string[], folder: string, machine: string | null, ref: string, expected: any) {
+async function scopedTaskCall(hub: Hub, compat: Compat, args: string[], folder: string, machine: string | null, ref: string, expected: any, expectedKey?:string) {
   const t = compat.taskByScope?.(machine, folder, ref);
   if (!t?.featureOwner && !expected) return task(args, folder, machine);
-  if (!t?.featureOwner || !expected || !sameFeatureBinding(t.featureOwner,expected))
+  if (!t?.featureOwner || !expected || !sameFeatureBinding(t.featureOwner,expected)||expectedKey!==t.key)
     throw new Error("Use the verified Feature task route. The task owner could not be confirmed.");
   const scope = ["--feature-owner", JSON.stringify(t.featureOwner), "--task-key", t.key];
   if (machine) {
+    await requireWebFeatures(compat.features).verifyTask(machine,t.featureOwner);
     const link = await remoteConnection(hc, `${machine}/task`);
     if (link.id !== t.featureOwner.owner) throw new Error("The Feature task belongs to another owner core.");
     // The target helper verifies the owner and exact task under its own
@@ -247,8 +250,38 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   const chat = (key: unknown) => {
     const a = typeof key === "string" ? compat.addrOf(key) : null;
     if (!a) throw new Error("That chat isn't here any more.");
+    if(nativeFeatureWeb(hub.terminals.get(a),a)&&!['earlier','chat-refresh','send','react','remote-reopen','model-menu','restart','restart-info','rewind'].includes(b.type))throw new Error(REMOTE_UNREADY);
     return a;
   };
+  if(typeof b?.type==='string'&&b.type.startsWith('feature-'))return requireWebFeatures(compat.features).action(b);
+  if(featureChat(b?.chat)) {
+    const f=requireWebFeatures(compat.features), key=b.chat;
+    if(b.type==='remote-reopen')return f.action({type:'feature-reopen',key});
+    if(b.type==='send') {
+      const a=f.addr(key), reader=a&&compat.reader?.(a);
+      if(!a||!reader||b.hold)throw new Error('Open the verified Feature Chat before sending. Held sends are unavailable for linked Features.');
+      const send=async(again:boolean)=>{
+        if(again)throw new Error('The previous delivery may be in the input box. Inspect the exact terminal before retrying.');
+        const guarded=await f.delivery(key,hub,reader,b.remoteHistory);
+        if(guarded.address!==a)throw new Error(REMOTE_UNREADY);
+        const quote=typeof b.reply==='string'?reader.conv?.items?.find((x:any)=>x.id===b.reply)?.text:null;
+        if(b.reply&&!quote)throw new Error('The quoted reply changed.');
+        const tags=mentionedIn(String(b.text??''),compat.tasksFor(key)).map((x:any)=>taskTag(x,x.ref)).join('');
+        return sendNow(hub,{...b,addr:a,quote,tags},compat,again,guarded);
+      };
+      return typeof b.cid==='string'&&b.cid ? once(`${key}:${b.cid.slice(0,80)}`,send) : send(false);
+    }
+    if(b.type==='chat-refresh'||b.type==='earlier'){
+      const a=f.addr(key);if(!a)throw new Error(REMOTE_UNREADY);
+      await f.verify(key,compat.reader?.(a));
+      if(b.type==='chat-refresh')await compat.refreshChat?.(a,b.historyKey);
+      else await (compat as any).earlier?.(a);
+      await f.verify(key,compat.reader?.(a));return {ok:true};
+    }
+    throw new Error('This action is unavailable for linked Features. Use the verified Feature view or its own terminal.');
+  }
+  const workerId=typeof b?.chat==='string'&&b.chat.endsWith('/worker')?b.chat.slice(0,-7):null;
+  if(workerId&&compat.taskOf(workerId)?.featureOwner&&['send','react','answer','rewind','discard-latest','fork','keys','text','stop','steer','stop-job','restart','restart-info','model-menu','tab-switch','remote-reopen','call'].includes(b.type))throw new Error('Use the exact Feature worker terminal. Chat actions are unavailable here.');
   if (b?.type === 'permission-state') {
     if (!compat.asks?.observe) return {state:'unknown'};
     return compat.asks.observe(str(b.question,200),str(b.hash,64));
@@ -512,6 +545,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     const a = typeof b.place === "string" ? compat.addrOf(`p:${b.place.replace("/", ":")}`) : null, t: any = a ? hub.terminals.get(a) : null;
     const tab = typeof b.tab === "string" ? b.tab : t?.labels?.["herdr.coordinator.tab"], name = b.name.trim().slice(0, 80);
     if (!tab || !/^[\w./:-]{1,200}$/.test(tab)) throw new Error("This space has no Assistant tab.");
+    if(compat.nativeFeatureTab?.(tab))throw new Error('Use the durable Feature rename action.');
     const r = await run(["herdr-app", "do", "tab.rename", "--id", tab, "--name", name]);
     if (r.code !== 0) {
       // no window: its saved name; a tab's place reads the space's machine ("vm/…"), the Assistant's label its own id
@@ -524,6 +558,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   if ((b?.type === "tab-close" || b?.type === "tab-move" || b?.type === "tab-end") && typeof b.tab === "string" && /^[\w./:-]{1,200}$/.test(b.tab)) {
     // the tab bar's ×, a tab dragged onto another (index: from 1), and the pane header's End agent (its agent ends, its
     // tab closes), as the window's
+    if(compat.nativeFeatureTab?.(b.tab)||featureChat(b.chat))throw new Error('Use the durable Feature view, not a native tab address.');
     if (b.type === "tab-end" && typeof b.chat === "string") { const a = compat.addrOf(b.chat); if (a) await hc(["kill", a]); }
     const r = b.type === "tab-move"
       ? await run(["herdr-app", "do", "tab.move", "--id", b.tab, "--index", String(Math.max(1, Math.floor(Number(b.index) || 1)))])
@@ -646,6 +681,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   if (b?.type === "fork" && typeof b.chat === "string") {
     // a copy of the conversation in a new tab of its space, through the CLI's own fork (the window makes the tab)
     const a = chat(b.chat), t: any = hub.terminals.get(a), r = compat.reader?.(a);
+    if(nativeFeatureWeb(t,a))throw new Error(REMOTE_UNREADY);
     const kind = kindOf(t) ?? "claude", session = sessionOf(kind, r?.path ?? null);
     if (!session) throw new Error("This conversation has no saved session to fork.");
     // #1050: the task's agent still runs in that folder: the person says first whether a second agent should
@@ -667,7 +703,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (!sp) throw new Error("That space isn't here any more.");
     const bare = String(sp.id).split("/").pop()!;
     const slots: Record<string, any> = compat.shared?.value("coordinator.slots") ?? {};
-    const [slot, rec] = Object.entries(slots).find(([, r]) => r && (r.space === sp.id || r.space === bare)) ?? [];
+    const [slot, rec] = Object.entries(slots).find(([key, r]) => !key.startsWith("feature-") && r && !r.feature && !String(r.slot??"").startsWith("feature-") && (r.space === sp.id || (!sp.machine && r.space === bare))) ?? [];
     const text = str(b.text ?? "").trim();
     if (!text) throw new Error("nothing to send");
     const files = Array.isArray(b.attachments) && !sp.machine ? b.attachments.filter((p: unknown) => typeof p === "string" && p.startsWith(attachDir() + "/") && !p.includes("/../")) : [];
@@ -763,7 +799,8 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       return { ok: true };
     }
     case "stop": {
-      const r = await hc(["interrupt", addr(b.addr)]);
+      const destination=addr(b.addr);if(nativeFeatureWeb(hub.terminals.get(destination),destination))throw new Error(REMOTE_UNREADY);
+      const r = await hc(["interrupt", destination]);
       return { ok: r.code === 0 };
     }
     case "read": {
@@ -774,7 +811,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     }
     case "evidence": {
       const { ref, folder, machine } = taskOf(b);
-      const r = await scopedTaskCall(hub,compat,["show", ref, "--evidence"], folder, machine, ref,b.featureOwner);
+      const r = await scopedTaskCall(hub,compat,["show", ref, "--evidence"], folder, machine, ref,b.featureOwner,b.taskKey);
       if (r.code !== 0) throw new Error(r.stderr.trim() || "herdr-task show failed");
       return JSON.parse(r.stdout);
     }
@@ -783,7 +820,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       if (b.expect != null && (typeof b.expect !== "string" || !/^[a-f0-9]{64}$/.test(b.expect))) throw new Error("Invalid review evidence. Refresh the card.");
       const preceding = b.preceding ?? [];
       if (!Array.isArray(preceding) || preceding.length > 200 || preceding.some((x: unknown) => typeof x !== "string" || !/^[a-f0-9]{64}$/.test(x))) throw new Error("Invalid preceding review results.");
-      const r = await scopedTaskCall(hub,compat,["accept", ref, ...(b.expect ? ["--expect", b.expect] : []), ...preceding.flatMap((x: string) => ["--after-accept", x])], folder, machine, ref,b.featureOwner);
+      const r = await scopedTaskCall(hub,compat,["accept", ref, ...(b.expect ? ["--expect", b.expect] : []), ...preceding.flatMap((x: string) => ["--after-accept", x])], folder, machine, ref,b.featureOwner,b.taskKey);
       let out: any = null;
       try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error) throw new Error(out?.error || r.stderr.trim() || "herdr-task accept failed");
@@ -791,7 +828,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     }
     case "later": {
       const { ref, folder, machine } = taskOf(b);
-      const r = await scopedTaskCall(hub,compat,["later", ref, ...(b.restore ? ["--restore"] : [])], folder, machine, ref,b.featureOwner);
+      const r = await scopedTaskCall(hub,compat,["later", ref, ...(b.restore ? ["--restore"] : [])], folder, machine, ref,b.featureOwner,b.taskKey);
       let out: any; try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error) throw new Error(out?.error || r.stderr.trim() || "Could not change Later.");
       return out;
@@ -799,7 +836,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     case "task-resume": {
       // an ended task's Resume (the window's): herdr-task starts its agent again on its session
       const { ref, folder, machine } = taskOf(b);
-      const r = await scopedTaskCall(hub,compat,["resume", ref], folder, machine, ref,b.featureOwner);
+      const r = await scopedTaskCall(hub,compat,["resume", ref], folder, machine, ref,b.featureOwner,b.taskKey);
       let out: any = null;
       try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error || !out?.terminal) throw new Error(out?.error || r.stderr.trim().split("\n").pop() || "Its agent didn't start.");
@@ -810,7 +847,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       const { ref, folder, machine } = taskOf(b);
       const args = b.now ? ["start", ref, "--now"] : b.off ? ["edit", ref, "--at", ""]
         : typeof b.in === "string" ? ["edit", ref, "--in", str(b.in, 80)] : ["edit", ref, "--at", str(b.at, 80)];
-      const r = await scopedTaskCall(hub,compat,args,folder,machine,ref,b.featureOwner);
+      const r = await scopedTaskCall(hub,compat,args,folder,machine,ref,b.featureOwner,b.taskKey);
       let out: any = null;
       try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error) return { ok: false, error: out?.error || r.stderr.trim().split("\n").pop() || "herdr-task refused it." };
@@ -820,7 +857,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     case "close": case "delete": case "archive": case "reopen": {
       if (b.type === "archive" && b.on !== false) throw new Error("Done tasks archive themselves: Settings › Tasks › Archive Done after.");
       const { ref, folder, machine } = taskOf(b);
-      const r = await scopedTaskCall(hub,compat,[b.type === "close" ? "done" : b.type === "delete" ? "rm" : b.type === "reopen" ? "reopen" : "unarchive", ref], folder, machine, ref,b.featureOwner);
+      const r = await scopedTaskCall(hub,compat,[b.type === "close" ? "done" : b.type === "delete" ? "rm" : b.type === "reopen" ? "reopen" : "unarchive", ref], folder, machine, ref,b.featureOwner,b.taskKey);
       let out: any = null;
       try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error) return { ok: false, error: out?.error || r.stderr.trim().split("\n").pop() || "herdr-task refused it." };

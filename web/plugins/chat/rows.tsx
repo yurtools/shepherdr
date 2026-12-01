@@ -1,3 +1,5 @@
+import { featureFromReply } from "@client/screens/Feature.tsx"
+import { featureChat } from "@shared/feature-route.ts"
 // The window's chat rows (mods/chat main.js rowBare/bar) in the web app's look: the band of actions under a message
 // (its time, Reply, Copy, Rewind or Fork, then the reactions and the smiley), the quiet rows (a launch brief or a
 // message another agent sent, a task's news line, an artifact still publishing), the agent's own question box, an error's red
@@ -97,7 +99,7 @@ function DiscardPrompt({ selection }: { selection: NonNullable<typeof discarding
 export function Band({ msg, chat, cli }: { msg: Message; chat: string; cli?: boolean }) {
   const you = msg.who === 'you'
   const { copied, copy } = useCopy()
-  const acts = bandActs(you ? 'user' : 'agent', msg.text, { fork: cli !== false, discard: !!msg.discard })
+  const acts = bandActs(you ? 'user' : 'agent', msg.text, { fork: cli !== false && !featureChat(chat), discard: !!msg.discard })
   const react = has('reactions')
   const pills = msg.reactions?.length ? registry.messageEdge.map(({ View }, i) => <View key={i} msg={msg} chat={{ key: chat } as Chat} />) : null
   const time = clock(msg.at)
@@ -131,6 +133,7 @@ export function Band({ msg, chat, cli }: { msg: Message; chat: string; cli?: boo
   return (
     <div data-band className={clsx('mt-1 flex min-h-[22px] max-w-full flex-wrap items-center gap-0.5', you ? 'justify-end self-end' : 'justify-start self-start')}>
       {bandOrder(you ? 'user' : 'agent', acts, { time: !!time, react }).map(part)}
+      {msg.featureReply?<button key="feature" type="button" aria-label="Create Feature from reply" className={clsx(btn,'opacity-80')} onClick={()=>featureFromReply(chat,msg)}><svg viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" className="size-3.5"><rect x="2" y="2" width="12" height="12" rx="3"/><path d="M8 5v6M5 8h6"/></svg></button>:null}
     </div>
   )
 }
@@ -322,9 +325,10 @@ export function Notice({ chat, resume }: { chat: Chat; resume?: () => Promise<un
       <TermIcon className="size-[18px] text-fg3" />
       <div className="pt-1 font-medium text-fg">{title}</div>
       {body ? <div className="max-w-[360px] text-[0.78125rem] text-fg2">{body}</div> : null}
+      {chat.note&&featureChat(chat.key)?<div className="max-w-[360px] text-xs text-fg3">{chat.note}</div>:null}
       {error ? <div className="max-w-[360px] text-need text-[0.78125rem]">{error}</div> : null}
       {n === 'remote-unready' && resume ? (
-        <div className="pt-2 flex flex-wrap justify-center gap-2"><button type="button" disabled={busy} onClick={()=>{setBusy(true);setError('');void resume().catch(e=>setError(String(e.message??e))).finally(()=>setBusy(false))}} className={clsx(btn,'bg-fg text-bg disabled:opacity-60')}>{busy ? 'Reopening…' : 'Reopen conversation'}</button><button type="button" onClick={()=>showTerminal(chat.key)} className={btn}>{WORDS.openTerminal}</button></div>
+        <div className="pt-2 flex flex-wrap justify-center gap-2"><button type="button" disabled={busy} onClick={()=>{setBusy(true);setError('');void resume().catch(e=>setError(String(e.message??e))).finally(()=>setBusy(false))}} className={clsx(btn,'bg-fg text-bg disabled:opacity-60')}>{busy ? 'Reopening…' : 'Reopen conversation'}</button>{!featureChat(chat.key)?<button type="button" onClick={()=>showTerminal(chat.key)} className={btn}>{WORDS.openTerminal}</button>:null}</div>
       ) : n === 'unsupported' || n === 'none' || n === 'history-unavailable' ? (
         <div className="pt-2"><button type="button" onClick={() => showTerminal(chat.key)} className={clsx(btn, 'bg-fg text-bg')}><TermIcon className="size-3.5" />{WORDS.openTerminal}</button></div>
       ) : n === 'ended' && task && resume ? (

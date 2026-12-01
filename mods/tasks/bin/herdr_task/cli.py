@@ -150,8 +150,13 @@ def remote(machine, argv):
 
 def main():
     argv = sys.argv[1:]
+    if argv[:1] == ["reboot-inventory"]:
+        from .reboot import cli
+        return cli(argv[1:])
     if argv[:1] == ["--on"] and len(argv) > 1:
         try:
+            if argv[2:3] == ["reboot-inventory"]:
+                raise Fail("Reboot inventory uses the installed owner helper through the existing link, not --on.")
             if any(a.split("=",1)[0] in ("--feature-owner","--task-key") for a in argv[2:]):
                 raise Fail("Run scoped Feature commands on the verified owner’s installed helper, without --on.")
             return remote(argv[1], argv[2:])
@@ -168,6 +173,7 @@ def main():
     p = argparse.ArgumentParser(prog="herdr-task", description="Herdr's tasks: add, start and finish work for a folder.",
                                 epilog="Run on another machine's folder: herdr-task --on <machine> <command> ...")
     sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("reboot-inventory", help="observe managed agents on this owner core (no stop controls)")
 
     def cmd(name, fn, help, id=True):
         c = sub.add_parser(name, help=help)

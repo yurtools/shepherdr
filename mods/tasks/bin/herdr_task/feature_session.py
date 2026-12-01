@@ -13,6 +13,16 @@ def is_native(k):
 
 
 def owned(owner, row, request):
+    validate_receipt(row, request)
+    L.core_checked(owner)
+    try:
+        found = L.candidates(row)
+    except base.Fail:
+        L.refuse('owner-unavailable', 'Cannot verify the exact Feature terminal history.')
+    return validate_owned(owner, row, request, found)
+
+
+def validate_receipt(row, request):
     launch = row.get('launch') or {}
     receipt = launch.get('receipt') or {}
     if not isinstance(receipt, dict) or not all(type(receipt.get(key)) is int and receipt[key] > 0 for key in ('created','pid','foreground')) or receipt.get('kind') != launch.get('kind') or receipt.get('folder') != row.get('folder') or receipt.get('cwd') != row.get('folder'):
@@ -22,11 +32,13 @@ def owned(owner, row, request):
             or not receipt or row.get('terminal') != receipt.get('address')
             or launch.get('reportedTerminal', receipt.get('address')) != receipt.get('address')):
         L.refuse('retained-unknown', 'No consistent original Feature launch receipt exists.')
-    L.core_checked(owner)
-    try:
-        found = L.candidates(row)
-    except base.Fail:
-        L.refuse('owner-unavailable', 'Cannot verify the exact Feature terminal history.')
+    return launch, receipt
+
+
+def validate_owned(owner, row, request, found):
+    """Validate the accepted receipt and candidate set. Inventory supplies
+    fresh owner-local observations over its existing read-only connection."""
+    launch, receipt = validate_receipt(row, request)
     if len(found) != 1:
         L.refuse('retained-unknown', 'The exact Feature owner is missing or ambiguous.')
     k = found[0]
@@ -61,13 +73,20 @@ def same_provider(row, rec, owner, k):
         return False
 
 
-def sync_locked(root, records, owner, row, request, expected=None, check_only=False):
+def sync_locked(root, records, owner, row, request, expected=None, check_only=False, observe=None):
     """Compare the exact process AND log before publishing sessionOwner.
 
-    Called with the catalog writer held. Does not accept caller-supplied
-    provider fields. A failed observation retains the previous proof.
+    Mutating calls require the catalog writer. A check-only inventory may
+    supply an owner-local read observer and compare its read catalog snapshot
+    separately; it cannot capture/rebind or publish. Does not accept caller-
+    supplied provider fields. A failed observation retains the previous proof.
     """
-    k = owned(owner, row, request)
+    # The inventory observer cannot run a capture/rebind/write. It supplies
+    # the same owner validation on a single already-connected read-only core.
+    if observe is not None and not check_only:
+        raise base.Fail(R.UNREADY)
+    current_owner = observe or (lambda: owned(owner, row, request))
+    k = current_owner()
     launch = row['launch']
     identity = L.process_identity(k)
     before = R.stamp(k, k['address'])
@@ -100,14 +119,14 @@ def sync_locked(root, records, owner, row, request, expected=None, check_only=Fa
         rec = R.capture_remote(k, owner)
         if not same_provider(row, rec, owner, k):
             raise base.Fail(R.UNREADY)
-        current = owned(owner, row, request)
+        current = current_owner()
         if R.stamp(current, k['address']) != before or R.read_record(current) != saved:
             raise base.Fail(R.UNREADY)
         # A second strict log observation catches a session switch during
         # account resolution even if the foreground PID did not change.
         if R.session_of(identity['foreground'], strict=True, kind=identity['kind']) != (rec['session'], rec['log']):
             raise base.Fail(R.UNREADY)
-        if R.stamp(owned(owner, row, request), k['address']) != before:
+        if R.stamp(current_owner(), k['address']) != before:
             raise base.Fail(R.UNREADY)
         if check_only:
             # Manual Refresh is a read, never an adoption/label/catalog write.
@@ -116,18 +135,18 @@ def sync_locked(root, records, owner, row, request, expected=None, check_only=Fa
                     or saved.get('agent_pid') != identity['foreground'] or saved.get('log') != rec['log']
                     or saved.get('argv') != rec['argv'] or row.get('log') != rec['log'] or row.get('argv') != rec['argv']):
                 raise base.Fail(R.UNREADY)
-            current = owned(owner, row, request)
+            current = current_owner()
             if R.stamp(current, k['address']) != before or R.read_record(current) != saved:
                 raise base.Fail(R.UNREADY)
             return row
         if saved != rec and not R.write_record(k, rec):
             raise base.Fail(R.UNREADY)
-        current = owned(owner, row, request)
+        current = current_owner()
         if R.stamp(current, k['address']) != before or R.read_record(current) != rec:
             raise base.Fail(R.UNREADY)
         if R.session_of(identity['foreground'], strict=True, kind=identity['kind']) != (rec['session'], rec['log']):
             raise base.Fail(R.UNREADY)
-        current = owned(owner, row, request)
+        current = current_owner()
         if R.stamp(current, k['address']) != before or R.read_record(current) != rec:
             raise base.Fail(R.UNREADY)
     except base.Fail:

@@ -25,7 +25,7 @@ import { holdKeys } from "./keyholder.js";
 import { spaces, panes, agents, terminals, inRender } from "./live.js";
 // What needs the person, from every space and machine (lib/inbox.js, shared; the tab
 // bar runs its engine): agents asking or waiting, task problems, failed automations, merges.
-import { items as needs, ASKS, toAgent, reasonOf, reqReason, REASONS, fit, tabOf } from "./inbox.js";
+import { items as needs, ASKS, toAgent, reasonOf, reqReason, REASONS, fit, countInSpace } from "./inbox.js";
 import { words } from "./core/asks.js";
 import { taskDot, ownProgress } from "./dot.js";
 import { taskMenu } from "./core/menus.js";
@@ -545,8 +545,7 @@ export default class Tasks extends View {
   // (inbox.js tabOf, as the tab bar counts it) is one of the space's.
   needHere(space, x) {
     if (x.folder && inSpace(space, { machine: x.machine ?? null, folder: x.folder, space: x.space })) return true;
-    const tab = tabOf(x);
-    return Boolean(tab) && (space.tabs ?? []).some((tb) => tb.id === tab);
+    return countInSpace(space,[x])>0;
   }
 
   pickFilter(key) {

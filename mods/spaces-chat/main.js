@@ -17,7 +17,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { machines, run, props, exec, hc, home, theme, shared, setShared, watchFolder, window, layout, nextCommand, readTextFile } from "herdr";
 import { panes, spaces as allSpaces, inRender } from "./live.js";
-import { countsByTab, readyByTab } from "./inbox.js";
+import { needsInSpace, readyInSpace } from "./inbox.js";
 import { spacesWithChats } from "./parked.js";
 import { sectionsOf, sectionOf, iconOf, placeSpace, foldSection, prune, data, pin, foldPinned, machineLook, restoreSection } from "./sections.js";
 import { Menu, openMenu, rectOf } from "./popups.js";
@@ -723,14 +723,12 @@ export default class Spaces extends View {
   // "counts.red" / "counts.green" false).
   needs(w) {
     if (shared("counts.red") === false) return 0;
-    const m = countsByTab();
-    return w.tabs.reduce((n, tab) => n + (m.get(tab.id) ?? 0), 0);
+    return needsInSpace(w);
   }
 
   readyIn(w) {
     if (shared("counts.green") === false) return 0;
-    const m = readyByTab();
-    return w.tabs.reduce((n, tab) => n + (m.get(tab.id) ?? 0), 0);
+    return readyInSpace(w);
   }
 
   // Only what's unusual, after the name: "herdr \u00b7 spike". The repo or

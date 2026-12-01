@@ -174,7 +174,12 @@ use an independently verified target-scoped, request-hash-bound policy
 read/answer transport; never use a local ask path, allow unseen, or
 broaden native approval permissions. The local existing Feature/ordinary
 Assistant cards retain their established path. Unverified native rows
-do not acquire copied worker actions in generic service Chat.
+do not acquire copied worker actions in generic service Chat. Inbox
+aggregate counts follow the recorded machine/space even while the
+Feature is paused; a native per-tab badge requires a proved current
+Feature view, not a cached tab/parent. Until that native display proof
+is wired at final acceptance the synchronous Inbox exposes only the
+aggregate count and exact task drill-in.
 
 ## Acceptance boundary
 

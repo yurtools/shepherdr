@@ -29,8 +29,16 @@ export async function roleTemplate({ template, settings, space, role, folder }) 
   const head = /^---\n([\s\S]*?)\n---\n?/.exec(src);
   const body = appendInstructions(head ? src.slice(head[0].length) : src, spaceInstructions(await readShepherdr(), space?.id, role));
   const own = /^command:[ \t]*(.+)$/m.exec(head?.[1] ?? '')?.[1]?.trim();
-  if (machine && settings?.agent && !(await knownAgents(on)).some(a => (a.key === settings.agent || a.run?.[0] === settings.agent) && a.installed !== false))
-    throw new Error('The assigned agent is not installed on this machine.');
+  if (settings?.agent && !['claude', 'codex'].includes(settings.agent))
+    throw new Error('The assigned agent is not supported for this role.');
+  if (machine && settings?.agent) {
+    let known;
+    try { known = await knownAgents(on); }
+    catch { throw new Error('Could not check agents on this machine.'); }
+    if (!Array.isArray(known)) throw new Error('Could not check agents on this machine.');
+    if (!known.some(a => (a.key === settings.agent || a.run?.[0] === settings.agent) && a.installed === true))
+      throw new Error('The assigned agent is not installed on this machine.');
+  }
   const selected = await agent.profilePick(settings, machine);
   const argv = selected?.agent ? await approvalArgv(agent.argvFor(selected, { agent: null, argv: [] }).argv, space?.id, role, folder, machine) : null;
   const command = argv ? argv.map(quote).join(' ') : own;

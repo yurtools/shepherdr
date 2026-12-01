@@ -289,6 +289,11 @@ separate ChatGPT logins separate; the account definitions contain no credentials
 
 In **Space settings → Agents**, select Codex and choose the account beside the
 Assistant's model control. The account is assigned there, not in the chat composer.
+For a linked space, these controls offer the agents and accounts on that space's
+machine. An unavailable saved assignment is not replaced automatically. Choose
+plain Codex explicitly to use that machine's default account; when repairing an
+unavailable account, the role's other settings are retained. If the machine is
+offline, reconnect it before choosing an account.
 Worker and Reviewer choices come from the space, then its legacy machine settings,
 then Everywhere. Each role is a whole choice: selecting plain Codex uses the default
 account, even when an inherited role or Assistant uses a named account. Resetting a

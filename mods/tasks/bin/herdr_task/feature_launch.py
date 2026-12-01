@@ -120,6 +120,31 @@ def compatible_hook(root, kind, home, folder):
         unsupported("permission hooks are disabled for the assigned account.")
     if data.get("allowManagedHooksOnly") is True:
         unsupported("only managed hooks are allowed for this account.")
+    if kind == "codex":
+        # A user-level explicit hook opt-out is not compatible with this
+        # capability. On older Python we can still recognize the ordinary
+        # registered-hook case; configurations overriding hooks are refused
+        # until a TOML parser can prove that they don't disable the hook.
+        config = Path(home) / "config.toml"
+        if config.exists():
+            try:
+                text = config.read_text()
+                try:
+                    import tomllib
+                except ImportError:
+                    try:
+                        import tomli as tomllib
+                    except ImportError:
+                        tomllib = None
+                if tomllib:
+                    values = tomllib.loads(text)
+                    features = values.get("features", {})
+                    if features.get("codex_hooks") is False or features.get("hooks") is False or "hooks" in values:
+                        unsupported("the Codex configuration overrides or disables the registered hook.")
+                elif re.search(r"(?i)hooks", text):
+                    unsupported("the Codex hook configuration cannot be verified by this Python version.")
+            except (OSError, ValueError, TypeError, AttributeError):
+                unsupported("the Codex hook configuration could not be verified.")
     if kind == "claude":
         for filename in ("settings.json", "settings.local.json"):
             project = object_file(Path(folder) / ".claude" / filename, {})
@@ -319,7 +344,8 @@ def observe(owner, row, found):
         return "retained-unknown" if found or launch.get("receipt") or launch.get("attemptFinished") else "starting", None
     k = found[0]
     labels = k.get("labels") or {}
-    if any(labels.get(key) != value for key, value in expected.items()) or labels.get("herdr.task"):
+    if (any(labels.get(key) != value for key, value in expected.items()) or labels.get("herdr.task")
+            or labels.get("herdr.task.space") or labels.get("herdr.space") not in (None, "", row["space"])):
         return "retained-unknown", None
     identity = process_identity(k)
     receipt = launch.get("receipt")
@@ -331,7 +357,7 @@ def observe(owner, row, found):
     if not kind:
         return ("starting" if not receipt and not (k.get("foreground") or {}).get("name") else "retained-unknown"), None
     if (kind != launch["kind"] or identity["cwd"] != launch["folder"] or identity["folder"] != launch["folder"] or
-            not identity["created"] or not identity["pid"] or not identity["foreground"] or
+            not all(type(identity[key]) is int and identity[key] > 0 for key in ("created", "pid", "foreground")) or
             receipt and identity != receipt):
         return "retained-unknown", None
     account = exact_account(k, launch)
@@ -399,12 +425,14 @@ def fresh_start(root, owner, space, ident, request):
                 refuse("retained-unknown", "The owner already has Feature history. No fresh start was attempted.")
             plan = launch_plan(root, row)
             core_checked(owner)
+            if candidates(row):
+                refuse("retained-unknown", "The owner acquired Feature history during preflight.")
             # Durable claim BEFORE any hc run. No expiry, even on process
             # crash/lost reply. Self-title may acquire this same lock during run.
             row["launch"] = {"version": VERSION, "request": request, "state": "starting",
                              **{k: plan[k] for k in ("kind", "home", "folder", "mode")}}
             row["started"] = True
-            F.atomic(root / "data/workspace-features.json", records)
+            F.atomic(root / "data/workspace-features.json", records, durable=True)
     if plan is None:
         return reconcile(root, owner, space, ident, request)
     result = {"notInvoked": True}
@@ -549,7 +577,7 @@ def reserve_view(root, owner, space, ident, request, payload):
         if row.get("viewRevision", 0) != revision or view_candidates(row, owner, payload.get("route")) or row.get("viewPending"):
             return {**row, "viewGranted": False}
         row["viewPending"] = token
-        F.atomic(root / "data/workspace-features.json", records)
+        F.atomic(root / "data/workspace-features.json", records, durable=True)
         return {**row, "viewGranted": True}
 
 

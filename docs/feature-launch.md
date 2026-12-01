@@ -145,7 +145,8 @@ remote process identity before native commands. It opens a tab only after
 owner reservation and checks the actual owner layout before binding it.
 Reconciliation rechecks the owner process and current native pane, tab and
 space; it never names or focuses the saved tab ID alone. One primary tab
-keeps the durable name, Chat/Terminal switches use the same kept terminal,
+keeps the durable name (call `reconcileName(scope,id,request)` after owner
+rename or self-title without focusing it), Chat/Terminal switches use the same kept terminal,
 Beside gets a companion binding but not the primary label/name. Closing a
 view parks/keeps (or closes only the Chat pane) rather than killing; it
 refuses removing the last tab/pane of a space. Recheck the owner layout

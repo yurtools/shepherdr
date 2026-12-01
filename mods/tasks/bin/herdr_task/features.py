@@ -70,7 +70,7 @@ def rows(root):
     return records
 
 
-def atomic(path, value):
+def atomic(path, value, durable=False):
     fd, tmp = tempfile.mkstemp(prefix=".features-", dir=path.parent)
     try:
         with os.fdopen(fd, "w") as f:
@@ -79,6 +79,14 @@ def atomic(path, value):
             f.flush()
             os.fsync(f.fileno())
         os.replace(tmp, path)
+        if durable:
+            # A launch claim is not just a concurrent update: it must
+            # survive a lost process/response before any hc run.
+            parent = os.open(path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+            try:
+                os.fsync(parent)
+            finally:
+                os.close(parent)
     finally:
         if os.path.exists(tmp):
             os.unlink(tmp)

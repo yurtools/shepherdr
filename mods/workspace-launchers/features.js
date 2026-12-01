@@ -59,6 +59,7 @@ function reconcileNames(snapshot, attempted = new Map(), only = null) {
 export function featureRequest(id, space = null) {
  if (space?.includes('/')) { toast({title:REMOTE_FEATURES_GATED,level:'info'}); return; }
  setShared('workspace.feature.request', { id, ...(space?{space}:{}), at: Date.now(), nonce: Math.random() }); }
+/** @param {any} space @param {string} context @param {{session:string,message:string|number}|null} source */
 export function startFeature(space = spaces().find(s=>s.active), context = '', source = null) {
  if(!space) return;
  if(space.machine||space.id.includes('/')) { toast({title:REMOTE_FEATURES_GATED,level:'info'}); return; }

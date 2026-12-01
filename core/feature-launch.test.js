@@ -1,6 +1,6 @@
 import {test, expect} from 'bun:test';
 import {FeatureCatalog} from './feature-catalog.js';
-import {RemoteFeatureLaunch, REMOTE_FEATURES_ENABLED, featureReply, linkedFeatureScope, featureKey, nativeFeatureViews, primaryFeatureView} from './feature-launch.js';
+import {RemoteFeatureLaunch, REMOTE_FEATURES_ENABLED, featureReply, linkedFeatureScope, featureKey, nativeFeatureViews, primaryFeatureView, newFeatureIntent} from './feature-launch.js';
 import {assistantOf, featureViews} from './spaces.js';
 import {featureActivity} from './feature-state.js';
 
@@ -67,7 +67,7 @@ function fixture() {
   else if(w.op==='list')result.features=[rec];
   else if(w.op==='create-native')result.feature={...rec,started:false,context:w.context,source:w.source};
   else if(w.op==='view-find')result.feature={...rec,observedView:observed};
-  else if(w.op==='view-reserve'){result.feature={...rec,viewGranted:!reserve};reserve=true;}
+  else if(w.op==='view-reserve'){result.feature={...rec,viewGranted:!reserve,viewPending:w.token};reserve=true;}
   else if(w.op==='view-bind'){
    if(!observed||w.tab!==observed.tab||w.pane!==observed.pane||w.view!==observed.view)throw Error('Owner layout differs');
    rec={...rec,...observed,viewRevision:(rec.viewRevision??0)+1};reserve=false;
@@ -158,7 +158,8 @@ test('fresh receipt uses exact owner, role, foreground, folder and request, neve
  f.t.foreground.name='codex';f.t.foreground.pid=12;await expect(c.inspect(alpha,'f1',request)).rejects.toThrow('not verified');
  f.t.foreground.pid=11;f.t.foreground.cwd='/different';await expect(c.inspect(alpha,'f1',request)).rejects.toThrow('not verified');
  f.t.foreground.cwd=folder;f.link.id='replaced';await expect(c.inspect(alpha,'f1',request)).rejects.toThrow('owner changed');
- f.link.id=alpha.owner;f.link.state='offline';await expect(c.inspect(alpha,'f1',request)).rejects.toThrow('not verified');
+ f.link.id=alpha.owner;f.link.state='offline';await expect(c.inspect(alpha,'f1',request)).rejects.toMatchObject({status:'offline'});
+ f.link.state='connected';expect((await c.inspect(alpha,'f1',request)).address).toBe('alpha/t1');
  expect(f.commands.some(c=>['run','send','keys'].includes(c[1]))).toBe(false);
 });
 test('late result from replaced owner cannot authorize a view or another operation',async()=>{
@@ -174,6 +175,9 @@ test('named primary view reopens one process, swaps Chat and Terminal, and Besid
  expect(view).toEqual({tab:'alpha/feature-tab',pane:'alpha/term',view:'terminal',address:'alpha/t1'});
  expect(f.spaces[1].tabs.at(-1)).toMatchObject({name:'Named Feature',named:true});
  expect(f.t.labels['herdr.coordinator.tab']).toBe('feature-tab');
+ await c.rename(alpha,'f1','Renamed on owner');
+ await c.reconcileName(alpha,'f1',request);
+ expect(f.spaces[1].tabs.at(-1).name).toBe('Renamed on owner');
  await c.openPrimary(alpha,'f1',request,'view2');
  expect(f.commands.filter(c=>c[0]==='terminal.keep')).toHaveLength(1);
  await c.beside(alpha,'f1',request,'alpha/base');
@@ -213,4 +217,11 @@ test('local Features and ordinary remote Assistants still select only their own 
  expect(featureViews({...f.snapshot(),features:[local]}).byTab.get('tb')).toBe(local);
  expect(featureViews({...f.snapshot(),features:[local]}).byTab.has('beta/tb')).toBe(false);
  expect(featureActivity(local,[{...f.worker,status:'working'}]).workers).toBe(0);
+});
+
+test('new create and start intent allocates two independent IDs once and preserves exact data for retry',()=>{
+ const ids=['feature-uuid','request-uuid'];const intent=newFeatureIntent({name:'Example',source:{session,message:'reply'},context:'exact'},()=>ids.shift());
+ expect(intent).toMatchObject({id:'feature-uuid',request:'request-uuid',context:'exact'});
+ expect(Object.isFrozen(intent)).toBe(true);expect(Object.isFrozen(intent.source)).toBe(true);
+ expect(ids).toEqual([]);
 });

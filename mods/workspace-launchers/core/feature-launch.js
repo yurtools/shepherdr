@@ -81,7 +81,8 @@ function receiptMatches(s,t,row,request) {
     typeof l.home==='string' && l.home.startsWith('/') &&
     labels['herdr.feature.start']===request && labels['herdr.resume.remote']===s.owner &&
     labels['herdr.role']==='feature' && labels['herdr.feature']===row.id && !labels['herdr.task'] &&
-    labels['herdr.coordinator.space']===s.space && labels['herdr.chat.slot']===slot &&
+    labels['herdr.coordinator.space']===s.space && (!labels['herdr.space']||labels['herdr.space']===s.space) &&
+    !labels['herdr.task.space'] && labels['herdr.chat.slot']===slot &&
     labels['herdr.chat.origin']===`slot:${slot}`;
 }
 export function featureViewProps(scope,row) {
@@ -116,8 +117,10 @@ export class RemoteFeatureLaunch {
   async connection(scope) {
     const s=featureScope(scope);
     if(!s.machine) fail('A linked Feature requires an exact owner route.');
-    const link=await remoteConnection(this.io.hc,`${s.machine}/t0`);
-    if(link.id!==s.owner) fail('The linked owner changed. Select the space again.');
+    let link;
+    try { link=await remoteConnection(this.io.hc,`${s.machine}/t0`); }
+    catch { throw new FeatureCatalogError('offline','owner-unavailable','The linked owner is offline or not verified.'); }
+    if(link.id!==s.owner)throw new FeatureCatalogError('error','owner-mismatch','The linked owner changed. Select the space again.');
     return link;
   }
   async call(scope,op,fields) {
@@ -133,18 +136,26 @@ export class RemoteFeatureLaunch {
     if(capability.nativeFreshStart!==1) throw new FeatureCatalogError('unsupported','unsupported','This owner has no compatible native Feature launch helper.');
     return this.call(scope,'create-native',{id,name,context,source,autoName});
   }
-  async replyHandoff(scope,{address,path,kind,items,row}) {
+  async replyHandoff(scope,{address,path,kind,items,row,pane}) {
     const s=featureScope(scope), handoff=featureReply(items,row,sessionOf(kind,path));
     const before=await remoteTerminal(this.io.hc,address);
     const labels=before.t.labels??{};
+    const bindings=[labels['herdr.task.space'],labels['herdr.coordinator.space'],labels['herdr.space']].filter(Boolean);
+    const sourceView=()=>{
+      if(!pane)return false;
+      const snap=this.io.snapshot(), p=snap.panes.find(x=>x.pane===pane),
+        space=snap.spaces.find(x=>x.id===scopeAddress(s,s.space,'space')&&x.machine===s.machine);
+      return !!p&&space?.tabs.some(t=>t.id===p.tab)&&
+        (p.terminal===address||p.mod==='chat'&&(labels['herdr.chat']===featureId(s,pane,'pane')||
+          Object.values(snap.companions??{}).some(c=>c.pane===pane&&c.terminal===address)));
+    };
     if(before.link.id!==s.owner||before.link.machine!==s.machine||foregroundKind(before.t)!==kind||
-       ![labels['herdr.task.space'],labels['herdr.coordinator.space'],labels['herdr.space']].filter(Boolean).length ||
-       [labels['herdr.task.space'],labels['herdr.coordinator.space'],labels['herdr.space']].filter(Boolean).some(id=>id!==s.space))
+       bindings.some(id=>id!==s.space)||(!bindings.length&&!sourceView())||(pane&&!sourceView()))
       fail('The selected reply is not from this owner space.');
     const actual=await this.io.sessionPath(before.t,before.link);
     if(!sameSession(kind,path,actual)) fail('The selected reply belongs to another conversation.');
     const after=await remoteTerminal(this.io.hc,address);
-    if(!same(before.link,after.link)||!same(expectedStamp(before.t),after.stamp)) fail('The original conversation changed.');
+    if(!same(before.link,after.link)||!same(expectedStamp(before.t),after.stamp)||(pane&&!sourceView())) fail('The original conversation changed.');
     return handoff;
   }
   async createFromReply(scope,id,source) {
@@ -186,12 +197,21 @@ export class RemoteFeatureLaunch {
       fail('The primary Feature view changed.');
     return next;
   }
-  async openPrimary(scope,id,request,token,mode='terminal') {
-    if(!['terminal','chat'].includes(mode))fail('Unknown Feature view.');
+  async reconcileName(scope,id,request) {
+    const current=await this.primary(scope,id,request);
+    if(!current.view)return null;
+    const tab=this.io.snapshot().spaces.flatMap(s=>s.tabs).find(t=>t.id===current.view.tab);
+    if(tab?.name!==current.record.name||!tab.named)
+      await this.io.rename(current.view,current.record.name,scope,current.record);
+    return current.view;
+  }
+  async openPrimary(scope,id,request,token,mode=null) {
     let current=await this.primary(scope,id,request);
+    mode=mode??current.record.view??'terminal';
+    if(!['terminal','chat'].includes(mode))fail('Unknown Feature view.');
     if(!current.view) {
       const r=await this.call(scope,'view-reserve',{id,request,token,revision:current.record.viewRevision??0,route:featureScope(scope).machine});
-      if(r.viewGranted!==true)fail('The primary Feature view is already opening. Reconcile it; do not create another.');
+      if(r.viewGranted!==true||r.viewPending!==token)fail('The primary Feature view is already opening. Reconcile it; do not create another.');
       // The app adapter creates only a view of the exact kept terminal.
       // A lost result stays reserved until the owner layout can be observed.
       const receipt=await this.inspect(scope,id,request);
@@ -203,17 +223,17 @@ export class RemoteFeatureLaunch {
     current=await this.bind(scope,current.record,current.view);
     // Resolve again immediately before name/focus. Never use stale view IDs
     // from the persisted record as targets of app commands.
-    await this.io.rename(current.view,current.record.name);
+    await this.io.rename(current.view,current.record.name,scope,current.record);
     const final=await this.primary(scope,id,request);
     if(!final.view||!same(final.view,current.view))fail('The Feature view changed before focus.');
-    await this.io.focus(final.view);
+    await this.io.focus(final.view,scope,final.record);
     return final.view;
   }
   async swap(scope,id,request,mode) {
     const current=await this.primary(scope,id,request);
     if(!current.view||!['terminal','chat'].includes(mode))fail('No verified primary Feature view.');
     if(current.view.view===mode)return current.view;
-    await this.io.swap(current.view,mode,featureViewProps(scope,current.record));
+    await this.io.swap(current.view,mode,featureViewProps(scope,current.record),scope,current.record);
     const next=await this.primary(scope,id,request);
     if(!next.view||next.view.tab!==current.view.tab||next.view.view!==mode||next.view.address!==current.view.address)
       fail('The replacement Feature view could not be verified.');
@@ -223,13 +243,13 @@ export class RemoteFeatureLaunch {
     const verified=await this.inspect(scope,id,request);
     if(verified.state!=='running')fail('The Feature Assistant is not verified.');
     // Beside is a companion view of the exact process, never a primary bind.
-    return this.io.beside(verified.address,destination,featureKey(scope,id));
+    return this.io.beside(verified.address,destination,featureKey(scope,id),scope,verified.record);
   }
   async closePrimary(scope,id,request) {
     const current=await this.primary(scope,id,request);
     if(!current.view)return;
     // The adapter must park/keep, never kill the agent or its workers.
-    await this.io.close(current.view);
+    await this.io.close(current.view,scope,current.record);
     const closed=await this.primary(scope,id,request);
     if(closed.view)fail('The owner layout still contains a Feature view.');
     await this.call(scope,'view-detach',{id,request,revision:closed.record.viewRevision??0,route:featureScope(scope).machine});
@@ -260,6 +280,12 @@ export function nativeFeatureViews({app,hc,snapshot,registerCompanion}) {
       fail('The Feature process is not verified.');
     return result;
   };
+  const checkedReceipt = async (scope,row,address) => {
+    const current=await checked(address);
+    if(current.link.id!==scope.owner||!receiptMatches(featureScope(scope),current.t,row,row.launch.request))
+      fail('The original Feature process changed.');
+    return current;
+  };
   const unchanged = async (before,allowView=false) => {
     const now=await checked(before.t.address);
     const stable=stamp=>{const {binding,...process}=stamp;return {...process,binding:Object.fromEntries(
@@ -280,9 +306,7 @@ export function nativeFeatureViews({app,hc,snapshot,registerCompanion}) {
     snapshot,
     async open(scope,row,mode,props) {
       const space=scopeAddress(scope,scope.space,'space'), address=props.terminal;
-      const before=await checked(address);
-      if(!receiptMatches(featureScope(scope),before.t,row,row.launch.request)||before.link.id!==scope.owner)
-        fail('The Feature process changed before opening.');
+      const before=await checkedReceipt(scope,row,address);
       if(!snapshot().spaces.some(s=>s.id===space&&s.machine===scope.machine))fail('The owner layout is unavailable.');
       if(mode==='chat') {
         await keep(before);
@@ -295,10 +319,10 @@ export function nativeFeatureViews({app,hc,snapshot,registerCompanion}) {
       }
       await keep(before);
     },
-    async rename(view,name) { owned(view);await app('tab.rename',{id:view.tab,name}); },
-    async focus(view) { owned(view);await app('tab.select',{id:view.tab});owned(view);await app('pane.focus',{pane:view.pane}); },
-    async swap(view,mode,props) {
-      const before=await checked(view.address);
+    async rename(view,name,scope,row) { await checkedReceipt(scope,row,view.address);owned(view);await app('tab.rename',{id:view.tab,name}); },
+    async focus(view,scope,row) { const before=await checkedReceipt(scope,row,view.address);owned(view);await app('tab.select',{id:view.tab});await unchanged(before);owned(view);await app('pane.focus',{pane:view.pane}); },
+    async swap(view,mode,props,scope,row) {
+      const before=await checkedReceipt(scope,row,view.address);
       owned(view);
       if(mode==='chat') {
         const out=await app('pane.split',{pane:view.pane,direction:'right',mod:'chat',props});
@@ -315,8 +339,8 @@ export function nativeFeatureViews({app,hc,snapshot,registerCompanion}) {
         await app('pane.close',{pane:view.pane});
       }
     },
-    async beside(address,destination,key) {
-      const before=await checked(address), state=snapshot();
+    async beside(address,destination,key,target,row) {
+      const before=await checkedReceipt(target,row,address), state=snapshot();
       const pane=state.panes.find(p=>p.pane===destination);
       const scope=state.spaces.find(s=>s.tabs.some(t=>t.id===pane?.tab));
       if(!pane||scope?.machine!==before.link.machine||
@@ -328,8 +352,8 @@ export function nativeFeatureViews({app,hc,snapshot,registerCompanion}) {
       await app('terminal.show',{pane:out.pane,terminal:address});
       return out.pane;
     },
-    async close(view) {
-      const before=await checked(view.address);
+    async close(view,scope,row) {
+      const before=await checkedReceipt(scope,row,view.address);
       notLast(view);await keep(before);notLast(view);
       if(view.view==='terminal')await app('terminal.park',{terminal:view.address});
       else await app('pane.close',{pane:view.pane});

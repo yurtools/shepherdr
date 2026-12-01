@@ -140,7 +140,8 @@ class FreshFeature(unittest.TestCase):
     def fake_run(self, args, **kwargs):
         if args[0] == "python3":
             # The real bundled helper-only policy wrapper, on scratch data.
-            self.assertEqual(Path(args[1]), self.hooks / "approval-policy.py")
+            self.assertTrue(Path(args[1]).is_relative_to(self.home))
+            self.assertEqual(Path(args[1]).name, "approval-policy.py")
             return self.real_run(args, **kwargs)
         self.guard(args)
         self.run_calls.append(args)
@@ -202,6 +203,9 @@ class FreshFeature(unittest.TestCase):
         cases = [
             (self.template, "bad", "template"),
             (self.account / "hooks.json", "{}", "permission hook"),
+            (self.account / "config.toml", '[features]\ncodex_hooks = false\n', "Codex hook"),
+            (self.hooks / "ask-hook.sh", "# old incompatible hook", "permission hook"),
+            (self.hooks / "approval-policy.py", "# old helper", "approval policy"),
             (self.root / "data/agent-profiles.json", '{"profiles":[]}', "profile"),
             (self.settings, "{bad", "configuration"),
             (self.root / "data/approvals/rules.json", "{bad", "approval policy"),
@@ -279,6 +283,71 @@ class FreshFeature(unittest.TestCase):
             self.call("view-find", request="request")
         self.assertEqual(len(self.run_calls), 1)
 
+
+    def test_other_owner_with_same_bare_ids_resolves_its_own_folder_cli_and_primary(self):
+        first = self.create()
+        beta = self.home / "beta"
+        bcore = beta / ".local/state/herdr-core/default"
+        self.write(bcore / "core.json", {"id": "core-beta"})
+        folder = beta / "different-project"
+        folder.mkdir()
+        self.write(bcore / "docs.json", {"herdr-app":{"value":{"spaces":[{"id":"space","folder":str(folder)}]}}})
+        settings = beta / "settings.json"
+        self.write(settings, {"here":"beta","machines":{"beta":{"coordinator":{"agent":"claude","perm":"manual"}}},
+                              "everywhere":{"coordinator":{"agent":"codex","profile":"account"}}})
+        tools = beta / ".local/bin"
+        shutil.copytree(self.bin, tools)
+        hooks = beta / base.ASK_HOME
+        shutil.copytree(self.hooks, hooks)
+        self.write(beta / ".claude/settings.json", {"hooks":{"PermissionRequest":[{"hooks":[
+            {"type":"command","command":f"sh '{hooks / 'ask-hook.sh'}'","timeout":1800}]}]}})
+        template = beta / ".config/herdr-core/templates/feature.md"
+        template.parent.mkdir(parents=True)
+        template.write_text("---\ncommand: claude\n---\nBeta-only template.\n")
+        with mock.patch.dict(os.environ, {"HOME":str(beta),"HERDR_TASK_SETTINGS":str(settings),"PATH":str(tools)+":"+os.environ["PATH"]}), \
+             mock.patch.object(S,"HOME",str(beta)), mock.patch.object(S,"SETTINGS",str(settings)):
+            wire={"version":1,"owner":"core-beta","space":"space","op":"create-native","id":"feature","name":"Beta"}
+            row=F.catalog(wire)["feature"]
+            self.assertEqual(row["folder"],str(folder))
+            self.assertEqual(row["settings"]["agent"],"claude")
+            self.assertNotIn("profile",row["settings"])
+            plan=L.launch_plan(F.app_home(),row)
+            self.assertEqual(plan["kind"],"claude")
+            self.assertEqual(plan["home"],str(beta / ".claude"))
+            self.assertIn("Beta-only template",plan["body"])
+            self.assertNotIn(str(self.account),str(plan["argv"]))
+        self.assertEqual(self.call("get"),first)
+        self.assertEqual(self.run_calls,[])
+        print("Two owner layouts with identical bare IDs resolved different folders, agents and accounts.")
+
+    def test_actual_nonmanual_policy_is_not_downgraded_or_pruned(self):
+        self.cfg["everywhere"]["approvals"]={"mode":"rules"}
+        self.write(self.settings,self.cfg)
+        row=self.create()
+        plan=L.launch_plan(self.root,row)
+        self.assertEqual(plan["mode"],"rules")
+        self.assertIn("on-request",plan["argv"])
+        rules=self.root / "data/approvals/rules.json"
+        self.write(rules,[{"expires":1}])
+        before=rules.read_bytes()
+        self.assertEqual(L.launch_plan(self.root,row)["mode"],"rules")
+        self.assertEqual(rules.read_bytes(),before)
+        self.cfg["everywhere"]["approvals"]={"mode":"codex-review"}
+        self.write(self.settings,self.cfg)
+        review=L.launch_plan(self.root,row)
+        self.assertEqual(review["mode"],"codex-review")
+        self.assertIn('approvals_reviewer="auto_review"',review["argv"])
+        self.cfg["everywhere"]["approvals"]={"mode":"rules"}
+        self.cfg["machines"]["peer"]["coordinator"]["perm"]="full"
+        self.write(self.settings,self.cfg)
+        with self.assertRaisesRegex(F.CatalogError,"selection changed"):
+            self.start()
+        # A fresh record using that exact explicit bypass selection is still
+        # refused under the configured non-manual policy, never downgraded.
+        new=self.call("create-native",id="other",name="Other")
+        with self.assertRaisesRegex(F.CatalogError,"approval policy"):
+            L.launch_plan(self.root,new)
+        self.assertEqual(self.run_calls,[])
     def test_view_claim_binding_revision_and_reused_pane(self):
         self.create()
         row = self.start()

@@ -2,7 +2,6 @@
 The requesting CLI remains responsible for its sandbox and managed policy enforcement.
 """
 import contextlib, hashlib, json, math, os, re, secrets, shlex, struct, subprocess, tempfile, time
-from . import feature_tasks
 from pathlib import Path
 MODES = ('manual','rules','assistant','codex-review')
 SHELL_TOOLS = ('Bash','shell','shell_command','local_shell','exec_command','container.exec','functions.exec_command')
@@ -284,12 +283,18 @@ def context(req, terminal=None, metadata=None):
  task=labels.get('herdr.task') or '';session=str(req.get('session_id') or terminal)
  role=labels.get('herdr.role') or ('worker' if task else 'coordinator' if labels.get('herdr.coordinator.space') else 'agent')
  role='coordinator' if role in ('assistant','coordinator') else 'reviewer' if role=='reviewer' else 'worker' if task else role
+ # Ordinary request/history/rule operations must not import the task launch
+ # and session recovery stack. Only native Feature requests need its proof.
+ bound={}
+ if 'herdr.feature.binding' in labels:
+  from . import feature_tasks
+  bound={'featureOwner':feature_tasks.decode(labels[feature_tasks.LABEL])}
  return {'terminal':terminal,'space':space,'task':task,'session':session,'role':role,'account':home,
          'cwd':os.path.realpath(req.get('cwd') or (meta.get('foreground') or {}).get('cwd') or meta.get('cwd') or os.getcwd()),
          'agent':'codex' if codex else 'claude','reviewer':labels.get('herdr.owner') or labels.get('herdr.coordinator') or '', 'feature':labels.get('herdr.feature') or '',
          'native_review':any('approvals_reviewer' in str(a) and 'auto_review' in str(a) for a in argv),
          'task_mode':labels.get('herdr.approval.mode'),
-         **({'featureOwner':feature_tasks.decode(labels.get(feature_tasks.LABEL))} if feature_tasks.LABEL in labels else {})}
+         **bound}
 
 def settings(ctx, reader=None):
  from .layout import Where
@@ -585,6 +590,7 @@ def review_guard(req,ctx):
   return {},('policy-error','Approval policy could not be read. You can decide here.')
 
 def native_review_scope(ctx):
+ from . import feature_tasks
  # No native row can be adopted from a legacy/label-only task.
  task=feature_tasks.recorded_task(ctx.get('task'))
  if task and task.get('featureOwner'):return True
@@ -595,6 +601,7 @@ def native_review_scope(ctx):
  except feature_tasks.base.Fail:return True
 
 def native_reviewer(ctx):
+ from . import feature_tasks
  if not isinstance(ctx.get('featureOwner'),dict):return '',{},''
  # The requesting worker's durable task, not an arbitrary role or owner
  # label, binds delegation. The request sidecar is still hash-bound.
@@ -615,6 +622,7 @@ def reviewer_type(meta,ctx,address=None):
  if address and ('/' in address or meta.get('address',address)!=address):return ''
  if '/' in str(meta.get('address','')):return ''
  if native_review_scope(ctx):
+  from . import feature_tasks
   verified,current,kind=native_reviewer(ctx)
   return kind if verified and verified==(address or meta.get('address')) and feature_tasks.R.stamp(current,verified)==feature_tasks.R.stamp(meta,verified) else ''
  if (meta.get('labels') or {}).get('herdr.feature.start'):return ''
@@ -697,6 +705,7 @@ def review_ticket(path, req, ctx, force=False):
  if not reviewer:return stop('review-unavailable','No other running Assistant is available to review this request.','unavailable','not-sent')
  helper=app_home()/'mods/chat/approval-policy.py'
  if native_review_scope(ctx):
+  from . import feature_tasks
   try:
    # Reuse the accepted owner's account/hook check, including the
    # helper-only installation. No copying or new permission rule.
@@ -737,6 +746,7 @@ def review_ticket(path, req, ctx, force=False):
           'Keep the rationale concise and meaningful, without secrets, tokens, raw payloads or traceback text. If uncertain, choose ask.')
  try:
   if native_review_scope(ctx):
+   from . import feature_tasks
    sent=feature_tasks.guarded_send(reviewer,message,ctx['featureOwner'],meta)
    if sent is not True:
     # Ambiguous delivery is not permission to delegate another copy.

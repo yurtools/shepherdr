@@ -1,3 +1,4 @@
+import { retainChat, sameJson } from './chat-state.ts'
 import { taskRoute } from "./task-route.ts";
 import { loadFilters, normalizeFilters, saveFilters, toggleFilter } from "@core/task-filters.js"
 import { findArtifact } from "@core/artifact-owner.js"
@@ -806,7 +807,7 @@ export function connect() {
       // an add-on switched on or off in Settings › Window: the page starts again with its plugins in or out (main.tsx)
       const booted = (window as { shepherdrOff?: string[] }).shepherdrOff
       if (booted && msg.snapshot.off && [...msg.snapshot.off].sort().join() !== [...booted].sort().join()) return location.reload()
-      state = { ...state, snap: msg.snapshot }
+      if (!sameJson(state.snap, msg.snapshot)) state = { ...state, snap: msg.snapshot }
       followOff(msg.snapshot.off)
       noteView(state.ui)
       stayOnShown()
@@ -821,8 +822,10 @@ export function connect() {
         pruned = true
       }
     } else if (msg.type === 'chat') {
-      state = { ...state, chats: { ...state.chats, [msg.chat.key]: msg.chat } }
-      putOutbox(settle(state.outbox, msg.chat))
+      const old = state.chats[msg.chat.key]
+      const chat = retainChat(old, msg.chat)
+      if (chat !== old) state = { ...state, chats: { ...state.chats, [chat.key]: chat } }
+      putOutbox(settle(state.outbox, chat))
     }
     else if (msg.type === 'terminal') state = { ...state, terms: { ...state.terms, [msg.chat]: { ansi: msg.ansi, cols: msg.cols, rows: msg.rows } } }
     else if (msg.type === 'update') state = { ...state, update: msg.update }

@@ -102,7 +102,7 @@ function manualFixture(dir:string) {
       return{code:r.exitCode,stdout:r.stdout.toString()};
     }
   });
-  Object.assign(v,{kind:'claude',pinned:false,scrollTop:42,draft:{text:'Unsent draft'},asks:[{id:'inert-card'}],
+  Object.assign(v,{kind:'claude',gatedFeature:()=>false,pinned:false,scrollTop:42,draft:{text:'Unsent draft'},asks:[{id:'inert-card'}],
     reset(){throw Error('same session must not reset');}});
   const spawned:Promise<void>[]=[];
   Object.assign(cx,{spawn(fn:Function){spawned.push(fn(cx));}});

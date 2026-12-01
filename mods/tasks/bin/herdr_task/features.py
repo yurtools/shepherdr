@@ -119,6 +119,7 @@ def capabilities(root):
         # Presence is not proof of an effective launch policy or a running agent.
         "remoteLaunch": False,
         "nativeFreshStart": 1,
+        "nativeSession": 1,
     }
 
 
@@ -329,7 +330,7 @@ def catalog(payload):
     if op == "list":
         keys(payload, base)
         return {"owner": owner, "space": space, **operate(root, "features", {"space": space}, strict=True, owner=owner)}
-    if op in ("create-native", "fresh-start", "observe-start", "view-find", "view-bind", "view-reserve", "view-detach"):
+    if op in ("create-native", "fresh-start", "observe-start", "view-find", "view-bind", "view-reserve", "view-detach", "view-dispatch", "view-cancel", "session-sync", "session-check"):
         from . import feature_launch as L
         ident = identity(payload.get("id"), "Feature")
         if op == "create-native":
@@ -337,19 +338,28 @@ def catalog(payload):
             feature = L.create_native(root, owner, space, payload)
         else:
             request = identity(payload.get("request"), "fresh-start request")
-            if op == "view-detach":
-                keys(payload, (*base, "id", "request", "revision", "route"))
+            if op in ("session-sync", "session-check"):
+                from . import feature_session
+                keys(payload, (*base, "id", "request", "stamp"))
+                feature = feature_session.sync(root, owner, space, ident, request, payload.get("stamp"), check_only=op=="session-check")
+            elif op in ("view-dispatch", "view-cancel"):
+                keys(payload, (*base, "id", "request", "revision", "token", "route", "generation"))
+                feature = L.transition_view(root, owner, space, ident, request, payload, op == "view-dispatch")
+            elif op == "view-detach":
+                keys(payload, (*base, "id", "request", "revision", "route", "generation"))
                 feature = L.detach_view(root, owner, space, ident, request, payload)
             elif op == "view-reserve":
-                keys(payload, (*base, "id", "request", "revision", "token", "route"))
+                keys(payload, (*base, "id", "request", "revision", "token", "route", "claim", "generation"))
                 feature = L.reserve_view(root, owner, space, ident, request, payload)
             elif op == "view-bind":
-                keys(payload, (*base, "id", "request", "tab", "pane", "view", "revision", "route"))
+                keys(payload, (*base, "id", "request", "tab", "pane", "view", "revision", "route", "generation"))
                 feature = L.bind_view(root, owner, space, ident, request, payload)
             else:
                 if op == "view-find":
-                    keys(payload, (*base, "id", "request", "route"))
-                    feature = L.find_view(root, owner, space, ident, request, payload.get("route"))
+                    keys(payload, (*base, "id", "request", "route", "generation", "checkOnly"))
+                    if type(payload.get("checkOnly", False)) is not bool:
+                        raise CatalogError("invalid-request", "Expected a read-only observation flag.")
+                    feature = L.find_view(root, owner, space, ident, request, payload.get("route"), payload.get("generation"), payload.get("checkOnly", False))
                 else:
                     keys(payload, (*base, "id", "request"))
                     action = {"fresh-start": L.fresh_start, "observe-start": L.reconcile}[op]

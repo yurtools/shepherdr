@@ -5,7 +5,8 @@
 import { View, div } from "gpui-kit";
 import { v_flex, InputState, Input } from "gpui-base";
 import { run, props, closeOverlay, theme, setShared } from "herdr";
-import { dialogFooter, TEXT, RADIUS, H } from "./ui.js";
+import { queueNativeFeature } from "./native-feature-routing.js";
+import { dialogFooter, TEXT, RADIUS, H, toast } from "./ui.js";
 
 export default class Prompt extends View {
   init(_props, cx) {
@@ -27,7 +28,8 @@ export default class Prompt extends View {
   submit() {
     const p = props();
     closeOverlay(p.overlay);
-    if (p.feature) setShared('workspace.feature.request', {rename:{id:p.feature,name:this.text.trim()},at:Date.now(),nonce:Math.random()});
+    if(p.nativeFeature){try{queueNativeFeature({...p.nativeFeature,type:'rename',name:this.text.trim()});}catch(e){toast({title:String(e.message??e),level:'info'});}return;}
+    if (p.feature) setShared('workspace.feature.request', {rename:{id:p.feature,space:p.featureSpace,name:this.text.trim()},at:Date.now(),nonce:Math.random()});
     else run(p.command.name, { ...(p.command.args ?? {}), name: this.text.trim() });
   }
 

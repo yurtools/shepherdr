@@ -88,9 +88,9 @@ export class FeatureCatalog {
   }
   async call(target, op, fields = {}) {
     const scope = featureScope(target);
-    if (!['capabilities', 'list', 'create', 'get', 'rename', 'status', 'session', 'create-native', 'fresh-start', 'observe-start', 'view-find', 'view-bind', 'view-reserve', 'view-detach'].includes(op))
+    if (!['capabilities', 'list', 'create', 'get', 'rename', 'status', 'session', 'create-native', 'fresh-start', 'observe-start', 'view-find', 'view-bind', 'view-reserve', 'view-detach', 'view-dispatch', 'view-cancel', 'session-sync', 'session-check'].includes(op))
       throw new FeatureCatalogError('error', 'invalid-request', 'Unknown Feature catalog operation.');
-    const mutates = ['create', 'rename', 'status', 'session', 'create-native', 'fresh-start', 'observe-start', 'view-bind', 'view-reserve', 'view-detach'].includes(op);
+    const mutates = ['create', 'rename', 'status', 'session', 'create-native', 'fresh-start', 'observe-start', 'view-bind', 'view-reserve', 'view-detach', 'view-dispatch', 'view-cancel', 'session-sync'].includes(op) || op==='view-find'&&fields.checkOnly!==true;
     try { return await this.request(scope, op, fields); }
     finally {
       // A mutation may have reached the owner even if its reply was lost.
@@ -127,7 +127,7 @@ export class FeatureCatalog {
       throw new FeatureCatalogError('error', 'invalid-reply', 'The owner did not return a Feature catalog answer.');
     }
     if (r.code !== 0 || out.error) {
-      if (['create-native','fresh-start','observe-start','view-find','view-bind','view-reserve','view-detach'].includes(op) &&
+      if (['create-native','fresh-start','observe-start','view-find','view-bind','view-reserve','view-detach','view-dispatch','view-cancel','session-sync','session-check'].includes(op) &&
           out.error?.code==='invalid-request' && out.error.message==='Unknown Feature catalog operation.')
         throw new FeatureCatalogError('unsupported','unsupported','This owner has no compatible native Feature launch helper.');
       throw new FeatureCatalogError(out.error?.code === 'unsupported' ? 'unsupported' : 'error', out.error?.code ?? 'error',
@@ -153,13 +153,15 @@ export class FeatureCatalog {
   }
   // Last successful rows are retained separately for every (route, core,
   // space). A late older refresh cannot replace a newer answer.
-  async list(scope) {
+  async list(scope, guard = null) {
     const key = this.key(scope);
     const seq = (this.generation.get(key) ?? 0) + 1;
     this.generation.set(key, seq);
     let next;
     try {
+      const before = guard ? await guard() : null;
       const features = await this.call(scope, 'list');
+      if(guard&&JSON.stringify(before)!==JSON.stringify(await guard())) throw new FeatureCatalogError('offline','owner-changed','The linked owner changed during refresh.');
       next = { status: 'ok', stale: false, features, fetchedAt: Date.now() };
     } catch (e) {
       const old = this.cached(scope);

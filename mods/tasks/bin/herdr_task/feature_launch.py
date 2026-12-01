@@ -393,6 +393,19 @@ def reconcile(root, owner, space, ident, request, run_result=None):
                 launch["invalidReceipt"] = True
             if isinstance(run_result.get("first_message"), dict) and type(run_result["first_message"].get("sent")) is bool:
                 launch["initialSent"] = run_result["first_message"]["sent"]
+        if row.get('sessionOwner'):
+            from .feature_session import sync_locked
+            try:
+                synced = sync_locked(root, records, owner, row, request)
+                if run_result is not None:
+                    F.atomic(root / "data/workspace-features.json", records)
+                return synced
+            except F.CatalogError as error:
+                state = 'failed' if launch.get('initialSent') is False else 'stopped' if error.code == 'stopped' else 'retained-unknown'
+                if launch.get('state') != state or run_result is not None:
+                    launch['state'] = state
+                    F.atomic(root / "data/workspace-features.json", records)
+                return row
         state, receipt = observe(owner, row, found)
         if launch.get("invalidReceipt") or (launch.get("reportedTerminal") and receipt and receipt["address"] != launch["reportedTerminal"]):
             state, receipt = "retained-unknown", None
@@ -504,7 +517,12 @@ def view_candidates(row, owner, route=None):
     return found
 
 
-def verified_launch(owner, row, request):
+def verified_launch(root, records, owner, row, request, check_only=False):
+    if row.get("sessionOwner"):
+        from .feature_session import sync_locked
+        return sync_locked(root, records, owner, row, request, check_only=check_only)["sessionOwner"]
+    if check_only:
+        refuse("retained-unknown", "No captured Feature provider proof; reopen before refreshing.")
     launch = row.get("launch") or {}
     if launch.get("request") != request or not launch.get("receipt"):
         refuse("retained-unknown", "No verified fresh-start receipt exists.")
@@ -516,13 +534,30 @@ def verified_launch(owner, row, request):
     return identity
 
 
-def find_view(root, owner, space, ident, request, route=None):
+def check_view_generation(row, identity, generation, mutation=False):
+    # View revision alone does not fence a recovered provider generation.
+    # Older native rows/clients without a provider proof keep the historical
+    # stage-2 initial-receipt checks, never an authority to rebind a new PID.
+    if generation is not None and generation != identity or (mutation and row.get('sessionOwner') and generation != identity):
+        refuse('view-changed', 'The Feature provider generation changed. Reconcile the exact owner first.')
+
+
+def find_view(root, owner, space, ident, request, route=None, generation=None, check_only=False):
     with F.writer(root, owner) as records:
         row = F.lookup(records, ident, space)
-        verified_launch(owner, row, request)
+        identity = verified_launch(root, records, owner, row, request, check_only=check_only)
+        check_view_generation(row, identity, generation)
         found = view_candidates(row, owner, route)
+        if row.get('sessionOwner') and (verified_launch(root, records, owner, row, request, check_only=check_only) != identity or view_candidates(row, owner, route) != found):
+            refuse('view-changed', 'The Feature owner or layout changed during observation.')
         # Swaps may momentarily contain both views; do not guess one.
         if len(found) > 1:
+            # An interrupted replacement may contain precisely the old bound
+            # view and its opposite mode in the same named tab. Do not decide
+            # which to close during observation. Explicit swap can finish it.
+            old = {key: row.get(key) for key in ("tab", "pane", "view")}
+            if len(found) == 2 and old in found and len({v['tab'] for v in found}) == 1 and {v['view'] for v in found} == {'chat','terminal'}:
+                return {**row, "observedView": None, "observedViews": found}
             refuse("view-ambiguous", "More than one primary Feature view exists.")
         return {**row, "observedView": found[0] if found else None}
 
@@ -535,7 +570,8 @@ def bind_view(root, owner, space, ident, request, payload):
         refuse("invalid-request", "Expected a primary view and its revision.")
     with F.writer(root, owner) as records:
         row = F.lookup(records, ident, space)
-        identity = verified_launch(owner, row, request)
+        identity = verified_launch(root, records, owner, row, request)
+        check_view_generation(row, identity, payload.get('generation'), mutation=True)
         found = view_candidates(row, owner, payload.get("route"))
         if found != [target]:
             refuse("view-unverified", "The owner layout does not uniquely contain this Feature view.")
@@ -558,9 +594,12 @@ def bind_view(root, owner, space, ident, request, payload):
                 view_candidates(row, owner, payload.get("route")) != [target]):
             refuse("view-unverified", "The Feature view changed during binding.")
         core_checked(owner)
+        if row.get('sessionOwner') and (verified_launch(root, records, owner, row, request) != identity or view_candidates(row, owner, payload.get('route')) != [target]):
+            refuse('view-changed', 'The Feature owner or view changed during binding.')
         if old != target:
             row.update(target, viewRevision=row.get("viewRevision", 0)+1)
         row.pop("viewPending", None)
+        row.pop("viewPhase", None)
         F.atomic(root / "data/workspace-features.json", records)
         return row
 
@@ -573,10 +612,16 @@ def reserve_view(root, owner, space, ident, request, payload):
         refuse("invalid-request", "Expected the current view revision.")
     with F.writer(root, owner) as records:
         row = F.lookup(records, ident, space)
-        verified_launch(owner, row, request)
+        identity = verified_launch(root, records, owner, row, request)
+        check_view_generation(row, identity, payload.get('generation'), mutation=True)
         if row.get("viewRevision", 0) != revision or view_candidates(row, owner, payload.get("route")) or row.get("viewPending"):
             return {**row, "viewGranted": False}
+        if row.get('sessionOwner') and (verified_launch(root, records, owner, row, request) != identity or view_candidates(row, owner, payload.get('route'))):
+            refuse('view-changed', 'The Feature owner or view changed during reservation.')
         row["viewPending"] = token
+        # An older stage-2 client may open immediately after reserve; its
+        # reservation cannot safely be revoked by a new controller.
+        row["viewPhase"] = "reserved" if payload.get("claim") == 1 else "legacy-uncertain"
         F.atomic(root / "data/workspace-features.json", records, durable=True)
         return {**row, "viewGranted": True}
 
@@ -588,7 +633,8 @@ def detach_view(root, owner, space, ident, request, payload):
         refuse("invalid-request", "Expected the current view revision.")
     with F.writer(root, owner) as records:
         row = F.lookup(records, ident, space)
-        identity = verified_launch(owner, row, request)
+        identity = verified_launch(root, records, owner, row, request)
+        check_view_generation(row, identity, payload.get('generation'), mutation=True)
         if row.get("viewRevision", 0) != revision or view_candidates(row, owner, payload.get("route")):
             refuse("view-changed", "The Feature view is still open or changed.")
         if row.get("viewPending"):
@@ -605,7 +651,33 @@ def detach_view(root, owner, space, ident, request, payload):
                 view_candidates(row, owner, payload.get("route"))):
             refuse("view-unverified", "The Feature view changed during detach.")
         core_checked(owner)
+        if row.get('sessionOwner') and (verified_launch(root, records, owner, row, request) != identity or view_candidates(row, owner, payload.get('route'))):
+            refuse('view-changed', 'The Feature owner or view changed during detach.')
         # Preserve the last mode and process for reopening, not reusable view IDs.
         row.update(tab=None, pane=None, viewRevision=revision+1)
         F.atomic(root / "data/workspace-features.json", records)
+        return row
+
+
+def transition_view(root, owner, space, ident, request, payload, dispatch):
+    token = F.identity(payload.get("token"), "view request")
+    revision = payload.get("revision")
+    if type(revision) is not int or revision < 0:
+        refuse("invalid-request", "Expected the current view revision.")
+    with F.writer(root, owner) as records:
+        row = F.lookup(records, ident, space)
+        identity = verified_launch(root, records, owner, row, request)
+        check_view_generation(row, identity, payload.get('generation'), mutation=True)
+        if (row.get("viewRevision", 0) != revision or row.get("viewPending") != token
+                or row.get("viewPhase") != "reserved" or view_candidates(row, owner, payload.get("route"))):
+            refuse("view-changed", "The view claim changed or opening may already be in flight. Reconcile the layout; do not replay.")
+        if row.get('sessionOwner') and (verified_launch(root, records, owner, row, request) != identity or view_candidates(row, owner, payload.get('route'))):
+            refuse('view-changed', 'The Feature owner or view changed during reservation.')
+        if dispatch:
+            row["viewPhase"] = "dispatched"
+        else:
+            row.pop("viewPending", None)
+            row.pop("viewPhase", None)
+            row["viewRevision"] = revision + 1
+        F.atomic(root / "data/workspace-features.json", records, durable=True)
         return row

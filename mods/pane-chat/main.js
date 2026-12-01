@@ -26,6 +26,7 @@ import { endAgent } from "./core/menus.js";
 import { companionFor, boundAgent, closeCompanion, requestCompanionMode, companionAgent } from "./companions.js";
 import { popupBounds, popupAt } from "./popup.js";
 import { workspaceCall } from "./workspace-store.js";
+import { nativeFeatureRef, queueNativeFeature } from "./native-feature-routing.js";
 import { remoteMachine, remoteTerminal, reopenRemote, foregroundKind } from "./core/remote-session.js";
 
 const CHAT = "chat";
@@ -152,6 +153,8 @@ export default class Pane extends View {
 
   // Terminal → Chat: the chat takes this agent pane's spot.
   toChat(p, cx) {
+    const native=nativeFeatureRef(p.pane,p.terminal);
+    if(native){try{queueNativeFeature({...native,type:'swap',mode:'chat'});}catch(e){toast({title:plainError(e),level:'info'});}return;}
     const open = chatOf(p.terminal);
     if (open) { run("pane.focus", { pane: open }); return; }
     if (this.busy) return;
@@ -193,6 +196,8 @@ export default class Pane extends View {
   // so the terminal is back in the same spot.
   toTerminal(chat, cx) {
     const terminal = agentOf(chat);
+    const native=nativeFeatureRef(chat,terminal);
+    if(native){try{queueNativeFeature({...native,type:'swap',mode:'terminal'});}catch(e){toast({title:plainError(e),level:'info'});}return;}
     if(terminals().some(k=>k.address===terminal&&k.labels?.['herdr.role']==='feature'&&
         (remoteMachine(terminal)||k.labels?.['herdr.feature.start']))){
       toast({title:'Linked Feature Assistants are not enabled yet.',level:'info'});return;
@@ -232,10 +237,18 @@ export default class Pane extends View {
   // first, in the header itself ("End Claude Code?" End agent / Cancel): this.ending.
   closeChat(chat) {
     if (companionFor(chat)) { closeCompanion(chat); return; }
+    const native=nativeFeatureRef(chat,agentOf(chat));
+    if(native){try{queueNativeFeature({...native,type:'close'});}catch(e){toast({title:plainError(e),level:'info'});}return;}
     this.ending = false;
     const terminal = agentOf(chat);
     if (terminal && !terminals().find(k=>k.address===terminal)?.labels?.["herdr.feature"]) run("terminal.kill", { terminal });
     run("pane.close", { pane: chat });
+  }
+
+  closePane(pane) {
+    const native=nativeFeatureRef(pane);
+    if(native){try{queueNativeFeature({...native,type:'close'});}catch(e){toast({title:plainError(e),level:'info'});}return;}
+    run('pane.close',{pane});
   }
 
   // Chat | Terminal: the shared switch (ui.js segmented), as the task view's header has it.
@@ -342,7 +355,7 @@ export default class Pane extends View {
         .child(this.button(t, `ph-r-${pane}`, "split-right", "pane.split", { direction: "right", pane }))
         .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))
         .child(this.button(t, `ph-z-${pane}`, self.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }))
-        .when(!entry && !extra, el => el.child(this.button(t, `ph-x-${pane}`, "close", "pane.close", { pane })))
+        .when(!entry && !extra, el => el.child(this.button(t, `ph-x-${pane}`, "close", null, null, () => this.closePane(pane))))
         .when(Boolean(entry) && !extra, el => el.child(this.button(t, `ph-x-${pane}`, "close", null, null, () => { if(terminals().find(k=>k.address===entry?.terminal||k.address===entry?.address)?.labels?.["herdr.feature"])this.closeChat(pane);else this.ending = true; }))))
       .when(canSwitch, (el) => el.child(this.switcher(t, `ph-mode-${pane}`, chatMode,
         (cx) => extra ? this.extraMode(extra, "chat", cx) : this.toChat(self, cx),

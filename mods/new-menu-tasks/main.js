@@ -1,5 +1,5 @@
 import { launcherAgents } from "./workspace-store.js";
-import { workspaceCall, startFeature } from "./features.js";
+import { workspaceCall, startFeature, REMOTE_FEATURES_ENABLED } from "./features.js";
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, knownAgents, run, setShared, openOverlay, closeOverlay, props, window, keys } from "herdr";
@@ -76,7 +76,7 @@ export default class NewMenu extends View {
       .child(this.row("coordinator", svg("mods/coordinator/network.svg").size(14), aRow.label, coordinate,
         aRow.hint, canCoordinate))
       .child(this.row("browser", svg("mods/coordinator/network.svg").size(14), "New browser tab…", () => openOverlay({mod:"workspace-launchers",kind:"dialog",width:640,height:490,props:{mode:"browser"}})))
-      .child(this.row("feature", svg("mods/coordinator/network.svg").size(14), "Start feature…", () => startFeature(space), space?.machine ? "Local spaces only for now" : "", Boolean(space&&!space.machine)))
+      .child(this.row("feature", svg("mods/coordinator/network.svg").size(14), "Start feature…", () => startFeature(space), space?.machine&&!REMOTE_FEATURES_ENABLED ? "Local spaces only for now" : "", Boolean(space&&(!space.machine||REMOTE_FEATURES_ENABLED))))
       .children(this.catalog.chats.map(chat => this.row(`web-${chat.id}`, svg("mods/coordinator/network.svg").size(14), chat.name, () => { setShared("workspace.browser.request",{...chat,space:space?.id,at:Date.now(),nonce:Math.random()}); })))
       .child(div().h(28).flex_none().px(8).flex().items_center().text_size(TEXT.label).font_medium().text_color(t.dim).child(NEW_MENU.agents))
       .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar()

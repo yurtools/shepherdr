@@ -7,7 +7,8 @@ mock.module('herdr',()=>fakeHerdr({appHome:()=>'/app',home:()=>'/person',spaces:
  shared:(k:string)=>state.get(k),setShared:(k:string,v:any)=>state.set(k,v),run:(cmd:string,args:any)=>calls.push([cmd,args]),openOverlay:(spec:any)=>calls.push(['overlay',spec]),
  hc:async(args:any)=>{calls.push(['hc',args]);return {code:0,stdout:JSON.stringify(args[0]==='run'?{address:'t-new',first_message:{sent:true}}:args[0]==='ls'?{terminals:ts}:args[0]==='get'?ts.find(t=>t.address===args[1])??{}:{})}},
  exec:async(bin:string,args:string[])=>{calls.push([bin,args]);if(args[1]==='feature-update'){const p=JSON.parse(args[2]);rows=rows.map(r=>r.id===p.id?{...r,...p}:r);return {code:0,stdout:JSON.stringify(rows.find(r=>r.id===p.id))};}return {code:0,stdout:bin==='herdr-app'?'{"tab":"feature-tab","pane":"feature-pane"}':JSON.stringify({features:rows}),stderr:''};}}));
-const {openFeature,featureSettings,startFeature,watchFeatures}=await import('../mods/workspace-launchers/features.js');
+const {openFeature,featureSettings,startFeature,watchFeatures,executeNativeFeature,refreshLinkedFeatures}=await import('../mods/workspace-launchers/features.js');
+const {nativeFeatureDraftKey}=await import('../mods/workspace-launchers/native-feature-routing.js');
 beforeEach(()=>{calls=[];ps=[];ts=[];ss=[{id:'space',tabs:[]}];rows=[{...record}];state=new Map();});
 const record:any={id:'stable-feature',space:'space',name:'Browser tabs',folder:'/repo',settings:{agent:'codex',profile:'account-two'},session:'saved-id',home:'/account-two',argv:['env','CODEX_HOME=/account-two','codex']};
 test('a feature opens with its persistent identity, original account and resumable record',async()=>{
@@ -105,4 +106,46 @@ test('the linked plus and reply entry points cannot queue legacy creation, even 
 test('a native owner claim cannot enter the legacy local launch path on its owner window',async()=>{
   await expect(openFeature({...record,creation:'native-digest',started:false,session:null})).rejects.toThrow('local spaces');
   expect(calls).toEqual([]);
+});
+
+
+test('source native open/change requests keep exact scope and view targets and do not focus after selection changes',async()=>{
+ const scope={machine:'peer',owner:'core-peer',space:'space'},calls:any[]=[];
+ const view={tab:'peer/tab',pane:'peer/pane',address:'peer/t1',view:'terminal'};
+ const c:any={restore:async(...a:any[])=>calls.push(['restore',...a]),reconcile:async(...a:any[])=>{calls.push(['reconcile',...a]);return {view};},
+  openPrimary:async(...a:any[])=>calls.push(['open',...a]),primary:async(...a:any[])=>({view}),swap:async(...a:any[])=>calls.push(['swap',...a])};
+ const action={scope,id:'same-id',request:'claim',terminal:'peer/t1',pane:'peer/pane',tab:'peer/tab',token:'once',selection:'selected'};
+ await executeNativeFeature({...action,type:'open'},c,()=>'other-tab');
+ expect(calls.map(x=>x[0])).toEqual(['restore','reconcile']);
+ await executeNativeFeature({...action,type:'swap',mode:'chat'},c,()=>'selected');
+ expect(calls.at(-1).slice(0,6)).toEqual(['swap',scope,'same-id','claim','chat',view]);
+ await expect(executeNativeFeature({...action,pane:'peer/reused',type:'swap',mode:'chat'},c,()=>'selected')).rejects.toThrow('original Feature view changed');
+ expect(calls.filter(x=>x[0]==='swap')).toHaveLength(1);
+});
+
+test('a late scoped native list cannot replace a newer route/core observation, and offline is not empty',async()=>{
+ const space={id:'peer/space',machine:'peer'},scope1={machine:'peer',owner:'owner-one',space:'space'},scope2={...scope1,owner:'owner-two'};
+ let owner='owner-one',offline=false,resolveOld:any;
+ const hc=async()=>({code:0,stdout:JSON.stringify({machines:[{name:'peer',state:offline?'offline':'connected',id:owner}]})});
+ let started=false;const c:any={list:async(s:any)=>s.owner==='owner-one'?await new Promise(r=>{resolveOld=r;started=true;}):{status:'ok',stale:false,features:[{id:'same-id',name:'Owner two',log:'/owner-only/sessions/log',home:'/owner-only/home',argv:['codex'],context:'private context'}],fetchedAt:2}};
+ const older=refreshLinkedFeatures(space,c,hc);while(!started)await Promise.resolve();
+ owner='owner-two';const latest=await refreshLinkedFeatures(space,c,hc);
+ expect(latest.scope).toEqual(scope2);resolveOld({status:'ok',stale:false,features:[{id:'same-id',name:'Owner one'}],fetchedAt:1});await older;
+ expect(state.get('workspace.linked-features')[space.id].scope).toEqual(scope2);
+ expect(state.get('workspace.linked-features')[space.id].features[0].name).toBe('Owner two');
+ expect(state.get('workspace.linked-features')[space.id].features[0]).not.toHaveProperty('log');
+ expect(state.get('workspace.linked-features')[space.id].features[0]).not.toHaveProperty('home');
+ expect(state.get('workspace.linked-features')[space.id].features[0]).not.toHaveProperty('context');
+ offline=true;const unavailable=await refreshLinkedFeatures(space,c,hc);expect(unavailable.stale).toBe(true);expect(unavailable.features[0].name).toBe('Owner two');
+});
+
+
+test('Feature drafts stay with durable owner, bare space and ID across recovered terminal and alias, not a local twin',()=>{
+ const binding={owner:'core-a',space:'same-space',id:'same-feature',request:'request',terminal:'t1'};
+ const key=nativeFeatureDraftKey(binding);
+ expect(key).toMatch(/^native-feature-[0-9a-f]{64}$/);
+ expect(nativeFeatureDraftKey({...binding,terminal:'t99'})).toBe(key);
+ expect(nativeFeatureDraftKey({...binding,owner:'core-b'})).not.toBe(key);
+ expect(nativeFeatureDraftKey({...binding,space:'other-space'})).not.toBe(key);
+ expect(nativeFeatureDraftKey({owner:'o'.repeat(128),space:'s'.repeat(128),id:'f'.repeat(128)})?.length).toBeLessThan(100);
 });

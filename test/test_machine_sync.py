@@ -463,6 +463,67 @@ class Sync(unittest.TestCase):
         self.assertTrue((self.homes["alpha"] / ".local/share/shepherdr/LAYOUT").is_file())
         self.assertEqual(self.stamp("alpha")["version"], m["version"])
 
+    def test_feature_bundle_on_helper_only_target_and_transitive_sync(self):
+        # Real zipapp and real protected template; the receiving machines have no
+        # desktop install. The fake hc above executes INSTALL in their own homes.
+        self.write(self.local, ".local/bin/herdr-task", base.bundle())
+        self.write(self.local, ".config/herdr-core/templates/feature.md",
+                   (Path(home_guard.ROOT) / "templates/feature.md").read_bytes())
+        viewer = Path(home_guard.ROOT) / "web/dist/artifact-viewer.html"
+        if viewer.is_file():
+            self.write(self.local, "artifact/viewer.html", viewer.read_bytes())
+        self.allow_migration = True
+
+        def catalog(target, op, **fields):
+            home = self.homes[target]
+            wire = {"version": 1, "owner": f"core-{target}", "space": "same-space", "op": op, **fields}
+            r = REAL_RUN([sys.executable, str(home / ".local/bin/herdr-task"), "feature-catalog", json.dumps(wire)],
+                         capture_output=True, text=True, timeout=10,
+                         env={"HOME": str(home), "PATH": os.environ["PATH"], "TMPDIR": str(home / "tmp")})
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            return json.loads(r.stdout)
+
+        for name, home in self.homes.items():
+            self.write(home, ".local/state/herdr-core/default/core.json", json.dumps({"id": f"core-{name}"}).encode())
+            self.write(home, ".local/state/herdr-core/default/docs.json", json.dumps(
+                {"herdr-app": {"value": {"spaces": [{"id": "same-space"}]}}}).encode())
+
+        self.assertEqual(self.sync("alpha")["state"], "current")
+        self.assert_complete("alpha", machines.manifest())
+        self.assertEqual(catalog("alpha", "capabilities")["capabilities"], {
+            "catalog": 1, "featureTemplatePresent": True, "approvalHelperPresent": True, "remoteLaunch": False})
+        self.assertEqual(catalog("alpha", "create", id="same-id", name="Only alpha")["feature"]["name"], "Only alpha")
+        self.assertFalse((self.homes["alpha"] / ".config/herdr-app/mods").exists())
+        # A helper-only sender passes along the *installed* bundle and template
+        # from its stamp, not the controller's source or Feature data.
+        alpha = self.homes["alpha"]
+        entry = alpha / ".local/bin/herdr-task"
+        where = layout.Where(home=str(alpha), env={}, mac=False)
+        with mock.patch.multiple(machines, HOME=str(alpha), APP_HOME=str(alpha / ".config/herdr-app"),
+                                 ENTRY=str(entry), PACKAGE=str(entry / "herdr_task"),
+                                 STORE=where.path("tasks"), MACHINES=str(Path(where.path("tasks")) / ".machines.json"),
+                                 WHERE=where, bundle=entry.read_bytes):
+            m = machines.manifest()
+            role = next(f for f in m["files"] if f["path"].endswith("/feature.md"))
+            self.assertTrue(role["protect"])
+            self.assertEqual(role["at"], self.stamp("alpha")["files"][role["path"]]["at"])
+            self.assertEqual(self.sync("beta")["state"], "current")
+            self.assert_complete("beta", m)
+            self.assertEqual(catalog("beta", "capabilities")["capabilities"]["catalog"], 1)
+            self.assertTrue(catalog("beta", "capabilities")["capabilities"]["featureTemplatePresent"])
+            self.assertFalse((self.homes["beta"] / ".config/herdr-app/mods").exists())
+            self.assertEqual(catalog("beta", "list")["features"], [])
+            self.assertEqual(catalog("beta", "create", id="same-id", name="Only beta")["feature"]["name"], "Only beta")
+            self.assertEqual(catalog("alpha", "get", id="same-id")["feature"]["name"], "Only alpha")
+            self.write(self.homes["beta"], role["path"], b"locally customized Feature template")
+            self.assertEqual(self.sync("beta")["state"], "drift")
+            self.assertEqual((self.homes["beta"] / role["path"]).read_bytes(), b"locally customized Feature template")
+            self.assertEqual(catalog("beta", "get", id="same-id")["feature"]["name"], "Only beta")
+        largest = max(n for _, _, n in self.calls)
+        self.assertLessEqual(largest, LIMIT)
+        self.assertEqual({name for name, _, _ in self.calls}, {"alpha", "beta"})
+        print(f"Feature helper-only alpha → beta: real bundle and protected template; independent catalogs; largest stdin={largest:,} / {LIMIT:,} bytes.")
+
     def test_missing_stamp_repaired_without_retransmitting(self):
         m = machines.manifest()
         self.assertEqual(self.sync()["state"], "current")

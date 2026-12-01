@@ -49,6 +49,8 @@ switches views without launching another account or claiming a companion's agent
 `herdr-task` maintains task records, ownership, scheduling and approval policy.
 The Bun service and React web app reuse shared logic, with explicit native/web
 boundaries documented in [parity scope](parity.md).
+The [machine-owned Feature catalog contract](feature-catalog.md) is the record
+and helper foundation for remote Features; remote launch remains guarded.
 
 Feature records have durable IDs independent of tabs and panes. Worker ownership
 is bound to those records; a working worker keeps the Feature active even when

@@ -39,7 +39,7 @@ from .news import news_send, send_or_hold, typing
 # current is skipped, an older copy never replaces a newer one, and a template someone changed
 # there is kept (--force replaces it). Nothing else there is touched.
 
-ROLES = ("assistant", "worker", "reviewer")
+ROLES = ("assistant", "worker", "reviewer", "feature")
 ARTIFACT_HOME = ".local/share/herdr/artifacts"
 # The installed web app's artifact viewer in one file (bin/shepherdr installs web/dist there), synced beside herdr-artifact
 VIEWER_BUILT = os.path.join(".local", "share", "shepherdr", "web", "dist", "artifact-viewer.html")

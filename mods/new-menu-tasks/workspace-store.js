@@ -1,4 +1,10 @@
 import { appHome, exec, panes, shared, setShared } from 'herdr';
+import { FeatureCatalog } from './core/feature-catalog.js';
+
+// The existing workspace-state calls below remain local-only. Linked Feature
+// consumers must supply the trusted route, owner core ID and space to this API.
+export const featureCatalog = new FeatureCatalog((argv,on) =>
+ exec(argv[0],argv.slice(1),{on,timeout:30000}));
 export async function workspaceCall(command, payload = {}) {
  const r = await exec('python3', [`${appHome()}/mods/workspace-launchers/bin/workspace-state`, command, JSON.stringify(payload)], { timeout: 20000 });
  let out; try { out=JSON.parse(r.stdout); } catch { throw new Error(r.stderr || 'Workspace data could not be read.'); }

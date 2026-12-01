@@ -40,6 +40,9 @@ class WorkspaceState(unittest.TestCase):
   rec=self.call('feature-get',{'id':a['id']});self.assertEqual((rec['session'],rec['home'],rec['terminal'],rec['view']),('saved-session','/second','recovered','chat'))
   self.assertTrue(rec['started'])
   self.assertEqual(len(self.call('features')['features']),2)
+ def test_remote_create_refused_before_writing(self):
+  self.call('feature-create',{'space':'peer/one','name':'Wrong owner'},ok=False)
+  self.assertFalse((self.root/'data/workspace-features.json').exists())
  def test_ai_title_never_overwrites_manual_rename(self):
   a=self.call('feature-create',{'space':'one','autoName':True})
   self.call('feature-update',{'id':a['id'],'name':'My title'})

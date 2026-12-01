@@ -755,13 +755,22 @@ def own_review_command(req,ctx):
  except (ValueError,IndexError):return False
 
 def own_feature_name(req,ctx):
- if ctx.get('role')!='feature' or not ctx.get('feature'):return False
+ from .features import bare, owns_title, title_fields, parse_payload
+ ident,space=ctx.get('feature'),ctx.get('space')
+ if ctx.get('role')!='feature' or ctx.get('task') or not bare(ident) or not bare(space):return False
+ if not bare(ctx.get('terminal')):return False
  words=plain_command(shell_value(req)) or []
  if words and words[0] in ('python','python3'):words=words[1:]
- if len(words)!=3 or words[:2]!=[str(app_home()/'mods/workspace-launchers/bin/workspace-state'),'feature-name']:return False
+ if len(words)!=3 or words[1]!='feature-name':return False
  try:
-  value=json.loads(words[2])
-  return set(value)=={'id','name'} and value['id']==ctx['feature'] and isinstance(value['name'],str) and 0<len(value['name'].strip())<=80
+  value=parse_payload(words[2])
+  # Existing local prompts supplied only the ID. Resolve its space from the
+  # same durable record, not a guessed/default space or a qualified address.
+  if words[0]==str(app_home()/'mods/workspace-launchers/bin/workspace-state'):
+   if isinstance(value,dict) and set(value)=={'id','name'}:value={**value,'space':space}
+  elif words[0]!=str(Path.home()/'.local/bin/herdr-task'):return False
+  return (title_fields(value) and value['id']==ident and value['space']==space
+          and owns_title(app_home(),ident,space))
  except (ValueError,TypeError,KeyError):return False
 
 def evaluate(path, terminal=None, audit_decision=True):

@@ -155,6 +155,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   service/spaces-sidebar.test.ts.
 - Native render fixtures that import tabs-tasks should run in a separate Bun process: dirs/local/bridge cache fake
   paths across test suites under the CI-pinned Bun version (see service/feature-titles.test.ts).
+- If the preloaded root Bun suite fails only in the `lib/local.js` and `lib/bridge.js` fixtures, run
+  `service/local.test.ts` alone and `bun test --isolate service core web`. Record the original and isolated results;
+  do not change accepted source merely to hide fixture interference.
 - Retained native `InputState.new()` cannot run during render; allocate it in init, load or event callbacks.
   A scratch loaded-state `herdr-app check --print-spec` exercises eager materialization, not pixels.
 - For safe native permission strip checks, use `test/fixtures/chat-permission-native.js` in a scratch mod

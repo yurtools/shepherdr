@@ -7,8 +7,8 @@ const Chat=new Function('sameSession','REMOTE_UNREADY',`return class { ${source.
 const session='12345678-1234-4321-1234-123456789abc',log=`/owner/profile/sessions/rollout-2026-12-01-${session}.jsonl`;
 test('native Feature Chat retains the composer and pending text over failed and exact recovered observations',async()=>{
  const ch:any=new Chat(),msg={id:'held',text:'Retain this unsent draft'};
- Object.assign(ch,{addr:'linked/t1',path:log,kind:'codex',phase:'ready',pending:[],queue:[msg],box:{value:()=> 'unsent composer'},t:{pid:10,foreground:{pid:11}},
-   reset(){},set(p:string){this.phase=p},saveSoon(){this.saved=(this.saved??0)+1},verifyNativeFeature:async()=>{throw Error('Retained shell')}});
+ Object.assign(ch,{addr:'linked/t1',path:log,kind:'codex',phase:'ready',pending:[],queue:[msg],box:{value:()=> 'unsent composer'},t:{pid:10,foreground:{pid:11}},saved:0,
+   reset(){},set(p:string){this.phase=p},saveSoon(){this.saved++},verifyNativeFeature:async()=>{throw Error('Retained shell')}});
  await ch.locateNativeFeature({});
  expect(ch.phase).toBe('unsupported');expect(ch.remoteUnavailable).toBe(true);expect(ch.queue).toEqual([]);
  expect(ch.pending[0]).toMatchObject({msg,notAttempted:true,failed:REMOTE_UNREADY});

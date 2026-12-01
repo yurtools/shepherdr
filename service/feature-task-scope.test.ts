@@ -47,6 +47,9 @@ test('copied remote worker permissions are explicitly unavailable and only the e
   const worker={address:'peer/t2',state:'live',foreground:{name:'claude',pid:12},labels:{'herdr.task':row.key,'herdr.task.space':'sp1','herdr.feature':'f1','herdr.feature.binding':JSON.stringify(binding)}};
   const key={machine,slug:'project',id:1};
   expect(liveTaskTerminal(worker,key,row)).toBe(true);
+  const view={key:{...key,folder},space,feature:"f1",featureOwner:binding,terminal:"peer/t2"};
+  expect(liveTaskTerminal(worker,{...key,folder},view)).toBe(true);
+  expect(liveTaskTerminal({...worker,address:"peer/t9"},{...key,folder},view)).toBe(false);
   expect(liveTaskTerminal({...worker,address:'other/t2'},key,row)).toBe(false);
   expect(liveTaskTerminal({...worker,address:'peer/t9'},key,row)).toBe(false);
   expect(liveTaskTerminal({...worker,labels:{...worker.labels,'herdr.feature.binding':JSON.stringify({...binding,request:'other'})}},key,row)).toBe(false);

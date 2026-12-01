@@ -47,7 +47,14 @@ export function liveTaskTerminal(term, key, task) {
   if (space && (bareSpace(space) !== bareSpace(task.space) || (space.includes('/') && addressMachine(space) !== (key.machine ?? null)))) return false;
   if ((labels['herdr.feature'] ?? null) !== (task.feature ?? null)) return false;
   if (task.feature && (!space || !sameFeatureBinding(task.featureOwner, workerFeatureBinding(labels)))) return false;
-  if (task.featureOwner && ![...(task.agents ?? []), ...(task.reviewers ?? [])].some(a=>qualifyAddress(key.machine,a.address)===term.address)) return false;
+  if (task.featureOwner) {
+    const recorded=[...(task.agents??[]),...(task.reviewers??[])].some(a=>qualifyAddress(key.machine,a.address)===term.address);
+    // Task Chat has the already resolved exact view, not the entire task
+    // record. Its keyed, non-historical selected worker is the same proof.
+    const selected=task.key && typeof task.key==="object" && taskIdentity(task.key)===taskIdentity(key)
+      && !task.historical && task.terminal===term.address;
+    if(!recorded&&!selected)return false;
+  }
   if (term.program?.key === 'shell' || term.program?.shell) return false;
   const fg = term.foreground;
   const shell = /^-?(?:(?:ba|da|z|fi|k|tc|c)?sh|nu|pwsh)$/.test(String(fg?.name ?? '').split('/').pop());

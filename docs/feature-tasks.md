@@ -117,7 +117,9 @@ unbound native task actions refuse rather than redirect to a new owner. `feature
 projection, not an authorization or an independent session verifier:
 recheck the link/provider at the action boundary, and pass the
 owner-side guard. Do not use cached running state, infer scope from an
-address, or enable generic web Feature chat/recovery. Service task rows and
+address, or enable generic web Feature chat/recovery. Generic web
+delivery/restart for native-bound workers is also refused until the
+dedicated Stage 4 route carries their original task binding. Service task rows and
 `Compat.taskOf` retain the binding and canonical list identity. Review uses
 machine plus recorded space and exact Feature binding; for an ordinary
 space Review/news remain aggregate across its Features. Legacy news whose

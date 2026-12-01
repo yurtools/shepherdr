@@ -158,7 +158,7 @@ export async function findMachines(go: boolean) {
 const asPerson = (hub: Hub) => (args: string[]) => args[0] === "send" ? hub.send(args[1], args[2]) : hc(args);
 // Stage 4 owns remote Feature web lifecycle. A native owner row is not a
 // generic web agent destination (even if serving from its owner machine).
-const nativeFeatureWeb = (t:any,a:string) => !!t?.labels?.['herdr.feature.start'] || a.includes('/') && t?.labels?.['herdr.role']==='feature';
+const nativeFeatureWeb = (t:any,a:string) => !!t?.labels?.['herdr.feature.start'] || !!t?.labels?.['herdr.feature.binding'] || a.includes('/') && t?.labels?.['herdr.role']==='feature';
 function chatIo(hub:Hub,a:string,t:any,reader?:any){
   const base={hc:asPerson(hub),send:(addr:string,text:string,condition:"idle"|"working")=>hub.send(addr,text,condition),sleep:(ms:number)=>Bun.sleep(ms),status:()=>hub.terminals.get(a)?.status?.state??null};
   if(nativeFeatureWeb(t,a))return {...base,verify:async()=>{throw new Error(REMOTE_UNREADY);},hc:async()=>remoteFailure()};

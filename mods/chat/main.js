@@ -87,7 +87,7 @@ import { Dictation, BUN_PATH, warmAudio } from "./dictate.js";
 const DICT_SLOW = 5000;
 const UNREAD_APPROVAL = "Approval request details unavailable";
 const approvalTitle = title => title === "Claude asks for something the chat can't read" ? UNREAD_APPROVAL : title;
-import { openWorkerView } from "./task-view.js";
+import { openWorkerView, checkedTaskCore } from "./task-view.js";
 import { activeTaskThread, updateTaskThread } from "./task-thread-state.js";
 import { liveTaskTerminal } from "./core/task-owner.js";
 import { PanelHost, inner, openTaskThread, backToTasks, requestWorkerTerminal, THREAD, STACK as TASKS_STACK, BODY as THREAD_BODY, CHAT as THREAD_CHAT, TERM as THREAD_TERM, PR as THREAD_PR, BROWSER as THREAD_BROWSER } from "./panel.js";
@@ -841,9 +841,11 @@ export default class Chat extends View {
   async readRemoteAsks(cx) {
     const machine = this.machine, address = this.addr, local = address.slice(machine.length + 1);
     const epoch = this.readEpoch;
+    if(this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
     this.loadAskEnds();
     const late=this.askEnds.filter(e=>e.how==="No longer waiting"&&Date.now()-(e.endedAt??0)<120000).map(e=>e.id);
     const r = await exec("hc", ["exec", "--on", machine, "sh", "-c", REMOTE_LIST, "x", local, ...new Set([...this.asks.map(a=>a.id),...late])],{timeout:15000});
+    if(this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
     if (r.code !== 0 || this.machine !== machine || this.addr !== address || this.readEpoch !== epoch || this.historyClosed) return;
     const reqs = new Map(), ends = new Map(), statuses = new Map(), advice = new Map();
     for (const line of String(r.stdout ?? "").split("\n")) {
@@ -1008,7 +1010,13 @@ export default class Chat extends View {
     const address = this.addr, epoch = this.readEpoch, machine = ask.machine ?? this.machine;
     const hash = ask.requestHash ?? requestHash(ask.req);
     return startNativePermission(ask,machine,action,cx,async () => {
-      if (machine) await answerRemote(machine,ask.id,text,how,ask.req);
+      if (machine) {
+        if(this.taskView?.featureOwner){
+          await checkedTaskCore(machine,this.taskView.featureOwner);
+          if(this.addr!==address||this.readEpoch!==epoch||this.historyClosed)throw new Error("The worker conversation changed. Refresh the original request.");
+        }
+        await answerRemote(machine,ask.id,text,how,ask.req);
+      }
       else await answerAsk(this.askDir,ask.id,text,how,ask.req);
       if (action === 'terminal' && this.addr === address && this.readEpoch === epoch && !this.historyClosed &&
           !(worker ? [...this.shownAsks.values()] : this.asks).some(a=>a.id===ask.id && (a.requestHash??requestHash(a.req))!==hash)) {
@@ -1399,7 +1407,11 @@ export default class Chat extends View {
     }
     const address=this.addr, epoch=this.readEpoch;
     const current=()=>address===this.addr&&epoch===this.readEpoch&&!this.historyClosed&&!this.swapping;
+    if(this.taskView?.featureOwner)try{await checkedTaskCore(this.taskKey.machine,this.taskView.featureOwner);}
+    catch(e){if(!current())return false;if(readOnly)throw e;this.remoteUnavailable=true;this.set("unsupported",cx);return false;}
     const r = await hc(["get", address, "--json"]);
+    if(this.taskView?.featureOwner)try{await checkedTaskCore(this.taskKey.machine,this.taskView.featureOwner);}
+    catch(e){if(!current())return false;if(readOnly)throw e;this.remoteUnavailable=true;this.set("unsupported",cx);return false;}
     if(!current())return false;
     let t = null;
     try { t = JSON.parse(r.stdout || "null"); } catch {}
@@ -2104,6 +2116,14 @@ export default class Chat extends View {
       return remoteChatIo({...io,checkSession:async t=>{
         const live=await this.verifyNativeFeature();
         return live.address===address&&live.record.kind===kind&&sameSession(kind,path,live.record.log)&&JSON.stringify(terminalStamp(t))===JSON.stringify(live.stamp);
+      }},address,kind,expected);
+    }
+    if(this.taskView?.featureOwner&&address?.includes('/')){
+      const view=this.taskView,key=this.taskKey;
+      return remoteChatIo({...io,checkSession:async t=>{
+        if(this.taskView!==view||!liveTaskTerminal(t,key,view))return false;
+        try{await checkedTaskCore(key.machine,view.featureOwner);}catch{return false;}
+        return io.checkSession?io.checkSession(t):true;
       }},address,kind,expected);
     }
     return remoteChatIo(io,address,kind,expected);

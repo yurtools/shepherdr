@@ -21,6 +21,13 @@ function unwrap(value, machine, field) {
   }
   throw invalid(`Invalid ${field} ID for this owner machine.`);
 }
+export function featureId(scope, value, field = 'Feature') {
+  return unwrap(value, featureScope(scope).machine, field);
+}
+export function qualifiedFeatureId(scope, value, field = 'Feature') {
+  const {machine} = featureScope(scope), id = unwrap(value, machine, field);
+  return machine ? `${machine}/${id}` : id;
+}
 export function featureScope(target) {
   const { machine = null, owner, space } = target;
   if (!bare(owner) || (machine !== null && (typeof machine !== 'string' ||
@@ -81,9 +88,9 @@ export class FeatureCatalog {
   }
   async call(target, op, fields = {}) {
     const scope = featureScope(target);
-    if (!['capabilities', 'list', 'create', 'get', 'rename', 'status', 'session'].includes(op))
+    if (!['capabilities', 'list', 'create', 'get', 'rename', 'status', 'session', 'create-native', 'fresh-start', 'observe-start', 'view-find', 'view-bind', 'view-reserve', 'view-detach'].includes(op))
       throw new FeatureCatalogError('error', 'invalid-request', 'Unknown Feature catalog operation.');
-    const mutates = ['create', 'rename', 'status', 'session'].includes(op);
+    const mutates = ['create', 'rename', 'status', 'session', 'create-native', 'fresh-start', 'observe-start', 'view-bind', 'view-reserve', 'view-detach'].includes(op);
     try { return await this.request(scope, op, fields); }
     finally {
       // A mutation may have reached the owner even if its reply was lost.
@@ -119,9 +126,13 @@ export class FeatureCatalog {
         throw new FeatureCatalogError('unsupported', 'unsupported', 'This machine has no compatible Feature catalog helper.');
       throw new FeatureCatalogError('error', 'invalid-reply', 'The owner did not return a Feature catalog answer.');
     }
-    if (r.code !== 0 || out.error)
+    if (r.code !== 0 || out.error) {
+      if (['create-native','fresh-start','observe-start','view-find','view-bind','view-reserve','view-detach'].includes(op) &&
+          out.error?.code==='invalid-request' && out.error.message==='Unknown Feature catalog operation.')
+        throw new FeatureCatalogError('unsupported','unsupported','This owner has no compatible native Feature launch helper.');
       throw new FeatureCatalogError(out.error?.code === 'unsupported' ? 'unsupported' : 'error', out.error?.code ?? 'error',
         out.error?.message ?? 'Feature operation failed.');
+    }
     if (out.owner !== scope.owner || out.space !== scope.space)
       throw new FeatureCatalogError('error', 'scope-mismatch', 'The owner returned a different catalog scope.');
     if (op === 'capabilities') {

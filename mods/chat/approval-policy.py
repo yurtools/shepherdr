@@ -11,7 +11,7 @@ except ImportError:
  sys.path.insert(0,os.path.realpath(entry));from herdr_task import approvals as A
 
 def parser():
- p=argparse.ArgumentParser();p.add_argument('command',choices=['advice','cancel-advice','evaluate','answer','status-error','inspect','preview','grant','history-inspect','history-preview','history-grant','list','history','revoke','clear-history','review','review-input','decide','launch','override','record'])
+ p=argparse.ArgumentParser();p.add_argument('command',choices=['advice','cancel-advice','evaluate','answer','status-error','inspect','preview','grant','history-inspect','history-preview','history-grant','list','history','revoke','clear-history','review','review-input','decide','launch','feature-launch','override','record'])
  p.add_argument('--attempt')
  p.add_argument('--request');p.add_argument('--terminal');p.add_argument('--space',default='');p.add_argument('--role',default='agent');p.add_argument('--cwd',default='')
  p.add_argument('--scope',choices=['task','space','account','global'],default='task');p.add_argument('--match',choices=['exact','prefix','tool'],default='exact');p.add_argument('--prefix');p.add_argument('--hours',type=float,default=1);p.add_argument('--stage',type=int)
@@ -117,6 +117,7 @@ def main(a):
    if a.command=='clear-history':A.write(A.store()/'history.json',[])
    else:A.write(A.store()/'rules.json',[r for r in A.for_update('rules.json',[]) if r.get('id')!=a.id])
   return {'ok':True}
+ if a.command=='feature-launch':return A.feature_launch_capability(json.loads(a.argv or '[]'),a.space,a.role,a.cwd)
  if a.command=='launch':return {'argv':A.launch_argv(json.loads(a.argv or '[]'),a.space,a.role,a.cwd,a.mode)}
  if a.command=='override':
   req,ctx=A.request_context(a.request,a.terminal)

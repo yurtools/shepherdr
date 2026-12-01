@@ -38,10 +38,10 @@ export function runningFeatureAssistant(k, record) {
   return apps.includes(k.status?.app ?? k.report?.app ?? k.agent) || k.program?.agent === true;
 }
 export function featureViews({ features = [], spaces = [], panes = [], terminals = [], slots = {}, companions = {} }) {
-  const records = new Map(features.map(r => [r.id, r]));
+  const records = new Map(features.filter(r=>!r.creation&&!r.misplaced&&!String(r.space).includes("/")).map(r => [r.id, r]));
   const locations = new Map(spaces.filter(s => !s.machine).flatMap(s => s.tabs.map(t => [t.id, s.id])));
   const extras = new Set(Object.values(companions).map(r => r.pane));
-  const visible = new Set(terminals.filter(k => isFeatureAssistant(k) && panes.some(p => !extras.has(p.pane) &&
+  const visible = new Set(terminals.filter(k => isFeatureAssistant(k) && !machineOf(k.address) && panes.some(p => !extras.has(p.pane) &&
     (p.terminal === k.address || (p.mod === "chat" && p.pane === chatPane(k))))).map(k => k.labels["herdr.feature"]));
   const byPane = new Map(), byTab = new Map(), ambiguous = new Set();
   for (const p of panes) {
@@ -52,7 +52,8 @@ export function featureViews({ features = [], spaces = [], panes = [], terminals
     let id;
     if (attached.length) {
       // A stale slot must not claim a pane now occupied by another agent or a worker.
-      if (!attached.every(isFeatureAssistant)) continue;
+      if (!attached.every(k=>isFeatureAssistant(k)&&!machineOf(k.address)&&
+          (!k.labels["herdr.coordinator.space"]||k.labels["herdr.coordinator.space"]===space))) continue;
       const ids = new Set(attached.map(k => k.labels["herdr.feature"]));
       if (ids.size !== 1) continue;
       id = attached[0].labels["herdr.feature"];

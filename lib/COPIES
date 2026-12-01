@@ -93,6 +93,7 @@ features.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tas
 workspace-browser.js: tabs-tasks
 workspace-store.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks menu-tasks pane-chat
 core/feature-catalog.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks menu-tasks pane-chat
+core/feature-launch.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks
 
 core/chat-links.js: chat workspace-document
 

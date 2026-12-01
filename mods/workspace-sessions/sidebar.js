@@ -1,4 +1,4 @@
-import { featureRecords, featureRequest, startFeature, workspaceCall } from "./features.js";
+import { featureRecords, misplacedFeatures, featureRequest, startFeature, workspaceCall, REMOTE_FEATURES_GATED } from "./features.js";
 import { div, svg } from "gpui-kit";
 import { v_flex, h_flex, Input, InputState } from "gpui-base";
 import { theme, shared, setShared } from "herdr";
@@ -48,27 +48,35 @@ export default class Sidebar {
   chooseSection(section,cx) { this.section=section;localStorage.setItem('history-section',section);cx.notify(); }
   features(cx) {
     const t=theme(),rows=featureRecords().filter(r=>r.space===this.space?.id),q=(this.search.value()??'').trim().toLowerCase();
+    const misplaced=misplacedFeatures().filter(r=>r.space===this.space?.id);
+    const linked=!!this.space?.machine;
+    const pending=(shared('workspace.features')??[]).filter(r=>r.creation&&r.space===this.space?.id);
     const list=rows.filter(r=>(this.filter==='all'||r.status!=='completed')&&(!q||r.name.toLowerCase().includes(q))),all=terminals();
     return v_flex().id('features-sidebar').size_full().min_h(0).text_color(t.foreground)
       .child(v_flex().p(10).gap(8).flex_none()
        .child(segmented('workspace-history-tabs',[['features','Features'],['sessions','Sessions']],this.section,(section,_e,cx)=>this.chooseSection(section,cx)))
        .child(h_flex().gap(6).items_center().child(div().flex_1().truncate().text_size(11).text_color(t.dim).child(this.space?.name??'Choose a space'))
-        .child(button('feature-new','+',{kind:'plain',disabled:!this.space,onClick:()=>startFeature(this.space)}))
-        .child(button('features-refresh','↻',{kind:'plain',onClick:(_e,cx)=>cx.spawn(async cx=>{try{setShared('workspace.features',(await workspaceCall('features')).features);this.error=null;}catch(e){this.error=plainError(e);}cx.notify();})})))
+        .child(button('feature-new','+',{kind:'plain',disabled:!this.space||linked,onClick:()=>startFeature(this.space)}))
+        .child(button('features-refresh','↻',{kind:'plain',disabled:linked,onClick:(_e,cx)=>cx.spawn(async cx=>{try{setShared('workspace.features',(await workspaceCall('features')).features);this.error=null;}catch(e){this.error=plainError(e);}cx.notify();})})))
        .child(Input.new(this.search).w_full().text_size(12))
        .child(segmented('feature-filter',[['closed','Active'],['all','All']],this.filter,(v,_e,cx)=>{this.filter=v;cx.notify();})))
-      .when(Boolean(this.error),el=>el.child(div().p(8).text_size(11).text_color(t.blocked).child(this.error)))
+      .when(linked,el=>el.child(div().p(8).text_size(11).text_color(t.dim).child(REMOTE_FEATURES_GATED)))
+      .when(!linked&&Boolean(this.error),el=>el.child(div().p(8).text_size(11).text_color(t.blocked).child(this.error)))
+      .children(pending.map(row=>div().id(`pending-feature-${row.id}`).p(8).text_size(11).text_color(t.dim)
+       .child(`${row.name}: owner record retained; linked Feature lifecycle is not enabled yet.`)))
+      .children(misplaced.map(row=>div().id(`misplaced-feature-${row.id}`).p(8).text_size(11).text_color(t.blocked)
+       .child(`${row.name}: saved on this controller for a linked space. Not moved or opened.`)))
       .child(v_flex().id('feature-list').flex_1().min_h(0).overflow_y_scroll().px(6).gap(4)
        .children(list.map(row=>{
         const activity=featureActivity(row,all),status=activity.state,color=status==='blocked'?t.blocked:status==='working'?t.working:status==='done'?t.done:t.dim;
         return h_flex().id(`feature-${row.id}`).p(9).gap(7).items_center().rounded(7).cursor_pointer().hover(x=>x.bg(t.hover))
-         .on_click(()=>featureRequest(row.id))
+         .on_click(()=>featureRequest(row.id,row.space))
          .child(svg('mods/coordinator/network.svg').size(15).flex_none().text_color(color))
          .child(v_flex().flex_1().min_w(0).gap(4).child(div().truncate().text_size(12).font_medium().child(row.name))
           .child(div().text_size(11).text_color(color).child(activity.label)))
-         .child(button(`feature-complete-${row.id}`,row.status==='completed'?'↶':'✓',{kind:'plain',onClick:(_e,cx)=>{cx.stop_propagation();cx.spawn(async cx=>{try{await workspaceCall('feature-update',{id:row.id,status:row.status==='completed'?'active':'completed'});setShared('workspace.features',(await workspaceCall('features')).features);}catch(e){this.error=plainError(e);}cx.notify();});}}));
+         .child(button(`feature-complete-${row.id}`,row.status==='completed'?'↶':'✓',{kind:'plain',onClick:(_e,cx)=>{cx.stop_propagation();cx.spawn(async cx=>{try{await workspaceCall('feature-update',{id:row.id,space:row.space,status:row.status==='completed'?'active':'completed'});setShared('workspace.features',(await workspaceCall('features')).features);}catch(e){this.error=plainError(e);}cx.notify();});}}));
        }))
-       .when(!list.length,el=>el.child(div().p(10).text_size(12).text_color(t.dim).child(q?'No matching features.':'Start a feature from + or a conversation.'))));
+       .when(!linked&&!list.length,el=>el.child(div().p(10).text_size(12).text_color(t.dim).child(q?'No matching features.':'Start a feature from + or a conversation.'))));
   }
   draw(cx) {
     if (this.section === "features") return this.features(cx);

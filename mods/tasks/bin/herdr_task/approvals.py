@@ -289,7 +289,7 @@ def context(req, terminal=None, metadata=None):
          'native_review':any('approvals_reviewer' in str(a) and 'auto_review' in str(a) for a in argv),
          'task_mode':labels.get('herdr.approval.mode')}
 
-def settings(ctx):
+def settings(ctx, reader=None):
  from .layout import Where
  path=os.environ.get('HERDR_TASK_SETTINGS') or Where().path('settings')
  cfg=read(path);unread=cfg is None and Path(path).exists();cfg=cfg or {};out={'mode':'manual','policy':DEFAULT_POLICY}
@@ -298,7 +298,7 @@ def settings(ctx):
  role=out.get(ctx.get('role'))
  if role and role!='inherit':out['mode']=role
  if ctx.get('task_mode') in MODES:out['mode']=ctx['task_mode']
- overrides=maintained('overrides.json',{})
+ overrides=(reader or maintained)('overrides.json',{})
  if overrides is None:out['_read_error']=True
  override=(overrides or {}).get(session_key(ctx))
  if override and override.get('expires',0)>time.time():
@@ -819,12 +819,12 @@ def _evaluate(path, terminal=None):
  return waiting(path,req,'manual' if opts['mode']=='manual' else 'pipeline-stage' if missing is not None else 'no-rule','Waiting for your decision.',stage=missing)
 
 
-def launch_argv(argv, space='', role='worker', cwd='', mode=None):
+def launch_argv(argv, space='', role='worker', cwd='', mode=None, reader=None):
     """Only native reviewer mode changes launch flags. Other modes are enforced by the hook."""
     at=next((i for i,a in enumerate(argv) if str(a).split('/')[-1]=='codex'),None)
     if at is None:return argv
     ctx=context({'cwd':cwd or os.getcwd()},metadata={'argv':argv,'labels':{'herdr.space':space,'herdr.role':role}})
-    opts=settings(ctx)
+    opts=settings(ctx, reader)
     if (mode or opts['mode'])!='codex-review':
         # A resumed task may carry our old native-review flag. A new explicit policy must win.
         if not any('approvals_reviewer' in str(a) and 'auto_review' in str(a) for a in argv):return argv
@@ -849,3 +849,54 @@ def launch_argv(argv, space='', role='worker', cwd='', mode=None):
         if a in ('-c','--config') and i+1<len(argv) and str(argv[i+1]).split('=',1)[0] in ('approvals_reviewer','approval_policy','sandbox_mode'):i+=2;continue
         out.append(a);i+=1
     return out[:at+1]+['-c','approvals_reviewer="auto_review"','-a','on-request','-s',sandbox]+out[at+1:]
+
+
+def feature_launch_capability(argv, space, role, cwd):
+    """Strict, read-only check for a fresh Feature. Unlike ordinary remote
+    Assistant compatibility, missing/invalid policy support is not optional."""
+    from .layout import Where
+    from .features import bare
+    if role != "feature" or not bare(space) or not isinstance(argv, list) or not argv:
+        raise ValueError("Expected a scoped Feature launch.")
+    path = Path(os.environ.get("HERDR_TASK_SETTINGS") or Where().path("settings"))
+    cfg = read(path, {} if not path.exists() else None)
+    if not isinstance(cfg, dict):
+        raise ValueError("Approval settings could not be read.")
+    for layer in (cfg.get("everywhere", {}), (cfg.get("spaces") or {}).get(space, {})):
+        opts = layer.get("approvals", {})
+        if not isinstance(opts, dict) or any(opts.get(k, "inherit") not in (*MODES, "inherit") for k in ("mode", "feature")):
+            raise ValueError("Invalid Feature approval settings.")
+        if opts.get("mode") == "inherit" or ("policy" in opts and not isinstance(opts["policy"], str)):
+            raise ValueError("Invalid Feature approval settings.")
+    # The effective policy is the same as the hook's settings(), including
+    # its error detection. Do not prune expired rules/overrides at preflight.
+    def read_only(name, default):
+        p = store() / name
+        value = read(p, default if not p.exists() else None)
+        if not isinstance(value, type(default)):
+            return None
+        vals = value.values() if isinstance(value, dict) else value
+        if any(not isinstance(v, dict) for v in vals):
+            return None
+        return value
+    machine = (cfg.get("machines") or {}).get(cfg.get("here") or "local", {})
+    if machine.get("approvals"):
+        raise ValueError("Machine-level approval policy is not supported by the installed hook.")
+    ctx = context({"cwd": cwd}, metadata={"argv": argv, "labels": {"herdr.space": space, "herdr.role": role}})
+    opts = settings(ctx, read_only)
+    if opts.get("_read_error") or read_only("rules.json", []) is None:
+        raise ValueError("Approval policy could not be read.")
+    mode = opts["mode"]
+    if mode == "codex-review" and ctx["agent"] != "codex":
+        raise ValueError("Native Auto-review requires Codex.")
+    # Never silently downgrade non-manual policy to a CLI bypass. Where
+    # policy needs native approval events, require known non-bypassing flags
+    # rather than guessing what a provider's own defaults/managed files do.
+    if mode != "manual":
+        if any(a in ("--dangerously-skip-permissions", "--dangerously-bypass-approvals-and-sandbox", "--yolo", "bypassPermissions") for a in argv):
+            raise ValueError("The configured permissions bypass this approval policy.")
+        if mode != "codex-review" and (("-a" not in argv or argv[argv.index("-a")+1] != "on-request") if ctx["agent"] == "codex"
+                                      else ("--permission-mode" not in argv or argv[argv.index("--permission-mode")+1] not in ("default", "acceptEdits", "plan"))):
+            raise ValueError("Choose an explicit non-bypassing permission mode for this role.")
+    effective = launch_argv(argv, space, role, cwd, mode, read_only)
+    return {"featureLaunch": 1, "mode": mode, "argv": effective}

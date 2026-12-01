@@ -4,6 +4,7 @@ Both the desktop workspace-state compatibility entry and the helper-only
 herdr-task entry use the same file and lock. The core's immutable ID is checked
 against the caller's expected owner, not the name another machine calls it.
 """
+import contextlib
 import fcntl
 import json
 import os
@@ -109,6 +110,7 @@ def capabilities(root):
         "approvalHelperPresent": any((p / "approval-policy.py").is_file() and (p / "ask-hook.sh").is_file() for p in hooks),
         # Presence is not proof of an effective launch policy or a running agent.
         "remoteLaunch": False,
+        "nativeFreshStart": 1,
     }
 
 
@@ -254,6 +256,8 @@ def apply(root, records, command, p, strict=False):
                 # Never accept a controller-qualified binding in the owner store.
                 patch = {k: v for k, v in patch.items() if k != "started" or v is True}
             validate_patch(patch)
+            if row.get("creation") and set(patch) - {"name", "status"}:
+                raise CatalogError("invalid-request", "Use the verified Feature launch/view contract for this record.")
         else:
             raise CatalogError("invalid-request", "Unknown Feature operation.")
         if "name" in patch:
@@ -266,21 +270,29 @@ def apply(root, records, command, p, strict=False):
     return row
 
 
-def operate(root, command, payload, strict=False, owner=None):
-    def checked():
-        if owner is not None and owner != owner_id():
-            raise CatalogError("owner-mismatch", "The link did not reach the expected owner core.")
-        if strict and command in ("features", "feature-create"):
-            check_space(payload["space"])
-        return apply(root, rows(root), command, payload, strict)
-
-    if command in ("features", "feature-get"):
-        return checked()
+@contextlib.contextmanager
+def writer(root, owner=None):
     data = root / "data"
     data.mkdir(parents=True, exist_ok=True)
     with (data / "workspace-state.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
+        if owner is not None and owner != owner_id():
+            raise CatalogError("owner-mismatch", "The link did not reach the expected owner core.")
+        yield rows(root)
+
+
+def operate(root, command, payload, strict=False, owner=None):
+    def checked(records=None):
+        if owner is not None and owner != owner_id():
+            raise CatalogError("owner-mismatch", "The link did not reach the expected owner core.")
+        if strict and command in ("features", "feature-create"):
+            check_space(payload["space"])
+        return apply(root, rows(root) if records is None else records, command, payload, strict)
+
+    if command in ("features", "feature-get"):
         return checked()
+    with writer(root) as records:
+        return checked(records)
 
 
 def legacy(command, payload, root=None):
@@ -309,6 +321,32 @@ def catalog(payload):
     if op == "list":
         keys(payload, base)
         return {"owner": owner, "space": space, **operate(root, "features", {"space": space}, strict=True, owner=owner)}
+    if op in ("create-native", "fresh-start", "observe-start", "view-find", "view-bind", "view-reserve", "view-detach"):
+        from . import feature_launch as L
+        ident = identity(payload.get("id"), "Feature")
+        if op == "create-native":
+            keys(payload, (*base, "id", "name", "context", "source", "autoName"))
+            feature = L.create_native(root, owner, space, payload)
+        else:
+            request = identity(payload.get("request"), "fresh-start request")
+            if op == "view-detach":
+                keys(payload, (*base, "id", "request", "revision", "route"))
+                feature = L.detach_view(root, owner, space, ident, request, payload)
+            elif op == "view-reserve":
+                keys(payload, (*base, "id", "request", "revision", "token", "route"))
+                feature = L.reserve_view(root, owner, space, ident, request, payload)
+            elif op == "view-bind":
+                keys(payload, (*base, "id", "request", "tab", "pane", "view", "revision", "route"))
+                feature = L.bind_view(root, owner, space, ident, request, payload)
+            else:
+                if op == "view-find":
+                    keys(payload, (*base, "id", "request", "route"))
+                    feature = L.find_view(root, owner, space, ident, request, payload.get("route"))
+                else:
+                    keys(payload, (*base, "id", "request"))
+                    action = {"fresh-start": L.fresh_start, "observe-start": L.reconcile}[op]
+                    feature = action(root, owner, space, ident, request)
+        return {"owner": owner, "space": space, "feature": feature}
     if op not in ("create", "get", "rename", "status", "session"):
         raise CatalogError("invalid-request", "Unknown Feature catalog operation.")
     ident = identity(payload.get("id"), "Feature")

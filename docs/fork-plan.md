@@ -52,7 +52,10 @@ boundaries documented in [parity scope](parity.md).
 The [machine-owned Feature catalog contract](feature-catalog.md) is the record
 and helper foundation for remote Features; remote launch remains guarded.
 
-Feature records have durable IDs independent of tabs and panes. Worker ownership
+Feature records have durable IDs independent of tabs and panes. The linked
+owner catalog and [gated native fresh-start/view contract](feature-launch.md)
+are implemented as callable machinery; remote Feature UI, ownership and
+recovery are not enabled. Worker ownership
 is bound to those records; a working worker keeps the Feature active even when
 its coordinating conversation waits. Native terminal status is a word, unlike
 `hc get`'s status object, so state interpretation normalizes both forms.

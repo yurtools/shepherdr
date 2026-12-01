@@ -100,7 +100,7 @@ export function watchSessionHistory(cx, onError) {
 // cannot lose the association. Folder scanning also recovers sessions closed before installation.
 export function rememberChatSession(chat, cx) {
   const feature=chat.role==='feature' ? chat.feature : null;
-  if(feature && !chat.companion && !chat.thread && chat.path && chat.argv && (chat.kind!=='codex'||chat.dflt?.home&&chat.dfltFor===`${chat.kind}|${chat.t?.foreground?.pid}`)) {
+  if(feature && !chat.featureRecord?.creation && !chat.t?.labels?.['herdr.feature.start'] && !chat.machine && !chat.addr?.includes('/') && !chat.companion && !chat.thread && chat.path && chat.argv && (chat.kind!=='codex'||chat.dflt?.home&&chat.dfltFor===`${chat.kind}|${chat.t?.foreground?.pid}`)) {
     const session=sessionOf(chat.kind,chat.path);
     const record={id:feature,kind:chat.kind,session,home:chat.dflt?.home,argv:chat.argv,terminal:chat.addr};
     const sig=JSON.stringify(record);
@@ -109,6 +109,7 @@ export function rememberChatSession(chat, cx) {
       cx.spawn(async()=>{try{if(chat.addr===record.terminal&&sessionOf(chat.kind,chat.path)===session){await workspaceCall('feature-update',record);chat.featureSaved=sig;}}finally{chat.featureSaving=false;}});
     }
   }
+  if (chat.featureRecord?.creation||chat.t?.labels?.["herdr.feature.start"]) return;
   if (chat.kind !== "codex" || chat.companion || chat.thread || !chat.dflt?.home || !chat.path || chat.dfltFor!==`${chat.kind}|${chat.t?.foreground?.pid}`) return;
   const session = sessionOf("codex", chat.path);
   const pane = panes().find(p => p.pane === chat.myPane());

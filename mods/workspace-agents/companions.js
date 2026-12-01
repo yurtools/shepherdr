@@ -125,6 +125,8 @@ async function app(command, args) {
 export async function openBeside(pane, choice) {
   const at = panes().find(p => p.pane === pane);
   if (!at) throw new Error("The destination pane has closed.");
+  if (choice.terminal?.includes('/') && terminals().some(k=>k.address===choice.terminal&&k.labels?.['herdr.role']==='feature'))
+    throw new Error('Linked Feature Assistants are not enabled yet.');
   let terminal = choice.terminal ?? boundAgent({ slot: choice.slot })?.address;
   // Selecting an agent already beside this pane focuses it instead of adding a duplicate.
   const visible = panes().find(p => p.tab === at.tab && ((terminal && p.terminal === terminal) ||
@@ -137,6 +139,7 @@ export async function openBeside(pane, choice) {
     const slot = shared('coordinator.slots')?.[choice.slot];
     const space = spaces().find(s => s.id === slot?.space);
     if (!space) throw new Error('The Assistant’s space is no longer open.');
+    if(space.machine&&slot.feature)throw new Error('Linked Feature Assistants are not enabled yet.');
     const record = slot.feature && (shared('workspace.features') ?? []).find(r => r.id === slot.feature);
     if (slot.feature && !record) throw new Error('The feature is no longer available.');
     const role = record ? 'feature' : 'coordinator';

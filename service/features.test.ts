@@ -92,3 +92,17 @@ test('Start feature uses a compact form instead of the launcher-manager dimensio
   await expect(openFeature({...record,space:'peer/space'})).rejects.toThrow('local spaces');
   expect(calls).toEqual([]);
  });
+
+test('the linked plus and reply entry points cannot queue legacy creation, even with a valid context',()=>{
+  const peer={id:'peer/space',machine:'peer',tabs:[]};
+  ss=[peer];
+  startFeature(peer);
+  startFeature(peer,'A real reply',{session:'session',message:'reply'});
+  expect(calls.some(c=>c[0]==='overlay')).toBe(false);
+  expect(state.get('workspace.feature.request')).toBeUndefined();
+});
+
+test('a native owner claim cannot enter the legacy local launch path on its owner window',async()=>{
+  await expect(openFeature({...record,creation:'native-digest',started:false,session:null})).rejects.toThrow('local spaces');
+  expect(calls).toEqual([]);
+});

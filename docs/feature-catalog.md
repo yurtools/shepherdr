@@ -1,10 +1,11 @@
 # Machine-owned Feature records (stage 1)
 
-This is the storage and helper contract for the next Remote Feature Assistant
-stages. It does **not** enable remote Feature Assistants. The native
-`openFeature` local-space guard is unchanged; no remote view, launch, task
-dispatch, recovery or web creation is added here. Ordinary remote space
-Assistants retain their existing path.
+This is the storage and helper contract for Remote Feature Assistants. It
+does **not** enable remote Feature Assistants. Stage 2 adds a gated, callable
+[owner fresh-start and native view contract](feature-launch.md). The native
+`openFeature` local-space guard remains; remote creation, task dispatch,
+recovery and web lifecycle are not enabled. Ordinary remote space Assistants
+retain their existing path.
 
 ## Identity and storage
 
@@ -101,7 +102,7 @@ contain `features`, `feature`, or `capabilities`. Errors exit nonzero with
 
 | `op` | Additional fields | Result |
 | --- | --- | --- |
-| `capabilities` | none | `{catalog:1, featureTemplatePresent, approvalHelperPresent, remoteLaunch:false}` |
+| `capabilities` | none | `{catalog:1, featureTemplatePresent, approvalHelperPresent, nativeFreshStart:1, remoteLaunch:false}` |
 | `list` | none | All records for this bare space; no foreign rows |
 | `create` | `id`, optional `name`, `folder`, `settings`, `context`, `source`, `autoName` | New row: `status:"active"`, creation time, `started:false` |
 | `get` | `id` | Exact existing row |
@@ -155,7 +156,11 @@ creation still generates the UUID; old records lacking `started` remain
 unchanged (absence of session is not proof of a never-started Feature).
 Existing legacy self-title prompts with ID and name remain eligible for their
 narrow permission only when the record belongs to the request's exact
-space. No edits to the existing launch, capture, recovery or prompt path.
+space. The native legacy launch and capture remain local-only. A stage-2 native
+row (identified by its immutable `creation` digest) is not eligible for the
+legacy fresh-start path, even from a window on its owner. Its name and status
+can still be edited via the scoped catalog; arbitrary legacy/session patches
+are refused until verified recovery supplies the next contract.
 
 Historical controller-side records with qualified spaces are **misplaced**.
 Legacy list replies include a separate `misplaced` summary and flag those
@@ -171,14 +176,16 @@ template along with the updated `herdr-task` zipapp. Normal hashing, staged
 size-limited/chunk transfer, stamp checks, source-machine and local-template
 protection apply, including a helper-only machine passing its bundle onward.
 No Feature record, settings policy, authentication file, or account home is
-part of this addition. Feature capability reports template and approval hook
-**presence only**. Missing/old helper is unsupported, never a reason to use
+part of this addition. The catalog capability reports template and approval hook **presence only**;
+`nativeFreshStart:1` advertises the stage-2 wire contract, not an effective
+policy or live readiness. Preflight checks actual owner capabilities before
+a fresh-start claim. Missing/old helper is unsupported, never a reason to use
 the controller's local catalog. Even present files are not proof of a
 compatible effective policy; `remoteLaunch:false` is intentional.
 
 ## Handoff to later stages
 
-1. **Stage 2 – native launch and views:** use the versioned API and the exact
+1. **Stage 2 – native launch and views (gated machinery):** use the versioned API and the exact
    route/owner/space/Feature tuple for lists, selections, creation, titles and
    status. Distinguish offline/stale from empty and expose misplaced rows.
    Resolve owner-side saved folder and role settings. Use the target's
@@ -188,8 +195,7 @@ compatible effective policy; `remoteLaunch:false` is intentional.
    old, incompatible or unreadable policy/helper is a refusal, not a fallback
    to weaker settings. Do not weaken the existing ordinary Assistant contract.
    Bind bare labels on the owner and qualify view IDs only on the client.
-   Remote launch remains guarded until exact launch, view and ownership
-   prerequisites are satisfied.
+   See [stage 2](feature-launch.md) for the callable operations and their remaining gates. Remote launch remains guarded until the recovery and ownership prerequisites are satisfied.
 2. **Stage 3 – recovery and task ownership:** use the exact identity,
    guarded delivery and machine-local `herdr.resume`/revive contract from
    SHEP-89. Do not duplicate it. Update record metadata from a verified

@@ -118,6 +118,8 @@ def bind(task, space, *, hc=None, first=False):
     """Check caller scope before task mutation, and optionally bind a first
     dispatch. Existing ownership is never replaced."""
     mine = caller(space, hc)
+    if BINDING in task and (not task.get("feature") or not isinstance(task[BINDING],dict)):
+        raise base.Fail("The recorded Feature task owner is incomplete.")
     if task.get("feature") or BINDING in task:
         if space != task.get("space") or not F.bare(space):
             raise base.Fail("Feature tasks cannot move to another space.")

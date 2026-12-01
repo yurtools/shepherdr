@@ -312,6 +312,19 @@ class FeatureTasks(unittest.TestCase):
         self.assertEqual(self.starts[-1]["folder"],self.folder)
         self.assertEqual(self.config.read_bytes(),before)
 
+    def test_misplaced_qualified_feature_task_news_never_uses_local_bare_twin(self):
+        self.add("Misplaced",space="s1",here=True)
+        with store.Store(store.locate(self.folder)) as s:
+            s.find(1).update(space="peer/s1",feature="f1");s.dirty=True
+        news.news_pass({},self.folder)
+        with store.Store(store.locate(self.folder)) as s:
+            s.find(1).update(state="ready",summary="Done",ready_at=self.clock);s.dirty=True
+        for _ in range(2):
+            self.clock+=65000;news.news_pass({},self.folder)
+        self.assertEqual(self.deliveries,[])
+        out=json.loads(Path(news.NEWS).read_text())["outbox"]
+        self.assertEqual(out[0]["space"],"peer/s1")
+
     def test_uncertain_delivery_never_replays_native_news_or_settings(self):
         self.owner_add("Held news",here=True)
         news.news_pass({},self.folder);self.deliveries.clear()

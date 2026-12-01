@@ -167,7 +167,7 @@ def news_pass(report, folder=None):
                         t.pop("own_work", None)
                     s.dirty = True
                 cur = {"status": v["status"], "why": v.get("why"), "stall": stall[0] if stall else None,
-                       "space": bare(t.get("space")), "feature": t.get("feature"), FT.BINDING: t.get(FT.BINDING), "archived":bool(t.get("archived"))}
+                       "space": t.get("space") if t.get("feature") else bare(t.get("space")), "feature": t.get("feature"), FT.BINDING: t.get(FT.BINDING), "archived":bool(t.get("archived"))}
                 current[key] = cur
                 prev = mine.get(str(t["id"]))
                 mine[str(t["id"])] = {"status": cur["status"], "stall": cur["stall"] or (prev or {}).get("stall"),
@@ -195,7 +195,7 @@ def news_pass(report, folder=None):
                     # A backup's line stands apart: it neither replaces nor is replaced.
                     outbox[:] = [x for x in outbox if not (x["key"] == key and "backup" not in (ev, x["event"])
                                                            and (x["event"] == ev or ev != "stalled"))]
-                    outbox.append({"key": key, "space": bare(t["space"]), "feature": t.get("feature"), FT.BINDING: t.get(FT.BINDING), "folder": os.path.basename(s.loc["folder"]), "event": ev, "status": v["status"],
+                    outbox.append({"key": key, "space": t["space"] if t.get("feature") else bare(t["space"]), "feature": t.get("feature"), FT.BINDING: t.get(FT.BINDING), "folder": os.path.basename(s.loc["folder"]), "event": ev, "status": v["status"],
                                    "stall": stall[0] if ev == "stalled" else None, "text": text, "at": now()})
             ids = {str(t["id"]) for t in s.data["tasks"]}
             for k in [k for k in mine if k not in ids and k != "_init"]:

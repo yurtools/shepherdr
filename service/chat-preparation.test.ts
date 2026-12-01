@@ -8,10 +8,11 @@ import * as markdown from '../core/chat-find-markdown.js';
 import * as preparation from '../core/chat-preparation.js';
 import * as geometry from '../core/chat-layout.js';
 import { dayLabel, dayOf } from '../mods/chat/days.js';
-import { Conversation, pilotLine } from '../core/chat-log.js';
+import { Conversation, pilotLine, records } from '../core/chat-log.js';
 import { element } from './fake-gpui';
 import * as permissionLayout from '../mods/chat/permission-layout.js';
 import * as permissionInteraction from '../mods/chat/permission-interaction.js';
+import * as taskTimeline from '../mods/chat/task-timeline.js';
 
 const source = readFileSync(new URL('../mods/chat/main.js', import.meta.url), 'utf8');
 function method(name: string) {
@@ -21,19 +22,20 @@ function method(name: string) {
 }
 const names = ['rows', 'rowPlan', 'spaced', 'spacedPlan', 'foldOf', 'key', 'guess', 'guessBare', 'projectFind', 'findData', 'findMatches', 'findRow', 'findOccurrence', 'syncFind', 'findStep', 'refreshFindLink',
   'newsLines', 'newsPlan', 'resolveArts', 'resolveArtsPlan', 'timelineCards', 'timelinePlan', 'askTimelineCard',
-  'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory',
+  'assistant', 'workerTasks', 'follow_bottom', 'measurer', 'refocus', 'pull', 'historyTaskInputs', 'patchTaskNews', 'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory',
   'permissionContextCurrent', 'permissionBindingCurrent', 'currentPermissionRow', 'permissionPresentation', 'noteHistoryPress', 'historyRowClick', 'historyKeyCurrent', 'notePress',
   'row', 'bar', 'barLayout', 'edges', 'hitBar', 'act'];
 export function historyHost(items: any[], sharedRead: (key: string) => any = () => null, zoom = () => 1) {
   const jobs: any[] = [], stats = { items: 0, keys: 0, guesses: 0, lookups: 0, notifies: 0 };
-  const dependencies: any = { ...fences, ...flow, ...view, ...geometry, ...preparation, ...find, ...markdown, ...permissionLayout, ...permissionInteraction, permissionInner: permissionLayout.innerOf, typed: view.literal,
+  const dependencies: any = { ...fences, ...flow, ...view, ...geometry, ...preparation, ...find, ...markdown, ...permissionLayout, ...permissionInteraction, ...taskTimeline, permissionInner: permissionLayout.innerOf, typed: view.literal,
     // Pending/reply rows belong to "now". Keep calendar arithmetic real and the fixture clock fixed.
     Date: class extends Date { static now() { return 1795132800000; } },
-    dayLabel: (at: number) => `Day ${Math.floor(at / 86400000)}`, dayOf: (at: number) => Math.floor(at / 86400000) * 86400000, pilotLine,
+    dayLabel: (at: number) => `Day ${Math.floor(at / 86400000)}`, dayOf: (at: number) => Math.floor(at / 86400000) * 86400000, pilotLine, records,
     askAt: () => 1772946000000, openCard: () => null, assistant: () => false,
     linkCtl: (id: string, label: string, fn: any) => ({id,label,fn}),
+    KEY_HOLDER: "keyboard.holder", dialogHolds: () => false, keysElsewhere: () => false, liveHolder: (x: any) => x,
     inRender: (fn: any) => fn(), home: () => '/test-home', cardsOf: () => [], shared: sharedRead, zoomOf: zoom, unzoom: (n: any) => n == null ? n : n / zoom(), strips: { sig: () => '' },
-    div: () => element('div'), h_flex: () => element('h_flex'), svg: (path: string) => element(path), addonOn: () => true };
+    div: () => element('div'), h_flex: () => element('h_flex'), v_flex: () => element('v_flex'), svg: (path: string) => element(path), addonOn: () => true };
   const C = new Function(...Object.keys(dependencies), `
     const ACT=22,ACT_GAP=2,BAND_IN=4,ACT_ROW=26,GAP=16,QUIET_IN={top:5,bottom:6},FOLD=20,FOLD_TALL=28,LINE_H=21,PEEK_W=420;
     ${source.slice(source.indexOf('const ICONS ='), source.indexOf('// A task\'s id as shown'))}
@@ -368,7 +370,7 @@ test('every callback bounds all stages, and continuous fresh sources cannot star
 
 test('presentation changes retain painted rows but invalidate actions and work before the next draw', () => {
   for (const mutate of [(v: any) => v.width--, (v: any) => v.findQuery = () => 'Reply',
-    (v: any) => v.tasks = [], (v: any) => v.reach = {}, (v: any) => v.path = 'other',
+    (v: any) => v.tasks = [{ ref: 'NEW-1', title: 'New task' }], (v: any) => v.reach = {}, (v: any) => v.path = 'other',
     (v: any) => { v.unfolded.add('m0'); v.historyRevision++; }]) {
     const h = historyHost(large()); h.v.historyRevision = 0; h.request(); h.drain();
     const plan=h.v.history.snapshot;

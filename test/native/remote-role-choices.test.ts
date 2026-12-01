@@ -13,7 +13,7 @@ const missing = {...primary,model:'remote-override',profile:'local-account'};
 const account = (id:string,home:string) => ({id,agent:'codex',name:id,home});
 const okay = (value:any='') => ({code:0,stdout:typeof value==='string'?value:JSON.stringify(value),stderr:''});
 let cfg:any, p:any, links:any[], catalogs:Map<any,any[]>, profiles:Map<any,any[]>, calls:any[], overlays:any[], state:Map<string,any>;
-let hold:Map<any,Promise<any>>, failures:Set<any>, written:any[], runs:any[];
+let hold:Map<any,Promise<any>>, failures:Set<any>, written:any[], runs:any[],firstSent:boolean;
 mock.module('gpui-kit',()=>fakeGpuiKit());
 mock.module('gpui-base',()=>fakeGpuiBase());
 mock.module('herdr',()=>fakeHerdr({
@@ -37,6 +37,7 @@ mock.module('herdr',()=>fakeHerdr({
    calls.push(['approval',m,args.slice(3)]);
    return okay({argv:JSON.parse(args[args.indexOf('--argv')+1])});
   }
+  if(bin==='hc'&&args[0]==='ls')return okay({terminals:[]});
   if(bin==='git')return okay('/manager');
   if(bin==='herdr-app'){
    calls.push(['app',args]);
@@ -44,7 +45,12 @@ mock.module('herdr',()=>fakeHerdr({
   }
   return okay();
  },
- hc:async (args:string[])=>{if(args[0]==='run'){runs.push(args);return okay({address:'t1',first_message:{sent:true}});}return okay({terminals:[]});}
+ hc:async (args:string[])=>{
+  if(args[0]==='machine')return okay({machines:links.filter(x=>x.name).map(x=>({name:x.name,id:`core-${x.name}`,state:x.layout==='ready'?'connected':'offline'}))});
+  if(args[0]==='run'){runs.push(args);return okay({address:'t1',first_message:{sent:firstSent}});}
+  if(args[0]==='get'&&runs.length){const call=runs.at(-1);const labels=Object.fromEntries(call.flatMap((a:string,i:number)=>a==='--label'?[call[i+1].split('=')]:[]));const cwd=call[call.indexOf('--cwd')+1];return okay({address:args[1],state:'live',pid:101,created_ms:1,cwd,foreground:{name:'codex',pid:102,cwd},status:{app:'codex',state:'idle'},labels});}
+  return okay({terminals:[]});
+ }
 }));
 const {default:Settings}=await import('../../mods/shepherdr-settings/main.js');
 const S=await import('../../mods/shepherdr-settings/settings.js');
@@ -69,7 +75,7 @@ beforeEach(()=>{
  p={};links=[{name:null,layout:'ready'},{name:'remote-a',layout:'ready'},{name:'remote-b',layout:'ready'}];
  catalogs=new Map([[null,[row('claude'),row('codex'),row('local-tool')]],[manager.machine,[row('claude',false),row('codex')]],[other.machine,[row('claude'),row('codex',false)]]]);
  profiles=new Map([[null,[account('local-account','/local-account')]],[manager.machine,[]],[other.machine,[]]]);
- calls=[];overlays=[];state=new Map();hold=new Map();failures=new Set();written=[];runs=[];built.length=0;
+ calls=[];overlays=[];state=new Map();hold=new Map();failures=new Set();written=[];runs=[];firstSent=true;built.length=0;
 });
 test('linked Manager settings show remote Codex, not local Claude or the local-only account',async()=>{
  const {view,settle}=begin();await settle();
@@ -228,4 +234,23 @@ test('a reply from an earlier scope and delayed save cannot change the newly sel
  await delayed[0](cx);
  expect(cfg.spaces[other.id].coordinator).toEqual({agent:'claude',model:'opus'});
  expect(cfg.spaces[manager.id].coordinator).toEqual(missing);
+});
+
+test('a verified remote role receipt is reused, but an old or replaced-core receipt cannot authorize another launch',async()=>{
+  const spec=request(primary);
+  expect(await R.startRole(spec)).toBe('remote-a/t1');
+  expect(await R.startRole(spec)).toBe('remote-a/t1');
+  expect(runs).toHaveLength(1);
+  const receipts=state.get('workspace.role.starts');
+  const key=Object.keys(receipts)[0];
+  receipts[key].core='old-core';
+  await expect(R.startRole(spec)).rejects.toThrow('not verified');
+  expect(runs).toHaveLength(1);
+});
+
+test('local initial instructions keep their existing deferred delivery receipt',async()=>{
+  firstSent=false;const spec={...request(null,local as any),task:'Synthetic local task'};
+  expect(await R.startRole(spec)).toBe('t1');
+  expect(R.roleStart(spec)?.task).toBe(spec.task);
+  expect(state.get('workspace.role.first')?.t1).toContain(spec.task);
 });

@@ -1168,7 +1168,7 @@ export function ReplyOnCard({ ask, reply, task, source }: { ask: CardAsk; reply:
     setBusy(true)
     setErr('')
     try {
-      const r = await act({ type: 'send', chat: ask.chat, text: text.trim(), reply: reply.id, human: true })
+      const r = await act({ type: 'send', chat: ask.chat, text: text.trim(), reply: reply.id, human: true, remoteHistory:getState().chats[ask.chat]?.historyKey })
       if (r?.ok === false) setErr(r.error ?? "That didn't go through.")
       else setText('')
     } catch {
@@ -1929,6 +1929,22 @@ const gates = new Map<string, Promise<void>>()
 /** send one on its way: its files up first (each once, again by itself when the network cut it off), then the message,
  *  asked again with the same id while the network is the trouble (the server never sends it twice). It is "sent" only
  *  once the server says the agent has it; else it fails, its words and files kept for Retry (SHEP-93) */
+// Existing remote chats advertise their route. An empty remote Assistant has
+// a machine-qualified place key even before its first Chat snapshot arrives.
+const isRemoteChat = (key:string) => {
+  const state=getState(),chat=state.chats[key];
+  if(chat?.remote)return true;
+  if(key.startsWith('p:'))return key.slice(2).includes(':');
+  if(key.startsWith('t:'))return key.includes('/');
+  if(key.endsWith('/worker')){
+    const task=state.snap?.tasks.find(t=>t.id===taskChatId(key));
+    if(task)return !!task.reviewMachine;
+    // A local colliding task id starts with its encoded absolute folder, not
+    // a machine name. New outboxes also retain the explicit remote flag.
+    return key.includes(':')&&!key.startsWith('%2F')&&!key.startsWith('log:');
+  }
+  return false;
+};
 async function deliver(cid: string) {
   if (delivering.has(cid)) return
   const first = getState().outbox.find((x) => x.cid === cid)
@@ -1962,11 +1978,10 @@ async function deliver(cid: string) {
     const release = holdReload()
     let r: { waiting?: boolean; waitsFor?: Outgoing['waitsFor']; at?: number; withdrawn?: boolean }
     try {
-      r = (await retrying(
-        () => act({ type: 'send', chat: o.chat, text: o.text, attachments: files.map((f) => f.path), cid, reply: o.reply?.id, human: true, ...(o.hold ? { hold: true } : {}) } as never, AbortSignal.timeout(SEND_TIMEOUT)),
-        since,
-        { onWait },
-      )) as typeof r
+      const send=()=>act({ type: 'send', chat: o.chat, text: o.text, attachments: files.map((f) => f.path), cid, reply: o.reply?.id, human: true, ...(o.hold ? { hold: true } : {}), remoteHistory:o.remoteHistory } as never, AbortSignal.timeout(SEND_TIMEOUT))
+      // An interrupted remote request may have arrived, or the connection may
+      // now point to a retained shell. Keep the outbox and let the person retry.
+      r = (await ((o.remote||isRemoteChat(o.chat)) ? send() : retrying(send,since,{onWait}))) as typeof r
     } finally {
       release()
     }
@@ -1994,7 +2009,7 @@ function retry(cid: string) {
   const s = getState()
   const o = s.outbox.find((x) => x.cid === cid)
   if (!o) return
-  const again: Outgoing = { ...o, cid: o.lost ? newCid() : o.cid, state: 'sending', error: undefined, lost: undefined, waiting: undefined, waitsFor: undefined, queued: undefined, serverAt: undefined, wentAt: undefined, busyAt: undefined, pastAt: undefined, offline: undefined, up: undefined, at: Date.now(), prior: priorOf(s.chats[o.chat]), after: anchorOf(s.chats[o.chat]), before: s.outbox.filter((x) => x.chat === o.chat && x.cid !== cid).map((x) => x.cid) }
+  const again: Outgoing = { ...o, remote:isRemoteChat(o.chat)||o.remote,remoteHistory:s.chats[o.chat]?.historyKey, cid: o.lost ? newCid() : o.cid, state: 'sending', error: undefined, lost: undefined, waiting: undefined, waitsFor: undefined, queued: undefined, serverAt: undefined, wentAt: undefined, busyAt: undefined, pastAt: undefined, offline: undefined, up: undefined, at: Date.now(), prior: priorOf(s.chats[o.chat]), after: anchorOf(s.chats[o.chat]), before: s.outbox.filter((x) => x.chat === o.chat && x.cid !== cid).map((x) => x.cid) }
   setOutbox((all) => all.map((x) => (x.cid === cid ? again : x)))
   void deliver(again.cid)
 }
@@ -2155,6 +2170,7 @@ function Composer({ chatKey, placeholder, cli, suggest = null }: { chatKey: stri
     const out: Outgoing = {
       cid: newCid(),
       chat: chatKey,
+      remote:isRemoteChat(chatKey),remoteHistory:getState().chats[chatKey]?.historyKey,
       text: t,
       files: files.map((f) => ({ name: f.name, path: f.path ?? f.name })),
       reply,
@@ -2556,7 +2572,10 @@ async function resume() {
       const kept = await keptFile(f.path)
       if (kept) previews.set(f.path, URL.createObjectURL(kept))
     }
-    if (o.state === 'sending') void deliver(o.cid)
+    if (o.state === 'sending') {
+      if(o.remote||isRemoteChat(o.chat))setOutbox(all=>all.map(x=>x.cid===o.cid?{...x,state:'failed',error:'Remote delivery was interrupted. Check the conversation before retrying.',offline:undefined}:x));
+      else void deliver(o.cid)
+    }
   }
 }
 if (typeof window !== 'undefined') setTimeout(() => void resume(), 0)
@@ -3052,7 +3071,7 @@ function ChatView({ chatKey, placeholder, unreachable }: { chatKey: string; plac
   // the window's notice instead of the conversation (opening, not a chat agent, not found, ended); a chat not heard
   // from yet is opening (a space's empty Assistant chat is its own state: no agent yet)
   const shown = chat?.notice ? chat : !chat && !chatKey.startsWith('p:') ? ({ key: chatKey, cli: '', messages: [], notice: 'opening' } as Chat) : null
-  if (shown) return <div className="flex min-h-0 flex-1 flex-col"><Notice chat={shown} resume={() => act({ type: 'task-resume', chat: chatKey } as never)} /></div>
+  if (shown) return <div className="flex min-h-0 flex-1 flex-col"><Notice chat={shown} resume={() => act({ type: shown.notice === 'remote-unready' ? 'remote-reopen' : 'task-resume', chat: chatKey } as never)} /></div>
   return (
     <DropFiles chatKey={chatKey}>
       <FindQuery.Provider value={findQuery}>

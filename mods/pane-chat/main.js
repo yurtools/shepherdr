@@ -26,6 +26,7 @@ import { endAgent } from "./core/menus.js";
 import { companionFor, boundAgent, closeCompanion, requestCompanionMode, companionAgent } from "./companions.js";
 import { popupBounds, popupAt } from "./popup.js";
 import { workspaceCall } from "./workspace-store.js";
+import { remoteMachine, remoteTerminal, reopenRemote, foregroundKind } from "./core/remote-session.js";
 
 const CHAT = "chat";
 const LABEL = "herdr.chat";
@@ -44,7 +45,8 @@ function folder(cwd) {
 }
 
 // Chat reads Claude Code's and Codex's own session logs; other agents have no chat.
-const chatty = (p) => Boolean(p?.terminal) && (["claude-code", "codex"].includes(p.app) || ["claude", "codex"].includes(p.program?.key));
+const chatty = (p) => Boolean(p?.terminal) && (["claude-code", "codex"].includes(p.app) || ["claude", "codex"].includes(p.program?.key) ||
+  (remoteMachine(p.terminal) && terminals().some(k=>k.address===p.terminal&&(k.labels?.["herdr.resume"]||k.labels?.["herdr.chat.origin"]||k.labels?.["herdr.role"]==="coordinator"))));
 
 const chatPanes = () => new Set(panes().filter((p) => p.mod === CHAT).map((p) => p.pane));
 // The chat pane showing a terminal, if one is open.
@@ -158,6 +160,12 @@ export default class Pane extends View {
     const feature = featureOf(p.pane);
     cx.spawn(async (cx) => {
       try {
+        if(remoteMachine(terminal)){
+          const before=await remoteTerminal(hc,terminal);
+          // Do not park a retained shell or an unverified remote process.
+          if(!foregroundKind(before.t))await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},terminal,before.stamp);
+          if(!panes().some(x=>x.pane===p.pane&&x.terminal===terminal))throw new Error("The terminal view changed. Reopen Chat again.");
+        }
         const out = await app("pane.split", { direction: "right", pane: p.pane, mod: CHAT, props: { terminal,
           ...(feature ? {role:'feature',template:'feature',slot:`feature-${feature.id}`,feature:feature.id,space:feature.space,folder:feature.folder,settings:feature.settings,featureRecord:feature} : {}) } });
         if (!out.pane) throw new Error("Herdr didn't open the chat");

@@ -4,7 +4,8 @@
 // no file can be watched from here) or its status changes, and every second anyway. A page is told when it opens a
 // chat and on each change (it sends what it shows: compat.ts).
 import type { Hub } from "./hub.ts";
-import { sh } from "./model.ts";
+import { sh, exec } from "./model.ts";
+import { foregroundKind, reopenRemote, terminalStamp } from "../core/remote-session.js";
 import { ChatReader } from "../core/chat-reader.js";
 import { reportMsg, subagentsOf } from "../core/chat-view.js";
 
@@ -19,7 +20,7 @@ type Followed = { reader: ChatReader; pages: Set<Watcher>; busy: boolean; idleSi
   /** what its CLI said it does when last told (the working line's words while no call is open in its log) */
   said?: string;
   /** its subagents as last told (SHEP-54): one starting, changing state or ending is news for its chat */
-  kids?: string };
+  kids?: string; recoverySaved?: string; recoveryAttempt?:number };
 
 /** a screen that keeps drawing (a spinner) asks for a read at most this often */
 const NUDGE = 200;
@@ -130,8 +131,20 @@ export class Chats {
     f.again = false;
     f.last = Date.now();
     try {
-      const t = await withForeground(addr, this.hub.terminals.get(addr));
+      const remote=addr.includes('/')&&!addr.startsWith('log:');
+      // Do not present a stale remote report as the current foreground.
+      const t = remote ? (this.hub.connected?await this.hub.call('terminal.get',{terminal:addr}).catch(()=>null):null) : await withForeground(addr, this.hub.terminals.get(addr));
       let changed = await f.reader.locate(t);
+      if(remote&&f.reader.path&&foregroundKind(t)&&f.pages.size){
+        const signature=`${t.foreground.pid}|${f.reader.path}`;
+        if(f.recoverySaved!==signature&&Date.now()-(f.recoveryAttempt??0)>15000){
+          f.recoveryAttempt=Date.now();
+          // This only captures an already verified live process; the expected
+          // stamp prevents a background reader from ever launching recovery.
+          const hc=async(args:string[])=>{try{return {code:0,stdout:JSON.stringify(await this.hub.call(args[0]==='machine'?'machine.list':'terminal.get',args[0]==='machine'?{}:{terminal:args[1]})),stderr:''};}catch{return {code:1,stdout:'',stderr:''};}};
+          void reopenRemote({hc,exec:(machine:string,args:string[])=>exec(this.hub,args,machine,30)},addr,terminalStamp(t)).then(()=>{f.recoverySaved=signature;}).catch(()=>{});
+        }
+      }
       if (await f.reader.pull()) changed = true;
       if (await f.reader.lookJobs()) changed = true;
       // its CLI says it does something else now (a status change, no new line in its log): told too

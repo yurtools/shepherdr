@@ -122,3 +122,5 @@ core/chat-flowchart.js: chat
 core/vendor/dagre.js: chat
 core/chat-find.js: chat
 core/chat-find-markdown.js: chat
+
+core/remote-session.js: chat pane-chat coordinator tabs-tasks menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tasks workspace-sessions workspace-launchers workspace-agents

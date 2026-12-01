@@ -311,17 +311,21 @@ export function NoteRow({ text }: { text: string }) {
  *  ended; Open terminal where the terminal can say more, Resume for a task's ended agent */
 export function Notice({ chat, resume }: { chat: Chat; resume?: () => Promise<unknown> }) {
   const [busy, setBusy] = useState(false)
+  const [error,setError]=useState('')
   const n = chat.notice!
   const task = /\/worker$/.test(chat.key)
-  const title = n === 'history-unavailable' ? 'Retained conversation unavailable' : n === 'opening' ? WORDS.opening : n === 'unsupported' ? WORDS.unsupported : n === 'none' ? WORDS.notFound : task ? WORDS.taskEnded : WORDS.agentEnded
-  const body = n === 'history-unavailable' ? 'Codex’s saved history segments could not be verified. Open Terminal to see the conversation from Codex itself.' : n === 'unsupported' ? WORDS.unsupportedBody : n === 'none' ? WORDS.notFoundBody : null
+  const title = n === 'remote-unready' ? 'Remote conversation is not ready' : n === 'history-unavailable' ? 'Retained conversation unavailable' : n === 'opening' ? WORDS.opening : n === 'unsupported' ? WORDS.unsupported : n === 'none' ? WORDS.notFound : task ? WORDS.taskEnded : WORDS.agentEnded
+  const body = n === 'remote-unready' ? 'The agent is not verified. Your draft is kept; reopening never sends it.' : n === 'history-unavailable' ? 'Codex’s saved history segments could not be verified. Open Terminal to see the conversation from Codex itself.' : n === 'unsupported' ? WORDS.unsupportedBody : n === 'none' ? WORDS.notFoundBody : null
   const btn = 'press-dim flex h-7 items-center gap-1.5 rounded-[7px] px-2.5 text-[0.78125rem] font-medium phone:h-10'
   return (
     <div role="status" data-notice={n} className="flex flex-1 flex-col items-center justify-center gap-1.5 px-6 text-center">
       <TermIcon className="size-[18px] text-fg3" />
       <div className="pt-1 font-medium text-fg">{title}</div>
       {body ? <div className="max-w-[360px] text-[0.78125rem] text-fg2">{body}</div> : null}
-      {n === 'unsupported' || n === 'none' || n === 'history-unavailable' ? (
+      {error ? <div className="max-w-[360px] text-need text-[0.78125rem]">{error}</div> : null}
+      {n === 'remote-unready' && resume ? (
+        <div className="pt-2 flex flex-wrap justify-center gap-2"><button type="button" disabled={busy} onClick={()=>{setBusy(true);setError('');void resume().catch(e=>setError(String(e.message??e))).finally(()=>setBusy(false))}} className={clsx(btn,'bg-fg text-bg disabled:opacity-60')}>{busy ? 'Reopening…' : 'Reopen conversation'}</button><button type="button" onClick={()=>showTerminal(chat.key)} className={btn}>{WORDS.openTerminal}</button></div>
+      ) : n === 'unsupported' || n === 'none' || n === 'history-unavailable' ? (
         <div className="pt-2"><button type="button" onClick={() => showTerminal(chat.key)} className={clsx(btn, 'bg-fg text-bg')}><TermIcon className="size-3.5" />{WORDS.openTerminal}</button></div>
       ) : n === 'ended' && task && resume ? (
         <div className="pt-2"><button type="button" disabled={busy} onClick={() => { setBusy(true); void resume().finally(() => setBusy(false)) }} className={clsx(btn, 'bg-fg text-bg disabled:opacity-60')}>{busy ? WORDS.resuming : 'Resume'}</button></div>

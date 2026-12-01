@@ -7,7 +7,7 @@ import unittest
 from unittest import mock
 import test_herdr_task as task_tests
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "mods/tasks/bin"))
-from herdr_task import launch as L
+from herdr_task import launch as L, feature_tasks as FT
 from herdr_task import queues
 
 
@@ -50,7 +50,8 @@ class DispatchQueue(unittest.TestCase):
         self.add('Dependency')
         self.add('Feature research', after='1')
         labels = {'herdr.role': 'feature', 'herdr.feature': 'one', 'herdr.coordinator.space': 'sp1'}
-        with mock.patch.object(self.commands, 'caller_labels', return_value=labels):
+        with mock.patch.object(FT, 'caller', return_value=('one', None)), \
+                mock.patch.object(FT, 'owner', return_value=('feature-owner', {'labels':labels}, None)):
             self.run_cmd(self.commands.cmd_start, id='2', parent='feature-owner')
         self.assertEqual(self.task(2).get('feature'), 'one')
         self.assertEqual(self.task(2)['queue']['parent'], 'feature-owner')
@@ -77,7 +78,7 @@ class DispatchQueue(unittest.TestCase):
 
 class DispatchOwnership(unittest.TestCase):
     def owner(self, role='feature', feature='one', space='space'):
-        return {'state': 'live', 'labels': {'herdr.role': role,
+        return {'state': 'live', 'foreground': {'name':'claude','pid':21}, 'labels': {'herdr.role': role,
                 'herdr.coordinator.space': space, **({'herdr.feature': feature} if feature else {})}}
 
     def resolve(self, parent, feature, rows, caller=None):

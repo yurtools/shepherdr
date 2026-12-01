@@ -42,7 +42,7 @@ core/keys.js: keybinds
 core/machines.js: spaces-chat shepherdr-settings
 core/slash.js: chat
 core/mentions.js: chat
-core/agents.js: chat chat-models newspace shepherdr-settings coordinator workspace-sessions tabs-tasks menu-tasks new-menu-tasks spaces-chat tasks workspace-launchers pane-chat workspace-agents
+core/agents.js: chat chat-models newspace shepherdr-settings coordinator workspace-sessions tabs-tasks menu-tasks new-menu-tasks spaces-chat tasks workspace-launchers pane-chat workspace-agents jump workspace-status-chat accept-card tasks-menu
 core/settings.js: chat newspace shepherdr-settings coordinator
 core/host.js: chat newspace shepherdr-settings coordinator
 core/secrets.js: chat shepherdr-settings tabs-tasks
@@ -109,7 +109,7 @@ core/chat-preparation.js: chat
 role-launch.js: chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks workspace-sessions workspace-launchers pane-chat workspace-agents
 task-view.js: chat tasks jump spaces-chat tabs-tasks workspace-status-chat
 task-thread-state.js: chat tasks jump spaces-chat tabs-tasks workspace-status-chat task-pr task-browser task-artifacts
-core/task-owner.js: chat tasks jump spaces-chat tabs-tasks workspace-status-chat task-pr task-browser task-artifacts
+core/task-owner.js: chat tasks jump spaces-chat tabs-tasks workspace-status-chat task-pr task-browser task-artifacts accept-card
 
 core/session-find.js: chat tabs-tasks workspace-sessions workspace-launchers new-menu-tasks coordinator menu-tasks newspace shepherdr-settings spaces-chat tasks pane-chat workspace-agents
 
@@ -124,7 +124,9 @@ core/vendor/dagre.js: chat
 core/chat-find.js: chat
 core/chat-find-markdown.js: chat
 
-core/remote-session.js: chat pane-chat coordinator tabs-tasks menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tasks workspace-sessions workspace-launchers workspace-agents
+core/remote-session.js: chat pane-chat coordinator tabs-tasks menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tasks workspace-sessions workspace-launchers workspace-agents jump workspace-status-chat accept-card tasks-menu
 
 native-feature-routing.js: prompt-chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks chat workspace-sessions workspace-launchers pane-chat workspace-agents
 core/feature-gate.js: prompt-chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks chat workspace-sessions workspace-launchers pane-chat workspace-agents
+
+task-command.js: chat accept-card tasks-menu

@@ -25,7 +25,7 @@ import { holdKeys } from "./keyholder.js";
 import { spaces, panes, agents, terminals, inRender } from "./live.js";
 // What needs the person, from every space and machine (lib/inbox.js, shared; the tab
 // bar runs its engine): agents asking or waiting, task problems, failed automations, merges.
-import { items as needs, ASKS, toAgent, reasonOf, reqReason, REASONS, fit, tabOf } from "./inbox.js";
+import { items as needs, ASKS, toAgent, reasonOf, reqReason, REASONS, fit, countInSpace } from "./inbox.js";
 import { words } from "./core/asks.js";
 import { taskDot, ownProgress } from "./dot.js";
 import { taskMenu } from "./core/menus.js";
@@ -545,8 +545,7 @@ export default class Tasks extends View {
   // (inbox.js tabOf, as the tab bar counts it) is one of the space's.
   needHere(space, x) {
     if (x.folder && inSpace(space, { machine: x.machine ?? null, folder: x.folder, space: x.space })) return true;
-    const tab = tabOf(x);
-    return Boolean(tab) && (space.tabs ?? []).some((tb) => tb.id === tab);
+    return countInSpace(space,[x])>0;
   }
 
   pickFilter(key) {
@@ -806,7 +805,7 @@ export default class Tasks extends View {
       const list = this.listOf(slug, m);
       const task = list?.tasks.find((y) => String(y.id) === id);
       return openThread({ terminal: address, task: x?.ref ?? this.taskRef(address), title: x?.title ?? task?.title ?? "",
-        key: list ? { machine: m, folder: list.folder, slug, id: Number(id) } : null, space: task?.space, feature: task?.feature });
+        key: list ? { machine: m, folder: list.folder, slug, id: Number(id) } : null, space: task?.space, feature: task?.feature, featureOwner:task?.featureOwner });
     }
     toAgent(address);
   }
@@ -887,7 +886,7 @@ export default class Tasks extends View {
     const { list, task } = p;
     const m = list.machine ?? null;
     const key = { machine: m, folder: list.folder, slug: list.slug, id: task.id };
-    const open = (terminal, more = {}) => () => openThread({ terminal, task: refOf(list, task), title: task.title, key, space: task.space, feature: task.feature, ...more });
+    const open = (terminal, more = {}) => () => openThread({ terminal, task: refOf(list, task), title: task.title, key, space: task.space, feature: task.feature, featureOwner:task.featureOwner, ...more });
     const worker = p.live.find((x) => x.role !== "reviewer" && x.status === "blocked") ?? p.live.find((x) => x.role !== "reviewer") ?? p.live[0];
     if (worker) return open(worker.address);
     const last = task.agents?.[task.agents.length - 1];
@@ -915,7 +914,7 @@ export default class Tasks extends View {
       dim: section === "done", selected: focused, where: bare ? null : this.whereOf(list.machine, placeName(list, task)),
       action: ["ready", "deferred"].includes(section) ? this.acceptButton(p, t) : null,
       pin: this.shelved(p) ? null : { key, on: this.pins().has(key), status: section, machine: list.machine ?? null, folder: list.folder,
-        ref: refOf(list, task), sub: section === "scheduled" ? sub : null },
+        ref: refOf(list, task), featureOwner:task.featureOwner, taskKey:`${list.slug}#${task.id}`, sub: section === "scheduled" ? sub : null },
     }, t);
   }
 
@@ -950,7 +949,7 @@ export default class Tasks extends View {
       first = false;
     }
     openOverlay({ mod: "tasks-menu", kind: "popup", at: "pointer", width: 220, height, props: { menu: "row", key: pin.key, on: pin.on,
-      status: pin.status, machine: pin.machine, folder: pin.folder, ref: pin.ref, sub: pin.sub } });
+      status: pin.status, machine: pin.machine, folder: pin.folder, ref: pin.ref, featureOwner:pin.featureOwner, taskKey:pin.taskKey, sub: pin.sub } });
   }
 
   // Ready = "looks done, your call": Review (opens the Accept card) is the person's one action here, at the row's end. It merges first when there is something to merge (herdr-task accept follows the merge
@@ -972,9 +971,9 @@ export default class Tasks extends View {
   // accept from its own Accept; the list reads the change as it reads any.
   accept(p, _cx) {
     const { list, task } = p;
-    return openWorkerView({ key: { machine: list.machine ?? null, folder: list.folder, slug: list.slug, id: task.id }, task: refOf(list, task), space: task.space, feature: task.feature },
+    return openWorkerView({ key: { machine: list.machine ?? null, folder: list.folder, slug: list.slug, id: task.id }, task: refOf(list, task), space: task.space, feature: task.feature, featureOwner:task.featureOwner },
       { review: view => openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
-        props: { ref: view.task, folder: view.key.folder, machine: view.key.machine, title: view.title } }) });
+        props: { ref: view.task, folder: view.key.folder, machine: view.key.machine, title: view.title, featureOwner:view.featureOwner, key:`${view.key.slug}#${view.key.id}`, feature:view.feature,space:view.space } }) });
   }
 
   // One row (as Shepherdr's web Tasks list), three parts with one job each:

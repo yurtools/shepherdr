@@ -1,4 +1,4 @@
-import { taskOwner } from "../core/task-owner.js";
+import { taskOwner, scopedTask, addressMachine } from "../core/task-owner.js";
 import { FIND_LIMITS } from "../core/chat-find.js";
 import { artifactOwner } from "../core/artifact-owner.js";
 // The web app is Shepherdr 2.1's screen (its design, phone layout and motion, kept as they were), fed with
@@ -66,7 +66,7 @@ export const taskId = (r: Row) => `${r.machine ? `${r.machine}:` : ""}${r.duplic
 export const newsKey = (rows: Row[]) => JSON.stringify(rows.filter(r => r.space && r.ref).map(r => {
   const afterReady = ["deferred", "merging", "done"].includes(r.section);
   const state = r.section === "ready" || r.section === "needs" ? r.section : afterReady ? "after-ready" : null;
-  return [r.space, r.feature, r.folder, taskId(r), r.title, r.worker, r.started, r.ready_at, r.done_at, state,
+  return [r.space, r.feature, r.featureOwner, r.folder, taskId(r), r.title, r.worker, r.started, r.ready_at, r.done_at, state,
     r.ready_at && (r.section === "ready" || afterReady) ? r.summary : null];
 }));
 
@@ -209,9 +209,13 @@ export class Compat {
   /** chat key -> terminal address, from the last build */
   private chats = new Map<string, string>();
   /** task id -> where herdr-task finds it */
-  private tasks = new Map<string, { ref: string; folder: string; machine: string | null; key: string; pin: string; where: Where }>();
+  private tasks = new Map<string, { ref: string; folder: string; machine: string | null; key: string; pin: string; where: Where; featureOwner?: any }>();
 
   taskOf(id: string) { return this.tasks.get(id) ?? null; }
+  taskByScope(machine: string | null, folder: string, ref: string) {
+    const found = [...this.tasks.values()].filter(t=>t.machine===machine && t.folder===folder && t.ref===ref);
+    return found.length===1 ? found[0] : null;
+  }
 
   private rows: Row[] = [];
   /** the artifacts' registries as herdr-artifact lists them (versions with who published them), for a chat's publishes */
@@ -228,10 +232,20 @@ export class Compat {
   private chatScope(key: string, t: any, machine: string | null) {
     const labels = t?.labels ?? {};
     const feature = key.startsWith("t:") && labels["herdr.role"] === "feature" && !labels["herdr.task"] ? labels["herdr.feature"] : null;
+    // Generic web terminal Chat is not a verified linked Feature route.
+    // Stage 4 supplies verifiedFeatureTaskScope to featureRows instead.
+    if (feature && labels["herdr.feature.start"]) return { space: null, spaceRows: [] };
     const owner = feature ? labels["herdr.coordinator.space"] ?? labels["herdr.space"] : null;
     const space = key.startsWith("p:") ? key.slice(2).replace(":", "/") : taskOwner(this.spaceList, machine, owner)?.id ?? null;
-    const spaceRows = space ? this.rows.filter(r => taskOwner(this.spaceList, r.machine, r.space)?.id === space && r.ref && (!feature || r.feature === feature)) : [];
+    const spaceRows = space ? this.rows.filter(r => taskOwner(this.spaceList, r.machine, r.space)?.id === space && r.ref && (!feature || scopedTask({kind:"feature",machine,space,feature},r))) : [];
     return { space, spaceRows };
+  }
+
+  /** Rows for a fresh verifiedFeatureTaskScope. Read-only projection;
+   * remote copied requests still need drill-in to the exact worker. */
+  featureRows(scope: any) {
+    if (!scope?.featureOwner || scope.kind !== "feature") return [];
+    return this.rows.filter(r => r.ref && scopedTask(scope,r));
   }
 
   /** Snapshot dependencies for a watched chat, not its complete task records.
@@ -383,7 +397,7 @@ export class Compat {
           chats.set(`t:${t.addr}`, t.addr);
           const k: any = (this as any).terminalsOf?.(t.addr), cli = kindOfTerm(k), agent = agentIn(k);
           const prog = cli ? CLI_NAMES[cli] ?? cli : agent?.name ?? null;
-          const reviewScope = k?.labels?.["herdr.role"] === "feature" && k.labels["herdr.feature"] ? { kind: "feature" as const,
+          const reviewScope = !s.machine && !k?.labels?.["herdr.feature.start"] && k?.labels?.["herdr.role"] === "feature" && k.labels["herdr.feature"] && !k.labels["herdr.task"] ? { kind: "feature" as const,
             feature: k.labels["herdr.feature"], space: k.labels["herdr.coordinator.space"] ?? k.labels["herdr.space"] ?? s.id,
             machine: s.machine ?? null, folder: s.folder, name: t.raw || "Feature" } : undefined;
           return { reviewScope, id: t.id, name: (MNc as any).tabName(named(t.raw) ? t.raw : "", prog), named: named(t.raw), term: `t:${t.addr}`,
@@ -416,7 +430,7 @@ export class Compat {
     const refs = new Map<string, number>();
     for (const r of rows) { const key = `${r.machine ?? ""}:${r.ref}`; refs.set(key, (refs.get(key) ?? 0) + 1); }
     for (const r of rows) r.duplicate = (refs.get(`${r.machine ?? ""}:${r.ref}`) ?? 0) > 1;
-    this.tasks = new Map(rows.map((r) => [taskId(r), { ref: r.ref, folder: r.folder, machine: r.machine ?? null, key: `${r.slug}#${r.id}`, pin: r.key,
+    this.tasks = new Map(rows.map((r) => [taskId(r), { ref: r.ref, folder: r.folder, machine: r.machine ?? null, key: `${r.slug}#${r.id}`, pin: r.key, featureOwner:r.featureOwner??undefined,
       where: { folder: r.worktree, machine: r.machine ?? null, base: r.base, start: r.start, branch: r.branch, pr: r.pr } }]));
     // one older than 10 minutes was left by a quit (as the window reads it)
     const acc = this.shared?.value("tasks.accepting") ?? {};
@@ -426,7 +440,7 @@ export class Compat {
       if (r.worker) chats.set(`${id}/worker`, r.worker);
       else if (r.lastLog) chats.set(`${id}/worker`, `log:${r.machine ?? ""}|${r.lastLog.kind}|${r.lastLog.path}`);
       const t: Task = {
-        id, ref: r.ref, feature: r.feature ?? undefined, reviewMachine: r.machine ?? null, reviewSpace: placeOf(r) || r.space || undefined, name: r.title, status: SECTION[r.section] ?? "todo", place: placeOf(r), listName: placeName(r), age: r.started ? ago(r.started, false) : "",
+        id, ref: r.ref, feature: r.feature ?? undefined, featureOwner: r.featureOwner ?? undefined, reviewMachine: r.machine ?? null, reviewSpace: placeOf(r) || r.space || undefined, name: r.title, status: SECTION[r.section] ?? "todo", place: placeOf(r), listName: placeName(r), age: r.started ? ago(r.started, false) : "",
         state: r.section, on: r.machine ?? host, created: "", ...(r.folder ? { taskFolder: r.folder } : {}),
         // its latest news (ms), as Jump orders tasks newest first
         at: Math.max(0, ...[r.done_at, r.ready_at, r.started].filter((x: unknown): x is number => typeof x === "number")),
@@ -544,10 +558,13 @@ export class Compat {
 
   /** An Assistant's tasks' workers (its space's tasks with an agent), by the Assistant's address: [{ addr, ref }]. */
   workersOf(addr: string) {
-    const key = [...this.chats].find(([k, a]) => a === addr && k.startsWith("p:"))?.[0];
+    const key = [...this.chats].find(([k, a]) => a === addr && (k.startsWith("p:") || k.startsWith("t:")))?.[0];
     if (!key) return [];
-    const space = key.slice(2).replace(":", "/");
-    return this.rows.filter((r) => taskOwner(this.spaceList, r.machine, r.space)?.id === space && r.worker && r.ref).map((r) => ({ addr: r.worker as string, ref: r.ref as string }));
+    const t = (this as any).terminalsOf?.(addr);
+    if (key.startsWith("t:") && addressMachine(addr)) return [];
+    const {spaceRows} = this.chatScope(key,t,addressMachine(addr));
+    return spaceRows.filter(r => r.worker && r.ref && !r.featureOwner)
+      .map(r => ({ addr: r.worker as string, ref: r.ref as string }));
   }
 
   /** What the person asked an Assistant started from its chat (the window's data/chat-first/<slot>.txt), else null. */
@@ -611,11 +628,12 @@ export class Compat {
     const peers = { machineName: (m: string) => this.machineNames.get(m) ?? null, here: machine ?? here };
     const self = selfName({ assistant: key.startsWith("p:"), task: taskLabel ? workerOf.get(this.chats.get(key) ?? "") ?? (/^[a-z]+-\d+$/i.test(taskLabel) ? taskLabel.toUpperCase() : null) : null, kind: reader.kind });
     const news = space ? newsTimeline(items, spaceRows.map((r) => [r.ref, { ...r, status: r.section }]), { start: reader.start }) : [];
+    const linkedLegacyFeature = !!machine && key.startsWith("t:") && t?.labels?.["herdr.role"] === "feature";
     const newsLine = (e: any): Message => {
       // A legacy event with colliding refs is still history, but cannot open
       // a guessed task. Its timestamp remains the event's own recorded time.
       const task = e.task ? taskId(e.task) : "";
-      return { id: e.id, who: "agent", at: CV.recordedNewsAt(e.at), news: { task, ref: e.ref, mark: e.mark, what: e.what, text: e.text, ...(e.live ? { live: true } : {}), ...(e.accept ? { accept: true } : {}) } };
+      return { id: e.id, who: "agent", at: CV.recordedNewsAt(e.at), news: { task, ref: e.ref, mark: e.mark, what: e.what, text: e.text, ...(e.live ? { live: true } : {}), ...(e.accept && !linkedLegacyFeature ? { accept: true } : {}) } };
     };
     const inline = new Map(news.filter((e: any) => !e.made).map((e: any) => [e.id, e]));
     const made = news.filter((e: any) => e.made);
@@ -747,7 +765,12 @@ export class Compat {
     if (addr) screens(addr, null);
     // an Assistant's chat: its tasks' workers' asks on their own cards, headed by their task (one per task, its oldest),
     // their secrets, their start screens, and how each closed
-    if (space) for (const r of spaceRows.filter((r) => r.worker)) {
+    if (space && !linkedLegacyFeature) for (const r of spaceRows.filter((r) => r.worker)) {
+      if (r.featureOwner) {
+        if (r.section === "needs" && r.needs === "asks") messages.push(quiet(`worker-unavailable:${taskId(r)}`, r.started ?? 0,
+          `${r.ref} · Decision unavailable here. Open the worker’s own task conversation.`));
+        continue;
+      }
       const by = { ref: r.ref, title: r.title, chat: `${taskId(r)}/worker` };
       const a = (this.asks?.of(r.worker) ?? []).sort((p: any, q: any) => p.at - q.at)[0];
       if (a) messages.push({ id: `ask:${a.id}`, who: "agent", at: a.at, question: { ...this.question(a, key), by } as any });

@@ -1,5 +1,7 @@
 import { BoundedWait, DISPOSED } from "./bounded-wait.js";
 import { Preparation, PreparedHistory, RecentIndex, sortPlan, equal } from "./core/chat-preparation.js";
+import { scopedTaskCommand } from "./task-command.js";
+import { taskOwner, featureTaskBinding, scopedTask, qualifyAddress } from "./core/task-owner.js";
 import { inReviewScope } from "./core/review.js";
 import {projectFolder} from './project-folder.js';
 import { startRole, roleStart, featureTask } from './role-launch.js';
@@ -63,7 +65,7 @@ import * as strips from "./strips.js";
 import { columnEdges, innerOf as permissionInner, permissionLayout, permissionHeight, permissionHit, COLUMN_PAD } from "./permission-layout.js";
 import { nativePermission, startNativePermission, stopNativeAdvice, pollNativePermission } from "./permission-progress.js";
 import { permissionBlocked } from "./core/permission-presentation.js";
-import { taskLink, taskTimelineInputs } from "./task-timeline.js";
+import { taskLink, taskTimelineInputs, remoteWorkerWaits } from "./task-timeline.js";
 import { permissionBinding, permissionTaskKey, matchesPermission, matchesInbox, exactPayload, unavailablePermissionStrip, presentPermissionStrip } from "./permission-interaction.js";
 import { button, red, green, amber, H, RADIUS, TEXT, toast, toastWho, plainError } from "./ui.js";
 import { openViewer, noteChatArea } from "./artview.js";
@@ -85,7 +87,7 @@ import { Dictation, BUN_PATH, warmAudio } from "./dictate.js";
 const DICT_SLOW = 5000;
 const UNREAD_APPROVAL = "Approval request details unavailable";
 const approvalTitle = title => title === "Claude asks for something the chat can't read" ? UNREAD_APPROVAL : title;
-import { openWorkerView } from "./task-view.js";
+import { openWorkerView, checkedTaskCore } from "./task-view.js";
 import { activeTaskThread, updateTaskThread } from "./task-thread-state.js";
 import { liveTaskTerminal } from "./core/task-owner.js";
 import { PanelHost, inner, openTaskThread, backToTasks, requestWorkerTerminal, THREAD, STACK as TASKS_STACK, BODY as THREAD_BODY, CHAT as THREAD_CHAT, TERM as THREAD_TERM, PR as THREAD_PR, BROWSER as THREAD_BROWSER } from "./panel.js";
@@ -839,9 +841,11 @@ export default class Chat extends View {
   async readRemoteAsks(cx) {
     const machine = this.machine, address = this.addr, local = address.slice(machine.length + 1);
     const epoch = this.readEpoch;
+    if(this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
     this.loadAskEnds();
     const late=this.askEnds.filter(e=>e.how==="No longer waiting"&&Date.now()-(e.endedAt??0)<120000).map(e=>e.id);
     const r = await exec("hc", ["exec", "--on", machine, "sh", "-c", REMOTE_LIST, "x", local, ...new Set([...this.asks.map(a=>a.id),...late])],{timeout:15000});
+    if(this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
     if (r.code !== 0 || this.machine !== machine || this.addr !== address || this.readEpoch !== epoch || this.historyClosed) return;
     const reqs = new Map(), ends = new Map(), statuses = new Map(), advice = new Map();
     for (const line of String(r.stdout ?? "").split("\n")) {
@@ -1006,7 +1010,13 @@ export default class Chat extends View {
     const address = this.addr, epoch = this.readEpoch, machine = ask.machine ?? this.machine;
     const hash = ask.requestHash ?? requestHash(ask.req);
     return startNativePermission(ask,machine,action,cx,async () => {
-      if (machine) await answerRemote(machine,ask.id,text,how,ask.req);
+      if (machine) {
+        if(this.taskView?.featureOwner){
+          await checkedTaskCore(machine,this.taskView.featureOwner);
+          if(this.addr!==address||this.readEpoch!==epoch||this.historyClosed)throw new Error("The worker conversation changed. Refresh the original request.");
+        }
+        await answerRemote(machine,ask.id,text,how,ask.req);
+      }
       else await answerAsk(this.askDir,ask.id,text,how,ask.req);
       if (action === 'terminal' && this.addr === address && this.readEpoch === epoch && !this.historyClosed &&
           !(worker ? [...this.shownAsks.values()] : this.asks).some(a=>a.id===ask.id && (a.requestHash??requestHash(a.req))!==hash)) {
@@ -1031,7 +1041,7 @@ export default class Chat extends View {
     const space = this.assistant(), out = new Map();
     if (!space || this.machine) return out;
     for (const x of this.spaceTasks ?? []) {
-      if ((x.space ?? x.queue?.space) !== space || !x.ref || (x.feature ?? null) !== (this.feature ?? null)) continue;
+      if ((x.space ?? x.queue?.space) !== space || !x.ref || (x.feature ?? null) !== (this.feature ?? null) || x.featureOwner) continue;
       for (const a of x.live ?? []) if (a.address && !out.has(a.address)) out.set(a.address, x);
     }
     return out;
@@ -1040,6 +1050,7 @@ export default class Chat extends View {
   // The worker asks to show now, one per task, in its rows' order. From render: a request not
   // read yet is read right after; one gone without an answer from here gets its quiet line.
   workerAsks(cx) {
+    if(this.machine)return [];
     const by = this.workerTasks();
     const listed = (shared("inbox.asks") ?? []).filter((a) => by.has(a.terminal));
     // Inbox refreshes the request-bound status even when this card was read earlier.
@@ -1093,6 +1104,7 @@ export default class Chat extends View {
 
   // Answered on its card here: the same delivery as the worker's own chat (answerAsk()).
   replyWorker(ask, text, cx) {
+    if(this.machine||ask.machine)return false; // copied remote permission cards never use local paths
     const where = howAnswered(ask, text, "in the Assistant's chat");
     if (ask.words.kind === "permission" && ask.req) {
       if (this.shownAsks.get(ask.id) !== ask || !this.wasks?.includes(ask)) return false;
@@ -1171,6 +1183,25 @@ export default class Chat extends View {
       busy: this.screenBusy.has(own.id), error: this.screenErr.get(own.id),
       press: (i, cx) => this.pressScreen(own, i, cx), toTerminal: () => this.toTerminal() }) });
     // A worker's: headed by its task, with its chat a quiet link at the right.
+    if(this.nativeFeatureBinding && this.remoteTaskError) out.push({id:"feature-task-unavailable",at:this.seenAt("feature-task-unavailable"),strips:[
+      {key:"head",kind:"head",who:"Feature tasks",links:[]},
+      {key:"notice",kind:"text",tone:"muted",text:"Worker decisions unavailable. The owner task list could not be verified."}
+    ]});
+    if (this.machine && this.featureTaskOwner && !this.remoteUnavailable) {
+      const scope = {kind:"feature",machine:this.machine,space:this.assistant(),feature:this.feature,featureOwner:this.featureTaskOwner};
+      for (const {task:x,terminal} of remoteWorkerWaits(this.spaceTasks,scope)) {
+        yield;
+        const id = JSON.stringify([this.machine,x.folder,x.key,terminal]);
+        const [slug,number] = x.key.split("#");
+        out.push({id:`worker-unavailable:${id}`,at:this.afterNews(x.ref,this.seenAt(id)),strips:[
+          {key:"head",kind:"head",who:x.ref,links:terminal?[linkCtl(`worker-drill-${id}`,"Open worker",()=>openWorkerView({
+            terminal,task:x.ref,folder:x.folder,machine:scope.machine,key:{machine:scope.machine,folder:x.folder,slug,id:Number(number)},
+            space:x.space,feature:x.feature,featureOwner:x.featureOwner,exactWorker:true
+          },{mode:"terminal"}))]:[]},
+          {key:"notice",kind:"text",tone:"muted",text:terminal?"Decision unavailable here. Open the worker’s own terminal on its machine.":"Decision unavailable here. The exact waiting worker could not be identified."}
+        ]});
+      }
+    }
     const by = this.workerTasks();
     const open = (id, ref, title, terminal) => [linkCtl(`wask-open-${id}`, "Open chat", () => openTaskThread(terminal, ref, title, "chat"))];
     for (const a of this.wasks ?? []) {
@@ -1195,9 +1226,9 @@ export default class Chat extends View {
   // Accept on a Ready task's news line: the Tasks panel's command (herdr-task accept: merges
   // first when there's something to merge, else done).
   acceptTask(x, _cx) {
-    return openWorkerView({ task: x.ref, folder: x.folder, machine: this.machine ?? null, space: x.task?.space, feature: x.task?.feature },
+    return openWorkerView({ task: x.ref, folder: x.folder, machine: this.machine ?? null, space: x.task?.space, feature: x.task?.feature, featureOwner: x.task?.featureOwner },
       { review: view => openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
-        props: { ref: view.task, folder: view.key.folder, machine: view.key.machine, title: view.title } }) });
+        props: { ref: view.task, folder: view.key.folder, machine: view.key.machine, title: view.title, featureOwner:view.featureOwner, key:`${view.key.slug}#${view.key.id}`, feature:view.feature,space:view.space } }) });
   }
 
 
@@ -1376,7 +1407,11 @@ export default class Chat extends View {
     }
     const address=this.addr, epoch=this.readEpoch;
     const current=()=>address===this.addr&&epoch===this.readEpoch&&!this.historyClosed&&!this.swapping;
+    if(this.taskView?.featureOwner)try{await checkedTaskCore(this.taskKey.machine,this.taskView.featureOwner);}
+    catch(e){if(!current())return false;if(readOnly)throw e;this.remoteUnavailable=true;this.set("unsupported",cx);return false;}
     const r = await hc(["get", address, "--json"]);
+    if(this.taskView?.featureOwner)try{await checkedTaskCore(this.taskKey.machine,this.taskView.featureOwner);}
+    catch(e){if(!current())return false;if(readOnly)throw e;this.remoteUnavailable=true;this.set("unsupported",cx);return false;}
     if(!current())return false;
     let t = null;
     try { t = JSON.parse(r.stdout || "null"); } catch {}
@@ -1581,7 +1616,7 @@ export default class Chat extends View {
       if(!current())return false;
       this.logUnverified=true;
       if(readOnly)throw e;
-      this.remoteUnavailable=true;this.remoteError=String(e.message??e);this.set('unsupported',cx);
+      this.remoteUnavailable=true;this.featureTaskOwner=null;this.spaceTasks=[];this.spaceTasksPayload="";this.remoteError=String(e.message??e);this.set('unsupported',cx);
       for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});
       this.saveSoon(cx);return false;
     }
@@ -2081,6 +2116,14 @@ export default class Chat extends View {
       return remoteChatIo({...io,checkSession:async t=>{
         const live=await this.verifyNativeFeature();
         return live.address===address&&live.record.kind===kind&&sameSession(kind,path,live.record.log)&&JSON.stringify(terminalStamp(t))===JSON.stringify(live.stamp);
+      }},address,kind,expected);
+    }
+    if(this.taskView?.featureOwner&&address?.includes('/')){
+      const view=this.taskView,key=this.taskKey;
+      return remoteChatIo({...io,checkSession:async t=>{
+        if(this.taskView!==view||!liveTaskTerminal(t,key,view))return false;
+        try{await checkedTaskCore(key.machine,view.featureOwner);}catch{return false;}
+        return io.checkSession?io.checkSession(t):true;
       }},address,kind,expected);
     }
     return remoteChatIo(io,address,kind,expected);
@@ -2703,9 +2746,11 @@ export default class Chat extends View {
     if (this.thread || !["feature", "coordinator"].includes(this.role)) return null;
     const space = this.assistant() ?? props()?.space;
     if (!space) return null;
-    const saved = spaces().find(s => s.id === space || s.id === `${this.machine}/${space}`);
-    const scope = { kind: this.role === "feature" ? "feature" : "space", feature: this.feature, space,
-      folder: this.featureRecord?.folder ?? shared("workspace.roots")?.[space] ?? saved?.folder ?? props()?.folder,
+    const saved = taskOwner(spaces(), this.machine ?? null, space);
+    if (!saved || this.nativeFeatureBinding && (!this.featureTaskOwner || this.remoteUnavailable)) return null;
+    const scope = { kind: this.role === "feature" ? "feature" : "space", feature: this.feature, space: saved.id,
+      featureOwner: this.featureTaskOwner,
+      folder: this.featureRecord?.folder ?? shared("workspace.roots")?.[saved.id] ?? saved?.folder ?? props()?.folder,
       machine: this.machine ?? null, name: this.role === "feature" ? this.featureRecord?.name : saved?.name };
     const items = (this.spaceTasks ?? []).map(x => ({ ...x, machine: this.machine ?? null })).filter(x =>
       ["ready", "deferred"].includes(x.status) && !x.archived && inReviewScope(scope, x));
@@ -2725,7 +2770,13 @@ export default class Chat extends View {
     if (!folder) return;
     const address=this.addr,machine=this.machine,pid=this.t?.foreground?.pid;
     const args = [...(machine ? ["--on", machine] : []), "list", "--read-only", "--json", "--folder", folder];
-    const [r, old] = await Promise.all([args, [...args, "--archived"]].map((a) => exec("herdr-task", a).catch(() => null)));
+    let results;
+    if(this.nativeFeatureBinding) {
+      if(!this.featureTaskOwner||this.remoteUnavailable)return;
+      const scoped=["list","--read-only","--json","--folder",folder,"--feature-owner",JSON.stringify(this.featureTaskOwner)];
+      results=await Promise.all([scoped,[...scoped,"--archived"]].map(a=>exec("sh",["-c",'exec "$HOME/.local/bin/herdr-task" "$@"',"feature-tasks",...a],{on:machine}).catch(()=>null)));
+    } else results=await Promise.all([args,[...args,"--archived"]].map(a=>exec("herdr-task",a).catch(()=>null)));
+    const [r,old]=results;
     if(this.historyClosed||address!==this.addr||machine!==this.machine||pid!==this.t?.foreground?.pid||folder!==(this.t?.foreground?.cwd??this.t?.cwd))return;
     const tasks = (out) => { try { const d = JSON.parse(out?.stdout ?? "{}"); return (d.tasks ?? []).map((x) => ({ ...x, folder: d.folder })); } catch { return null; } };
     const now = tasks(r);
@@ -2794,13 +2845,32 @@ export default class Chat extends View {
   // Every folder's tasks on its machine (herdr-task list --all): a space's tasks can be in any
   // folder, not only where its Assistant runs.
   async loadSpaceTasks() {
-    const address=this.addr,machine=this.machine,pid=this.t?.foreground?.pid,feature=this.feature;
-    const r = await exec("herdr-task", [...(machine ? ["--on", machine] : []), "list", "--all", "--read-only", "--json"]).catch(() => null);
-    if(this.historyClosed||address!==this.addr||machine!==this.machine||pid!==this.t?.foreground?.pid||feature!==this.feature)return;
+    const address=this.addr,machine=this.machine,pid=this.t?.foreground?.pid,feature=this.feature,epoch=this.readEpoch;
+    let binding = null, r;
+    if (this.nativeFeatureBinding) {
+      // No --on auto-install from a Feature read. Verify the selected
+      // owner before and after reading its existing task helper.
+      try {
+        const live = await this.verifyNativeFeature(undefined, true);
+        binding = featureTaskBinding({owner:this.nativeFeatureBinding.owner,space:this.nativeFeatureBinding.space}, live.record);
+        r = await exec("sh", ["-c", 'exec "$HOME/.local/bin/herdr-task" list --all --read-only --json --feature-owner "$1"', "feature-tasks", JSON.stringify(binding)], {on:machine});
+        if(r.code!==0)throw new Error(REMOTE_UNREADY);
+        const after = await this.verifyNativeFeature(undefined,true);
+        if (JSON.stringify(live.stamp)!==JSON.stringify(after.stamp)) throw new Error(REMOTE_UNREADY);
+      } catch {
+        if(address===this.addr && machine===this.machine && epoch===this.readEpoch && !this.historyClosed){this.spaceTasks=[];this.spaceTasksPayload="unavailable";this.featureTaskOwner=null;this.remoteTaskError=true;}
+        return;
+      }
+    } else r = await exec("herdr-task", [...(machine ? ["--on", machine] : []), "list", "--all", "--read-only", "--json"]).catch(() => null);
+    if(this.historyClosed||address!==this.addr||machine!==this.machine||pid!==this.t?.foreground?.pid||feature!==this.feature||(binding&&epoch!==this.readEpoch))return;
     try {
       const d = JSON.parse(r?.stdout ?? "null");
       if (Array.isArray(d)) {
-        const next = d.flatMap((g) => (g.tasks ?? []).map((x) => ({ ...x, folder: g.folder }))).filter(x => !this.feature || x.feature === this.feature);
+        const next = d.flatMap((g) => (g.tasks ?? []).map((x) => ({ ...x, folder: g.folder, ...(binding ? {
+          machine, live:(x.live??[]).map(a=>({...a,address:qualifyAddress(machine,a.address)})),
+          held_ask:qualifyAddress(machine,x.held_ask), trust_ask:qualifyAddress(machine,x.trust_ask)
+        } : {}) }))).filter(x => binding ? scopedTask({kind:"feature",machine,space:binding.space,feature,featureOwner:binding},x) : !this.feature || x.feature === this.feature && !x.featureOwner);
+        this.featureTaskOwner = binding; this.remoteTaskError=false;
         const signature = JSON.stringify(next);
         // Keep the complete list for the composer and review dialog. History
         // invalidation uses only the presentation dependencies below.
@@ -2835,7 +2905,7 @@ export default class Chat extends View {
     const scoped = [];
     for (const x of this.spaceTasks ?? []) {
       yield;
-      if ((x.space ?? x.queue?.space) !== space || !x.ref || (this.feature && x.feature !== this.feature)) continue;
+      if ((x.space ?? x.queue?.space) !== space || !x.ref || (this.feature && (x.feature !== this.feature || x.featureOwner && !this.featureTaskOwner))) continue;
       scoped.push([x.ref, x]);
     }
     const { all, byKey: tasks, byRef } = yield* newsEventsPlan(items, scoped, { start: this.start });
@@ -2879,7 +2949,7 @@ export default class Chat extends View {
     const machine = x.machine !== undefined ? x.machine : this.machine ?? null;
     return openWorkerView({ task: taskRef(x), title: x.title, folder: x.folder, machine,
       key: slug && number ? { machine, folder: x.folder, slug, id: Number(number) } : null,
-      space: x.space, feature: x.feature }, { mode: "chat" });
+      space: x.space, feature: x.feature, featureOwner: x.featureOwner }, { mode: "chat" });
   }
 
   // A worker's thread ({ terminal, task, title }) is resolved by its exact label.
@@ -3831,7 +3901,8 @@ export default class Chat extends View {
         const on = k?.machine ?? this.machine;
         this.swapping = true;
         const cli = (a) => exec(`${appHome()}/mods/tasks/bin/herdr-task`, a);
-        const r = await settle(cli, await cli([...(on ? ["--on", on] : []), "switch", ref, "--folder", folder,
+        const r = this.taskView?.featureOwner ? await scopedTaskCommand({machine:on,folder,key:k,featureOwner:this.taskView.featureOwner},
+          ["switch",ref,"--argv",JSON.stringify(built.base)]) : await settle(cli, await cli([...(on ? ["--on", on] : []), "switch", ref, "--folder", folder,
           "--argv", JSON.stringify(built.base), "--json"]));
         let out = null;
         try { out = JSON.parse(r.stdout || "null"); } catch {}
@@ -3858,7 +3929,8 @@ export default class Chat extends View {
     cx.spawn(async (cx) => {
       try {
         const cli = (a) => exec(`${appHome()}/mods/tasks/bin/herdr-task`, a);
-        const r = await settle(cli, await cli([...(k.machine ? ["--on", k.machine] : []), "resume", String(k.id), "--json", "--folder", k.folder]));
+        const r = this.taskView?.featureOwner ? await scopedTaskCommand({...k,key:k,featureOwner:this.taskView.featureOwner},["resume",String(k.id)]) :
+          await settle(cli, await cli([...(k.machine ? ["--on", k.machine] : []), "resume", String(k.id), "--json", "--folder", k.folder]));
         let out = null;
         try { out = JSON.parse(r.stdout || "null"); } catch {}
         if (r.code !== 0 || !out?.terminal) throw new Error(out?.error || r.stderr?.trim().split("\n").pop() || "Its agent didn't start.");
@@ -3939,7 +4011,7 @@ export default class Chat extends View {
     const machineSig=JSON.stringify(Object.entries(shared("spaces-chat")?.machines??{}).map(([id,m])=>[id,m.name]));
     return [this.addr,this.path,this.kind,this.role,this.feature,this.pickKey()??this.areaKey(),
       this.width,this.column(),zoomOf(),this.findQuery(),tasks.links,tasks.workers,this.reach,
-      this.historyRevision??0,this.firstTask,this.taskRef,this.machine,this.t?.template,this.t?.cwd,this.t?.foreground?.cwd,
+      this.historyRevision??0,this.firstTask,this.taskRef,this.machine,this.remoteTaskError??false,this.t?.template,this.t?.cwd,this.t?.foreground?.cwd,
       this.t?.labels?.["herdr.task"],this.t?.labels?.["herdr.role"],this.t?.labels?.["herdr.space"],this.t?.labels?.["herdr.coordinator.space"],
       screenSig,machineSig,this.asks,
       JSON.stringify((this.wasks??[]).map(a=>[a.id,a.terminal,a.ref,a.secret?.kept,a.requestHash,a.approval,

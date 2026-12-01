@@ -18,6 +18,8 @@ import { note } from "./usage.js";
 import { dialogFooter, green, red, amber, H, RADIUS, TEXT } from "./ui.js";
 // The card's words, the summary cut and the details as bullets: core/accept.js, shared with the web app's card.
 import { ACCEPT, acceptLabel, consequence, words, readable, commitsLine, filesLine, moreLine, proofTitle, whereNow } from "./core/accept.js";
+import { scopedTaskCommand } from "./task-command.js";
+import { sameFeatureBinding } from "./core/task-owner.js";
 import { inReviewScope, reviewBatch, reviewKey, reviewLabel, reviewEligible, activeReviewSelection, reviewResultsLine, retryableReview } from "./core/review.js";
 import { button } from "./ui.js";
 import { settle } from "./core/pending.js";
@@ -29,7 +31,7 @@ const MONO = "JetBrains Mono";
 
 async function task(p, args) {
   // still running there after a slow or dropped link: its real result, followed (core/pending.js)
-  const r = await exec(CLI(), [...(p.machine ? ["--on", p.machine] : []), ...args, "--folder", p.folder, "--json"])
+  const r = p.featureOwner ? await scopedTaskCommand(p,args) : await exec(CLI(), [...(p.machine ? ["--on", p.machine] : []), ...args, "--folder", p.folder, "--json"])
     .then((r) => settle((a) => exec(CLI(), a), r))
     .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
   let out = null;
@@ -144,7 +146,11 @@ export default class AcceptCard extends View {
       return;
     }
     cx.spawn(async (cx) => {
-      try { this.t = await task(p, ["show", p.ref, "--evidence"]); }
+      try {
+        const x = await task(p, ["show", p.ref, "--evidence"]);
+        if (p.featureOwner && (!sameFeatureBinding(p.featureOwner,x.featureOwner) || x.folder!==p.folder || x.feature!==p.feature)) throw new Error("The task's recorded owner changed. Refresh Review.");
+        this.t=x;
+      }
       catch (e) { this.error = String(e?.message ?? e); }
       cx.notify();
     });
@@ -207,12 +213,17 @@ export default class AcceptCard extends View {
     cx.spawn(async cx => {
       let candidates;
       try {
-        const groups = await task({ machine: this.scope.machine, folder: this.scope.folder }, ["list", "--all", "--read-only"]);
+        const groups = await task({ machine: this.scope.machine, folder: this.scope.folder, featureOwner:this.scope.featureOwner }, ["list", "--all", "--read-only"]);
         candidates = groups.flatMap(g => (g.tasks ?? []).map(x => ({ ...x, folder: g.folder, machine: this.scope.machine })))
           .filter(x => !x.archived && ["ready", "deferred"].includes(x.status) && inReviewScope(this.scope, x));
       } catch (e) { this.error = String(e?.message ?? e); this.loading = false; cx.notify(); return; }
       this.items = await Promise.all(candidates.map(async p => {
-        try { const x = await task(p, ["show", p.ref, "--evidence"]); return { ...p, ...x, deferred: x.status === "deferred" }; }
+        try {
+          const x = await task(p, ["show", p.ref, "--evidence"]);
+          const fresh = {...p,...x,machine:p.machine};
+          if (!inReviewScope(this.scope,fresh) || !sameFeatureBinding(p.featureOwner,fresh.featureOwner) || p.folder!==fresh.folder) throw new Error("The task's recorded owner changed. Refresh Review.");
+          return { ...fresh, deferred: x.status === "deferred" };
+        }
         catch (e) { return { ...p, error: String(e?.message ?? e) }; }
       }));
       this.loading = false; cx.notify();
@@ -249,7 +260,7 @@ export default class AcceptCard extends View {
         .when(Boolean(x.evidence?.decision_error), el => el.child(div().text_color(red()).child(x.evidence.decision_error)))
         .when(Boolean(result), el => el.child(div().text_color(result?.state === "refused" ? red() : t.foreground).child(`${result?.state}: ${result?.text}`)))
         .child(h_flex().gap(8).flex_wrap()
-          .child(button(`evidence-${key}`, "Evidence & proof", { disabled: this.busy, onClick: () => openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640, props: { ref: x.ref, folder: x.folder, machine: x.machine, title: x.title } }) }))
+          .child(button(`evidence-${key}`, "Evidence & proof", { disabled: this.busy, onClick: () => openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640, props: { ref: x.ref, folder: x.folder, machine: x.machine, title: x.title, featureOwner:x.featureOwner, key:x.key, space:x.space, feature:x.feature } }) }))
           .when(Boolean(x.deferred), el => el.child(button(`restore-${key}`, "Restore to review", { disabled: this.busy, onClick: (_e, cx) => this.later(cx, true, x) }))));
     };
     return v_flex().track_focus(this.handle).on_key_down((ev, cx) => { if (ev.key === "escape" && !this.busy) { this.close(); cx.stop_propagation(); } }).size_full().min_h(0).p(22).gap(14).bg(t.popover).text_size(TEXT.body).text_color(t.foreground)

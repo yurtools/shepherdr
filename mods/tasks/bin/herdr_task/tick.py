@@ -8,6 +8,7 @@ import secrets
 import subprocess
 import time
 
+from . import feature_tasks as FT
 from .base import Fail, git, guard, hc_json, now, PR_EVERY, run, SHELLS, STORE, stop_note
 from .settings import machine_name, worker_argv
 from .agents import (
@@ -544,7 +545,12 @@ def retry_pass(report):
                     if t.pop("retry", None):
                         s.dirty = True
                     continue
-                mine = [detail(k) for k in live_agents(s.key(t))]
+                mine = [k for k in map(detail, live_agents(s.key(t))) if FT.task_worker(k,t,s.key(t))]
+                if t.get(FT.BINDING):
+                    try:
+                        FT.parent(t,t["space"])
+                    except Fail:
+                        continue  # preserve retry state; don't transfer or nudge another owner
                 want = None
                 for k in mine:
                     if (k.get("labels") or {}).get("herdr.role") == "reviewer" or not agent_running(k) or held_ask(k["address"]):

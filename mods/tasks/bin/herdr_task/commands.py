@@ -10,7 +10,7 @@ import subprocess
 import sys
 import time
 
-from . import sandbox
+from . import sandbox, feature_tasks as FT
 from .base import Fail, git, guard, now, run, STORE, stop_note, VERSION
 from .settings import (
     agent_argv, agent_key, bare, merge_policy, review_limits, set_opts, settings_block, settings_for, space_base,
@@ -26,7 +26,7 @@ from .github import (already_merged, checks_missing, github_unreachable, pr_for_
 from .github import CHECKS_RUNNING as PR_CHECKS_RUNNING
 from .launch import (
     base_ref, brief, caller_labels, caller_space, current_base, default_space, folder_for, handoff, launch, name_tabs,
-    own_path, parent_for, resume_argv, retag_tabs, set_branch, tab_title, task_tabs,
+    own_path, parent_for, task_parent, resume_argv, retag_tabs, set_branch, tab_title, task_tabs,
 )
 from .store import bare_by_mistake, is_task_list, locate, open_store, prefixes_in_use, read_list, Store, store_files
 from .queues import after_refs, parse_after, queue_reason, set_after
@@ -48,6 +48,10 @@ def cmd_where(args):
 
 
 def cmd_list(args):
+    expected = getattr(args,"feature_owner",None)
+    scope = FT.verify_binding(expected) if expected is not None else None
+    if scope and not getattr(args,"read_only",False):
+        raise Fail("Scoped Feature listing is read-only.")
     if args.all:
         folders = [d["folder"] for d in map(read_list, store_files()) if is_task_list(d)]
     else:
@@ -60,9 +64,13 @@ def cmd_list(args):
             out = []
             archived = sum(1 for t in s.data["tasks"] if t.get("archived"))
             for t in s.data["tasks"]:
+                if scope and (t.get(FT.BINDING)!=scope or t.get("space")!=scope["space"] or t.get("feature")!=scope["feature"]):
+                    continue
                 if bool(t.get("archived")) != args.archived:
                     continue
                 mine = live_agents(s.key(t)) if t["state"] in ("running", "ready") else []
+                if t.get("feature"):
+                    mine = [k for k in map(detail,mine) if FT.task_worker(k,t,s.key(t))]
                 if mine and not getattr(args, "read_only", False):
                     refresh_sessions(s, t, mine)
                 v = view(s, t, [detail(k) for k in mine] if mine else [])
@@ -106,13 +114,16 @@ def cmd_add(args):
         if args.worktree and not repo:
             raise Fail("Worktrees need a git repo; this folder isn't one.")
         # The person's setting wins: worktrees off for this repo means in the folder, --worktree or not.
-        space = bare(args.space) if args.space else caller_space()
+        space = args.space if args.space else caller_space()
+        # Verify before allocating a task ID, never strip a foreign Feature scope.
+        owned = {}
+        FT.bind(owned, space, first=True)
+        space = bare(space)
         mode = "here" if args.here or not worktrees_on(s, space) else "worktree"
         t = s.new(args.title.strip(), prompt, mode)
         if space:
             t["space"] = bare(space)
-        feature = caller_labels().get("herdr.feature")
-        if feature: t["feature"] = feature
+        t.update(owned)
         set_opts(t, args, s)
         set_base(s, t, args.base, space, new=True)
         set_branch(s, t, getattr(args, "branch", None))
@@ -220,7 +231,7 @@ def cmd_show(args):
     reading_evidence = getattr(args, "evidence", False)
     with open_store(args, write=False if reading_evidence else "try") as s:
         t = s.find(args.id)
-        live = [detail(k) for k in live_agents(s.key(t))]
+        live = [k for k in map(detail,live_agents(s.key(t))) if FT.task_worker(k,t,s.key(t))]
         if not reading_evidence: refresh_sessions(s, t, live)
         # Back at work since it said ready: saved at once, so the Accept card (which reads this)
         # says it's Working, not Ready.
@@ -271,14 +282,10 @@ def cmd_show(args):
 
 def begin(s, t, argv, space, parent=None):
     """Starts the task's first agent. Returns its record."""
+    parent = task_parent(t,space,parent) if t.get("feature") or FT.BINDING in t else parent_for(parent,space)
     argv = bind_account(argv)
     validate_account(argv)  # A failed delayed start keeps its queue and identity intact.
     t["space"] = bare(space)
-    t["state"], t["started"] = "running", now()
-    # Its brief teaches `reviewed`: ready waits for a review of its final commit (review_refusal).
-    t["review_gate"] = True
-    for k in ("queue", "queued_at", "attention", "held", "scheduled_for"):
-        t.pop(k, None)
     if t.get("mode") == "worktree" and not t.get("worktree") and not worktrees_on(s, space):
         t["mode"] = "here"
     folder_for(s, t)
@@ -286,8 +293,14 @@ def begin(s, t, argv, space, parent=None):
         # The folder's commit as it starts: still there, and nothing tracked changed, at ready means
         # it changed nothing, so there is nothing to review (review_refusal, #744).
         t["folder_start"] = git(s.loc["folder"], "rev-parse", "HEAD")[1] or None
-    parent = parent_for(parent, space, t.get("feature"))
-    return launch(s, t, argv, space, brief(s, t, parent, space, argv), parent=parent)
+    a = launch(s, t, argv, space, brief(s, t, parent, space, argv), parent=parent)
+    t["state"], t["started"] = "running", now()
+    # Its brief teaches `reviewed`: ready waits for a review of its final commit (review_refusal).
+    t["review_gate"] = True
+    for k in ("queue", "queued_at", "attention", "held", "scheduled_for"):
+        t.pop(k, None)
+    s.dirty = True
+    return a
 
 
 # #1053: an agent just launched still shows its shell for a moment (agent_running() says no): a task
@@ -304,20 +317,19 @@ def just_started(t):
 def cmd_start(args):
     with open_store(args) as s:
         t = s.find(args.id)
-        live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k)] or [a for a in [just_started(t)] if a]
+        live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))] or [a for a in [just_started(t)] if a]
         if live:
             raise Fail(f"{s.ref(t)} is already running ({live[0]['address']}). Use switch or resume.")
         if t["state"] == "done":
             raise Fail(f"{s.ref(t)} is done. Reopen it first.")
         q = t.get("queue") or {}
-        space = bare(args.space) if args.space else (q.get("space") or t.get("space") or default_space())
-        # Bind a first dispatch before it can queue. The scheduler has no caller, and
-        # must not discover a different owner when it eventually launches the worker.
-        caller = caller_labels()
-        if not t.get("feature") and not t.get("started") and not t.get("agents") and \
-                caller.get("herdr.role") == "feature" and caller.get("herdr.feature") and \
-                space in (caller.get("herdr.coordinator.space"), caller.get("herdr.space")):
-            t["feature"] = caller["herdr.feature"]
+        space = args.space if args.space else (q.get("space") or t.get("space") or default_space())
+        # Bind the first dispatch before queueing; later ticks have no caller.
+        FT.bind(t, space, first=True)
+        if t.get("feature"):
+            parent = task_parent(t, space, explicit=args.parent)
+            t["space"] = space
+        space = bare(space)
         if args.here:
             t["mode"] = "here"
         elif args.worktree and worktrees_on(s, space):
@@ -326,7 +338,7 @@ def cmd_start(args):
         reuse_queue = not args.space or bare(args.space) == q.get("space")
         argv = agent_argv(None, args.argv) if args.argv else worker_argv(s, t, space, args.agent) if args.agent else \
             ((q.get("argv") if reuse_queue else None) or worker_argv(s, t, space))
-        parent = args.parent or q.get("parent")
+        parent = parent if t.get("feature") else args.parent or q.get("parent")
         plan = {"argv": argv, "space": space, "parent": parent,
                 **({"custom": True} if args.argv or (reuse_queue and q.get("custom")) else {})}
         at = scheduled_at(args)
@@ -341,6 +353,8 @@ def cmd_start(args):
             if t["state"] != "queued":
                 t["queued_at"] = now()
             t["state"] = "queued"
+            if t.get("feature"):
+                t["space"] = space
             t.pop("scheduled_for", None)
             t["queue"] = plan
             s.dirty = True
@@ -951,9 +965,12 @@ def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None
     """Starts an agent for the task: the last agent's own session when it's the same kind of agent
     and the session is known; else a fresh one with a handoff. `message` goes after either; `nudge`
     is a resumed session's first message when no `message` is given (a handoff needs none)."""
-    unarchive(s, t)
+    FT.bind(t, space)
     prev = last_agent(t)
-    parent = parent_for(parent or (prev or {}).get("parent"), space, t.get("feature"))
+    hint=parent or (prev or {}).get("parent")
+    parent = task_parent(t,space,hint,explicit=parent) if t.get("feature") or FT.BINDING in t else parent_for(hint,space)
+    space = bare(space)
+    unarchive(s, t)
     # The last agent's argv again, unless the task's agent, model or effort changed since (edit).
     keep = prev and prev.get("argv") and (t.get("pick_at") or 0) <= (prev.get("at") or 0)
     argv = agent_argv(None, argv_json) if argv_json else worker_argv(s, t, space, key) if key else \
@@ -979,15 +996,19 @@ RESUME_NUDGE = ("Shepherdr resumed your session because your agent had stopped. 
 def cmd_resume(args):
     with open_store(args) as s:
         t = s.find(args.id)
-        live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k)] or [a for a in [just_started(t)] if a]
+        live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))] or [a for a in [just_started(t)] if a]
         if live:
             raise Fail(f"{s.ref(t)} still has an agent ({live[0]['address']}). Use switch to replace it.")
         if t["state"] in ("todo", "scheduled", "queued"):
             raise Fail(f"{s.ref(t)} hasn't started. Use start.")
-        space = bare(args.space) if args.space else (t.get("space") or default_space())
+        space = args.space if args.space else (t.get("space") or default_space())
+        FT.bind(t, space)
+        if t.get("feature"):
+            task_parent(t, space, explicit=args.parent)
+        space = bare(space)
         if t["state"] == "done":
             t["state"] = "running"
-        gone = [k["address"] for k in live_agents(s.key(t))]  # its agents' terminals, none running an agent
+        gone = [k["address"] for k in map(detail, live_agents(s.key(t))) if FT.task_worker(k, t, s.key(t))]  # its agents' terminals, none running an agent
         back_to_work(s, t, "resumed")
         a, resumed = start_again(s, t, space, args.agent, args.argv, parent=args.parent, message=RESUME_NUDGE)
         # #1022: the old agent's terminal, its plain shell left (with the status it last reported when
@@ -1018,13 +1039,17 @@ def end_agent(s, t, address):
 def cmd_switch(args):
     with open_store(args) as s:
         t = s.find(args.id)
-        live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k)]
+        live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))]
         refresh_sessions(s, t, live)
         old = live[-1] if live else None
         labels = (old or {}).get("labels") or {}
         # A given --space wins: the task moves there (#837); else the old agent's own space.
-        space = ((bare(args.space) if args.space else None) or labels.get("herdr.task.space") or labels.get("herdr.space")
+        space = ((args.space if args.space else None) or labels.get("herdr.task.space") or labels.get("herdr.space")
                  or t.get("space") or default_space())
+        FT.bind(t, space)
+        if t.get("feature"):
+            task_parent(t, space, explicit=args.parent)
+        space = bare(space)
         if t["state"] in ("todo", "scheduled", "queued", "done"):
             t["state"] = "running"
             t.setdefault("started", now())
@@ -1058,12 +1083,16 @@ def cmd_switch(args):
 def workers(s, t):
     """The task's agents at work, reviewers left out (hc get's records, oldest first)."""
     return [k for k in map(detail, live_agents(s.key(t)))
-            if agent_running(k) and (k.get("labels") or {}).get("herdr.role") != "reviewer"]
+            if agent_running(k) and FT.task_worker(k, t, s.key(t)) and (k.get("labels") or {}).get("herdr.role") != "reviewer"]
 
 
 def tell(s, t, msg, args):
     """Sends the task's worker a message, or starts one with it when none is left.
     Returns (terminal, started)."""
+    space = getattr(args, "space", None) or t.get("space")
+    FT.bind(t, space)
+    if t.get("feature"):
+        task_parent(t, space)
     unarchive(s, t)
     live = workers(s, t)
     fresh = None if live else just_started(t)
@@ -1076,8 +1105,7 @@ def tell(s, t, msg, args):
         if not send_or_hold(live[-1]["address"], msg):
             raise Fail(f"hc send to {live[-1]['address']} failed")
         return live[-1]["address"], False
-    space = bare(args.space) if getattr(args, "space", None) else (t.get("space") or default_space())
-    a, _ = start_again(s, t, space, getattr(args, "agent", None), getattr(args, "argv", None), message=msg)
+    a, _ = start_again(s, t, space or default_space(), getattr(args, "agent", None), getattr(args, "argv", None), message=msg)
     return a["address"], True
 
 

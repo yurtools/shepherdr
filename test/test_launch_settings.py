@@ -226,10 +226,10 @@ class LaunchSettings(unittest.TestCase):
             with self.subTest(feature=feature):
                 task = {**self.task, 'agents': [], **({'feature': feature} if feature else {})}
                 argv = S.worker_argv(self.s, task)
-                owner = {'state': 'live', 'labels': {'herdr.role': 'feature' if feature else 'coordinator',
+                owner = {'address':'owner','state': 'live', 'foreground':{'name':'codex','pid':22}, 'labels': {'herdr.role': 'feature' if feature else 'coordinator',
                          'herdr.coordinator.space': 'sp1', **({'herdr.feature': feature} if feature else {})}}
                 with mock.patch.object(L, 'run', return_value=SimpleNamespace(returncode=0, stdout='{"address":"new-worker"}', stderr='')) as run, \
-                     mock.patch.object(L, 'hc_json', return_value=owner), mock.patch.object(L, 'agent_name', return_value='test-worker'), \
+                     mock.patch.object(L, 'hc_json', side_effect=lambda *args: {'terminals':[{'address':'owner'}]} if args[0]=='ls' else owner), mock.patch.object(L, 'agent_name', return_value='test-worker'), \
                      mock.patch.object(L, 'track'), mock.patch.object(L, 'own_codex_hooks', return_value={}), \
                      mock.patch.object(L, 'trust_roots', return_value=[]):
                     record = L.launch(self.s, task, argv, 'sp1', message='Build and report', parent='owner')
@@ -342,13 +342,15 @@ class TaskSpaceIdentity(unittest.TestCase):
     tick_at = _Fixture.tick_at
 
     def test_add_and_delayed_start_keep_space_and_its_worktree_policy(self):
+        from herdr_task import feature_tasks as FT
         with mock.patch.object(C, 'caller_space', return_value='sp-owned'), \
-             mock.patch.object(C, 'caller_labels', return_value={'herdr.feature': 'feature-owned'}), \
+             mock.patch.object(FT, 'caller', return_value=('feature-owned',None)), \
              mock.patch.object(C, 'worktrees_on', side_effect=lambda s, space=None: space != 'sp-owned'):
             v = self.run_cmd(C.cmd_add, title='fixture')
         t = self.task(v['id'])
         self.assertEqual((t.get('space'), t.get('feature'), t['mode']), ('sp-owned', 'feature-owned', 'here'))
-        self.run_cmd(C.cmd_start, id=v['id'], in_='1h')
+        with mock.patch.object(FT,'owner',return_value=('owner',{},None)):
+            self.run_cmd(C.cmd_start, id=v['id'], in_='1h')
         self.assertEqual(self.task(v['id'])['queue']['space'], 'sp-owned')
         self.tick_at(self.task(v['id'])['scheduled_for'] + 1)
         self.assertEqual(self.started[-1][2], 'sp-owned')

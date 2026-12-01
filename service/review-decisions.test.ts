@@ -64,7 +64,7 @@ test('Later is a separate native command and rapid clicks issue it once', async 
 });
 
 test('native tab, space and aggregate attention agree with web counts; Deferred is neither red nor green', () => {
-  const records = [row(1), row(2, { status: 'deferred' }), row(3, { status: 'needs', attention: 'Failed' })];
+  const records = [row(1), row(2, { status: 'deferred' }), row(3, { status: 'needs', attention: 'Failed' })].map(x=>({...x,feature:null}));
   data.set('inbox.tasks', records.map(x => ({ ...x, tab: 'tab1', kind: x.status === 'ready' ? 'merge' : x.status === 'deferred' ? 'deferred' : 'check' })));
   expect(inbox.readyCount()).toBe(1); expect(inbox.readyByTab().get('tab1')).toBe(1);
   expect(inbox.count()).toBe(1); expect(inbox.countsByTab().get('tab1')).toBe(1);
@@ -86,4 +86,18 @@ test('web identities and scopes isolate duplicate refs in two folders, machines,
   expect(snap.tasks.map(x => c.taskOf(x.id)?.folder)).toEqual(['/repo', '/other', '/repo']);
   const own = snap.tasks.filter(x => inReviewScope(scope, { ...x, folder: x.taskFolder, space: x.reviewSpace, machine: x.reviewMachine }));
   expect(own).toHaveLength(1);
+});
+
+test('unverified native Feature inbox rows keep aggregate counts, never the ordinary tab or a peer twin',()=>{
+  const b={owner:'peer-core',space:'sp1',feature:'f1',creation:'create',request:'launch',session:'session'};
+  const r={...row(1),machine:'peer',space:'peer/sp1',featureOwner:b,tab:'peer/ordinary',kind:'merge'};
+  data.set('inbox.tasks',[r,{...r,ref:'APP-2',kind:'check'},{...r,machine:null,space:'sp1',featureOwner:{...b,owner:'local-core'}}]);
+  expect(inbox.readyCount()).toBe(2);
+  expect(inbox.readyByTab().size).toBe(0);
+  const peer={id:'peer/sp1',machine:'peer',tabs:[{id:'peer/ordinary'}]};
+  const local={id:'sp1',machine:null,tabs:[{id:'ordinary'}]};
+  expect(inbox.readyInSpace(peer)).toBe(1);
+  expect(inbox.needsInSpace(peer)).toBe(1);
+  expect(inbox.readyInSpace(local)).toBe(1);
+  expect(inbox.needsInSpace(local)).toBe(0);
 });

@@ -3,8 +3,9 @@
 import { shared, setShared, run, layout, spaces, terminals, exec, hc, home, readTextFile, notify } from 'herdr';
 import { dirs } from './dirs.js';
 import { READ_LISTS, taskLists, isTaskList } from './core/tasklists.js';
+import { remoteConnection } from "./core/remote-session.js";
 import { SH } from './core/paths.js';
-import { taskOwner, liveTaskTerminal, addressMachine, qualifyAddress, autoPrefix } from './core/task-owner.js';
+import { taskOwner, liveTaskTerminal, addressMachine, qualifyAddress, autoPrefix, sameFeatureBinding } from './core/task-owner.js';
 
 import { VIEWS, spaceKey, stored, threadIdentity, activeTaskThread, updateTaskThread } from './task-thread-state.js';
 
@@ -27,6 +28,18 @@ async function readList(machine, slug) {
   return { ...list, slug };
 }
 
+
+export async function checkedTaskCore(machine, binding) {
+  if (!binding) return;
+  if (machine) {
+    const link = await remoteConnection(hc, `${machine}/task`);
+    if (link.id !== binding.owner) throw new Error('The Feature task belongs to a different owner core.');
+  } else {
+    const r = await hc(["server","status","--json"]);
+    const status = JSON.parse(r.stdout || "null");
+    if (r.code !== 0 || status?.core?.id !== binding.owner) throw new Error('The Feature task owner core is unavailable.');
+  }
+}
 // An explicit list key wins over a terminal's labels. Ref-only news or links
 // must supply the original folder; an address-only click uses its exact label.
 export async function resolveTaskView(want) {
@@ -61,6 +74,8 @@ export async function resolveTaskView(want) {
   if (!space) throw new Error(`${refOf(list, task)}'s recorded owning space is unavailable on its machine.`);
   if (want.space && !taskOwner([space], machine, want.space)) throw new Error('The task no longer belongs to the requested space.');
   if (want.feature !== undefined && (want.feature ?? null) !== (task.feature ?? null)) throw new Error('The task no longer belongs to the requested Feature.');
+  if (want.featureOwner !== undefined && !sameFeatureBinding(want.featureOwner, task.featureOwner)) throw new Error('The task no longer belongs to the requested Feature conversation.');
+  await checkedTaskCore(machine, task.featureOwner);
   const candidates = ["running", "ready"].includes(task.state) ? terminals().filter(t => liveTaskTerminal(t, key, task)) : [];
   // Native summaries can retain "live"/Codex after the process went back to
   // its shell. Check the actual core record before making it an interactive view.
@@ -68,9 +83,10 @@ export async function resolveTaskView(want) {
     try {
       const r = await hc(["get", t.address, "--json"]);
       const actual = JSON.parse(r.stdout || "null");
-      return r.code === 0 && liveTaskTerminal({ ...actual, address: t.address }, key, task) ? { ...t, ...actual, address: t.address } : null;
+      return r.code === 0 && (!task.featureOwner || actual?.address===t.address) && liveTaskTerminal({ ...actual, address: t.address }, key, task) ? { ...t, ...actual, address: t.address } : null;
     } catch { return null; }
   }));
+  await checkedTaskCore(machine, task.featureOwner);
   const valid = checked.filter(Boolean);
   const ownAgents = valid.filter(t => !(['reviewer', 'helper'].includes(t.labels?.['herdr.role']) && t.parent));
 
@@ -84,7 +100,7 @@ export async function resolveTaskView(want) {
   const historical = !selected && !!last?.address;
   const saved = selected ? [...(task.agents ?? [])].reverse().find(a => qualifyAddress(machine, a.address) === selected.address) : last;
   return { terminal: selected?.address ?? qualifyAddress(machine, last?.address) ?? null,
-    task: refOf(list, task), title: task.title, key, space: space.id, feature: task.feature ?? null,
+    task: refOf(list, task), title: task.title, key, space: space.id, feature: task.feature ?? null, featureOwner: task.featureOwner ?? null,
     historical, log: saved?.log ? { path: saved.log, kind: saved.agent ?? null } : null,
     session: saved?.session ?? null,
     note: selected || historical ? null : want.note ?? (task.started ? 'No saved conversation is available.' : "This task hasn't started.") };
@@ -211,6 +227,19 @@ export function reconcileTaskPanel() {
   if (shared('tasks.thread.selecting')) return;
   if (!shared(VIEWS) && shared('tasks.thread')?.key) { void restoreSavedTask(); return; }
   if (shared('tasks.thread.displayed') === threadIdentity(want)) return;
+  if(want?.featureOwner) {
+    if(shared('tasks.thread.openingNative')===threadIdentity(want))return;
+    const id=threadIdentity(want);
+    setShared('tasks.thread.openingNative',id);
+    // Re-open the original keyed view, not the terminal that now happens
+    // to carry its old address. No agent recovery or launch.
+    void openWorkerView(want,{panel:false,mode:want.mode??"chat"}).then(r=>{
+      if(!r.ok&&threadIdentity(activeTaskThread())===id){
+        setShared('tasks.thread.displayed',id);run("layout.select",{stack:"tasks",child:"tasks-list"});
+      }
+    }).finally(()=>{if(shared('tasks.thread.openingNative')===id)setShared('tasks.thread.openingNative',null);});
+    return;
+  }
   setShared('tasks.thread.displayed', threadIdentity(want));
   if (!want) {
     setShared('tasks.thread.termreq', null);

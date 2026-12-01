@@ -2095,9 +2095,10 @@ class WorkersOwnHelpers(OwnBackgroundWork):
         self.hc["ls"] = [self.worker, dict(self.reviewer, labels={})]
         self.assertEqual([k["address"] for k in self.agents.live_agents("x#7")], ["t1"])
         self.assertEqual([k["address"] for k in self.agents.live_helpers("x#7")], ["t2"])
-        # another machine's: its parent named there
+        # A peer's same task key must not be counted in this owner's list.
         self.hc["ls"] = [dict(self.worker, address="vm/t1"), dict(self.reviewer, address="vm/t2", labels={})]
-        self.assertEqual([k["address"] for k in self.agents.live_helpers("x#7")], ["vm/t2"])
+        self.assertEqual(self.agents.live_helpers("x#7"), [])
+        self.assertEqual(self.agents.live_agents("x#7"), [])
         # one with no parent (an old herdr-task reviewer) stays the task's
         self.hc["ls"] = [self.worker, dict(self.reviewer, parent=None)]
         self.assertEqual([k["address"] for k in self.agents.live_agents("x#7")], ["t1", "t2"])
@@ -5126,6 +5127,8 @@ class TaskFlow(unittest.TestCase):
         self.patch(self.commands, "stop_note", lambda *a, **k: None)
         self.patch(self.commands, "unarchive", lambda *a: None)
         self.patch(self.commands, "parent_for", lambda parent, space, feature=None: parent)
+        from herdr_task import base
+        self.patch(base, "hc_json", lambda *args: {**self.live[0], "state":"live", "labels":{"herdr.role":"worker","herdr.task.space":"sp-a"}} if args[0]=="get" else {"terminals":[]})
         self.patch(self.commands, "run", lambda argv, **k: events.append(("run", argv)))
 
         def launch(s, t, argv, space, message=None, parent=None, resume=None, role=None):

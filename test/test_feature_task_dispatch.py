@@ -244,7 +244,8 @@ class FeatureTasks(unittest.TestCase):
         called=[]
         with mock.patch.object(tick,"RETRIES",str(self.tasks/".retries.json")), \
              mock.patch.object(tick,"retry_one",side_effect=lambda row,k,log,report:called.append(k["address"])), \
-             mock.patch.object(tick,"refresh_sessions",return_value=None),mock.patch.object(tick,"held_ask",return_value=False):
+             mock.patch.object(tick,"refresh_sessions",return_value=None),mock.patch.object(tick,"held_ask",return_value=False), \
+             mock.patch.object(tick,"session_of",return_value=(None,None)):
             tick.retry_pass({})
             self.assertEqual([a for a in called if a!="t-space"],[])
             called.clear()

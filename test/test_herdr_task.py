@@ -5128,7 +5128,7 @@ class TaskFlow(unittest.TestCase):
         self.patch(self.commands, "unarchive", lambda *a: None)
         self.patch(self.commands, "parent_for", lambda parent, space, feature=None: parent)
         from herdr_task import base
-        self.patch(base, "hc_json", lambda *args: {**self.live[0], "labels":{"herdr.role":"worker","herdr.task.space":"sp-a"}} if args[0]=="get" else {"terminals":[]})
+        self.patch(base, "hc_json", lambda *args: {**self.live[0], "state":"live", "labels":{"herdr.role":"worker","herdr.task.space":"sp-a"}} if args[0]=="get" else {"terminals":[]})
         self.patch(self.commands, "run", lambda argv, **k: events.append(("run", argv)))
 
         def launch(s, t, argv, space, message=None, parent=None, resume=None, role=None):

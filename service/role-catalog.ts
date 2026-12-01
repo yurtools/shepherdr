@@ -1,8 +1,8 @@
-import type { Hub } from './hub';
-import type { Compat } from './compat';
-import { exec } from './model';
+import type { Hub } from './hub.ts';
+import type { Compat } from './compat.ts';
+import { exec } from './model.ts';
 import { SH } from '../core/paths.js';
-import type { Agents } from './agents';
+import type { Agents } from './agents.ts';
 
 // This is the existing role Settings mechanism, not a launch authorization.
 // The owner's launch preflight still checks effective policy, account and hooks.

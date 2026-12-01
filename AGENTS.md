@@ -213,6 +213,7 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 
 ## Add-ons
 
+- New web screens must be listed in `lib/features.json`; installed service relative runtime imports need explicit `.ts`/`.js` extensions (`test_service_unit_and_files` checks installed imports).
 - `test_no_hover_tooltips` in `test/test_repo.py` enforces the existing no-hover-popup convention:
   no native `.tooltip()` or web `title=` hover tooltips. Retain accessible labels for icon-only controls.
 - `lib/addons.json` lists every mod by add-on; a new mod goes in one (the tests check). Shared modules have one

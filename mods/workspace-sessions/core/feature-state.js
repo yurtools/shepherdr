@@ -5,7 +5,12 @@ export function terminalState(terminal) {
 }
 export function featureActivity(record, terminals) {
   if(record.status==='completed')return {state:'done',label:'Completed',workers:0};
-  const members=terminals.filter(k=>k.state==='live'&&k.labels?.['herdr.feature']===record.id);
+  // Local legacy activity stays local. Scoped linked activity and worker
+  // ownership are added only with the next stage's verified owner contract.
+  const members=terminals.filter(k=>k.state==='live'&&!String(k.address??'').includes('/')&&
+    k.labels?.['herdr.feature']===record.id&&
+    (!record.space||!(k.labels['herdr.coordinator.space']||k.labels['herdr.task.space']||k.labels['herdr.space'])||
+      (k.labels['herdr.coordinator.space']||k.labels['herdr.task.space']||k.labels['herdr.space'])===record.space));
   const owner=members.find(k=>k.labels?.['herdr.role']==='feature');
   const workers=members.filter(k=>k!==owner&&k.labels?.['herdr.task']);
   const blocked=members.some(k=>terminalState(k)==='blocked');

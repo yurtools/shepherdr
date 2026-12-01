@@ -157,6 +157,10 @@ export default class Pane extends View {
     if (this.busy) return;
     this.busy = true;
     const terminal = p.terminal;
+    if(terminals().some(k=>k.address===terminal&&k.labels?.['herdr.role']==='feature'&&
+        (remoteMachine(terminal)||k.labels?.['herdr.feature.start']))){
+      this.busy=false;toast({title:'Linked Feature Assistants are not enabled yet.',level:'info'});return;
+    }
     const feature = featureOf(p.pane);
     cx.spawn(async (cx) => {
       try {
@@ -189,6 +193,10 @@ export default class Pane extends View {
   // so the terminal is back in the same spot.
   toTerminal(chat, cx) {
     const terminal = agentOf(chat);
+    if(terminals().some(k=>k.address===terminal&&k.labels?.['herdr.role']==='feature'&&
+        (remoteMachine(terminal)||k.labels?.['herdr.feature.start']))){
+      toast({title:'Linked Feature Assistants are not enabled yet.',level:'info'});return;
+    }
     const live = Boolean(terminal);
     // Not running, or still in a pane of its own (a chat opened beside it): just close the chat.
     const own = live && panes().find((x) => x.terminal === terminal);

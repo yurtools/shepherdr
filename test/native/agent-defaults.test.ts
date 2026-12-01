@@ -366,6 +366,20 @@ test('a stale Chat adopts the exact recovered owner and follows its log, not the
  expect(chat.addr).toBe('restored');expect(chat.phase).toBe('finding');expect(calls).toContainEqual(['follow','restored']);
 });
 
+test('a stale linked Feature Chat cannot follow or focus a local twin of its bare slot',()=>{
+ const record={id:'feature-one',space:'space',name:'Local twin'};
+ ts=[{address:'local-owner',state:'live',foreground:{name:'codex'},labels:{'herdr.feature':record.id,
+  'herdr.role':'feature','herdr.coordinator.space':'space','herdr.chat.slot':'feature-feature-one'}}];
+ state.set('coordinator.slots',{'feature-feature-one':{feature:record.id,space:'space',pane:'old-chat',tab:'old-tab'}});
+ state.set('workspace.features',[record]);
+ const chat:any=Object.create(Chat.prototype);Object.assign(chat,{role:'feature',feature:record.id,slot:'feature-feature-one',
+  addr:'peer/t1',machine:'peer',lastPane:'peer/pane',phase:'unsupported'});
+ expect(chat.currentFeature()).toBeNull();expect(chat.slotAgent()).toBeNull();
+ expect(chat.slotRec()).toBeNull();expect(chat.slotPane()).toBeNull();
+ chat.rebindFeature({record,address:'local-owner',pane:'old-chat'},{spawn(){throw Error('No rebind');}});
+ expect(chat.addr).toBe('peer/t1');
+});
+
 test('switching a running Feature with a stale saved pane keeps the same owner and saves both views',async()=>{
  const record={id:'feature-one',space:'space',folder:'/project',name:'One',kind:'codex',session:'saved-session',home:'/account-two',terminal:'owner'};
  const owner={address:'owner',state:'live',status:{app:'codex',state:'done'},foreground:{name:'codex',pid:52},labels:{'herdr.role':'feature','herdr.feature':record.id,'herdr.coordinator.space':'space','herdr.chat.slot':'feature-feature-one'}};

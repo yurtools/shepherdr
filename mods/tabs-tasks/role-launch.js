@@ -83,6 +83,10 @@ async function findRemoteRole(spec){
   await verifyRemoteRole(spec,address,link.id);return {address,core:link.id};
 }
 export async function startRole(spec) {
+  // Remote Feature fresh starts must use the owner catalog claim, not the
+  // controller's ordinary role-start receipt or local resume path.
+  if(spec.role==='feature' && (spec.featureRecord?.creation || spec.space?.machine || spec.space?.id?.includes('/')))
+    throw new Error('Linked Feature Assistants are not enabled yet.');
   const key = startKey(spec), prior = roleStart(spec);
   if (prior) {
     // A launch claim is persisted with shared state. An old Feature claim may

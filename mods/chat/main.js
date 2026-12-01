@@ -11,7 +11,8 @@ import { markdownProjection, markdownRanges, markedHtml, markdownChunks } from "
 import { flowchart, sourceForDisplay, chartHeight, FLOW_LIMITS, FLOW_WORDS } from './core/chat-flowchart.js';
 import { nativeFlowchart } from './flowchart.js';
 import { chatLink, chatLinkScan, scanChatLink } from './core/chat-links.js';
-import { startFeature, featureRequest, workspaceCall } from "./features.js";
+import { startFeature, featureRequest, workspaceCall, REMOTE_FEATURES_GATED } from "./features.js";
+import { featureReply } from "./core/feature-launch.js";
 import { approvalArgv, answerPermission } from "./approval.js";
 import { measuredHeight, viewportScroll, hoverMessage, measureOrder, pendingMarkdownHeight, messageChunks } from "./core/chat-layout.js";
 // Chat: an agent's conversation as a chat, read from the agent's own session log, with a
@@ -355,7 +356,8 @@ export default class Chat extends View {
     const oldSlot = P?.terminal && Object.values(shared('coordinator.slots')??{}).find(s=>s.feature&&s.legacyTerminal===P.terminal);
     this.feature = P?.feature ?? P?.featureRecord?.id ?? initialLabels["herdr.feature"] ?? oldSlot?.feature ?? null;
     this.role = P?.role ?? initialLabels["herdr.role"] ?? (initialLabels['herdr.task']?'worker':this.feature&&!P?.thread?'feature':null);
-    this.featureRecord = (shared('workspace.features')??[]).find(r=>r.id===this.feature) ?? P?.featureRecord ?? null;
+    this.featureRecord = (this.addr?.includes('/')||P?.space?.includes('/')) ? null :
+      (shared('workspace.features')??[]).find(r=>r.id===this.feature&&!r.misplaced&&!r.space?.includes('/')) ?? P?.featureRecord ?? null;
     this.slot = P?.slot ?? (this.role==='feature'&&this.feature ? `feature-${this.feature}` : null);
     // A thread: a task worker's chat, in the Tasks panel ({ terminal, thread: true, task,
     // title }). The same conversation, box and cards, but only a view: it never claims the
@@ -2043,12 +2045,19 @@ export default class Chat extends View {
 
   // ---- a chat with no agent yet (Coordinator tab) --------------------------------------------
 
+  // A linked Feature (or a stage-2 owner row) must never consult the
+  // legacy ID-only local slot, even if a restored Chat has the same bare ID.
+  gatedFeature() {
+    return this.role==='feature'&&Boolean(this.machine||this.addr?.includes('/')||this.origin?.includes('/')||
+      props()?.space?.includes('/')||this.lastPane?.includes('/')||this.featureRecord?.creation||this.t?.labels?.['herdr.feature.start']);
+  }
   // This slot's live agent, if one was started.
   currentFeature() {
-    return (shared('workspace.features')??[]).find(r=>r.id===this.feature) ?? this.featureRecord ?? {id:this.feature,space:this.slotRec()?.space??props()?.space};
+    if(this.gatedFeature())return null;
+    return (shared('workspace.features')??[]).find(r=>r.id===this.feature&&!r.misplaced&&!r.space?.includes('/')) ?? this.featureRecord ?? {id:this.feature,space:this.slotRec()?.space??props()?.space};
   }
   rebindFeature(resume,cx) {
-    if(this.slotRec()?.pane!==resume.pane)return;
+    if(this.gatedFeature()||this.slotRec()?.pane!==resume.pane||this.slotRec()?.space!==resume.record.space)return;
     this.featureRecord=resume.record;
     this.resumeMissing=false;
     this.endedAssistant=false;
@@ -2059,6 +2068,7 @@ export default class Chat extends View {
   }
   slotAgent() {
     if(this.role==='feature'){
+      if(this.gatedFeature())return null;
       const owners=terminals().filter(k=>runningFeatureAssistant(k,this.currentFeature()));
       return owners.length===1?owners[0].address:null;
     }
@@ -2096,9 +2106,11 @@ export default class Chat extends View {
   // This chat's pane and tab, from mods/coordinator's record (shared "coordinator.slots"); else
   // the only chat pane in its tab without an agent.
   slotRec() {
+    if(this.gatedFeature())return null;
     return shared("coordinator.slots")?.[this.slot] ?? null;
   }
   slotPane() {
+    if(this.gatedFeature())return null;
     const rec = this.slotRec();
     if (rec?.pane && panes().some((p) => p.pane === rec.pane&&p.mod==='chat')) return rec.pane;
     const taken = new Set(terminals().filter((k) => k.state === "live").map(chatPane).filter(Boolean));
@@ -2110,6 +2122,12 @@ export default class Chat extends View {
   // The first message starts the agent (its template), parked behind this chat, with the
   // message as its task; then the chat follows it as usual.
   startAgent(msg, cx, thenTerminal = false) {
+    if(this.gatedFeature()){
+      if(msg&&!this.box.value().trim()){
+        this.box.set_value(msg.text);this.files=msg.files;this.quote=msg.quote;this.saveSoon(cx);
+      }
+      toast({title:REMOTE_FEATURES_GATED,level:'info'});cx.notify();return;
+    }
     if (this.phase === 'starting') return;
     if (this.slotAgent()) {
       this.adoptSlot(cx);
@@ -2155,7 +2173,10 @@ export default class Chat extends View {
       try {
         if (this.choice?.data && !Object.keys(this.choice.data.menus).length)
           throw new Error("No supported agents installed on this machine.");
-        if(this.role==='feature')spec.featureRecord=await workspaceCall('feature-get',{id:this.feature});
+        if(this.role==='feature'){
+          if(spec.space?.machine||spec.space?.id?.includes('/')||this.addr?.includes('/'))throw new Error(REMOTE_FEATURES_GATED);
+          spec.featureRecord=await workspaceCall('feature-get',{id:this.feature,space:spec.space?.id});
+        }
         address = await startRole(spec);
       }
       catch (error) {
@@ -2733,6 +2754,7 @@ export default class Chat extends View {
   // Restart Assistant, after its agent ended (GitHub #1039): the same conversation resumed, with its flags, parked
   // behind this chat, which follows it (as the model picker's restart does).
   reopenRemoteChat(cx) {
+    if(this.role==='feature'){toast({title:REMOTE_FEATURES_GATED,level:'info'});return;}
     if(this.remoteReopening||!this.addr)return;
     const address=this.addr;this.remoteReopening=true;this.remoteError=null;cx.notify();
     cx.spawn(async(cx)=>{try{
@@ -2748,6 +2770,7 @@ export default class Chat extends View {
   }
 
   restartAssistant(cx) {
+    if(this.machine&&this.role==='feature'){toast({title:REMOTE_FEATURES_GATED,level:'info'});return;}
     if(this.machine){this.reopenRemoteChat(cx);return;}
     if(this.role==='feature'){featureRequest(this.feature);return;}
     const mine = this.myPane() ?? this.lastPane;
@@ -3040,10 +3063,12 @@ export default class Chat extends View {
   featureFrom(row, cx) {
     const tab=panes().find(p=>p.pane===this.myPane())?.tab;
     const space=spaces().find(s=>s.tabs.some(t=>t.id===tab));
-    const items=this.conv?.items??[],at=items.findIndex(x=>x.id===(row.of??row.id));
-    const upto=at<0?items:items.slice(0,at+1);
-    const context=upto.filter(x=>['user','agent'].includes(x.kind)&&x.text).slice(-20).map(x=>`${x.kind}: ${x.text}`).join('\n\n').slice(-40000);
-    startFeature(space,`Feature objective from the chosen message:\n${row.text??""}\n\nSupporting context up to that message:\n${context}`,{session:agent.sessionOf(this.kind,this.path),message:row.of??row.id});
+    try {
+      if(!space)throw new Error('The selected reply’s space is unavailable.');
+      if(space.machine||space.id.includes('/'))throw new Error(REMOTE_FEATURES_GATED);
+      const handoff=featureReply(this.conv?.items??[],row,agent.sessionOf(this.kind,this.path));
+      startFeature(space,handoff.context,handoff.source);
+    }catch(e){toast({title:'Feature did not start',body:String(e.message??e),level:'error'});}
   }
 
   clipboardText(row) {
@@ -5920,7 +5945,7 @@ export default class Chat extends View {
   draw(cx) {
     if (this.host) return this.host.render(cx);
     const resume=shared('workspace.feature.resume');
-    if(this.role==='feature'&&!this.companion&&!this.thread&&resume?.record?.id&&resume.address&&resume.record.id===this.feature&&resume.nonce!==this.featureResumeNonce&&Date.now()-resume.at<15000){
+    if(this.role==='feature'&&!this.gatedFeature()&&!this.companion&&!this.thread&&resume?.record?.id&&resume.address&&resume.record.id===this.feature&&resume.nonce!==this.featureResumeNonce&&Date.now()-resume.at<15000){
       this.featureResumeNonce=resume.nonce;
       cx.timer.after(0,cx=>this.rebindFeature(resume,cx));
     }

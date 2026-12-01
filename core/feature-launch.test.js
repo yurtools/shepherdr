@@ -1,0 +1,227 @@
+import {test, expect} from 'bun:test';
+import {FeatureCatalog} from './feature-catalog.js';
+import {RemoteFeatureLaunch, REMOTE_FEATURES_ENABLED, featureReply, linkedFeatureScope, featureKey, nativeFeatureViews, primaryFeatureView, newFeatureIntent} from './feature-launch.js';
+import {assistantOf, featureViews} from './spaces.js';
+import {featureActivity} from './feature-state.js';
+
+const alpha={machine:'alpha',owner:'owner-alpha',space:'sp1'};
+const beta={machine:'beta',owner:'owner-beta',space:'sp1'};
+const folder='/owner/project';
+const request='start-request';
+const session='12345678-1234-4321-1234-123456789abc';
+const path=`/owner/account/sessions/rollout-2026-01-01-${session}.jsonl`;
+const labels=(s=alpha)=>({'herdr.role':'feature','herdr.feature':'f1','herdr.chat.slot':'feature-f1',
+ 'herdr.chat.origin':'slot:feature-f1','herdr.coordinator.space':'sp1','herdr.resume.remote':s.owner,'herdr.feature.start':request});
+const terminal=(s=alpha)=>({address:`${s.machine}/t1`,state:'live',created_ms:42,pid:10,cwd:folder,
+ foreground:{name:'codex',pid:11,cwd:folder},status:{app:'codex',state:'idle'},labels:labels(s),keep:true});
+const record=()=>({id:'f1',space:'sp1',name:'Named Feature',folder,settings:{agent:'codex',profile:'owner-profile'},
+ started:true,terminal:'t1',launch:{version:1,request,state:'running',kind:'codex',folder,home:'/owner/account',
+ receipt:{address:'t1',created:42,pid:10,foreground:11,kind:'codex',cwd:folder,folder}}});
+const ok = out => ({code:0,stdout:JSON.stringify(out),stderr:''});
+const reply = {id:'bar:reply',of:'reply',side:'agent',text:'Exact reply'};
+const items=[{id:'q',kind:'user',text:'Context before'},{id:'tool',kind:'tool',text:'Do not repeat this call'},
+ {id:'reply',kind:'agent',text:'Exact reply'},{id:'later',kind:'agent',text:'Unrelated later reply'}];
+
+test('the selected reply is exact, bounded once, and has no stale-tail fallback',()=>{
+ const out=featureReply(items,reply,session);
+ expect(out.source).toEqual({session,message:'reply'});
+ expect(out.context.match(/Exact reply/g)).toHaveLength(1);
+ expect(out.context).toContain('Context before');
+ expect(out.context).not.toContain('Unrelated later reply');
+ expect(out.context).not.toContain('Do not repeat this call');
+ for(const bad of [{...reply,of:'missing'},{...reply,text:'Earlier rendering'},{...reply,side:'user'}])
+  expect(()=>featureReply(items,bad,session)).toThrow();
+ expect(()=>featureReply(items,reply,null)).toThrow();
+ expect(()=>featureReply([...items,items[2]],reply,session)).toThrow();
+ const large='🎉'.repeat(30000), row={...reply,text:large};
+ const bounded=featureReply([{id:'before',kind:'user',text:large},{...items[2],text:large}],row,session);
+ expect(Buffer.byteLength(bounded.context)).toBeLessThan(60000);
+ expect(bounded.context).not.toContain('�');
+});
+
+function fixture() {
+ const t=terminal(), peer=terminal(beta), local={...terminal(),address:'t1',labels:labels()};
+ let rec=record(), observed=null, reserve=false, link={name:'alpha',state:'connected',id:alpha.owner},
+  other={name:'beta',state:'connected',id:beta.owner};
+ const commands=[], requests=[], companions={};
+ const spaces=[{id:'sp1',machine:null,tabs:[{id:'tb'}]},
+  {id:'alpha/sp1',machine:'alpha',active:true,tabs:[{id:'alpha/ordinary',name:'Ordinary'}]},
+  {id:'beta/sp1',machine:'beta',tabs:[{id:'beta/tb'}]}];
+ const panes=[{pane:'p1',tab:'tb',terminal:'t1'},{pane:'alpha/base',tab:'alpha/ordinary',terminal:'alpha/t8'},
+  {pane:'beta/p1',tab:'beta/tb',terminal:'beta/t1'}];
+ const worker={address:'alpha/t5',state:'live',labels:{'herdr.feature':'f1','herdr.task':'TASK-1'}};
+ const all=[t,peer,local,worker];
+ const snapshot=()=>({spaces,panes,terminals:all,companions});
+ const hc=async args=>{
+  commands.push(['hc',...args]);
+  if(args[0]==='machine')return ok({machines:[link,other]});
+  if(args[0]==='get')return ok(all.find(t=>t.address===args[1]));
+  if(args[0]==='keep'){t.keep=true;return ok({});}
+  throw Error('Unexpected hc command: '+args[0]); // no launches, sends or remote probes in a test
+ };
+ const catalog=new FeatureCatalog(async(argv,on)=>{
+  const w=JSON.parse(argv.at(-1)); requests.push({on,w});
+  if(w.owner!==alpha.owner)return ok({version:1,owner:beta.owner,space:'sp1',features:[{id:'f1',space:'sp1',name:'Beta'}]});
+  let result={version:1,owner:alpha.owner,space:'sp1'};
+  if(w.op==='capabilities')result.capabilities={catalog:1,nativeFreshStart:1,remoteLaunch:false,featureTemplatePresent:true,approvalHelperPresent:true};
+  else if(w.op==='list')result.features=[rec];
+  else if(w.op==='create-native')result.feature={...rec,started:false,context:w.context,source:w.source};
+  else if(w.op==='view-find')result.feature={...rec,observedView:observed};
+  else if(w.op==='view-reserve'){result.feature={...rec,viewGranted:!reserve,viewPending:w.token};reserve=true;}
+  else if(w.op==='view-bind'){
+   if(!observed||w.tab!==observed.tab||w.pane!==observed.pane||w.view!==observed.view)throw Error('Owner layout differs');
+   rec={...rec,...observed,viewRevision:(rec.viewRevision??0)+1};reserve=false;
+   t.labels['herdr.coordinator.tab']=w.tab;t.labels['herdr.chat']=w.view==='chat'?w.pane:'';
+   result.feature=rec;
+  }else if(w.op==='view-detach'){rec={...rec,tab:null,pane:null,viewRevision:rec.viewRevision+1};t.labels['herdr.chat']='';t.labels['herdr.coordinator.tab']='';result.feature=rec;}
+  else if(w.op==='rename'){rec={...rec,name:w.name};result.feature=rec;}
+  else if(w.op==='status'){rec={...rec,status:w.status};result.feature=rec;}
+  else if(['fresh-start','observe-start','get'].includes(w.op))result.feature=rec;
+  else throw Error('Unexpected op '+w.op);
+  return ok(result);
+ });
+ const app=async (name,args)=>{
+  commands.push([name,args]);
+  if(name==='space.select'){spaces.forEach(s=>s.active=s.id===args.id);return {};}
+  if(name==='terminal.keep'){
+   const tab='alpha/feature-tab',pane='alpha/term';
+   if(!spaces[1].tabs.some(t=>t.id===tab))spaces[1].tabs.push({id:tab,name:'Codex',named:false});
+   panes.push({tab,pane,terminal:args.terminal});t.keep=true;
+   observed={tab:'feature-tab',pane:'term',view:'terminal'};
+   return {tab,pane};
+  }
+  if(name==='pane.split'){
+   const target=panes.find(p=>p.pane===args.pane);
+   if(args.mod==='chat') {
+    const pane='alpha/chat';
+    panes.push({pane,tab:target.tab,mod:'chat',props:args.props});
+    return {pane};
+   }
+   panes.push({pane:'alpha/extra',tab:target.tab,terminal:'alpha/shell'});return {pane:'alpha/extra'};
+  }
+  if(name==='terminal.park'){
+   const index=panes.findIndex(p=>p.terminal===args.terminal);
+   panes.splice(index,1);t.keep=false;
+   observed=panes.some(p=>p.pane==='alpha/chat')?{tab:'feature-tab',pane:'chat',view:'chat'}:null;
+   return {};
+  }
+  if(name==='pane.close'){
+   panes.splice(panes.findIndex(p=>p.pane===args.pane),1);
+   observed=panes.some(p=>p.pane==='alpha/term')?{tab:'feature-tab',pane:'term',view:'terminal'}:null;
+   return {};
+  }
+  if(name==='tab.rename'){
+   const tab=spaces.flatMap(s=>s.tabs).find(t=>t.id===args.id);
+   tab.name=args.name;tab.named=true;return {};
+  }
+  if(['tab.select','pane.focus','terminal.show'].includes(name))return {};
+  throw Error('Unexpected native command '+name);
+ };
+ const views=nativeFeatureViews({app,hc,snapshot,registerCompanion:r=>companions[r.pane]=r});
+ const io={...views,hc,catalog,sessionPath:async()=>path};
+ return {controller:new RemoteFeatureLaunch(io),io,t,peer,local,rec:()=>rec,commands,requests,spaces,panes,link,other,worker,
+  setRecord:r=>rec=r,setObserved:o=>observed=o,snapshot};
+}
+test('scoped list, create, exact reply, rename and status never use controller folder or another same-ID owner',async()=>{
+ const f=fixture(),c=f.controller;
+ expect(REMOTE_FEATURES_ENABLED).toBe(false);
+ expect(await linkedFeatureScope(f.io.hc,f.spaces[1])).toEqual(alpha);
+ expect(featureKey(alpha,'alpha/f1')).not.toBe(featureKey(beta,'beta/f1'));
+ expect(featureKey(alpha,'f1')).not.toBe(featureKey({...alpha,owner:'other-core'},'f1'));
+ expect((await f.io.catalog.list(alpha)).features[0].name).toBe('Named Feature');
+ expect((await f.io.catalog.list(beta)).features[0].name).toBe('Beta');
+ await c.create(alpha,{id:'f1',name:'From plus',folder:'/controller/cwd',settings:{agent:'claude'}});
+ const create=f.requests.at(-1).w;
+ expect(create).toEqual({id:'f1',name:'From plus',op:'create-native',version:1,owner:alpha.owner,space:'sp1'});
+ await c.createFromReply(alpha,'f1',{address:f.t.address,kind:'codex',path,items,row:reply});
+ expect(f.requests.at(-1).w.source).toEqual({session,message:'reply'});
+ expect(f.requests.at(-1).w.context).not.toContain('Unrelated later reply');
+ const count=f.requests.length;
+ await expect(c.createFromReply(alpha,'f1',{address:f.peer.address,kind:'codex',path,items,row:reply})).rejects.toThrow('owner space');
+ await expect(c.createFromReply(alpha,'f1',{address:f.t.address,kind:'codex',path:'/different'+path,items,row:reply})).rejects.toThrow('another conversation');
+ await expect(c.createFromReply(alpha,'f1',{address:f.t.address,kind:'codex',path,items,row:{...reply,of:'stale'}})).rejects.toThrow();
+ expect(f.requests.length).toBe(count);
+ await c.rename(alpha,'alpha/f1','Changed'); await c.status(alpha,'f1','completed');
+ expect(f.rec().name).toBe('Changed');expect(f.rec().status).toBe('completed');
+ expect(f.io.catalog.cached(beta).features[0].name).toBe('Beta');
+ expect(f.requests.filter(r=>r.w.op!=='list').every(r=>r.on==='alpha')).toBe(true);
+});
+test('fresh receipt uses exact owner, role, foreground, folder and request, never reused process or link',async()=>{
+ const f=fixture(),c=f.controller;
+ expect((await c.start(alpha,'f1',request)).address).toBe('alpha/t1');
+ for(const [key,value] of [['herdr.role','coordinator'],['herdr.coordinator.space','sp2'],['herdr.feature','f2'],['herdr.feature.start','other'],['herdr.resume.remote','new-core'],['herdr.task','worker']]){
+  const saved=f.t.labels[key];f.t.labels[key]=value;
+  await expect(c.inspect(alpha,'f1',request)).rejects.toThrow('not verified');
+  if(saved===undefined)delete f.t.labels[key];else f.t.labels[key]=saved;
+ }
+ f.t.foreground.name='bash';await expect(c.inspect(alpha,'f1',request)).rejects.toThrow('not verified');
+ f.t.foreground.name='codex';f.t.foreground.pid=12;await expect(c.inspect(alpha,'f1',request)).rejects.toThrow('not verified');
+ f.t.foreground.pid=11;f.t.foreground.cwd='/different';await expect(c.inspect(alpha,'f1',request)).rejects.toThrow('not verified');
+ f.t.foreground.cwd=folder;f.link.id='replaced';await expect(c.inspect(alpha,'f1',request)).rejects.toThrow('owner changed');
+ f.link.id=alpha.owner;f.link.state='offline';await expect(c.inspect(alpha,'f1',request)).rejects.toMatchObject({status:'offline'});
+ f.link.state='connected';expect((await c.inspect(alpha,'f1',request)).address).toBe('alpha/t1');
+ expect(f.commands.some(c=>['run','send','keys'].includes(c[1]))).toBe(false);
+});
+test('late result from replaced owner cannot authorize a view or another operation',async()=>{
+ const f=fixture();
+ const old=f.io.catalog.call.bind(f.io.catalog);
+ f.io.catalog.call=async(...args)=>{const result=await old(...args);f.link.id='new-owner';return result;};
+ await expect(f.controller.start(alpha,'f1',request)).rejects.toThrow();
+ expect(f.commands.some(c=>c[0]==='tab.select'||c[0]==='terminal.keep')).toBe(false);
+});
+test('named primary view reopens one process, swaps Chat and Terminal, and Beside cannot steal primary',async()=>{
+ const f=fixture(),c=f.controller;
+ let view=await c.openPrimary(alpha,'f1',request,'view1');
+ expect(view).toEqual({tab:'alpha/feature-tab',pane:'alpha/term',view:'terminal',address:'alpha/t1'});
+ expect(f.spaces[1].tabs.at(-1)).toMatchObject({name:'Named Feature',named:true});
+ expect(f.t.labels['herdr.coordinator.tab']).toBe('feature-tab');
+ await c.rename(alpha,'f1','Renamed on owner');
+ await c.reconcileName(alpha,'f1',request);
+ expect(f.spaces[1].tabs.at(-1).name).toBe('Renamed on owner');
+ await c.openPrimary(alpha,'f1',request,'view2');
+ expect(f.commands.filter(c=>c[0]==='terminal.keep')).toHaveLength(1);
+ await c.beside(alpha,'f1',request,'alpha/base');
+ expect(f.snapshot().companions['alpha/extra']).toMatchObject({terminal:'alpha/t1',featureKey:featureKey(alpha,'f1')});
+ expect(f.rec().tab).toBe('feature-tab');
+ expect(f.spaces[1].tabs[0].name).toBe('Ordinary');
+ view=await c.swap(alpha,'f1',request,'chat');
+ expect(view.pane).toBe('alpha/chat');
+ expect(f.t.labels['herdr.chat']).toBe('chat');
+ expect(f.panes.find(p=>p.pane==='alpha/chat').props.featureBinding).toEqual({owner:alpha.owner,space:'sp1',id:'f1',request,terminal:'t1'});
+ expect(f.t.keep).toBe(true);
+ view=await c.swap(alpha,'f1',request,'terminal');
+ expect(view.pane).toBe('alpha/term');
+ expect(f.t.labels['herdr.chat']).toBe('');
+ expect(f.t.pid).toBe(10);expect(f.t.foreground.pid).toBe(11);
+ await c.closePrimary(alpha,'f1',request);
+ expect(f.t.keep).toBe(true);expect(f.worker.state).toBe('live');expect(f.rec().pane).toBeNull();
+ expect(f.commands.some(c=>['terminal.kill','tab.close','space.close'].includes(c[0])||c[1]==='send')).toBe(false);
+});
+test('a stale or reused primary pane cannot rename, focus or swap an unrelated tab',async()=>{
+ const f=fixture(),c=f.controller;
+ await c.openPrimary(alpha,'f1',request,'view1');
+ const p=f.panes.find(p=>p.pane==='alpha/term');
+ p.terminal='alpha/t8';
+ const at=f.commands.length;
+ await expect(c.openPrimary(alpha,'f1',request,'view2')).rejects.toThrow('not present');
+ await expect(c.swap(alpha,'f1',request,'chat')).rejects.toThrow();
+ await expect(c.closePrimary(alpha,'f1',request)).rejects.toThrow();
+ expect(f.commands.slice(at).every(c=>c[0]==='hc')).toBe(true);
+ const v={tab:'beta/tb',pane:'beta/p1',view:'terminal'};
+ expect(()=>primaryFeatureView(alpha,f.rec(),v,f.snapshot())).toThrow();
+});
+test('local Features and ordinary remote Assistants still select only their own machine',()=>{
+ const f=fixture();
+ const local={id:'f1',space:'sp1',name:'Local'}, ordinary={...f.peer,labels:{'herdr.role':'coordinator','herdr.coordinator.space':'sp1'}};
+ expect(assistantOf(f.spaces[2],[{...ordinary,address:'t7'},ordinary])).toBe(ordinary);
+ expect(featureViews({...f.snapshot(),features:[local]}).byTab.get('tb')).toBe(local);
+ expect(featureViews({...f.snapshot(),features:[local]}).byTab.has('beta/tb')).toBe(false);
+ expect(featureActivity(local,[{...f.worker,status:'working'}]).workers).toBe(0);
+});
+
+test('new create and start intent allocates two independent IDs once and preserves exact data for retry',()=>{
+ const ids=['feature-uuid','request-uuid'];const intent=newFeatureIntent({name:'Example',source:{session,message:'reply'},context:'exact'},()=>ids.shift());
+ expect(intent).toMatchObject({id:'feature-uuid',request:'request-uuid',context:'exact'});
+ expect(Object.isFrozen(intent)).toBe(true);expect(Object.isFrozen(intent.source)).toBe(true);
+ expect(ids).toEqual([]);
+});

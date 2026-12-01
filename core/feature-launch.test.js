@@ -68,11 +68,12 @@ function fixture() {
   if(w.op==='capabilities')result.capabilities={catalog:1,nativeFreshStart:1,nativeSession:1,remoteLaunch:false,featureTemplatePresent:true,approvalHelperPresent:true};
   else if(w.op==='list')result.features=[rec];
   else if(w.op==='create-native')result.feature={...rec,started:false,context:w.context,source:w.source};
-  else if(w.op==='session-sync'){
+  else if(w.op==='session-sync'||w.op==='session-check'){
    const stamp={...terminalStamp(t),address:'t1'},p=rec.sessionOwner??rec.launch.receipt;
    const {binding,...identity}=stamp;
    if(JSON.stringify(w.stamp)!==JSON.stringify(stamp)||JSON.stringify(identity)!==JSON.stringify(p))return {code:1,stdout:JSON.stringify({version:1,error:{code:'retained-unknown',message:'The Feature owner is not verified.'}})};
-   persistProvider(identity);
+   if(w.op==='session-check'&&!rec.sessionOwner)throw Error('No captured proof');
+   if(w.op==='session-sync')persistProvider(identity);
    result.feature=rec;
   }
   else if(w.op==='view-find')result.feature=Array.isArray(observed)?{...rec,observedView:null,observedViews:observed}:{...rec,observedView:observed};
@@ -341,4 +342,17 @@ test('explicit interrupted swap finishes the exact old/new views in the named ta
  f.panes.splice(f.panes.findIndex(p=>p.pane==='alpha/base'),1);
  await expect(c.closePrimary(alpha,'f1',request,view)).rejects.toThrow('Keep another tab');
  expect(f.panes.some(p=>p.pane==='alpha/chat')).toBe(true);
+});
+
+
+test('manual Feature Refresh uses only the already-captured owner and read-only view check',async()=>{
+ const f=fixture(),c=f.controller;
+ await c.openPrimary(alpha,'f1',request,'once');await c.swap(alpha,'f1',request,'chat');
+ const n=f.requests.length,commands=f.commands.length,row=f.rec(),label=f.t.labels['herdr.resume'];
+ const r=await c.primary(alpha,'f1',request,false,true);
+ expect(r.view.view).toBe('chat');expect(f.rec()).toBe(row);expect(f.t.labels['herdr.resume']).toBe(label);
+ const ops=f.requests.slice(n).map(r=>r.w.op);expect(ops).toEqual(['get','session-check','view-find']);expect(f.requests.at(-1).w.checkOnly).toBe(true);
+ expect(f.commands.slice(commands).every(q=>q[0]==='hc')).toBe(true);
+ f.t.foreground.pid=12;await expect(c.primary(alpha,'f1',request,false,true)).rejects.toThrow('not verified');
+ expect(f.rec()).toBe(row);
 });

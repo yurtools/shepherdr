@@ -177,14 +177,14 @@ export class RemoteFeatureLaunch {
   // Read-only consumers (including stage 3b/4) call this before following
   // or sending to an owner. Capture is machine-local; never inspect local
   // accounts/logs, nor use a saved pane/slot as authority.
-  async verifiedOwner(scope,id,request,record=null) {
+  async verifiedOwner(scope,id,request,record=null,readOnly=false) {
     const s=featureScope(scope), row=record??await this.get(s,id);
     if(row.id!==featureId(s,id)||row.space!==s.space||!row.creation||!row.launch||!request||row.launch.request!==request||!row.launch.receipt)fail('No exact Feature launch receipt.');
     const address=scopeAddress(s,row.terminal,'terminal');
     const before=await remoteTerminal(this.io.hc,address);
     if(before.link.id!==s.owner||!retainedMatches(s,before.t,row,request)||!before.stamp.kind)fail('The Feature owner is not verified.');
     const stamp={...before.stamp,address:featureId(s,address,'terminal')};
-    const current=await this.call(s,'session-sync',{id,request,stamp});
+    const current=await this.call(s,readOnly?'session-check':'session-sync',{id,request,stamp});
     const after=await remoteTerminal(this.io.hc,address);
     if(!same(before.link,after.link)||!same(before.stamp,after.stamp)||!current.sessionOwner||
        row.creation!==current.creation||!same(row.launch.receipt,current.launch?.receipt)||!receiptMatches(s,after.t,current,request)||
@@ -242,9 +242,9 @@ export class RemoteFeatureLaunch {
   async start(scope,id,request) { return this.inspect(scope,id,request,'fresh-start'); }
   async rename(scope,id,name) { return this.call(scope,'rename',{id,name}); }
   async status(scope,id,status) { return this.call(scope,'status',{id,status}); }
-  async primary(scope,id,request,allowTransition=false) {
-    const live=await this.verifiedOwner(scope,id,request);
-    const r=await this.call(scope,'view-find',{id,request,generation:live.record.sessionOwner,route:featureScope(scope).machine});
+  async primary(scope,id,request,allowTransition=false,readOnly=false) {
+    const live=await this.verifiedOwner(scope,id,request,null,readOnly);
+    const r=await this.call(scope,'view-find',{id,request,generation:live.record.sessionOwner,route:featureScope(scope).machine,...(readOnly?{checkOnly:true}:{})});
     if(r.launch?.request!==request||!same(r.sessionOwner,live.record.sessionOwner)||r.session!==live.record.session) fail('The owner returned a different view request or process.');
     const current=await remoteTerminal(this.io.hc,scopeAddress(scope,r.terminal,'terminal'));
     if(current.link.id!==scope.owner||!receiptMatches(featureScope(scope),current.t,r,request)) fail('The original Feature process changed.');

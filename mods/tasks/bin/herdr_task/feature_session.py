@@ -61,7 +61,7 @@ def same_provider(row, rec, owner, k):
         return False
 
 
-def sync_locked(root, records, owner, row, request, expected=None):
+def sync_locked(root, records, owner, row, request, expected=None, check_only=False):
     """Compare the exact process AND log before publishing sessionOwner.
 
     Called with the catalog writer held. Does not accept caller-supplied
@@ -82,6 +82,8 @@ def sync_locked(root, records, owner, row, request, expected=None):
             or not all(type(identity[key]) is int and identity[key] > 0 for key in ('created','pid','foreground'))):
         L.refuse('retained-unknown', 'The Feature foreground is not a verified agent.')
     saved = R.read_record(k)
+    if check_only and (prior is None or identity != prior or launch.get('state') != 'running'):
+        L.refuse('retained-unknown', 'Reopen the exact Feature conversation before refreshing it.')
     if prior is None:
         if row.get('session') or identity != launch['receipt']:
             L.refuse('retained-unknown', 'The original Feature process was not captured; no session can be inferred.')
@@ -107,6 +109,17 @@ def sync_locked(root, records, owner, row, request, expected=None):
             raise base.Fail(R.UNREADY)
         if R.stamp(owned(owner, row, request), k['address']) != before:
             raise base.Fail(R.UNREADY)
+        if check_only:
+            # Manual Refresh is a read, never an adoption/label/catalog write.
+            # It needs an already-persisted proof for this precise generation.
+            if (not same_provider(row, saved, owner, k) or saved.get('how') or saved.get('pid') != identity['pid']
+                    or saved.get('agent_pid') != identity['foreground'] or saved.get('log') != rec['log']
+                    or saved.get('argv') != rec['argv'] or row.get('log') != rec['log'] or row.get('argv') != rec['argv']):
+                raise base.Fail(R.UNREADY)
+            current = owned(owner, row, request)
+            if R.stamp(current, k['address']) != before or R.read_record(current) != saved:
+                raise base.Fail(R.UNREADY)
+            return row
         if saved != rec and not R.write_record(k, rec):
             raise base.Fail(R.UNREADY)
         current = owned(owner, row, request)
@@ -128,10 +141,10 @@ def sync_locked(root, records, owner, row, request, expected=None):
     return row
 
 
-def sync(root, owner, space, ident, request, expected=None):
+def sync(root, owner, space, ident, request, expected=None, check_only=False):
     with F.writer(root, owner) as records:
         row = F.lookup(records, ident, space)
-        return sync_locked(root, records, owner, row, request, expected)
+        return sync_locked(root, records, owner, row, request, expected, check_only)
 
 
 def by_terminal(k, owner, action):

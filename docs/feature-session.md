@@ -71,8 +71,9 @@ missing/old helper cannot authorize a view or fallback.
 | Operation | Fields beyond version/owner/space/op/id/request | Purpose |
 | --- | --- | --- |
 | `session-sync` | optional `stamp` (exact `terminalStamp` with **bare** address) | Verified compare/capture/rebind only; owner resolves session/account. Does not start or send. Retains old provider proof on refusal. |
+| `session-check` | optional exact bare `stamp` | Read-only verify of the already captured provider generation, no label/catalog write or adoption. |
 | `observe-start` | none | Reconcile initial receipt or captured generation. `running` describes last exact owner observation, not an authorization to send. Other states include starting, failed, stopped, retained-unknown. |
-| `view-find` | `route?, generation?` | Verify current provider owner and saved layout; unique `observedView`, absent view, or exactly bound-old and opposite-mode `observedViews` in one tab. Other ambiguous views refuse. |
+| `view-find` | `route?, generation?, checkOnly?` | Verify current provider owner and saved layout; unique `observedView`, absent view, or exactly bound-old and opposite-mode `observedViews` in one tab. Other ambiguous views refuse. `checkOnly:true` verifies only previously captured proof without writing. |
 | `view-reserve` | `revision, token, generation, route?, claim:1` | Reserve an absent primary view once. The new claim protocol permits an unused reservation to be canceled by CAS. Older callers' claims are not revocable. |
 | `view-dispatch` | `revision, token, generation, route?` | Compare same reservation/absent view; mark it dispatched before the native app call. No second grant. |
 | `view-cancel` | `revision, token, generation, route?` | Only an unsubmitted `reserved` claim, with no observed primary view; revokes token and increments revision. Never cancels a dispatched/legacy uncertain claim. |
@@ -132,7 +133,7 @@ primary/companion view before reading that machine's log, and composes
 are keyed by durable owner/space/Feature (companions have separate views),
 not by bare slot or process PID. An unavailable or changed process retains
 queued text as pending explicit retries, and does not send it automatically.
-Reconciliation never steals focus. Explicit open/swap/Beside checks the
+Reconciliation never steals focus. The accepted SHEP-92 Refresh button uses `session-check` and `view-find` with `checkOnly:true` to check only the already captured generation; it cannot recover/adopt or change a draft, label or catalog. Late read results are fenced by Chat’s existing read epoch. Explicit open/swap/Beside checks the
 original selection again before structural/focus commands. Close parks/keeps
 or closes only the view, and refuses the space's final tab/pane. Beside
 registers a separate scoped companion; it cannot claim the primary name or

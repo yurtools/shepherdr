@@ -614,6 +614,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   }
   if (b?.type === "chat-refresh" && typeof b.chat === "string") {
     const addr=chat(b.chat);
+    if(nativeFeatureWeb(hub.terminals.get(addr),addr))throw new Error(REMOTE_UNREADY);
     if(!compat.refreshChat)throw new Error("Refresh is unavailable. Try again.");
     await compat.refreshChat(addr,typeof b.historyKey==="string"?b.historyKey:undefined);
     if(compat.addrOf(b.chat)!==addr)throw new Error("Conversation changed. Try again.");

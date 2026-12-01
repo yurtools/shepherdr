@@ -171,6 +171,18 @@ class NativeFeatureRecovery(unittest.TestCase):
             self.assertEqual(len(self.sent),1);self.assertIn(f'CLAUDE_CONFIG_DIR={home}',self.sent[0]);self.assertIn(f'--resume {SID}',self.sent[0]);self.assertNotIn('first words',self.sent[0]);self.assertEqual(self.saved()['sessionOwner']['foreground'],201)
             print('Claude exact resume explicitly binds the verified default owner account; no initial words.')
 
+    def test_read_only_refresh_requires_persisted_generation_and_writes_nothing(self):
+        with self.assertRaises(F.CatalogError):self.call('session-check')
+        self.capture();row=self.saved();label=self.k['labels'][R.LABEL]
+        with mock.patch.object(R,'write_record', wraps=R.write_record) as written, mock.patch.object(F,'atomic',wraps=F.atomic) as atomic:
+            self.assertEqual(self.call('session-check',stamp=R.stamp(self.k,'t1')),row)
+            self.assertIsNone(self.call('view-find',generation=row['sessionOwner'],checkOnly=True)['observedView'])
+            self.crash()
+            with self.assertRaises(F.CatalogError):self.call('session-check')
+            written.assert_not_called();atomic.assert_not_called()
+        self.assertEqual(self.saved(),row);self.assertEqual(self.k['labels'][R.LABEL],label);self.assertEqual(self.sent,[])
+        print('Manual Refresh checks an existing exact provider generation and layout without a label, catalog, launch or send mutation.')
+
     def test_reservation_cancel_only_before_dispatch_and_no_clock_expiry(self):
         self.capture()
         def claim(token,rev):return self.call('view-reserve',token=token,revision=rev,claim=1)

@@ -1538,27 +1538,34 @@ export default class Chat extends View {
       throw new Error(REMOTE_FEATURES_GATED);
     return {scope:{machine,owner:b.owner,space:b.space},id:b.id,request:b.request};
   }
-  async verifyNativeFeature(controller=nativeRemoteFeatures()) {
+  async verifyNativeFeature(controller=nativeRemoteFeatures(),readOnly=false) {
     const {scope,id,request}=this.nativeFeatureTarget(),addr=this.addr;
-    const result=await controller.verifiedOwner(scope,id,request);
+    const result=await controller.verifiedOwner(scope,id,request,null,readOnly);
     if(result.address!==addr||this.addr!==addr)throw new Error(REMOTE_UNREADY);
     if(this.companion) {
       const rec=companionRecords()[this.companion],p=panes().find(p=>p.pane===rec?.pane&&p.tab===rec?.tab&&p.mod==='chat');
       if(rec?.featureKey!==featureKey(scope,id)||rec?.terminal!==addr||!p||!spaces().some(s=>s.id===`${scope.machine}/${scope.space}`&&s.tabs.some(t=>t.id===p.tab)))throw new Error(REMOTE_UNREADY);
     } else {
-      const current=await controller.primary(scope,id,request);
+      const current=await controller.primary(scope,id,request,false,readOnly);
       if(current.view?.view!=='chat'||current.view?.address!==addr||this.myPane()!==current.view.pane||current.record.session!==result.record.session||JSON.stringify(current.record.sessionOwner)!==JSON.stringify(result.record.sessionOwner))throw new Error(REMOTE_UNREADY);
     }
     if(this.addr!==addr)throw new Error(REMOTE_UNREADY);
     return result;
   }
-  async locateNativeFeature(cx) {
-    const address=this.addr;
+  async locateNativeFeature(cx,readOnly=false) {
+    const address=this.addr,epoch=this.readEpoch,current=()=>this.addr===address&&this.readEpoch===epoch&&!this.historyClosed&&!this.swapping;
     try {
-      const live=await this.verifyNativeFeature();
-      if(this.addr!==address)return;
+      if(readOnly&&(this.remoteUnavailable||!this.featureRecord?.sessionOwner||!this.t))throw new Error('Remote Feature conversation needs reopening.');
+      const live=await this.verifyNativeFeature(undefined,readOnly);
+      if(!current())return false;
       const {record,terminal:t}=live;
       if(this.path&&!sameSession(record.kind,this.path,record.log))throw new Error(REMOTE_UNREADY);
+      if(readOnly){
+        // SHEP-92 Refresh is read-only: verify an existing exact proof, don't
+        // capture/rebind/recover a replacement owner or consume pending text.
+        if(JSON.stringify(terminalStamp(this.t))!==JSON.stringify(live.stamp)||JSON.stringify(this.featureRecord.sessionOwner)!==JSON.stringify(record.sessionOwner)||this.featureRecord.session!==record.session)throw new Error('Remote Feature conversation needs reopening.');
+        this.t=t;this.acceptLog(record.log,record.kind);return true;
+      }
       const changed=this.t?.pid!==t.pid||this.t?.foreground?.pid!==t.foreground?.pid||this.path!==record.log;
       if(changed||this.remoteUnavailable) {
         for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});
@@ -1567,12 +1574,16 @@ export default class Chat extends View {
       this.t=t;this.featureRecord=record;this.remoteUnavailable=false;this.remoteError=null;
       this.argv=record.argv;this.dflt={home:record.home,model:record.settings?.model,effort:record.settings?.effort};
       this.dfltFor=`${record.kind}|${t.foreground.pid}`;
+      this.logUnverified=false;
       if(changed||this.phase==='unsupported'){this.kind=record.kind;this.path=record.log;this.reset();this.pinned=true;this.set('finding',cx);}
+      return true;
     }catch(e){
-      if(this.addr!==address)return;
+      if(!current())return false;
+      this.logUnverified=true;
+      if(readOnly)throw e;
       this.remoteUnavailable=true;this.remoteError=String(e.message??e);this.set('unsupported',cx);
       for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});
-      this.saveSoon(cx);
+      this.saveSoon(cx);return false;
     }
   }
 

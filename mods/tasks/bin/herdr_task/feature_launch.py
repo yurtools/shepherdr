@@ -517,10 +517,12 @@ def view_candidates(row, owner, route=None):
     return found
 
 
-def verified_launch(root, records, owner, row, request):
+def verified_launch(root, records, owner, row, request, check_only=False):
     if row.get("sessionOwner"):
         from .feature_session import sync_locked
-        return sync_locked(root, records, owner, row, request)["sessionOwner"]
+        return sync_locked(root, records, owner, row, request, check_only=check_only)["sessionOwner"]
+    if check_only:
+        refuse("retained-unknown", "No captured Feature provider proof; reopen before refreshing.")
     launch = row.get("launch") or {}
     if launch.get("request") != request or not launch.get("receipt"):
         refuse("retained-unknown", "No verified fresh-start receipt exists.")
@@ -540,13 +542,13 @@ def check_view_generation(row, identity, generation, mutation=False):
         refuse('view-changed', 'The Feature provider generation changed. Reconcile the exact owner first.')
 
 
-def find_view(root, owner, space, ident, request, route=None, generation=None):
+def find_view(root, owner, space, ident, request, route=None, generation=None, check_only=False):
     with F.writer(root, owner) as records:
         row = F.lookup(records, ident, space)
-        identity = verified_launch(root, records, owner, row, request)
+        identity = verified_launch(root, records, owner, row, request, check_only=check_only)
         check_view_generation(row, identity, generation)
         found = view_candidates(row, owner, route)
-        if row.get('sessionOwner') and (verified_launch(root, records, owner, row, request) != identity or view_candidates(row, owner, route) != found):
+        if row.get('sessionOwner') and (verified_launch(root, records, owner, row, request, check_only=check_only) != identity or view_candidates(row, owner, route) != found):
             refuse('view-changed', 'The Feature owner or layout changed during observation.')
         # Swaps may momentarily contain both views; do not guess one.
         if len(found) > 1:

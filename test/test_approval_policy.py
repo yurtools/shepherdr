@@ -691,11 +691,28 @@ class RememberedReviewFallback(unittest.TestCase):
    self.assertEqual(A.read(self.path.with_suffix('.status'))['reason'],'policy-error')
 class FeatureNaming(unittest.TestCase):
  def test_only_the_feature_owner_can_name_its_own_record(self):
-  helper=str(A.app_home()/'mods/workspace-launchers/bin/workspace-state')
-  req={'tool_name':'Bash','tool_input':{'command':['python3',helper,'feature-name',json.dumps({'id':'one','name':'Browser tabs'})]}}
-  self.assertTrue(A.own_feature_name(req,{'role':'feature','feature':'one'}))
-  self.assertFalse(A.own_feature_name(req,{'role':'worker','feature':'one'}))
-  self.assertFalse(A.own_feature_name(req,{'role':'feature','feature':'two'}))
+  with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ,{'HERDR_APP_HOME':tmp}):
+   A.write(A.app_home()/'data/workspace-features.json',{
+    'one':{'id':'one','space':'space','name':'Feature','autoName':True},
+    'other':{'id':'other','space':'sibling','name':'Other','autoName':True},
+    'misplaced':{'id':'misplaced','space':'peer/space','name':'Misplaced','autoName':True}})
+   legacy=str(A.app_home()/'mods/workspace-launchers/bin/workspace-state')
+   helper=str(Path.home()/'.local/bin/herdr-task')
+   ctx={'role':'feature','feature':'one','space':'space','terminal':'t1'}
+   def req(path,p,command='feature-name'):
+    return {'tool_name':'Bash','tool_input':{'command':['python3',path,command,json.dumps(p)]}}
+   title={'id':'one','space':'space','name':'Browser tabs'}
+   for path,payload in ((legacy,{'id':'one','name':'Browser tabs'}),(legacy,title),(helper,title)):
+    self.assertTrue(A.own_feature_name(req(path,payload),ctx))
+    for changes in ({'role':'worker'},{'feature':'two'},{'space':'sibling'},{'task':'TASK-1'},{'terminal':'peer/t1'}):
+     self.assertFalse(A.own_feature_name(req(path,payload),{**ctx,**changes}),changes)
+   for payload in ({'id':'one','name':'Browser tabs'},{**title,'space':'peer/space'},
+                   {**title,'id':'other'},{**title,'status':'completed'},{**title,'name':' '},{**title,'name':'a'*81}):
+    self.assertFalse(A.own_feature_name(req(helper,payload),ctx),payload)
+   self.assertFalse(A.own_feature_name(req(helper,title,'feature-catalog'),ctx))
+   self.assertFalse(A.own_feature_name(req('/tmp/herdr-task',title),ctx))
+   self.assertFalse(A.own_feature_name(req(legacy,{'id':'misplaced','name':'Wrong'}),{**ctx,'feature':'misplaced','space':'peer/space'}))
+   self.assertFalse(A.own_feature_name(req(legacy,{'id':'other','name':'Wrong'}),{**ctx,'feature':'other'}))
 if __name__=='__main__':unittest.main()
 
 class ApprovalHistoryRules(unittest.TestCase):

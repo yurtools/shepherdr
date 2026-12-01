@@ -356,3 +356,15 @@ test('manual Feature Refresh uses only the already-captured owner and read-only 
  f.t.foreground.pid=12;await expect(c.primary(alpha,'f1',request,false,true)).rejects.toThrow('not verified');
  expect(f.rec()).toBe(row);
 });
+
+
+test('an old helper cannot start a native Feature or recover a captured shell via generic recovery',async()=>{
+ const f=fixture(),c=f.controller;
+ await c.verifiedOwner(alpha,'f1',request);
+ const call=f.io.catalog.call.bind(f.io.catalog);
+ f.io.catalog.call=async(...args)=>{const r=await call(...args);if(args[1]==='capabilities'){const {nativeSession,...old}=r;return old;}return r;};
+ await expect(c.start(alpha,'f1',request)).rejects.toMatchObject({status:'unsupported'});
+ f.t.pid=20;f.t.foreground={name:'bash',pid:20,cwd:folder};f.t.status=null;
+ await expect(c.restore(alpha,'f1',request)).rejects.toMatchObject({status:'unsupported'});
+ expect(f.requests.some(r=>r.w.op==='fresh-start')).toBe(false);expect(f.commands.some(q=>q[0]==='recover')).toBe(false);
+});

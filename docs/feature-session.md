@@ -65,8 +65,8 @@ linked Feature terminals while stage 4 is pending.
 ## Owner API (additive catalog v1)
 
 `capabilities` adds `nativeSession:1` (implementation capability, not live
-readiness). Stage 3 requires it and `nativeFreshStart:1` before create; a
-missing/old helper cannot authorize a view or fallback.
+readiness). Stage 3 requires it and `nativeFreshStart:1` before create, fresh-start and explicit shell recovery; a
+missing/old/downgraded helper cannot authorize a view or generic recovery fallback.
 
 | Operation | Fields beyond version/owner/space/op/id/request | Purpose |
 | --- | --- | --- |

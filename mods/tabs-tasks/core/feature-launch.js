@@ -136,11 +136,14 @@ export class RemoteFeatureLaunch {
     if(!same(before,await this.connection(scope))) fail('The linked owner changed during the Feature request.');
     return result;
   }
+  async requireCapability(scope) {
+    const capability=await this.call(scope,'capabilities');
+    if(capability.nativeFreshStart!==1 || capability.nativeSession!==1) throw new FeatureCatalogError('unsupported','unsupported','This owner has no compatible native Feature session helper.');
+  }
   async create(scope,intent) {
     // No path, settings, template, auth or argv from the controller.
     const {id,name,context,source,autoName}=intent;
-    const capability=await this.call(scope,'capabilities');
-    if(capability.nativeFreshStart!==1 || capability.nativeSession!==1) throw new FeatureCatalogError('unsupported','unsupported','This owner has no compatible native Feature launch helper.');
+    await this.requireCapability(scope);
     return this.call(scope,'create-native',{id,name,context,source,autoName});
   }
   async replyHandoff(scope,{address,path,kind,items,row,pane}) {
@@ -204,6 +207,10 @@ export class RemoteFeatureLaunch {
     if(before.link.id!==s.owner||!retainedMatches(s,before.t,row,request))fail('The kept Feature owner changed.');
     if(!before.stamp.kind) {
       if(!resume||!row.sessionOwner||!row.session||row.status!=='active'||before.t.state!=='live')fail('The saved Feature conversation is not ready.');
+      // A downgrade between capture and recovery must not route this native
+      // row through an older generic _remote-session helper.
+      await this.requireCapability(s);
+      if(!same(before.link,await this.connection(s)))fail('The linked owner changed during reopen.');
       await reopenRemote(this.io,address,before.stamp);
     }
     const verified=await this.verifiedOwner(s,id,request,row);
@@ -233,6 +240,7 @@ export class RemoteFeatureLaunch {
   }
   async inspect(scope,id,request,op='observe-start') {
     const s=featureScope(scope);
+    if(op==='fresh-start')await this.requireCapability(s);
     const r=await this.call(s,op,{id,request});
     if(r.launch?.request!==request||!['running','starting','failed','stopped','retained-unknown'].includes(r.launch.state))
       fail('The owner returned a different or invalid launch request.');

@@ -8,6 +8,7 @@ mock.module('herdr',()=>fakeHerdr({appHome:()=>'/app',home:()=>'/person',spaces:
  hc:async(args:any)=>{calls.push(['hc',args]);return {code:0,stdout:JSON.stringify(args[0]==='run'?{address:'t-new',first_message:{sent:true}}:args[0]==='ls'?{terminals:ts}:args[0]==='get'?ts.find(t=>t.address===args[1])??{}:{})}},
  exec:async(bin:string,args:string[])=>{calls.push([bin,args]);if(args[1]==='feature-update'){const p=JSON.parse(args[2]);rows=rows.map(r=>r.id===p.id?{...r,...p}:r);return {code:0,stdout:JSON.stringify(rows.find(r=>r.id===p.id))};}return {code:0,stdout:bin==='herdr-app'?'{"tab":"feature-tab","pane":"feature-pane"}':JSON.stringify({features:rows}),stderr:''};}}));
 const {openFeature,featureSettings,startFeature,watchFeatures,executeNativeFeature,refreshLinkedFeatures}=await import('../mods/workspace-launchers/features.js');
+const {nativeFeatureDraftKey}=await import('../mods/workspace-launchers/native-feature-routing.js');
 beforeEach(()=>{calls=[];ps=[];ts=[];ss=[{id:'space',tabs:[]}];rows=[{...record}];state=new Map();});
 const record:any={id:'stable-feature',space:'space',name:'Browser tabs',folder:'/repo',settings:{agent:'codex',profile:'account-two'},session:'saved-id',home:'/account-two',argv:['env','CODEX_HOME=/account-two','codex']};
 test('a feature opens with its persistent identity, original account and resumable record',async()=>{
@@ -126,11 +127,25 @@ test('a late scoped native list cannot replace a newer route/core observation, a
  const space={id:'peer/space',machine:'peer'},scope1={machine:'peer',owner:'owner-one',space:'space'},scope2={...scope1,owner:'owner-two'};
  let owner='owner-one',offline=false,resolveOld:any;
  const hc=async()=>({code:0,stdout:JSON.stringify({machines:[{name:'peer',state:offline?'offline':'connected',id:owner}]})});
- let started=false;const c:any={list:async(s:any)=>s.owner==='owner-one'?await new Promise(r=>{resolveOld=r;started=true;}):{status:'ok',stale:false,features:[{id:'same-id',name:'Owner two'}],fetchedAt:2}};
+ let started=false;const c:any={list:async(s:any)=>s.owner==='owner-one'?await new Promise(r=>{resolveOld=r;started=true;}):{status:'ok',stale:false,features:[{id:'same-id',name:'Owner two',log:'/owner-only/sessions/log',home:'/owner-only/home',argv:['codex'],context:'private context'}],fetchedAt:2}};
  const older=refreshLinkedFeatures(space,c,hc);while(!started)await Promise.resolve();
  owner='owner-two';const latest=await refreshLinkedFeatures(space,c,hc);
  expect(latest.scope).toEqual(scope2);resolveOld({status:'ok',stale:false,features:[{id:'same-id',name:'Owner one'}],fetchedAt:1});await older;
  expect(state.get('workspace.linked-features')[space.id].scope).toEqual(scope2);
  expect(state.get('workspace.linked-features')[space.id].features[0].name).toBe('Owner two');
+ expect(state.get('workspace.linked-features')[space.id].features[0]).not.toHaveProperty('log');
+ expect(state.get('workspace.linked-features')[space.id].features[0]).not.toHaveProperty('home');
+ expect(state.get('workspace.linked-features')[space.id].features[0]).not.toHaveProperty('context');
  offline=true;const unavailable=await refreshLinkedFeatures(space,c,hc);expect(unavailable.stale).toBe(true);expect(unavailable.features[0].name).toBe('Owner two');
+});
+
+
+test('Feature drafts stay with durable owner, bare space and ID across recovered terminal and alias, not a local twin',()=>{
+ const binding={owner:'core-a',space:'same-space',id:'same-feature',request:'request',terminal:'t1'};
+ const key=nativeFeatureDraftKey(binding);
+ expect(key).toMatch(/^native-feature-[0-9a-f]{64}$/);
+ expect(nativeFeatureDraftKey({...binding,terminal:'t99'})).toBe(key);
+ expect(nativeFeatureDraftKey({...binding,owner:'core-b'})).not.toBe(key);
+ expect(nativeFeatureDraftKey({...binding,space:'other-space'})).not.toBe(key);
+ expect(nativeFeatureDraftKey({owner:'o'.repeat(128),space:'s'.repeat(128),id:'f'.repeat(128)})?.length).toBeLessThan(100);
 });

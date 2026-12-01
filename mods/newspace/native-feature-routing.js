@@ -1,11 +1,17 @@
 // Lightweight native entry-point routing. The cache is a display/selection
 // hint only; every posted operation must be reverified by the persistent
 // Feature controller. Never route a native row through a legacy slot.
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { shared, setShared, spaces, panes, terminals } from 'herdr';
 import { REMOTE_FEATURES_ENABLED, REMOTE_FEATURES_GATED, newFeatureIntent } from './core/feature-gate.js';
 export { REMOTE_FEATURES_ENABLED, REMOTE_FEATURES_GATED };
 export const linkedFeatureListing = space => shared('workspace.linked-features')?.[typeof space==='string'?space:space?.id]??null;
+// Durable scope, not alias/PID/slot, with a bounded filename even at the
+// catalog's maximum ID lengths. The companion suffix is per view.
+export function nativeFeatureDraftKey(binding) {
+ if(!binding?.owner||!binding?.space||!binding?.id)return null;
+ return 'native-feature-'+createHash('sha256').update(JSON.stringify([binding.owner,binding.space,binding.id])).digest('hex');
+}
 export function selectionStamp(includePane=true) {
  const s=spaces().find(s=>s.active), t=s?.tabs.find(t=>t.active);
  return JSON.stringify([s?.id,t?.id,...(includePane?[panes().find(p=>p.tab===t?.id&&p.focused)?.pane]:[])]);

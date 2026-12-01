@@ -12,7 +12,7 @@ import { flowchart, sourceForDisplay, chartHeight, FLOW_LIMITS, FLOW_WORDS } fro
 import { nativeFlowchart } from './flowchart.js';
 import { chatLink, chatLinkScan, scanChatLink } from './core/chat-links.js';
 import { startFeature, featureRequest, workspaceCall, REMOTE_FEATURES_GATED, REMOTE_FEATURES_ENABLED, nativeRemoteFeatures } from "./features.js";
-import { linkedFeatureListing, nativeFeatureRef, queueNativeFeature, selectionStamp } from './native-feature-routing.js';
+import { linkedFeatureListing, nativeFeatureRef, queueNativeFeature, selectionStamp, nativeFeatureDraftKey } from './native-feature-routing.js';
 import { featureReply, featureKey } from "./core/feature-launch.js";
 import { approvalArgv, answerPermission } from "./approval.js";
 import { measuredHeight, viewportScroll, hoverMessage, measureOrder, pendingMarkdownHeight, messageChunks } from "./core/chat-layout.js";
@@ -616,8 +616,8 @@ export default class Chat extends View {
     // Drafts and dictation belong to the agent's first address (its origin), so they survive
     // Chat ⇄ Terminal, restarts from here, and app restarts.
     const labels = this.historical ? {} : terminals().find((x) => x.address === this.addr)?.labels ?? {};
-    const nativeOrigin=this.nativeFeatureBinding?[this.nativeFeatureBinding.owner,this.nativeFeatureBinding.space,this.nativeFeatureBinding.id].map(x=>`${String(x).length}-${x}`).join('-'):null;
-    this.originKey = (nativeOrigin?`native-feature-${nativeOrigin}`:this.gatedFeature()?`unverified-feature-${this.addr??this.origin??this.feature}`:null) ?? ((this.companion && companionRecords()[this.companion]?.origin) || labels["herdr.chat.origin"] || (this.slot ? `slot:${this.slot}` : null) || this.addr || "none");
+    const nativeOrigin=nativeFeatureDraftKey(this.nativeFeatureBinding);
+    this.originKey = (nativeOrigin??(this.gatedFeature()?`unverified-feature-${this.addr??this.origin??this.feature}`:null)) ?? ((this.companion && companionRecords()[this.companion]?.origin) || labels["herdr.chat.origin"] || (this.slot ? `slot:${this.slot}` : null) || this.addr || "none");
     this.typing = labels["herdr.typing"] ? { addr: this.addr, at: Number(labels["herdr.typing"]) || 0 } : null;
     this.dict = new Dictation(this.originKey);
     if (addonOn("voice")) warmAudio();

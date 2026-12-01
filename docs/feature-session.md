@@ -118,7 +118,7 @@ A create intent has its original UUIDs and bounded handoff retained until
 resolved. An ambiguous create/start is retried only with those UUIDs;
 ordinary reopen does not become fresh-start. A linked catalog refresh retains
 unavailable rows with a stale flag, never silently treats them as `[]`. The
-native cache generation prevents late observations replacing newer ones;
+native cache generation prevents late observations replacing newer ones; only a bounded display/selection summary is shared between mods, not provider log paths, account homes, argv or reply context;
 consumer scopes come from the trusted link, not from a row. A new core on the
 same machine route cannot act on the old core's selection. The local owner
 view of native rows remains diagnostic/guarded, not the legacy local path.

@@ -4,7 +4,7 @@
 export const FEATURE_CATALOG_VERSION = 1;
 const bare = value => typeof value === 'string' && value !== '.' && value !== '..' && value.length >= 1 && value.length <= 128 && !/[^a-zA-Z0-9_.-]/.test(value);
 const MAX_REQUEST = 96_000;
-const BOOT = 'f="$HOME/.local/bin/herdr-task"; if [ ! -x "$f" ]; then exit 44; fi; exec "$f" feature-catalog "$1"';
+const BOOT = `f="$HOME/.local/bin/herdr-task"; if [ ! -x "$f" ]; then printf '%s\\n' '{"version":1,"error":{"code":"unsupported","message":"The owner has no Feature catalog helper."}}'; exit 44; fi; exec "$f" feature-catalog "$1"`;
 
 export class FeatureCatalogError extends Error {
   constructor(status, code, message) {
@@ -48,7 +48,7 @@ export function featureRequestArgs(scope, payload) {
 }
 
 function unavailable(value) {
-  return value?.kind === 'unavailable' || /lost the line|unreachable|link (?:is )?down|not connected/i.test(String(value?.message ?? value));
+  return value?.kind === 'unavailable' || /lost the line|unreachable|link (?:is )?down|not connected|hc: unavailable|connection (?:closed|lost|refused)|machine (?:is )?unavailable/i.test(String(value?.message ?? value));
 }
 function failure(r) {
   let err;
@@ -114,7 +114,8 @@ export class FeatureCatalog {
       if (failure(r)) throw new FeatureCatalogError('offline', 'transport', 'The owner machine is offline.');
       // 44 is the bootstrap's explicit missing helper; argparse's 2 is the
       // older installed herdr-task rejecting an unknown subcommand.
-      if (r.code === 44 || r.code === 2 || out?.version != null)
+      if (r.code === 44 || r.code === 2 || out?.version != null ||
+          /(?:invalid choice|unknown (?:command|subcommand)).*feature-catalog/i.test(r.stderr ?? ''))
         throw new FeatureCatalogError('unsupported', 'unsupported', 'This machine has no compatible Feature catalog helper.');
       throw new FeatureCatalogError('error', 'invalid-reply', 'The owner did not return a Feature catalog answer.');
     }

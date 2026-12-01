@@ -44,6 +44,8 @@ test('list caches stay with machine, expected core and bare space; offline is ne
   expect(catalog.cached(beta)).toMatchObject({ status: 'unknown', features: null });
   expect(catalog.cached({ ...alpha, owner: 'new-owner' }).features).toBeNull();
   expect(catalog.cached({ ...alpha, space: 'alpha/sp2' }).features).toBeNull();
+  replies.set('alpha', err(5, 'hc: unavailable: connection closed'));
+  expect(await catalog.list(alpha)).toMatchObject({ status: 'offline', stale: true, features: [row('Alpha')] });
   replies.set('alpha', err(1, 'failed to read store'));
   expect(await catalog.list(alpha)).toMatchObject({ status: 'error', stale: true, features: [row('Alpha')] });
   replies.set('alpha', err(44));
@@ -57,7 +59,7 @@ test('missing, old, malformed and wrong-owner helpers fail explicitly, never rou
   let result = err(44);
   const calls = [];
   const catalog = new FeatureCatalog(async (argv, on) => { calls.push({ argv, on }); return result; });
-  for (const bad of [err(44), err(2, 'invalid choice: feature-catalog'), { code: 0, stdout: '{"version":2}', stderr: '' }]) {
+  for (const bad of [err(44), err(2, 'invalid choice: feature-catalog'), err(1, 'unknown subcommand feature-catalog'), { code: 0, stdout: '{"version":2}', stderr: '' }]) {
     result = bad;
     expect(await catalog.list(beta)).toMatchObject({ status: 'unsupported', features: null, stale: false });
   }

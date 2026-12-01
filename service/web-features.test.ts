@@ -1,4 +1,7 @@
 import {expect,test} from 'bun:test';
+import {mkdtempSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {Compat} from './compat';
 import {webFeatures} from './web-features';
 import {REMOTE_FEATURES_ENABLED} from '../core/feature-launch.js';
@@ -145,14 +148,21 @@ test('a Feature send cannot outlive the selected reader history or a link discon
 });
 
 test('an uncertain Feature send receipt must never replay the same outbox request',async()=>{
- const f=fixture();await f.features.refresh(a);
- f.compat.reader=(addr:string)=>addr==='alpha/t1'?{kind:'codex',pid:11,path,historyKey:'exact',epoch:1}:null;
- let dispatched=0;
- f.hub.send=async()=>{dispatched++;return {code:1,stdout:'',stderr:'Lost the delivery receipt'};};
- const body={type:'send',chat:key,text:'One request',cid:'stage5-uncertain-send',remoteHistory:'exact'};
- await expect(act(f.hub,body,f.compat)).rejects.toThrow();
- await expect(act(f.hub,body,f.compat)).rejects.toThrow();
- expect(dispatched).toBe(1);
+ const data=process.env.SHEPHERDR_DATA;
+ // The root suite includes other fixtures that replace and remove their
+ // SHEPHERDR_DATA. The actual receipt ledger needs its own existing folder.
+ process.env.SHEPHERDR_DATA=mkdtempSync(join(tmpdir(),'feature-send-receipt-'));
+ try{
+  const f=fixture();await f.features.refresh(a);
+  f.compat.reader=(addr:string)=>addr==='alpha/t1'?{kind:'codex',pid:11,path,historyKey:'exact',epoch:1}:null;
+  let dispatched=0;
+  f.hub.send=async()=>{dispatched++;return {code:1,stdout:'',stderr:'Lost the delivery receipt'};};
+  const body={type:'send',chat:key,text:'One request',cid:'stage5-uncertain-send',remoteHistory:'exact'};
+  await expect(act(f.hub,body,f.compat)).rejects.toThrow('may already have arrived');
+  await expect(act(f.hub,body,f.compat)).rejects.toThrow('may already have arrived');
+  expect(dispatched).toBe(1);
+ }finally{if(data===undefined)delete process.env.SHEPHERDR_DATA;else process.env.SHEPHERDR_DATA=data;}
+
 });
 
 test('Feature send refuses unverified attachments and missing message identity before dispatch',async()=>{

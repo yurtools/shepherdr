@@ -71,3 +71,36 @@ test('existing push maps only selected machine settings and protects its own con
   expect(proc.stdout.toString().trim()).toBe('own');
   expect(readFileSync(cfg,'utf8')).toBe(own);
 });
+
+test('generic task actions cannot borrow a changed native owner or omit its expected scope',async()=>{
+  const {act}=await import('./actions');
+  const compat=new Compat();
+  compat.snapshot({host:'host',user:'Person',spaces,machines:[],sections:[],rows});
+  const hub:any={call(){throw new Error('unexpected transport')}};
+  await expect(act(hub,{type:'evidence',task:'peer:SAME-1'},compat)).rejects.toThrow('verified Feature task route');
+  await expect(act(hub,{type:'evidence',task:'peer:SAME-1',featureOwner:{...binding,owner:'old-core'}},compat)).rejects.toThrow('verified Feature task route');
+  await expect(act(hub,{type:'evidence',task:'peer:SAME-2',featureOwner:binding},compat)).rejects.toThrow('verified Feature task route');
+});
+
+test('native copied waiting card has only an exact terminal drill-in, never an approval write action',()=>{
+  const source=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8');
+  const from=source.indexOf('  *timelinePlan() {'),to=source.indexOf('\n  // Accept on a Ready task',from);
+  const opens:any[]=[];
+  const Card=new Function('remoteWorkerWaits','openCard','linkCtl','openWorkerView',`return class {${source.slice(from,to)}}`)(
+    remoteWorkerWaits,()=>null,(id:string,label:string,fn:Function)=>({id,label,fn}),(...args:any[])=>opens.push(args));
+  const v:any=new Card();
+  Object.assign(v,{nativeFeatureBinding:{id:'f1'},featureTaskOwner:binding,feature:'f1',machine,spaceTasks:rows,asks:[],sasks:[],workerTasks:()=>new Map(),
+    codexCard:()=>null,assistant:()=>space,afterNews:(_r:string,at:number)=>at,seenAt:()=>42});
+  const g=v.timelinePlan();let next=g.next();while(!next.done)next=g.next();
+  const cards=next.value;
+  expect(cards).toHaveLength(1);
+  expect(cards[0].strips[1].text).toContain('Decision unavailable here');
+  const links=cards[0].strips[0].links;expect(links).toHaveLength(1);
+  links[0].fn();
+  expect(opens[0][0]).toMatchObject({terminal:'peer/t2',folder,key:{machine,folder,slug:'project',id:1},featureOwner:binding,exactWorker:true});
+  expect(opens[0][1]).toEqual({mode:'terminal'});
+  v.remoteTaskError=true;v.featureTaskOwner=null;v.spaceTasks=[];
+  const missing=v.timelinePlan();let got=missing.next();while(!got.done)got=missing.next();
+  expect(got.value[0].strips[1].text).toContain('could not be verified');
+  expect(got.value[0].strips[0].links).toEqual([]);
+});

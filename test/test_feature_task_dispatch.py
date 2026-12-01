@@ -66,6 +66,13 @@ class FeatureTasks(unittest.TestCase):
         self.terms['t-space'] = {'address':'t-space','state':'live','foreground':{'name':'claude','pid':45},'labels':{'herdr.role':'coordinator','herdr.coordinator.space':'s1'}}
         self.terms['t-sibling'] = {'address':'t-sibling','state':'live','foreground':{'name':'claude','pid':46},'labels':{'herdr.role':'feature','herdr.feature':'sibling','herdr.coordinator.space':'s1'}}
         self.terms.pop('t-worker',None)
+        accepted_hc=base.hc_json
+        def hc(*args):
+            if args[0]=="ls" and "--label" in args:
+                key,val=args[args.index("--label")+1].split("=",1)
+                return {"terminals":[copy.deepcopy(k) for k in self.terms.values() if k.get("labels",{}).get(key)==val]}
+            return accepted_hc(*args)
+        self.patch(base,"hc_json",hc)
         for mod, attr, value in [
             (store,'STORE',str(self.tasks)), (base,'STORE',str(self.tasks)), (settings,'SETTINGS',str(self.config)),
             (AS,'SETTINGS',str(self.config)), (AS,'STATE',str(self.tasks/'.settings.json')),
@@ -225,6 +232,28 @@ class FeatureTasks(unittest.TestCase):
         self.assertFalse(json.loads(Path(news.NEWS).read_text())['outbox'])
         print('Missing owner holds news/settings; exact recovered parent receives each once through conditional core transport.')
 
+    def test_provider_retry_is_held_until_exact_owner_and_worker_return(self):
+        self.owner_add("Retry",here=True)
+        self.run_cmd(commands.cmd_start,id="1")
+        worker=self.starts[-1]["address"]
+        twin=copy.deepcopy(self.terms[worker]);twin["address"]="t-other"
+        twin["labels"]["herdr.feature"]="sibling"
+        self.terms["t-other"]=twin
+        self.terms["peer/"+worker]=dict(copy.deepcopy(self.terms[worker]),address="peer/"+worker)
+        self.crash()
+        called=[]
+        with mock.patch.object(tick,"RETRIES",str(self.tasks/".retries.json")), \
+             mock.patch.object(tick,"retry_one",side_effect=lambda row,k,log,report:called.append(k["address"])), \
+             mock.patch.object(tick,"refresh_sessions",return_value=None),mock.patch.object(tick,"held_ask",return_value=False):
+            tick.retry_pass({})
+            self.assertEqual([a for a in called if a!="t-space"],[])
+            called.clear()
+            self.reopen()
+            tick.retry_pass({})
+        # Ordinary space Assistant retry is unchanged; only this native
+        # Feature task's recorded worker may be considered.
+        self.assertEqual([a for a in called if a!="t-space"],[worker])
+
     def test_owner_fenced_task_list_and_action_refuse_twins(self):
         a=self.owner_add("One",here=True)
         self.add("Unrelated",space="s1",here=True)
@@ -254,6 +283,20 @@ class FeatureTasks(unittest.TestCase):
         self.run_cmd(commands.cmd_start,**args)
         self.assertEqual(self.starts[-1]["parent"],"t1")
         print("Owner-fenced list/action requires core, canonical folder, task key and original session; independent twin stores untouched.")
+
+    def test_scoped_cli_flags_are_consumed_on_owner_not_remote_install(self):
+        from herdr_task import cli
+        import sys
+        row=self.owner_add("CLI",here=True)
+        argv=["herdr-task","show",row["ref"],"--folder",self.folder,"--json","--feature-owner",json.dumps(self.binding),"--task-key",row["key"]]
+        out=io.StringIO()
+        with mock.patch.object(sys,"argv",argv),contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(),0)
+        self.assertEqual(json.loads(out.getvalue())[FT.BINDING],self.binding)
+        out=io.StringIO()
+        with mock.patch.object(sys,"argv",[argv[0],"--on","peer",*argv[1:]]),mock.patch.object(cli,"remote",side_effect=AssertionError("no install or remote helper call")),contextlib.redirect_stdout(out):
+            self.assertEqual(cli.main(),1)
+        self.assertIn("verified owner",json.loads(out.getvalue())["error"])
 
     def test_unrelated_destination_owned_settings_are_not_replaced(self):
         # Destination-owned settings (no pushed_from). The Feature's Codex

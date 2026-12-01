@@ -2045,13 +2045,19 @@ export default class Chat extends View {
 
   // ---- a chat with no agent yet (Coordinator tab) --------------------------------------------
 
+  // A linked Feature (or a stage-2 owner row) must never consult the
+  // legacy ID-only local slot, even if a restored Chat has the same bare ID.
+  gatedFeature() {
+    return this.role==='feature'&&Boolean(this.machine||this.addr?.includes('/')||this.origin?.includes('/')||
+      props()?.space?.includes('/')||this.lastPane?.includes('/')||this.featureRecord?.creation||this.t?.labels?.['herdr.feature.start']);
+  }
   // This slot's live agent, if one was started.
   currentFeature() {
-    if(this.machine||this.addr?.includes('/')||props()?.space?.includes('/'))return null;
+    if(this.gatedFeature())return null;
     return (shared('workspace.features')??[]).find(r=>r.id===this.feature&&!r.misplaced&&!r.space?.includes('/')) ?? this.featureRecord ?? {id:this.feature,space:this.slotRec()?.space??props()?.space};
   }
   rebindFeature(resume,cx) {
-    if(this.slotRec()?.pane!==resume.pane)return;
+    if(this.gatedFeature()||this.slotRec()?.pane!==resume.pane||this.slotRec()?.space!==resume.record.space)return;
     this.featureRecord=resume.record;
     this.resumeMissing=false;
     this.endedAssistant=false;
@@ -2062,7 +2068,7 @@ export default class Chat extends View {
   }
   slotAgent() {
     if(this.role==='feature'){
-      if(this.machine||this.addr?.includes('/')||props()?.space?.includes('/'))return null;
+      if(this.gatedFeature())return null;
       const owners=terminals().filter(k=>runningFeatureAssistant(k,this.currentFeature()));
       return owners.length===1?owners[0].address:null;
     }
@@ -2100,9 +2106,11 @@ export default class Chat extends View {
   // This chat's pane and tab, from mods/coordinator's record (shared "coordinator.slots"); else
   // the only chat pane in its tab without an agent.
   slotRec() {
+    if(this.gatedFeature())return null;
     return shared("coordinator.slots")?.[this.slot] ?? null;
   }
   slotPane() {
+    if(this.gatedFeature())return null;
     const rec = this.slotRec();
     if (rec?.pane && panes().some((p) => p.pane === rec.pane&&p.mod==='chat')) return rec.pane;
     const taken = new Set(terminals().filter((k) => k.state === "live").map(chatPane).filter(Boolean));
@@ -2114,6 +2122,12 @@ export default class Chat extends View {
   // The first message starts the agent (its template), parked behind this chat, with the
   // message as its task; then the chat follows it as usual.
   startAgent(msg, cx, thenTerminal = false) {
+    if(this.gatedFeature()){
+      if(msg&&!this.box.value().trim()){
+        this.box.set_value(msg.text);this.files=msg.files;this.quote=msg.quote;this.saveSoon(cx);
+      }
+      toast({title:REMOTE_FEATURES_GATED,level:'info'});cx.notify();return;
+    }
     if (this.phase === 'starting') return;
     if (this.slotAgent()) {
       this.adoptSlot(cx);
@@ -5931,7 +5945,7 @@ export default class Chat extends View {
   draw(cx) {
     if (this.host) return this.host.render(cx);
     const resume=shared('workspace.feature.resume');
-    if(this.role==='feature'&&!this.companion&&!this.thread&&resume?.record?.id&&resume.address&&resume.record.id===this.feature&&resume.nonce!==this.featureResumeNonce&&Date.now()-resume.at<15000){
+    if(this.role==='feature'&&!this.gatedFeature()&&!this.companion&&!this.thread&&resume?.record?.id&&resume.address&&resume.record.id===this.feature&&resume.nonce!==this.featureResumeNonce&&Date.now()-resume.at<15000){
       this.featureResumeNonce=resume.nonce;
       cx.timer.after(0,cx=>this.rebindFeature(resume,cx));
     }

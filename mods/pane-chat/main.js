@@ -157,7 +157,8 @@ export default class Pane extends View {
     if (this.busy) return;
     this.busy = true;
     const terminal = p.terminal;
-    if(remoteMachine(terminal)&&terminals().some(k=>k.address===terminal&&k.labels?.['herdr.role']==='feature')){
+    if(terminals().some(k=>k.address===terminal&&k.labels?.['herdr.role']==='feature'&&
+        (remoteMachine(terminal)||k.labels?.['herdr.feature.start']))){
       this.busy=false;toast({title:'Linked Feature Assistants are not enabled yet.',level:'info'});return;
     }
     const feature = featureOf(p.pane);
@@ -192,7 +193,8 @@ export default class Pane extends View {
   // so the terminal is back in the same spot.
   toTerminal(chat, cx) {
     const terminal = agentOf(chat);
-    if(remoteMachine(terminal)&&terminals().some(k=>k.address===terminal&&k.labels?.['herdr.role']==='feature')){
+    if(terminals().some(k=>k.address===terminal&&k.labels?.['herdr.role']==='feature'&&
+        (remoteMachine(terminal)||k.labels?.['herdr.feature.start']))){
       toast({title:'Linked Feature Assistants are not enabled yet.',level:'info'});return;
     }
     const live = Boolean(terminal);

@@ -262,3 +262,18 @@ test('Feature inherits the Assistant account until explicitly primary; selected 
  s.set('role.feature',null,alpha.id,alpha);
  expect(s.role(alpha.id,'feature').profile).toBe('alpha-account');
 });
+
+test('deferred linked role push refuses a replacement core before touching its settings',async()=>{
+ const {ROLE_PUSH,PUSH}=await import('./settings.ts');
+ const root=mkdtempSync(join(tmpdir(),'role-push-')), target=join(root,'settings.json'), fake=join(root,'hc');
+ writeFileSync(fake,'#!/bin/sh\nprintf \'%s\\n\' \'{"core":{"id":"new-core"}}\'\n',{mode:0o755});
+ const before='{"pushed_from":"herdr-app","everywhere":{}}', after='{"pushed_from":"herdr-app","everywhere":{"feature":{"agent":"codex"}}}';
+ writeFileSync(target,before);
+ // Real checked push body, with the existing path resolver supplied its
+ // scratch destination and a fake owner-core command, never a live core.
+ const guard=ROLE_PUSH.slice(0,ROLE_PUSH.length-PUSH.length).replace('hc server status --json',`"${fake}" server status --json`);
+ const script=guard+PUSH.slice(PUSH.indexOf('f="$SHEP_SETTINGS";'));
+ const run=(owner:string)=>Bun.spawnSync(['sh','-c',script,'role-push',after,owner],{env:{...process.env,SHEP_SETTINGS:target}});
+ expect(run('old-core').exitCode).not.toBe(0);expect(readFileSync(target,'utf8')).toBe(before);
+ expect(run('new-core').exitCode).toBe(0);expect(readFileSync(target,'utf8').trim()).toBe(after);
+});

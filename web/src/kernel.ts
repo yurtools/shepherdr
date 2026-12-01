@@ -599,17 +599,24 @@ const subscribeDrafts = (l: () => void) => {
   }
 }
 
-export const getDraft = (key: string): string | undefined => drafts[key]
+export const getDraft = (key: string): string | undefined => {
+  if(Object.hasOwn(drafts,key))return drafts[key]
+  // The linked Feature's route survives a browser/connection reload. Its
+  // draft stays in this browser tab, never in another owner's chat or server.
+  try { if(parseFeatureRoute(key))return sessionStorage.getItem(`shepherdr.feature-draft:${key}`)??undefined } catch {}
+  return undefined
+}
 
 export function setDraft(key: string, text: string) {
-  if (drafts[key] === text) return
+  if (getDraft(key) === text) return
   drafts = { ...drafts, [key]: text }
+  try { if(parseFeatureRoute(key)){const store=`shepherdr.feature-draft:${key}`;if(text)sessionStorage.setItem(store,text);else sessionStorage.removeItem(store)} } catch {}
   draftListeners.forEach((l) => l())
 }
 
 /** a half-typed text that survives a reload (the screen reloads itself on a new build); undefined until first set */
 export function useDraftOf(key: string): string | undefined {
-  return useSyncExternalStore(subscribeDrafts, () => drafts[key])
+  return useSyncExternalStore(subscribeDrafts, () => getDraft(key))
 }
 
 /** a half-typed text that survives a reload, and its setter */

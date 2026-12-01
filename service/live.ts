@@ -86,7 +86,7 @@ export class Live {
       let current: Parameters<Watcher>[0] | undefined;
       let generation=0;
       const watcher: Watcher = (reader, t, force) => {
-        const worker=k.endsWith('/worker')&&compat.taskOf(k.slice(0,-7))?.featureOwner;
+        const worker=k.endsWith('/worker')&&compat.taskOf?.(k.slice(0,-7))?.featureOwner;
         if(worker){
           const mine=++generation;
           if(!compat.features){ws.send(JSON.stringify({type:'chat',chat:{key:k,cli:'',messages:[],remote:true,notice:'remote-unready',note:'The bound Feature worker route is unavailable.',working:false}}));return;}

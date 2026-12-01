@@ -135,7 +135,7 @@ export class Chats {
       if (await f.reader.pull()) changed = true;
       if (await f.reader.lookJobs()) changed = true;
       // its CLI says it does something else now (a status change, no new line in its log): told too
-      const said = reportMsg(t);
+      const said = JSON.stringify([t?.state, t?.status?.state ?? t?.status, reportMsg(t)]);
       if (said !== f.said) { f.said = said; changed = true; }
       const kids = subagentsOf([...this.hub.terminals.values()], addr).map((k: any) => `${k.address}:${k.status}:${k.ended ?? ""}`).join(" ");
       if (kids !== (f.kids ?? "")) { f.kids = kids; changed = true; }

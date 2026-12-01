@@ -59,26 +59,32 @@ function useTick(on = true) {
 
 /* ---------- asking the server ---------- */
 
-type Got = { data?: ActivityAnswer; loading: boolean }
+type Got = { data?: ActivityAnswer; loading: boolean; request?: number; answered?: number }
+let requested = 0
 const got = new Map<string, Got>()
 const listeners = new Set<() => void>()
 
 async function ask(chat: string, what: 'turn' | 'output' | 'job', id: string) {
   const k = `${chat}|${what}|${id}`
-  got.set(k, { ...(got.get(k) ?? {}), loading: true })
+  const pending = { ...(got.get(k) ?? {}), loading: true, request: ++requested }
+  got.set(k, pending)
   listeners.forEach((l) => l())
+  let answer: ActivityAnswer
   try {
     const r = await fetch(`api/activity?${new URLSearchParams({ chat, what, id })}`)
     const b = (await r.json().catch(() => ({}))) as ActivityAnswer
-    got.set(k, { data: r.ok ? b : { error: ('error' in b && b.error) || `It said ${r.status}.` }, loading: false })
+    answer = r.ok ? b : { error: ('error' in b && b.error) || `It said ${r.status}.` }
   } catch {
-    got.set(k, { ...(got.get(k) ?? {}), data: { error: "Can't reach Shepherdr right now." }, loading: false })
+    answer = { error: "Can't reach Shepherdr right now." }
   }
+  const latest = got.get(k)
+  if ((latest?.answered ?? 0) > pending.request) return // don't overwrite a newer result
+  got.set(k, { ...latest, data: answer, answered: pending.request, loading: latest?.request !== pending.request })
   listeners.forEach((l) => l())
 }
 
 /** what the server says of a turn, a step's output or a job: asked when shown, and again every `every` ms */
-function useActivity(chat: string, what: 'turn' | 'output' | 'job', id: string, every = 0): Got {
+function useActivity(chat: string, what: 'turn' | 'output' | 'job', id: string, every = 0, revision = ''): Got {
   const k = `${chat}|${what}|${id}`
   const v = useSyncExternalStore(
     (l) => {
@@ -92,7 +98,7 @@ function useActivity(chat: string, what: 'turn' | 'output' | 'job', id: string, 
     if (!every) return
     const t = setInterval(() => void ask(chat, what, id), every)
     return () => clearInterval(t)
-  }, [k, every])
+  }, [k, every, revision])
   return v ?? { loading: true }
 }
 
@@ -336,9 +342,13 @@ export function TurnLine({ a, chat }: { a: TurnActivity; chat: string }) {
 
 /** an open tools row: each call's line, and under it what it printed (asked of the server as the row opens) */
 function ToolSteps({ a, chat }: { a: TurnActivity; chat: string }) {
-  const g = useActivity(chat, 'turn', a.id)
+  // New calls/results are published in the turn's ordinary chat update. Keep
+  // expanded rows open, show new steps at once and ask for their output only
+  // when the revision really changes (no extra polling).
+  const g = useActivity(chat, 'turn', a.id, 0, JSON.stringify(a.rows))
   const d = g.data
-  const steps: { id: string; line: string; out?: string }[] = d && 'steps' in d ? d.steps.map((s) => ({ id: s.id, line: s.title, out: s.out })) : a.rows.map((r) => ({ id: r.key, line: r.text }))
+  const outputs = new Map(d && 'steps' in d ? d.steps.map(s => [s.id, s.out]) : [])
+  const steps: { id: string; line: string; out?: string }[] = a.rows.map(r => ({ id: r.key, line: r.text, out: outputs.get(r.key) }))
   return (
     <div className="flex flex-col gap-[3px] pt-1 pb-0.5 pl-[24px] text-[0.75rem] text-fg2 phone:text-[0.8125rem]">
       {d && 'error' in d ? <p className="text-fg3">{d.error}</p> : null}

@@ -98,26 +98,116 @@ This is eager materialization, not native pixels, focus or deferred-list
 interaction. Actual branch pixels and frame timing require a later authorized
 installation; the live window was not modified.
 
-## Phase 2 — web parity follow-up
+## Phase 2 — web parity (SHEP-85)
 
-- `service/compat.ts:newsKey` hashes a global task list, including each status
-  and event time, but not title/summary; `service/main.ts` calls
-  `chats.refreshAll()` across all followed conversations when it differs.
-  Scope this to each chat's effective news, link and request inputs (including
-  the Feature and exact folder); include genuine title/summary changes and
-  distinguish worker progress from visible events. Add scoped replay tests.
-- `service/live.ts` already suppresses byte-identical serialized chat events;
-  retain that guard. It still prepares a full `compat.chat` for each watcher
-  before comparing. Measure wasted preparation separately from socket traffic.
-- `web/src/kernel.ts` replaces a whole Chat on each received `chat` event;
-  `web/plugins/chat/client.tsx:Messages` is memoized on the whole Chat and
-  outbox, then sorts, joins and groups all messages. Preserve equal message
-  records by ID, isolate activity/footer props and per-chat outbox selection,
-  and compare effective row presentation rather than disabling refreshes.
-- Verify stable keyed bubbles/quiet rows and Markdown selections, real stream
-  edits and card actions, `StickToBottom`'s resize observer, unread counter,
-  and anchor behavior at phone and desktop widths with a pushed fixture.
-  A resize or an inserted/removed news line can legitimately change geometry;
-  do not equate a WebSocket event with a visible blink.
+Accepted base: `4357f058` (SHEP-84). Native source is unchanged by this phase.
+The native timeline tests and the inert native materialization check are still
+applicable. No app was installed, no second window was started, and no live
+conversation or approval was read or sent for proof.
 
-No web behavior, policy, command execution or synchronization was changed here.
+### Root causes and targeted changes
+
+- A global task-news fingerprint caused every followed conversation to prepare
+  a new chat when an unrelated space changed state. It omitted genuine title
+  and Ready-summary edits. `Live.setSnapshot` now refreshes a watcher only when
+  its projected news, routes, link titles or copied worker request inputs
+  differ. The projection and actual news rendering share the space/Feature
+  scope. Ordinary progress reports, usage and ETA are not news. Worker address
+  bindings are deliberately conservative across spaces because old agent-to-agent
+  messages can use those addresses to resolve sender names. New watches and
+  changed terminal mappings still get a fresh full chat, and actual ask/screen
+  notifications still use their existing refresh path.
+- The existing exact-wire comparison was defeated by fresh `Date.now()` values
+  for model telemetry and undated live cards/jobs on every projection. Model
+  observations now use the supplied session/terminal time; undated cards use a
+  stable first-observed time (not a new fabricated event on each refresh).
+  Attention and secret observations likewise keep their time until the request
+  disappears. Terminal status changes now count even if the report text does
+  not change.
+- The browser previously replaced the entire Chat on receipt, sorting and
+  grouping its history again and rendering every bubble. `retainChat` retains
+  equal decoded records by unique ID within the same history and compares every
+  field, including request hashes and changed tool results. Equal snapshots are
+  also retained. The list's memo boundary now depends on its actual timeline
+  inputs and its own outbox; footer-only changes no longer prepare its history.
+  Bubbles and quiet lines retain their rendering when their inputs are unchanged.
+  Cards and artifact supersession still have access to their relevant Chat
+  context; the artifact view no longer subscribes on non-artifact messages.
+- Opening a tools row fetched its steps once. A later ordinary command or
+  result in that same row updated the summary but left the expanded view stale.
+  The service now advertises result availability, and an already open row
+  shows changed steps immediately and fetches their output on revision changes.
+  An older response cannot overwrite a newer answer. No polling interval was
+  increased and no command execution or approval rules were changed.
+
+### Reproduce and interpret
+
+`bun test service/chat-stability.test.ts service/news-key.test.ts
+web/src/chat-state.test.ts service/news-timestamps.test.ts` exercises the real
+Compat/Live projection and client reconciliation. The same three service
+regressions fail on the accepted base and pass here; five replay iterations
+with unrelated status changes cause 12 full chat preparations before and zero after.
+The actual Ready summary update prepares only the owning Assistant; a Feature
+Ready transition prepares its Assistant and that Feature, not the worker.
+
+The loopback `test/fixtures/chat-stability-web.ts` uses the real service adapter
+and Live transport with synthetic readers, terminals and inert action routes.
+Serve a real Vite build on a fresh loopback port; open `/?place=fixture` with
+`herdr-browser`, obtain its CDP URL, and run:
+
+```sh
+bun test/fixtures/chat-stability-browser.ts "$CDP" "$URL" "$SHOTS" assert
+# On a fresh fixture (different port), exercise real changes:
+bun test/fixtures/chat-stability-interactions.ts "$CDP" "$URL" "$SHOTS" assert
+```
+
+For a count-only instrumented build, archive each tested commit into a scratch
+folder (copy the new fixture into the base archive), link its `node_modules`,
+and insert `;((globalThis as any).__chatMetrics ??= {plans:0,bubbles:0}).plans++`
+just before `const shown: Item[] =` and the same expression with `.bubbles++`
+before `const you = msg.who === 'you'` in `web/plugins/chat/client.tsx`. Build
+there; do not ship the counters. Use `observe` for the before replay. Each
+role and width receives three report changes, three other-space status changes
+and three forced duplicate publications. Metrics count full Compat projections
+(including the intentionally forced duplicates), list plan executions and
+Bubble function calls, not paint events. DOM observations independently count
+removed/added message elements, replaced Markdown descendants, retained nodes,
+selection, scroll offset and populated animation-frame samples. Real sidebar
+progress remains visible.
+
+| Role / width | Full chat projections | List plans | Bubble calls |
+| --- | ---: | ---: | ---: |
+| Assistant, desktop | 6 → 3 | 6 → 0 | 366 → 0 |
+| Assistant, phone | 5 → 3 | 5 → 0 | 305 → 0 |
+| Feature, desktop | 5 → 3 | 5 → 0 | 305 → 0 |
+| Feature, phone | 5 → 3 | 5 → 0 | 305 → 0 |
+| Worker, desktop | 5 → 3 | 7 → 0 | 422 → 0 |
+| Worker, phone | 5 → 3 | 5 → 0 | 300 → 0 |
+
+Totals: 31 → 18 projections (the remaining 18 were expressly requested by
+fixture controls), 33 → 0 list plans and 2,003 → 0 bubble calls. The desktop
+worker can have another chat mounted beside it, so client counters count both.
+Across all six cases, both builds removed/added zero message elements, retained
+the selected text and scroll offset, and had no empty chat frame (448 baseline
+and 455 branch animation-frame samples in the final replay). A frame sample
+checks that the scroller contains message elements, not GPU paint timing.
+
+Browser tests exercise Assistant, Feature Assistant and worker, desktop at
+1280×800 and phone at 390×844. On meaningful updates the Ready summary and
+Review control change, open tool output grows, the working line changes, stream
+text grows, new replies follow a pinned viewport or increment Latest while
+away, a focused unsent draft and its selection survive, and reconnect keeps the
+conversation. Permission request replacement and secret cards are synthetic,
+not real decisions. The existing `chat-permission-browser.ts` fixture also
+passed duplicate press, copied view, resize, delayed result, reconnect,
+cancel, failure, expiry, replacement and closure (six inert information
+requests; zero decisions). The baseline already retained DOM nodes and selection for
+the tested no-op sequence; the fix eliminates unnecessary preparation and
+renders, rather than claiming every original update visibly blinked.
+
+Remaining boundaries: the service can still prepare a chat when an actual log
+notification occurs; this is necessary for mutable streamed records and must
+not be skipped by reference identity. Ordinary output changes may legitimately
+change a row's height. Actual native hardware repaint/scroll behavior, the
+physical phone keyboard, fleet/machine synchronization, unrelated asynchronous
+command execution, and broad virtual-list redesign are outside this phase.

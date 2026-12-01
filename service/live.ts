@@ -9,7 +9,7 @@ import type { Chats, Watcher } from "./chats.ts";
 import type { Compat } from "./compat.ts";
 
 // A page's socket: the chats it follows (by 2.1's chat key), each with the terminal and the watcher it holds.
-type WS = ServerWebSocket<{ who: string; keys?: string[]; chats?: Map<string, { addr: string; watcher: Watcher }>; push?: string | null; visible?: boolean; seen?: number }>;
+type WS = ServerWebSocket<{ who: string; keys?: string[]; chats?: Map<string, { addr: string; watcher: Watcher; refresh?: () => void }>; push?: string | null; visible?: boolean; seen?: number }>;
 
 export class Live {
   private pages = new Set<WS>();
@@ -60,9 +60,14 @@ export class Live {
     // a chat key may map to another terminal now (a task's worker restarted in a new one, SHEP-90): follow it there
     for (const ws of this.pages) if (ws.data.keys) this.watch(ws, ws.data.keys);
     const text = JSON.stringify({ type: "snapshot", snapshot });
-    if (text === this.snap) return;
-    this.snap = text;
-    for (const ws of this.pages) if (ws.getBufferedAmount() < 1 << 20) ws.send(text);
+    if (text !== this.snap) {
+      this.snap = text;
+      for (const ws of this.pages) if (ws.getBufferedAmount() < 1 << 20) ws.send(text);
+    }
+    // Some task metadata is visible in chat even when its parent snapshot is
+    // byte-identical. Only the watchers whose actual dependencies changed
+    // prepare a new chat. A new watch still receives its current full chat.
+    for (const ws of this.pages) for (const w of ws.data.chats?.values() ?? []) w.refresh?.();
   }
 
   /** The chats a page has open now (2.1 sends their keys): followed until it closes them. */
@@ -76,12 +81,20 @@ export class Live {
     for (const [k, w] of ws.data.chats) if (want.get(k) !== w.addr) { chats.unwatch(w.addr, w.watcher); ws.data.chats.delete(k); }
     for (const [k, addr] of want) {
       if (ws.data.chats.has(k)) continue;
-      let sent = "";
+      let sent = "", inputs: string | undefined;
+      let current: Parameters<Watcher>[0] | undefined;
       const watcher: Watcher = (reader, t) => {
+        current = reader;
+        inputs = compat.taskChatKey?.(k, reader, t);
         const text = JSON.stringify({ type: "chat", chat: compat.chat(k, reader, t) });
         if (text !== sent && ws.readyState === 1) { sent = text; ws.send(text); }
       };
-      ws.data.chats.set(k, { addr, watcher });
+      const refresh = () => {
+        if (!current || !compat.taskChatKey) return;
+        const t = this.hub.terminals.get(addr);
+        if (inputs !== compat.taskChatKey(k, current, t)) watcher(current, t);
+      };
+      ws.data.chats.set(k, { addr, watcher, refresh });
       chats.watch(addr, watcher);
     }
   }

@@ -698,6 +698,8 @@ export interface StepRow {
   removed?: number
   /** how many of its steps failed */
   failed?: number
+  /** the ordinary tool result is available in the log (fetch only when expanded) */
+  result?: true
   /** its steps (Step.id), in order */
   steps: string[]
 }

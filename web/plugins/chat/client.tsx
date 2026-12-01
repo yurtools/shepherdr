@@ -1,3 +1,4 @@
+import { sameRefs } from '@client/chat-state.ts'
 import { artifactChatMachine } from "@client/artifact-route.ts"
 // Chat: every agent, coordinator or reviewer, gets the same chat. Replies render markdown; question cards answer
 // a CLI's own menus; what you send shows at once and goes in at once, even mid-turn; only while the CLI shows a menu
@@ -6,7 +7,7 @@ import clsx from 'clsx'
 import * as SL from '@core/slash.js'
 const { typing: slashTyping, match: slashMatch } = SL as any
 import { openAccept } from '@client/screens/Accept.tsx'
-import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, useRef, useState, type ChangeEvent, type ComponentType, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from 'react'
+import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ComponentType, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from 'react'
 import { act, chatName, definePlugin, getDraft, getState, goChat, has, holdReload, openArtifact, openItem, openNeeds, openTask, registry, setDraft, setOutbox, setUI, taskOf, useDraft, useSnap, useStore, useUI, type UI } from '@client/kernel.ts'
 import { anchorOf, keyOf, partsOf, placesOf, priorOf, reasonOf, SEND_TIMEOUT, type Outgoing } from '@client/outbox.ts'
 import { dropFiles, keepFile, keptFile, postFile, retrying, sweepFiles } from '@client/uploads.ts'
@@ -60,7 +61,7 @@ export function From({ children }: { children: ReactNode }) {
 /** out: what you just sent, not back from the agent's log yet (last: its last bubble, which says when it failed);
  *  pics: the images sent with it, under its words as the window shows them; writing: the agent's newest reply while it
  *  works, which waits for its band */
-function Bubble({ msg, chat, from, out, last, pics, images, writing }: { msg: Message; chat: Chat; from: string; out?: Outgoing; last?: boolean; pics?: Message[]; images?: number; writing?: boolean }) {
+const Bubble = memo(function Bubble({ msg, chat, from, out, last, pics, images, writing }: { msg: Message; chat: Chat; from: string; out?: Outgoing; last?: boolean; pics?: Message[]; images?: number; writing?: boolean }) {
   const you = msg.who === 'you'
   // an artifact's card on its own is held, reacted to and replied to as a whole, like a bubble
   const art = isArtifact(msg)
@@ -239,7 +240,13 @@ function Bubble({ msg, chat, from, out, last, pics, images, writing }: { msg: Me
       </div>
     </>
   )
-}
+}, (a, b) => {
+  if (a.msg !== b.msg || a.from !== b.from || a.out !== b.out || a.last !== b.last || a.images !== b.images || a.writing !== b.writing ||
+      a.chat.key !== b.chat.key || a.chat.cli !== b.chat.cli || a.chat.historyKey !== b.chat.historyKey || !sameRefs(a.pics ?? [], b.pics ?? [])) return false
+  // These parts can consult the conversation (artifact supersession, a waiting
+  // message's blocking question, card actions). Do not memoize away context.
+  return !(a.msg.card || a.msg.question || a.msg.secret || a.msg.artifact || a.msg.waitsFor === 'menu') || a.chat === b.chat
+})
 
 /** held until the agent is free (Ctrl+Enter, a long press on Send): not in the conversation yet */
 const isHeld = (m: Message) => !!m.waiting && m.waitsFor === 'turn' && !!m.cid
@@ -1220,61 +1227,77 @@ function PrOnCard({ pr, className }: { pr: { number: number; url: string }; clas
   )
 }
 
-/** drawn again only when its chat, what you sent or the New line changes: never as you type */
+/** Each quiet line retains its own renderer when another line changes. */
+const QuietLine = memo(function QuietLine({ msg: m, chat }: { msg: Message; chat: string }) {
+  return <div data-msg={m.id} data-chat={chat} className="w-full">
+    {m.activity ? <TurnLine a={m.activity} chat={chat} /> : m.brief ? <BriefRow msg={m} /> : m.news ? <NewsRow msg={m} /> : m.ended ? <EndedRow msg={m} /> : m.pilot ? <PilotRow msg={m} /> : <PublishingRow />}
+  </div>
+})
+
+/** Footer reports and background jobs are not history. Keep their subscribers
+ *  outside the list's memo boundary; the tail receives the full current Chat. */
 const Messages = memo(function Messages({ chat, from }: { chat: Chat; from: string }) {
-  const outbox = useStore((s) => s.outbox)
-  type Item = { at: number; msg: Message; out?: Outgoing; last?: boolean } | { at: number; album: Message[]; out?: Outgoing; last?: boolean }
-  // held messages aren't in the conversation yet: they are rows over the box (Held), as the window's
-  const shown: Item[] = chat.messages.filter((m) => !isHeld(m)).map((msg) => ({ at: msg.at ?? 0, msg }))
-  shown.sort((a, b) => a.at - b.at)
-  // what you just sent, in one list with the rest: right after what was last when you sent it, so newer messages come
-  // under it and the chat keeps the order things were sent in (SHEP-93: one stuck at the bottom under everything
-  // newer). When it comes back it keeps its place in the list, so nothing is drawn again (a picture doesn't load twice)
-  const mine = outbox.filter((o) => o.chat === chat.key && !heldOut(o))
-  const places = placesOf(shown.map((it) => ('msg' in it ? { id: it.msg.id, cid: it.msg.cid } : { id: '' })), mine)
-  const extra = new Map<number, Item[]>()
-  for (const out of mine) {
-    const parts = partsOf(out, chat)
-    const at = places.get(out.cid)!
-    const list = extra.get(at) ?? extra.set(at, []).get(at)!
-    parts.forEach((msg, i) => list.push({ at: out.at, msg, out, last: i === parts.length - 1 }))
-  }
-  const items: Item[] = []
-  for (let i = 0; i <= shown.length; i++) {
-    items.push(...(extra.get(i) ?? []))
-    if (i < shown.length) items.push(shown[i])
-  }
-  // as the window's rows: images sent with words go under them (an album of their own when they came alone); the
-  // quiet lines (tools, a brief or another agent's message, task news, a publish on its way) sit tight together, one
-  // block; every block is the same gap from the next
-  type Quiet = { at: number; quiet: Message[] }
-  const rows: (Item | Quiet)[] = []
-  const pics = new Map<Message, Message[]>()
-  const imgLines = new Map<Message, number>()
-  const isQuiet = (m: Message) => !!(m.activity || m.brief || m.news || m.publishing || m.ended || m.pilot)
-  for (const it of items) {
-    const last = rows.at(-1)
-    if ('msg' in it && isQuiet(it.msg)) {
-      if (last && 'quiet' in last) last.quiet.push(it.msg)
-      else rows.push({ at: it.at, quiet: [it.msg] })
-      continue
+  const cached = useRef<Outgoing[]>([])
+  const mine = useStore(s => {
+    const next = s.outbox.filter(o => o.chat === chat.key && !heldOut(o))
+    if (!sameRefs(cached.current, next)) cached.current = next
+    return cached.current
+  })
+  const plan = useMemo(() => {
+    type Item = { at: number; msg: Message; out?: Outgoing; last?: boolean } | { at: number; album: Message[]; out?: Outgoing; last?: boolean }
+    // held messages aren't in the conversation yet: they are rows over the box (Held), as the window's
+    const shown: Item[] = chat.messages.filter((m) => !isHeld(m)).map((msg) => ({ at: msg.at ?? 0, msg }))
+    shown.sort((a, b) => a.at - b.at)
+    // what you just sent, in one list with the rest: right after what was last when you sent it, so newer messages come
+    // under it and the chat keeps the order things were sent in (SHEP-93: one stuck at the bottom under everything
+    // newer). When it comes back it keeps its place in the list, so nothing is drawn again (a picture doesn't load twice)
+    const places = placesOf(shown.map((it) => ('msg' in it ? { id: it.msg.id, cid: it.msg.cid } : { id: '' })), mine)
+    const extra = new Map<number, Item[]>()
+    for (const out of mine) {
+      const parts = partsOf(out, chat)
+      const at = places.get(out.cid)!
+      const list = extra.get(at) ?? extra.set(at, []).get(at)!
+      parts.forEach((msg, i) => list.push({ at: out.at, msg, out, last: i === parts.length - 1 }))
     }
-    const words = last && 'msg' in last && last.msg.text && !last.msg.card ? last.msg : null
-    const together = (m: Message) => !!words && words.who === m.who && words.at === m.at && words.cid === m.cid
-    // what goes under the words takes over their row's end: one on its way says how it goes under the last of it
-    // (SHEP-93: words with pictures that didn't go showed no Retry)
-    const under = () => { if (it.last) (last as Extract<Item, { msg: Message }>).last = true }
-    if ('msg' in it && it.msg.images && together(it.msg)) { imgLines.set(words!, it.msg.images); under(); continue }
-    if (!('msg' in it) || !isPicture(it.msg)) { rows.push(it); continue }
-    const m = it.msg
-    if (together(m)) { pics.set(words!, [...(pics.get(words!) ?? []), m]); under(); continue }
-    const prev = last && 'album' in last ? last.album.at(-1)! : null
-    if (prev && prev.who === m.who && !m.newSession && !!prev.waiting === !!m.waiting && m.at === prev.at && prev.cid === m.cid) {
-      const album = last as Extract<Item, { album: Message[] }>
-      album.album.push(m)
-      album.last = it.last
-    } else rows.push({ at: it.at, album: [m], out: it.out, last: it.last })
-  }
+    const items: Item[] = []
+    for (let i = 0; i <= shown.length; i++) {
+      items.push(...(extra.get(i) ?? []))
+      if (i < shown.length) items.push(shown[i])
+    }
+    // as the window's rows: images sent with words go under them (an album of their own when they came alone); the
+    // quiet lines (tools, a brief or another agent's message, task news, a publish on its way) sit tight together, one
+    // block; every block is the same gap from the next
+    type Quiet = { at: number; quiet: Message[] }
+    const rows: (Item | Quiet)[] = []
+    const pics = new Map<Message, Message[]>()
+    const imgLines = new Map<Message, number>()
+    const isQuiet = (m: Message) => !!(m.activity || m.brief || m.news || m.publishing || m.ended || m.pilot)
+    for (const it of items) {
+      const last = rows.at(-1)
+      if ('msg' in it && isQuiet(it.msg)) {
+        if (last && 'quiet' in last) last.quiet.push(it.msg)
+        else rows.push({ at: it.at, quiet: [it.msg] })
+        continue
+      }
+      const words = last && 'msg' in last && last.msg.text && !last.msg.card ? last.msg : null
+      const together = (m: Message) => !!words && words.who === m.who && words.at === m.at && words.cid === m.cid
+      // what goes under the words takes over their row's end: one on its way says how it goes under the last of it
+      // (SHEP-93: words with pictures that didn't go showed no Retry)
+      const under = () => { if (it.last) (last as Extract<Item, { msg: Message }>).last = true }
+      if ('msg' in it && it.msg.images && together(it.msg)) { imgLines.set(words!, it.msg.images); under(); continue }
+      if (!('msg' in it) || !isPicture(it.msg)) { rows.push(it); continue }
+      const m = it.msg
+      if (together(m)) { pics.set(words!, [...(pics.get(words!) ?? []), m]); under(); continue }
+      const prev = last && 'album' in last ? last.album.at(-1)! : null
+      if (prev && prev.who === m.who && !m.newSession && !!prev.waiting === !!m.waiting && m.at === prev.at && prev.cid === m.cid) {
+        const album = last as Extract<Item, { album: Message[] }>
+        album.album.push(m)
+        album.last = it.last
+      } else rows.push({ at: it.at, album: [m], out: it.out, last: it.last })
+    }
+    return { rows, pics, imgLines }
+  }, [chat.messages, mine])
+  const { rows, pics, imgLines } = plan
   // the agent's newest reply while it works: it may still be writing it, so its band waits
   const tail = chat.messages.findLast((m) => !m.question && !m.secret)
   const writing = chat.working && tail?.who === 'agent' && tail.text && !tail.brief && !tail.news ? tail.id : null
@@ -1317,9 +1340,7 @@ const Messages = memo(function Messages({ chat, from }: { chat: Chat; from: stri
               {'quiet' in it ? (
                 <div data-quiet className="flex w-full flex-col">
                   {it.quiet.map((m) => (
-                    <div key={m.id} data-msg={m.id} data-chat={chat.key} className="w-full">
-                      {m.activity ? <TurnLine a={m.activity} chat={chat.key} /> : m.brief ? <BriefRow msg={m} /> : m.news ? <NewsRow msg={m} /> : m.ended ? <EndedRow msg={m} /> : m.pilot ? <PilotRow msg={m} /> : <PublishingRow />}
-                    </div>
+                    <QuietLine key={m.id} msg={m} chat={chat.key} />
                   ))}
                 </div>
               ) : 'album' in it ? (
@@ -1338,12 +1359,18 @@ const Messages = memo(function Messages({ chat, from }: { chat: Chat; from: stri
         )
       })}
       {chat.note ? <NoteRow text={chat.note} /> : null}
-      {registry.chatTail.map(({ View }, i) => (
-        <View key={i} chat={chat} from={from} />
-      ))}
+      <ChatTail chatKey={chat.key} from={from} />
     </div>
   )
-})
+}, (a, b) => a.from === b.from && a.chat.key === b.chat.key && a.chat.historyKey === b.chat.historyKey &&
+  a.chat.messages === b.chat.messages && a.chat.cli === b.chat.cli && a.chat.working === b.chat.working &&
+  a.chat.top === b.chat.top && a.chat.earlier === b.chat.earlier && a.chat.historyLimited === b.chat.historyLimited && a.chat.note === b.chat.note)
+
+function ChatTail({ chatKey, from }: { chatKey: string; from: string }) {
+  const chat = useChat(chatKey)
+  return chat ? registry.chatTail.map(({ View }, i) => <View key={i} chat={chat} from={from} />) : null
+}
+
 
 
 /* ---------- question cards: forms, a CLI's own questions, plans ---------- */

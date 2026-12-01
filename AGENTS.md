@@ -162,6 +162,8 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   or a policy helper; it does not exercise actual pointer events.
 - For the permission browser fixture, poll its loopback `/fixture/state` JSON and confirm the WebSocket
   connection count on reconnect; an async `waitForFunction` predicate alone did not reliably establish the transition.
+- For isolated Chat Refresh proof, `test/fixtures/chat-refresh-web.ts` serves built `web/dist` through real
+  Chats, Live, Compat, FIND and LOG against a synthetic Claude registry; only the read-only refresh action is accepted.
 - For native task timeline proof, copy `mods/chat` into scratch, rename `main.js` to `chat.js`, copy
   `test/fixtures/chat-task-timeline-native.js` as `main.js` and run `herdr-app check --print-spec`; it
   materializes synthetic history/news, not pixels or live events.

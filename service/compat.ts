@@ -811,7 +811,7 @@ export class Compat {
       const row = rowFor(kind, c), label = menuFor(kind, {}).models.find((m: any) => m.id === row)?.name ?? modelName(c.model);
       // the window's model button (mods/chat pickParts): model, level, Fast
       const account=featureChat(key)?this.features?.entry(key)?.row.settings?.profile:null;
-      const words = [c.label ?? modelName(c.model), levelName(c.effort), c.fast ? "Fast" : null, ...(featureChat(key)?[account||'Primary account']:[])].filter(Boolean).join(" · ") || NAMES[kind] || "Agent";
+      const words = [c.label ?? modelName(c.model) ?? (featureChat(key)?NAMES[kind]:null), levelName(c.effort), c.fast ? "Fast" : null, ...(featureChat(key)?[account||'Primary account']:[])].filter(Boolean).join(" · ") || NAMES[kind] || "Agent";
       agent = { kind, words, ...(c.model ? { model: c.model, modelLabel: label } : {}), ...(c.effort ? { effort: c.effort } : {}), ...(c.model ? { runtime: { model: c.model, modelLabel: label, ...(c.effort ? { effort: c.effort } : {}), speed: c.fast ? "fast" : "normal", source: "session", at: meta.at ?? t?.created_ms ?? 0 } } : {}) };
     } catch {}
     // the first row: the log's very start, or earlier pages to load as it scrolls up

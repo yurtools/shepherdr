@@ -79,6 +79,9 @@ function ModelMenu({ start, levelKey,owner,up, onClose, save }: { start: AgentPi
   const [sel, setSel] = useState<AgentPick>(start??{agent:''})
   const [perms, setPerms] = useState(false)
   const [error, setError] = useState('')
+  const [saving,setSaving]=useState(false)
+  const alive=useRef(true), pending=useRef(false)
+  useEffect(()=>{alive.current=true;return()=>{alive.current=false}},[])
   const [picks, setPicks] = useState<{ pinned: string[]; recent: string[] } | undefined>()
   const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
   useEffect(()=>{let current=true;void act({type:'role-info',level:levelKey,owner} as never).then((m:any)=>{
@@ -86,14 +89,14 @@ function ModelMenu({ start, levelKey,owner,up, onClose, save }: { start: AgentPi
     setData(m);setPicks(m.picks);if(!start&&m.defaults)setSel(m.defaults)
   },e=>{if(current)setError(e.message)});return()=>{current=false}},[levelKey,owner])
   const change = (next: AgentPick) => {
-    if(data?.readOnly)return
-    setSel(next)
-    setError('')
-    void save(next).then((r: any) => r?.ok === false && setError(r.error ?? 'It did not save.'), (e: Error) => setError(e.message))
+    if(data?.readOnly||pending.current)return
+    pending.current=true;setSaving(true);setError('')
+    void save(next).then((r:any)=>{if(!alive.current)return;if(r?.ok===false)setError(r.error??'It did not save.');else setSel(next)},(e:Error)=>{if(alive.current)setError(e.message)}).finally(()=>{pending.current=false;if(alive.current)setSaving(false)})
   }
   const profile=data?.profiles.find(p=>p.id===sel.profile)
   const menus=profile?{...data!.menus,codex:profile.menu}:data?.menus
   const unavailable=!!sel.profile&&!profile
+  const missingCli=!!sel.agent&&!!data&&!data.menus[sel.agent]
   const menu = menus?.[sel.agent]
   const model = menu?.models.find((m) => m.id === sel.model)
   const level = sel.effort ?? model?.defaultEffort ?? null
@@ -106,9 +109,10 @@ function ModelMenu({ start, levelKey,owner,up, onClose, save }: { start: AgentPi
         <>
           {data.readOnly?<p className="px-3 py-2 text-xs text-fg2">This owner keeps its own settings. Edit roles on that machine; choices shown here are read-only.</p>:null}
           {!Object.keys(data.menus).length?<p className="p-3 text-fg3">No supported agents installed on this machine.</p>:null}
-          {sel.agent==='codex'&&data.menus.codex?<label className="flex items-center gap-2 px-3 py-2 text-sm">Account<select disabled={data.readOnly} aria-label="Codex account" value={sel.profile??''} className="min-w-0 flex-1 rounded-row bg-bubble p-2" onChange={e=>{const id=e.target.value;const p=data.profiles.find(x=>x.id===id);if(id&&!p)return;const m=p?.menu??data.menus.codex;change({...sel,profile:id||null,model:m.models.some(x=>x.id===sel.model)?sel.model:m.models[0]?.id??null,effort:null})}}><option value="">Primary Codex account</option>{unavailable?<option value={sel.profile!} disabled>Assigned account unavailable ({sel.profile})</option>:null}{data.profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>:null}
-          {unavailable?<p className="px-3 py-2 text-need-fg text-xs">Assigned account unavailable. Choose an account explicitly.</p>:null}
-          {Object.keys(data.menus).length ? <ModelList disabled={data.readOnly} key={sel.agent} menus={menus as never} agent={menus?.[sel.agent]?sel.agent:Object.keys(data.menus)[0]} picks={picks} chosen={{ agent: sel.agent, model: sel.model ?? null }} autoFocus={!coarse}
+          {sel.agent==='codex'&&data.menus.codex?<label className="flex items-center gap-2 px-3 py-2 text-sm">Account<select disabled={data.readOnly||saving} aria-label="Codex account" value={sel.profile??''} className="min-w-0 flex-1 rounded-row bg-bubble p-2" onChange={e=>{const id=e.target.value;const p=data.profiles.find(x=>x.id===id);if(id&&!p)return;const m=p?.menu??data.menus.codex;change({...sel,profile:id||null,model:m.models.some(x=>x.id===sel.model)?sel.model:m.models[0]?.id??null,effort:null})}}><option value="">Primary Codex account</option>{unavailable?<option value={sel.profile!} disabled>Assigned account unavailable ({sel.profile})</option>:null}{data.profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>:null}
+          {missingCli?<p className="px-3 py-2 text-need-fg text-xs">{NAMES[sel.agent]??sel.agent} is unavailable on this machine. Choose an installed agent or repair its installation.</p>:null}
+          {unavailable?<p className="px-3 py-2 text-need-fg text-xs">Assigned account unavailable ({sel.profile}). {missingCli?'It has not been replaced.':'Choose an account explicitly.'}</p>:null}
+          {Object.keys(data.menus).length ? <ModelList disabled={data.readOnly||saving} key={sel.agent} menus={menus as never} agent={menus?.[sel.agent]?sel.agent:Object.keys(data.menus)[0]} picks={picks} chosen={{ agent: sel.agent, model: sel.model ?? null }} autoFocus={!coarse}
             onPick={(x) => { if (x.agent === sel.agent && x.id === sel.model) return; if(unavailable&&x.agent===sel.agent)return;const chosenMenus=withTyped(menus??data.menus,x); if (chosenMenus !== menus&&!profile) setData({...data,menus:chosenMenus});const next=chooseModel(chosenMenus,data.permDefault,sel,x.agent,x.id);change({...next,profile:x.agent===sel.agent?sel.profile:null}) }}
             onPin={(agent, id) => void act({ type: 'model-pin', agent, model: id } as never).then((r: any) => r?.picks && setPicks(r.picks), () => undefined)} /> : null}
           <MenuSeparator />
@@ -135,6 +139,7 @@ function ModelMenu({ start, levelKey,owner,up, onClose, save }: { start: AgentPi
               )) : null}
             </>
           ) : null}
+          {saving?<p role="status" className="px-3 pb-2 text-xs text-fg3">Saving to this scope…</p>:null}
           {error ? <p role="alert" className="px-3 pt-1 pb-2 text-[0.75rem] text-need-fg">{error}</p> : null}
         </>
       )}

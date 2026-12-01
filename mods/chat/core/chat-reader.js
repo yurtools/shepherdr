@@ -58,9 +58,9 @@ export class ChatReader {
   // Finds the log of the agent this terminal runs now (t: its herdr-core record). -> true when it changed.
   async locate(t, force = false) {
     if (this.pinned) return false;
-    const kind = force || this.machine ? foregroundKind(t) : kindOf(t);
+    const kind = this.machine ? foregroundKind(t) : kindOf(t);
     const pid = t?.foreground?.pid;
-    if (force && (!foregroundKind(t) || !pid)) throw new Error("Cannot verify the current agent. Try again.");
+    if (force && (t?.state!=="live" || !kind || !Number.isInteger(pid) || pid<=0)) throw new Error("Cannot verify the current agent. Try again.");
     if (!kind || !pid) { const was = this.state; if (was !== "none") { this.reset(); this.state = "none"; } return was !== "none"; }
     const same = this.path && this.kind === kind && this.pid === pid;
     // Rewind, /clear and /resume can change the rollout *without* replacing

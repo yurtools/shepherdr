@@ -1389,9 +1389,10 @@ export default class Chat extends View {
         throw new Error("Cannot verify the current Feature Assistant.");
       if (this.thread && this.taskView && !liveTaskTerminal({...t,address},this.taskKey,this.taskView))
         throw new Error("Cannot verify the current task agent.");
-      const kind=foregroundKind(t);
-      if (!kind) throw new Error("No recorded agent conversation is available yet.");
-      const f=await exec("sh", ["-c", FIND, "chat", kind, String(t.foreground.pid)], {on:this.machine});
+      const kind=this.machine?foregroundKind(t):KINDS[t.status?.app]??KINDS[t.foreground?.name];
+      const pid=t.foreground?.pid;
+      if (!kind||!Number.isInteger(pid)||pid<=0) throw new Error("No recorded agent conversation is available yet.");
+      const f=await exec("sh", ["-c", FIND, "chat", kind, String(pid)], {on:this.machine});
       if(!current())return false;
       const path=String(f.stdout??"").trim().split("\n").pop();
       if(f.code || !path || path==="pending"){this.logUnverified=true;throw new Error("Cannot read the current session log yet.");}
@@ -1832,11 +1833,12 @@ export default class Chat extends View {
         // One watch at a time: the folder may stay quiet for hours.
         // A rejected watcher (or a synchronous open failure) is not the
         // end of the log follower. Use its existing bounded polling fallback.
+        const watchFailed=Symbol("watch failed");
         const wake=await wait.next(cx,dir,()=>{
           try{return watchFolder(dir);}catch(e){return Promise.reject(e);}
-        },4000,()=>false);
+        },4000,()=>watchFailed);
         if(wake===DISPOSED)return;
-        if(wake?.value===false)await cx.sleep(4000);
+        if(wake?.value===watchFailed)await cx.sleep(4000);
       } else {
         wait.clear();
         await cx.sleep(working ? 1500 : 4000);

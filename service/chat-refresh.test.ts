@@ -20,7 +20,7 @@ const log = (args: string[]) => {
 };
 function host(path: string, watchFolder: () => Promise<unknown>, io?: {hc:Function;exec:Function}) {
   const C = new Function('BoundedWait','DISPOSED','Conversation','records','ownWords','watchFolder','starting','openCard','hc','exec','FIND','foregroundKind','terminalStamp','runningFeatureAssistant','liveTaskTerminal',`
-    const PAGE=200,KEEP=2000,norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),same=(a,b)=>norm(a)===norm(b);
+    const PAGE=200,KEEP=2000,KINDS={claude:'claude','claude-code':'claude',codex:'codex'},norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),same=(a,b)=>norm(a)===norm(b);
     return class {${[...(io?['locate','acceptLog','refreshChat']:[]),'follow','readLatest','pull','rebuild','commitConversation','historyRecords','settlePending'].filter(n=>source.includes(' '+n+'(')).map(method).join('\n')}}
   `)(BoundedWait,DISPOSED,Conversation,records,ownWords,watchFolder,()=>false,()=>false,io?.hc,io?.exec,FIND,foregroundKind,terminalStamp,()=>true,()=>true);
   const v: any = new C();
@@ -91,7 +91,7 @@ function manualFixture(dir:string) {
   const path=join(project,id+'.jsonl');
   writeFileSync(join(registry,pid+'.json'),JSON.stringify({sessionId:id}));
   writeFileSync(path,claudeLine('Already recorded','one'));
-  const terminal={address:'fixture',state:'live',pid:42,created_ms:100,foreground:{pid,name:'claude',cwd:'/fixture'},cwd:'/fixture',labels:{}};
+  const terminal={address:'fixture',state:'live',pid:42,created_ms:100,foreground:{pid,name:'claude',cwd:'/fixture'},status:{app:'claude-code'},cwd:'/fixture',labels:{}};
   let lookups=0,finds=0,failFind=false;
   const {v,cx}=host(path,()=>Promise.resolve(null),{
     hc:async(args:string[])=>{expect(args).toEqual(['get','fixture','--json']);lookups++;return{code:0,stdout:JSON.stringify(terminal)}},
@@ -199,6 +199,7 @@ test('native Refresh re-resolves a provider-created session path without restart
   const dir=mkdtempSync(join(tmpdir(),'chat-refresh-new-session-'));
   try{
     const h=manualFixture(dir),{v,cx,registry,project}=h;
+    h.terminal.foreground.name='wrapper'; // status + exact process-tree FIND, as automatic follows locally
     await v.pull(cx);const old=v.conv,epoch=v.readEpoch;
     const id='99992222-3333-4444-5555-666677778888',next=join(project,id+'.jsonl');
     writeFileSync(next,claudeLine('The new recorded conversation','new'));

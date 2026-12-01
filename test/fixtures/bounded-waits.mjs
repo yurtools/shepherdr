@@ -207,14 +207,18 @@ if(helper) {
 
   test('actual Chat transcript follower: quiet ticks, event, folder replacement and close',async()=>{
     const c=clock(),watches=[];let pulls=0;
-    const proto=makeMethod(method('mods/chat/main.js','async follow','\n  // ---- sending'),{...helper,starting:()=>false,openCard:()=>false,watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
+    const readLatest=method('mods/chat/main.js','readLatest','\n  refreshChat');
+    const proto=makeMethod(readLatest+method('mods/chat/main.js','async follow','\n  // ---- sending'),{...helper,starting:()=>false,openCard:()=>false,watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
     const self={path:'/a/log',pending:[],phase:'running',status:()=> 'idle',ownTerminal:()=>null,locate:async()=>{},pull:async()=>{pulls++;},lookJobs:async()=>{},flag:async()=>{},alerts(){},drainQueue(){}};
+    self.readLatest=proto.readLatest;
     const job=proto.follow.call(self,c.cx);await flush();for(let i=0;i<3000;i++)await c.tick();
     assert.equal(pulls,3001);assert.equal(watches[0].subscriptions,1);assert.equal([...c.timers][0].ms,4000);
-    watches[0].resolve([]);await flush();assert.equal(pulls,3002);
+    watches[0].resolve(false);await flush();assert.equal(pulls,3002);
     self.path='/b/log';await c.tick();assert.equal(watches[1].cancellations,1);
-    watches[1].resolve([]);await flush();assert.equal(watches[2].subscriptions,1);
-    self.logWait.dispose();await job;assert.equal(watches[2].cancellations,1);
+    watches[2].reject(Error('watch unavailable'));await flush();
+    assert.equal([...c.timers][0].ms,4000);
+    const before=pulls;await c.tick();assert.equal(pulls,before+1);assert.equal(watches[3].subscriptions,1);
+    self.logWait.dispose();await job;assert.equal(watches[3].cancellations,1);
   });
 
   test('actual voice loop preserves second ticks, heartbeat/alive cadence and navigation-time events',async()=>{

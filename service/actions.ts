@@ -559,7 +559,8 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   if ((b?.type === "tab-close" || b?.type === "tab-move" || b?.type === "tab-end") && typeof b.tab === "string" && /^[\w./:-]{1,200}$/.test(b.tab)) {
     // the tab bar's ×, a tab dragged onto another (index: from 1), and the pane header's End agent (its agent ends, its
     // tab closes), as the window's
-    if(compat.nativeFeatureTab?.(b.tab)||featureChat(b.chat))throw new Error('Use the durable Feature view, not a native tab address.');
+    const targeted=typeof b.chat==='string'?compat.addrOf(b.chat):null;
+    if(compat.nativeFeatureTab?.(b.tab)||featureChat(b.chat)||targeted&&nativeFeatureWeb(hub.terminals.get(targeted),targeted))throw new Error('Use the durable Feature view, not a native tab address.');
     if (b.type === "tab-end" && typeof b.chat === "string") { const a = compat.addrOf(b.chat); if (a) await hc(["kill", a]); }
     const r = b.type === "tab-move"
       ? await run(["herdr-app", "do", "tab.move", "--id", b.tab, "--index", String(Math.max(1, Math.floor(Number(b.index) || 1)))])

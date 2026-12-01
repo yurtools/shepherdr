@@ -35,6 +35,13 @@ boundaries. No mode has completed its full required live lifecycle.
   wire contract remains readable; do not retrofit an unbound old row by
   guessing its original intent. Web's deliberate start of a never-started
   row uses the persisted request; ordinary reopen is not a fresh-start.
+- **No generic native-tab fallback.** The saved owner document retains a
+  refusal-only marker for native Feature Chat props. The web projection
+  suppresses such tabs even when the global gate is off, a process is
+  parked, or the service runs on the owner. Terminal-first marked Features
+  are also excluded. Generic native tab mutations refuse these known
+  protected views; local unmarked Features and ordinary linked Assistants
+  retain their existing paths. A marker is never proof to open a view.
 - **Failure is not empty.** In the service, an unsupported/failed listing
   without the catalog's own cached result retains the service's prior
   owner-scoped rows, marks them stale, and clears verified availability.

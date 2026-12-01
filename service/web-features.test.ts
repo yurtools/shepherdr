@@ -1,5 +1,5 @@
 import {expect,test} from 'bun:test';
-import {mkdtempSync} from 'node:fs';
+import {mkdtempSync, writeFileSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {Compat} from './compat';
@@ -172,4 +172,39 @@ test('Feature send refuses unverified attachments and missing message identity b
  await expect(act(f.hub,body,f.compat)).rejects.toThrow('request identity');
  await expect(act(f.hub,{...body,cid:'with-file',attachments:['/synthetic/a.png']},f.compat)).rejects.toThrow('owner-scoped transfer');
  expect(f.sends).toEqual([]);
+});
+
+test('gated native Feature tabs cannot reappear as generic web tabs when parked or on their owner',async()=>{
+ const {spacesFromDoc}=await import('../core/spaces.js');
+ const root={spaces:[{id:'sp1',name:'Twin',folder,tabs:[
+  {id:'parked',name:'Parked native Feature',root:{content:{mod:'chat',props:{role:'feature',featureBinding:{owner:'core-alpha',space:'sp1',id:'f1',request,terminal:'t8'},terminal:'t8'}}}},
+  {id:'live',name:'Live native Feature',root:{content:{terminal:'t1'}}},
+  {id:'ordinary',name:'Ordinary chat',root:{content:{terminal:'t0'}}}
+ ]}]};
+ const f=fixture(), c=new Compat();
+ (c as any).terminalsOf=(addr:string)=>f.terms.get(addr);
+ f.terms.set('t1',{...f.alphaTerm,address:'t1'});
+ f.terms.set('t0',{address:'t0',state:'live',labels:{'herdr.role':'feature','herdr.feature':'legacy-local'}});
+ const spaces=[...spacesFromDoc(root,'alpha'),...spacesFromDoc(root,null)];
+ const snap=c.snapshot({host:'local',user:'Person',spaces,machines:[{name:'alpha',state:'connected',coreId:a.owner,here:false},{name:'local',state:'connected',here:true}],sections:[],rows:[]});
+ expect(c.nativeFeatureTab('alpha/parked')).toBe(true);
+ expect(c.nativeFeatureTab('parked')).toBe(true);
+ expect(c.nativeFeatureTab('alpha/live')).toBe(true);
+ expect(c.nativeFeatureTab('live')).toBe(true);
+ expect(c.nativeFeatureTab('ordinary')).toBe(false);
+ expect(snap.places.find(p=>p.id==='alpha/sp1')?.tabs?.map(t=>t.id)).toEqual(['alpha/ordinary']);
+ expect(snap.places.find(p=>p.id==='sp1')?.tabs?.map(t=>t.id)).toEqual(['ordinary']);
+ expect(c.addrOf('t:alpha/t8')).toBeNull();
+ expect(c.addrOf('t:t1')).toBeNull();
+ expect(c.addrOf('t:t0')).toBe('t0');
+ // A direct stale tab command must refuse before touching any host. Point
+ // at an inert executable even if a future regression crosses the guard.
+ const fake=join(mkdtempSync(join(tmpdir(),'feature-tab-command-')),'herdr-app');
+ writeFileSync(fake,'#!/bin/sh\nexit 1\n',{mode:0o755});
+ const before=process.env.SHEPHERDR_HERDR_APP;process.env.SHEPHERDR_HERDR_APP=fake;
+ try{
+  await expect(act(f.hub,{type:'tab-rename',tab:'alpha/parked',name:'Wrong'},c)).rejects.toThrow('durable Feature');
+  await expect(act(f.hub,{type:'tab-close',tab:'parked'},c)).rejects.toThrow('durable Feature');
+  await expect(act(f.hub,{type:'tab-move',tab:'alpha/live',index:1},c)).rejects.toThrow('durable Feature');
+ }finally{if(before===undefined)delete process.env.SHEPHERDR_HERDR_APP;else process.env.SHEPHERDR_HERDR_APP=before;}
 });

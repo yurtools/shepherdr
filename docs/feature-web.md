@@ -74,7 +74,10 @@ only the web selection. Native name reconciliation remains native. It neither
 claims nor cancels a pending native view (including a dispatched uncertain
 claim), so opening or closing a web view cannot duplicate or steal a native
 primary or companion. Actual native focus/park/close/name and view CAS remain
-the Stage 2/3a contract, not emulated by the browser.
+the Stage 2/3a contract, not emulated by the browser. The generic web tab
+projection refuses native-bound tabs even with the lifecycle gate off;
+Feature-bound Chat props are a refusal marker when terminal metadata is
+missing, not proof of an actionable owner.
 
 ## Chat, Terminal, tasks and role settings
 

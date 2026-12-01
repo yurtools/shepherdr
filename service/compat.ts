@@ -230,7 +230,13 @@ export class Compat {
   /** A space by its id: its folder and machine. */
   spaceOf(id: string) { const s = this.spaceList.find((x) => x.id === id); return s ? { id: s.id, folder: s.folder, machine: s.machine ?? null } : null; }
   /** Every space: its folder and machine (the worktree dialog's "open" marks). */
-  nativeFeatureTab(tab:string) { return this.spaceList.some(s=>(s.tabs??[]).some((t:any)=>t.id===tab&&(t.terminals??[]).some((a:string)=>{const k=(this as any).terminalsOf?.(a);return !!k?.labels?.['herdr.feature.start'];}))); }
+  private guardedNativeTab(t:any) {
+    return t.nativeFeature===true||(t.terminals??[]).some((a:string)=>{
+      const k=(this as any).terminalsOf?.(a), labels=k?.labels??{};
+      return !!labels['herdr.feature.start']||(a.includes('/')&&labels['herdr.role']==='feature'&&!labels['herdr.task']);
+    });
+  }
+  nativeFeatureTab(tab:string) { return this.spaceList.some(s=>(s.tabs??[]).some((t:any)=>t.id===tab&&this.guardedNativeTab(t))); }
   allSpaces() { return this.spaceList.map((s) => ({ id: s.id as string, folder: s.folder as string, machine: (s.machine ?? null) as string | null, ...((s as any).own ? { own: true } : {}) })); }
 
   /** The same scope used to project news and copied worker requests. */
@@ -400,10 +406,9 @@ export class Compat {
         const e = known.find((a) => a.key === k?.labels?.["herdr.agent"]) ?? known.find((a) => Array.isArray(a.run) && base(a.run[0]) === base(k?.foreground?.argv?.[0] ?? k?.argv?.[0]));
         return e ? { key: e.key as string, name: e.name as string } : null;
       };
-      const tabs:any[] =(s.tabs ?? []).map((t: any) => ({ id: t.id, raw: t.name, addr: (t.terminals ?? [])[0] })).filter((t: any) => t.addr && t.addr !== s.assistant)
+      const tabs:any[] =(s.tabs ?? []).filter((t:any)=>!this.guardedNativeTab(t)).map((t: any) => ({ id: t.id, raw: t.name, addr: (t.terminals ?? [])[0] })).filter((t: any) => t.addr && t.addr !== s.assistant)
         .map((t: any) => {
           const k: any = (this as any).terminalsOf?.(t.addr), cli = kindOfTerm(k), agent = agentIn(k);
-          if(this.features && s.machine && k?.labels?.["herdr.feature.start"])return null;
           chats.set(`t:${t.addr}`, t.addr);
           const prog = cli ? CLI_NAMES[cli] ?? cli : agent?.name ?? null;
           const reviewScope = !s.machine && !k?.labels?.["herdr.feature.start"] && k?.labels?.["herdr.role"] === "feature" && k.labels["herdr.feature"] && !k.labels["herdr.task"] ? { kind: "feature" as const,

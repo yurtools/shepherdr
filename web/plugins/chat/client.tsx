@@ -3059,6 +3059,35 @@ function Ended({ chatKey }: { chatKey: string }) {
   )
 }
 
+/** The same read-only action as native Chat. A fixed-height toolbar keeps
+ *  the timeline's viewport stable while the request is pending or retryable. */
+function RefreshBar({chatKey}: {chatKey:string}) {
+  const [status,setStatus]=useState("")
+  const [busy,setBusy]=useState(false)
+  const pending=useRef<AbortController|null>(null)
+  useEffect(()=>()=>{pending.current?.abort();pending.current=null},[])
+  const refresh=async()=>{
+    if(pending.current)return
+    const request=pending.current=new AbortController()
+    setBusy(true);setStatus("Refreshing…")
+    try {
+      await act({type:'chat-refresh',chat:chatKey,historyKey:getState().chats[chatKey]?.historyKey},request.signal)
+      if(pending.current===request)setStatus("Recorded messages checked")
+    } catch {
+      if(pending.current===request)setStatus("Could not refresh. Try again.")
+    } finally {
+      if(pending.current===request){pending.current=null;setBusy(false)}
+    }
+  }
+  return <div className="flex h-10 shrink-0 items-center gap-2 px-3">
+    <span role="status" className="min-w-0 flex-1 truncate text-[0.75rem] text-fg3">{status}</span>
+    <button type="button" aria-disabled={busy} aria-busy={busy} onMouseDown={e=>e.preventDefault()}
+      onClick={()=>void refresh()} className={clsx("flex shrink-0 items-center gap-1.5 rounded-md border border-line px-2.5 py-1.5 text-[0.8125rem] font-medium text-fg2 phone:py-2",busy?"opacity-50 cursor-wait":"hover:bg-hover")}>
+      Refresh
+    </button>
+  </div>
+}
+
 function ChatView({ chatKey, placeholder, unreachable }: { chatKey: string; placeholder: string; unreachable?: string }) {
   const from = useStore((s) => chatName(s.snap!, chatKey))
   const chat = useChat(chatKey)
@@ -3071,9 +3100,10 @@ function ChatView({ chatKey, placeholder, unreachable }: { chatKey: string; plac
   // the window's notice instead of the conversation (opening, not a chat agent, not found, ended); a chat not heard
   // from yet is opening (a space's empty Assistant chat is its own state: no agent yet)
   const shown = chat?.notice ? chat : !chat && !chatKey.startsWith('p:') ? ({ key: chatKey, cli: '', messages: [], notice: 'opening' } as Chat) : null
-  if (shown) return <div className="flex min-h-0 flex-1 flex-col"><Notice chat={shown} resume={() => act({ type: shown.notice === 'remote-unready' ? 'remote-reopen' : 'task-resume', chat: chatKey } as never)} /></div>
+  if (shown) return <div className="flex min-h-0 flex-1 flex-col"><RefreshBar key={chatKey} chatKey={chatKey}/><Notice chat={shown} resume={() => act({ type: shown.notice === 'remote-unready' ? 'remote-reopen' : 'task-resume', chat: chatKey } as never)} /></div>
   return (
     <DropFiles chatKey={chatKey}>
+      <RefreshBar key={chatKey} chatKey={chatKey}/>
       <FindQuery.Provider value={findQuery}>
       <FindActive.Provider value={validFind?.id ?? null}>
       <FindBar chatKey={chatKey} />

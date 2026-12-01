@@ -167,7 +167,12 @@ except (OSError, ValueError, KeyError, TypeError) as e:
 export const LOG = String.raw`
 mode="$1"; f="$2"
 [ -f "$f" ] || { echo "missing"; exit 0; }
-s=$(wc -c < "$f" | tr -d ' ')
+[ -r "$f" ] || exit 1
+snapshot() { stat -Lc '%d:%i %s' "$f" 2>/dev/null || stat -Lf '%d:%i %z' "$f" 2>/dev/null; }
+info=$(snapshot) || exit 1
+id=$(printf '%s' "$info" | cut -d ' ' -f1)
+physical=$(printf '%s' "$info" | cut -d ' ' -f2)
+s="$physical"
 layout=""
 if head -n 1 "$f" | grep -q '"history_base"[[:space:]]*:[[:space:]]*{'; then
   lineage_code=$(cat <<'SHEP_LINEAGE'
@@ -257,23 +262,33 @@ BEGIN { pos = base; first = base; msgs = 0 }
   }
   print off "\tJ\t" line
 }
-END { if (first > pos) first = pos; print "#\t" first "\t" msgs }'
+END { if (pos != limit) exit 1; if (first > pos) first = pos; print "#\t" first "\t" msgs }'
 range() {
   if [ -n "$layout" ]; then
-    LC_ALL=C python3 -c "$lineage_code" awk "$layout" "$1" "$2" awk -v base="$1" -v skip="$3" -v count="$4" "$X"
+    LC_ALL=C python3 -c "$lineage_code" awk "$layout" "$1" "$2" awk -v base="$1" -v limit="$2" -v skip="$3" -v count="$4" "$X"
   else
-    bytes "$1" "$2" | LC_ALL=C awk -v base="$1" -v skip="$3" -v count="$4" "$X"
+    bytes "$1" "$2" | LC_ALL=C awk -v base="$1" -v limit="$2" -v skip="$3" -v count="$4" "$X"
   fi
+}
+# Walk back to a real newline, even if the unfinished record spans multiple
+# scan windows. Never put the next tail cursor in the middle of a record.
+completeEnd() {
+  hi="$s"; floor="$1"
+  while [ "$hi" -gt "$floor" ]; do
+    lo=$((hi - 1048576)); [ "$lo" -lt "$floor" ] && lo="$floor"
+    if [ "$(bytes $((hi - 1)) "$hi" | wc -l | tr -d ' ')" = 1 ]; then echo "$hi"; return; fi
+    part=$(bytes "$lo" "$hi" | LC_ALL=C awk 'END { if (!NR) exit 1; print NR, length($0) }') || return 1
+    set -- $part
+    if [ "$1" -gt 1 ]; then echo $((hi - $2)); return; fi
+    hi="$lo"
+  done
+  echo "$floor"
 }
 case "$mode" in
 tail)
   o="$3"; [ "$s" -lt "$o" ] && o=0
-  part=0
-  if [ "$s" -gt "$o" ] && [ "$(bytes $((s - 1)) "$s" | wc -l | tr -d ' ')" = 0 ]; then
-    part=$(bytes "$o" "$s" | LC_ALL=C awk 'END { print length($0) }')
-  fi
-  e=$((s - part))
-  echo "T $s $o $e"
+  e=$(completeEnd "$o") || exit 1
+  echo "T $s $o $e $id"
   if [ "$e" -gt "$o" ]; then range "$o" "$e" 0 0 || exit 1; fi
   ;;
 page)
@@ -290,11 +305,7 @@ except (ValueError, TypeError, AttributeError):
     print("unknown")
 ' 2>/dev/null) || history=unknown
   if [ "$e" -ge "$s" ]; then
-    e="$s"
-    if [ "$s" -gt 0 ] && [ "$(bytes $((s - 1)) "$s" | wc -l | tr -d ' ')" = 0 ]; then
-      lo=$((s - 1048576)); [ "$lo" -lt 0 ] && lo=0
-      e=$((s - $(bytes "$lo" "$s" | LC_ALL=C awk 'END { print length($0) }')))
-    fi
+    e=$(completeEnd 0) || exit 1
   fi
   a="$e"; b="$e"; n=0; c=1000000
   while [ "$a" -gt 0 ] && [ "$n" -lt "$want" ]; do
@@ -307,7 +318,7 @@ except (ValueError, TypeError, AttributeError):
     n=$((n + m)); a="$first"; b="$first"
     [ "$c" -lt 16000000 ] && c=$((c * 2))
   done
-  echo "P $a $e $history"
+  echo "P $a $e $history $id"
   if [ "$e" -gt "$a" ]; then range "$a" "$e" 0 0 || exit 1; fi
   ;;
 results)
@@ -321,7 +332,11 @@ results)
   done
   ;;
 esac
-true`;
+# A path can be replaced while a read is in flight. Do not publish its bytes
+# with the old file's cursor. Growth, including a partial append, is fine.
+info=$(snapshot) || exit 1
+[ "$(printf '%s' "$info" | cut -d ' ' -f1)" = "$id" ] || exit 1
+[ "$(printf '%s' "$info" | cut -d ' ' -f2)" -ge "$physical" ]`;
 
 
 const parse = (line) => { try { return JSON.parse(line); } catch { return null; } };

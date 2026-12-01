@@ -83,11 +83,11 @@ export class Live {
       if (ws.data.chats.has(k)) continue;
       let sent = "", inputs: string | undefined;
       let current: Parameters<Watcher>[0] | undefined;
-      const watcher: Watcher = (reader, t) => {
+      const watcher: Watcher = (reader, t, force) => {
         current = reader;
         inputs = compat.taskChatKey?.(k, reader, t);
         const text = JSON.stringify({ type: "chat", chat: compat.chat(k, reader, t) });
-        if (text !== sent && ws.readyState === 1) { sent = text; ws.send(text); }
+        if ((force || text !== sent) && ws.readyState === 1) { sent = text; ws.send(text); }
       };
       const refresh = () => {
         if (!current || !compat.taskChatKey) return;

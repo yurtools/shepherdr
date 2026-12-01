@@ -48,6 +48,7 @@ export const NOT_DATA: Record<string, string> = {
   "api:machines": "Find machines (Settings › Machines): reading it lists hosts nobody linked, pressing it logs in to them; only the person starts it (#967)",
   "action:permission-state": "request-bound reconciliation for an in-flight card; its ordinary approval status is already in the chat snapshot",
   "action:earlier": "a chat's older messages: look chat reads further back itself",
+  "action:chat-refresh": "rechecks the open chat log; look chat already reads the conversation",
 };
 
 /** The web app's actions that change something (act, send or screen do them), not data to read. */

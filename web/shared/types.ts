@@ -1265,6 +1265,7 @@ export interface Snapshot {
 }
 
 export type Action =
+  | { type: 'chat-refresh'; chat: string; historyKey?: string }
   | { type: 'permission-state'; question: string; hash: string }
   | { type: 'permission-info'; question: string; hash: string; command: 'advice' | 'review' }
   | { type: 'permission-info'; question: string; hash: string; command: 'cancel-advice'; attempt: string }

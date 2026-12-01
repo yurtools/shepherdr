@@ -210,3 +210,6 @@ compatible effective policy; `remoteLaunch:false` is intentional.
    keep existing ordinary Assistant routes separate. Explicitly refuse
    unsupported capability or unavailable view/launch; do not imply desktop
    parity based on this catalog alone.
+
+See [Stage 4 web lifecycle and final enabling gates](feature-web.md) for the
+callable service-only web view and its remaining acceptance boundary.

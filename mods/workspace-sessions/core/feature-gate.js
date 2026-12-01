@@ -1,5 +1,5 @@
-// The entire native remote Feature lifecycle stays disabled until the later
-// task/news/approval and web stages have been accepted.
+// Both native and web remote Feature entry points remain disabled until the
+// final integrated Stage 5 acceptance. Only isolated injected IO is exercised.
 export const REMOTE_FEATURES_ENABLED = false;
 export const REMOTE_FEATURES_GATED = 'Feature Assistants currently run in local spaces only. Linked conversations are unchanged.';
 export function nativeFeatureCandidate(k) {

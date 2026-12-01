@@ -1,0 +1,80 @@
+import {expect,test} from 'bun:test';
+import {Compat} from './compat';
+import {webFeatures} from './web-features';
+import {REMOTE_FEATURES_ENABLED} from '../core/feature-launch.js';
+import {featureRoute} from '../web/shared/feature-route';
+import {inReviewScope} from '../core/review.js';
+import {act} from './actions';
+
+import {fixture,a,b,folder,session,path,id,request,newId,newRequest,key,betaKey,reply} from '../test/fixtures/remote-feature-web-owner';
+
+test('factory and public action remain gated, not a client-supplied opt-in',async()=>{
+ expect(REMOTE_FEATURES_ENABLED).toBe(false);expect(webFeatures({} as any,new Compat(),()=>{})).toBeNull();
+ await expect(act({} as any,{type:'feature-create',target:a,enable:true},new Compat())).rejects.toThrow('local spaces only');
+});
+
+test('durable web view isolates twin records and exact task review; native view claim is untouched',async()=>{
+ const f=fixture();await Promise.all([f.features.refresh(a),f.features.refresh(b)]);
+ const snap=f.snap(), alpha=snap.places.find(p=>p.id==='alpha/sp1')!,beta=snap.places.find(p=>p.id==='beta/sp1')!;
+ expect(alpha.tabs?.[0]).toMatchObject({term:key,name:'Alpha feature',feature:{state:'running'}});
+ expect(beta.tabs?.[0]).toMatchObject({term:betaKey,name:'Beta feature'});
+ expect(snap.places.find(p=>p.id==='sp1')?.tabs).toBeUndefined();
+ const scoped=f.features.taskScope(key)!;
+ expect(f.compat.featureRows(scoped).map(r=>r.title)).toEqual(['alpha task']);
+ expect(snap.tasks.filter(t=>inReviewScope(alpha.tabs![0].reviewScope,{...t,space:t.reviewSpace,machine:t.reviewMachine,folder:t.taskFolder})).map(t=>t.id)).toEqual(['alpha:SAME-1']);
+ expect(snap.tasks.filter(t=>inReviewScope(alpha.reviewScope,{...t,space:t.reviewSpace,machine:t.reviewMachine,folder:t.taskFolder})).map(t=>t.id)).toEqual(['alpha:SAME-1','alpha:SAME-2']);
+ await f.features.action({type:'feature-rename',key,name:'Renamed alpha'});await f.features.action({type:'feature-status',key,status:'completed'});
+ expect(f.features.tabs('alpha/sp1')[0]).toMatchObject({name:'Renamed alpha',feature:{status:'completed'}});
+ expect(f.features.tabs('beta/sp1')[0].name).toBe('Beta feature');expect((f.alphaRow as any).viewPending).toBe('host-token');expect(f.calls.some(x=>x.w.op.startsWith('view-'))).toBe(false);
+});
+
+test('late listing cannot replace another core or resurrect offline ownership; reconnect retains same route',async()=>{
+ const f=fixture();await f.features.refresh(a);expect(f.features.addr(key)).toBe('alpha/t1');
+ let release!:()=>void;f.delay(new Promise<void>(r=>release=r));const old=f.features.refresh(a);await Bun.sleep(5);
+ f.links[0].state='offline';f.snap();release();await old;
+ expect(f.features.tabs('alpha/sp1')[0].feature?.stale).toBe(true);expect(f.features.addr(key)).toBeNull();
+ f.delay(null);f.links[0].state='connected';f.snap();await f.features.refresh(a);expect(f.features.addr(key)).toBe('alpha/t1');
+ f.links[0].id='replacement-core';f.snap();expect(f.features.addr(key)).toBeNull();await expect(f.features.verify(key)).rejects.toThrow();
+});
+
+test('chosen reply once, lost create and lost start reconcile original request; wrong helper, profile and stale reply refuse',async()=>{
+ const f=fixture(), body={type:'feature-create',target:a,id:newId,request:newRequest,name:'From reply',source:{chat:'p:alpha:sp1',history:'h1',message:'chosen',text:reply.text}};
+ f.setCap(false);await expect(f.features.action(body)).rejects.toThrow('compatible web Feature helper');expect(f.launches).toEqual([]);
+ f.setCap(true);await expect(f.features.action({...body,source:{...body.source,text:'Stale'}})).rejects.toThrow('selected reply changed');
+ f.loseCreate();await expect(f.features.action(body)).rejects.toThrow('lost create result');
+ const create=f.calls.find(x=>x.w.op==='create-native');expect(create.on).toBe('alpha');expect(create.w.context.match(/Chosen objective/g)).toHaveLength(1);expect(create.w.context).toContain('Earlier context');expect(create.w.context).not.toContain('Not selected');
+ f.reader.conv.items=[];f.setRefused('Assigned account unavailable');await expect(f.features.action({...body,source:undefined,reconcileOnly:true})).rejects.toThrow('Assigned account unavailable');expect(f.launches).toEqual([]);
+ f.setRefused('');f.loseStart();await expect(f.features.action({...body,source:undefined,reconcileOnly:true})).rejects.toThrow('lost start result');
+ expect(await f.features.action({...body,source:undefined,reconcileOnly:true})).toMatchObject({key:featureRoute({...a,id:newId}),state:'running'});
+ expect(f.launches).toEqual([newId]);expect(f.calls.filter(x=>x.w.op==='create-native')).toHaveLength(1);expect(f.calls.some(x=>x.w.op.startsWith('view-'))).toBe(false);
+});
+
+test('guarded send targets original account and foreground; a retained Bash or reused address cannot receive it',async()=>{
+ const f=fixture();await f.features.refresh(a);
+ const reader={kind:'codex',pid:11,path,historyKey:'same-history'};
+ await expect(f.features.delivery(key,f.hub,reader,'stale')).rejects.toThrow();
+ await expect(f.features.delivery(key,f.hub,{...reader,path:path.replace('/account/','/different/')},reader.historyKey)).rejects.toThrow();
+ const {io,address}=await f.features.delivery(key,f.hub,reader,reader.historyKey);expect(address).toBe('alpha/t1');
+ expect((await io.hc(['send',address,'person message'])).code).toBe(0);expect(f.sends).toEqual([['alpha/t1','person message','idle']]);
+ f.alphaTerm.foreground={name:'bash',pid:26,cwd:folder};f.alphaTerm.status={state:'idle'};
+ expect((await io.hc(['send',address,'must not arrive'])).code).not.toBe(0);expect(f.sends).toHaveLength(1);
+ await f.features.refresh(a);expect(f.features.addr(key)).toBeNull();expect(f.features.tabs('alpha/sp1')[0].term).toBe(key);
+ expect(f.features.addr(betaKey)).toBeNull();await f.features.refresh(b);expect(f.features.addr(betaKey)).toBe('beta/t1');
+});
+
+test('exact worker terminal drill-in refuses a local twin, changed binding, or reused foreground',async()=>{
+ const f=fixture();await f.features.refresh(a);
+ const row=f.compat.taskRow('alpha:SAME-1')!;
+ row.worker='alpha/t5';row.agents=[{address:'t5'}];row.section='needs';row.needs='asks';row.started=1000;
+ const term:any={address:'alpha/t5',state:'live',created_ms:55,pid:50,cwd:folder,foreground:{name:'codex',pid:51,cwd:folder},status:{app:'codex',state:'blocked'},labels:{'herdr.task':'project#1','herdr.task.space':'sp1','herdr.feature':'f1','herdr.feature.binding':JSON.stringify(row.featureOwner)}};
+ f.terms.set(term.address,term);f.snap();
+ expect(await f.features.verifyWorker('alpha:SAME-1')).toMatchObject({address:'alpha/t5'});
+ const reader={kind:'codex',machine:'alpha',path,pid:11,historyKey:'h',start:0,conv:{items:[]}};
+ const chat=f.compat.chat(key,reader,f.alphaTerm);
+ const copied=chat.messages.find(m=>m.id==='worker-unavailable:alpha:SAME-1');
+ expect(copied?.news?.task).toBe('alpha:SAME-1');expect(copied?.question).toBeUndefined();
+ term.labels['herdr.feature.binding']=JSON.stringify({...row.featureOwner,owner:'local'});
+ await expect(f.features.verifyWorker('alpha:SAME-1')).rejects.toThrow('worker changed');
+ term.labels['herdr.feature.binding']=JSON.stringify(row.featureOwner);term.foreground.name='bash';
+ await expect(f.features.verifyWorker('alpha:SAME-1')).rejects.toThrow('worker changed');
+});

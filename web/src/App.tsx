@@ -1,3 +1,4 @@
+import { agentTabChat, featureChat, parseFeatureRoute } from "@shared/feature-route.ts"
 import { taskRoute } from "./task-route.ts";
 import { artifactKey, findArtifact } from "@core/artifact-owner.js"
 import { attentionCounts } from './attention.ts'
@@ -330,9 +331,11 @@ function SpaceColumn({ place, pane }: { place: Place; pane?: number }) {
   // ("Shell", "Codex") and folder. Then plugins' marks (placeHeader order ≤ 10); past the gap, right-aligned, its
   // status in words, the Autopilot pill and Chat | Terminal (placeHeader, by order). Never the Assistant's role or
   // agent (SHEP-36): the composer's model menu says which agent.
-  const tab = term?.startsWith('t:') ? place.tabs?.find((t) => t.term === term) : undefined
-  const name = tab ? (tab.prog ?? 'Shell') : place.name
-  const where = tab ? tab.where : placeKind(snap, place)
+  const route=parseFeatureRoute(term);
+  const belongs=route&&`${route.machine}/${route.space}`===place.id;
+  const tab = agentTabChat(term) ? place.tabs?.find((t) => t.term === term)??(belongs?{term,name:'Saved Feature',prog:'Feature Assistant',where:place.name,feature:{stale:true,state:'unavailable',status:'active'},reviewScope:undefined}:undefined) : undefined
+  const name = tab ? (tab.feature ? tab.name : tab.prog ?? 'Shell') : place.name
+  const where = tab ? tab.feature ? [tab.where,place.machine].filter(Boolean).join(' · ') : tab.where : placeKind(snap, place)
   // another agent tab switched to Chat shows its own chat (its terminal otherwise: the terminal plugin's chatBody)
   const tabChat = useUI((u) => (tab && u.tabView?.[tab.term] === 'chat' ? tab.term : null))
   return (
@@ -879,9 +882,9 @@ function PhoneHome({ snap }: { snap: Snapshot }) {
   const tab = useUI((u) => u.tab)
   const keyboard = useUI((u) => u.keyboard)
   // the space's other agent tab picked in ⋯ and shown as its chat
-  const tabChat = useUI((u) => (u.term?.startsWith('t:') && u.tabView?.[u.term] === 'chat' ? u.term : null))
+  const tabChat = useUI((u) => (agentTabChat(u.term) && u.tabView?.[u.term] === 'chat' ? u.term : null))
   const selectedTerm = useUI(u => u.term)
-  const selectedTab = place.tabs?.find(t => t.term === selectedTerm)
+  const selectedTab = place.tabs?.find(t => t.term === selectedTerm)??(featureChat(selectedTerm)?{term:selectedTerm!,name:'Saved Feature',feature:{stale:true},reviewScope:undefined}:undefined)
   const Chat = registry.views.chat
   const Tasks = registry.views.tasks
   const TasksMenu = registry.views.tasksMenu
@@ -891,7 +894,7 @@ function PhoneHome({ snap }: { snap: Snapshot }) {
       <PhoneTop
         left={<MenuButton />}
         // as 3.0's panels: the chat names its space; Tasks and Artifacts are their panels, everything in them
-        name={tab === 'tasks' ? 'Tasks' : tab === 'artifacts' ? 'Artifacts' : place.name}
+        name={tab === 'tasks' ? 'Tasks' : tab === 'artifacts' ? 'Artifacts' : selectedTab?.feature ? selectedTab.name : place.name}
         icon={tab === 'chat' && place.id ? <PlaceIcon level={2} className="text-fg2" /> : undefined}
         kind={tab === 'chat' && place.id ? placeKind(snap, place) : undefined}
         mark={tab === 'chat' && place.id ? <PlaceMarks place={place} /> : undefined}

@@ -17,7 +17,7 @@ const ST = STc as any
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type FC, type ReactNode } from 'react'
 import { machineName, type SettingRow, type SettingSection, type Snapshot } from '@shared/types.ts'
 import { useCopy } from './copy.ts'
-import { act, registry, setUI, useSnap, useUI, type UI } from './kernel.ts'
+import { act, getState, registry, setUI, useSnap, useUI, type UI } from './kernel.ts'
 // Autopilot's schedule words (Custom…, its example), the window's: core/autopilot.js
 import * as APc from '@core/autopilot.js'
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -1145,7 +1145,9 @@ export default function Settings() {
     }
     try {
       // set at the page's level: a machine's or a space's goes to that machine
-      const r = (await act({ type: 'setting', key, value, ...((page.targets?.[key] ?? page.level) ? { place: page.targets?.[key] ?? page.level } : {}) })) as { ok?: boolean; error?: string; waiting?: boolean }
+      const level=page.targets?.[key]??page.level;
+      const sp=getState().snap?.places.find(p=>p.id===level), owner=sp?getState().snap?.machines.find(m=>m.machine===sp.machine)?.coreId:undefined;
+      const r = (await act({ type: 'setting', key, value, ...(level?{place:level}:{}), ...(owner?{owner}:{}) } as never)) as { ok?: boolean; error?: string; waiting?: boolean }
       setRefused((x) => ({ ...x, [at(key)]: r?.ok === false ? (r.error ?? 'Refused.') : r?.waiting ? `Set once ${machineName(snap.machines, page.machine)} is back.` : '' }))
     } catch (error) {
       let message = error instanceof Error ? error.message : 'That did not save. Try again.'

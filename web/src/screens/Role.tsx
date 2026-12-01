@@ -4,7 +4,7 @@
 import clsx from 'clsx'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { AgentPick, ModelMenus, SettingRow } from '@shared/types.ts'
-import { act } from '../kernel.ts'
+import { act, useSnap } from '../kernel.ts'
 import { ModelList } from '../restart.tsx'
 import { CheckIcon, DownIcon, ic, Menu, MenuItem, MenuLabel, MenuSeparator, MenuSwitch, ModeIcon, NextIcon, Primary, SpeedIcon, Tab, Tabs, TextBox } from '../ui.tsx'
 import * as AG from '@core/agents.js'
@@ -31,8 +31,7 @@ export function RoleSheet() {
 }
 
 /** the agents on offer here (read once, as the window's settings read them when they open) */
-let offered: Promise<(ModelMenus & { picks?: { pinned: string[]; recent: string[] } }) | null> | null = null
-const menusNow = () => (offered ??= act({ type: 'role-info' } as never).then((r: any) => (r?.menus && Object.keys(r.menus).length ? { menus: r.menus, permDefault: r.permDefault ?? {}, picks: r.picks } : (offered = null)), () => (offered = null)))
+type RoleCatalog=ModelMenus & { readOnly?:boolean; profiles:{id:string;name:string;menu:ModelMenus['menus'][string]}[]; defaults?:AgentPick|null; picks?:{pinned:string[];recent:string[]} }
 /** a model typed by id joins its agent's list, so the menu's levels and label know it */
 const withTyped = (menus: ModelMenus['menus'], x: { agent: string; id: string; typed?: boolean }) =>
   x.typed && !menus[x.agent]?.models.some((m) => m.id === x.id) ? { ...menus, [x.agent]: { ...menus[x.agent], models: [x as never, ...menus[x.agent].models] } } : menus
@@ -44,6 +43,9 @@ export function ModelButton({ row, level }: { row: SettingRow; level: string }) 
   const [up, setUp] = useState(false)
   const ref = useRef<HTMLSpanElement>(null)
   const sel = row.agent?.sel ?? null
+  const snap=useSnap(), place=snap?.places.find(p=>p.id===level), machine=place&&place.machine!==snap?.host?place.machine:null
+  const owner=machine?snap?.machines.find(m=>m.machine===machine)?.coreId:undefined
+  useEffect(()=>setOpen(false),[level,owner])
   const toggle = () => {
     const r = ref.current?.getBoundingClientRect()
     const below = r ? innerHeight - r.bottom : 999
@@ -57,14 +59,14 @@ export function ModelButton({ row, level }: { row: SettingRow; level: string }) 
         aria-haspopup="menu"
         aria-expanded={open}
         aria-label={`${row.label}: ${row.value}`}
-        disabled={!sel}
+        disabled={!!machine&&!owner}
         onClick={toggle}
         className="press-dim relative inline-flex h-7 max-w-full items-center gap-1 rounded-row pr-1.5 pl-2 text-[0.8125rem] font-medium whitespace-nowrap text-fg2 after:absolute after:-inset-y-1.5 after:inset-x-0 enabled:hover:bg-hover enabled:hover:text-fg disabled:opacity-60 aria-expanded:bg-hover coarse:h-9 phone:h-9 phone:text-[0.875rem]"
       >
         <span className="truncate">{row.value}</span>
         <DownIcon className={clsx(ic, 'size-3.5')} />
       </button>
-      {open && sel ? <ModelMenu start={sel} up={up} onClose={() => setOpen(false)} save={(next) => act({ type: 'setting', key: row.key, value: JSON.stringify(next), place: level } as never)} /> : null}
+      {open ? <ModelMenu key={`${level}:${owner??''}`} start={sel} levelKey={level} owner={owner} up={up} onClose={() => setOpen(false)} save={(next) => act({ type: 'setting', key: row.key, value: JSON.stringify(next), place: level, owner } as never)} /> : null}
     </span>
   )
 }
@@ -72,20 +74,27 @@ export function ModelButton({ row, level }: { row: SettingRow; level: string }) 
 /** the window's model menu in settings mode: the model list as the chat's (restart.tsx ModelList: agent tabs,
  *  search, pinned and recent; picking another CLI's switches agent), Reasoning (that model's levels), Fast (where the model has it), Permissions (a small list); no Restart, each change
  *  saved as it is made */
-function ModelMenu({ start, up, onClose, save }: { start: AgentPick; up: boolean; onClose: () => void; save: (sel: AgentPick) => Promise<any> }) {
-  const [data, setData] = useState<ModelMenus | null>(null)
-  const [sel, setSel] = useState<AgentPick>(start)
+function ModelMenu({ start, levelKey,owner,up, onClose, save }: { start: AgentPick|null; levelKey:string;owner?:string;up: boolean; onClose: () => void; save: (sel: AgentPick) => Promise<any> }) {
+  const [data,setData]=useState<RoleCatalog|null>(null)
+  const [sel, setSel] = useState<AgentPick>(start??{agent:''})
   const [perms, setPerms] = useState(false)
   const [error, setError] = useState('')
   const [picks, setPicks] = useState<{ pinned: string[]; recent: string[] } | undefined>()
   const coarse = typeof matchMedia === 'function' && matchMedia('(pointer: coarse)').matches
-  useEffect(() => { void menusNow().then((m) => (m ? (setData(m), setPicks(m.picks)) : setError('Could not read the agents.'))) }, [])
+  useEffect(()=>{let current=true;void act({type:'role-info',level:levelKey,owner} as never).then((m:any)=>{
+    if(!current)return;if(!m.ok||m.level!==levelKey||(owner&&m.owner!==owner)){setError(m.error??'The selected machine changed.');return}
+    setData(m);setPicks(m.picks);if(!start&&m.defaults)setSel(m.defaults)
+  },e=>{if(current)setError(e.message)});return()=>{current=false}},[levelKey,owner])
   const change = (next: AgentPick) => {
+    if(data?.readOnly)return
     setSel(next)
     setError('')
     void save(next).then((r: any) => r?.ok === false && setError(r.error ?? 'It did not save.'), (e: Error) => setError(e.message))
   }
-  const menu = data?.menus[sel.agent]
+  const profile=data?.profiles.find(p=>p.id===sel.profile)
+  const menus=profile?{...data!.menus,codex:profile.menu}:data?.menus
+  const unavailable=!!sel.profile&&!profile
+  const menu = menus?.[sel.agent]
   const model = menu?.models.find((m) => m.id === sel.model)
   const level = sel.effort ?? model?.defaultEffort ?? null
   const fast = !!model?.fast
@@ -95,19 +104,23 @@ function ModelMenu({ start, up, onClose, save }: { start: AgentPick; up: boolean
       className={clsx('absolute right-0 z-20 w-[340px] max-w-[calc(100vw-2rem)]', up ? 'bottom-full mb-1 origin-bottom-right' : 'top-full mt-1 origin-top-right')}>
       {!data ? <p className={clsx('px-3 py-2 text-fg3', error && 'text-need-fg')}>{error || ST.LOADING_AGENTS}</p> : (
         <>
-          <ModelList menus={data.menus as never} agent={sel.agent} picks={picks} chosen={{ agent: sel.agent, model: sel.model ?? null }} autoFocus={!coarse}
-            onPick={(x) => { if (x.agent === sel.agent && x.id === sel.model) return; const menus = withTyped(data.menus, x); if (menus !== data.menus) setData({ ...data, menus }); change(chooseModel(menus, data.permDefault, sel, x.agent, x.id)) }}
-            onPin={(agent, id) => void act({ type: 'model-pin', agent, model: id } as never).then((r: any) => r?.picks && setPicks(r.picks), () => undefined)} />
+          {data.readOnly?<p className="px-3 py-2 text-xs text-fg2">This owner keeps its own settings. Edit roles on that machine; choices shown here are read-only.</p>:null}
+          {!Object.keys(data.menus).length?<p className="p-3 text-fg3">No supported agents installed on this machine.</p>:null}
+          {sel.agent==='codex'&&data.menus.codex?<label className="flex items-center gap-2 px-3 py-2 text-sm">Account<select disabled={data.readOnly} aria-label="Codex account" value={sel.profile??''} className="min-w-0 flex-1 rounded-row bg-bubble p-2" onChange={e=>{const id=e.target.value;const p=data.profiles.find(x=>x.id===id);if(id&&!p)return;const m=p?.menu??data.menus.codex;change({...sel,profile:id||null,model:m.models.some(x=>x.id===sel.model)?sel.model:m.models[0]?.id??null,effort:null})}}><option value="">Primary Codex account</option>{unavailable?<option value={sel.profile!} disabled>Assigned account unavailable ({sel.profile})</option>:null}{data.profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>:null}
+          {unavailable?<p className="px-3 py-2 text-need-fg text-xs">Assigned account unavailable. Choose an account explicitly.</p>:null}
+          {Object.keys(data.menus).length ? <ModelList disabled={data.readOnly} key={sel.agent} menus={menus as never} agent={menus?.[sel.agent]?sel.agent:Object.keys(data.menus)[0]} picks={picks} chosen={{ agent: sel.agent, model: sel.model ?? null }} autoFocus={!coarse}
+            onPick={(x) => { if (x.agent === sel.agent && x.id === sel.model) return; if(unavailable&&x.agent===sel.agent)return;const chosenMenus=withTyped(menus??data.menus,x); if (chosenMenus !== menus&&!profile) setData({...data,menus:chosenMenus});const next=chooseModel(chosenMenus,data.permDefault,sel,x.agent,x.id);change({...next,profile:x.agent===sel.agent?sel.profile:null}) }}
+            onPin={(agent, id) => void act({ type: 'model-pin', agent, model: id } as never).then((r: any) => r?.picks && setPicks(r.picks), () => undefined)} /> : null}
           <MenuSeparator />
           <MenuLabel>{MODEL_MENU.reasoning}</MenuLabel>
           <div className="px-2 pb-1 phone:px-3">
             <Tabs label={MODEL_MENU.reasoning} className="flex! w-full">
               {(model?.efforts ?? []).map((e) => (
-                <Tab key={e} fill on={level === e} onClick={() => level !== e && change({ ...sel, effort: e })}>{levelName(e)}</Tab>
+                <Tab key={e} fill on={level === e} onClick={() => !unavailable && level !== e && change({ ...sel, effort: e })}>{levelName(e)}</Tab>
               ))}
             </Tabs>
           </div>
-          {fast ? <MenuSwitch name={MODEL_MENU.fast} icon={<SpeedIcon className={ic} />} on={!!sel.fast} onClick={() => change({ ...sel, fast: !sel.fast })} /> : null}
+          {fast ? <MenuSwitch name={MODEL_MENU.fast} icon={<SpeedIcon className={ic} />} on={!!sel.fast} onClick={() => !unavailable && change({ ...sel, fast: !sel.fast })} /> : null}
           {menu?.perms.length ? (
             <>
               <MenuItem icon={<ModeIcon className={ic} />} aria-expanded={perms} onClick={() => setPerms(!perms)}
@@ -116,7 +129,7 @@ function ModelMenu({ start, up, onClose, save }: { start: AgentPick; up: boolean
               </MenuItem>
               {perms ? menu.perms.map((p) => (
                 <MenuItem key={p.id} role="menuitemradio" aria-checked={p.id === sel.perm} className="pl-8 phone:pl-10" icon={p.id === sel.perm ? <CheckIcon className={ic} /> : null}
-                  onClick={() => { setPerms(false); if (p.id !== sel.perm) change({ ...sel, perm: p.id }) }}>
+                  onClick={() => { setPerms(false); if (!unavailable && p.id !== sel.perm) change({ ...sel, perm: p.id }) }}>
                   {p.label}
                 </MenuItem>
               )) : null}

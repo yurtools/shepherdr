@@ -187,3 +187,6 @@ helper-only policy entry with injected core metadata/launch result, plus
 native-command fixtures and a stale-reply before/after check. They do not
 prove native pixels, live remote links, prompts, actual provider login,
 permissions, resumed conversations or worker/news dispatch.
+
+See [Stage 4 web lifecycle and final enabling gates](feature-web.md) for the
+callable service-only web view and its remaining acceptance boundary.

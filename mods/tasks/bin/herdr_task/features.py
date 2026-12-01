@@ -121,6 +121,7 @@ def capabilities(root):
         "nativeFreshStart": 1,
         "nativeSession": 1,
         "nativeTasks": 1,
+        "webIntent": 1,
     }
 
 
@@ -335,7 +336,7 @@ def catalog(payload):
         from . import feature_launch as L
         ident = identity(payload.get("id"), "Feature")
         if op == "create-native":
-            keys(payload, (*base, "id", "name", "context", "source", "autoName"))
+            keys(payload, (*base, "id", "name", "context", "source", "autoName", "request"))
             feature = L.create_native(root, owner, space, payload)
         else:
             request = identity(payload.get("request"), "fresh-start request")

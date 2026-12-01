@@ -1,3 +1,4 @@
+import { REMOTE_FEATURES_ENABLED } from "../core/feature-gate.js";
 // What the web app shows, built with the shared core from the same data the window reads: every machine's
 // spaces (Herdr's "herdr-app" documents), their Assistants and unread marks, and every task list (herdr-task's
 // files, through READ_LISTS) with each task's status from its live agents. Kept fresh from herdr-core's events,
@@ -46,15 +47,16 @@ type List = any;
 
 export class Model {
   private lists = new Map<string | null, List[]>();   // machine (null: here) -> its task lists
+  private docOwners=new Map<string,string>();
   private docs = new Map<string | null, any>();       // machine -> its herdr-app document
   private machines: string[] = [];                    // connected other machines
-  private known: { name: string; state: string }[] = []; // every other machine, with its state (the sidebar's headers)
+  private known: { name: string; state: string; coreId?: string }[] = []; // every other machine, with its state (the sidebar's headers)
   private shared: any = {};
   private timer: ReturnType<typeof setTimeout> | null = null;
   private settleTimer: ReturnType<typeof setTimeout> | null = null;
 
   /** Told each build: what the screen's snapshot is made from (compat.ts). */
-  onBuild: ((b: { spaces: any[]; sections: any[]; rows: any[]; machines: string[]; known: { name: string; state: string }[]; automations: any[] }) => void) | null = null;
+  onBuild: ((b: { spaces: any[]; sections: any[]; rows: any[]; machines: string[]; known: { name: string; state: string; coreId?: string }[]; automations: any[] }) => void) | null = null;
 
   /** The service's shared document (the person's pins, sidebar and Notify, in step with the window: lib/bridge.js). */
   doc: () => Record<string, any> = () => ({});
@@ -127,7 +129,7 @@ export class Model {
       const r = await this.hub.call<{ machines: any[] }>("machine.list", {});
       this.machines = r.machines.filter((m) => m.state === "connected").map((m) => m.name);
       // every machine the window's sidebar lists, connected or not (a temporary one aside): an offline one reads "Offline"
-      this.known = r.machines.filter((m) => !m.temporary).map((m) => ({ name: m.name, state: String(m.state ?? "") }));
+      this.known = r.machines.filter((m) => !m.temporary).map((m) => ({ name: m.name, state: String(m.state ?? ""),coreId:m.id||this.known.find(x=>x.name===m.name)?.coreId }));
     } catch {}
     this.readShared();
     await Promise.all([this.readAutopilot(), this.readDocs(), this.readLists(null), ...this.machines.map((m) => this.readLists(m))]);
@@ -200,7 +202,9 @@ export class Model {
   private async readDocs() {
     await Promise.all([null, ...this.machines].map(async (m) => {
       try {
+        const expected=this.known.find(x=>x.name===m)?.coreId,epoch=this.hub.connectionEpoch;
         const d = await this.hub.call<{ value: any }>("doc.get", { name: "herdr-app", ...(m ? { on: m } : {}) });
+        if(m&&REMOTE_FEATURES_ENABLED){if(!expected||epoch!==this.hub.connectionEpoch||expected!==this.known.find(x=>x.name===m)?.coreId)return;this.docOwners.set(m,expected);}
         this.docs.set(m, d.value);
       } catch {}
     }));
@@ -296,7 +300,7 @@ export class Model {
     const seen = this.shared["chat.seen"] ?? {};
     // the window's spaces (its herdr-app documents), and the service's own (a web-only install: no window)
     const own = (Array.isArray(this.doc().spaces) ? this.doc().spaces : []).map((x: any) => ({ id: x.machine ? `${x.machine}/${x.id}` : x.id, machine: x.machine ?? null, name: x.name, folder: x.folder, tabs: [], own: true }));
-    const fromDocs = [null, ...this.machines].flatMap((m) => spacesFromDoc(this.docs.get(m), m));
+    const fromDocs = [null, ...(REMOTE_FEATURES_ENABLED ? this.known.filter(m=>m.coreId&&m.coreId===this.docOwners.get(m.name)).map(m=>m.name) : this.machines)].flatMap((m) => spacesFromDoc(this.docs.get(m), m));
     // each machine's spaces in the order the person dragged them into (core/spaces.js inOrder), Herdr's for the rest
     // and the machines in the order the person dragged them into (SHEP-153)
     const spaces = byMachineOrder(inOrder([...fromDocs, ...own.filter((x: any) => !fromDocs.some((y: any) => y.id === x.id))], this.value("spaces-chat")?.order), machineOrderOf(this.value("spaces-chat"))).map((s: any, at: number) => {

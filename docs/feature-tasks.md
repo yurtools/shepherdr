@@ -197,3 +197,6 @@ actual remote hook compatibility, reboot, or fleet deployment. Stage 4
 must connect the service/web entry points without lifting the gate, then
 final acceptance must exercise both native and web with authorized,
 independently authenticated linked test spaces. The gate stays off.
+
+See [Stage 4 web lifecycle and final enabling gates](feature-web.md) for the
+callable service-only web view and its remaining acceptance boundary.

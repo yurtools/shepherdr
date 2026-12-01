@@ -159,6 +159,21 @@ class FreshFeature(unittest.TestCase):
             raise subprocess.TimeoutExpired(args, 20)
         return subprocess.CompletedProcess(args, 0, json.dumps(self.reply), "")
 
+    def test_web_create_intent_is_durable_and_only_its_request_can_start(self):
+        row = self.call("create-native", request="web-request", name="Web Feature")
+        self.assertEqual(row["launchIntent"], "web-request")
+        self.assertFalse(row["started"])
+        self.assertEqual(self.call("get"), row)
+        with self.assertRaises(F.CatalogError):
+            self.call("create-native", request="different", name="Web Feature")
+        with self.assertRaises(F.CatalogError):
+            self.call("fresh-start", request="different")
+        self.assertEqual(self.run_calls, [])
+        first = self.call("fresh-start", request="web-request")
+        self.assertEqual(first["launch"]["request"], "web-request")
+        self.call("fresh-start", request="web-request")
+        self.assertEqual(len(self.run_calls), 1)
+
     def test_owner_root_role_profile_template_and_single_context(self):
         row = self.create(context="Chosen objective", source={"session": "session", "message": "reply"}, autoName=True)
         self.assertEqual(row["folder"], str(self.folder))

@@ -1,3 +1,4 @@
+import { agentTabChat, featureChat, parseFeatureRoute } from "@shared/feature-route.ts"
 import { retainChat, sameJson } from './chat-state.ts'
 import { taskRoute } from "./task-route.ts";
 import { loadFilters, normalizeFilters, saveFilters, toggleFilter } from "@core/task-filters.js"
@@ -432,7 +433,8 @@ let state: State = {
     photo: null,
     search: false,
     adding: false,
-    term: null,
+    term: parseFeatureRoute(params.get('feature'))?params.get('feature'):null,
+    ...(parseFeatureRoute(params.get('feature'))?{tabView:{[params.get('feature')!]:params.get('featureView')==='terminal'?'terminal' as const:'chat' as const}}:{}),
     arts: null,
     sheet: params.get('task') && deviceFor(innerWidth) !== 'desktop' ? itemOfUrl(params.get('item')) : null,
     taskMenu: false,
@@ -517,6 +519,7 @@ export function setUI(patch: Partial<UI> | ((ui: UI) => Partial<UI>)) {
   if (p.task !== undefined && p.task !== state.ui.task) p = { sheet: null, taskMenu: false, ...p }
   // a link to a place the screen doesn't list (All machines with a single machine) goes to the top
   if (p.place !== undefined && state.snap) p.place = placeOf(state.snap, p.place).id
+  if(p.place!==undefined&&p.place!==state.ui.place&&p.term===undefined&&featureChat(state.ui.term))p={...p,term:null}
   // following, another place puts back its own chips: what was edited stayed with the place it was edited at
   if (p.place !== undefined && p.place !== state.ui.place && !p.lists && !state.ui.lists.pinned && state.ui.lists.at) p = { ...p, lists: { pinned: false, chips: [], at: null } }
   // split, a place picked (the sidebar, search, a key) opens in the focused pane
@@ -527,7 +530,7 @@ export function setUI(patch: Partial<UI> | ((ui: UI) => Partial<UI>)) {
   if ((Object.keys(p) as (keyof UI)[]).every((k) => Object.is(p[k], state.ui[k]))) return
   const resolvingArtifact = !!state.ui.viewer && !state.ui.viewer.owner && !!p.viewer?.owner
   state = { ...state, ui: { ...state.ui, ...p } }
-  if ((Object.keys(p) as (keyof UI)[]).some((k) => STEP_FIELDS.has(k))) syncUrl(resolvingArtifact)
+  if ((Object.keys(p) as (keyof UI)[]).some((k) => STEP_FIELDS.has(k)) || p.term!==undefined || p.tabView) syncUrl(resolvingArtifact)
   // usage insights (usage.ts): the screen shown, and the time on the one before
   noteView(state.ui)
   if (p.sidebars) saveSidebars(p.sidebars)
@@ -715,6 +718,7 @@ addEventListener('popstate', (e) => {
     ...state,
     ui: {
       ...state.ui,
+      ...(featureChat(state.ui.term)?{term:null}:{}),
       ...(st?.shep ? st.screen : screenOfUrl(location.search, state.ui.device === 'desktop', tabOf)),
       menu: false,
       taskMenu: false,
@@ -754,6 +758,10 @@ let ws: WebSocket | null = null
 let watched = ''
 
 export async function act(a: Action, signal?: AbortSignal) {
+  const req=a as any;
+  const taskId=typeof req.task==='string'?req.task:typeof req.chat==='string'&&req.chat.endsWith('/worker')?req.chat.slice(0,-7):null;
+  const row=taskId&&state.snap?.tasks.find(t=>t.id===taskId);
+  if(row&&row.featureOwner&&req.featureOwner===undefined)a={...a,featureOwner:row.featureOwner,taskKey:row.taskKey} as unknown as Action;
   noteAct(a as { type: string; cid?: string; key?: unknown })
   const r = await fetch('api/action', { method: 'POST', headers: { 'content-type': 'application/json', 'x-shepherdr': '1' }, body: JSON.stringify(a), signal })
   // with its status: a proxy's 502 is the network (uploads.ts transient), the server's own no is not
@@ -1041,6 +1049,8 @@ function stayOnShown() {
 function stayOnPlace() {
   const { snap, ui } = state
   if (!snap) return
+  const ref=parseFeatureRoute(ui.term);
+  if(ref){const id=`${ref.machine}/${ref.space}`;if(ui.place!==id){state={...state,ui:{...ui,place:id}};syncUrl(true)}return;}
   const id = placeIdOf(snap, ui.place)
   if (id !== ui.place && (snap.places.some((p) => p.id === id) || awaited(snap, id))) {
     state = { ...state, ui: { ...ui, place: id } }
@@ -1081,6 +1091,8 @@ function awaited(snap: Snapshot, id: string): Place | undefined {
 }
 
 export function placeOf(snap: Snapshot, id: string): Place {
+  const route=parseFeatureRoute(state.ui.term);
+  if(route&&id===`${route.machine}/${route.space}`&&!snap.places.some(p=>p.id===id))return {id,machine:route.machine,name:'Saved Feature space',level:2,status:'off',mode:'regular',chat:`p:${route.machine}:${route.space}`};
   const shown = shownPlaces(snap)
   return shown.find((p) => p.id === id) ?? awaited(snap, id) ?? shown.find((p) => p.id === placeIdOf(snap, id)) ?? shown.find((p) => p.id === home(snap)) ?? shown[0] ?? noSpace(snap)
 }
@@ -1284,11 +1296,12 @@ export function agentChat(ui: UI, snap: Snapshot) {
 /** whether a chat is still there: a space's coordinator's, or a task's agent's (an archived task's too) */
 export function chatIn(snap: Snapshot) {
   const keys = new Set([...snap.places.flatMap((p) => [p.chat, ...(p.tabs ?? []).map((t) => t.term)]), ...snap.tasks.flatMap((t) => (t.agent ? [t.agent.chat] : []))])
-  return (key: string) => keys.has(key)
+  return (key: string) => keys.has(key) || !!parseFeatureRoute(key)
 }
 
 /** "GTM-15 agent", "gtm" */
 export function chatName(snap: Snapshot, key: string) {
+  if(featureChat(key))return snap.places.flatMap(p=>p.tabs??[]).find(t=>t.term===key)?.name??'Saved Feature';
   if (key.includes('/')) {
     const id = taskChatId(key)!, role = key.slice(key.lastIndexOf('/') + 1)
     return `${id} ${role.toLowerCase()}`
@@ -1299,7 +1312,7 @@ export function chatName(snap: Snapshot, key: string) {
 
 export function visibleChats(ui: UI, snap: Snapshot): string[] {
   // a space's other agent tab shown as its chat (3.0's Chat | Terminal) takes the place of its Assistant's chat
-  const tabChat = ui.term?.startsWith('t:') && ui.tabView?.[ui.term] === 'chat' ? ui.term : null
+  const tabChat = agentTabChat(ui.term) && ui.tabView?.[ui.term] === 'chat' ? ui.term : null
   const place = tabChat ?? placeOf(snap, ui.place).chat
   const ag = agentChat(ui, snap)?.chat
   const subs = ui.subs ?? []
@@ -1308,7 +1321,7 @@ export function visibleChats(ui: UI, snap: Snapshot): string[] {
   // split, each pane's chat
   const panes = panesHere(ui)
   // (focus on the open task hides them)
-  if (panes.length) return [...new Set([...(focusHere(ui, snap) ? [] : panes.map((p) => paneChat(snap, p))), ag, ...subs])].filter(Boolean) as string[]
+  if (panes.length) return [...new Set([...(focusHere(ui, snap) ? [] : panes.map((p) => p.kind==='place'&&p.id===ui.place&&tabChat?tabChat:paneChat(snap, p))), ag, ...subs])].filter(Boolean) as string[]
   // a task in the middle covers its place's chat
   return [...new Set([taskInMiddle(ui, snap) ? null : place, ag, ...subs])].filter(Boolean) as string[]
 }
@@ -1535,7 +1548,7 @@ export function openTask(id: string): boolean {
 
 /** the space a chat is in: its Assistant's own, or its task's (a voice call's mark goes on it, SHEP-51) */
 export function chatPlace(snap: Snapshot, key: string): string | null {
-  const own = snap.places.find((p) => p.chat === key)
+  const own = snap.places.find((p) => p.chat === key || p.tabs?.some(t=>t.term===key))
   if (own) return own.id
   if (key.includes('/')) return taskOf(snap, taskChatId(key)!)?.place ?? null
   return snap.places.some((p) => p.id === key) ? key : null

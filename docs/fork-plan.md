@@ -54,8 +54,9 @@ and helper foundation for remote Features; remote launch remains guarded.
 
 Feature records have durable IDs independent of tabs and panes. The linked
 owner catalog and [gated native fresh-start/view contract](feature-launch.md)
-are implemented as callable machinery; remote Feature UI, ownership and
-recovery are not enabled. Worker ownership
+are implemented as callable machinery, including exact recovery, task ownership,
+and the [gated Stage 4 web view](feature-web.md). Remote Feature controls
+remain disabled pending Stage 5 native and web runtime acceptance. Worker ownership
 is bound to those records; a working worker keeps the Feature active even when
 its coordinating conversation waits. Native terminal status is a word, unlike
 `hc get`'s status object, so state interpretation normalizes both forms.

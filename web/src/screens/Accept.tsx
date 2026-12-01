@@ -286,7 +286,7 @@ if (typeof window !== 'undefined') {
 }
 
 // A scope is supplied by the saved space/feature owner, never inferred from the visible task rows.
-type Scope = { kind: 'space' | 'feature'; space: string; folder: string; machine: string | null; feature?: string; name?: string }
+type Scope = NonNullable<Place['reviewScope']>
 let batchScope: Scope | null = null
 const batchListeners = new Set<() => void>()
 export const openReview = (scope: Scope) => { batchScope = scope; for (const f of batchListeners) f() }
@@ -312,7 +312,7 @@ function BatchReview() {
     setLoading(true); setResults([]); select(new Set()); setItems([])
     const candidates = (getState().snap?.tasks ?? []).filter(t => !t.archived && ['ready', 'deferred'].includes(t.status) && inReviewScope(scope, reviewTask(t)))
     const read = await Promise.all(candidates.map(async t => {
-      try { const shown = await act({ type: 'evidence', task: t.id }) as Shown; return { ...reviewTask(t), ...shown, webId: t.id, deferred: shown.status === 'deferred' } }
+      try { const shown = await act({ type: 'evidence', task: t.id, featureOwner:t.featureOwner,taskKey:t.taskKey } as never) as Shown; return { ...reviewTask(t), ...shown, webId: t.id, deferred: shown.status === 'deferred' } }
       catch (e) { return { ...reviewTask(t), webId: t.id, deferred: t.status === 'deferred', error: String((e as Error)?.message ?? e) } }
     }))
     if (generation.current !== gen) return
@@ -327,7 +327,7 @@ function BatchReview() {
     locked.current = true; setBusy(true)
     await reviewBatch(chosen, async (x: any, preceding: string[]) => {
       setAccepting(x.webId, true)
-      try { return await act({ type: 'accept', task: x.webId, expect: x.evidence.decision_token, preceding }) }
+      try { return await act({ type: 'accept', task: x.webId, expect: x.evidence.decision_token, preceding,featureOwner:x.featureOwner,taskKey:x.taskKey } as never) }
       finally { setAccepting(x.webId, false) }
     }, setResults)
     select(new Set()); setBusy(false); locked.current = false
@@ -354,7 +354,7 @@ function BatchReview() {
               {x.evidence?.decision_error ? <p className="text-need-fg">{x.evidence.decision_error}</p> : null}
               {result ? <p role="status" className={result.state === 'refused' ? 'text-need-fg' : 'text-fg'}>{result.state === 'refused' ? 'Refused: ' : result.state === 'waiting' ? 'Waiting: ' : 'Success: '}{result.text}</p> : null}
               <div className="flex flex-wrap gap-3"><button disabled={busy} onClick={() => openAccept(x.webId)}>Evidence & proof</button>
-                {x.deferred ? <button disabled={busy} onClick={async () => { try { await act({ type: 'later', task: x.webId, restore: true }); void refresh() } catch (e) { setResults(old => [...old.filter(r => r.key !== key), { key, state: 'refused', text: String((e as Error)?.message ?? e) }]) } }}>Restore to review</button> : null}</div>
+                {x.deferred ? <button disabled={busy} onClick={async () => { try { await act({ type: 'later', task: x.webId, restore: true,featureOwner:x.featureOwner,taskKey:x.taskKey } as never); void refresh() } catch (e) { setResults(old => [...old.filter(r => r.key !== key), { key, state: 'refused', text: String((e as Error)?.message ?? e) }]) } }}>Restore to review</button> : null}</div>
             </div>
           </div>
         })}

@@ -136,15 +136,20 @@ export class RemoteFeatureLaunch {
     if(!same(before,await this.connection(scope))) fail('The linked owner changed during the Feature request.');
     return result;
   }
-  async requireCapability(scope) {
+  async requireCapability(scope, integrated=false) {
     const capability=await this.call(scope,'capabilities');
     if(capability.nativeFreshStart!==1 || capability.nativeSession!==1) throw new FeatureCatalogError('unsupported','unsupported','This owner has no compatible native Feature session helper.');
+    if(integrated && (capability.webIntent!==1 || capability.nativeTasks!==1)) throw new FeatureCatalogError('unsupported','unsupported','This owner needs a compatible integrated Feature helper (durable create intent and scoped tasks).');
+    return capability;
   }
   async create(scope,intent) {
     // No path, settings, template, auth or argv from the controller.
-    const {id,name,context,source,autoName}=intent;
-    await this.requireCapability(scope);
-    return this.call(scope,'create-native',{id,name,context,source,autoName});
+    const {id,request,name,context,source,autoName}=intent;
+    if(!request || id===request)fail('No distinct original Feature create request.');
+    await this.requireCapability(scope,true);
+    const row=await this.call(scope,'create-native',{id,request,name,context,source,autoName});
+    if(row.launchIntent!==request)fail('The owner did not retain the create intent.');
+    return row;
   }
   async replyHandoff(scope,{address,path,kind,items,row,pane}) {
     const s=featureScope(scope), handoff=featureReply(items,row,sessionOf(kind,path));
@@ -171,8 +176,8 @@ export class RemoteFeatureLaunch {
     if(!same(after.link,latest.link)||!same(after.stamp,latest.stamp)||(pane&&!sourceView()))fail('The original conversation changed.');
     return handoff;
   }
-  async createFromReply(scope,id,source) {
-    return this.create(scope,{id,...await this.replyHandoff(scope,source)});
+  async createFromReply(scope,intent,source) {
+    return this.create(scope,{...intent,...await this.replyHandoff(scope,source)});
   }
   async list(scope) { return this.io.catalog.list(scope,()=>this.connection(scope)); }
   cached(scope) { return this.io.catalog.cached(scope); }
@@ -240,7 +245,7 @@ export class RemoteFeatureLaunch {
   }
   async inspect(scope,id,request,op='observe-start') {
     const s=featureScope(scope);
-    if(op==='fresh-start')await this.requireCapability(s);
+    if(op==='fresh-start')await this.requireCapability(s,true);
     const r=await this.call(s,op,{id,request});
     if(r.launch?.request!==request||!['running','starting','failed','stopped','retained-unknown'].includes(r.launch.state))
       fail('The owner returned a different or invalid launch request.');

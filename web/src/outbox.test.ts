@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test'
-import { expire, KEEP_PAST, loadOutbox, partsOf, settle, type Outgoing } from './outbox.ts'
+import { expire, KEEP_PAST, loadOutbox, partsOf, retryCid, settle, type Outgoing } from './outbox.ts'
 import type { Chat } from '@shared/types.ts'
 
 // What you sent comes back from the agent's log without its id: it takes the pending one's place by its words, files
@@ -147,3 +147,10 @@ test('two sent at once: once the first is in the chat, the second stays under it
   // without A before it, it would sit right after a1
   expect(placesOf(rows, [{ cid: 'B', after: 'a1' }]).get('B')).toBe(1)
 })
+
+test('Feature outbox Retry never invents a new send ID for a missing transcript receipt',()=>{
+ const original=sent({chat:'f:alpha:core-alpha:sp1:f1',lost:true});
+ expect(retryCid(original,()=>{throw Error('No replacement ID');})).toBe(original.cid);
+ expect(retryCid({...original,lost:false},()=>{throw Error('No replacement ID');})).toBe(original.cid);
+ expect(retryCid({...original,chat:'p:alpha:sp1'},()=> 'new-ordinary-id')).toBe('new-ordinary-id');
+});

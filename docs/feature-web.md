@@ -4,8 +4,9 @@
 `REMOTE_FEATURES_ENABLED=false` remains the single live activation gate. The
 catalog continues to advertise `remoteLaunch:false`. Existing local native
 Features and ordinary linked space Assistants use their existing routes.
-This stage does not install any helpers, start actual linked agents, or
-certify the native window's host-action contract.
+Neither Stage 4 nor the [Stage 5 integrated source acceptance](feature-acceptance.md)
+installs helpers, starts actual linked agents, or certifies native host actions.
+Stage 5 retains the gate on both surfaces; no capability is activated live.
 
 ## Selection and owner authority
 
@@ -48,8 +49,12 @@ Allocate a Feature UUID and launch-request UUID once, before dispatch. The
 additive `webIntent:1` owner capability supports `create-native` with optional
 `request`; it stores `launchIntent` under the catalog writer lock and includes
 it in the creation digest. The same ID and request can reconcile a lost answer;
-another request cannot claim that record. Native clients omitting `request`
-retain the prior contract. `fresh-start` performs all existing owner preflight
+another request cannot claim that record. The owner helper still reads
+historical native rows and accepts legacy wire creates without `request`, but both integrated controllers now require and
+verify the same original `request` on create and require `webIntent:1` and
+`nativeTasks:1` as well as the launch/session capabilities before creating
+or fresh-starting. A missing capability is not a weaker fallback.
+`fresh-start` performs all existing owner preflight
 and persists its once-only launch claim before the kept terminal starts. A
 lost reply is observed with the same request. No expiry or replay. A browser
 stores pending request identity before dispatch (not the reply transcript).
@@ -85,8 +90,17 @@ the Stage 2/3a contract, not emulated by the browser.
 - Chat publication verifies owner and reader session before sending a view to
   the page. A send requires the selected history key and verified session and
   uses `remoteChatIo` and conditional input. A reconnect or generation change
-  fences the in-flight operation. Held sends and automatic delivery retries are
-  unavailable; ambiguous delivery is not replayed. Raw Terminal attaches only
+  fences the in-flight operation. Held sends and automatic delivery retries
+  are unavailable. Stage 5 fences
+  the original reader history and scope generation, and persists the outbox
+  request identity in the service-local `feature-sent.json` ledger immediately
+  before conditional input. A lost receipt remains uncertain across service
+  restart; repeated request IDs do not dispatch again. The web outbox retains
+  that ID even when a lost transcript row is checked again. Known refusal before
+  dispatch can retry; inspect uncertain input before composing a new message.
+  A failed/unreadable ledger refuses rather than guessing. No message body
+  is stored in the ledger. Feature attachment sends are refused until an
+  exact owner-scoped file transfer can be verified. Raw Terminal attaches only
   through verified Feature/task route; recheck before typing and on generation
   events. A separate socket may observe, but cannot alter native view claims.
   Core input is not a cross-host atomic compare-and-send operation; this is a
@@ -119,7 +133,9 @@ the Stage 2/3a contract, not emulated by the browser.
 
 Keep both native and web controls off until all of the following are witnessed
 with authorization in independent linked test spaces and separate authenticated
-profiles. No release, deployment or gate change is part of Stage 4.
+profiles. Stage 5 completed only the authorized synthetic/source checks; see
+[the final acceptance matrix and runtime blockers](feature-acceptance.md).
+No release, deployment or gate change was made.
 
 1. Verify accepted helper versions and `webIntent`, `nativeFreshStart`,
    `nativeSession`, `nativeTasks`, actual account/CLI and registered compatible

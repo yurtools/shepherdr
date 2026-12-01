@@ -5,8 +5,8 @@ Feature support. `REMOTE_FEATURES_ENABLED` in `core/feature-gate.js` is false
 and is re-exported from `core/feature-launch.js`; the catalog still advertises
 `remoteLaunch:false`. See the accepted [catalog](feature-catalog.md) and
 [fresh-start contract](feature-launch.md). Existing local Features and
-ordinary remote Assistants keep their separate routes. Do not enable the
-remote controls until stages 3b, 4 and final native acceptance are complete.
+ordinary remote Assistants keep their separate routes. Stages 3b and 4 are implemented; the [Stage 5 integrated source acceptance](feature-acceptance.md)
+retains the live gate because native and provider runtime acceptance is not complete.
 
 ## A durable Feature and two different process receipts
 

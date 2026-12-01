@@ -200,3 +200,7 @@ independently authenticated linked test spaces. The gate stays off.
 
 See [Stage 4 web lifecycle and final enabling gates](feature-web.md) for the
 callable service-only web view and its remaining acceptance boundary.
+
+[Stage 5 integrated acceptance](feature-acceptance.md) exercised these
+contracts in guarded fixtures only; live worker, delegated approval and
+news/settings delivery remain runtime prerequisites to activation.

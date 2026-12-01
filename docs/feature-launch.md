@@ -46,7 +46,11 @@ if (observed.state === "running") {
 ```
 
 Allocate both UUIDs once at the user action and retain the immutable intent
-until resolved. `replyHandoff` matches exactly one agent reply (ID, side,
+until resolved. Stage 5 makes native creation use the same durable
+`launchIntent` as web: the controller sends the original request in
+`create-native` and requires the returned row to retain it before it can
+start. Integrated create and fresh-start require `nativeFreshStart:1`,
+`nativeSession:1`, `nativeTasks:1` and `webIntent:1`. `replyHandoff` matches exactly one agent reply (ID, side,
 current text and logical provider session/account), verifies the source
 process on the exact link/space before and after account/log resolution
 using SHEP-89's `remoteTerminal`, `expectedStamp` and `sameSession`. It
@@ -74,7 +78,7 @@ No automatic sync, helper deploy, policy write or account transfer.
 
 | Operation | Additional fields | Owner result |
 | --- | --- | --- |
-| `create-native` | `id`, optional `name, context, source, autoName` | Owner-resolved folder/role snapshot, `creation` digest, `started:false`. Same ID and exact request return the same row, even after rename; different request refuses. |
+| `create-native` | `id`, optional `name, context, source, autoName, request` (integrated controllers require `request`) | Owner-resolved folder/role snapshot, `creation` digest, `started:false`, durable `launchIntent` when supplied. Same ID and exact request return the same row, even after rename; different request refuses. |
 | `fresh-start` | `id, request` | Preflight and durable once-only claim; reconcile the exact process. Same request observes, different request refuses. |
 | `observe-start` | `id, request` | Reconcile only, never invokes run. |
 | `view-find` | `id, request, route?` | Verified process and unique `observedView` from owner layout, or null (not an assertion based on saved pane IDs). |
@@ -190,3 +194,6 @@ permissions, resumed conversations or worker/news dispatch.
 
 See [Stage 4 web lifecycle and final enabling gates](feature-web.md) for the
 callable service-only web view and its remaining acceptance boundary.
+
+[Stage 5 integrated acceptance](feature-acceptance.md) records the remaining
+native host and service/provider runtime gates. Both controls remain off.

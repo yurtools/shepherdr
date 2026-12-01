@@ -39,7 +39,7 @@ test('late listing cannot replace another core or resurrect offline ownership; r
 
 test('chosen reply once, lost create and lost start reconcile original request; wrong helper, profile and stale reply refuse',async()=>{
  const f=fixture(), body={type:'feature-create',target:a,id:newId,request:newRequest,name:'From reply',source:{chat:'p:alpha:sp1',history:'h1',message:'chosen',text:reply.text}};
- f.setCap(false);await expect(f.features.action(body)).rejects.toThrow('compatible web Feature helper');expect(f.launches).toEqual([]);
+ f.setCap(false);await expect(f.features.action(body)).rejects.toThrow('compatible integrated Feature helper');expect(f.launches).toEqual([]);
  f.setCap(true);await expect(f.features.action({...body,source:{...body.source,text:'Stale'}})).rejects.toThrow('selected reply changed');
  f.loseCreate();await expect(f.features.action(body)).rejects.toThrow('lost create result');
  const create=f.calls.find(x=>x.w.op==='create-native');expect(create.on).toBe('alpha');expect(create.w.context.match(/Chosen objective/g)).toHaveLength(1);expect(create.w.context).toContain('Earlier context');expect(create.w.context).not.toContain('Not selected');
@@ -109,4 +109,57 @@ test('late exact reply verification refuses a source row edited before the owner
  await Bun.sleep(5);f.reader.conv.items=f.reader.conv.items.map(x=>x.id==='chosen'?{...x,text:'Changed reply'}:x);release();
  await expect(pending).rejects.toThrow('reply changed');
  expect(f.calls.some(x=>x.w.op==='create-native')).toBe(false);expect(f.launches).toEqual([]);
+});
+
+test('a helper failure without its own cache cannot erase the service’s last known Feature',async()=>{
+ const f=fixture();await f.features.refresh(a);
+ const call=f.controller.list.bind(f.controller);
+ f.controller.list=async()=>({status:'unsupported',stale:false,features:null,fetchedAt:null,error:'Older helper'});
+ await f.features.refresh(a);
+ expect(f.features.addr(key)).toBeNull();
+ expect(f.features.tabs('alpha/sp1')[0]).toMatchObject({term:key,feature:{stale:true,state:'unavailable'}});
+ expect(f.features.listing('alpha/sp1')).toMatchObject({status:'unsupported',stale:true});
+ f.controller.list=async()=>({status:'error',stale:true,features:[],fetchedAt:null,error:'Failed cached empty result'});
+ await f.features.refresh(a);
+ expect(f.features.addr(key)).toBeNull();
+ expect(f.features.tabs('alpha/sp1')[0]).toMatchObject({term:key,feature:{stale:true,state:'unavailable'}});
+ f.controller.list=call;await f.features.refresh(a);
+ expect(f.features.addr(key)).toBe('alpha/t1');
+});
+
+test('a Feature send cannot outlive the selected reader history or a link disconnect',async()=>{
+ const f=fixture();await f.features.refresh(a);
+ const reader={kind:'codex',pid:11,path,historyKey:'selected',epoch:1};
+ const first=await f.features.delivery(key,f.hub,reader,'selected');
+ reader.historyKey='replacement';
+ expect((await first.io.hc(['send',first.address,'old draft'])).code).not.toBe(0);
+ expect(f.sends).toEqual([]);
+ const second=await f.features.delivery(key,f.hub,reader,'replacement');
+ f.links[0].state='offline';f.snap();
+ f.links[0].state='connected';f.snap();await f.features.refresh(a);
+ expect((await second.io.hc(['send',second.address,'old connection'])).code).not.toBe(0);
+ expect(f.sends).toEqual([]);
+ const third=await f.features.delivery(key,f.hub,reader,'replacement');
+ expect((await third.io.hc(['send',third.address,'explicit retry'])).code).toBe(0);
+ expect(f.sends).toEqual([['alpha/t1','explicit retry','idle']]);
+});
+
+test('an uncertain Feature send receipt must never replay the same outbox request',async()=>{
+ const f=fixture();await f.features.refresh(a);
+ f.compat.reader=(addr:string)=>addr==='alpha/t1'?{kind:'codex',pid:11,path,historyKey:'exact',epoch:1}:null;
+ let dispatched=0;
+ f.hub.send=async()=>{dispatched++;return {code:1,stdout:'',stderr:'Lost the delivery receipt'};};
+ const body={type:'send',chat:key,text:'One request',cid:'stage5-uncertain-send',remoteHistory:'exact'};
+ await expect(act(f.hub,body,f.compat)).rejects.toThrow();
+ await expect(act(f.hub,body,f.compat)).rejects.toThrow();
+ expect(dispatched).toBe(1);
+});
+
+test('Feature send refuses unverified attachments and missing message identity before dispatch',async()=>{
+ const f=fixture();await f.features.refresh(a);
+ f.compat.reader=(addr:string)=>addr==='alpha/t1'?{kind:'codex',pid:11,path,historyKey:'exact'}:null;
+ const body={type:'send',chat:key,text:'One request',remoteHistory:'exact'};
+ await expect(act(f.hub,body,f.compat)).rejects.toThrow('request identity');
+ await expect(act(f.hub,{...body,cid:'with-file',attachments:['/synthetic/a.png']},f.compat)).rejects.toThrow('owner-scoped transfer');
+ expect(f.sends).toEqual([]);
 });

@@ -102,7 +102,7 @@ contain `features`, `feature`, or `capabilities`. Errors exit nonzero with
 
 | `op` | Additional fields | Result |
 | --- | --- | --- |
-| `capabilities` | none | `{catalog:1, featureTemplatePresent, approvalHelperPresent, nativeFreshStart:1, nativeSession:1, nativeTasks:1, remoteLaunch:false}` |
+| `capabilities` | none | `{catalog:1, featureTemplatePresent, approvalHelperPresent, nativeFreshStart:1, nativeSession:1, nativeTasks:1, webIntent:1, remoteLaunch:false}` |
 | `list` | none | All records for this bare space; no foreign rows |
 | `create` | `id`, optional `name`, `folder`, `settings`, `context`, `source`, `autoName` | New row: `status:"active"`, creation time, `started:false` |
 | `get` | `id` | Exact existing row |
@@ -213,3 +213,7 @@ compatible effective policy; `remoteLaunch:false` is intentional.
 
 See [Stage 4 web lifecycle and final enabling gates](feature-web.md) for the
 callable service-only web view and its remaining acceptance boundary.
+
+The [Stage 5 integrated acceptance](feature-acceptance.md) keeps
+`remoteLaunch:false` and the native/service live gate disabled. The
+integrated controllers both use the later durable create-intent capability.

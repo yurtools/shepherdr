@@ -713,6 +713,8 @@ export default class Chat extends View {
     this.end = 0;
     this.conv = null;
     this.historyMode = null;
+    this.logIdentity = null;
+    this.results?.clear();this.opened?.clear();
     // What the agent left running in the background (core/bg-jobs.js), the row opened, and the
     // last lines each printed (job id -> text, while open), the ones being stopped.
     this.bgJobs = new BgJobs();
@@ -1355,8 +1357,11 @@ export default class Chat extends View {
 
   // The agent's process and its log, again every few seconds: a /clear, a resume or a new
   // agent started in the same terminal writes another file.
-  async locate(cx) {
-    if (this.swapping) return;
+  async locate(cx, readOnly = false) {
+    if (this.swapping || this.historyClosed || (readOnly&&this.remoteReopening)) {
+      if (readOnly) throw new Error("Conversation is changing. Try again.");
+      return false;
+    }
     // A recorded history is not a live address, even if core has reused its name.
     if (this.historical) {
       const log = this.endedLog;
@@ -1364,9 +1369,10 @@ export default class Chat extends View {
       else if (!this.path) this.set("ended", cx);
       return;
     }
-    const address=this.addr;
+    const address=this.addr, epoch=this.readEpoch;
+    const current=()=>address===this.addr&&epoch===this.readEpoch&&!this.historyClosed&&!this.swapping;
     const r = await hc(["get", address, "--json"]);
-    if(address!==this.addr)return;
+    if(!current())return false;
     let t = null;
     try { t = JSON.parse(r.stdout || "null"); } catch {}
     // Gone for good (removed after a restart from here), or unreachable for now (another
@@ -1375,6 +1381,27 @@ export default class Chat extends View {
     // the original launch prompt in argv (and foreground.argv), not an error diagnostic.
     const failed = r.code !== 0 || Boolean(t?.error);
     const gone = failed && /not_found|no terminal|not found/i.test(`${t && !t.error ? "" : r.stdout}\n${r.stderr}`);
+    if (readOnly) {
+      // Refresh is a read, not the normal lifecycle/recovery pass. Never
+      // adopt, restart, keep, relabel, or send to a terminal from this action.
+      if (failed || !t || t.address !== address || t.state !== "live") throw new Error("Cannot verify the current agent. Try again.");
+      if (this.machine && (this.remoteUnavailable || (this.t && JSON.stringify(terminalStamp(this.t)) !== JSON.stringify(terminalStamp(t)))))
+        throw new Error("Remote conversation needs reopening.");
+      if (this.role === 'feature' && !this.thread && !this.companion && !runningFeatureAssistant({...t,address},this.currentFeature()))
+        throw new Error("Cannot verify the current Feature Assistant.");
+      if (this.thread && this.taskView && !liveTaskTerminal({...t,address},this.taskKey,this.taskView))
+        throw new Error("Cannot verify the current task agent.");
+      const kind=this.machine?foregroundKind(t):KINDS[t.status?.app]??KINDS[t.foreground?.name];
+      const pid=t.foreground?.pid;
+      if (!kind||!Number.isInteger(pid)||pid<=0) throw new Error("No recorded agent conversation is available yet.");
+      const f=await exec("sh", ["-c", FIND, "chat", kind, String(pid)], {on:this.machine});
+      if(!current())return false;
+      const path=String(f.stdout??"").trim().split("\n").pop();
+      if(f.code || !path || path==="pending"){this.logUnverified=true;throw new Error("Cannot read the current session log yet.");}
+      this.t=t;
+      this.acceptLog(path,kind);
+      return true;
+    }
     if (!gone && (failed || !t)) { if(this.machine){this.remoteUnavailable=true;this.set("unsupported",cx);for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});this.saveSoon(cx);} return; }
     if(this.machine && !this.thread && foregroundKind(t) && this.t?.address===address && (this.t.created_ms!==t.created_ms||this.t.pid!==t.pid||this.t.labels?.["herdr.role"]!==t.labels?.["herdr.role"]||this.t.labels?.["herdr.coordinator.space"]!==t.labels?.["herdr.coordinator.space"])) {this.remoteUnavailable=true;this.set("unsupported",cx);return;}
     if(this.machine && !this.thread && !foregroundKind(t)){
@@ -1434,7 +1461,7 @@ export default class Chat extends View {
       && panes().some((p) => p.pane === pane && p.mod === "chat")) await hc(["label", this.addr, `herdr.chat=${chatLabel(pane)}`]);
     const kind = this.machine ? foregroundKind(t) : KINDS[t.status?.app] ?? KINDS[t.foreground?.name];
     // Back at its shell because the session it resumed is gone: a new agent starts there.
-    if (!kind) { if (!(await this.checkLost(this.addr, cx, t))) this.set("unsupported", cx); return; }
+    if (!kind) { if (!(await this.checkLost(this.addr, cx, t))) this.set("unsupported", cx); return false; }
     this.t = t;
     this.loadFirst(cx, t.labels);
     this.argv = t.foreground?.argv ?? t.argv ?? null;
@@ -1463,24 +1490,22 @@ export default class Chat extends View {
       cx.spawn(async (cx) => { await this.loadReach(); cx.notify(); });
       if (this.assistant()) cx.spawn(async (cx) => { await this.loadSpaceTasks(); cx.notify(); });
     }
+    const findEpoch=this.readEpoch;
     const f = await exec("sh", ["-c", FIND, "chat", kind, String(pid)], { on: this.machine });
-    if(address!==this.addr)return;
-    let path = f.stdout.trim().split("\n").pop() ?? "";
+    if(address!==this.addr||findEpoch!==this.readEpoch||this.historyClosed||this.swapping)return false;
+    if(f.code){this.logUnverified=true;throw new Error("Cannot locate the current session log.");}
+    let path = String(f.stdout??"").trim().split("\n").pop() ?? "";
     // Not in its session yet (no report, no turn): perhaps on its own start screen, which
     // shows as a card under an empty chat.
     if (!path && starting(t)) path = "pending";
     if (path === "pending") {
       // A Claude Code that hasn't written its first line yet has no file: an empty chat.
       if (this.phase === "finding") { this.kind = kind; this.conv = new Conversation(kind); this.start = 0; this.set("ready", cx); }
-      return;
+      this.logUnverified=true;
+      return false;
     }
-    if (!path) { if (this.phase !== "ready") this.set("none", cx); return; }
-    if (path !== this.path || kind !== this.kind) {
-      this.path = path;
-      this.kind = kind;
-      this.reset();
-      this.pinned = true;
-    }
+    if (!path) { this.logUnverified=true;if (this.phase !== "ready") this.set("none", cx); return false; }
+    this.acceptLog(path,kind);
     rememberChatSession(this, cx);
     // Record live remote ownership before any later reconnect loses its foreground.
     if(this.machine && !this.historical && !this.companion && this.path && this.remoteSaved !== `${address}|${pid}|${this.path}` && !this.remoteSaving && Date.now()-(this.remoteAttempt??0)>15000){
@@ -1489,8 +1514,20 @@ export default class Chat extends View {
     }
   }
 
+  acceptLog(path, kind) {
+    this.logUnverified=false;
+    if (path !== this.path || kind !== this.kind) {
+      this.path = path;
+      this.kind = kind;
+      this.reset();
+      this.pinned = true;
+    }
+  }
+
   // Shows another terminal from now on (the agent was restarted).
   follow_to(addr) {
+    this.refreshRequest=null;
+    this.refreshStatus=null;
     this.addr = addr;
     if (this.companion) companionAgent(this.companion, addr);
     this.flag();
@@ -1563,42 +1600,47 @@ export default class Chat extends View {
   }
 
   // The newest page first; after that, what the log gained since.
-  async pull(cx) {
-    if (!this.path) return;
+  async pull(cx, manual = false, replace = false) {
+    if (!this.path) {
+      if(manual)throw new Error("No recorded session log is available yet.");
+      return false;
+    }
     const path = this.path, epoch=this.readEpoch, previous=this.records, end=this.end;
     const current=()=>path===this.path&&epoch===this.readEpoch&&previous===this.records&&end===this.end&&!this.historyClosed;
-    if (this.start === null) {
-      const r = await this.log(["page", path, "999999999999999", String(PAGE)]);
-      if (!current()) return;
-      if (String(r.stdout).startsWith("lineage")) { this.reset(); this.set("history-unavailable", cx); return; }
-      if (r.code) return;
-      if (r.stdout.startsWith("missing")) { this.path = null; return; }
-      const { head, records: recs } = records(r.stdout);
-      if (head[0] !== "P") return;
-      const next=await this.rebuild(recs,cx);
-      if(!next||!current())return;
-      this.commitConversation(next,{start:Number(head[1]),end:Number(head[2]),records:recs,historyMode:head[3]??null});
-      this.stick = true;
-      this.phase = "ready";
-      cx.notify();
-      return;
+    const fail=()=>{throw new Error("Cannot read the recorded conversation. Try again.");};
+    const page=this.start===null||replace;
+    const r=await this.log(page?["page",path,"999999999999999",String(PAGE)]:["tail",path,String(end)]);
+    if(!current())return false;
+    if (String(r.stdout).startsWith("lineage")) {
+      if(manual)throw new Error("Retained conversation unavailable.");
+      this.reset();this.set("history-unavailable",cx);return false;
     }
-    const r = await this.log(["tail", path, String(this.end)]);
-    if (!current()) return;
-    if (String(r.stdout).startsWith("lineage")) { this.reset(); this.set("history-unavailable", cx); return; }
-    if (r.code) return;
-    if (r.stdout.startsWith("missing")) { this.path = null; return; }
-    const { head, records: recs } = records(r.stdout);
-    if (head[0] !== "T") return;
-    // Shorter than what was read: the file was replaced. Start over from its end.
-    if (Number(head[2]) < this.end) { this.reset(); return; }
-    if(!recs.length){this.end=Number(head[3]);return;}
+    if(r.code||String(r.stdout).startsWith("missing"))return fail();
+    const {head,records:recs}=records(r.stdout);
+    const offsets=head.slice(1,page?3:4).map(Number);
+    if(offsets.length!==(page?2:3)||offsets.some(n=>!Number.isSafeInteger(n)||n<0))return fail();
+    if(page){
+      if(head[0]!=="P"||offsets[0]>offsets[1])return fail();
+      const next=await this.rebuild(recs,cx);
+      if(!next||!current())return false;
+      if(replace){this.reset();this.pinned=true;}
+      this.commitConversation(next,{start:Number(head[1]),end:Number(head[2]),records:recs,historyMode:head[3]??null,logIdentity:head[4]??null});
+      this.stick=true;
+      this.phase="ready";
+      cx.notify();return true;
+    }
+    if(head[0]!=="T"||offsets[1]>offsets[2]||offsets[2]>offsets[0])return fail();
+    // A short file or another inode at the same path is a replacement, not
+    // an append. Keep the visible snapshot until its new page is verified.
+    if(Number(head[2])<end||(this.logIdentity&&head[4]&&head[4]!==this.logIdentity))return this.pull(cx,manual,true);
+    if(!recs.length){this.end=Number(head[3]);if(this.phase!=="ready"){this.phase="ready";cx.notify();}return true;}
     let all=await this.historyRecords(previous,recs,cx),start=this.start;
-    if(!all||!current())return;
+    if(!all||!current())return false;
     if(all.length>(this.finding?FIND_LIMITS.pageRecords:KEEP)&&!this.loadingEarlier){all=all.slice(-Math.floor((this.finding?FIND_LIMITS.pageRecords:KEEP)*0.75));start=all[0].off;}
     const next=await this.rebuild(all,cx);
-    if(!next||!current())return;
+    if(!next||!current())return false;
     this.commitConversation(next,{records:all,start,end:Number(head[3])});
+    this.phase="ready";
     // Your reactions just sent stay shown as sent until the log says the same.
     for (const [id, mine] of this.myReacts) {
       const logged = this.conv.reactions.get(id) ?? [];
@@ -1607,14 +1649,73 @@ export default class Chat extends View {
     }
     this.stick = true;
     if (this.call) this.callRecent();
-    cx.notify();
+    cx.notify();return true;
+  }
+
+  // One read lane for follow and Refresh. A click behind an automatic read
+  // queues one forced identity lookup, rather than joining an already sampled
+  // cursor. Later clicks share that request.
+  readLatest(cx, locateDue, request = null) {
+    if(!request&&this.logRead)return this.logRead;
+    const before=this.logRead??this.earlierRead, address=this.addr, epoch=this.readEpoch;
+    const work=(async()=>{
+      if(before)try{await before;}catch{}
+      if(this.historyClosed||address!==this.addr||(request&&epoch!==this.readEpoch))return false;
+      if(locateDue){
+        const located=await this.locate(cx,!!request);
+        if(located===false||this.historyClosed||address!==this.addr)return false;
+      }
+      if(request)request.epoch=this.readEpoch;
+      if(this.swapping||this.phase==="ended"||((this.role==="feature"||this.machine)&&this.phase==="unsupported")){
+        if(request)throw new Error("Conversation is not ready to read.");
+        return false;
+      }
+      const readEpoch=this.readEpoch;
+      let ok=await this.pull(cx,!!request);
+      // Earlier history can have committed while the new tail was being built.
+      // Retry against that cursor, never against a different conversation.
+      if(request&&!ok&&address===this.addr&&readEpoch===this.readEpoch&&!this.historyClosed)ok=await this.pull(cx,true);
+      if(request&&ok)request.epoch=this.readEpoch;
+      return ok;
+    })();
+    this.logRead=work;
+    const clear=()=>{if(this.logRead===work)this.logRead=null;};
+    work.then(clear,clear);
+    return work;
+  }
+
+  refreshChat(cx) {
+    if(this.refreshRequest||!this.addr||this.historyClosed)return;
+    const request=this.refreshRequest={address:this.addr,epoch:this.readEpoch};
+    this.refreshStatus="Refreshing…";cx.notify();
+    cx.spawn(async(cx)=>{
+      let status;
+      try{
+        const ok=await this.readLatest(cx,true,request);
+        status=ok?"Recorded messages checked":"Conversation changed. Try again.";
+      }catch(e){status=String(e?.message??"Could not refresh. Try again.");}
+      if(this.refreshRequest!==request)return;
+      this.refreshRequest=null;
+      if(!this.historyClosed&&this.addr===request.address){
+        this.refreshStatus=request.epoch===this.readEpoch?status:null;
+        cx.notify();
+      }
+    });
+  }
+
+  refreshBar(t) {
+    return h_flex().w_full().h(34).flex_none().px(10).gap(8).items_center()
+      .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).truncate().child(this.refreshStatus??""))
+      .child(button("chat-refresh","Refresh",{size:"xs",disabled:!!this.refreshRequest,onClick:(_e,cx)=>this.refreshChat(cx)}));
   }
 
   // The page before what is shown, when the person reaches the top. The row that was first
   // stays where it was: the list is scrolled back to it once the new rows are in.
   loadEarlier(cx) {
-    if (this.loadingEarlier || !this.start || !this.path || this.finding&&this.records.length>=FIND_LIMITS.pageRecords) return;
+    if (this.logRead || this.loadingEarlier || !this.start || !this.path || this.finding&&this.records.length>=FIND_LIMITS.pageRecords) return;
     this.loadingEarlier = true;
+    let finish;
+    const earlier=this.earlierRead=new Promise(resolve=>{finish=resolve;});
     const path = this.path, before = this.start, epoch=this.readEpoch, previous=this.records, end=this.end;
     const rows = this.rows();
     const first = rows[Math.min(rows.length - 1, Math.max(1, this.range?.start ?? 1))]?.id;
@@ -1624,7 +1725,7 @@ export default class Chat extends View {
         const r = await this.log(["page", path, String(before), String(this.finding?Math.min(PAGE,FIND_LIMITS.pageRecords-this.records.length):PAGE)]);
         if (r.code) return;
         const { head, records: recs } = records(r.stdout);
-        if (path !== this.path || this.start !== before || head[0] !== "P") return;
+        if (path !== this.path || this.start !== before || head[0] !== "P" || (this.logIdentity&&head[4]&&head[4]!==this.logIdentity)) return;
         const all=await this.historyRecords(recs,previous,cx);
         if(!all||epoch!==this.readEpoch||this.historyClosed)return;
         const next=await this.rebuild(all,cx);
@@ -1636,6 +1737,8 @@ export default class Chat extends View {
       } catch (e) {
         this.error = String(e?.message ?? e);
       } finally {
+        if(this.earlierRead===earlier)this.earlierRead=null;
+        finish();
         if(epoch===this.readEpoch&&!this.historyClosed){this.loadingEarlier = false;cx.notify();}
       }
     });
@@ -1649,11 +1752,11 @@ export default class Chat extends View {
     for (const s of want) this.results.set(s.id, null);
     for (const k of this.results.keys()) { if (this.results.size <= KEEP) break; this.results.delete(k); }
     const offs = [...new Set(want.map((s) => s.out))].slice(0, 40);
-    const path = this.path;
+    const path = this.path,epoch=this.readEpoch;
     cx.spawn(async (cx) => {
       try {
         const r = await this.log(["results", path, ...offs.map(String)]);
-        if (r.code || path !== this.path) return;
+        if (r.code || path !== this.path || epoch!==this.readEpoch || this.historyClosed) return;
         for (const part of r.stdout.split("\x1e").slice(1)) {
           const nl = part.indexOf("\n");
           const off = Number(part.slice(0, nl));
@@ -1673,7 +1776,11 @@ export default class Chat extends View {
     let last = 0;
     try { for (;;) {
       try {
-        if (!this.path || Date.now() - last > 4000) { last = Date.now(); await this.locate(cx); }
+        if(this.historyClosed)return;
+        const locateDue=!this.path||this.logUnverified||Date.now()-last>4000;
+        if(locateDue)last=Date.now();
+        await this.readLatest(cx,locateDue);
+        if(this.historyClosed)return;
         if((this.role==='feature'||this.machine)&&this.phase==='unsupported') { await cx.sleep(2000); continue; }
         if (this.phase === "ended" && !this.swapping) {
           // A thread stays open on its notice; ✕ closes it.
@@ -1698,7 +1805,6 @@ export default class Chat extends View {
           this.closeSelf();
           return;
         }
-        await this.pull(cx);
         if (this.historical) return;
         await this.lookJobs(cx);
         await this.flag();
@@ -1727,7 +1833,14 @@ export default class Chat extends View {
         // Here: wake on the log's folder changing, and look again now and then anyway.
         const dir = this.path.slice(0, this.path.lastIndexOf("/"));
         // One watch at a time: the folder may stay quiet for hours.
-        if (await wait.next(cx, dir, () => watchFolder(dir), 4000) === DISPOSED) return;
+        // A rejected watcher (or a synchronous open failure) is not the
+        // end of the log follower. Use its existing bounded polling fallback.
+        const watchFailed=Symbol("watch failed");
+        const wake=await wait.next(cx,dir,()=>{
+          try{return watchFolder(dir);}catch(e){return Promise.reject(e);}
+        },4000,()=>watchFailed);
+        if(wake===DISPOSED)return;
+        if(wake?.value===watchFailed)await cx.sleep(4000);
       } else {
         wait.clear();
         await cx.sleep(working ? 1500 : 4000);
@@ -2748,6 +2861,7 @@ export default class Chat extends View {
   // The Coordinator tab's chat empty again, ready to start the next Assistant.
   startFresh() {
     this.endedAssistant = false;
+    this.refreshRequest=null;this.refreshStatus=null;
     this.addr = null; this.path = null; this.reset(); this.phase = "fresh";
   }
 
@@ -6093,6 +6207,7 @@ export default class Chat extends View {
       // Files dropped anywhere on the chat go with the next message.
       .on_drop((e, cx) => { this.addFiles(attach.paths(e.paths ?? [])); this.saveSoon(cx); this.box.focus(); cx.notify(); });
 
+    if(this.addr&&!this.endedAssistant&&this.phase!=="ended")root.child(this.refreshBar(t));
     const review = this.reviewReady(t);
     if (review) root.child(review);
 

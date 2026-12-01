@@ -10,9 +10,9 @@ import { ChatReader } from "../core/chat-reader.js";
 import { reportMsg, subagentsOf } from "../core/chat-view.js";
 
 /** A page following a chat: told the reader (and the terminal now) each time the conversation changes. */
-export type Watcher = (reader: ChatReader, terminal: any) => void;
+export type Watcher = (reader: ChatReader, terminal: any, force?: boolean) => void;
 
-type Followed = { reader: ChatReader; pages: Set<Watcher>; busy: boolean; idleSince: number | null; ready: boolean;
+type Followed = { reader: ChatReader; pages: Set<Watcher>; reading?: Promise<void>; refresh?: Promise<void>; earlier?: Promise<void>; idleSince: number | null; ready: boolean;
   /** a change came while it was being read: read once more after */
   again?: boolean;
   /** its terminal's watch-only stream, and a read it asked for soon */
@@ -63,7 +63,7 @@ export class Chats {
 
   watch(addr: string, page: Watcher) {
     let f = this.followed.get(addr);
-    if (!f) this.followed.set(addr, (f = { reader: readerFor(this.io, addr), pages: new Set(), busy: false, idleSince: null, ready: false }));
+    if (!f) this.followed.set(addr, (f = { reader: readerFor(this.io, addr), pages: new Set(), idleSince: null, ready: false }));
     f.pages.add(page);
     f.idleSince = null;
     if (f.ready) page(f.reader, this.hub.terminals.get(addr));
@@ -86,9 +86,20 @@ export class Chats {
   /** The reader of a chat someone follows now, else null. */
   reader(addr: string) { return this.followed.get(addr)?.reader ?? null; }
 
-  async earlier(addr: string) {
-    const f = this.followed.get(addr);
-    if (f && (await f.reader.earlier())) this.publish(addr, f);
+  earlier(addr: string) {
+    const f=this.followed.get(addr);
+    if(!f)return Promise.resolve();
+    if(f.earlier)return f.earlier;
+    const before=f.reading,epoch=f.reader.epoch;
+    const work=(async()=>{
+      if(before)try{await before;}catch{}
+      if(this.followed.get(addr)!==f||epoch!==f.reader.epoch)return;
+      if(await f.reader.earlier())this.publish(addr,f);
+    })();
+    f.reading=f.earlier=work;
+    const clear=()=>{if(f.reading===work)f.reading=undefined;if(f.earlier===work)f.earlier=undefined;};
+    work.then(clear,clear);
+    return work;
   }
 
   /** Its terminal drew something: read its log soon (at once, else NUDGE after the last read). */
@@ -114,28 +125,57 @@ export class Chats {
     } catch { f.stream = undefined; }
   }
 
-  private async tick(addr: string) {
+  /** An explicit refresh joins other clicks, but queues behind a read which
+   *  may have sampled the file before the click. No launches or recovery. */
+  refresh(addr: string, historyKey?: string) {
+    const f=this.followed.get(addr);
+    if(!f||!f.pages.size)throw new Error("Chat is not open. Try again.");
+    if(historyKey&&historyKey!==f.reader.historyKey)throw new Error("Conversation changed. Try again.");
+    if(f.refresh)return f.refresh;
+    const work=(async()=>{
+      while(f.reading)try{await f.reading;}catch{}
+      if(this.followed.get(addr)!==f||!f.pages.size||(historyKey&&historyKey!==f.reader.historyKey))
+        throw new Error("Conversation changed. Try again.");
+      await this.tick(addr,true);
+    })();
+    f.refresh=work;
+    const clear=()=>{if(f.refresh===work)f.refresh=undefined;};
+    work.then(clear,clear);
+    return work;
+  }
+
+  private tick(addr: string, force = false): Promise<void> {
     const f = this.followed.get(addr);
-    if (!f) return;
-    if (f.busy) { f.again = true; return; }
+    if (!f) return Promise.resolve();
+    if (f.reading) { f.again = true; return force ? f.reading : f.reading.catch(()=>{}); }
     if (!f.pages.size && f.idleSince && Date.now() - f.idleSince > 60_000) {
       this.followed.delete(addr);
       if (f.soon) clearTimeout(f.soon);
       f.stream?.close();
-      return;
+      return Promise.resolve();
     }
+    const work=this.read(addr,f,force);
+    f.reading=work;
+    const clear=()=>{if(f.reading===work)f.reading=undefined;};
+    work.then(clear,clear);
+    return work;
+  }
+
+  private async read(addr: string,f: Followed,force: boolean) {
     // no page on it now: its stream goes (it comes back with the next page)
     if (!f.pages.size && f.stream) { f.stream.close(); f.stream = undefined; }
     else void this.stream(addr, f);
-    f.busy = true;
     f.again = false;
     f.last = Date.now();
     try {
       const remote=addr.includes('/')&&!addr.startsWith('log:');
       // Do not present a stale remote report as the current foreground.
-      const t = remote ? (this.hub.connected?await this.hub.call('terminal.get',{terminal:addr}).catch(()=>null):null) : await withForeground(addr, this.hub.terminals.get(addr));
-      let changed = await f.reader.locate(t);
-      if(remote&&f.reader.path&&foregroundKind(t)&&f.pages.size){
+      const t = f.reader.pinned ? null : force
+        ? await this.hub.call('terminal.get',{terminal:addr}).catch(()=>null)
+        : remote ? (this.hub.connected?await this.hub.call('terminal.get',{terminal:addr}).catch(()=>null):null) : await withForeground(addr, this.hub.terminals.get(addr));
+      if(force&&!f.reader.pinned&&(!t||t.address!==addr))throw new Error("Cannot verify the current agent. Try again.");
+      let changed = await f.reader.locate(t,force);
+      if(!force&&remote&&f.reader.path&&foregroundKind(t)&&f.pages.size){
         const signature=`${t.foreground.pid}|${f.reader.path}`;
         if(f.recoverySaved!==signature&&Date.now()-(f.recoveryAttempt??0)>15000){
           f.recoveryAttempt=Date.now();
@@ -145,25 +185,25 @@ export class Chats {
           void reopenRemote({hc,exec:(machine:string,args:string[])=>exec(this.hub,args,machine,30)},addr,terminalStamp(t)).then(()=>{f.recoverySaved=signature;}).catch(()=>{});
         }
       }
-      if (await f.reader.pull()) changed = true;
-      if (await f.reader.lookJobs()) changed = true;
+      if (await f.reader.pull(force)) changed = true;
+      if (!force&&await f.reader.lookJobs()) changed = true;
       // its CLI says it does something else now (a status change, no new line in its log): told too
       const said = JSON.stringify([t?.state, t?.status?.state ?? t?.status, reportMsg(t)]);
       if (said !== f.said) { f.said = said; changed = true; }
       const kids = subagentsOf([...this.hub.terminals.values()], addr).map((k: any) => `${k.address}:${k.status}:${k.ended ?? ""}`).join(" ");
       if (kids !== (f.kids ?? "")) { f.kids = kids; changed = true; }
-      if (changed || !f.ready) this.publish(addr, f);
+      if(force&&(!f.pages.size||this.followed.get(addr)!==f))throw new Error("Chat is not open. Try again.");
+      if (force || changed || !f.ready) this.publish(addr, f, force, force ? t : this.hub.terminals.get(addr));
     } catch (err) {
+      if(force)throw err;
       console.error(`chat ${addr}: ${(err as Error).message}`);
     } finally {
-      f.busy = false;
       if (f.again) this.nudge(addr);
     }
   }
 
-  private publish(addr: string, f: Followed) {
+  private publish(addr: string, f: Followed, force = false, t: any = this.hub.terminals.get(addr)) {
     f.ready = true;
-    const t = this.hub.terminals.get(addr);
-    for (const page of f.pages) page(f.reader, t);
+    for (const page of f.pages) page(f.reader, t, force);
   }
 }

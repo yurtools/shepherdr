@@ -798,6 +798,7 @@ export function connect() {
     watchVisible()
   }
   sock.onmessage = (ev) => {
+    if (ws!==sock)return
     if (pinging) clearTimeout(pinging)
     pinging = null
     const msg = JSON.parse(ev.data) as ServerEvent

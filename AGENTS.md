@@ -24,6 +24,8 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   `git archive` of the tree, since `herdr_task` lives beside `bin/`.
 - Run full Python installer discovery after the web build finishes: it copies `web/dist`, and Vite replaces
   that directory during builds, so running both at once can break the copy.
+- For helper sync regression tests, `test/test_machine_sync.py` enforces the serialized stdin ceiling and executes
+  the actual `INSTALL` script in isolated scratch homes; build web first to include the real viewer fixture.
 - If sandbox-injected `.agents`/`.codex`/`.aws` entries break installer source copies, test a clean `git archive`
   of the tested commit without `node_modules`; do not copy injected entries or weaken home guards.
 - herdr-browser's library check: `test/test_herdr_browser_libs.py` fakes ldd and agent-browser; a real missing-library
@@ -52,6 +54,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - For missing linked spaces, compare redacted `herdr-app ls` and machine-scoped `doc.get` counts; failed
   `workspace.role.starts` receipts and finished shell records distinguish Assistant-start cleanup from discovery.
   Never confirm a disposable first-tab close: last-tab close deletes its space.
+- For linked Assistant failures, compare the target's redacted `machines.stats.agents` and `workspace.role.starts`
+  in app `shared.json` with `command -v` and profile metadata through the existing hc link; a missing named
+  account is not a missing CLI.
 - After reboot, a kept Feature terminal can retain `state=live` and its role/chat labels while its foreground is Bash;
   inspect bounded core metadata and the saved Feature session before treating it as an available Assistant.
 - For a restored native Feature test, `herdr-app do tab.select --id <verified-tab>` selects its space and tab directly,
@@ -90,6 +95,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - Real Codex Advice verification must cover marked `response_item/message/user` records as well as legacy
   `event_msg/user_message` fixtures. A completed provider turn alone does not prove that the installed
   Advice reader attached its reply to the original card.
+  A bounded transcript tail can omit `task_started`; bind native user and assistant turn IDs to `task_complete`.
+  Verify attachment with an exact scratch attempt's observer result and `core/asks.js` `permissionAdvice`,
+  without creating a live permission request.
 - A branch's web app with live data, the installed one untouched: `vite preview` of its build behind
   `tailscale serve --set-path`, proxying `/api` (changeOrigin, origin header) to the serving machine's `/shepherdr`
   (`shepherdr web status` says which). Put the Mac mini back on the release the same way from
@@ -139,6 +147,7 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   refused under test).
 - Bun.spawn ignores a PATH changed inside a test: point the service at fakes with `SHEPHERDR_HERDR_APP` / `SHEPHERDR_HC`.
 - `bun test` from service/ alone skips bunfig's preload (2 false failures): run `bun test service core web` from the repo root.
+- When `workspace-store.js` imports copied `./core` helpers, test the regenerated mod copy rather than `lib/workspace-store.js`; `lib/` has no `core/` folder.
 - Window-mod methods that need `cx.spawn`'s result in a bun test: give the stub cx a spawn that keeps the promise (see the
   #1010 tests in service/spaces-sidebar.test.ts). ShepherdrSettings menus go through `mods/shepherdr-settings/over.js`.
 - Window-mod render tests: `bun test` in service/ with `mock.module` for gpui-kit/gpui-base and herdr via
@@ -153,6 +162,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   or a policy helper; it does not exercise actual pointer events.
 - For the permission browser fixture, poll its loopback `/fixture/state` JSON and confirm the WebSocket
   connection count on reconnect; an async `waitForFunction` predicate alone did not reliably establish the transition.
+- For native task timeline proof, copy `mods/chat` into scratch, rename `main.js` to `chat.js`, copy
+  `test/fixtures/chat-task-timeline-native.js` as `main.js` and run `herdr-app check --print-spec`; it
+  materializes synthetic history/news, not pixels or live events.
 - For Chat footer proof, copy `mods/chat` into scratch, rename its `main.js` to `chat.js`, copy
   `test/fixtures/chat-footer-native.js` as `main.js`, and run `herdr-app check --print-spec`.
   Count labels and clocks from the materialized description, not as evidence of native pixels or pointer events.
@@ -196,6 +208,8 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 
 ## Add-ons
 
+- `test_no_hover_tooltips` in `test/test_repo.py` enforces the existing no-hover-popup convention:
+  no native `.tooltip()` or web `title=` hover tooltips. Retain accessible labels for icon-only controls.
 - `lib/addons.json` lists every mod by add-on; a new mod goes in one (the tests check). Shared modules have one
   source in `lib/`: edit it, run `bin/sync-shared`. The add-ons' switches and how they work: [docs/addons.md](docs/addons.md).
 - Mod names, the layout's node ids and `keys.json` contexts are what people's state and keys hang on: change them

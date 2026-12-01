@@ -16,6 +16,14 @@ Assistants, Feature Assistants, resumed sessions and **Beside** views. Use the
 existing **Chat / Terminal** switch to change views of the same running agent.
 Opening an already-open view focuses it and keeps its current selection.
 
+Chat follows the running agent's recorded conversation automatically. If a
+message seems late, choose **Refresh** at the top of Chat (native or web).
+Refresh checks the current session's recorded messages again; it does not
+send anything, restart the agent, or clear your draft. If the log cannot be
+read, try Refresh again when it is available. Chat is not a copy of Terminal
+scrollback: commands, menus, output or messages the provider did not record
+in its supported conversation log may be visible only in Terminal.
+
 Feature status includes its live workers, so a waiting Feature Assistant with a
 working worker shows **Working · 1 worker**, rather than Paused. Worker Chat selects
 the main CLI conversation even when Codex also holds internal Auto-review logs.

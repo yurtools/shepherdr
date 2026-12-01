@@ -605,6 +605,13 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     else { await io.hc(["keys", a, "esc", "esc"]); await Bun.sleep(500); if (back > 1) await io.hc(["keys", a, ...Array(back - 1).fill("left")]); }
     return { ok: true, terminal: true };
   }
+  if (b?.type === "chat-refresh" && typeof b.chat === "string") {
+    const addr=chat(b.chat);
+    if(!compat.refreshChat)throw new Error("Refresh is unavailable. Try again.");
+    await compat.refreshChat(addr,typeof b.historyKey==="string"?b.historyKey:undefined);
+    if(compat.addrOf(b.chat)!==addr)throw new Error("Conversation changed. Try again.");
+    return {ok:true};
+  }
   if (b?.type === "earlier" && typeof b.chat === "string") {
     // the chat scrolled to its top ("Loading earlier…"): the log's page before what it shows
     await (compat as any).earlier?.(chat(b.chat));

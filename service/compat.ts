@@ -301,6 +301,7 @@ export class Compat {
 
   /** The reader of a chat someone follows now (service/chats.ts), set by main. */
   reader: ((addr: string) => any) | null = null;
+  refreshChat: ((addr: string, historyKey?: string) => Promise<void>) | null = null;
 
   /** This machine's artifacts (service/artifacts.ts), set by main: notes and answers go through it. */
   artifacts: { say(id: string, v: number, text: string, spot?: string, machine?: string | null): Promise<unknown> } | null = null;

@@ -101,3 +101,58 @@ test("a local agent's chat is found when the live list lacks its foreground", as
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("web Refresh resolves the exact foreground, queues behind a sampled tail, and republishes to its watcher", async () => {
+  const { Live } = await import("./live.ts");
+  const { act } = await import("./actions.ts");
+  const { appendFileSync } = await import("node:fs");
+  const h=hub();
+  const term={address:"t92",state:"live",pid:4000,created_ms:1,argv:["claude"],cwd:"/work/demo",labels:{},foreground:{name:"claude",pid:4242,argv:["claude"],cwd:"/work/demo"}};
+  feed(h,"restarted","t92",term);
+  const client=(h as any).client,call=client.call;
+  let lookups=0,fail=false;
+  client.call=async(method:string,p:any)=>{
+    if(method==="terminal.get"){lookups++;expect(p.terminal).toBe("t92");if(fail)throw Error("offline");return term;}
+    expect(method).toBe("machine.exec");return call(method,p);
+  };
+  const chats=new Chats(h);
+  const live=new Live(h,{on(){},load:async()=>({})} as any,()=>null,"test");
+  const compat:any={
+    addrOf:(k:string)=>k==="fixture/chat"?"t92":null,
+    chat:(k:string,r:any)=>({key:k,historyKey:r.historyKey,messages:r.conv?.items.map((i:any)=>i.text)??[]}),
+    refreshChat:(a:string,historyKey?:string)=>chats.refresh(a,historyKey),
+  };
+  live.chats=chats;live.compat=compat;
+  const events:any[]=[];
+  const ws:any={data:{who:"demo"},readyState:1,getBufferedAmount:()=>0,send:(t:string)=>{const m=JSON.parse(t);if(m.type==="chat")events.push(m.chat)}};
+  live.join(ws);live.message(ws,JSON.stringify({type:"watch",chats:["fixture/chat"]}));
+  for(let i=0;i<50&&chats.reader("t92")?.state!=="ready";i++)await Bun.sleep(20);
+  const reader=chats.reader("t92")!,historyKey=reader.historyKey;
+  expect(reader.state).toBe("ready");
+  const original=reader.log.bind(reader);
+  let release!:()=>void,reads=0;
+  reader.log=async(args:string[])=>{
+    const result=await original(args);
+    if(++reads===1)await new Promise<void>(r=>{release=r});
+    return result;
+  };
+  const auto=(chats as any).tick("t92");
+  for(let i=0;i<100&&!release;i++)await Bun.sleep(10);
+  expect(release).toBeDefined();
+  appendFileSync(log,JSON.stringify({isSidechain:false,type:"assistant",uuid:"refresh-message",message:{role:"assistant",content:[{type:"text",text:"Latest reply recorded from Terminal"}]}})+"\n");
+  const one=chats.refresh("t92",historyKey),two=chats.refresh("t92",historyKey);
+  expect(one).toBe(two);expect(lookups).toBe(0);
+  release();await auto;await one;
+  expect(lookups).toBe(1);expect(reader.historyKey).toBe(historyKey);
+  expect(events.at(-1).messages.filter((x:string)=>x==="Latest reply recorded from Terminal")).toHaveLength(1);
+  const n=events.length;
+  await act(h,{type:"chat-refresh",chat:"fixture/chat",historyKey},compat);
+  expect(events.length).toBeGreaterThan(n); // same snapshot is explicitly retransmitted
+  expect(events.at(-1).messages.filter((x:string)=>x==="Latest reply recorded from Terminal")).toHaveLength(1);
+  fail=true;const previous=reader.conv;
+  await expect(act(h,{type:"chat-refresh",chat:"fixture/chat",historyKey},compat)).rejects.toThrow("Cannot verify");
+  expect(reader.conv).toBe(previous);
+  fail=false;await act(h,{type:"chat-refresh",chat:"fixture/chat",historyKey},compat);
+  live.leave(ws);
+  expect(()=>chats.refresh("t92",historyKey)).toThrow("Chat is not open");
+});

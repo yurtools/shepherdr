@@ -37,6 +37,8 @@ export class ChatReader {
     this.records = [];
     this.conv = null;
     this.historyMode = null;
+    this.logIdentity = null;
+    this.logUnverified = false;
     this.bg = new BgJobs(); // what it left running in the background
     this.state = "finding"; // finding | pending (no log yet) | ready | none (not a chat agent) | missing
   }
@@ -54,19 +56,25 @@ export class ChatReader {
   }
 
   // Finds the log of the agent this terminal runs now (t: its herdr-core record). -> true when it changed.
-  async locate(t) {
+  async locate(t, force = false) {
     if (this.pinned) return false;
     const kind = this.machine ? foregroundKind(t) : kindOf(t);
     const pid = t?.foreground?.pid;
+    if (force && (t?.state!=="live" || !kind || !Number.isInteger(pid) || pid<=0)) throw new Error("Cannot verify the current agent. Try again.");
     if (!kind || !pid) { const was = this.state; if (was !== "none") { this.reset(); this.state = "none"; } return was !== "none"; }
     const same = this.path && this.kind === kind && this.pid === pid;
     // Rewind, /clear and /resume can change the rollout *without* replacing
     // the CLI process. Re-resolve the live writer, as the native chat does.
-    if (same && Date.now() - (this.locatedAt ?? 0) < 4000) return false;
+    if (!force && !this.logUnverified && same && Date.now() - (this.locatedAt ?? 0) < 4000) return false;
+    const epoch=this.epoch;
     const f = await this.io.sh(FIND, ["chat", kind, String(pid)], this.machine);
+    if(epoch!==this.epoch){if(force)throw new Error("Conversation changed. Try again.");return false;}
+    if(f.code){this.logUnverified=true;throw new Error("Cannot locate the current session log.");}
     this.locatedAt = Date.now();
     const path = String(f.stdout ?? "").trim().split("\n").pop() ?? "";
     if (path === "pending" || !path) {
+      this.logUnverified=true;
+      if(force)throw new Error("Cannot read the current session log yet.");
       if (same) return false; // a writer can briefly close during a native rewind
       const was = this.state;
       this.reset();
@@ -76,6 +84,7 @@ export class ChatReader {
       if (this.state === "pending") { this.conv = new Conversation(kind); this.start = 0; }
       return was !== this.state;
     }
+    this.logUnverified=false;
     if (path === this.path && kind === this.kind) { this.pid = pid; return false; }
     this.reset();
     this.path = path;
@@ -116,50 +125,59 @@ export class ChatReader {
   }
 
   // The newest page first; after that, what the log gained since. -> true when there's something new.
-  async pull() {
-    if (!this.path) return false;
-    const path = this.path;
-    if (this.start === null) {
-      const r = await this.log(["page", path, "999999999999999", String(PAGE)]);
-      if (path !== this.path) return false;
-      if (String(r.stdout).startsWith("lineage")) {
-        if (this.state === "lineage") return false;
-        this.conv = null; this.records = []; this.start = null; this.end = 0; this.state = "lineage";
-        return true;
+  async pull(strict = false, replace = false) {
+    if (this.logUnverified) {
+      if(strict)throw new Error("Cannot verify the current session log.");
+      return false;
+    }
+    if (!this.path) {
+      if(strict)throw new Error("No recorded session log is available yet.");
+      return false;
+    }
+    const path=this.path,epoch=this.epoch,previous=this.records,end=this.end;
+    const current=()=>path===this.path&&epoch===this.epoch&&previous===this.records&&end===this.end;
+    const fail=(message)=>{if(strict)throw new Error(message);return false;};
+    const page=this.start===null||replace;
+    const r=await this.log(page?["page",path,"999999999999999",String(PAGE)]:["tail",path,String(end)]);
+    if(!current())return fail("Conversation changed. Try again.");
+    if(String(r.stdout).startsWith("lineage")){
+      if(strict)throw new Error("Retained conversation unavailable.");
+      if(this.state==="lineage")return false;
+      this.conv=null;this.records=[];this.start=null;this.end=0;this.state="lineage";return true;
+    }
+    if(r.code)return fail("Cannot read the recorded conversation. Try again.");
+    if(String(r.stdout).startsWith("missing")){
+      if(strict)throw new Error("Cannot read the recorded conversation. Try again.");
+      if(this.state==="missing")return false;
+      // Keep the exact path and cursor so a transient missing file can recover
+      // (including fixed history); never publish another log's bytes into it.
+      this.state="missing";return true;
+    }
+    const {head,records:recs}=records(r.stdout);
+    const offsets=head.slice(1,page?3:4).map(Number);
+    if(offsets.length!==(page?2:3)||offsets.some(n=>!Number.isSafeInteger(n)||n<0))return fail("Cannot read the recorded conversation. Try again.");
+    if(page){
+      if(head[0]!=="P"||offsets[0]>offsets[1])return fail("Cannot read the recorded conversation. Try again.");
+      const conv=new Conversation(this.kind);conv.feed(recs);
+      if(replace){
+        const {kind,pid,pinned,locatedAt}=this;
+        this.reset();Object.assign(this,{path,kind,pid,pinned,locatedAt});
       }
-      if (r.code) return false;
-      if (String(r.stdout).startsWith("missing")) { this.path = null; this.state = "missing"; return true; }
-      const { head, records: recs } = records(r.stdout);
-      if (head[0] !== "P") return false;
-      this.start = Number(head[1]);
-      this.end = Number(head[2]);
-      this.records = recs;
-      this.historyMode = head[3] ?? null;
-      this.rebuild();
-      this.state = "ready";
+      Object.assign(this,{start:Number(head[1]),end:Number(head[2]),records:recs,historyMode:head[3]??null,logIdentity:head[4]??null,conv,state:"ready"});
       return true;
     }
-    const r = await this.log(["tail", path, String(this.end)]);
-    if (path !== this.path) return false;
-    if (String(r.stdout).startsWith("lineage")) {
-      this.conv = null; this.records = []; this.start = null; this.end = 0; this.state = "lineage";
-      return true;
+    if(head[0]!=="T"||offsets[1]>offsets[2]||offsets[2]>offsets[0])return fail("Cannot read the recorded conversation. Try again.");
+    if(Number(head[2])<end||(this.logIdentity&&head[4]&&head[4]!==this.logIdentity))return this.pull(strict,true);
+    const recovered=this.state!=="ready";
+    if(!recs.length){this.end=Number(head[3]);this.state="ready";return recovered;}
+    let all=[...previous,...recs],start=this.start;
+    if(all.length>this.keep){
+      all=all.slice(-Math.floor(this.keep*0.75));start=all[0].off;
     }
-    if (r.code) return false;
-    if (String(r.stdout).startsWith("missing")) { this.path = null; this.state = "missing"; return true; }
-    const { head, records: recs } = records(r.stdout);
-    if (head[0] !== "T") return false;
-    // Shorter than what was read: the file was replaced. Start over from its end.
-    if (Number(head[2]) < this.end) { const p = this.path, k = this.kind, pid = this.pid; this.reset(); Object.assign(this, { path: p, kind: k, pid }); return this.pull(); }
-    this.end = Number(head[3]);
-    if (!recs.length) return false;
-    this.records.push(...recs);
-    if (this.records.length > this.keep) {
-      // Down to three quarters, so the rebuild is now and then, not on every message.
-      this.records = this.records.slice(-Math.floor(this.keep * 0.75));
-      this.start = this.records[0].off;
-      this.rebuild();
-    } else this.conv.feed(recs);
+    // Publish data and cursor together. A decode failure cannot consume
+    // unrendered bytes or mutate the currently published conversation.
+    const conv=new Conversation(this.kind);conv.feed(all);
+    Object.assign(this,{records:all,start,end:Number(head[3]),conv,state:"ready"});
     return true;
   }
 
@@ -170,8 +188,9 @@ export class ChatReader {
     const want = (steps ?? []).filter((s) => s.out !== undefined);
     if (!want.length || !this.path) return out;
     const offs = [...new Set(want.map((s) => s.out))].slice(0, 40);
+    const epoch=this.epoch;
     const r = await this.log(["results", this.path, ...offs.map(String)]);
-    if (r.code) return out;
+    if (r.code||epoch!==this.epoch) return out;
     for (const part of String(r.stdout ?? "").split("\x1e").slice(1)) {
       const nl = part.indexOf("\n");
       const off = Number(part.slice(0, nl));
@@ -188,7 +207,7 @@ export class ChatReader {
     const r = await this.log(["page", path, String(before), String(Math.min(PAGE,FIND_LIMITS.pageRecords-this.records.length))]);
     if (r.code) return false;
     const { head, records: recs } = records(r.stdout);
-    if (epoch !== this.epoch || path !== this.path || this.start !== before || head[0] !== "P" || this.records.length + recs.length > FIND_LIMITS.pageRecords) return false;
+    if (epoch !== this.epoch || path !== this.path || this.start !== before || head[0] !== "P" || (this.logIdentity&&head[4]&&head[4]!==this.logIdentity) || this.records.length + recs.length > FIND_LIMITS.pageRecords) return false;
     this.start = Number(head[1]);
     this.records = [...recs, ...this.records];
     // Explicitly loaded history should not vanish on the next streamed reply.

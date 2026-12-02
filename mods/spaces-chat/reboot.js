@@ -17,13 +17,14 @@ function keyActivate(el, action) {
 }
 export function rebootButton(id, scope, t, collapsed=false, top=false) {
   const action=()=>openReboot(scope);
+  const recorded=top&&localStorage.getItem('reboot.recorded')==='yes';
   return keyActivate(div().id(id).h(collapsed?18:22).w(top&&!collapsed?64:collapsed?18:22).flex_none().rounded(RADIUS.control).flex().items_center().justify_center()
     .accessibility_label('Managed agent controls for '+(top?'Spaces':scope[0]?.name??'This computer'))
     .text_color(t.muted).cursor_pointer().hover(s=>s.bg(t.hover))
     .on_mouse_down('left',(_e,cx)=>cx.stop_propagation())
     .on_click((_e,cx)=>{cx.stop_propagation();action();})
-    .child(top&&!collapsed?'⏻ Reboot':'⏻')
-    .when(top&&localStorage.getItem('reboot.recorded')==='yes',el=>el.text_color(amber()).accessibility_label('Managed agent controls for Spaces, recorded preparation; open to verify')),action);
+    .child(top&&!collapsed?(recorded?'⏻ Prep':'⏻ Reboot'):'⏻')
+    .when(recorded,el=>el.text_color(amber()).accessibility_label('Managed agent controls for Spaces, recorded preparation; open to verify')),action);
 }
 const nativeIo={hc,invoke:(argv,on)=>exec(argv[0],argv.slice(1),{on,timeout:45})};
 

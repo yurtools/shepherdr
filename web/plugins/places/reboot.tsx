@@ -26,10 +26,10 @@ export function RebootButton({ machines, top = false }: { machines: Machine[]; t
     }).catch(()=>undefined)
     return ()=>{live=false}
   }, [top])
-  return <button type="button" aria-label={`Managed agent controls for ${name}`} aria-haspopup="dialog"
+  return <button type="button" aria-label={`Managed agent controls for ${name}${active && top ? ", recorded preparation; open to verify" : ""}`} aria-haspopup="dialog"
     className={clsx('hit relative z-1 flex shrink-0 items-center justify-center rounded-md text-fg3 hover:bg-sel hover:text-fg',top?'h-6 gap-1 px-2 phone:h-8':'size-6 phone:size-8')}
     onPointerDown={e => e.stopPropagation()} onClick={e => { e.stopPropagation(); show(machines) }}>
-    <PowerIcon className="size-3.5 phone:size-4" aria-hidden />{top ? <span>Reboot</span> : null}
+    <PowerIcon className="size-3.5 phone:size-4" aria-hidden />{top ? <span>{active ? "Preparation" : "Reboot"}</span> : null}
     {active && top ? <span className="absolute right-0 top-0 grid size-2 place-items-center rounded-full bg-amber-500" aria-label="Recorded preparation" /> : null}
   </button>
 }
@@ -72,7 +72,7 @@ function Preparation({ scope: selected }: { scope: RebootScopeEntry[] }) {
       a.tone === 'red' ? 'border-red-500/60 bg-red-500/10 text-red-700 dark:text-red-300' :
       a.tone === 'yellow' ? 'border-amber-500/65 bg-amber-500/10 text-amber-800 dark:text-amber-300' : 'border-edge bg-hover text-fg')}
     onClick={() => void go(a.request)}>{a.label}</button>
-  return <Dialog title={screen?.title ?? 'Managed agent controls'} safe large cancel="Close" onCancel={close}
+  return <Dialog title={screen?.title ?? 'Managed agent controls'} safe wide large={Boolean(view?.state)} cancel="Close" onCancel={close}
     buttons={<span className="text-xs text-fg3 self-center">{busy ? 'Checking owner receipts…' : 'Closing never releases a hold.'}</span>}>
     <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1 pb-2" aria-busy={busy}>
       {error ? <div role="alert" className="my-2 rounded-lg border border-red-500/40 p-3 text-need-fg">{error}<button className="ml-2 rounded border border-edge px-3 py-2 text-fg" disabled={busy} onClick={()=>void go({op:'open'})}>Reopen</button></div> : null}

@@ -356,8 +356,12 @@ export default class Files extends View {
   tab(context) {
     const space = spaces().find(s => s.active);
     if (!space || space.id !== context.space || (space.machine ?? null) !== context.on) return null;
+    // Prefer the selected tab in the owner layout. Focus can still report
+    // the previous tab during a structural switch.
+    const active = space.tabs?.find(t => t.active);
+    if (active) return active.id;
     const focus = focused();
-    return focus?.space === space.id && space.tabs?.some(t => t.id === focus.tab) ? focus.tab : space.tabs?.find(t => t.active)?.id ?? null;
+    return focus?.space === space.id && space.tabs?.some(t => t.id === focus.tab) ? focus.tab : null;
   }
 
   rowClick(guard, open, e, cx) {

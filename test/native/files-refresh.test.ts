@@ -312,8 +312,11 @@ test.skipIf(baseline)("root/machine/tab switch, remote link loss and replacement
   machineState = "ready"; await settle(p); expect(lane(p).good).toBe(good);
   remoteClick({}, c.cx); await c.run(c.t + 10); noActions(); // old authority not revived
   render(p); const nowClick = handler(byId("file-remote.txt"), "on_click")!;
-  focus = { space: "remote-owner", tab: "new-tab" }; active.tabs = [{ id: "new-tab", active: true }];
+  // The host's focus report can still name the previous tab while the
+  // actual active tab has changed. A retained row must not act there.
+  active.tabs = [{ id: "remote-owner-tab", active: false }, { id: "new-tab", active: true }];
   nowClick({}, c.cx); await c.run(c.t + 5); noActions();
+  focus = { space: "remote-owner", tab: "new-tab" };
   render(p); const oldLinkMenu = handler(byId("file-remote.txt"), "on_mouse_down")!;
   link = "replacement-id"; put("/elsewhere", [file("replacement.txt")], "remote");
   oldLinkMenu({ position: {} }, c.cx); await c.run(c.t + 3);

@@ -179,6 +179,9 @@ test.skipIf(baseline)("manual burst, watchdog registration, equal recovery, real
   expect(c.intervals.map(x => x.ms)).toEqual([10000, 10000, 60000]);
   p.setFilters(["todo", "ready"]); p.here = true; p.query.set_value("Fixture");
   shared.set("tasks.pinned", [":/synthetic#1"]); shared.set("tasks.group", "status");
+  const thread = { key: { machine: null, folder: "/synthetic", slug: "fixture", id: 2 }, task: "FIX-2", space: "owner", open: true, mode: "chat" };
+  const bySpace = { '[null,"owner"]': thread };
+  shared.set("tasks.thread", thread); shared.set("tasks.thread.bySpace", bySpace);
   p.searching = true;
   const query = p.query, focus = p.listFocus, shut = p.shutKeys;
   render(p); const refresh = handler(byId("task-refresh"), "on_click");
@@ -195,6 +198,8 @@ test.skipIf(baseline)("manual burst, watchdog registration, equal recovery, real
   expect(p.query).toBe(query); expect(query.value()).toBe("Fixture"); expect(p.listFocus).toBe(focus); expect(p.shutKeys).toBe(shut);
   expect(p.filters).toEqual(["ready", "todo"]); expect(p.here).toBe(true); expect(p.searching).toBe(true);
   expect(shared.get("tasks.pinned")).toEqual([":/synthetic#1"]); expect(shared.get("tasks.group")).toBe("status");
+  expect(shared.get("tasks.thread")).toBe(thread); expect(shared.get("tasks.thread.bySpace")).toBe(bySpace);
+  expect(query.focuses).toBe(0); expect(focus.focuses).toBe(0);
   expect(byId("task-list").calls).toContainEqual(["track_focus", [focus]]);
   expect(commands).toEqual([]);
 });

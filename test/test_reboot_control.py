@@ -6,7 +6,8 @@ import unittest
 from types import SimpleNamespace
 from unittest import mock
 
-from test_reboot_inventory import Inventory, FakeCore, CORE
+import test_reboot_inventory as fixtures
+from test_reboot_inventory import FakeCore, CORE
 from herdr_task import admission as A, reboot as B, reboot_control as C, revive as R, reboot_resume as RR, features as F, feature_session as S, feature_launch as L, launch as W, store, base, commands, tick, takeover
 
 WRITER, ATOMIC = F.writer, F.atomic
@@ -63,10 +64,10 @@ class StopFake(FakeCore):
 
 
 class Control(unittest.TestCase):
-    patch, agent, feature, worker = Inventory.patch, Inventory.agent, Inventory.feature, Inventory.worker
+    patch, agent, feature, worker = fixtures.Inventory.patch, fixtures.Inventory.agent, fixtures.Inventory.feature, fixtures.Inventory.worker
 
     def setUp(self):
-        Inventory.setUp(self)
+        fixtures.Inventory.setUp(self)
         self.core = StopFake(self)
         self.exited = set()
         self.patch(C, 'absent_process', lambda pid, start: pid in self.exited)

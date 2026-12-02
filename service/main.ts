@@ -31,6 +31,7 @@ import { record, deleteAll, note as noteUsage, followSwitch, isOn as insightsOn,
 import { insightsSummary } from "./voice-data.ts";
 import { Chats } from "./chats.ts";
 import { act, findMachines, hc as hcRun } from "./actions.ts";
+import { rebootAction } from "./reboot-ui.ts";
 import { AgentWatch } from "./watch.ts";
 import { Compat, activity, placeKey } from "./compat.ts";
 import { keep, served as fileResponse, smaller } from "./media.ts";
@@ -906,6 +907,11 @@ const server = Bun.serve<{ who: string }>({
         return json(out === null ? { error: "It isn't running any more." } : { output: out });
       }
       return json(await activity(r, id));
+    }
+    // Separate from doAction: voice and generic agent tools cannot invoke these controls.
+    if (path === "/api/reboot-control" && req.method === "POST") {
+      try { return json(await rebootAction(hub, await req.json())); }
+      catch (err) { return new Response((err as Error).message, { status: 409 }); }
     }
     if (path === "/api/action" && req.method === "POST") return doAction(await req.json().catch(() => null));
     if (path === "/api/voice/tool" && req.method === "POST") {

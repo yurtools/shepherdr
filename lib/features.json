@@ -1222,6 +1222,21 @@
       ]
     },
     {
+      "id": "reboot-readiness",
+      "addon": "core",
+      "title": "Scoped managed agent preparation and best-effort stop",
+      "core": ["reboot-ui", "reboot-control", "managed-admission"],
+      "herdr": { "mods": ["spaces-chat"] },
+      "web": { "files": ["plugins/places/reboot.tsx", "plugins/places/client.tsx"] },
+      "forms": {
+        "herdr": "Spaces and machine headers: managed agent controls dialog",
+        "desktop": "Spaces and machine headers: scoped preview and preparation dialog",
+        "tablet": "Same",
+        "phone": "Same, scrollable sheet with explicit confirmation"
+      },
+      "service": ["reboot-ui.ts"]
+    },
+    {
       "id": "serve-from",
       "addon": "web",
       "title": "Serve from: the web app from any linked machine",

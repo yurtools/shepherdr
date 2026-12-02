@@ -2,8 +2,8 @@
 
 Stages [1](reboot-inventory.md) and [2](reboot-admission.md) supply owner-local
 managed observations and the durable start barrier. This stage adds an owner
-journal and shared controller protocol, not the native/web buttons or an OS
-reboot. It does not enable the remote Feature gate or change Chat's turn Stop.
+journal and shared controller protocol. [Stage 4 Spaces controls](reboot-controls-ui.md)
+consume that protocol in native and web. Neither stage performs an OS reboot. It does not enable the remote Feature gate or change Chat's turn Stop.
 
 There are two **different** modes:
 

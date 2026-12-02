@@ -35,8 +35,9 @@ import { WORKTREE_RE, SH } from "./core/paths.js";
 import { dirsReady } from "./dirs.js";
 import { MachineLinks } from "./machine-links.js";
 import { connectionRow, LoginBar, openLoginTerminal } from "./machine-connection-row.js";
+import { RebootDialog, rebootButton, rebootScope, readRecordedPreparation } from "./reboot.js";
 
-const POPUPS = { add: Menu, space: Menu, section: Menu, icon: IconPicker, rename: Rename, machine: MachinePopup, "login-bar": LoginBar };
+const POPUPS = { add: Menu, space: Menu, section: Menu, icon: IconPicker, rename: Rename, machine: MachinePopup, "login-bar": LoginBar, reboot: RebootDialog };
 
 // Spaces with agents showing as a chat counted in their status.
 const spaces = spacesWithChats;
@@ -122,6 +123,7 @@ export default class Spaces extends View {
       this.popup.init(cx);
       return;
     }
+    cx.spawn(async cx=>{await readRecordedPreparation();cx.notify();});
     this.git = {}; // where() -> { name, branch, repo, linked }, null: not a repo
     this.checked = {}; // where() -> when it was last looked at
     this.unsure = new Set(); // where()s git couldn't answer for (a machine away)
@@ -499,6 +501,7 @@ export default class Spaces extends View {
           : svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(14).flex_none().text_color(offline ? t.dim : t.muted))
         .when(!collapsed, el => el.child(div().flex_1().min_w(0).truncate().child(machineLook(m).name))
           // + (New space or New section, there) hugging its one meter. HERD-70.
+          .when(!collapsed, el => el.child(rebootButton(`machine-reboot-${m ?? "local"}`, rebootScope([m],machineLook,this.links.machines),t)))
           .when(connected, el => el.child(h_flex().flex_none().gap(2).items_center()
             .child(div().id(`machine-add-${m ?? "local"}`).size(20).flex_none().flex().items_center().justify_center().rounded(RADIUS.control)
               .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.raised).text_color(t.foreground))
@@ -510,7 +513,7 @@ export default class Spaces extends View {
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim)));
       const own = !collapsed && sectionsOf(m).length;
       // An empty machine is just its header: its + makes a space.
-      return [head, ...(connection ? [connectionRow(t, m, connection, collapsed, (intent, cx) => this.reconnectMachine(machine, intent, cx))] : []),
+      return [head, ...(collapsed ? [rebootButton(`machine-reboot-${m ?? "local"}`,rebootScope([m],machineLook,this.links.machines),t,true)] : []), ...(connection ? [connectionRow(t, m, connection, collapsed, (intent, cx) => this.reconnectMachine(machine, intent, cx))] : []),
         ...(folded ? [] : mine.length || own ? body(m, mine) : loading(m) ? [loadingRow(m)] : [])];
     })];
   }
@@ -852,10 +855,11 @@ export default class Spaces extends View {
     const voice = this.voiceRow(t, collapsed);
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
       .when(Boolean(voice), (el) => el.child(voice))
-      .child(h_flex().h(31).pl(16).pr(10).items_center().justify_between().text_size(TEXT.label).font_medium().text_color(t.dim)
+      .child(h_flex().h(31).pl(collapsed ? 2 : 16).pr(collapsed ? 2 : 10).items_center().justify_between().text_size(TEXT.label).font_medium().text_color(t.dim)
         .when(!collapsed, el => el.child("Spaces"))
+        .child(rebootButton("spaces-reboot",rebootScope([null,...new Set([...this.links.machines.map(m=>m.name),...sp.map(r=>r.machine).filter(Boolean)])],machineLook,this.links.machines),t,collapsed,true))
         // As a machine's +: New space, New section, on the shown space's machine.
-        .child(div().id("space-new").size(H.sm).flex_none().flex().items_center().justify_center().rounded(RADIUS.control).cursor_pointer()
+        .child(div().id("space-new").size(collapsed ? 18 : H.sm).flex_none().flex().items_center().justify_center().rounded(RADIUS.control).cursor_pointer()
           .hover(s => s.bg(t.hover).text_color(t.foreground))
           .on_mouse_down("left", (e) => { this.addAt = rectOf(e); })
           .on_click(() => this.addMenu(sp.find(s => s.active)?.machine ?? null))

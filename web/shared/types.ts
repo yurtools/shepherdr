@@ -1408,3 +1408,38 @@ export interface UpdateStatus {
   error?: string
   at: number
 }
+
+// Explicit Spaces control requests; never part of ordinary Action / Voice.
+export type RebootMode = 'manual-checkpoint' | 'best-effort-terminal-stop'
+export interface RebootScopeEntry { machine: string | null; name: string; coreId?: string }
+export interface RebootConfirmation {
+  operation: string
+  scope: { owner: string; plan: string | null; targets: string[] | null }[]
+  count: number
+  risk: 'abrupt-work-loss-and-non-atomic-terminal-stop'
+}
+export type RebootRequest =
+  | { op: 'open' }
+  | { op: 'preview'; revision: number; mode: RebootMode; scope: RebootScopeEntry[] }
+  | { op: 'hold' | 'freeze' | 'refresh' | 'cancel' | 'discard'; revision: number }
+  | { op: 'confirm'; revision: number; confirmation: RebootConfirmation }
+  | { op: 'stop'; revision: number; owner: string; target: string; confirmation: RebootConfirmation }
+  | { op: 'release'; revision: number; owner: string }
+  | { op: 'cancel-existing' | 'release-existing'; revision: number; owner: string; operation: string }
+  | { op: 'rearm'; revision: number; owner: string; lane: string }
+  | { op: 'checkpoint'; revision: number; owner: string; target: string; stage: 'checkpointing' | 'acknowledged' | 'exiting' }
+  | { op: 'resume' | 'resume-reconcile'; revision: number; owner: string; target: string }
+  | { op: 'abandon' | 'resume-abandon'; revision: number; owner: string; target: string; inspected: true }
+export interface RebootView { revision: number; state: null | { version: 1; operation: string; mode: RebootMode; phase: string; ready: boolean; pending: unknown } }
+
+export interface RebootPresentationAction { label: string; tone: string; request: RebootRequest }
+export interface RebootPresentation {
+  title: string
+  lines: string[]
+  actions: RebootPresentationAction[]
+  groups: {
+    name: string; status: string; counts: string; detail: string; uncertain: string[]
+    actions: RebootPresentationAction[]
+    targets: { name: string; identity: string; stage: string; detail: string; actions: RebootPresentationAction[] }[]
+  }[]
+}

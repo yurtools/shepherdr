@@ -132,3 +132,6 @@ core/feature-gate.js: prompt-chat coordinator menu-tasks new-menu-tasks newspace
 task-command.js: chat accept-card tasks-menu
 
 core/managed-admission.js: accept-card tasks-menu chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks workspace-sessions workspace-launchers pane-chat workspace-agents
+
+core/reboot-control.js: spaces-chat
+core/reboot-ui.js: spaces-chat

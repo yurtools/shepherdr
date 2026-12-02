@@ -59,6 +59,15 @@ running agents, including task workers. **Open** focuses their existing view;
 **Beside** shows the same session alongside the current pane. It does not launch
 another agent. **Sessions** below Spaces remains the saved local Codex history; **Features** is the default tab for named feature work.
 
+## Prepare or stop managed agents
+
+The Spaces **Reboot** control and the control in each machine header open an
+explicit scope preview. Yellow holds managed starts and provides manual
+checkpoint guidance. Red is a separately confirmed, non-atomic best-effort
+terminal stop only on verified compatible owners. Neither reboots a computer.
+See [managed agent controls](reboot-controls-ui.md) for the unknown-count,
+confirmation, release and deliberate recovery boundaries.
+
 ## Reconnect a linked machine
 
 In the native Spaces sidebar, **Needs login** means the local core reports that

@@ -201,6 +201,33 @@ def prepared_worker(key, prev):
                    for p in d.get('rebootPlans',{}).values() for t in p['targets'].values())
 
 
+def prepared_role(argv, d):
+    # Existing role launch adapters are not a fresh-session fallback for a
+    # deliberately stopped Assistant/Feature. New unrelated roles still use
+    # ordinary admission after release.
+    pending = [t for p in d.get('rebootPlans',{}).values() for t in p['targets'].values()
+               if retained_stop(t) and t['info']['role'] in ('assistant','feature') and
+               not (isinstance(t['resume'],dict) and t['resume']['state']=='verified')]
+    if not pending:
+        return False
+    prefix = argv[:argv.index('--')] if '--' in argv else argv
+    labels = {}
+    for i, a in enumerate(prefix[:-1]):
+        if a == '--label' and '=' in prefix[i+1]:
+            key,value = prefix[i+1].split('=',1)
+            if key in labels and labels[key] != value:
+                return True  # ambiguous role scope
+            labels[key] = value
+    spaces = {labels[k] for k in ('herdr.space','herdr.coordinator.space') if labels.get(k)}
+    if len(spaces) != 1:
+        return True
+    space = next(iter(spaces))
+    role = labels.get('herdr.role')
+    return any(t['info']['space']==space and (role=='coordinator' and t['info']['role']=='assistant' or
+                role=='feature' and t['info']['role']=='feature' and t['info']['feature']==labels.get('herdr.feature'))
+               for t in pending)
+
+
 def status(owner=None):
     # Absence is a valid unopened journal, not a stale or unreadable one.
     with transaction(owner) as (_, d):
@@ -537,6 +564,12 @@ def owner_call(payload, owner):
                        for i,a in enumerate(argv))):
         raise Refused('Only the existing owner-local managed role launch is supported.')
     with executing():
+        with transaction(owner) as (root,d):
+            c=d['claim']
+            if c and c['token']==token and c['phase']=='admitted' and prepared_role(argv,d):
+                settle(d,'not-dispatched')
+                write(root,d)
+                raise Refused(EXACT_RESUME)
         transition(token, 'dispatching', owner, once=True)
         try:
             r = base.run(['hc', *argv])

@@ -183,7 +183,8 @@ same default owner may reconcile the exact intent; a different core generation
 or ambiguous launch remains unknown. The core is not an atomic compare-and-
 launch provider and this does not enumerate detached providers. Old terminal
 records and unresolved resume attempts are protected from automatic recovery
-and generic fresh-session fallback even after rearm.
+and generic fresh-session fallback even after rearm, including task Start,
+Tell/Fix fallback, provider retry/backup and ordinary managed role launch.
 
 ## Evidence boundary
 

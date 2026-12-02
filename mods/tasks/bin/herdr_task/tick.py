@@ -487,6 +487,8 @@ def retry_one(row, k, log, report):
     """One agent's provider retry: the row it has now (None: no cut). The row is
     {address, role, space, log, cut, tries, reason, due | over, nudged}."""
     addr = k["address"]
+    if admission.prepared_terminal(k):
+        return {**row, "stale":True, "deferred":True} if row else None
     cut = provider_cut(log) if log else None
     if not cut:
         return None

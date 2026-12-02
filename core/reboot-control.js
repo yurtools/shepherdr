@@ -50,7 +50,7 @@ function frozenReply(owner, operation, mode, reply) {
     ['assistant','feature','worker'].every(r=>Number.isInteger(p.counts?.[r])&&p.counts[r]>=0)&&
     p.counts.assistant+p.counts.feature+p.counts.worker===ids.length&&
     (mode!==STOP_NOW||p.capability?.available===true&&p.capability.atomic===false), 'The owner did not freeze the exact managed identities.');
-  return {plan:p.plan, owner:structuredClone(p.owner), targets:ids.sort(), count:ids.length, uncertain:p.counts.uncertain};
+  return {plan:p.plan, owner:structuredClone(p.owner), epoch:p.epoch, targets:ids.sort(), count:ids.length, uncertain:p.counts.uncertain};
 }
 
 // Reports are freshly returned owner freeze receipts (or null for an
@@ -59,7 +59,9 @@ export function frozenPreparation(operation, mode, scope, reports) {
   require(operationId(operation)&&[STOP_NOW,CHECKPOINT].includes(mode),'Invalid preparation operation.');
   const owners=freezeOwners(scope);
   const frozen=owners.map(o=>({...o, frozen:o.reachable&&reports[o.owner]?frozenReply(o,operation,mode,reports[o.owner]):null}));
-  const verifiedCount=frozen.reduce((n,o)=>n+(o.frozen?.count??0),0);
+  const allTargets=frozen.flatMap(o=>o.frozen?.targets??[]);
+  require(new Set(allTargets).size===allTargets.length,'A target identity is duplicated across verified owners.');
+  const verifiedCount=allTargets.length;
   // Persist this controller state together with the frozen receipts in a
   // consuming UI. A known route/outcome failure invalidates the confirmation.
   return {operation,mode,owners:frozen,verifiedCount,unknownOwners:frozen.filter(o=>!o.frozen).map(o=>o.owner),invalidated:false};
@@ -82,7 +84,7 @@ export function verifyStopConfirmation(plan, confirmed) {
 function matching(plan, o, reply) {
   const p=reply?.plan;
   return !!(o.frozen&&reply.version===1&&reply.owner===o.owner&&p?.plan===o.frozen.plan&&p.operation===plan.operation&&p.mode===plan.mode&&
-    same(p.owner,o.frozen.owner)&&Array.isArray(p.targets)&&same(p.targets.map(t=>t.identity).sort(),o.frozen.targets));
+    same(p.owner,o.frozen.owner)&&p.epoch===o.frozen.epoch&&reply.epoch===o.frozen.epoch&&Array.isArray(p.targets)&&same(p.targets.map(t=>t.identity).sort(),o.frozen.targets));
 }
 
 // A disconnected/unavailable owner is always unknown; a journal-only status
@@ -122,13 +124,13 @@ export async function confirmStopScope(io, plan, confirmed) {
   verifyStopConfirmation(plan,confirmed);
   const replies={};
   try {
-  for(const o of plan.owners){
-    if(!o.frozen)continue;
-    const r=await rebootControlCall(io,o,{op:'confirm',operation:plan.operation,plan:o.frozen.plan,confirmation:confirmed});
-    require(matching(plan,o,r)&&same(r.plan.confirmation,confirmed)&&!r.plan.drift&&!r.claim,'The owner confirmation changed. Do not dispatch.');
-    replies[o.owner]=r;
-  }
-  return replies;
+    for(const o of plan.owners){
+      if(!o.frozen)continue;
+      const r=await rebootControlCall(io,o,{op:'confirm',operation:plan.operation,plan:o.frozen.plan,confirmation:confirmed});
+      require(matching(plan,o,r)&&same(r.plan.confirmation,confirmed)&&r.hold?.operation===plan.operation&&!r.hold.cancelled&&!r.plan.drift&&!r.claim,'The owner confirmation changed. Do not dispatch.');
+      replies[o.owner]=r;
+    }
+    return replies;
   }catch(e){plan.invalidated=true;throw e;}
 }
 
@@ -142,18 +144,18 @@ export async function stopConfirmedTarget(io, plan, confirmed, ownerId, identity
   require(selected?.frozen?.targets.includes(identity),'This target is outside the frozen scope.');
   let selectedReply;
   try {
-  for(const o of plan.owners){
-    if(!o.frozen)continue;
-    const r=await rebootControlCall(io,o,{op:'reconcile',operation:plan.operation,plan:o.frozen.plan});
-    require(matching(plan,o,r)&&same(r.plan.confirmation,confirmed)&&r.hold?.operation===plan.operation&&!r.hold.cancelled&&!r.claim&&!r.plan.drift&&
-      same(r.observation?.owner,o.frozen.owner)&&r.observation?.counts!==null,'An owner changed or has an unresolved outcome. Reconfirm before further stop dispatch.');
-    if(o===selected)selectedReply=r;
-  }
-  const t=selectedReply?.plan.targets.find(t=>t.identity===identity);
-  if(t?.state==='verified-stopped')return selectedReply;
-  require(t?.state==='requested'&&t.dispatch==='none','The target is no longer dispatchable. Observe; never replay.');
-  const result=await rebootControlCall(io,selected,{op:'stop',operation:plan.operation,plan:selected.frozen.plan,target:identity,confirmation:confirmed});
-  if(!matching(plan,selected,result)||result.plan.drift||result.claim)plan.invalidated=true;
-  return result;
+    for(const o of plan.owners){
+      if(!o.frozen)continue;
+      const r=await rebootControlCall(io,o,{op:'reconcile',operation:plan.operation,plan:o.frozen.plan});
+      require(matching(plan,o,r)&&same(r.plan.confirmation,confirmed)&&r.hold?.operation===plan.operation&&!r.hold.cancelled&&!r.claim&&!r.plan.drift&&
+        same(r.observation?.owner,o.frozen.owner)&&r.observation?.counts!==null,'An owner changed or has an unresolved outcome. Reconfirm before further stop dispatch.');
+      if(o===selected)selectedReply=r;
+    }
+    const t=selectedReply?.plan.targets.find(t=>t.identity===identity);
+    if(t?.state==='verified-stopped')return selectedReply;
+    require(t?.state==='requested'&&t.dispatch==='none','The target is no longer dispatchable. Observe; never replay.');
+    const result=await rebootControlCall(io,selected,{op:'stop',operation:plan.operation,plan:selected.frozen.plan,target:identity,confirmation:confirmed});
+    if(!matching(plan,selected,result)||result.plan.drift||result.claim)plan.invalidated=true;
+    return result;
   }catch(e){plan.invalidated=true;throw e;}
 }

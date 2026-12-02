@@ -3,10 +3,11 @@ import home_guard  # noqa: F401
 import copy
 import json
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 from test_reboot_inventory import Inventory, FakeCore, CORE
-from herdr_task import admission as A, reboot as B, reboot_control as C, revive as R, reboot_resume as RR, features as F, feature_session as S, feature_launch as L, launch as W, store, base
+from herdr_task import admission as A, reboot as B, reboot_control as C, revive as R, reboot_resume as RR, features as F, feature_session as S, feature_launch as L, launch as W, store, base, commands, tick, takeover
 
 WRITER, ATOMIC = F.writer, F.atomic
 
@@ -393,6 +394,38 @@ class Control(unittest.TestCase):
         self.sessions[702]=(json.loads(self.k['labels'][R.LABEL])['session'],str(self.log))
         with self.assertRaisesRegex(A.Refused,'another copy'):
             self.call('resume',target=self.target)
+        self.assertFalse(self.core.launches)
+
+    def test_standard_fresh_start_and_backup_cannot_replay_prepared_work(self):
+        k,task=self.worker()
+        self.freeze();self.confirm()
+        p=self.call('status')['plan']
+        worker=next(t for t in p['targets'] if t['info']['role']=='worker')
+        self.stop(worker['identity']);self.stop(self.target)
+        A.control('release',self.op,CORE);A.control('rearm',self.op,CORE,lane='recovery')
+        s=SimpleNamespace(key=lambda _: 'project#1')
+        before=self.task_path.read_bytes()
+        with mock.patch.object(commands,'parent_for',side_effect=AssertionError('no launch planning')),mock.patch.object(W,'hc_json',side_effect=AssertionError('no hc')):
+            with self.assertRaisesRegex(base.Fail,'no fresh fallback'):
+                commands.begin(s,task,['codex'],'s1')
+            with self.assertRaisesRegex(base.Fail,'no fresh fallback'):
+                W.launch(s,task,['codex'],'s1')
+            with mock.patch.object(tick,'provider_cut',side_effect=AssertionError('no provider replay')):
+                self.assertTrue(tick.retry_one({'over':True},k,self.log,{})['deferred'])
+            self.assertTrue(takeover.takeover(s,task,k,{'over':True},self.log,{})['deferred'])
+        self.assertEqual(self.task_path.read_bytes(),before)
+        token=A.owner_call(dict(version=1,owner=CORE,op='claim',kind='role-start'),CORE)['token']
+        argv=['run','--bg','--json','--no-parent','--label','herdr.role=coordinator','--label','herdr.coordinator.space=s1','assistant']
+        with mock.patch.object(base,'run',side_effect=AssertionError('no fresh Assistant')):
+            with self.assertRaisesRegex(A.Refused,'no fresh fallback'):
+                A.owner_call(dict(version=1,owner=CORE,op='dispatch',token=token,argv=argv),CORE)
+        self.assertIsNone(A.status(CORE)['claim'])  # known not dispatched
+        token=A.owner_call(dict(version=1,owner=CORE,op='claim',kind='role-start'),CORE)['token']
+        other=[a.replace('space=s1','space=s2') for a in argv]
+        with mock.patch.object(base,'run',return_value=SimpleNamespace(returncode=0,stdout='{"address":"t88"}',stderr='')) as launch:
+            A.owner_call(dict(version=1,owner=CORE,op='dispatch',token=token,argv=other),CORE)
+            launch.assert_called_once_with(['hc',*other])
+        A.owner_call(dict(version=1,owner=CORE,op='finish',token=token,outcome='settled'),CORE)
         self.assertFalse(self.core.launches)
 
     def test_uncertain_retained_shell_is_never_recovered_after_rearm(self):

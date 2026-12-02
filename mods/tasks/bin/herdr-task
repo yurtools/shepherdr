@@ -34,6 +34,11 @@ if __name__ == "__main__":
         sys.exit(cli(sys.argv[2:]))
     if sys.argv[1:2] == ["--on"] and sys.argv[3:4] == ["reboot-inventory"]:
         sys.exit("Reboot inventory uses the installed owner helper through the existing link, not herdr-task --on.")
+    if sys.argv[1:2] == ["reboot-admission"]:
+        from herdr_task.admission import cli
+        sys.exit(cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["--on"] and sys.argv[3:4] == ["reboot-admission"]:
+        sys.exit("Use the installed owner admission helper through the verified link, not --on.")
     feature_commands = ("feature-catalog", "feature-name")
     if len(sys.argv) > 1 and sys.argv[1] in feature_commands:
         from herdr_task.features import cli

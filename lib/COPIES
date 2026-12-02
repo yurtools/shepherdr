@@ -130,3 +130,5 @@ native-feature-routing.js: prompt-chat coordinator menu-tasks new-menu-tasks new
 core/feature-gate.js: prompt-chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks chat workspace-sessions workspace-launchers pane-chat workspace-agents
 
 task-command.js: chat accept-card tasks-menu
+
+core/managed-admission.js: accept-card tasks-menu chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks workspace-sessions workspace-launchers pane-chat workspace-agents

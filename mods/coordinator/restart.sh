@@ -18,6 +18,11 @@ old=$1 argv=${2:-}
 if [[ "$old" == */* ]]; then
   on=${old%/*} here=${old##*/}
   envs=()
+  link=$(hc machine ls --json) || exit 1
+  owner=$(jq -r --arg m "$on" '[.machines[]? | select(.name==$m and .state=="connected" and (.id|type=="string"))] | if length==1 then .[0].id else empty end' <<<"$link")
+  [ -n "$owner" ] || { echo "$on is offline. Try again once it's back." >&2; exit 1; }
+  envs+=(--env "HERDR_RESTART_OWNER=$owner")
+  [ -n "${HERDR_RESTART_AUTO:-}" ] && envs+=(--env "HERDR_RESTART_AUTO=1")
   [ -n "${HERDR_RESTART_CHAT:-}" ] && envs+=(--env "HERDR_RESTART_CHAT=$HERDR_RESTART_CHAT")
   [ -n "${HERDR_RESTART_RESUME:-}" ] && envs+=(--env "HERDR_RESTART_RESUME=1")
   # its own say on why it didn't (#980: a silent exit there read only as "It didn't restart"), kept apart from hc's
@@ -51,6 +56,22 @@ cwd=$(get .cwd) app=$(get .status.app) pid=$(get .foreground.pid) created=$(get 
 if [ -z "$space" ] && [ -z "${HERDR_RESTART_CHAT:-}" ] && [ -z "$(get '.labels["herdr.chat"]')" ]; then
   echo "$old has no space, tab or chat to restart into." >&2
   exit 1
+fi
+
+# Managed restarts are one owner-local admitted operation, including the old
+# terminal's retirement. An old/missing helper must never fall back to launch.
+if [ "$role" = coordinator ] || [ "$role" = feature ] || [ -n "$(get '.labels["herdr.task"]')" ] || [ -n "$(get '.labels["herdr.coordinator.space"]')" ] || [ -n "$(get '.labels["herdr.feature"]')" ]; then
+  if [ -n "${HERDR_RESTART_ADMISSION:-}" ]; then
+    req=$(jq -nc --arg owner "${HERDR_RESTART_OWNER:-}" --arg token "$HERDR_RESTART_ADMISSION" '{version:1,op:"check-restart",owner:$owner,token:$token}')
+    gate=$(herdr-task reboot-admission "$req") || { echo "Managed restart admission was not verified." >&2; exit 1; }
+    [ "$(jq -r '.version == 1 and .authorized == true' <<<"$gate")" = true ] || exit 1
+  else
+    req=$(jq -nc --arg owner "${HERDR_RESTART_OWNER:-}" --arg old "$old" --arg argv "$argv" --arg chat "${HERDR_RESTART_CHAT:-}" --arg resume "${HERDR_RESTART_RESUME:-}" --arg auto "${HERDR_RESTART_AUTO:-}" '{version:1,op:"restart",old:$old,argv:$argv,chat:$chat,resume:($resume != ""),automatic:($auto != "")} + (if $owner=="" then {} else {owner:$owner} end)')
+    gate=$(herdr-task reboot-admission "$req") || { echo "$(jq -r '.error // "Managed restart admission is unavailable."' <<<"$gate" 2>/dev/null)" >&2; exit 1; }
+    [ "$(jq -r '.version == 1 and (.address|type=="string")' <<<"$gate")" = true ] || { echo "Managed restart admission is unavailable." >&2; exit 1; }
+    jq -r .address <<<"$gate"
+    exit 0
+  fi
 fi
 
 # What the previous agent did: its screen, and its session log when we can find it.

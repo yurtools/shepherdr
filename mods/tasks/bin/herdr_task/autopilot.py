@@ -10,6 +10,8 @@ import os
 import re
 import time
 
+from . import admission
+
 from .base import addon_off, Fail, hc_json, HOME, now, run, STORE
 from .settings import autopilot_layers, bare, read_settings, write_autopilot
 from .agents import agent_running, status_word
@@ -646,6 +648,7 @@ def message(space, a, reasons):
     return f'<herdr-autopilot reason="{reason}" space="{space}">\n{body}\n</herdr-autopilot>'
 
 
+@admission.guard('autopilot-wake', 'autopilot', skip=True)
 def deliver(space, a):
     """Sends the waiting wake when the space's Assistant is live and idle. Returns what happened, or
     None when it still waits."""
@@ -727,6 +730,7 @@ def events_for(space, a, events):
     return out
 
 
+@admission.guard('autopilot-pass', 'autopilot', skip=True)
 def autopilot_pass(report):
     """The scheduler's round: due schedules and heard events queue a wake; a waiting wake goes to
     its idle Assistant; a delivered one is settled when its turn ends. Nothing while the
@@ -743,6 +747,17 @@ def autopilot_pass(report):
             if not eff["on"]:
                 continue
             settle(a)
+            cutoff = admission.cutoff("autopilot")
+            if cutoff and a.get("rebootRearm") != cutoff:
+                a["rebootRearm"] = cutoff
+                if a.get("pending") and a["pending"]["at"] < cutoff:
+                    pending = a.pop("pending")
+                    log_wake(a, pending["reasons"][0], "Missed during reboot preparation")
+                if eff["every"] and (a.get("next_run") or 0) < cutoff:
+                    a["next_run"] = next_run(eff["every"], now())
+                if eff["events"]:
+                    events_for(space, a, eff["events"])
+                continue
             if eff["every"] and a.get("next_run") and now() >= a["next_run"]:
                 a["next_run"] = next_run(eff["every"], now())
                 queue(a, "schedule")
@@ -784,6 +799,15 @@ def set_values(args):
 
 
 def cmd_autopilot(args):
+    if args.autopilot == "run-now":
+        machine, _ = machine_of(getattr(args, "space", None))
+        if machine is None:
+            with admission.admitted("autopilot-run-now","autopilot"):
+                return autopilot_command(args)
+    return autopilot_command(args)
+
+
+def autopilot_command(args):
     sub = args.autopilot
     ensure_heartbeat(make=False)  # an earlier version's starter in the file: today's, before anyone reads it
     if sub == "list":

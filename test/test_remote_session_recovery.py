@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mods/tasks/bin'))
-from herdr_task import revive
+from herdr_task import revive, admission
 from herdr_task.base import Fail
 
 SID = '01234567-89ab-cdef-0123-456789abcdef'
@@ -21,6 +21,8 @@ class RemoteRecovery(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        patch=mock.patch.object(admission,"directory",lambda:self.root/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.cwd = str(self.root / 'project')
         Path(self.cwd).mkdir()
         self.home = self.root / 'account'
@@ -66,6 +68,23 @@ class RemoteRecovery(unittest.TestCase):
     def test_live_agent_reuse_then_exact_resume_no_prompt_replay(self):
         self.capture();self.crash();r=self.reopen();self.assertEqual(r['session'],SID);self.assertEqual(r['pid'],201)
         self.assertEqual(len(self.sent),1);self.assertIn(f'CODEX_HOME={self.home}',self.sent[0]);self.assertIn(f'resume --no-daemon {SID}',self.sent[0]);self.assertNotIn('first words',self.sent[0]);self.assertNotIn('Carry on',self.sent[0]);self.reopen();self.assertEqual(len(self.sent),1)
+    def test_held_remote_resume_refuses_before_label_or_shell_input(self):
+        self.capture()
+        self.crash()
+        before=copy.deepcopy(self.k)
+        admission.control("hold","recovery-hold",revision=admission.status()["revision"])
+        with self.assertRaises(admission.Refused):
+            self.reopen()
+        self.assertEqual(self.k,before)
+        self.assertFalse(self.sent)
+        revive.revive_pass({})
+        self.assertFalse(self.sent)
+        admission.control("release","recovery-hold")
+        revive.revive_pass({})
+        self.assertFalse(self.sent)
+        self.assertEqual(self.reopen()["session"],SID)
+        self.assertEqual(len(self.sent),1)
+
     def test_intentional_stop_not_replaced(self):
         self.capture();self.crash(pid=100)
         with self.assertRaises(Fail):self.reopen()

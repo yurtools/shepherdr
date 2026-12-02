@@ -15,6 +15,8 @@ import time
 import uuid
 from pathlib import Path
 
+from . import admission
+
 VERSION = 1
 MAX_REQUEST = 96_000  # bounded single JSON argv, including UTF-8/context
 CREATE = ("folder", "settings", "context", "source", "autoName")
@@ -122,6 +124,7 @@ def capabilities(root):
         "nativeSession": 1,
         "nativeTasks": 1,
         "webIntent": 1,
+        "managedAdmission": admission.VERSION,
     }
 
 
@@ -302,6 +305,10 @@ def operate(root, command, payload, strict=False, owner=None):
 
     if command in ("features", "feature-get"):
         return checked()
+    if command == "feature-create":
+        with admission.admitted("feature-record", wait=5):
+            with writer(root) as records:
+                return checked(records)
     with writer(root) as records:
         return checked(records)
 
@@ -325,7 +332,9 @@ def catalog(payload):
     space = identity(payload.get("space"), "space")
     root = app_home()
     op = payload.get("op")
-    base = ("version", "owner", "space", "op")
+    if "admission" in payload and (type(payload["admission"]) is not int or payload["admission"] != admission.VERSION):
+        raise CatalogError("unsupported", "Unsupported managed admission protocol.")
+    base = ("version", "owner", "space", "op", "admission")
     if op == "capabilities":
         keys(payload, base)
         return {"owner": owner, "space": space, "capabilities": capabilities(root)}
@@ -363,9 +372,11 @@ def catalog(payload):
                         raise CatalogError("invalid-request", "Expected a read-only observation flag.")
                     feature = L.find_view(root, owner, space, ident, request, payload.get("route"), payload.get("generation"), payload.get("checkOnly", False))
                 else:
-                    keys(payload, (*base, "id", "request"))
-                    action = {"fresh-start": L.fresh_start, "observe-start": L.reconcile}[op]
-                    feature = action(root, owner, space, ident, request)
+                    keys(payload, (*base, "id", "request", *(("admissionEpoch",) if op=="fresh-start" else ())))
+                    if op=="fresh-start":
+                        feature = L.fresh_start(root, owner, space, ident, request, payload.get("admissionEpoch"))
+                    else:
+                        feature = L.reconcile(root, owner, space, ident, request)
         return {"owner": owner, "space": space, "feature": feature}
     if op not in ("create", "get", "rename", "status", "session"):
         raise CatalogError("invalid-request", "Unknown Feature catalog operation.")
@@ -412,6 +423,8 @@ def cli(command, args):
         return 0
     except CatalogError as e:
         error = {"code": e.code, "message": str(e)}
+    except admission.Refused as e:
+        error = {"code": "admission-held", "message": str(e)}
     except (OSError, ValueError, TypeError, AttributeError):
         error = {"code": "error", "message": "Feature operation could not be completed."}
     print(json.dumps({"version": VERSION, "error": error}))

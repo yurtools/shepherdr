@@ -68,6 +68,7 @@ export function fixture() {
   throw Error('Unexpected owner operation '+w.op); // Especially any view operation.
  });
  const controller=new RemoteFeatureLaunch({hc,catalog,exec:async(on:string,args:string[])=>{
+  if(on==='alpha'&&args[0]==='herdr-task'&&args[1]==='reboot-admission')return ok({version:1,owner:a.owner,hold:null,claim:null,epoch:0});
   if(on!=='alpha'||args[0]!=='herdr-task'||args[1]!=='_remote-session')throw Error('Unexpected recovery transport');
   const req=JSON.parse(args[2]);recoveries.push(req);
   if(req.core!==a.owner||req.terminal!=='t1'||alphaTerm.foreground.name!=='bash'||req.captureOnly)return err('retained-unknown','Cannot restore this session');

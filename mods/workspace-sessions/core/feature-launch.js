@@ -243,16 +243,16 @@ export class RemoteFeatureLaunch {
     if(!r.viewPending&&(r.tab||r.pane))await this.call(scope,'view-detach',{id,request,revision:r.viewRevision??0,generation:r.sessionOwner,route:featureScope(scope).machine});
     return {...live,view:null,uncertainView:!!r.viewPending};
   }
-  async inspect(scope,id,request,op='observe-start') {
+  async inspect(scope,id,request,op='observe-start',epoch=undefined) {
     const s=featureScope(scope);
     if(op==='fresh-start')await this.requireCapability(s,true);
-    const r=await this.call(s,op,{id,request});
+    const r=await this.call(s,op,{id,request,...(epoch!==undefined?{admissionEpoch:epoch}:{})});
     if(r.launch?.request!==request||!['running','starting','failed','stopped','retained-unknown'].includes(r.launch.state))
       fail('The owner returned a different or invalid launch request.');
     if(r.launch.state!=='running') return {record:r,state:r.launch.state,address:null};
     return this.verifiedOwner(s,id,request,r);
   }
-  async start(scope,id,request) { return this.inspect(scope,id,request,'fresh-start'); }
+  async start(scope,id,request,epoch=undefined) { return this.inspect(scope,id,request,'fresh-start',epoch); }
   async rename(scope,id,name) { return this.call(scope,'rename',{id,name}); }
   async status(scope,id,status) { return this.call(scope,'status',{id,status}); }
   async primary(scope,id,request,allowTransition=false,readOnly=false) {

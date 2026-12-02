@@ -13,7 +13,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "mods/tasks/bin"))
-from herdr_task import features as F, feature_launch as L, base, settings as S, approvals as A
+from herdr_task import features as F, feature_launch as L, base, settings as S, approvals as A, admission
 
 
 class FreshFeature(unittest.TestCase):
@@ -244,6 +244,22 @@ class FreshFeature(unittest.TestCase):
                 self.start()
         self.assertEqual(self.run_calls, [])
         print("Missing template, hook, profile, CLI and unreadable policy: refused before the launch claim.")
+
+    def test_owner_hold_fences_create_and_old_compound_start_epoch(self):
+        row=self.create()
+        initial=admission.status()
+        admission.control("hold","reboot-fixture",revision=initial["revision"])
+        before=F.rows(self.root)
+        with self.assertRaises(admission.Refused):
+            self.start()
+        self.assertEqual(F.rows(self.root),before)
+        self.assertFalse(self.run_calls)
+        admission.control("release","reboot-fixture")
+        with self.assertRaises(admission.Refused):
+            L.fresh_start(self.root,"core-owner","space",row["id"],"request",row["admissionEpoch"])
+        self.assertFalse(self.run_calls)
+        self.assertEqual(self.start()["launch"]["state"],"running")
+        print("Exact owner Feature: held start and pre-preparation compound epoch refused; explicit start retained the original record.")
 
     def test_duplicate_cross_client_claim_lost_reply_and_late_reconciliation(self):
         # Both stage-5 clients bind the original request at create time.

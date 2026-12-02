@@ -1,0 +1,529 @@
+"""Owner-local managed admission, independently of resource/queue settings.
+
+The journal lock is *never* held across a task/catalog/tick lock, subprocess,
+or controller call. A durable claim spans the operation instead. The hold
+linearizes at the journal write, so a prior admitted operation may complete
+but is visible until its receipt is settled. No lease or timeout clears a
+claim; controller death is not proof that a dispatch didn't occur.
+"""
+import contextlib
+import contextvars
+import fcntl
+import functools
+import json
+import os
+import re
+import secrets
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+
+from . import base
+
+VERSION = 1
+LANES = ('scheduler', 'native', 'first-send', 'advice', 'recovery', 'news', 'autopilot')
+# Each lane is explicitly rearmed. Old pending delivery/recovery is never replayed.
+REARMABLE = LANES
+DENIED = 'This machine is preparing for reboot. Managed starts are held.'
+DISARMED = 'Automatic managed work needs deliberate rearming after preparation.'
+BUSY = 'Another managed operation is unresolved on this owner. Inspect admission status before retrying.'
+_current = contextvars.ContextVar('managed_admission', default=None)
+_expected = contextvars.ContextVar('managed_expected_owner', default=None)
+
+
+class Refused(base.Fail):
+    pass
+
+
+def directory():
+    # This is new state with no legacy predecessor. Use the stable state root
+    # even before layout migration; a migration must never move an active lock.
+    if os.environ.get('HERDR_TASK_STORE') and os.path.realpath(str(Path.home())) != os.path.realpath(base.real_home()):
+        return Path(os.environ['HERDR_TASK_STORE']) / '.reboot-admission'
+    return Path(base.layout.Where().reboot_admission())
+
+
+def initial():
+    return dict(version=VERSION, owner=None, hold=None, revision=0, epoch=0, claim=None,
+                lanes={lane: 0 for lane in LANES}, last=None, recent=[])
+
+
+def managed(k):
+    labels = (k or {}).get("labels") or {}
+    return bool(labels.get("herdr.task") or labels.get("herdr.feature") or labels.get("herdr.coordinator.space") or labels.get("herdr.role") in ("coordinator","feature","worker") or (k or {}).get("template") in ("assistant","coordinator"))
+
+
+def identifier(value):
+    return isinstance(value, str) and bool(re.fullmatch(r'[a-zA-Z0-9_.:-]{1,128}', value))
+
+
+def valid(d):
+    return (isinstance(d, dict) and type(d.get('version')) is int and d['version'] == VERSION
+            and type(d.get('revision')) is int and d['revision'] >= 0
+            and type(d.get('epoch')) is int and d['epoch'] >= 0
+            and (d.get('owner') is None or identifier(d['owner']))
+            and isinstance(d.get('recent'), list) and len(d['recent']) <= 32
+            and ('last' in d and (d['last'] is None or isinstance(d['last'],dict) and identifier(d['last'].get('operation')) and type(d['last'].get('releasedAt')) is int))
+            and 'hold' in d and 'claim' in d and 'owner' in d
+            and isinstance(d.get('lanes'), dict) and set(d['lanes']) == set(LANES)
+            and all(v is None or type(v) is int and v >= 0 for v in d['lanes'].values())
+            and (d.get('hold') is None or isinstance(d['hold'], dict)
+                 and identifier(d['hold'].get('operation')) and type(d['hold'].get('at')) is int
+                 and type(d['hold'].get('cancelled')) is bool)
+            and (d.get('claim') is None or isinstance(d['claim'], dict)
+                 and identifier(d['claim'].get('token')) and identifier(d['claim'].get('kind'))
+                 and d['claim'].get('lane') in (*LANES, None)
+                 and d['claim'].get('phase') in ('admitted', 'dispatching', 'receipted', 'uncertain')
+                 and type(d['claim'].get('at')) is int and type(d['claim'].get('epoch')) is int))
+
+
+def read(root):
+    try:
+        with (root / 'journal.json').open() as f:
+            d = json.load(f)
+    except FileNotFoundError:
+        return initial()
+    except (OSError, ValueError) as e:
+        raise Refused('The owner admission journal cannot be read safely.') from e
+    if not valid(d):
+        raise Refused('The owner admission journal is invalid or from an unsupported version.')
+    return d
+
+
+def settle(d, outcome):
+    claim = d['claim']
+    d['recent'] = (d.get('recent', []) + [{**claim, 'outcome': outcome, 'settledAt': base.now()}])[-32:]
+    d['claim'] = None
+
+
+def write(root, d):
+    d['revision'] += 1
+    fd, temp = tempfile.mkstemp(dir=root, prefix='.journal-')
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(d, f, separators=(',', ':'))
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, root / 'journal.json')
+        parent = os.open(root, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+    finally:
+        if os.path.exists(temp):
+            os.unlink(temp)
+
+
+def journal_directory():
+    root = directory()
+    missing = []
+    p = root
+    while not p.exists():
+        missing.append(p)
+        p = p.parent
+    root.mkdir(mode=0o700, parents=True, exist_ok=True)
+    for p in reversed(missing):
+        fd = os.open(p.parent, os.O_RDONLY | getattr(os, 'O_DIRECTORY', 0))
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    return root
+
+
+@contextlib.contextmanager
+def transaction(owner=None):
+    try:
+        if base.layout.Where().layout() > base.layout.LAYOUT:
+            raise Refused("The owner data layout is newer than this admission helper.")
+        root = journal_directory()
+        with (root / 'lock').open('a') as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            d = read(root)
+            if d['owner'] is not None or owner is not None:
+                from .features import owner_id, CatalogError
+                try:
+                    here = owner_id()
+                except CatalogError as e:
+                    raise Refused('The owner core identity is unavailable.') from e
+                if (owner is not None and owner != here) or (d['owner'] is not None and d['owner'] != here):
+                    raise Refused('The owner core identity changed. No admission was granted.')
+                d['owner'] = here
+            yield root, d
+    except OSError as e:
+        raise Refused('The owner admission journal is unavailable.') from e
+
+
+def status(owner=None):
+    # Absence is a valid unopened journal, not a stale or unreadable one.
+    with transaction(owner) as (_, d):
+        return report(d)
+
+
+def report(d):
+    return {**d, 'state': ('draining' if d['claim'] else 'held') if d['hold'] else 'released',
+            'admissionDrained': d['claim'] is None, 'automaticPending': [k for k,v in d['lanes'].items() if v is None],
+            'ready': False}  # inventory and verified exits are a different stage
+
+
+def control(action, operation, owner=None, lane=None, revision=None):
+    if not identifier(operation):
+        raise Refused('Supply an exact preparation operation ID.')
+    with transaction(owner) as (root, d):
+        hold = d['hold']
+        if action == 'hold':
+            if hold:
+                if hold['operation'] != operation:
+                    raise Refused('A different preparation operation already holds this owner.')
+                return report(d)
+            if type(revision) is not int or revision != d['revision']:
+                raise Refused('The owner admission state changed. Refresh before preparing.')
+            # Do not reuse an ended operation ID (late controller retry).
+            if d['last'] and d['last']['operation'] == operation:
+                raise Refused('This preparation operation already ended.')
+            d['epoch'] += 1
+            d['hold'] = dict(operation=operation, at=base.now(), cancelled=False)
+            d['lanes'] = dict.fromkeys(LANES)
+        elif action in ('cancel', 'release'):
+            if not hold or hold['operation'] != operation:
+                raise Refused('The exact preparation operation no longer holds this owner.')
+            if action == 'cancel':
+                hold['cancelled'] = True
+            else:
+                if d['claim']:
+                    raise Refused(BUSY)
+                d['last'] = dict(operation=operation, releasedAt=base.now())
+                d['hold'] = None
+        elif action == 'rearm':
+            if hold or d['claim'] or not d['last'] or d['last']['operation'] != operation:
+                raise Refused('Release the exact preparation operation and settle its claims first.')
+            if lane not in REARMABLE:
+                raise Refused('This lane requires deliberate individual recovery, not bulk rearming.')
+            if d['lanes'][lane] is not None:
+                return report(d)
+            d['lanes'][lane] = base.now()
+        else:
+            raise Refused('Unknown preparation operation.')
+        write(root, d)
+        return report(d)
+
+
+def acquire(kind, lane=None, owner=None, born=None, epoch=None, pending=False):
+    expected = _expected.get()
+    if expected:
+        if owner is not None and owner != expected[0] or epoch is not None and epoch != expected[1]:
+            raise Refused('The pending managed request belongs to a different owner or preparation epoch.')
+        owner, epoch = expected
+    if not identifier(kind) or lane not in (*LANES, None):
+        raise Refused('Invalid managed admission request.')
+    with transaction(owner) as (root, d):
+        if d['hold']:
+            raise Refused(DENIED)
+        if epoch is not None and (type(epoch) is not int or epoch != d['epoch']):
+            raise Refused('This pending managed intent predates preparation. Retry it deliberately.')
+        if pending and d['epoch']:
+            raise Refused('The disconnected owner intent needs deliberate retry after preparation.')
+        if born is not None and d['last'] and born < d['last']['releasedAt']:
+            raise Refused('This pending managed intent predates release. Retry it deliberately.')
+        if lane is not None:
+            cutoff = d['lanes'][lane]
+            if cutoff is None or born is not None and born < cutoff:
+                raise Refused(DISARMED)
+        if d['claim']:
+            raise Refused(BUSY)
+        token = secrets.token_hex(24)
+        d['claim'] = dict(token=token, kind=kind, lane=lane, at=base.now(), epoch=d['epoch'], phase='admitted')
+        write(root, d)
+        return token, d['owner'], dict(d['lanes']), d['epoch']
+
+
+def transition(token, phase, owner=None, once=False, receipt=None):
+    with transaction(owner) as (root, d):
+        claim = d['claim']
+        if not claim or claim['token'] != token:
+            raise Refused('The managed admission claim no longer matches.')
+        if phase == 'dispatching':
+            if claim['phase'] not in (('admitted',) if once else ('admitted', 'receipted')):
+                raise Refused('This managed dispatch was already attempted.')
+            claim['phase'] = phase
+            claim.pop('receipt', None)
+        elif phase == 'receipted':
+            if claim['phase'] != 'dispatching':
+                raise Refused('No matching dispatched operation.')
+            claim['phase'] = phase
+            if receipt is not None: claim['receipt'] = receipt
+        elif phase == 'uncertain':
+            claim['phase'] = phase
+        elif phase == 'settled':
+            if claim['phase'] in ('uncertain', 'dispatching'):
+                raise Refused('An uncertain dispatch needs owner reconciliation, not a retry.')
+            settle(d, 'settled')
+        else:
+            raise Refused('Invalid managed claim transition.')
+        write(root, d)
+
+
+@contextlib.contextmanager
+def executing(wait=0):
+    """An owner-local operation cannot be abandoned while its process lives."""
+    root = journal_directory()
+    with (root / 'execution.lock').open('a') as lock:
+        until = time.monotonic()+wait
+        while True:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError as e:
+                if time.monotonic() >= until:
+                    raise Refused(BUSY) from e
+                time.sleep(0.025)
+        yield
+
+
+@contextlib.contextmanager
+def admitted(kind, lane=None, owner=None, born=None, wait=0):
+    active = _current.get()
+    if active:
+        if lane is not None and (active['lanes'][lane] is None or born is not None and born < active['lanes'][lane]):
+            raise Refused(DISARMED)
+        if active['uncertain'] or active['dispatching']:
+            raise Refused(BUSY)
+        yield active
+        return
+    with executing(wait):
+        token, owner, lanes, admitted_epoch = acquire(kind, lane, owner, born)
+        claim = dict(token=token, owner=owner, lanes=lanes, epoch=admitted_epoch, uncertain=False, dispatching=False, invoked=False)
+        reset = _current.set(claim)
+        try:
+            yield claim
+        except BaseException:
+            # Even a receipt without its enclosing durable task record may
+            # be uncertain. A crash leaves the claim without running finally.
+            if claim['invoked']:
+                uncertain()
+            raise
+        finally:
+            if claim['dispatching']:
+                uncertain()
+            _current.reset(reset)
+            if not claim['uncertain']:
+                transition(token, 'settled', owner)
+
+
+def dispatching():
+    """Record the final invocation before the call; nested passes share the claim."""
+    claim = _current.get()
+    if claim is None:
+        raise Refused('Managed dispatch has no owner admission.')
+    if claim['uncertain'] or claim['dispatching']:
+        raise Refused(BUSY)
+    transition(claim['token'], 'dispatching', claim['owner'])
+    claim['dispatching'] = claim['invoked'] = True
+
+
+def uncertain():
+    claim = _current.get()
+    if claim and not claim['uncertain']:
+        claim['uncertain'] = True
+        transition(claim['token'], 'uncertain', claim['owner'])
+
+
+def received(address=None):
+    # Keep the durable claim until the enclosing command/pass saves records.
+    # Multiple successful launches in one admitted scheduler pass are allowed.
+    claim = _current.get()
+    if claim and claim['dispatching']:
+        transition(claim['token'], 'receipted', claim['owner'], receipt={'address':address} if address else None)
+        claim['dispatching'] = False
+
+
+def observed(kind):
+    # Only the accepted Feature reconciliation supplies its exact durable
+    # request/receipt. Never infer completion from a timer or missing core.
+    try:
+        with executing(), transaction() as (root, d):
+            if d['claim'] and d['claim']['kind'] == kind and d['claim']['phase'] in ('uncertain','dispatching'):
+                settle(d, 'owner-observed')
+                write(root, d)
+    except Refused:
+        pass  # the original owner operation is still executing
+
+
+def active():
+    return _current.get() is not None
+
+
+def epoch():
+    # The claim was already granted; the hold may have started since then.
+    # Use its admitted epoch, not the later preparation epoch.
+    active = _current.get()
+    return active["epoch"] if active else None
+
+
+def cutoff(lane):
+    active = _current.get()
+    return active['lanes'][lane] if active else 0
+
+
+@contextlib.contextmanager
+def expect(owner, epoch):
+    if not identifier(owner) or type(epoch) is not int or epoch < 0:
+        raise Refused('Invalid managed owner admission epoch.')
+    reset = _expected.set((owner, epoch))
+    try:
+        yield
+    finally:
+        _expected.reset(reset)
+
+
+def guard(kind, lane=None, skip=False, wait=0):
+    """Early admission before any mutation; a nested final edge reuses it."""
+    def decorate(fn):
+        @functools.wraps(fn)
+        def wrapped(*args, **kwargs):
+            try:
+                with admitted(kind, lane, wait=wait):
+                    return fn(*args, **kwargs)
+            except Refused:
+                if not skip:
+                    raise
+                return None
+        return wrapped
+    return decorate
+
+
+def owner_call(payload, owner):
+    """Versioned bounded helper. No install, migration, remote target or stop."""
+    if not isinstance(payload, dict) or type(payload.get('version')) is not int or payload['version'] != VERSION:
+        raise Refused('Unsupported owner admission protocol.')
+    if payload.get('owner') is not None and payload['owner'] != owner:
+        raise Refused('The owner differs from the expected admission owner.')
+    action = payload.get('op')
+    fields = {'status': (), 'hold': ('operation', 'revision'), 'cancel': ('operation',),
+              'release': ('operation',), 'rearm': ('operation', 'lane'),
+              'claim': ('kind', 'lane', 'born', 'epoch', 'pending'), 'finish': ('token', 'outcome'),
+              'dispatch': ('token', 'argv'), 'first-effect': ('token', 'phase'), 'restart': ('old', 'argv', 'chat', 'resume', 'automatic'), 'check-restart': ('token',), 'resolve': ('token', 'revision', 'inspected')}
+    if action not in fields or set(payload) - {'version', 'owner', 'op', *fields[action]}:
+        raise Refused('Invalid owner admission request.')
+    if action == 'status':
+        return status(owner)
+    if action in ('hold', 'cancel', 'release', 'rearm'):
+        return control(action, payload.get('operation'), owner, payload.get('lane'), payload.get('revision'))
+    if action == 'claim':
+        born = payload.get('born')
+        if born is not None and (type(born) is not int or born < 0):
+            raise Refused('Invalid admission intent time.')
+        if type(payload.get('pending',False)) is not bool:
+            raise Refused('Invalid pending intent flag.')
+        token, here, _, _ = acquire(payload.get('kind'), payload.get('lane'), owner, born, payload.get('epoch'),payload.get('pending',False))
+        return dict(token=token, owner=here)
+    if action == 'restart':
+        return restart_role(payload, owner)
+    token = payload.get('token')
+    if not identifier(token):
+        raise Refused('Invalid managed admission claim.')
+    if action == 'resolve':
+        # Explicit human reconciliation only. No elapsed-time recovery. A
+        # still-executing owner operation cannot be resolved by a controller.
+        with executing(), transaction(owner) as (root, d):
+            if not d['hold'] or not d['claim'] or d['claim']['token'] != token or payload.get('revision') != d['revision'] or payload.get('inspected') is not True:
+                raise Refused('Inspect the exact unresolved operation while held before resolving it.')
+            if d['claim']['phase'] == 'dispatching' and d['claim']['lane'] in ('first-send','recovery') and d['claim']['kind'] in ('role-first','web-first','lost-session'):
+                raise Refused('This in-flight delivery has no verified completion. Do not release or replay it.')
+            settle(d, 'inspected')
+            write(root, d)
+            return report(d)
+    if action == 'check-restart':
+        with transaction(owner) as (_, d):
+            c = d['claim']
+            if not c or c['token'] != token or c['kind'] != 'role-restart' or c['phase'] != 'dispatching':
+                raise Refused('No matching managed restart admission.')
+        return {'owner': owner, 'authorized': True}
+    if action == 'first-effect':
+        phase = payload.get('phase')
+        with transaction(owner) as (root, d):
+            c = d['claim']
+            if not c or c['token'] != token or c['lane'] not in ('first-send', 'recovery') or phase not in ('dispatching', 'receipted') or c['phase'] != ('admitted' if phase == 'dispatching' else 'dispatching'):
+                raise Refused('No matching first-message admission.')
+            c['phase'] = phase
+            write(root, d)
+        return {'owner': owner}
+    if action == 'finish':
+        outcome = payload.get('outcome')
+        if outcome not in ('settled', 'uncertain'):
+            raise Refused('Invalid managed admission outcome.')
+        transition(token, outcome, owner)
+        return {'owner': owner, 'settled': outcome == 'settled'}
+    argv = payload.get('argv')
+    # Existing native/web launch adapter, not a generic owner command proxy.
+    if (not isinstance(argv, list) or not all(isinstance(a, str) and '\0' not in a for a in argv)
+            or argv[:1] != ['run'] or not {'--bg', '--json', '--no-parent'} <= set(argv)
+            or any(a in ('--on', '--parent') or a.startswith('--on=') for a in argv)
+            or not any(a in ('herdr.role=coordinator', 'herdr.role=feature') and i > 0 and argv[i-1] == '--label'
+                       for i,a in enumerate(argv))):
+        raise Refused('Only the existing owner-local managed role launch is supported.')
+    with executing():
+        transition(token, 'dispatching', owner, once=True)
+        try:
+            r = base.run(['hc', *argv])
+            out = json.loads(r.stdout)
+            if r.returncode or not isinstance(out, dict) or not re.fullmatch(r't[0-9a-z]+', str(out.get('address', ''))):
+                raise ValueError()
+        except (OSError, ValueError, base.Fail):
+            transition(token, 'uncertain', owner)
+            raise Refused('The owner launch receipt is uncertain. Inspect it before retrying.')
+        first = out.get('first_message')
+        first_sent = first.get('sent') if isinstance(first,dict) and type(first.get('sent')) is bool else None
+        transition(token, 'receipted', owner, receipt={'address':out['address'], 'firstSent':first_sent})
+        return {'owner': owner, 'result': {'code': r.returncode, 'stdout': r.stdout, 'stderr': r.stderr}}
+
+
+
+def restart_role(payload, owner):
+    old, argv = payload.get('old'), payload.get('argv')
+    chat, resume, auto = payload.get('chat', ''), payload.get('resume', False), payload.get('automatic', False)
+    if (not isinstance(old,str) or not re.fullmatch(r't[0-9a-z]+',old) or not isinstance(argv,str)
+            or not isinstance(chat,str) or type(resume) is not bool or type(auto) is not bool):
+        raise Refused('Invalid owner role restart request.')
+    if argv and (not isinstance(json.loads(argv),list) or not all(isinstance(a,str) for a in json.loads(argv))):
+        raise Refused('Invalid restart arguments.')
+    script = next((p for p in (Path(base.APP_HOME)/'mods/coordinator/restart.sh',
+                   Path(base.WHERE.roots['data'])/'mods/coordinator/restart.sh',
+                   Path(__file__).resolve().parents[3]/'coordinator/restart.sh') if p.is_file()),None)
+    if not script:
+        raise Refused('The owner has no compatible installed restart helper.')
+    born = ((base.hc_json('get',old) or {}).get('created_ms') or 0) if auto else None
+    with admitted('role-restart', 'recovery' if auto else None, owner, born) as claim:
+        env = {**os.environ, 'HERDR_RESTART_ADMISSION':claim['token'], 'HERDR_RESTART_OWNER':owner,
+               'HERDR_RESTART_CHAT':chat, 'HERDR_RESTART_RESUME':'1' if resume else ''}
+        dispatching()
+        r = subprocess.run(['bash', str(script), old, argv], env=env, capture_output=True, text=True)
+        next_addr = r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ''
+        if r.returncode or not re.fullmatch(r't[0-9a-z]+',next_addr):
+            uncertain()
+            raise Refused('The restart did not return a confirmed receipt; inspect the owner before retrying.')
+        received(next_addr)
+        return {'owner':owner,'address':next_addr}
+
+
+def cli(argv):
+    from .features import owner_id, CatalogError
+    try:
+        if len(argv) != 1 or len(argv[0].encode()) > 1024 * 1024:
+            raise Refused('Supply one bounded owner admission JSON argument.')
+        if base.not_real() or base.WHERE.layout() > base.layout.LAYOUT:
+            raise Refused('Only the supported default owner environment is allowed.')
+        p = json.loads(argv[0])
+        if not isinstance(p, dict):
+            raise Refused('Invalid owner admission request.')
+        owner = owner_id()
+        if p.get('owner') is not None and p['owner'] != owner:
+            raise Refused('This is not the expected owner core.')
+        result = owner_call(p, owner)
+        print(json.dumps({'version': VERSION, **result}))
+        return 0
+    except (Refused, CatalogError, ValueError, TypeError, OSError) as e:
+        print(json.dumps({'version': VERSION, 'error': str(e)}))
+        return 1

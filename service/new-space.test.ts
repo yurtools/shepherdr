@@ -84,3 +84,20 @@ test("the snapshot has the new space before the page is answered, once vmb's doc
   // one that never comes: answered anyway, after the wait
   expect(await m.waitSpace("vmb/sp404", 700)).toBe(false);
 });
+
+test("web-only managed space refuses before allocating its folder or list while owner is held",async()=>{
+  const old=process.env.HERDR_APP_HOME;
+  process.env.HERDR_APP_HOME=mkdtempSync(join(tmpdir(),"shep-no-window-"));
+  try {
+    const calls:any[]=[];
+    const stub:any={call:async(method:string,p:any)=>{
+      calls.push(p.argv);
+      expect(method).toBe("machine.exec");
+      const req=JSON.parse(p.argv.at(-1));expect(req.op).toBe("status");
+      return {code:0,stdout:Buffer.from(JSON.stringify({version:1,owner:"fixture",epoch:1,hold:{operation:"held"}})).toString("base64"),stderr:""};
+    }};
+    const s=store(), folder=join(APP,"held-must-not-exist");
+    await expect(SP.newSpace(stub,{machine:null,path:folder,makeRepo:true,store:s})).rejects.toThrow("preparing for reboot");
+    expect(calls).toHaveLength(1);expect(s.d).toEqual({});expect(existsSync(folder)).toBe(false);
+  } finally {process.env.HERDR_APP_HOME=old;}
+});

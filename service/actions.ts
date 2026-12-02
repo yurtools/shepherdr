@@ -1,3 +1,4 @@
+import { withOwnerAdmission, admissionCall } from "../core/managed-admission.js";
 import { featureChat } from "../web/shared/feature-route.ts";
 import { requireWebFeatures } from "./web-features.ts";
 // What a web page may do, each the same way the window does it (the shared core, hc and herdr-task): send the
@@ -123,14 +124,23 @@ function drain() {
 
 // An Assistant whose CLI showed a screen of its own (trust this folder) before hc could hand it its first message: the
 // template's words and the task go once it is idle past that screen, as the window's chat does (mods/chat follow()).
-function firstWhenIdle(hub: Hub, addr: string, text: string) {
+function firstWhenIdle(hub: Hub, addr: string, pending: {text:string,at:number,epoch:number}, onDeferred: (message:string)=>void, stillPending:()=>boolean, clear:()=>Promise<void>) {
+  const {text,epoch,at:born}=pending;
   const until = Date.now() + 15 * 60_000;
   const timer = setInterval(async () => {
     const t: any = hub.terminals.get(addr);
-    if (!t || t.state !== "live" || (t.turn ?? 0) > 0 || Date.now() > until) return clearInterval(timer);
+    if (!t || t.state !== "live" || (t.turn ?? 0) > 0 || Date.now() > until || !stillPending()) return clearInterval(timer);
     if (t.status?.state !== "idle") return;
     clearInterval(timer);
-    if(!addr.includes("/"))await hub.send(addr, text);
+    if(!addr.includes("/"))try{
+      await withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{kind:"web-first",lane:"first-send",born,epoch},async permit=>{
+        const latest:any=hub.terminals.get(addr);
+        if(!latest||latest.state!=="live"||latest.turn>0||latest.created_ms!==t.created_ms||latest.pid!==t.pid||latest.status?.state!=="idle")throw new Error("The Assistant changed. Send the message deliberately.");
+        if(!stillPending())throw new Error("The pending first message changed.");
+        await permit.effect(()=>hub.send(addr,text));
+        await clear();
+      });
+    }catch(e){onDeferred(String(e instanceof Error?e.message:e));}
   }, 2000);
 }
 
@@ -202,11 +212,16 @@ async function scopedTaskCall(hub: Hub, compat: Compat, args: string[], folder: 
   if (!t?.featureOwner && !expected) return task(args, folder, machine);
   if (!t?.featureOwner || !expected || !sameFeatureBinding(t.featureOwner,expected)||expectedKey!==t.key)
     throw new Error("Use the verified Feature task route. The task owner could not be confirmed.");
-  const scope = ["--feature-owner", JSON.stringify(t.featureOwner), "--task-key", t.key];
+  const scope = ["--feature-owner", JSON.stringify(t.featureOwner), "--task-key", t.key, ...(["start","resume","switch","fix","accept"].includes(args[0])?["--admission-protocol","1"]:[])];
   if (machine) {
     await requireWebFeatures(compat.features).verifyTask(machine,t.featureOwner);
     const link = await remoteConnection(hc, `${machine}/task`);
     if (link.id !== t.featureOwner.owner) throw new Error("The Feature task belongs to another owner core.");
+    if(["start","resume","switch","fix","accept"].includes(args[0])){
+      const state=await admissionCall((argv,on)=>exec(hub,argv,on,35),machine,link.id,{op:"status"});
+      if(!Number.isInteger(state.epoch)||state.hold)throw new Error("Managed starts are held or unavailable on this owner.");
+      scope.push("--admission-owner",link.id,"--admission-epoch",String(state.epoch));
+    }
     // The target helper verifies the owner and exact task under its own
     // list lock. Old helpers refuse the scoped flags; no unscoped fallback.
     return exec(hub, ["sh","-c",'exec "$HOME/.local/bin/herdr-task" "$@"',"feature-task",
@@ -721,18 +736,31 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       ? ["--label", `herdr.chat=${SP.chatLabel(rec.pane)}`, "--label", `herdr.chat.slot=${slot}`, "--label", `herdr.chat.origin=slot:${slot}`, "--label", "herdr.role=coordinator",
         "--label", `herdr.coordinator.space=${bare}`, ...(rec.tab ? ["--label", `herdr.coordinator.tab=${String(rec.tab).split("/").pop()}`] : [])]
       : ["--label", "herdr.role=coordinator", "--label", `herdr.coordinator.space=${bare}`, "--label", `herdr.space=${bare}`];
+    return withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{machine:sp.machine,kind:"web-role-start"},async permit=>{
     const tpl = await execTemplate(hub, "assistant", sp.machine ?? null, compat.assistantPick?.(sp.id) ?? null,compat.assistantInstructions?.(sp.id)??"");
-    const r = await hc(["run", "--bg", "--json", "--no-parent", "--keep", ...(sp.machine ? ["--on", sp.machine] : []), ...(sp.folder ? ["--cwd", sp.folder] : []), ...labels, tpl.name, task]);
-    tpl.done();
+    let r;
+    try {r=await permit.run(["run","--bg","--json","--no-parent","--keep",...(sp.folder?["--cwd",sp.folder]:[]),...labels,tpl.name,task]);}
+    finally{tpl.done();}
     let out: any = {};
     try { out = JSON.parse(r.stdout || "{}"); } catch {}
     if (r.code !== 0 || !out.address) throw new Error((r.stderr || r.stdout).trim().split("\n").pop() || "The Assistant didn't start.");
     // what the person asked, for its chat to show apart from the template (the window's data/chat-first)
     const first = join(appHome(), "data", "chat-first");
     const addr = sp.machine && !String(out.address).includes("/") ? `${sp.machine}/${out.address}` : String(out.address);
-    if (out.first_message?.sent === false && tpl.words) {if(sp.machine)throw new Error("The remote Assistant started but did not take the message. Your text is retained; reopen and retry deliberately.");firstWhenIdle(hub, addr, `${tpl.words}\n\n${task}`);}
+    if(out.first_message?.sent===false&&tpl.words){
+      if(sp.machine)throw new Error("The remote Assistant started but did not take the message. Your text is retained; reopen and retry deliberately.");
+      const shared=compat.shared,key="workspace.role.first";
+      if(!shared)throw new Error("The Assistant started but its pending first message could not be retained. Retry deliberately.");
+      const pending={source:"web",text:`${tpl.words}\n\n${task}`,at:Date.now(),epoch:permit.epoch};
+      await shared.set(key,{...(shared.value(key)??{}),[addr]:pending});
+      const stillPending=()=>JSON.stringify(shared.value(key)?.[addr])===JSON.stringify(pending);
+      firstWhenIdle(hub,addr,pending,why=>{if(typeof b.cid==="string")noteFailed(addr,b.cid,why);},stillPending,async()=>{
+        if(stillPending()){const left={...(shared.value(key)??{})};delete left[addr];await shared.set(key,left);}
+      });
+    }
     try { mkdirSync(first, { recursive: true }); writeFileSync(writable(join(first, `${String(slot ?? addr).replace(/[^\w.-]/g, "_")}.txt`)), text); } catch {}
     return { ok: true, started: true };
+    });
   }
   if(b?.type==="remote-reopen"&&typeof b.chat==="string"){
     const a=chat(b.chat);if(!a.includes("/"))throw new Error(REMOTE_UNREADY);

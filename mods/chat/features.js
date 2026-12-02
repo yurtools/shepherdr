@@ -85,7 +85,7 @@ async function app(command,args) {
  const r=await exec('herdr-app',['do',command,JSON.stringify(args)]);let out;try{out=JSON.parse(r.stdout);}catch{throw new Error(r.stderr||'Herdr did not answer.');}
  if(r.code||out.error)throw new Error(out.error||r.stderr);return out;
 }
-export async function openFeature(record, restore = null) {
+export async function openFeature(record, restore = null, born = null) {
  const space=spaces().find(s=>s.id===record.space);
  if(!space)throw new Error('The feature’s space is not open.');
  if(space.machine||record.creation||record.misplaced||record.space.includes('/'))throw new Error(REMOTE_FEATURES_GATED);
@@ -105,7 +105,7 @@ export async function openFeature(record, restore = null) {
  }
  reconcileNames(snapshot,new Map(),record.id);
  const slot=`feature-${record.id}`;
- const spec={role:'feature',template:'feature',space,folder:record.folder,slot,settings:record.settings,featureRecord:record,...(restore?{restore:true}:{})};
+ const spec={role:'feature',template:'feature',space,folder:record.folder,slot,settings:record.settings,featureRecord:record,...(restore?{restore:true}:{}) ,...(born!==null?{born}: {})};
  const terminal=await startRole({...spec,...(existing?.mod==='chat'?{pane:existing.pane,tab:existing.tab}:{})});
  if(!terminal)return true; // An explicitly ended agent stays stopped until Resume.
  if(restore&&!panes().some(p=>p.mod==='chat'&&p.pane===restore.pane&&p.tab===restore.tab))return false;
@@ -188,7 +188,7 @@ export async function executeNativeFeature(action, controller=nativeRemoteFeatur
   if(!mayFocus())throw new Error('The selected Feature space changed.');
   const intent=action.intent;
   const row=await controller.create(scope,intent);
-  const started=await controller.start(scope,row.id,intent.request);
+  const started=await controller.start(scope,row.id,intent.request,row.admissionEpoch);
   if(started.state!=='running')throw new Error('The Feature start is unresolved; its record is kept.');
   const saved={...(shared('workspace.feature.intents')??{})};delete saved[intent.id];setShared('workspace.feature.intents',saved);
   if(mayFocus())return controller.openPrimary(scope,row.id,intent.request,token,null,mayFocus);
@@ -306,7 +306,7 @@ export function watchFeatures(cx,onError) {
     const folder=await projectFolder(space);
     rec=await workspaceCall('feature-create',{...req.create,folder,settings:pick});
    }else rec=await workspaceCall('feature-get',{id:restore?.feature??req.id,...(restore?.space||req?.space?{space:restore?.space??req.space}:{})});
-   if(await openFeature(rec,restore)!==false)restored.delete(rec.id);
+   if(await openFeature(rec,restore,req?.at??null)!==false)restored.delete(rec.id);
    await refresh();
   }catch(e){onError(e);}finally{busy=false;cx.notify();}});
  };

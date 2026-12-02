@@ -1,8 +1,9 @@
 # Reboot readiness: owner inventory (stage 1)
 
 This is a **read-only prerequisite**, not a reboot control. No send, stop,
-permission answer, recovery, hold, admission change, or reboot is implemented
-here. The existing Chat Stop (turn interrupt) is unchanged. The separate
+permission answer, recovery, hold, admission change, or reboot is performed
+by this inventory. See [stage 2 owner admission](reboot-admission.md) for the
+separate managed start barrier. The existing Chat Stop (turn interrupt) is unchanged. The separate
 remote Feature gate is unchanged as well.
 
 ## Owner-local API, version 1

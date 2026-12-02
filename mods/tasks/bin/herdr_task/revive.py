@@ -18,6 +18,8 @@ import os
 import re
 import shlex
 
+from . import admission
+
 from .base import HOME, STORE, hc_json, now, run, SHELLS, Fail
 from .agents import agent_running, status_word
 from .sessions import session_of
@@ -294,7 +296,7 @@ def plan(k, rec, running):
     return ("fresh", [*argv, lost_message(task_ref(k), template)], not (rec or {}).get("shell"))
 
 
-def revive_pass(report):
+def revive_pass(report, capture_only=False):
     """Records each running Assistant's and task agent's session here, and brings back the ones the
     core gave a plain shell."""
     d = hc_json("ls") or {}
@@ -302,6 +304,12 @@ def revive_pass(report):
     terms = [x for x in (hc_json("get", k["address"]) for k in mine) if x and (watched(x) or (x.get("labels") or {}).get(REMOTE) or (x.get("labels") or {}).get("herdr.feature.start") or (x.get("keep") and foreground_kind(x)))]
     running, back = set(), []
     core = None
+    # Observation/capture never starts anything and remains available while
+    # the owner is held or an ambiguous receipt needs reconciliation.
+    try:
+        recovery_cutoff = admission.cutoff("recovery") if admission.active() else admission.status()["lanes"]["recovery"]
+    except admission.Refused:
+        recovery_cutoff = None
     for k in terms:
         rec = read_record(k)
         remote = (k.get("labels") or {}).get(REMOTE)
@@ -345,12 +353,23 @@ def revive_pass(report):
         if agent_running(k):
             new = record_of(k)
             if new:
+                if recovery_cutoff:
+                    new["admissionObserved"] = recovery_cutoff
                 running.add(new["session"])
                 if {x: v for x, v in (rec or {}).items() if x not in ("how", "sent")} != new:
                     write_record(k, new)
         elif restarted(k):
             back.append((k, rec))
+    if not capture_only and back:
+        restore_back(back, running, report)
+
+
+@admission.guard("automatic-recovery", "recovery", skip=True)
+def restore_back(back, running, report):
     for k, rec in back:
+        cutoff = admission.cutoff("recovery")
+        if cutoff and max((rec or {}).get("admissionObserved") or 0, k.get("created_ms") or 0) < cutoff:
+            continue  # This previously lost conversation needs deliberate Resume.
         from . import feature_tasks as FT
         labels = k.get("labels") or {}
         if FT.LABEL in labels:
@@ -374,11 +393,14 @@ def revive_pass(report):
                 report.setdefault("revive_failed", []).append({"terminal": k["address"], "why": str(error)})
                 continue
             shell = (k.get("argv") or [""])[0]
+            admission.dispatching()
             r = run(["hc", "send", k["address"], shell_line(shell, rec.get("cwd") or k.get("cwd"), env_of(k), argv, direct)],
                     env=without_caller())
             if r.returncode != 0:
+                admission.uncertain()
                 report.setdefault("revive_failed", []).append({"terminal": k["address"], "why": (r.stderr or r.stdout).strip()})
-                continue
+                return
+            admission.received()
         # Marked as handled before anything else looks: the next tick types nothing here again.
         write_record(k, rec)
         report.setdefault("revived", []).append({"terminal": k["address"], "how": how, "session": rec.get("session")})
@@ -482,6 +504,18 @@ def capture_remote(k, core):
     return rec
 
 def remote_session(request):
+    address = request.get('terminal')
+    k = hc_json('get', address) if isinstance(address,str) and re.fullmatch(r't[0-9a-z]+',address) else None
+    if admission.managed(k) and not request.get('captureOnly'):
+        if 'admissionEpoch' in request:
+            with admission.expect(request.get('core'), request['admissionEpoch']), admission.admitted('remote-recovery'):
+                return route_remote_session(request)
+        with admission.admitted('remote-recovery'):
+            return route_remote_session(request)
+    return route_remote_session(request)
+
+
+def route_remote_session(request):
     # Native Feature recovery must verify the machine-owned claim before the
     # shared recovery engine can act. Ordinary remote sessions are unchanged.
     from . import feature_session
@@ -498,6 +532,15 @@ def remote_session(request):
 
 
 def _remote_session(request, feature_authorized=False, feature_home=None):
+    address = request.get('terminal')
+    k = hc_json('get',address) if isinstance(address,str) and re.fullmatch(r't[0-9a-z]+',address) else None
+    if admission.managed(k) and not request.get('captureOnly'):
+        with admission.admitted('remote-recovery-edge'):
+            return _remote_session_impl(request,feature_authorized,feature_home)
+    return _remote_session_impl(request,feature_authorized,feature_home)
+
+
+def _remote_session_impl(request, feature_authorized=False, feature_home=None):
     address = request.get("terminal")
     expected = request.get("stamp")
     core = (hc_json("server", "status") or {}).get("core", {}).get("id")
@@ -564,7 +607,9 @@ def _remote_session(request, feature_authorized=False, feature_home=None):
     if not latest or stamp(latest,expected["address"]) != expected or read_record(latest) != claim:
         raise Fail(UNREADY)
     line = shell_line(k["argv"][0],rec["cwd"],env_of(k),resume_argv(rec["kind"],argv,rec["session"]),not rec.get("shell"))
+    if admission.managed(k): admission.dispatching()
     if run(["hc","send",address,line],env=without_caller()).returncode != 0:
+        admission.uncertain()
         raise Fail("Remote resume could not be confirmed. Inspect its terminal before retrying.")
     import time
     for _ in range(30):
@@ -585,6 +630,7 @@ def _remote_session(request, feature_authorized=False, feature_home=None):
                 raise Fail(UNREADY)
             if not write_record(t,current):
                 raise Fail(UNREADY)
+            admission.received()
             return {"kind":current["kind"],"session":current["session"],"pid":t["foreground"]["pid"],"cwd":current["cwd"]}
         time.sleep(.3)
     raise Fail("The remote agent did not become ready. Check its terminal, then reopen deliberately.")

@@ -4,7 +4,7 @@ import { scopedTaskCommand } from "./task-command.js";
 import { taskOwner, featureTaskBinding, scopedTask, qualifyAddress } from "./core/task-owner.js";
 import { inReviewScope } from "./core/review.js";
 import {projectFolder} from './project-folder.js';
-import { startRole, roleStart, featureTask } from './role-launch.js';
+import { startRole, roleStart, featureTask, nativeAdmission } from './role-launch.js';
 import {readShepherdr} from './coordinator.js';
 import LinkedMarkdown from './linked-markdown.js';
 import { fencedParts, isMermaid, mermaidParts } from './core/chat-fences.js';
@@ -1367,7 +1367,9 @@ export default class Chat extends View {
     try {
       if (t.state === "live") {
         // hc send pastes the line into the shell and presses Enter.
-        const r = await hc(["send", t.address, [...fresh, msg].map(shellWord).join(" ")]);
+        const send=()=>hc(["send",t.address,[...fresh,msg].map(shellWord).join(" ")]);
+        const managed=assistant(t)||t.labels?.["herdr.task"]||t.labels?.["herdr.role"]==="feature";
+        const r=managed?await nativeAdmission({kind:"lost-session",lane:"recovery",born:t.created_ms??0},permit=>permit.effect(send)):await send();
         if (r.code !== 0) throw new Error(refusal(r).message);
       } else {
         const pane = this.myPane();
@@ -1375,7 +1377,7 @@ export default class Chat extends View {
         // herdr-task would resume the same gone session again: its task starts it anew.
         if (t.labels?.["herdr.task"]) throw new Error("ask the Assistant to resume its task.");
         this.swapping = true;
-        const next = await agent.restart(t, { argv: [...fresh, msg], resume: true, base: fresh }, pane);
+        const next = await agent.restart(t, { argv: [...fresh, msg], resume: true, base: fresh, automatic:true }, pane);
         this.follow_to(next);
       }
       if (mine) this.note = { id: `note-${Date.now()}`, text: sessionStarted };
@@ -2309,13 +2311,11 @@ export default class Chat extends View {
   // An empty slot chat whose agent is running after all: follow it, as if found at the start.
   adoptSlot(cx) {
     if (this.addr || this.phase !== "fresh") return;
-    // Messages that waited for their machine (startAgent): once it's back, they start it as one.
+    // Older saved first messages cannot authorize a launch on reconnect.
     const waited = this.pending.filter((p) => p.waiting);
     if (waited.length && online(waited[0].machine)) {
-      this.pending = this.pending.filter((p) => !p.waiting);
-      const [first, ...rest] = waited.map((p) => p.msg);
-      this.startAgent({ ...first, text: [first, ...rest].map((m) => m.text).join("\n\n"), files: [first, ...rest].flatMap((m) => m.files) }, cx);
-      return;
+      for(const p of waited){p.waiting=false;p.failed="Send deliberately after reconnecting. Your text is kept.";p.notAttempted=true;}
+      this.saveSoon(cx);cx.notify();
     }
     const a = this.slotAgent();
     if (!a) return;
@@ -2357,7 +2357,7 @@ export default class Chat extends View {
     if (this.phase === 'starting') return;
     if (this.slotAgent()) {
       this.adoptSlot(cx);
-      if (msg) {if(this.machine){this.pending.push({id:`pending-${msg.id}`,text:msg.text,at:Date.now(),msg,failed:REMOTE_UNREADY,notAttempted:true});this.saveSoon(cx);}else this.queue.push(msg);}
+      if (msg) {this.pending.push({id:`pending-${msg.id}`,text:msg.text,at:Date.now(),msg,failed:"The Assistant opened in another view. Retry your message deliberately.",notAttempted:true});this.saveSoon(cx);}
       if (thenTerminal) this.toTerminal();
       return;
     }
@@ -2413,7 +2413,7 @@ export default class Chat extends View {
       }
       // Another view may have won the shared launch. Its first prompt is already in flight;
       // retain this Chat's message to deliver afterwards rather than start again or lose it.
-      if (msg && roleStart(spec)?.task !== task) { this.pending = this.pending.filter(x => x !== p); if(machine){this.pending.push({...p,msg,failed:REMOTE_UNREADY});this.saveSoon(cx);}else this.queue.push(msg); }
+      if (msg && roleStart(spec)?.task !== task) { this.pending = this.pending.filter(x => x !== p); this.pending.push({...p,msg,failed:"First message not confirmed. Retry deliberately."});this.saveSoon(cx); }
       // Remember what the person asked: the agent's first message is the template's words with it.
       if (msg) {
         this.firstTask = msg.text;

@@ -4,6 +4,8 @@ import json
 import os
 import re
 
+from . import admission
+
 from .base import APP_HOME, beside_store, git, hc_json, now, run, STORE, stop_note
 from .settings import AGENTS, argv_for, settings_for
 from .agents import fit, from_person, log_tail, said
@@ -198,6 +200,7 @@ def handover(s, t, running, kind, reason, log):
             f"The chat so far (latest last):\n{chat_tail(log) or 'none'}\n</herdr-backup>")
 
 
+@admission.guard('provider-takeover', 'recovery')
 def takeover(s, t, k, row, log, report):
     """A task worker's provider row is over: its backup takes over (once per task), or the row's
     reason says why none did. Returns the row to keep, or None when the backup started."""

@@ -233,11 +233,19 @@ class Store:
 
     def save(self):
         if self.write and self.dirty:
+            from . import admission
+            durable = admission.active()
             tmp = f"{self.path}.{os.getpid()}.tmp"
             with open(tmp, "w") as f:
                 json.dump(self.data, f, indent=2)
                 f.write("\n")
+                if durable:
+                    f.flush(); os.fsync(f.fileno())
             os.replace(tmp, self.path)
+            if durable:
+                fd = os.open(os.path.dirname(self.path), os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+                try: os.fsync(fd)
+                finally: os.close(fd)
             self.dirty = False
 
     @contextmanager

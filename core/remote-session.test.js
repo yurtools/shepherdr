@@ -10,7 +10,7 @@ function fixture(){
   const okay=value=>({code:0,stdout:JSON.stringify(value),stderr:''});
   f.io={hc:async args=>{if(args[0]==='machine')return okay({machines:[f.machine]});if(args[0]==='get')return okay(f.t);f.calls.push(args);return okay({});},
     send:async (...args)=>{f.calls.push(['send',...args]);return okay({started:true});},sleep:async()=>{},status:()=>f.t.status?.state,
-    exec:async (machine,args)=>{f.calls.push(['exec',machine,...args]);if(f.receipt)return okay(f.receipt());return {code:1,stdout:'',stderr:''};}};
+    exec:async (machine,args)=>{if(args[1]==='reboot-admission')return okay({version:1,owner:f.machine.id,hold:null,claim:null,epoch:0});f.calls.push(['exec',machine,...args]);if(f.receipt)return okay(f.receipt());return {code:1,stdout:'',stderr:''};}};
   return f;
 }
 test('retained Bash with stale live role/status never receives Chat words',async()=>{

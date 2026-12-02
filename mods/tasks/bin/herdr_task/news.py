@@ -10,6 +10,8 @@ import time
 from pathlib import Path
 from contextlib import contextmanager
 
+from . import admission
+
 from .base import guard, hc_json, now, run, STORE
 from .settings import bare
 from .agents import (
@@ -99,6 +101,7 @@ def news_state(s, t, live, helper_records=None):
     return v, event, stall
 
 
+@admission.guard('automatic-news', 'news', skip=True)
 def news_pass(report, folder=None):
     """Notes each task's status; queues a line for each change worth telling, and sends the lines
     that settled, one message per Assistant. Runs inside the tick lock (scheduler, tick)."""
@@ -120,7 +123,9 @@ def news_pass(report, folder=None):
         with Store(locate(d["folder"]), write=active) as s:
             mine = seen.setdefault(s.slug, {})
             # The first look at a list only notes how its tasks are: old news isn't news.
-            first = "_init" not in mine
+            cutoff = admission.cutoff("news")
+            first = "_init" not in mine or bool(cutoff and mine.get("_rebootRearm") != cutoff)
+            if cutoff: mine["_rebootRearm"] = cutoff
             mine["_init"] = True
             for t in s.data["tasks"]:
                 key = f"{s.slug}#{t['id']}"
@@ -198,7 +203,7 @@ def news_pass(report, folder=None):
                     outbox.append({"key": key, "space": t["space"] if t.get("feature") else bare(t["space"]), "feature": t.get("feature"), FT.BINDING: t.get(FT.BINDING), "folder": os.path.basename(s.loc["folder"]), "event": ev, "status": v["status"],
                                    "stall": stall[0] if ev == "stalled" else None, "text": text, "at": now()})
             ids = {str(t["id"]) for t in s.data["tasks"]}
-            for k in [k for k in mine if k not in ids and k != "_init"]:
+            for k in [k for k in mine if k not in ids and k not in ("_init", "_rebootRearm")]:
                 mine.pop(k)
     # Both the scheduler and ordinary ticks already hold the tick lock. Folder-only
     # passes must not replace the entire machine's sample or baseline.
@@ -217,11 +222,11 @@ def news_pass(report, folder=None):
         if not c or c.get("archived") or any(x.get(key) != c.get(key) for key in ("space", "feature", FT.BINDING)):
             return False
         return x["event"] == "backup" or (c["stall"] == x["stall"] if x["event"] == "stalled" else c["status"] == x["status"])
-    outbox[:] = [x for x in outbox if holds(x) and (x.get(FT.BINDING) or now() - x["at"] < NEWS_KEEP_MS)]
+    outbox[:] = [x for x in outbox if (admission.cutoff("news") and x["at"] < admission.cutoff("news")) or holds(x) and (x.get(FT.BINDING) or now() - x["at"] < NEWS_KEEP_MS)]
     def scope(x):
         return (x["space"], x.get("feature"), json.dumps(x.get(FT.BINDING), sort_keys=True))
     for space, feature, encoded in dict.fromkeys(scope(x) for x in outbox):
-        batch = [x for x in outbox if scope(x) == (space, feature, encoded) and not x.get("delivery_unknown") and not x.get("dispatching")]
+        batch = [x for x in outbox if scope(x) == (space, feature, encoded) and not x.get("delivery_unknown") and not x.get("dispatching") and x["at"] >= (admission.cutoff("news") or 0)]
         if not batch or now() - min(x["at"] for x in batch) < NEWS_SETTLE_MS:
             continue
         binding = json.loads(encoded)
@@ -497,22 +502,26 @@ def send_or_hold(address, text, how="send"):
     return "sent" if run(["hc", "send", address, text]).returncode == 0 else None
 
 
+@admission.guard('held-news', 'news', skip=True)
 def held_pass(report):
     """Sends what was held for agents the person no longer writes to, one message per agent and
     kind. Dropped once its agent has ended, or after NEWS_KEEP_MS."""
     if not os.path.exists(HELD):
         return
+    cutoff = admission.cutoff("news") or 0
     with held_messages() as held:
         for addr, items in list(held.items()):
-            items[:] = [x for x in items if now() - (x.get("at") or 0) < NEWS_KEEP_MS]
+            old = [x for x in items if (x.get("at") or 0) < cutoff]
+            items[:] = [x for x in items if x in old or now() - (x.get("at") or 0) < NEWS_KEEP_MS]
             k = hc_json("get", addr) if items else None
             if not k or k.get("state") != "live":
-                held.pop(addr)
+                if old: held[addr] = old
+                else: held.pop(addr)
                 continue
             if typing(addr, k):
                 continue
             for how in ("news", "send"):
-                batch = [x for x in items if x.get("how", "send") == how]
+                batch = [x for x in items if x not in old and x.get("how", "send") == how]
                 if not batch:
                     continue
                 text = "\n\n".join(x["text"] for x in batch)

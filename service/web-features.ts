@@ -249,7 +249,7 @@ export class WebFeatures {
         // Reusing the claim after a lost result observes only. Never start
         // an unrelated row or automatically replay its original prompt.
         await this.target(s,c);
-        try { const r=await c.start(s,b.id,b.request); return {ok:true,key,state:r.state}; }
+        try { const r=await c.start(s,b.id,b.request,row.admissionEpoch); return {ok:true,key,state:r.state}; }
         finally { this.prepared.delete(key); await this.refreshAfter(s); }
       });
     }

@@ -988,6 +988,8 @@ def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None
     is a resumed session's first message when no `message` is given (a handoff needs none)."""
     FT.bind(t, space)
     prev = last_agent(t)
+    if admission.prepared_worker(s.key(t), prev):
+        raise Fail(admission.EXACT_RESUME)
     hint=parent or (prev or {}).get("parent")
     parent = task_parent(t,space,hint,explicit=parent) if t.get("feature") or FT.BINDING in t else parent_for(hint,space)
     space = bare(space)
@@ -1018,6 +1020,8 @@ RESUME_NUDGE = ("Shepherdr resumed your session because your agent had stopped. 
 def cmd_resume(args):
     with open_store(args) as s:
         t = s.find(args.id)
+        if admission.prepared_worker(s.key(t), last_agent(t)):
+            raise Fail(admission.EXACT_RESUME)
         live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))] or [a for a in [just_started(t)] if a]
         if live:
             raise Fail(f"{s.ref(t)} still has an agent ({live[0]['address']}). Use switch to replace it.")
@@ -1062,6 +1066,8 @@ def end_agent(s, t, address):
 def cmd_switch(args):
     with open_store(args) as s:
         t = s.find(args.id)
+        if admission.prepared_worker(s.key(t), last_agent(t)):
+            raise Fail(admission.EXACT_RESUME)
         live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))]
         refresh_sessions(s, t, live)
         old = live[-1] if live else None

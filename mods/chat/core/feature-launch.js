@@ -64,9 +64,9 @@ function launchIdentity(s,t) {
     foreground:stamp.foreground,kind:stamp.kind,cwd:stamp.cwd,folder:stamp.folder};
 }
 function receiptMatches(s,t,row,request) {
-  const l=row.launch, current=row.sessionOwner, stamp=launchIdentity(s,t);
+  const l=row.launch, current=row.sessionOwner, stamp=launchIdentity(s,t), receipt=currentFeatureReceipt(row);
   return retainedMatches(s,t,row,request)&&current&&l.state==='running'&&
-    current.created===l.receipt.created&&current.address===l.receipt.address&&Object.keys(stamp).every(k=>stamp[k]===current[k])&&
+    current.created===receipt?.created&&current.address===receipt?.address&&Object.keys(stamp).every(k=>stamp[k]===current[k])&&
     [stamp.created,stamp.pid,stamp.foreground].every(n=>Number.isInteger(n)&&n>0)&&
     stamp.kind===l.kind&&stamp.cwd===row.folder&&stamp.folder===row.folder&&providerMatches(s,t,row);
 }
@@ -82,11 +82,29 @@ export function providerMatches(scope,t,row) {
     rec.agent_pid===p.foreground&&rec.cwd===row.folder&&rec.kind===row.kind&&rec.session===row.session&&
     rec.log===row.log&&sameSession(row.kind,row.log,rec.log)&&same(rec.argv,row.argv));
 }
+// A stopped Feature can deliberately resume its same provider session in a
+// new terminal. The initial creation receipt remains immutable; only the
+// owner-published successor chain may identify a new generation.
+function currentFeatureReceipt(row) {
+  const valid=p=>p&&typeof p.address==='string'&&[p.created,p.pid,p.foreground].every(n=>Number.isInteger(n)&&n>0)&&
+    p.kind===row.launch?.kind&&p.cwd===row.folder&&p.folder===row.folder;
+  let receipt=row.launch?.receipt;
+  if(!valid(receipt))return null;
+  const history=[receipt], successors=row.rebootSuccessors??[];
+  if(!Array.isArray(successors)||successors.length>1000)return null;
+  for(const s of successors){
+    if(!valid(s?.from)||!valid(s?.receipt)||s.from.address!==receipt.address||s.from.created!==receipt.created||
+       history.some(p=>p.address===s.receipt.address&&p.created===s.receipt.created)||!row.session||s.session!==row.session||
+       !s.plan||!s.target||!['exited','killed'].includes(s.stopped?.reason))return null;
+    receipt=s.receipt;history.push(receipt);
+  }
+  return receipt;
+}
 function retainedMatches(s,t,row,request) {
-  const l=row.launch, p=l?.receipt, labels=t.labels??{};
+  const l=row.launch, p=currentFeatureReceipt(row), labels=t.labels??{};
   return l?.version===1&&l.request===request&&p&&p.address===row.terminal&&t.address===scopeAddress(s,row.terminal,'terminal')&&
     t.created_ms===p.created&&t.cwd===row.folder&&l.folder===row.folder&&(t.keep===true||!!foregroundKind(t))&&l.initialSent!==false&&!l.invalidReceipt&&
-    (!l.reportedTerminal||l.reportedTerminal===p.address)&&labels['herdr.feature.start']===request&&
+    (!l.reportedTerminal||l.reportedTerminal===l.receipt.address)&&labels['herdr.feature.start']===request&&
     labels['herdr.resume.remote']===s.owner&&labels['herdr.role']==='feature'&&labels['herdr.feature']===row.id&&
     !labels['herdr.task']&&!labels['herdr.task.space']&&labels['herdr.coordinator.space']===s.space&&
     (!labels['herdr.space']||labels['herdr.space']===s.space)&&labels['herdr.chat.slot']===`feature-${row.id}`&&
@@ -195,7 +213,7 @@ export class RemoteFeatureLaunch {
     const current=await this.call(s,readOnly?'session-check':'session-sync',{id,request,stamp});
     const after=await remoteTerminal(this.io.hc,address);
     if(!same(before.link,after.link)||!same(before.stamp,after.stamp)||!current.sessionOwner||
-       row.creation!==current.creation||!same(row.launch.receipt,current.launch?.receipt)||!receiptMatches(s,after.t,current,request)||
+       row.creation!==current.creation||!same(row.launch.receipt,current.launch?.receipt)||!same(row.rebootSuccessors??[],current.rebootSuccessors??[])||!receiptMatches(s,after.t,current,request)||
        (row.session&&row.session!==current.session))fail('The Feature session changed during verification.');
     return {record:current,state:'running',address,terminal:after.t,stamp:after.stamp};
   }

@@ -367,6 +367,8 @@ def revive_pass(report, capture_only=False):
 @admission.guard("automatic-recovery", "recovery", skip=True)
 def restore_back(back, running, report):
     for k, rec in back:
+        if admission.prepared_terminal(k):
+            continue
         cutoff = admission.cutoff("recovery")
         if cutoff and max((rec or {}).get("admissionObserved") or 0, k.get("created_ms") or 0) < cutoff:
             continue  # This previously lost conversation needs deliberate Resume.
@@ -549,6 +551,8 @@ def _remote_session_impl(request, feature_authorized=False, feature_home=None):
     k = hc_json("get",address)
     if not k or k.get("address") != address or stamp(k,expected["address"]) != expected or k.get("state") != "live":
         raise Fail(UNREADY)
+    if not foreground_kind(k) and admission.prepared_terminal(k):
+        raise Fail(admission.EXACT_RESUME)
     if not feature_authorized and ((k.get("labels") or {}).get("herdr.feature.start") or (k.get("labels") or {}).get("herdr.role") == "feature"):
         raise Fail(UNREADY)
     # Mark even an unverifiable old shell: never let the scheduler invent a

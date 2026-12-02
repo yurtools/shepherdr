@@ -69,7 +69,7 @@ function fixture() {
   else if(w.op==='list')result.features=[rec];
   else if(w.op==='create-native')result.feature={...rec,started:false,launchIntent:w.request,context:w.context,source:w.source};
   else if(w.op==='session-sync'||w.op==='session-check'){
-   const stamp={...terminalStamp(t),address:'t1'},p=rec.sessionOwner??rec.launch.receipt;
+   const stamp={...terminalStamp(t),address:t.address.split('/').at(-1)},p=rec.sessionOwner??rec.launch.receipt;
    const {binding,...identity}=stamp;
    if(JSON.stringify(w.stamp)!==JSON.stringify(stamp)||JSON.stringify(identity)!==JSON.stringify(p))return {code:1,stdout:JSON.stringify({version:1,error:{code:'retained-unknown',message:'The Feature owner is not verified.'}})};
    if(w.op==='session-check'&&!rec.sessionOwner)throw Error('No captured proof');
@@ -395,4 +395,22 @@ test('stage 3-only helper cannot create or claim a new integrated Feature',async
  await expect(c.create(alpha,{id:'f1',request:'native-request',name:'New'})).rejects.toMatchObject({status:'unsupported'});
  await expect(c.start(alpha,'f1',request)).rejects.toMatchObject({status:'unsupported'});
  expect(f.requests.some(r=>['create-native','fresh-start'].includes(r.w.op))).toBe(false);
+});
+
+// The linked gate remains unchanged; this is the owner's explicitly recorded
+// same-session successor contract, not a new Feature creation or recovery.
+test('verified stopped Feature successor retains original receipt and checks current owner',async()=>{
+ const f=fixture(),c=f.controller;
+ await c.start(alpha,'f1',request);
+ const saved=f.rec(),prior=saved.sessionOwner;
+ f.t.address='alpha/t12';f.t.created_ms=200;f.t.pid=300;f.t.foreground.pid=301;
+ const {binding,...stamp}=terminalStamp(f.t),current={...stamp,address:'t12'};
+ const resumed={...saved,terminal:'t12',sessionOwner:current,rebootSuccessors:[{from:prior,receipt:current,session,plan:'plan1',target:'a'.repeat(64),stopped:{reason:'killed'}}]};
+ let capture=JSON.parse(f.t.labels['herdr.resume']);capture={...capture,created:200,pid:300,agent_pid:301};f.t.labels['herdr.resume']=JSON.stringify(capture);
+ f.setRecord(resumed);
+ const live=await c.verifiedOwner(alpha,'f1',request,null,true);
+ expect(live.address).toBe('alpha/t12');expect(live.record.launch.receipt).toEqual(saved.launch.receipt);
+ expect(live.record.session).toBe(saved.session);
+ f.setRecord({...resumed,rebootSuccessors:[]});await expect(c.verifiedOwner(alpha,'f1',request,null,true)).rejects.toThrow('not verified');
+ expect(f.commands.some(c=>['run','send','keys'].includes(c[1]))).toBe(false);
 });

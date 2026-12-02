@@ -21,7 +21,8 @@ from pathlib import Path
 
 from . import base
 
-VERSION = 1
+VERSION = 1  # external owner protocol
+CONTROL_JOURNAL_VERSION = 2  # old helpers must refuse, not expose/replay private control history
 LANES = ('scheduler', 'native', 'first-send', 'advice', 'recovery', 'news', 'autopilot')
 # Each lane is explicitly rearmed. Old pending delivery/recovery is never replayed.
 REARMABLE = LANES
@@ -59,7 +60,7 @@ def identifier(value):
 
 
 def valid(d):
-    return (isinstance(d, dict) and type(d.get('version')) is int and d['version'] == VERSION
+    return (isinstance(d, dict) and type(d.get('version')) is int and d['version'] in (VERSION, CONTROL_JOURNAL_VERSION)
             and type(d.get('revision')) is int and d['revision'] >= 0
             and type(d.get('epoch')) is int and d['epoch'] >= 0
             and (d.get('owner') is None or identifier(d['owner']))
@@ -78,6 +79,17 @@ def valid(d):
                  and type(d['claim'].get('at')) is int and type(d['claim'].get('epoch')) is int))
 
 
+def valid_plans(d):
+    # New fields are optional for accepted stage-2 journals. Do not treat a
+    # malformed stage-3 record as an empty history or permit start/release.
+    if 'rebootPlans' not in d:
+        return d['version'] == VERSION and 'rebootPlan' not in d
+    if d['version'] != CONTROL_JOURNAL_VERSION:
+        return False
+    from .reboot_control import valid_history
+    return valid_history(d)
+
+
 def read(root):
     try:
         with (root / 'journal.json').open() as f:
@@ -86,7 +98,7 @@ def read(root):
         return initial()
     except (OSError, ValueError) as e:
         raise Refused('The owner admission journal cannot be read safely.') from e
-    if not valid(d):
+    if not valid(d) or not valid_plans(d):
         raise Refused('The owner admission journal is invalid or from an unsupported version.')
     return d
 
@@ -98,6 +110,8 @@ def settle(d, outcome):
 
 
 def write(root, d):
+    if 'rebootPlans' in d:
+        d['version'] = CONTROL_JOURNAL_VERSION
     d['revision'] += 1
     fd, temp = tempfile.mkstemp(dir=root, prefix='.journal-')
     try:
@@ -156,6 +170,37 @@ def transaction(owner=None):
         raise Refused('The owner admission journal is unavailable.') from e
 
 
+EXACT_RESUME = 'This agent was part of a reboot stop. Use its deliberate saved-session resume; no fresh fallback.'
+
+
+def retained_stop(t):
+    return t['state'] == 'verified-stopped' or t['dispatch'] in ('attempted', 'receipted', 'uncertain')
+
+
+def prepared_terminal(k, d=None):
+    """Never revive the original stopped/uncertain terminal, even after
+    rearm. A proof is target-specific, not a general ban on other work."""
+    if d is None:
+        with transaction() as (_, journal):
+            return prepared_terminal(k,journal)
+    return any(retained_stop(t) and (t['info']['address'] == k.get('address') and
+               k.get('created_ms') in (None,t['info']['observation']['createdMs']) or
+               isinstance(t['resume'],dict) and t['resume']['state'] != 'verified' and
+               (k.get('labels') or {}).get('herdr.reboot.resume') == t['identity'])
+               for p in d.get('rebootPlans',{}).values() for t in p['targets'].values())
+
+
+def prepared_worker(key, prev):
+    if not prev:
+        return False
+    with transaction() as (_, d):
+        return any(retained_stop(t) and t['info'].get('task') == key and
+                   (t['proof']['claim']['agent']['address'] == prev.get('address') and
+                   t['proof']['claim']['agent']['at'] == prev.get('at') or
+                   isinstance(t['resume'],dict) and t['resume']['state'] != 'verified' and prev.get('rebootResume') == t['identity'])
+                   for p in d.get('rebootPlans',{}).values() for t in p['targets'].values())
+
+
 def status(owner=None):
     # Absence is a valid unopened journal, not a stale or unreadable one.
     with transaction(owner) as (_, d):
@@ -163,7 +208,7 @@ def status(owner=None):
 
 
 def report(d):
-    return {**d, 'state': ('draining' if d['claim'] else 'held') if d['hold'] else 'released',
+    return {**{k: v for k, v in d.items() if k not in ('version','rebootPlans')}, 'version': VERSION, 'state': ('draining' if d['claim'] else 'held') if d['hold'] else 'released',
             'admissionDrained': d['claim'] is None, 'automaticPending': [k for k,v in d['lanes'].items() if v is None],
             'ready': False}  # inventory and verified exits are a different stage
 
@@ -181,15 +226,20 @@ def control(action, operation, owner=None, lane=None, revision=None):
             if type(revision) is not int or revision != d['revision']:
                 raise Refused('The owner admission state changed. Refresh before preparing.')
             # Do not reuse an ended operation ID (late controller retry).
-            if d['last'] and d['last']['operation'] == operation:
+            if (d['last'] and d['last']['operation'] == operation or
+                    any(p['operation'] == operation for p in d.get('rebootPlans', {}).values())):
                 raise Refused('This preparation operation already ended.')
             d['epoch'] += 1
             d['hold'] = dict(operation=operation, at=base.now(), cancelled=False)
             d['lanes'] = dict.fromkeys(LANES)
         elif action in ('cancel', 'release'):
+            if action == 'release' and not hold and d['last'] and d['last']['operation'] == operation:
+                return report(d)
             if not hold or hold['operation'] != operation:
                 raise Refused('The exact preparation operation no longer holds this owner.')
             if action == 'cancel':
+                if hold['cancelled']:
+                    return report(d)
                 hold['cancelled'] = True
             else:
                 if d['claim']:
@@ -242,7 +292,7 @@ def acquire(kind, lane=None, owner=None, born=None, epoch=None, pending=False):
 def transition(token, phase, owner=None, once=False, receipt=None):
     with transaction(owner) as (root, d):
         claim = d['claim']
-        if not claim or claim['token'] != token:
+        if not claim or claim['token'] != token or claim['kind'] in ('reboot-stop', 'reboot-resume'):
             raise Refused('The managed admission claim no longer matches.')
         if phase == 'dispatching':
             if claim['phase'] not in (('admitted',) if once else ('admitted', 'receipted')):
@@ -403,7 +453,7 @@ def owner_call(payload, owner):
     action = payload.get('op')
     fields = {'status': (), 'hold': ('operation', 'revision'), 'cancel': ('operation',),
               'release': ('operation',), 'rearm': ('operation', 'lane'),
-              'claim': ('kind', 'lane', 'born', 'epoch', 'pending'), 'finish': ('token', 'outcome'),
+              'claim': ('kind', 'lane', 'born', 'epoch', 'pending', 'terminal', 'created'), 'finish': ('token', 'outcome'),
               'dispatch': ('token', 'argv'), 'first-effect': ('token', 'phase'), 'restart': ('old', 'argv', 'chat', 'resume', 'automatic'), 'check-restart': ('token',), 'resolve': ('token', 'revision', 'inspected')}
     if action not in fields or set(payload) - {'version', 'owner', 'op', *fields[action]}:
         raise Refused('Invalid owner admission request.')
@@ -412,6 +462,26 @@ def owner_call(payload, owner):
     if action in ('hold', 'cancel', 'release', 'rearm'):
         return control(action, payload.get('operation'), owner, payload.get('lane'), payload.get('revision'))
     if action == 'claim':
+        if payload.get('kind') in ('reboot-stop','reboot-resume'):
+            raise Refused('Use the exact owner preparation control for this claim.')
+        if payload.get('kind') == 'lost-session':
+            with transaction(owner) as (_, d):
+                check = bool(d.get('rebootPlans'))
+                if check and (not re.fullmatch(r't[0-9a-z]+',str(payload.get('terminal',''))) or
+                    type(payload.get('created')) is not int or prepared_terminal({'address':payload.get('terminal'),'created_ms':payload.get('created')},d)):
+                    raise Refused(EXACT_RESUME)
+            if check:
+                # The restored snapshot is not authority to make an old
+                # stopped shell eligible by supplying a different timestamp.
+                from . import reboot as B
+                try:
+                    with B.OwnerCore(B.default_socket()) as core:
+                        hello = core.call('hello', {'generation':B.GENERATION,'framed':False})
+                        k = B.get(core,payload['terminal'])
+                        if hello['core']['id'] != owner or k.get('created_ms') != payload['created'] or prepared_terminal(k):
+                            raise Refused(EXACT_RESUME)
+                except (B.Unknown,OSError,ValueError,KeyError,TypeError) as e:
+                    raise Refused(EXACT_RESUME) from e
         born = payload.get('born')
         if born is not None and (type(born) is not int or born < 0):
             raise Refused('Invalid admission intent time.')
@@ -430,6 +500,8 @@ def owner_call(payload, owner):
         with executing(), transaction(owner) as (root, d):
             if not d['hold'] or not d['claim'] or d['claim']['token'] != token or payload.get('revision') != d['revision'] or payload.get('inspected') is not True:
                 raise Refused('Inspect the exact unresolved operation while held before resolving it.')
+            if d['claim']['kind'] in ('reboot-stop','reboot-resume'):
+                raise Refused('Reconcile the exact preparation target through owner control.')
             if d['claim']['phase'] == 'dispatching' and d['claim']['lane'] in ('first-send','recovery') and d['claim']['kind'] in ('role-first','web-first','lost-session'):
                 raise Refused('This in-flight delivery has no verified completion. Do not release or replay it.')
             settle(d, 'inspected')
@@ -494,7 +566,10 @@ def restart_role(payload, owner):
                    Path(__file__).resolve().parents[3]/'coordinator/restart.sh') if p.is_file()),None)
     if not script:
         raise Refused('The owner has no compatible installed restart helper.')
-    born = ((base.hc_json('get',old) or {}).get('created_ms') or 0) if auto else None
+    old_meta = base.hc_json('get',old) or {'address':old}
+    if prepared_terminal(old_meta):
+        raise Refused(EXACT_RESUME)
+    born = (old_meta.get('created_ms') or 0) if auto else None
     with admitted('role-restart', 'recovery' if auto else None, owner, born) as claim:
         env = {**os.environ, 'HERDR_RESTART_ADMISSION':claim['token'], 'HERDR_RESTART_OWNER':owner,
                'HERDR_RESTART_CHAT':chat, 'HERDR_RESTART_RESUME':'1' if resume else ''}

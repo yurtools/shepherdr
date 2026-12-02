@@ -21,7 +21,7 @@ export async function admissionCall(invoke, machine, owner, fields) {
  * owner, not sent through a possibly changed machine route. Never replay an
  * ambiguous request. A controller crash retains the owner's claim.
  * @param {{hc:Function,invoke:(argv:string[],on:string|null)=>Promise<any>,pause?:()=>Promise<any>}} io
- * @param {{machine?:string|null,kind:string,lane?:string|null,born?:number,pending?:boolean,epoch?:number}} spec
+ * @param {{machine?:string|null,kind:string,lane?:string|null,born?:number,pending?:boolean,epoch?:number,terminal?:string,created?:number}} spec
  * @param {(permit:any)=>Promise<any>} work
  */
 export async function withOwnerAdmission(io,spec,work) {
@@ -36,7 +36,7 @@ export async function withOwnerAdmission(io,spec,work) {
   if(!Number.isInteger(state.epoch)||state.epoch<0)throw new Error(ADMISSION_UNAVAILABLE);
   if(state.hold)throw new Error('This machine is preparing for reboot. Managed starts are held.');
   if(spec.epoch!==undefined&&spec.epoch!==state.epoch)throw new Error('This pending managed intent predates preparation. Retry it deliberately.');
-  const fields={op:'claim',kind:spec.kind,epoch:state.epoch,...(spec.pending?{pending:true}:{}),...(spec.lane?{lane:spec.lane}:{}),...(spec.born!==undefined?{born:spec.born}:{})};
+  const fields={op:'claim',kind:spec.kind,epoch:state.epoch,...(spec.pending?{pending:true}:{}),...(spec.lane?{lane:spec.lane}:{}),...(spec.born!==undefined?{born:spec.born}:{}),...(spec.terminal!==undefined?{terminal:spec.terminal,created:spec.created}:{})};
   let claim;
   for(let i=0;;i++){
     try{claim=await call(fields,state.owner);break;}

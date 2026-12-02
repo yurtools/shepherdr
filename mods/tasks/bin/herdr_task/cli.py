@@ -177,6 +177,9 @@ def remote(machine, argv):
 
 def main():
     argv = sys.argv[1:]
+    if argv[:1] == ["reboot-control"]:
+        from .reboot_control import cli
+        return cli(argv[1:])
     if argv[:1] == ["reboot-admission"]:
         from .admission import cli
         return cli(argv[1:])
@@ -185,7 +188,7 @@ def main():
         return cli(argv[1:])
     if argv[:1] == ["--on"] and len(argv) > 1:
         try:
-            if argv[2:3] in (["reboot-inventory"], ["reboot-admission"]):
+            if argv[2:3] in (["reboot-inventory"], ["reboot-admission"], ["reboot-control"]):
                 raise Fail("Reboot inventory uses the installed owner helper through the existing link, not --on.")
             if any(a.split("=",1)[0] in ("--feature-owner","--task-key") for a in argv[2:]):
                 raise Fail("Run scoped Feature commands on the verified owner’s installed helper, without --on.")
@@ -203,6 +206,7 @@ def main():
     p = argparse.ArgumentParser(prog="herdr-task", description="Herdr's tasks: add, start and finish work for a folder.",
                                 epilog="Run on another machine's folder: herdr-task --on <machine> <command> ...")
     sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("reboot-control", help="owner preparation and confirmed managed terminal stop")
     sub.add_parser("reboot-admission", help="versioned owner preparation hold and managed admission")
     sub.add_parser("reboot-inventory", help="observe managed agents on this owner core (no stop controls)")
 

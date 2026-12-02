@@ -122,6 +122,9 @@ class OwnerCore:
                 or method == 'doc.get' and params.get('name') not in ('herdr-app', 'shepherdr')
                 or method == 'hello' and params != {'generation': GENERATION, 'framed': False}):
             raise ValueError('Inventory only reads local owner facts without a caller.')
+        return self._request(method, params)
+
+    def _request(self, method, params):
         left = self.deadline - time.monotonic()
         require(left > 0, 'core-unavailable')
         self.socket.settimeout(min(8, left))
@@ -429,7 +432,30 @@ def instance(k):
     return dict(createdMs=st['created'], rootPid=st['pid'], foregroundPid=st['foreground'], rootStart=start, foregroundStart=fg)
 
 
-def inspect(core, expected_owner, root):
+def verify_space_claim(k, space, documents):
+    typ, saved = owned_space(documents[3], space)
+    slot = labels(k).get('herdr.chat.slot')
+    slots = [d.get('coordinator.slots', {}).get(slot) for d in (documents[2], documents[1].get('value') or {})
+             if isinstance(d.get('coordinator.slots', {}), dict)]
+    return dict(kind=typ, space={k:saved.get(k) for k in ('id','folder')},
+                slots=[{k:s.get(k) for k in ('space','folder','feature')} if isinstance(s,dict) else s for s in slots])
+
+
+def worker_claim(task, folder, addr):
+    return dict(folder=folder, task={key: task.get(key) for key in
+                ('id', 'space', 'mode', 'worktree', 'feature', FT.BINDING, 'approval_mode', 'state')},
+                agent={k:next(a for a in task['agents'] if a['address'] == addr).get(k)
+                       for k in ('address','at','agent','argv','session','log','parent')})
+
+
+def feature_claim(row):
+    fields = ('id','space','folder','creation','terminal','session','home','kind','log','argv','sessionOwner','rebootSuccessors','status')
+    launch = row.get('launch') or {}
+    return {**{k:row.get(k) for k in fields},'launch':{k:launch.get(k) for k in
+            ('version','request','receipt','reportedTerminal','kind','home','folder','initialSent','invalidReceipt','state')}}
+
+
+def inspect(core, expected_owner, root, *, proofs=None):
     """Caller supplies an already-connected owner-local read adapter. No
     durable locks, labels, setting changes or process operations are taken."""
     report = dict(version=VERSION, owner=None, capability=capability(), complete=False,
@@ -438,6 +464,9 @@ def inspect(core, expected_owner, root):
         hello = core.call('hello', {'generation': GENERATION, 'framed': False})
         schema = core.call('rpc.discover')
         report['capability'] = cap = capability(hello, schema)
+        if proofs is not None:
+            proofs.clear()
+            proofs['negotiation'] = (hello, schema)
         require(cap['code'] != 'core-schema-unverified', 'core-schema-unverified')
         owner = hello['core']['id']
         require(F.bare(owner) and owner == expected_owner == F.owner_id(), 'owner-mismatch')
@@ -504,6 +533,18 @@ def inspect(core, expected_owner, root):
                 row.update(session=rec['session'], account=hashlib.sha256((kind + '\0' + os.path.realpath(account(rec))).encode()).hexdigest(),
                            state='managed')
                 provider[addr] = (rec['session'], rec['log'], kind)
+                if proofs is not None:
+                    # Private owner evidence only. Include stable role claims,
+                    # not mutable progress or status words. Nothing here is a
+                    # core-minted execution token.
+                    claim = (verify_space_claim(k, space, documents) if role == 'assistant'
+                             else feature_claim(records[row['feature']]) if role == 'feature'
+                             else worker_claim(task, folder, addr))
+                    proofs[addr] = dict(record=rec, stamp=detail_stamp(k), claim=claim,
+                                       labels={key: labels(k).get(key) for key in (*R.BINDING, R.REMOTE, L.START, FT.LABEL,
+                                                'herdr.owner', 'herdr.agent', 'herdr.advice', 'herdr.approval.mode')},
+                                       parent=k.get('parent'), dependent=k.get('die_with_parent'), template=k.get('template'),
+                                       name=k.get('name'))
                 require(detail_stamp(get(core, addr)) == observations[addr] and instance(k) == inst, 'terminal-changed')
             except Unknown as exc:
                 uncertain(row, exc.code)

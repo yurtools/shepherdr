@@ -42,7 +42,7 @@ core/keys.js: keybinds
 core/machines.js: spaces-chat shepherdr-settings
 core/slash.js: chat
 core/mentions.js: chat
-core/agents.js: chat chat-models newspace shepherdr-settings coordinator workspace-sessions tabs-tasks menu-tasks new-menu-tasks spaces-chat tasks workspace-launchers pane-chat workspace-agents jump workspace-status-chat accept-card tasks-menu
+core/agents.js: chat chat-models newspace shepherdr-settings coordinator workspace-sessions tabs-tasks menu-tasks new-menu-tasks spaces-chat tasks workspace-launchers pane-chat workspace-agents jump workspace-status-chat accept-card tasks-menu workspace-files
 core/settings.js: chat newspace shepherdr-settings coordinator
 core/host.js: chat newspace shepherdr-settings coordinator
 core/secrets.js: chat shepherdr-settings tabs-tasks
@@ -125,7 +125,7 @@ core/vendor/dagre.js: chat
 core/chat-find.js: chat
 core/chat-find-markdown.js: chat
 
-core/remote-session.js: chat pane-chat coordinator tabs-tasks menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tasks workspace-sessions workspace-launchers workspace-agents jump workspace-status-chat accept-card tasks-menu
+core/remote-session.js: chat pane-chat coordinator tabs-tasks menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tasks workspace-sessions workspace-launchers workspace-agents jump workspace-status-chat accept-card tasks-menu workspace-files
 
 native-feature-routing.js: prompt-chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks chat workspace-sessions workspace-launchers pane-chat workspace-agents
 core/feature-gate.js: prompt-chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks chat workspace-sessions workspace-launchers pane-chat workspace-agents
@@ -137,7 +137,7 @@ core/managed-admission.js: accept-card tasks-menu chat coordinator menu-tasks ne
 core/reboot-control.js: spaces-chat
 core/reboot-ui.js: spaces-chat
 
-core/pane-refresh.js: tasks
-pane-refresh-view.js: tasks
+core/pane-refresh.js: tasks workspace-files
+pane-refresh-view.js: tasks workspace-files
 task-snapshot.js: tasks tasks-menu
 core/task-snapshot.js: tasks tasks-menu

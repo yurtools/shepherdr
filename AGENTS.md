@@ -160,6 +160,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - If the preloaded root Bun suite fails only in the `lib/local.js` and `lib/bridge.js` fixtures, run
   `service/local.test.ts` alone and `bun test --isolate service core web`. Record the original and isolated results;
   do not change accepted source merely to hide fixture interference.
+- For the mocked `service/approval-delivery.test.ts` fixture only, use a disposable test HOME and point
+  `SHEPHERDR_HOME`, `SHEPHERDR_DATA`, `HERDR_TASK_SETTINGS` and `HERDR_APP_HOME` at scratch paths; use
+  `bun test --isolate service core web` for cross-file mock interference. Never change HOME for live Herdr commands.
 - Retained native `InputState.new()` cannot run during render; allocate it in init, load or event callbacks.
   A scratch loaded-state `herdr-app check --print-spec` exercises eager materialization, not pixels.
 - For safe native permission strip checks, use `test/fixtures/chat-permission-native.js` in a scratch mod

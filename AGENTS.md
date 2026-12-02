@@ -165,6 +165,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - For safe native permission strip checks, use `test/fixtures/chat-permission-native.js` in a scratch mod
   with its mod-local imports and `core/asks.js`. It materializes inert callbacks without loading Chat
   or a policy helper; it does not exercise actual pointer events.
+- Reboot controls proof: use `test/fixtures/reboot-ui-web.ts` against built `web/dist` with fake owners; for native
+  proof copy spaces-chat into scratch, use `reboot-ui-native.js` as main.js and generate `fixture-view.js` with
+  `reboot-ui-native-view.ts` before `herdr-app check --print-spec` (inert materialization, not live stopping or pixels).
 - For the permission browser fixture, poll its loopback `/fixture/state` JSON and confirm the WebSocket
   connection count on reconnect; an async `waitForFunction` predicate alone did not reliably establish the transition.
 - For isolated Chat Refresh proof, `test/fixtures/chat-refresh-web.ts` serves built `web/dist` through real

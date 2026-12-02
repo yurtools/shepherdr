@@ -263,6 +263,8 @@ def due_pass(s, report):
     the queue in the order they were due: the queue below starts them (after their --after tasks,
     when there's room), each once."""
     for t in s.data["tasks"]:
+        if admission.pinned_task(s.key(t),t):
+            continue
         if t["state"] == "scheduled" and (t.get("scheduled_for") or 0) <= now():
             t["state"], t["queued_at"] = "queued", t.get("scheduled_for") or now()
             t.pop("scheduled_for", None)
@@ -275,6 +277,8 @@ def tick_store(s, report):
     """One folder's turn: Ready tasks back at work are Working again, merged tasks become done,
     auto-merges go when they can, and queued tasks start while there's room."""
     for t in s.data["tasks"]:
+        if admission.pinned_task(s.key(t),t):
+            continue
         if t["state"] == "ready":
             back_pass(s, t, report)
         elif t["state"] == "running" and (t.get("back") or {}).get("auto"):
@@ -295,6 +299,8 @@ def tick_store(s, report):
     n = running_count(s) if queued else 0
     budget = [3]  # other machines asked this pass, at most
     for t in queued:
+        if admission.pinned_task(s.key(t),t):
+            continue
         waits = bool(waiting_for(s, t))
         if not waits:
             refresh_ext(s, t, budget=budget)
@@ -405,6 +411,8 @@ def end_done_pass(report, folder=None, pressed=False):
             continue
         with Store(locate(d["folder"])) as s:
             for t in s.data["tasks"]:
+                if admission.pinned_task(s.key(t),t):
+                    continue
                 if ending(t):
                     ended += end_done(s, t, report, pressed)
                 if not ending(t) and tidy_due(t):

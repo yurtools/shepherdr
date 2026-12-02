@@ -201,6 +201,29 @@ def prepared_worker(key, prev):
                    for p in d.get('rebootPlans',{}).values() for t in p['targets'].values())
 
 
+def pinned_task(key, task):
+    """A stop is not permission to merge, complete, tidy or archive a task.
+    Keep its automatic maintenance parked until its exact successor is
+    verified or the person subsequently accepts/completes the task. A prior
+    accepted external merge is not revoked; its local cleanup waits.
+    """
+    agents = task.get('agents') or []
+    if not agents:
+        return False
+    decided = max(task.get('accepted_at') or 0, task.get('done_at') or 0)
+    with transaction() as (_,d):
+        for p in d.get('rebootPlans',{}).values():
+            for t in p['targets'].values():
+                if (t['info'].get('task') != key or not retained_stop(t) or
+                        isinstance(t['resume'],dict) and t['resume']['state']=='verified'):
+                    continue
+                at = max(p['at'],t.get('dispatchedAt') or 0,(t.get('stopped') or {}).get('at') or 0)
+                old = t['proof']['claim']['agent']
+                if decided <= at and any(a.get('address')==old['address'] and a.get('at')==old['at'] for a in agents):
+                    return True
+    return False
+
+
 def prepared_role(argv, d):
     # Existing role launch adapters are not a fresh-session fallback for a
     # deliberately stopped Assistant/Feature. New unrelated roles still use

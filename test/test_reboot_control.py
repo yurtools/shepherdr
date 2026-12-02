@@ -429,6 +429,21 @@ class Control(unittest.TestCase):
         A.owner_call(dict(version=1,owner=CORE,op='finish',token=token,outcome='settled'),CORE)
         self.assertFalse(self.core.launches)
 
+    def test_prepared_task_keeps_progress_and_worktree_from_automatic_finish(self):
+        _,task=self.worker();task.update(state='ready',worktree=self.cwd,auto_merge=True,progress={'done':72})
+        d=json.loads(self.task_path.read_text());d['tasks']=[task];self.task_path.write_text(json.dumps(d))
+        p=self.freeze();self.confirm()
+        worker=next(t for t in p['targets'] if t['info']['role']=='worker')
+        self.stop(worker['identity']);A.control('release',self.op,CORE);A.control('rearm',self.op,CORE,lane='scheduler')
+        s=SimpleNamespace(key=lambda _:'project#1',data={'tasks':[task]},dirty=False)
+        before=copy.deepcopy(task)
+        with mock.patch.object(tick,'back_pass',side_effect=AssertionError('no ready mutation')),mock.patch.object(tick,'facts',side_effect=AssertionError('no automatic finish')),mock.patch.object(tick,'merge_now',side_effect=AssertionError('no automatic merge')):
+            tick.tick_store(s,{'started':[],'done':[],'attention':[]})
+        self.assertEqual(task,before);self.assertFalse(s.dirty)
+        self.assertTrue(A.pinned_task('project#1',task))
+        task['accepted_at']=base.now()+1000  # a separate, later deliberate decision
+        self.assertFalse(A.pinned_task('project#1',task))
+
     def test_uncertain_retained_shell_is_never_recovered_after_rearm(self):
         self.freeze();self.confirm()
         def retained(addr):

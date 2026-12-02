@@ -185,6 +185,10 @@ launch provider and this does not enumerate detached providers. Old terminal
 records and unresolved resume attempts are protected from automatic recovery
 and generic fresh-session fallback even after rearm, including task Start,
 Tell/Fix fallback, provider retry/backup and ordinary managed role launch.
+After scheduler rearm, affected tasks remain pinned against automatic
+completion, merge, worktree tidy and archive until an exact successor is
+verified or a subsequent explicit acceptance/completion is recorded. This
+does not revoke an already authorized external merge.
 
 ## Evidence boundary
 

@@ -423,7 +423,7 @@ def stop(core, owner, root, payload):
             # Durable one-shot claim BEFORE any call. Cancellation can stop
             # future claims, not retroactively undo an admitted dispatch.
             d['claim'] = dict(token=t['identity'], kind='reboot-stop', lane=None, at=base.now(), epoch=d['epoch'], phase='dispatching', plan=p['plan'])
-            t.update(state='exiting', dispatch='attempted')
+            t.update(state='exiting', dispatch='attempted', dispatchedAt=base.now())
             A.write(directory, d)
         invoked = False
         evidence = None

@@ -355,7 +355,7 @@ export interface Task {
   /** its proof artifact's id (herdr-task ready --proof) */
   proof?: string
   /** its worker's own helper agents (SHEP-54: a reviewer it started), newest last */
-  subagents?: { chat: string; title: string; status: 'working' | 'needs' | 'done'; at: number; ended?: number }[]
+  subagents?: { chat: string; title: string; status: 'working' | 'needs' | 'done' | 'unknown'; at: number; ended?: number }[]
   desc?: string
   said?: string
   /** its facts line when done: PR, commit, checks, review, what is not proven */
@@ -751,7 +751,7 @@ export interface Job {
   stop?: boolean
   /** a child: its chat's key (t:<address>), working / needs / done, its role and CLI, when it ended */
   chat?: string
-  status?: 'working' | 'needs' | 'done'
+  status?: 'working' | 'needs' | 'done' | 'unknown'
   role?: string
   cli?: string
   ended?: number

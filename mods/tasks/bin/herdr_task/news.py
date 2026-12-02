@@ -171,6 +171,16 @@ def news_pass(report, folder=None):
                     else:
                         t.pop("own_work", None)
                     s.dirty = True
+                # The light terminal lists sometimes omit foreground. Keep only
+                # the owner's verified, identity-stamped helper observations; the
+                # UI expires them and prefers current foreground metadata.
+                observations = v.get("helper_activity") or []
+                if s.write and (t.get("helper_activity") or []) != observations:
+                    if observations:
+                        t["helper_activity"] = observations
+                    else:
+                        t.pop("helper_activity", None)
+                    s.dirty = True
                 cur = {"status": v["status"], "why": v.get("why"), "stall": stall[0] if stall else None,
                        "space": t.get("space") if t.get("feature") else bare(t.get("space")), "feature": t.get("feature"), FT.BINDING: t.get(FT.BINDING), "archived":bool(t.get("archived"))}
                 current[key] = cur

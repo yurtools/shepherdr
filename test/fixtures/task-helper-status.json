@@ -1,0 +1,20 @@
+{
+  "now": 1800000000000,
+  "cases": [
+    {"name":"working Codex", "status":"working", "foreground":{"name":"codex","argv":["codex"]}, "section":"working", "helper":"working"},
+    {"name":"blocked Claude", "status":"blocked", "foreground":{"name":"claude","argv":["claude"]}, "section":"working", "helper":"needs"},
+    {"name":"fish command wrapper", "status":"working", "foreground":{"name":"fish","argv":["fish","-ic","claude; exec fish -i"]}, "section":"working", "helper":"working"},
+    {"name":"idle agent", "status":"idle", "foreground":{"name":"codex","argv":["codex"]}, "section":"needs", "helper":"done"},
+    {"name":"finished terminal", "status":"working", "state":"finished", "foreground":{"name":"codex"}, "section":"needs", "helper":"done"},
+    {"name":"retained shell, last Working", "status":"working", "foreground":{"name":"/bin/bash","argv":["/bin/bash","-i"]}, "section":"needs", "helper":"done"},
+    {"name":"retained shell, last Blocked", "status":"blocked", "foreground":{"name":"fish","argv":["fish","-i"]}, "section":"needs", "helper":"done"},
+    {"name":"wrong task", "status":"working", "foreground":{"name":"codex"}, "task":"other#7", "section":"needs", "helper":null},
+    {"name":"wrong parent", "status":"working", "foreground":{"name":"codex"}, "parent":"t9", "section":"needs", "helper":null},
+    {"name":"wrong machine parent", "status":"working", "foreground":{"name":"codex"}, "parent":"peer/t1", "section":"needs", "helper":null},
+    {"name":"wrong machine helper", "status":"working", "foreground":{"name":"codex"}, "address":"peer/t2", "section":"needs", "helper":null},
+    {"name":"foreground unavailable", "status":"working", "foreground":null, "section":"needs", "helper":"unknown"},
+    {"name":"shell argv unavailable", "status":"blocked", "foreground":{"name":"fish"}, "section":"needs", "helper":"unknown"},
+    {"name":"lost terminal metadata", "status":"working", "foreground":{"name":"codex"}, "pid":null, "section":"needs", "helper":"unknown"},
+    {"name":"status unavailable", "status":null, "foreground":{"name":"codex"}, "section":"needs", "helper":"unknown"}
+  ]
+}

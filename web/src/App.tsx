@@ -506,7 +506,7 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
   const usageEl = usage ? <span data-task-usage aria-description={usageHelp(task)} className="block min-w-0 truncate text-fg3 tabular-nums">{usage}</span> : null
   const doing = task.report ? <ReportLine w={task.report} head /> : task.status === 'work' && task.sub ? <span className="truncate">{task.sub}</span> : null
   // its helper agent at work or asking (SHEP-54: its reviewer), named after what it does; its row is over the box
-  const helper = [...(task.subagents ?? [])].reverse().find((s) => s.status !== 'done')
+  const helper = [...(task.subagents ?? [])].reverse().find((s) => s.status === 'working' || s.status === 'needs' || s.status === 'unknown')
   const sub = (
     <span className="block min-w-0">
       <span className="flex min-w-0 items-center gap-1.5">
@@ -514,7 +514,7 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
         {phone ? null : <Dot s={task.status} p={task.report?.progress} className="size-3" />}
         <span className="shrink-0 text-fg3">{ref}</span>
         {doing ? <span className="flex min-w-0 items-center gap-1.5"><span aria-hidden className="text-fg3">·</span>{doing}</span> : task.base ? <span className="min-w-0 truncate"><span aria-hidden className="text-fg3">· </span>→ {task.base}</span> : null}
-        {helper ? <span data-task-subagent className="flex min-w-0 shrink-[4] items-center gap-1.5 whitespace-nowrap"><span aria-hidden className="text-fg3">·</span><span className="truncate">{`${helper.title} ${helper.status === 'needs' ? 'needs it' : 'at work'}`}</span></span> : null}
+        {helper ? <span data-task-subagent className="flex min-w-0 shrink-[4] items-center gap-1.5 whitespace-nowrap"><span aria-hidden className="text-fg3">·</span><span className="truncate">{`${helper.title} ${helper.status === 'needs' ? 'needs it' : helper.status === 'unknown' ? 'status unavailable' : 'at work'}`}</span></span> : null}
       </span>
       {usageEl}
     </span>

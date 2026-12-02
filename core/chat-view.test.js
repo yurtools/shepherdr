@@ -231,13 +231,13 @@ test("subagentsOf: its own hc children labelled reviewer or helper, never worker
   const now = 10_000_000;
   const terms = [
     { address: "t1", state: "live", labels: { "herdr.task": "x#1" } },
-    { address: "t2", parent: "t1", state: "live", status: { state: "working" }, created_ms: 100, name: "x-1-review", labels: { "herdr.task": "x#1", "herdr.role": "reviewer", "herdr.agent": "codex" } },
+    { address: "t2", parent: "t1", state: "live", status: { state: "working" }, created_ms: 100, name: "x-1-review", foreground: { name: "codex" }, labels: { "herdr.task": "x#1", "herdr.role": "reviewer", "herdr.agent": "codex" } },
     // a worker: an Assistant's child with a task, no helper role
     { address: "t3", parent: "t0", state: "live", labels: { "herdr.task": "x#2" } },
-    { address: "t4", parent: "t1", state: "live", status: { state: "blocked" }, created_ms: 50, agent: "claude-code", labels: { "herdr.role": "helper" } },
+    { address: "t4", parent: "t1", state: "live", status: { state: "blocked" }, created_ms: 50, agent: "claude-code", foreground: { name: "claude" }, labels: { "herdr.role": "helper", "herdr.task": "x#1" } },
     // ended an hour and more ago: gone
-    { address: "t5", parent: "t1", state: "finished", finished_ms: now - 2 * 3600000, labels: { "herdr.role": "reviewer" } },
-    { address: "t6", parent: "t1", state: "finished", created_ms: 10, finished_ms: now - 60000, labels: { "herdr.role": "reviewer", "herdr.agent": "claude" } },
+    { address: "t5", parent: "t1", state: "finished", finished_ms: now - 2 * 3600000, labels: { "herdr.role": "reviewer", "herdr.task": "x#1" } },
+    { address: "t6", parent: "t1", state: "finished", created_ms: 10, finished_ms: now - 60000, labels: { "herdr.role": "reviewer", "herdr.agent": "claude", "herdr.task": "x#1" } },
     // another machine's: its parent named there
     { address: "vm/t8", parent: "t7", state: "live", status: "idle", created_ms: 1, labels: { "herdr.role": "reviewer" } },
   ];
@@ -302,4 +302,16 @@ test('news for duplicate refs requires the exact source folder, including synthe
   expect(result.find(x => x.id === 'old').accept).toBe(false);
   expect(result.find(x => x.id === 'new').task).toBe(a);
   expect(result.find(x => x.made).task).toBe(b);
+});
+
+test("task child rows distinguish retained shells and unavailable status without changing ordinary helpers", () => {
+  const parent = { address: "t1", state: "live", labels: { "herdr.task": "x#1" } };
+  const child = { address: "t2", parent: "t1", state: "live", status: { state: "blocked" },
+    labels: { "herdr.task": "x#1", "herdr.role": "reviewer" } };
+  const stale = { ...child, foreground: { name: "bash", argv: ["bash", "-i"] } };
+  expect(subagentsOf([parent, stale], "t1")[0].status).toBe("done");
+  expect(subagentsOf([parent, child], "t1")[0].status).toBe("unknown");
+  expect(subagentsOf([parent, child], "t1", Date.now(), new Map([["t2", "blocked"]]))[0].status).toBe("needs");
+  expect(subagentsOf([parent, { ...child, labels: { ...child.labels, "herdr.task": "x#2" } }], "t1")).toEqual([]);
+  expect(subagentsOf([{ ...parent, labels: {} }, { ...child, labels: { "herdr.role": "helper" } }], "t1")[0].status).toBe("needs");
 });

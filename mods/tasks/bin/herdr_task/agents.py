@@ -32,7 +32,8 @@ def is_helper(k, mine=()):
 def _live(key):
     d = hc_json("ls", "--label", f"herdr.task={key}") or {}
     live = [dict(k, labels=dict(k.get("labels") or {}, **{"herdr.task": key}))
-            for k in d.get("terminals", []) if k.get("state") == "live" and k.get("address") and "/" not in k["address"]]
+            for k in d.get("terminals", []) if k.get("state") == "live" and k.get("address") and "/" not in k["address"]
+            and (k.get("labels") or {}).get("herdr.task", key) == key]
     mine = {k.get("address") for k in live}
     return [(k, is_helper(k, mine)) for k in live]
 
@@ -47,6 +48,84 @@ def live_agents(key):
 def live_helpers(key):
     """The helper agents its worker started (a reviewer, a second opinion), still live."""
     return [k for k, helper in _live(key) if helper]
+
+
+def helper_details(key):
+    """Observe a helper's foreground, not its retained OSC status/agent name. A changed
+    address, creation, task or parent during the read is not evidence about the listed helper."""
+    out = []
+    for k in live_helpers(key):
+        full = detail(k)
+        # A failed lookup returns the light listing; only report unavailable
+        # when identity/foreground facts are absent, not falsely ended.
+        if not isinstance(full, dict):
+            full = k
+        label = (full.get("labels") or {}).get("herdr.task")
+        parent, born = parent_of(full), full.get("created_ms")
+        if ((full.get("address") and full["address"] != k["address"])
+                or (label is not None and label != key)
+                or (parent and parent != parent_of(k))
+                or (born is not None and k.get("created_ms") is not None and born != k["created_ms"])):
+            continue
+        if (full.get("address") != k["address"] or label != key or not parent
+                or (k.get("created_ms") is not None and born is None)):
+            full = {**k, "foreground": None, "status": None}
+        out.append(full)
+    return out
+
+
+def scoped_helpers(key, live, records):
+    """Only children of this task's actual workers on the owner core. These records are
+    observational: keep wrong-parent/machine helpers out of its status, without retiring them."""
+    mine = {k.get("address") for k in live if (k.get("labels") or {}).get("herdr.task") == key
+            and (k.get("labels") or {}).get("herdr.role") not in ("reviewer", "helper", "coordinator", "feature")
+            and k.get("address") and "/" not in k["address"]}
+    return [h for h in records if (h.get("labels") or {}).get("herdr.task") == key
+            and (h.get("labels") or {}).get("herdr.role") in (*HELPER_ROLES, None)
+            and h.get("address") and "/" not in h["address"] and parent_of(h) in mine]
+
+
+def helper_status(k):
+    """Effective activity, not lifecycle cleanup. A retained plain shell is done, even if the
+    old agent reported working/blocked. Missing observations are unknown, never active or exited.
+    Keep the fish -ic launch wrapper that agent_running() recognises (#780)."""
+    state, st = k.get("state"), status_word(k)
+    if state == "finished":
+        return "done"
+    if state != "live" or ("pid" in k and (type(k["pid"]) is not int or k["pid"] <= 0)):
+        return None
+    fg = k.get("foreground") or {}
+    if not isinstance(fg, dict):
+        return None
+    if "pid" in fg and (type(fg["pid"]) is not int or fg["pid"] <= 0):
+        return None
+    name = os.path.basename(str(fg.get("name") or "")).lstrip("-")
+    if name in SHELLS:
+        argv = fg.get("argv")
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+            return st if st in ("idle", "done") else None
+        if not runs_command(argv):
+            return "done"
+    elif not name:
+        return st if st in ("idle", "done") else None
+    return st if st in ("working", "blocked", "idle", "done") else None
+
+
+def helper_activity(records):
+    """Bounded observations for UI summaries that omit foreground (notably linked cores).
+    Include identity and last report, never argv, PIDs of agent processes, or transcript data.
+    The UIs only use these for a matching current live record, and prefer its foreground."""
+    at = now()
+    out = []
+    for h in records:
+        status, reported = helper_status(h), status_word(h)
+        if (h.get("state") == "live" and reported in ("working", "blocked") and status is not None
+                and type(h.get("created_ms")) is int and h["created_ms"] > 0
+                and type(h.get("pid")) is int and h["pid"] > 0):
+            out.append({"address": h["address"], "parent": parent_of(h), "created": h["created_ms"],
+                        "pid": h["pid"], "since": h.get("status_ms"), "reported": reported,
+                        "status": status, "at": at})
+    return out
 
 
 def detail(k):
@@ -121,7 +200,7 @@ STATUSES = {"todo": "To do", "scheduled": "Scheduled", "queued": "Queued", "work
             "ready": "Ready", "deferred": "Deferred", "merging": "Merging", "done": "Done"}
 
 
-def task_status(task, live):
+def task_status(task, live, helpers=None):
     """(status, needs, why): a STATUSES key; for Needs you what kind ("attention", "asks",
     "reply", "stopped") and a one-line reason. live = its running agents (hc records)."""
     st = task["state"]
@@ -136,7 +215,7 @@ def task_status(task, live):
     # A problem Herdr just found (SHEP-133): not Needs you before GRACE_MS have passed, while its
     # agent is told and takes it up; until then the task reads as it would without it.
     if task.get("attention") and now() - (task.get("attention_at") or 0) < GRACE_MS:
-        return task_status({**task, "attention": None}, live)
+        return task_status({**task, "attention": None}, live, helpers)
     # What Herdr found that stops it (failing checks, a conflict): Needs you, unless its agent is
     # already on it (on_it()); then it is Working, with its agent's own status line.
     if task.get("attention") and not on_it(task, live):
@@ -168,7 +247,7 @@ def task_status(task, live):
         if wait:
             return "working", None, wait
         # Said ready but not at rest yet (SHEP-148): Working until it is, and only then Ready.
-        if live and not_at_rest(task, live):
+        if live and not_at_rest(task, live, helpers):
             return "working", None, None
         from .decisions import deferred
         return ("deferred" if deferred(task) else "ready"), None, None
@@ -182,7 +261,7 @@ def task_status(task, live):
     # Quiet without saying ready, but on its own work (SHEP-53): a background shell, Monitor or
     # agent still running, or its fresh status line says it waits on CI or a review: Working, its
     # status line shown, unless its last message asks the person something.
-    if live and own_work(task, live):
+    if live and own_work(task, live, helpers=helpers):
         return "working", None, None
     # Just gone quiet (SHEP-133): still Working for GRACE_MS, as its agent often ends a turn a
     # moment before it says ready or takes up the next thing on its own.
@@ -274,12 +353,12 @@ def busy_again(task, live):
 # agents are at rest, then Ready (and its news). A later turn is busy_again()'s.
 
 
-def not_at_rest(task, live):
+def not_at_rest(task, live, helpers=None):
     """A Ready task's agent still at it: at work in the turn it said ready in, or its own work
     still running (own_work(), its hard signs only: no status line, a question asked doesn't end it)."""
     if any(status_word(k) == "working" and (k.get("labels") or {}).get("herdr.role") != "reviewer" for k in live):
         return True
-    return own_work(task, live, ready=True)
+    return own_work(task, live, ready=True, helpers=helpers)
 
 
 # ---- someone is on what needs the person -------------------------------------------------------
@@ -944,19 +1023,24 @@ def codex_working(k):
     return False
 
 
-def own_work(task, live, ready=False):
+def own_work(task, live, ready=False, helpers=None):
     """Its quiet agent is on its own work (above). What really runs (a background job, a command
     open in the foreground, a helper of its own at work: SHEP-54) counts whatever its last message
     says: a plain question with work still running is no ask yet (SHEP-148; asking for real is its
     question tool or a permission: blocked). Its status line alone counts only when its last message
     asks nothing, and never for a Ready task (ready: not_at_rest())."""
+    observed = {}
     for k in live:
         if (k.get("labels") or {}).get("herdr.role") == "reviewer" or status_word(k) == "blocked":
             continue
         address = k.get("address")
         key = (k.get("labels") or {}).get("herdr.task")
-        if key and any(parent_of(h) == address and status_word(h) in ("working", "blocked") for h in live_helpers(key)):
-            return True
+        if key:
+            if helpers is None and key not in observed:
+                observed[key] = helper_details(key)
+            records = scoped_helpers(key, [k], helpers if helpers is not None else observed[key])
+            if any(helper_status(h) in ("working", "blocked") for h in records):
+                return True
         log = agent_log(task, address) or agent_log(task)
         jobs, ended = background_jobs(log) if log else ({}, 0)
         # Codex's jobs are only what its process tree shows (SHEP-207): a session the log says is

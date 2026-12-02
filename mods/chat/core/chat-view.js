@@ -1,5 +1,7 @@
 import { sortPlan } from "./chat-preparation.js";
 import { fencedParts } from "./chat-fences.js";
+import { helperStatus } from "./task-helpers.js";
+import { addressMachine } from "./task-owner.js";
 // Shared core: the source is core/chat-view.js; bin/sync-shared copies it into mods/chat/core/. Edit it here.
 // The chat's rows as the window's chat (mods/chat) draws them and the web app's chat (web/plugins/chat) draws them
 // too: their words, a message's time, who sent a message, a launch brief's label, a task's news line, which
@@ -435,7 +437,7 @@ export function fitThumbs(sizes, width = Infinity) {
 // chat as a subagent row: its role and CLI, working / needs / done, how long, opening to its last messages and its own
 // chat. One that ended stays a while (it reported, its parent ended it).
 export const HELPER_ROLES = ["reviewer", "helper"];
-export const subagentWord = (status) => (status === "working" ? WORDS.working : status === "needs" ? WORDS.needsYou : WORDS.subDone);
+export const subagentWord = (status) => (status === "working" ? WORDS.working : status === "needs" ? WORDS.needsYou : status === "unknown" ? "Status unavailable" : WORDS.subDone);
 export const SUBAGENT_KEEP_MS = 60 * 60000;
 
 // ---- the rows over the box, grouped (SHEP-92) ----
@@ -445,7 +447,7 @@ export const SUBAGENT_KEEP_MS = 60 * 60000;
 const SUB_KINDS = ["agent", "headless", "child"];
 // shared by a group of subagents: one asking makes it ask, else one at work makes it work, else all are done
 const sharedStatus = (items) =>
-  items.some((j) => j.status === "needs") ? "needs" : items.some((j) => !j.status || j.status === "working") ? "working" : "done";
+  items.some((j) => j.status === "needs") ? "needs" : items.some((j) => !j.status || j.status === "working") ? "working" : items.some(j => j.status === "unknown") ? "unknown" : "done";
 export function bgGroups(items) {
   const sub = items.filter((j) => SUB_KINDS.includes(j.kind));
   const proc = items.filter((j) => !SUB_KINDS.includes(j.kind));
@@ -494,14 +496,27 @@ export function subagentStatus(k) {
 
 // The subagents of the terminal at `addr`, oldest first: [{ address, role, cli, title, status, at, ended?, name }].
 // terms: every terminal hc knows (live and finished).
-export function subagentsOf(terms, addr, now = Date.now()) {
+/** @param {Map<string, string | null> | null} states */
+export function subagentsOf(terms, addr, now = Date.now(), states = null) {
   if (!addr) return [];
   const out = [];
+  const parent = terms.find(k => k?.address === addr);
   for (const k of terms) {
-    if (!k || !isHelper(k) || parentAddr(k) !== addr) continue;
-    const ended = k.state && k.state !== "live";
+    if (!k || !isHelper(k) || parentAddr(k) !== addr || addressMachine(k.address) !== addressMachine(addr)) continue;
+    const key = k.labels?.["herdr.task"];
+    if (states && !states.has(k.address)) continue;
+    if (parent?.labels?.["herdr.task"] && key !== parent.labels["herdr.task"]) continue;
+    // Task views pass their already scoped, foreground-checked states.
+    // Generic chat's task child also must not repeat an obsolete OSC report.
+    const scoped = states?.has(k.address) || (key && key === parent?.labels?.["herdr.task"]);
+    const ended = scoped ? k.state === "finished" : k.state && k.state !== "live";
     if (ended && now - (k.finished_ms ?? 0) > SUBAGENT_KEEP_MS) continue;
-    const s = { address: k.address, role: roleOf(k), cli: subagentCli(k), status: subagentStatus(k), at: k.created_ms ?? now, name: k.name ?? null, ...(ended ? { ended: k.finished_ms ?? now } : {}) };
+    let status = subagentStatus(k);
+    if (scoped) {
+      const st = states?.has(k.address) ? states.get(k.address) : helperStatus(k);
+      status = st === "working" ? "working" : st === "blocked" ? "needs" : st === "idle" || st === "done" ? "done" : "unknown";
+    }
+    const s = { address: k.address, role: roleOf(k), cli: subagentCli(k), status, at: k.created_ms ?? now, name: k.name ?? null, ...(ended ? { ended: k.finished_ms ?? now } : {}) };
     out.push({ ...s, title: subagentTitle(s) });
   }
   return out.sort((a, b) => a.at - b.at);

@@ -54,6 +54,7 @@ import { ChatReader } from "./core/chat-reader.js";
 import { preview } from "./core/recipe.js";
 import { words, permissionStatus, requestHash, howAnswered, codexOnScreen, codexSteps } from "./core/asks.js";
 // The rows' words and rules the web app's chat draws by too (core/chat-view.js).
+import { taskHelpers } from "./core/task-helpers.js";
 import { WORDS, clock, bgGroups, subagentsOf, subagentWord, senderName, briefLabel, firstUser, firstKeys, literal, fromName, sentTo, selfName, initialOf, newsWords, newsEventsPlan, newsDateTime, recordedNewsAt, resolveArtifacts, resolveArtifactPlan, unsigned, ownWords, fitThumbs, bandActs, bandOrder, imagesLine, questionsBelow, notSent, published, artifactLine, videoLine, mediaIn, elapsed, reportMsg, doingWords, LOST, lostMessage, shellWord, sessionStarted, sessionFailed, DISCARD_TITLE, discardDetail } from "./core/chat-view.js";
 // Sending the person's words, as the web app does (core/send.js).
 import { refusal, taskTag, messageBody, replyInstead, steerNow, reactionLine, mentionedIn, sendTyped, SETTLE } from "./core/send.js";
@@ -5453,7 +5454,17 @@ export default class Chat extends View {
   background(t, st, rcx) {
     const now = Date.now();
     // its own helper agents in herdr first (SHEP-54: a reviewer it started as its hc child), then the CLI's
-    const kids = shared("chat.helpers") === false || this.phase === "ended" ? [] : subagentsOf(terminals(), this.addr, now).map((k) => ({ ...k, kind: "child", id: `c:${k.address}`, label: k.title }));
+    const terms = terminals(), saved = inner.task, key = this.taskKey;
+    let states = null;
+    if (this.thread && !this.historical && saved?.terminal === this.addr && key &&
+        saved.key?.machine === key.machine && saved.key?.folder === key.folder && saved.key?.slug === key.slug && saved.key?.id === key.id) {
+      const parent = terms.find(k => k.address === this.addr);
+      const layout = machines().find(x => (x.name ?? null) === (key.machine ?? null))?.layout;
+      const available = key.machine == null || (layout != null && !["loading", "unavailable"].includes(layout));
+      const live = parent && liveTaskTerminal(parent, key, saved.record) ? [{ address: this.addr, role: parent.labels?.["herdr.role"] }] : [];
+      states = new Map(taskHelpers(terms, key, saved.record, live, { available, now }).map(h => [h.address, h.status]));
+    }
+    const kids = shared("chat.helpers") === false || this.phase === "ended" ? [] : subagentsOf(terms, this.addr, now, states).map((k) => ({ ...k, kind: "child", id: `c:${k.address}`, label: k.title }));
     const shown = [...kids, ...(shared("chat.helpers") === false ? [] : this.helpers().map((h) => ({ ...h, kind: "agent" }))), ...this.jobs()];
     if (!shown.length) return null;
     const ago = (at) => {
@@ -5504,6 +5515,7 @@ export default class Chat extends View {
       const icon = g.kind === "proc" ? svg("mods/workspace-chrome/terminal.svg").size(12).flex_none().text_color(t.working)
         : g.status === "working" ? svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)
         : g.status === "needs" ? div().size(6).mx(3).flex_none().rounded(3).bg(red(t))
+        : g.status === "unknown" ? div().size(6).mx(3).flex_none().rounded(3).bg(t.dim)
         : svg("mods/chat/check.svg").size(12).flex_none().text_color(t.dim);
       const head = h_flex().id(`bg-group-${g.kind}`).w_full().h(24).px(6).gap(8).items_center().rounded(6).cursor_pointer().text_size(12)
         .when(on, (el) => el.bg(t.hover))
@@ -5531,6 +5543,7 @@ export default class Chat extends View {
     const word = subagentWord(h.status);
     const icon = h.status === "working" ? svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)
       : h.status === "needs" ? div().size(6).mx(3).flex_none().rounded(3).bg(red(t))
+      : h.status === "unknown" ? div().size(6).mx(3).flex_none().rounded(3).bg(t.dim)
       : svg("mods/chat/check.svg").size(12).flex_none().text_color(t.dim);
     const head = h_flex().id(`sub-${h.address}`).w_full().h(24).px(6).gap(8).items_center().rounded(6).cursor_pointer().text_size(12)
       .when(on, (el) => el.bg(t.hover))

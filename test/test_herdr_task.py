@@ -2082,7 +2082,7 @@ class WorkersOwnHelpers(OwnBackgroundWork):
         super().setUp()
         self.idle = [dict(self.idle[0], labels={"herdr.task": "x#7"})]
         # idle here (SHEP-53's cases, inherited, hold with it), working in each case below
-        self.reviewer = {"address": "t2", "parent": "t1", "state": "live", "status": "idle", "agent": "codex",
+        self.reviewer = {"address": "t2", "parent": "t1", "state": "live", "status": "idle", "agent": "codex", "foreground": {"name": "codex", "argv": ["codex"]},
                          "labels": {"herdr.task": "x#7", "herdr.role": "reviewer", "herdr.agent": "codex"}, "created_ms": 5}
         self.worker = {"address": "t1", "state": "live", "status": "idle", "labels": {"herdr.task": "x#7"}}
         self.hc = {"ls": [self.worker, self.reviewer], "get": {"t2": self.reviewer}}
@@ -2127,8 +2127,7 @@ class WorkersOwnHelpers(OwnBackgroundWork):
             write, loc, prefix = False, {"folder": "/f"}, "X"
             key = lambda self, t: "x#7"
             ref = lambda self, t: "X-7"
-        with self.mock.patch.object(output, "waiting_for", lambda s, t: []), self.mock.patch.object(output, "waiting_ext", lambda t: []), \
-                self.mock.patch.object(output, "detail", lambda k: self.hc["get"].get(k["address"], k)):
+        with self.mock.patch.object(output, "waiting_for", lambda s, t: []), self.mock.patch.object(output, "waiting_ext", lambda t: []):
             v = output.view(S(), self.task, [dict(k, foreground={"name": "claude"}) for k in self.idle])
         self.assertEqual(v["status"], "working")
         self.assertEqual(v["subagents"], [{"address": "t2", "parent": "t1", "role": "reviewer", "agent": "codex", "name": None,

@@ -22,7 +22,7 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { shared, setShared, run, theme, exec, appHome, home, readTextFile, writeTextFile, notify, layout, openOverlay } from "herdr";
+import { shared, setShared, run, theme, exec, appHome, home, readTextFile, writeTextFile, notify, layout, openOverlay, machines } from "herdr";
 import { terminals, agents } from "./live.js";
 import { taskDot, ownProgress, estimated } from "./dot.js";
 import { busyAgain, onIt, readyWait, place, usageOf, usageLabel, USAGE_FILE } from "./core/tasks.js";
@@ -35,6 +35,7 @@ import { dirs } from "./dirs.js";
 import { openWorkerView, showTaskMode, reconcileTaskPanel, checkedTaskCore } from './task-view.js';
 import { activeTaskThread, threadIdentity, updateTaskThread } from './task-thread-state.js';
 import { liveTaskTerminal, taskOwner, sameFeatureBinding } from './core/task-owner.js';
+import { taskHelpers } from './core/task-helpers.js';
 
 // The task header's shared left edge, and task ids in the Tasks list's monospace (mods/tasks).
 const EDGE = 12, ID_FONT = "JetBrains Mono";
@@ -56,7 +57,7 @@ function find(node, id) {
 }
 
 // The chat shown inside, for its cleanup: a nested view gets no close() of its own.
-export const inner = { chat: null };
+export const inner = { chat: null, task: null };
 
 // Which task a "tasks.thread" names: its agent's terminal, else its key (one never started).
 const wantId = threadIdentity;
@@ -140,7 +141,7 @@ export class PanelHost {
         try{await checkedTaskCore(k.machine,cur.featureOwner);}
         catch{
           if(this.cur===cur&&wantId(activeTaskThread())===wantId(cur)){
-            this.rec=null;run("layout.select",{stack:BODY,child:CHAT});cx.notify();
+            this.rec=null;if(this.head)inner.task=null;run("layout.select",{stack:BODY,child:CHAT});cx.notify();
           }
           return;
         }
@@ -150,7 +151,7 @@ export class PanelHost {
         // Same existing remote read, with the host's small aggregate cache appended.
         const script = SH + 'cat "$SHEP_TASKS/$1.json"' + (this.head ? `; printf '\n@@usage@@\n'; cat "$SHEP_TASKS/${USAGE_FILE}" 2>/dev/null || true` : "");
         const result = await exec("sh", ["-c", script, "sh", k.slug], { on: k.machine }).catch(() => null);
-        if (!result || result.code !== 0) { if (this.cur === cur) cx.notify(); return; }
+        if (!result || result.code !== 0) { if (this.cur === cur) { if (this.head) inner.task = null; cx.notify(); } return; }
         [text, sample] = (result?.stdout ?? "").split("\n@@usage@@\n", 2);
       } else {
         [text, sample] = await Promise.all([
@@ -171,6 +172,7 @@ export class PanelHost {
     if (this.cur !== cur || wantId(activeTaskThread()) !== wantId(cur)) return;
     // Where the task's side views look (taskwhere.js): its worktree, else its list's folder.
     if (this.head) {
+      inner.task = rec ? { record: rec, terminal: addr, key: k } : null;
       const w = rec ? { identity: wantId(cur), terminal: addr, ref: rec.ref, folder: rec.worktree || rec.folder || null, machine: rec.machine ?? null,
         branch: rec.branch ?? null, base: rec.base ?? null, start: rec.start ?? null, pr: rec.pr ?? null } : null;
       if (JSON.stringify(w) !== JSON.stringify(shared("tasks.thread.where") ?? null)) setShared("tasks.thread.where", w);
@@ -368,6 +370,7 @@ export class PanelHost {
     if (wantId(want) !== wantId(this.cur)) {
       this.cur = want;
       this.rec = null;
+      inner.task = null;
       cx.timer.after(0, (cx) => cx.spawn(async (cx) => this.loadTask(want?.terminal, cx)));
     }
     // The task's record, again every 3 s while a worker shows (12 s on another machine).
@@ -460,8 +463,10 @@ export class PanelHost {
       role: k.labels?.["herdr.role"] ?? "worker", turn: k.turn, since: k.status_ms, created: k.created_ms });
     const isHelper = (k) => ["reviewer", "helper"].includes(k.labels?.["herdr.role"]) && !!k.parent;
     const live = ts.filter((k) => !isHelper(k)).map(liveInfo);
-    const mine = new Set(live.map((a) => a.address.split("/").pop()));
-    const helpers = ts.filter((k) => isHelper(k) && mine.has(String(k.parent).split("/").pop())).map(liveInfo);
+    const machine = r?.machine ?? null;
+    const layout = machines().find(x => (x.name ?? null) === machine)?.layout;
+    const available = machine == null || (layout != null && !["loading", "unavailable"].includes(layout));
+    const helpers = r ? taskHelpers(terminals(), { machine, slug: r.slug, id: r.id }, r, live, { shown, available }) : [];
     const section = r ? place({ machine: r.machine }, r, { live, helpers }).section : null;
     return usageLabel(usageOf(r?.usage, section, live));
   }

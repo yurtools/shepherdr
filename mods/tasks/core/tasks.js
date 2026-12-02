@@ -125,6 +125,7 @@ export function readyWait(task, live = []) {
 // then its agents' own status.
 // helpers: its worker's own helper agents (SHEP-54: a reviewer it started as its hc child), never among live: one at
 // work or asking keeps the task Working (its worker waits on it; the worker answers what it asks), else they count not.
+// Their status is already classified by taskHelpers(), not a retained terminal report.
 export function place(list, task, { live = [], helpers = [], loaded = true, now = Date.now() } = {}) {
   // A problem Herdr just found: the task reads as it would without it until GRACE_MS have passed (settles: when then).
   if (task.attention && ["running", "ready"].includes(task.state) && now - (task.attention_at ?? 0) < GRACE_MS) {
@@ -169,7 +170,7 @@ export function place(list, task, { live = [], helpers = [], loaded = true, now 
     section = wait ? "working" : "ready";
     if (wait) why = wait;
     // Said ready but not at rest yet (SHEP-148, herdr-task's not_at_rest()): still at work in the turn it said ready
-    // in, or its own work still running (a background job, a Monitor, a helper: task.own_work, kept by its scheduler).
+    // in, or its own work still running (a background job or a Monitor: task.own_work, kept by its scheduler; helpers are separate).
     // Working until it is, and only then Ready.
     if (section === "ready" && live.length && (busy || task.own_work || live.some((a) => a.status === "working" && a.role !== "reviewer"))) section = "working";
   }

@@ -49,6 +49,27 @@ renderers must register no handlers: attach `on_item_click` to the list itself.
 Verify loaded rows in the real window as well as running the native check; the
 check does not exercise deferred row rendering.
 
+## Task helper activity
+
+A worker's own labelled reviewer/helper contributes to its task's Working state
+only when its task key and parent address match on the list's machine and its
+current foreground supports the reported activity. A retained plain shell is
+not a working reviewer, even if the terminal still reports Working or Blocked.
+A shell running its launch command (e.g. fish `-ic`) still counts. Missing
+foreground or liveness metadata is unavailable, not evidence of a completed
+turn or of current work.
+
+The task scheduler reads helper details on the owner machine and keeps bounded
+identity-stamped observations for native and web terminal summaries that omit
+foreground. The views prefer current foreground, match the worker and helper
+generation and last report, reject unavailable or changed observations, and
+expire the fallback after 45 seconds. The scheduler's `own_work` cache now
+contains only the worker's independent background work; older cached flags are
+recomputed on the next news pass. These are display observations, not proof of
+process exit or authority to stop or reuse a terminal. The guarded
+`test/test_task_helper_status.py` and `service/task-helper-status.test.ts` share
+synthetic lifecycle cases and do not launch agents.
+
 ## Where data lives (SHEP-141)
 
 - Shepherdr's data is in its own folders ([Install](install.md), Where your data lives). Never write a `~/.herdr/...`

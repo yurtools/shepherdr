@@ -260,6 +260,13 @@ export class Compat {
     return this.rows.filter(r => r.ref && scopedTask(scope,r));
   }
 
+  /** A selected worker's helper rows belong to its exact current task and machine. */
+  private helperTaskOf(addr: string | null | undefined, terminal: any) {
+    const key = terminal?.labels?.["herdr.task"];
+    if (!addr || !key) return null;
+    return this.rows.find(r => r.worker === addr && (r.machine ?? null) === addressMachine(addr) && `${r.slug}#${r.id}` === key) ?? null;
+  }
+
   /** Snapshot dependencies for a watched chat, not its complete task records.
    *  Sender names can refer to workers outside the current space; keep those
    *  exact address bindings, but no worker reports or terminal statuses. */
@@ -270,6 +277,7 @@ export class Compat {
       newsKey(spaceRows),
       this.tasksFor(key).map(r => [r.ref, r.id, r.taskId, r.title, r.folder]),
       this.rows.filter(r => r.worker).map(r => [r.worker, r.ref]),
+      (this.helperTaskOf(this.addrOf(key), t)?.subagents ?? []).map((h: any) => [h.address, h.status, h.ended]),
       this.activeSecrets().filter(a => addresses.has(a.address)),
     ]);
   }
@@ -797,7 +805,8 @@ export class Compat {
     // the CLI's own subagents still at work, then its background shells and watchers, above the box (3.0: the helpers
     // list; core/bg-jobs.js)
     // first its own helper agents in herdr (SHEP-54: a reviewer it started as its hc child), each opening to its own chat
-    const kids = addr ? subagentsOf((this as any).terminalsAll?.() ?? [], addr) : [];
+    const helperTask = this.helperTaskOf(addr, t);
+    const kids = helperTask ? helperTask.subagents ?? [] : addr ? subagentsOf((this as any).terminalsAll?.() ?? [], addr) : [];
     const jobs: Job[] = [
       // (one that ended keeps its row a while, done, but no longer opens: its log is found by its running process)
       ...kids.map((s: any) => ({ id: `c:${s.address}`, kind: "child" as const, title: s.title, at: s.at, ...(s.ended ? {} : { chat: `t:${s.address}` }), status: s.status, role: s.role, ...(s.cli ? { cli: s.cli } : {}), ...(s.ended ? { ended: s.ended } : {}) })),

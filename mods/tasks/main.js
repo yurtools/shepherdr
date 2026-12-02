@@ -1,6 +1,7 @@
 import { BoundedWait, TIMEOUT, DISPOSED } from "./bounded-wait.js";
 import { openWorkerView } from './task-view.js';
 import { taskOwner, liveTaskTerminal } from "./core/task-owner.js";
+import { taskHelpers } from "./core/task-helpers.js";
 // Tasks: named pieces of work with a prompt, one list per folder (the repo root in git, worktrees
 // included). Each folder's list is ~/.herdr/tasks/<slug>.json on the machine the folder is on,
 // changed only through the herdr-task CLI (bin/herdr-task), which coordinators and agents use.
@@ -258,14 +259,12 @@ export default class Tasks extends View {
   // Its worker's own helper agents (SHEP-54: a reviewer it started as its hc child): never among its agents; one at
   // work or asking keeps the task Working (core/tasks.js place()).
   helpers(list, task, live) {
-    const key = `${list.slug}#${task.id}`, m = list.machine ?? null;
-    const mine = new Set(live.map((a) => a.address.split("/").pop()));
+    const m = list.machine ?? null;
     const f = this.frame ?? {};
     const shown = f.agents ??= new Map(agents().map((a) => [a.address, a]));
-    // on the folder's machine, a child of one of its agents
-    return (f.terminals ??= terminals()).filter((k) => k.state === "live" && k.labels?.["herdr.task"] === key && helper(k)
-      && machineOf(k.address) === m && mine.has(String(k.parent).split("/").pop()))
-      .map((k) => ({ address: k.address, status: shown.get(k.address)?.status ?? (RANK[k.status] ? k.status : null) }));
+    const layout = machines().find(x => (x.name ?? null) === m)?.layout;
+    const available = m == null || (layout != null && !["loading", "unavailable"].includes(layout));
+    return taskHelpers(f.terminals ??= terminals(), { machine: m, slug: list.slug, id: task.id }, task, live, { shown, available });
   }
 
   // Why a queued task waits (core/tasks.js): the tasks it comes after, else the folder is full.

@@ -509,7 +509,7 @@ export const useSubagent = () =>
 /** its status as the dot the task rows use: amber and pulsing at work, red asking, a quiet check once done */
 function SubDot({ status }: { status?: Job['status'] }) {
   if (status === 'done') return <CheckIcon aria-hidden className="size-3 shrink-0 fill-[var(--fg3)]" />
-  return <span aria-hidden className={clsx('size-1.5 shrink-0 rounded-full', status === 'needs' ? 'bg-[var(--need)]' : 'live-dot bg-[var(--work)]')} />
+  return <span aria-hidden className={clsx('size-1.5 shrink-0 rounded-full', status === 'needs' ? 'bg-[var(--need)]' : status === 'unknown' ? 'bg-fg3' : 'live-dot bg-[var(--work)]')} />
 }
 
 /** a subagent's last words, from its own chat (followed while open) */

@@ -11,9 +11,10 @@ import { HOME, settingsFile, where } from "./paths.ts";
 import { READ_LISTS, taskLists, fileIn } from "../core/tasklists.js";
 import * as T from "../core/tasks.js";
 import { liveTaskTerminal, taskOwner } from "../core/task-owner.js";
+import { taskHelpers, taskHelperMatches } from "../core/task-helpers.js";
 import { isHelper, subagentsOf } from "../core/chat-view.js";
 // The core is plain JavaScript; its defaults read as narrow types to TypeScript.
-const { place, refOf, taskKey, autoPrefix, reportOf, secondLine, leftOf, queueReason, machineOf, usageOf, USAGE_FILE } = T as any;
+const { place, refOf, taskKey, autoPrefix, reportOf, secondLine, leftOf, queueReason, usageOf, USAGE_FILE } = T as any;
 import * as S from "../core/spaces.js";
 const { spacesFromDoc, sidebarOf, assistantOf, isUnread, inOrder, byMachineOrder, machineOrderOf } = S as any;
 import * as N from "../core/notify.js";
@@ -68,7 +69,7 @@ export class Model {
 
   start() {
     this.hub.on((e) => {
-      if (e.type === "reset") void this.refresh();
+      if (e.type === "reset") { this.soon(); void this.refresh(); }
       else if (e.type === "doc" && (e as any).data?.name === "herdr-app") void this.readDocs();
       else if ("terminal" in e && e.terminal) this.soon();
     });
@@ -242,11 +243,9 @@ export class Model {
 
   /** Its worker's own helper agents now (SHEP-54): core place() counts one at work as the task at work. */
   private helpersOf(list: List, task: any, live: { address: string }[]) {
-    const key = `${list.slug}#${task.id}`, mine = new Set(live.map((a) => a.address.split("/").pop()));
-    // on the folder's machine, a child of one of its agents
-    return [...this.hub.terminals.values()].filter((k: any) => k.state === "live" && k.labels?.["herdr.task"] === key && isHelper(k)
-      && machineOf(k.address) === (list.machine ?? null) && mine.has(String(k.parent).split("/").pop()))
-      .map((k: any) => ({ address: k.address, status: typeof k.status === "object" ? k.status?.state ?? null : null }));
+    const machine = list.machine ?? null;
+    const available = this.hub.up !== false && (machine == null || this.machines.includes(machine));
+    return taskHelpers([...this.hub.terminals.values()], { machine, slug: list.slug, id: task.id }, task, live, { available });
   }
 
   private build() {
@@ -258,7 +257,8 @@ export class Model {
     let settles = Infinity;
     const rows = lists.flatMap((list) => list.tasks.map((task: any) => {
       const live = this.agentsOf(list, task);
-      const p = place(list, task, { live, helpers: this.helpersOf(list, task, live) });
+      const helpers = this.helpersOf(list, task, live);
+      const p = place(list, task, { live, helpers });
       if (p.settles) settles = Math.min(settles, p.settles);
       const own = live.map((a) => (this.hub.terminals.get(a.address) as any)?.report).find((r) => typeof r?.progress === "number" && r.progress >= 0);
       const w = reportOf(task, p.section, own ? { pct: own.progress, msg: own.msg || null } : null);
@@ -284,7 +284,9 @@ export class Model {
         worktree: task.worktree ?? list.folder, base: task.base ?? null, start: task.start ?? null, branch: task.branch ?? null,
         lastLog: !worker && last?.log ? { path: last.log, kind: last.agent ?? "claude" } : null,
         // its worker's own helper agents (SHEP-54), for the task's detail
-        subagents: worker ? subagentsOf(terminals as any[], worker) : [],
+        subagents: worker ? subagentsOf(terminals.filter(k => taskHelperMatches(k,
+          { machine: list.machine ?? null, slug: list.slug, id: task.id }, live)), worker, Date.now(),
+          new Map(helpers.map(h => [h.address, h.status]))) : [],
         // what finds its artifacts (core/task-artifacts.js): its proof, its agents' terminals while they ran, their logs
         proof: task.proof?.id ?? null,
         agents: (Array.isArray(task.agents) ? task.agents : []).map((a: any) => ({ address: a.address ?? null, at: a.at ?? 0, ended: a.ended ?? null })),

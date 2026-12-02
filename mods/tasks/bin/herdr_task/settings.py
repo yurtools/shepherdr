@@ -637,8 +637,12 @@ def task_settings(s, t, space=None, argv=None, live=False):
     return lines
 
 
-def settings_block(s, t, space=None, argv=None, live=False):
+def settings_block(s, t, space=None, argv=None, live=False, keep_reviewer=False):
     lines = task_settings(s, t, space, argv, live)
+    if keep_reviewer:
+        # Freeze exactly what the worker was told, including the live sign-in/model
+        # fallback and the named account prefix. A later settings read is not its brief.
+        t["brief_reviewer"] = next((x["value"] for x in lines if x["label"] == "Reviewer"), None)
     rows = [f"- {x['label']}: {x['text']}" + (f" ({SET_BY[x['by']]})" if x["by"] else "") for x in lines]
     # Codex's sandbox can't start here (SHEP-227, #998): the worker hears it in its brief and tells the person.
     word = sandbox_word(lines, argv or (t["agents"][-1].get("argv") if t.get("agents") else None) or worker_argv(s, t, space))

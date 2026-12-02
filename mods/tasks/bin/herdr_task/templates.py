@@ -114,6 +114,30 @@ WORKER_MD_BEFORE_ACCOUNTS = WORKER_MD
 WORKER_MD = WORKER_MD.replace("its command exactly as the Reviewer line gives it (",
                              "its command exactly as the Reviewer line gives it, including any `env` account prefix (")
 
+# Ordinary code review is one worker-owned receipt, not a name-based cleanup reminder.
+WORKER_MD_BEFORE_RECEIPTS = WORKER_MD
+MANAGED_REVIEW_RULE = (
+    '- Review, when the Settings block says Review: on. Commit, then use review-start as given at the end of '
+    'your brief. They start an interactive read-only reviewer as your own helper agent people can watch and open, '
+    'using the command exactly as the Reviewer line gives it (including any env account prefix, `codex --no-daemon '
+    '--sandbox read-only …` or `claude --permission-mode plan …`; never headless). Give it the brief, the diff '
+    'against the base branch and ~/.config/herdr-core/templates/reviewer.md, and ask for its findings as its last '
+    'message. Collect the report with review-check, then record it and retire that exact helper with review-finish, '
+    'before committing further fixes. Do not launch another reviewer or kill by a guessed name after an uncertain '
+    'outcome. A busy reviewer can be checked later; an unresolved attempt requires reconciliation, not another '
+    'review or an extra round. Other helpers (research, a second opinion) keep the existing workflow: `hc run --bg '
+    '--name <your task id, lower case>-helper --label "herdr.task=$HERDR_BROWSER_TASK" --label herdr.role=helper '
+    '--label herdr.agent=<codex or claude> -- <its command> "<prompt>"`, `hc wait <its name> --timeout 600`, `hc '
+    'read <its name> --lines 400`, then `hc kill <its name>`. The reviewer reports each finding with proof and a '
+    "level: blocker (breaks or loses people's work, or unsafe), major (someone would hit it, or it proves a claim "
+    'false), minor (rarely hit, or style). Fix every finding at or above Must fix, commit, and review again; stop '
+    'once a round finds none at or above it, or after Review rounds. Never agree with a finding just to end the '
+    'loop: one you judge wrong goes in your summary with why, as do findings below the bar. Ready refuses a final '
+    'commit with no recorded round. Rounds used and your final commit unreviewed: say why in your chat, set your '
+    'status line to it and end your turn; only your Assistant can add a round.'
+)
+WORKER_MD = WORKER_MD.replace(next(x for x in WORKER_MD.splitlines() if x.startswith("- Review,")), MANAGED_REVIEW_RULE)
+
 REVIEWER_MD_BEFORE_SUBAGENT = """You review one Herdr task's work before it can merge. Read only: never edit files, commit or push.
 - Read the task, then the diff of its branch against its base, and run the project's checks.
 - Report each finding with a level: blocker (wrong, breaks something, or unsafe), major (should be fixed before merging), minor (a nit or a later improvement).
@@ -145,7 +169,7 @@ OLD_WORKER_READY = """You work on one Herdr task. Stay within the task's scope a
 - When the work is finished, run the `herdr-task ready` command given at the end of your brief, with a short summary. That puts the task in Ready for the person, who accepts it. Never mark a task done yourself.
 """
 OLD_WORKER_MD = OLD_WORKER_READY.split("- When the work is finished")[0]
-OLD_WORKERS = (WORKER_MD_BEFORE_ACCOUNTS, WORKER_MD_BEFORE_ASK, WORKER_MD_BEFORE_OFTEN, WORKER_MD_BEFORE_SUGGEST, WORKER_MD_BEFORE_COMMAND, WORKER_MD_BEFORE_FEEDBACK, WORKER_MD_BEFORE_SUBAGENTS, WORKER_MD_BEFORE_LEFT, WORKER_MD_BEFORE_DETAILS, WORKER_MD_BEFORE_CUT, WORKER_MD_BEFORE_ESTIMATE, WORKER_MD_BEFORE_SUMMARY, WORKER_MD_BEFORE_GATE, WORKER_MD_BEFORE_TEMPLATES, WORKER_MD_BEFORE_NEWS, OLD_WORKER_READY, OLD_WORKER_MD, OLD_WORKER_MD.replace(OLD_WORKER_MD.split("\n")[0], OLD_WORKER_FIRST), OLD_WORKER_REVIEW)
+OLD_WORKERS = (WORKER_MD_BEFORE_RECEIPTS, WORKER_MD_BEFORE_ACCOUNTS, WORKER_MD_BEFORE_ASK, WORKER_MD_BEFORE_OFTEN, WORKER_MD_BEFORE_SUGGEST, WORKER_MD_BEFORE_COMMAND, WORKER_MD_BEFORE_FEEDBACK, WORKER_MD_BEFORE_SUBAGENTS, WORKER_MD_BEFORE_LEFT, WORKER_MD_BEFORE_DETAILS, WORKER_MD_BEFORE_CUT, WORKER_MD_BEFORE_ESTIMATE, WORKER_MD_BEFORE_SUMMARY, WORKER_MD_BEFORE_GATE, WORKER_MD_BEFORE_TEMPLATES, WORKER_MD_BEFORE_NEWS, OLD_WORKER_READY, OLD_WORKER_MD, OLD_WORKER_MD.replace(OLD_WORKER_MD.split("\n")[0], OLD_WORKER_FIRST), OLD_WORKER_REVIEW)
 
 
 TEMPLATE_HEADS = {

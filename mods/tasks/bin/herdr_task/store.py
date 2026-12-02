@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from contextlib import contextmanager
 
 from .base import Fail, git, hc_json, HOME, LEGACY, MAX_RUNNING, now, run, STORE
@@ -163,11 +164,12 @@ class Store:
     write: True (refused where nothing can be written), False (read only), or "try" (a read that
     saves what it learns when it can: show, list)."""
 
-    def __init__(self, loc, write=True, expected=None):
+    def __init__(self, loc, write=True, expected=None, lock_timeout=None):
         self.expected = expected
         self.loc, self.write, self.best_effort = loc, bool(write), write == "try"
         self.slug, self.path = store_path(loc["folder"])
         self.dirty = self.read_only = False
+        self.lock_timeout = lock_timeout
 
     def __enter__(self):
         try:
@@ -182,7 +184,20 @@ class Store:
                 raise Fail(f"Can't change the task list here: {STORE} is read-only (a sandbox?). Run this outside it.")
             self.write, self.read_only = False, True
         if self.lock:
-            fcntl.flock(self.lock, fcntl.LOCK_EX if self.write else fcntl.LOCK_SH)
+            mode = fcntl.LOCK_EX if self.write else fcntl.LOCK_SH
+            if self.lock_timeout is None:
+                fcntl.flock(self.lock, mode)
+            else:
+                until = time.monotonic() + self.lock_timeout
+                while True:
+                    try:
+                        fcntl.flock(self.lock, mode | fcntl.LOCK_NB)
+                        break
+                    except BlockingIOError:
+                        if time.monotonic() >= until:
+                            self.lock.close()
+                            raise Fail("The task list is busy. No review action was started.")
+                        time.sleep(.025)
         try:
             with open(self.path) as f:
                 self.data = json.load(f)
@@ -231,10 +246,10 @@ class Store:
                 self.dirty = self.new_prefix = bool(d["tasks"]) or os.path.exists(self.path)
         return self
 
-    def save(self):
+    def save(self, durable=False):
         if self.write and self.dirty:
             from . import admission
-            durable = admission.active()
+            durable = durable or admission.active()
             tmp = f"{self.path}.{os.getpid()}.tmp"
             with open(tmp, "w") as f:
                 json.dump(self.data, f, indent=2)
@@ -371,7 +386,7 @@ class Store:
             self.dirty = True
 
 
-def open_store(args, write=True):
+def open_store(args, write=True, lock_timeout=None):
     """The list a command works on: --folder's, else the one whose prefix the id names (HAT-4
     from anywhere), else the current folder's."""
     folder = getattr(args, "folder", None)
@@ -388,8 +403,8 @@ def open_store(args, write=True):
         loc = locate(folder) if folder else None
         if not loc or loc["folder"] != folder or not key or not ref:
             raise Fail("Scoped Feature tasks require the exact canonical folder and task key.")
-        return Store(loc,write,expected=(scope,key,ref))
-    return Store(locate(folder), write)
+        return Store(loc,write,expected=(scope,key,ref),lock_timeout=lock_timeout)
+    return Store(locate(folder), write, lock_timeout=lock_timeout)
 
 
 def is_task_list(d):

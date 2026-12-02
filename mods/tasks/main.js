@@ -21,7 +21,7 @@ import { taskHelpers } from "./core/task-helpers.js";
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input } from "gpui-base";
-import { machines, exec, readTextFile, watchFolder, appHome, home, run, theme, nextCommand, shared, setShared, openOverlay, layout } from "herdr";
+import { machines, exec, readTextFile, watchFolder, run, theme, nextCommand, shared, setShared, openOverlay, layout, notify, agents as currentAgents, terminals as currentTerminals, panes as currentPanes } from "herdr";
 import { holdKeys } from "./keyholder.js";
 import { spaces, panes, agents, terminals, inRender } from "./live.js";
 // What needs the person, from every space and machine (lib/inbox.js, shared; the tab
@@ -33,20 +33,19 @@ import { taskMenu } from "./core/menus.js";
 import { machinesInOrder, machineOrderOf, chatPane } from "./core/spaces.js";
 // The rules for a task's status, order and words: shared with the web app (core/tasks.js).
 import { RANK, STATUS, RANK_OF, ORDER, GROUP_BY, groupBy, groupNow, machineOf, machineName, refOf, taskKey, autoPrefix, place,
-  queueReason, reportOf as report, secondLine, leftOf, order, matches, day, ago, capital, short, autoWhere, fromLine, inSpace, holdingItems, USAGE_FILE, usageOf, usageLabel } from "./core/tasks.js";
+  queueReason, reportOf as report, secondLine, leftOf, order, matches, day, ago, capital, short, autoWhere, fromLine, inSpace, holdingItems, usageOf, usageLabel } from "./core/tasks.js";
 import { loadFilters, saveFilters, normalizeFilters, toggleFilter, filterLabel, filterChoices, splitFilterChoices } from "./core/task-filters.js";
-import { READ_LISTS, taskLists, fileIn } from "./core/tasklists.js";
+import { RefreshLane } from "./core/pane-refresh.js";
+import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
+import { readTaskSnapshot, machineAvailable, sourceIdentity, taskActionEligible, taskActionStamp, verifyTaskAction, ROW_LEASE } from "./task-snapshot.js";
 import { SH } from "./core/paths.js";
-import { settle } from "./core/pending.js";
 import { dirs } from "./dirs.js";
 import { TEXT, H, RADIUS, red, amber } from "./ui.js";
 
-const CLI = () => `${appHome()}/mods/tasks/bin/herdr-task`;
 const DONE_SHOWN = 5; // Done rows a group shows before "Show N more"
 // Task ids in monospace, small and dim at the start of a row's second line (Herdr ships JetBrains Mono).
 const ID_FONT = "JetBrains Mono", ID_SIZE = TEXT.id;
-// Every list in ~/.local/share/shepherdr/tasks on a machine is read with READ_LISTS and kept by taskLists (one
-// rule with herdr-task's: tasklists.js).
+// Every machine has one strict, read-only snapshot lane.
 // Pinned tasks, as Pinned spaces (mods/spaces-chat): a view choice, never a change to the task.
 // Shared "tasks.pinned" = ["<machine, empty here>:<folder>#<id>"] (shared.json: survives
 // restarts); the task chat's header (mods/chat/panel.js) and a row's right-click menu
@@ -82,17 +81,6 @@ function ownerGroups(placed) {
   return [...groups.values()];
 }
 
-// herdr-task, here or (through its --on) on the machine that holds the folder. Resolves with its
-// JSON output; rejects with its error.
-async function cli(machine, [command, ...args], folder) {
-  // still running there after a slow or dropped link: its real result, followed (core/pending.js)
-  const r = await settle((a) => exec(CLI(), a), await exec(CLI(), [...(machine ? ["--on", machine] : []), command, "--json", "--folder", folder, ...args]));
-  let out = null;
-  try { out = JSON.parse(r.stdout || "null"); } catch {}
-  if (r.code !== 0 || !out || out.error) throw new Error(out?.error || r.stderr?.trim() || "herdr-task failed");
-  return out;
-}
-
 export { GROUP_BY };
 
 // a worker's own helper agent (SHEP-54): an hc child labelled reviewer or helper
@@ -101,11 +89,12 @@ const helper = (k) => ["reviewer", "helper"].includes(k.labels?.["herdr.role"]) 
 export default class Tasks extends View {
   init(_props, cx) {
     this.lists = [];       // [{ folder, name, kind, slug, prefix, machine, tasks }]: every machine's
-    this.byMachine = new Map(); // "" (this computer) or a machine's name -> its lists, as read
-    this.raw = new Map();       // the same -> what was read last, to skip unchanged reads
-    this.reads = new Map();     // machines being read now -> whether to read again after (a change came meanwhile)
-    this.ready = false;         // this computer's lists were read once
-    this.error = null;          // why this computer's lists couldn't be read
+    this.sources = new Map(); // machine name -> exact linked store identity and read lane
+    this.source(null);
+    this.closed = false;
+    this.reviewSequence = 0;
+    this.refreshClick = (_e, cx) => { cx.stop_propagation(); this.refresh(cx); };
+    this.refreshKey = (e, cx) => { if (["enter", "space", " "].includes(e.key)) this.refreshClick(e, cx); };
     // Folded headings and groups showing all their Done rows, by group key: remembered.
     const saved = (k) => { try { const v = JSON.parse(localStorage.getItem(k) ?? "[]"); return new Set(Array.isArray(v) ? v : []); } catch { return new Set(); } };
     this.shutKeys = saved("shut");
@@ -183,47 +172,173 @@ export default class Tasks extends View {
     });
   }
 
-  close() { this.taskWait?.dispose(); }
-
-  // Every connected machine's lists (not one Herdr can't reach now: its last lists stay). A machine
-  // no longer in machines() takes its lists with it.
-  loadRemote(cx) {
-    const ms = machines().map((m) => m.name).filter(Boolean);
-    for (const m of [...this.byMachine.keys()]) if (m && !ms.includes(m)) { this.byMachine.delete(m); this.raw.delete(m); this.merge(); cx.notify(); }
-    for (const m of machines()) if (m.name && m.layout !== "unavailable") cx.spawn(async (cx) => this.load(cx, m.name));
+  close() {
+    this.closed = true;
+    this.taskWait?.dispose();
+    for (const source of this.sources.values()) source.lane.dispose();
+    this.revokeMenu();
   }
 
-  // One machine's lists (null: this computer's).
-  async load(cx, machine = null) {
-    const k = machine ?? "";
-    if (this.reads.has(k)) { this.reads.set(k, true); return; }
-    this.reads.set(k, false);
-    let text;
-    try { text = (await exec("sh", ["-c", READ_LISTS], { on: machine ?? undefined })).stdout; }
-    catch (e) {
-      // Another machine out of reach keeps its last lists, quietly.
-      if (!machine) { this.error = `Couldn't read the task lists: ${e?.message ?? e}`; this.ready = true; }
-      cx.notify(); // retained remote numbers can now become stale
-      return;
-    } finally {
-      const again = this.reads.get(k);
-      this.reads.delete(k);
-      if (again) cx.spawn(async (cx) => this.load(cx, machine));
+  source(machine) {
+    const key = machine ?? "";
+    let source = this.sources.get(key);
+    if (!source) {
+      source = { machine, link: null, store: null, cached: null, lane: new RefreshLane(sourceIdentity(machine, null, null)) };
+      this.sources.set(key, source);
     }
-    if (!machine) { this.ready = true; this.error = null; }
-    if (this.raw.get(k) === text) { cx.notify(); return; }
-    this.raw.set(k, text);
-    const usage = fileIn(text, USAGE_FILE);
-    this.byMachine.set(k, taskLists(text)
-      .map((d) => ({ ...d, usage, machine, prefix: d.prefix || autoPrefix(d.folder), tasks: Array.isArray(d.tasks) ? d.tasks : [] })));
-    this.merge();
-    cx.notify();
+    return source;
   }
 
-  // Every machine's lists as one, the machines in the sidebar's order (this computer first until dragged).
+  changed(delta, cx) {
+    if (this.closed) return;
+    if (delta.authority || delta.status) this.revokeInvalidMenu();
+    if (delta.content) this.merge();
+    if (delta.content || delta.status) cx.notify();
+  }
+
+  // Remote names that disappear retire their epoch entirely. A disconnected
+  // but still registered machine retains its last verified rows, marked stale.
+  reconcileSources(cx) {
+    if (this.closed) return [];
+    const ms = machines().filter(m => m.name);
+    const names = new Set(ms.map(m => m.name));
+    let removed = false;
+    for (const [key, source] of this.sources) {
+      if (key && !names.has(key)) {
+        source.lane.dispose();
+        this.sources.delete(key);
+        removed = true;
+      }
+    }
+    if (removed) { this.merge(); this.revokeInvalidMenu(); cx.notify(); }
+    for (const m of ms) {
+      const source = this.source(m.name);
+      if (m.layout === "unavailable") source.lane.unavailable(
+        "Machine is not available.",
+        delta => this.changed(delta, cx));
+    }
+    return ms;
+  }
+
+  loadRemote(cx) {
+    for (const m of this.reconcileSources(cx))
+      if (m.layout !== "unavailable") cx.spawn(async cx => this.load(cx, m.name));
+  }
+
+  hereScope() {
+    return this.here && shared("tasks.filters") !== false && !(this.jumpQ && this.query.value() === this.jumpQ)
+      ? spaces().find(s => s.active) ?? null : null;
+  }
+
+  // Manual Refresh follows the displayed scope. The machine's task store is
+  // the read unit even for This space; no scheduler, tick, CLI or sync route.
+  refresh(cx) {
+    if (this.closed) return;
+    const ms = this.reconcileSources(cx);
+    const here = this.hereScope();
+    if (!here || !here.machine) cx.spawn(async cx => this.load(cx, null, true));
+    for (const m of ms) if ((!here || here.machine === m.name) && m.layout !== "unavailable")
+      cx.spawn(async cx => this.load(cx, m.name, true));
+  }
+
+  async load(cx, machine = null, manual = false) {
+    if (this.closed) return;
+    if (machine && !machines().some(m => m.name === machine)) { this.reconcileSources(cx); return; }
+    const source = this.source(machine), lane = source.lane;
+    const changed = delta => this.changed(delta, cx);
+    await lane.request(async ticket => {
+      const current = () => !this.closed && this.sources.get(machine ?? "") === source && lane.current(ticket)
+        && (!machine || machines().some(m => m.name === machine));
+      const rebase = () => {
+        source.cached = null;
+        lane.rebase(ticket, sourceIdentity(machine, source.link, source.store), changed);
+      };
+      const snapshot = await readTaskSnapshot(machine, {
+        cached: source.cached, current,
+        onLink: link => { if (link !== source.link) { source.link = link; source.store = null; rebase(); } },
+        onStore: store => { if (store !== source.store) { source.store = store; rebase(); } },
+      });
+      if (!current()) {
+        if (machine && !this.closed && !machines().some(m => m.name === machine)) this.reconcileSources(cx);
+        return { ok: false, error: "Task read was replaced." };
+      }
+      if (!snapshot.ok) return snapshot;
+      source.cached = snapshot;
+      // Checked time still advances on an equal validated read. No new lists,
+      // rows, merge, notify or visible busy flicker for a healthy automatic read.
+      const data = lane.good?.contentKey === snapshot.contentKey ? lane.good.data : snapshot.lists.map(d => ({
+        ...d, usage: snapshot.usage, machine, prefix: d.prefix || autoPrefix(d.folder),
+        name: d.name || d.folder.split("/").filter(Boolean).pop() || d.folder,
+      }));
+      return { ok: true, data, contentKey: snapshot.contentKey, authorityKey: snapshot.authorityKey };
+    }, changed, { manual });
+    // Also drop a machine that was removed during an awaited read; a late
+    // response cannot reinsert it. The next normal poll reads any new link.
+    if (machine && !this.closed && !machines().some(m => m.name === machine)) this.reconcileSources(cx);
+  }
+
+  // Every machine's last verified lists as one, in the sidebar's order.
   merge() {
     const rank = machineRank();
-    this.lists = [...this.byMachine.entries()].sort(([a], [b]) => rank(a || null) - rank(b || null)).flatMap(([, ls]) => ls);
+    this.lists = [...this.sources.values()].sort((a, b) => rank(a.machine) - rank(b.machine))
+      .flatMap(s => s.lane.good?.data ?? []);
+  }
+
+  refreshStatuses(here) {
+    const known = new Map(machines().filter(m => m.name).map(m => [m.name, m]));
+    const keys = here ? [here.machine ?? null] : [null, ...known.keys()];
+    return keys.map(machine => {
+      const lane = this.sources.get(machine ?? "")?.lane;
+      const status = lane?.status ?? { phase: "pending", hasGood: false, manual: false, error: null };
+      const unavailable = machine && (!known.has(machine) || known.get(machine).layout === "unavailable");
+      return { key: machine ?? "local", label: machineName(machine), ...status,
+        ...(unavailable ? { phase: lane?.good ? "stale" : "error", error: status.error || "Machine is not available." } : {}) };
+    });
+  }
+
+  // Authority is deliberately independent of retained rows. Host callbacks
+  // can outlive a failed render or an equal recovery.
+  authority(list) {
+    const lane = this.sources.get(list.machine ?? "")?.lane;
+    const available = !list.machine || (this.frame
+      ? (this.frame.availableMachines ??= new Set(machines().filter(m => m.layout === "ready").map(m => m.name))).has(list.machine)
+      : machineAvailable(list.machine));
+    return available && lane?.good?.data.includes(list) ? lane.authority() : null;
+  }
+
+  permits(token) {
+    return !!token && !this.closed && token.lane.permits(token) &&
+      [...this.sources.values()].some(s => s.lane === token.lane && machineAvailable(s.machine));
+  }
+
+  rowGuard(p, token) {
+    const stamp = this.permits(token) ? taskActionStamp(p.list, p.task) : null;
+    return stamp ? { machine: p.list.machine ?? null, scope: token.lane.scope, slug: p.list.slug, folder: p.list.folder,
+      id: p.task.id, stamp } : null;
+  }
+
+  guardedTarget(p, token = this.authority(p.list)) {
+    const go = this.target(p);
+    return go && token ? () => { if (this.permits(token)) return go(); } : null;
+  }
+
+  // A host interruption can retain render caches along with old handlers.
+  // Dispatch must not use the per-render/250 ms live.js bridge cache.
+  withCurrentFrame(fn) {
+    const previous = this.frame;
+    this.frame = { agents: new Map(currentAgents().map(a => [a.address, a])), terminals: currentTerminals(), panes: currentPanes() };
+    try { return fn(); } finally { this.frame = previous; }
+  }
+
+  currentPlace(list, task) { return this.withCurrentFrame(() => this.place(list, task)); }
+
+  revokeMenu() {
+    if (this.menuLease && shared(ROW_LEASE)?.nonce === this.menuLease.nonce) setShared(ROW_LEASE, null);
+    this.menuLease = null;
+  }
+
+  revokeInvalidMenu() {
+    if (this.menuLease && !this.permits(this.menuLease.token)) this.revokeMenu();
   }
 
   // A task's agents now: live terminals labelled with its key, on the folder's machine.
@@ -298,10 +413,15 @@ export default class Tasks extends View {
     // Shepherdr settings' "Status filters" off (shared "tasks.filters" false): no row, all shown (This space too).
     const filters = shared("tasks.filters") !== false;
     // This space: the shown space's only; not for Ctrl+K's jump while its words are still in the search field.
-    const here = this.here && filters && !(this.jumpQ && this.query.value() === this.jumpQ) ? spaces().find((s) => s.active) ?? null : null;
-    let placed = this.lists.flatMap((l) => l.tasks.map((task) => this.place(l, task)));
+    const here = this.hereScope();
+    const statuses = this.refreshStatuses(here);
+    const verified = statuses.every(s => s.hasGood && !s.error);
+    const detail = refreshDetail("task-refresh-detail", statuses, t);
+    const registered = new Set(machines().map(m => m.name));
+    const visibleLists = this.lists.filter(l => !l.machine || registered.has(l.machine));
+    let placed = visibleLists.flatMap((l) => l.tasks.map((task) => this.place(l, task)));
     // Each task's status as its list says it now, archived ones too: a Needs-you item the list has moved past is stale.
-    const truth = new Map(placed.map((p) => [`${p.list.machine ?? ""}:${p.list.folder}:${refOf(p.list, p.task)}`, p]));
+    const truth = new Map(placed.filter(p => this.authority(p.list)).map((p) => [`${p.list.machine ?? ""}:${p.list.folder}:${refOf(p.list, p.task)}`, p]));
     // Archived tasks (herdr-task: Done ones archive themselves after a while) leave every list and
     // count: only the Archived view and a search show them, the latest archived first.
     let archived = placed.filter((p) => this.shelved(p)).sort((a, b) => (b.task.archived ?? 0) - (a.task.archived ?? 0));
@@ -335,7 +455,7 @@ export default class Tasks extends View {
     const pinNeed = (x) => pinNamed.has(`${x.machine ?? ""}:${x.folder}:${x.ref}`) || Boolean(x.terminal && pinLive.has(x.terminal));
     // In the sidebar's order: each list as its space, a list no space works in after its machine's
     // spaces, by name.
-    const lists = [...this.lists].sort((a, b) => spaceOf(a).at - spaceOf(b).at || this.lists.indexOf(a) - this.lists.indexOf(b));
+    const lists = [...visibleLists].sort((a, b) => spaceOf(a).at - spaceOf(b).at || this.lists.indexOf(a) - this.lists.indexOf(b));
     // More than one machine has tasks: automations' rows say theirs.
     const multi = new Set(this.lists.filter((l) => l.tasks.length || l.automations?.length).map((l) => l.machine ?? "")).size > 1;
     this.multi = multi;
@@ -386,7 +506,7 @@ export default class Tasks extends View {
       if (taskRows.length) body.push(v_flex().flex_none().gap(1).children(taskRows));
       if (autoRows.length) body.push(selected.length === 1 ? v_flex().flex_none().gap(1).children(autoRows)
         : this.group("automations", "Automations", autoRows, t, { open: true }));
-      if (!body.length && this.ready) {
+      if (!body.length && verified) {
         const what = selected.length === 1 ? (selected[0] === "needs" ? "tasks that need you" : selected[0] === "automations" ? "automations" : `${filterLabel(selected[0])} tasks`) : "tasks in the selected statuses";
         body.push(note(q ? `No ${what} match “${q}”.` : `No ${what} to show.`));
       }
@@ -438,17 +558,18 @@ export default class Tasks extends View {
       // Automations: their own group, last.
       if (rowsOf.automations.length) body.push(this.group("automations", "Automations", rowsOf.automations, t, { open }));
       // Nothing at all to show: say so once (never "yet").
-      if (!body.length && this.ready && !q) body.push(note(here ? `Nothing in ${here.name}.` : this.emptyLine()));
+      if (!body.length && verified && !q) body.push(note(here ? `Nothing in ${here.name}.` : this.emptyLine()));
       // Searching, the archived tasks that match come last, as a group; else a row opens them.
       if (q && found.length) { this.names = { machine: true, space: true }; body.push(this.group("archived", "Archived", found.map((p) => this.row(p, t)), t, { open })); }
       else if (!q && archived.length) body.push(this.archivedLink(archived.length, t));
-      if (q && !body.length && this.ready) body.push(note(`No tasks match “${q}”.`));
+      if (q && !body.length && verified) body.push(note(`No tasks match “${q}”.`));
     }
 
     return v_flex().id("tasks").size_full().min_h(0).on_size_change((size, cx) => { if (size.width !== this.width) { this.width = size.width; cx.notify(); } }).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .child(h_flex().h(42).flex_none().pl(14).pr(8).gap(6).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child("Tasks"))
         .child(div().flex_1())
+        .child(refreshButton("task-refresh", "Refresh tasks", t, this.refreshClick, this.refreshKey))
         .child(h_flex().id("task-more").size(H.sm).flex_none().items_center().justify_center().rounded(RADIUS.control).cursor_pointer().text_color(t.muted)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           // Its menu (mods/tasks-menu): a 28 heading, then 32 rows (ui.js menuRow).
@@ -456,6 +577,7 @@ export default class Tasks extends View {
           .child(svg("mods/tasks/more.svg").size(14).flex_none())))
       .child(this.searchField(t))
       .when(!this.archivedOpen && filters, (el) => el.child(this.filterRow(chips, selected, t, here)))
+      .when(Boolean(detail), el => el.child(detail))
       // A press in the list gives it the keyboard: F then goes to the search field.
       .child(v_flex().id("task-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(6)
         .track_focus(this.listFocus)
@@ -464,10 +586,6 @@ export default class Tasks extends View {
           if (e.keystroke === "f" && !this.searching) { cx.stop_propagation(); this.query.focus(); cx.notify(); }
           else if (e.keystroke === "escape" && this.archivedOpen) { cx.stop_propagation(); this.archivedOpen = false; cx.notify(); }
         })
-        .when(Boolean(this.error), (el) => el.child(h_flex().m(6).p(10).gap(8).items_start().rounded(RADIUS.card).bg(t.surface).border_1().border_color(t.border)
-          .child(div().size(8).mt(5).flex_none().rounded(4).bg(red()))
-          .child(div().flex_1().text_size(TEXT.label).text_color(t.muted).child(this.error))))
-        .when(!this.ready && !this.error, (el) => el.child(div().px(18).py(28).text_center().text_size(TEXT.label).text_color(t.dim).child("Reading tasks…")))
         .children(body));
   }
 
@@ -738,13 +856,13 @@ export default class Tasks extends View {
   autoRow(list, a, placed, t, bare = false) {
     const last = list.tasks.find((x) => `${list.prefix}-${x.id}` === a.last_task);
     const p = last && (placed.find((q) => q.task === last) ?? this.place(list, last));
-    const go = p ? this.target(p) : null;
+    const go = p ? this.guardedTarget(p) : null;
     const err = a.last_error?.message;
     // Why it won't run as planned goes on the second line, as every reason does; when it runs next stays on the right.
     // One set off by another folder's task events (--from) says by what and where, unless something is wrong.
     const src = a.from?.folder ? { machine: a.from.machine ?? list.machine ?? null, folder: a.from.folder } : null;
     const from = src ? fromLine(a.on, `${machineName(src.machine)} · ${spaceOf(src).name ?? String(src.folder).split("/").filter(Boolean).pop()}`) : null;
-    const sub = err ? "Didn't start" : a.paused ? "Paused" : from;
+    const sub = !this.authority(list) ? "Last verified" : err ? "Didn't start" : a.paused ? "Paused" : from;
     const when = !err && !a.paused && a.next_run ? day(a.next_run) : null;
     // Where it is: its machine (with more than one) and space whatever the grouping, as the Automations group sits
     // under no machine or space heading; none with "Where on task rows" off.
@@ -789,7 +907,7 @@ export default class Tasks extends View {
   openNeed(x) {
     const list = this.lists.find((l) => (l.machine ?? null) === (x.machine ?? null) && l.folder === x.folder);
     const task = list?.tasks.find((y) => refOf(list, y) === x.ref);
-    const go = task ? this.target(this.place(list, task)) : null;
+    const go = task ? this.guardedTarget(this.place(list, task)) : null;
     if (go) go();
     else if (x.live?.[0]) this.toWorker(x.live[0], x);
   }
@@ -908,11 +1026,13 @@ export default class Tasks extends View {
     const usage = usageLabel(usageOf(list.usage?.[`${list.slug}#${task.id}`], section, live));
     // Pin / Unpin in its right-click menu (not an archived task's: archived ones drop out of Pinned).
     const key = taskKey(list, task);
+    const token = this.authority(list);
     return this.line(`task-${key}`, {
-      go: this.target(p), glyph: this.glyph(p, w), ref: refOf(list, task), title: task.title, sub, usage, left, leftColor: section === "scheduled" ? t.dim : null,
+      go: this.guardedTarget(p, token), glyph: this.glyph(p, w), ref: refOf(list, task), title: task.title,
+      sub: token ? sub : "Last verified" + (sub ? ` · ${sub}` : ""), usage, left, leftColor: section === "scheduled" ? t.dim : null,
       dim: section === "done", selected: focused, where: bare ? null : this.whereOf(list.machine, placeName(list, task)),
-      action: ["ready", "deferred"].includes(section) ? this.acceptButton(p, t) : null,
-      pin: this.shelved(p) ? null : { key, on: this.pins().has(key), status: section, machine: list.machine ?? null, folder: list.folder,
+      action: ["ready", "deferred"].includes(section) ? this.acceptButton(p, t, token) : null,
+      pin: this.shelved(p) ? null : { key, on: this.pins().has(key), status: section, token, p, machine: list.machine ?? null, folder: list.folder,
         ref: refOf(list, task), featureOwner:task.featureOwner, taskKey:`${list.slug}#${task.id}`, sub: section === "scheduled" ? sub : null },
     }, t);
   }
@@ -929,9 +1049,19 @@ export default class Tasks extends View {
     const pins = pinnedKeys();
     if (!pins.length) return;
     const have = new Set(placed.map((p) => taskKey(p.list, p.task)));
-    const read = new Set(this.lists.map((l) => `${l.machine ?? ""}:${l.folder}`));
-    const gone = new Set(pins.filter((k) => !have.has(k) && read.has(k.slice(0, k.lastIndexOf("#")))));
-    if (gone.size) cx.timer.after(0, () => setShared(PINS, pinnedKeys().filter((k) => !gone.has(k))));
+    const read = new Map(this.lists.map(l => [`${l.machine ?? ""}:${l.folder}`, { list: l, token: this.authority(l) }]));
+    const gone = pins.filter(k => !have.has(k) && read.get(k.slice(0, k.lastIndexOf("#")))?.token);
+    if (gone.length) cx.timer.after(0, () => {
+      // A newer snapshot (including equal recovery) can invalidate this
+      // deferred UI-state write. Never prune using unverified rows.
+      const prune = new Set(gone.filter(k => {
+        const { list, token } = read.get(k.slice(0, k.lastIndexOf("#")));
+        if (!this.permits(token)) return false;
+        const task = list.tasks.find(t => taskKey(list, t) === k);
+        return !task || this.withCurrentFrame(() => this.shelved(this.place(list, task)));
+      }));
+      if (prune.size) setShared(PINS, pinnedKeys().filter(k => !prune.has(k)));
+    });
   }
 
   // The row's right-click menu (mods/tasks-menu): Pin / Unpin, at the pointer. Rows show no pin of
@@ -939,7 +1069,22 @@ export default class Tasks extends View {
   // A task not started yet also starts later (SHEP-38): a few times, and a scheduled one Start now and Unschedule
   // (core/menus.js taskMenu; the web's Other time… types any time, here the Assistant does).
   rowMenu(pin) {
-    const items = taskMenu({ pinned: pin.on, status: pin.status }).filter((x) => !x.typed);
+    if (this.closed || (pin.machine && !machines().some(m => m.name === pin.machine))) return;
+    const actual = this.listOf(pin.p.list.slug, pin.machine);
+    if (!actual || actual.folder !== pin.folder || !actual.tasks.some(t => t.id === pin.p.task.id)) return;
+    if (!this.permits(pin.token) && actual !== pin.p.list) return;
+    this.revokeMenu();
+    const guard = ["todo", "queued", "scheduled"].includes(pin.status) && this.permits(pin.token) ? this.rowGuard(pin.p, pin.token) : null;
+    const status = guard ? pin.status : null;
+    const actionable = ["todo", "queued", "scheduled"].includes(status);
+    const on = pinnedKeys().includes(pin.key);
+    let lease = null;
+    if (actionable) {
+      lease = { nonce: `${Date.now()}:${Math.random()}`, expiresAt: Date.now() + 120000 };
+      this.menuLease = { nonce: lease.nonce, token: pin.token };
+      setShared(ROW_LEASE, lease);
+    }
+    const items = taskMenu({ pinned: on, status }).filter((x) => !x.typed);
     // As tasks-menu draws it: a section per line or heading, 4 apart; a heading 28, a row 32.
     let height = 8, first = true;
     for (const x of items) {
@@ -947,32 +1092,57 @@ export default class Tasks extends View {
       height += x.sep ? 0 : x.heading ? 28 : 32;
       first = false;
     }
-    openOverlay({ mod: "tasks-menu", kind: "popup", at: "pointer", width: 220, height, props: { menu: "row", key: pin.key, on: pin.on,
-      status: pin.status, machine: pin.machine, folder: pin.folder, ref: pin.ref, featureOwner:pin.featureOwner, taskKey:pin.taskKey, sub: pin.sub } });
+    openOverlay({ mod: "tasks-menu", kind: "popup", at: "pointer", width: 220, height, props: { menu: "row", key: pin.key, on, status, machine: pin.machine, folder: pin.folder, ref: pin.ref, featureOwner:pin.featureOwner,
+        taskKey:pin.taskKey, sub: pin.sub, guard: actionable ? guard : null, lease } });
   }
 
   // Ready = "looks done, your call": Review (opens the Accept card) is the person's one action here, at the row's end. It merges first when there is something to merge (herdr-task accept follows the merge
   // settings), else it's done. "Accepting…" while the Accept card's accept runs (shared
   // "tasks.accepting", accepting()).
-  acceptButton(p, t) {
+  acceptButton(p, t, token) {
     const key = `${p.list.machine ?? ""}:${p.list.folder}:${refOf(p.list, p.task)}`;
-    const busy = accepting(key);
+    const busy = accepting(key), verified = !!token && taskActionEligible(p.task), enabled = verified && !busy;
     // Soft, as the chat header's Review: there is one per Ready row, so never the solid look.
     return h_flex().id(`accept-${key}`).h(24).px(10).flex_none().items_center().rounded(12).whitespace_nowrap()
       .text_size(TEXT.label).font_medium().text_color(t.foreground).bg(t.hover)
-      .when(busy, (el) => el.opacity(0.6))
-      .when(!busy, (el) => el.cursor_pointer().hover((s) => s.bg(t.selected))
-        .on_click((_e, cx) => { cx.stop_propagation(); this.accept(p); cx.notify(); }))
-      .child(busy ? "Accepting…" : "Review");
+      .when(!enabled, (el) => el.opacity(0.6))
+      .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.selected))
+        .on_click((_e, cx) => { cx.stop_propagation(); void this.accept(p, token, this.rowGuard(p, token)); }))
+      .child(busy ? "Accepting…" : verified ? "Review" : "Last verified");
   }
 
   // Accept shows what you approve first: the Accept card (mods/accept-card) runs herdr-task
   // accept from its own Accept; the list reads the change as it reads any.
-  accept(p, _cx) {
-    const { list, task } = p;
-    return openWorkerView({ key: { machine: list.machine ?? null, folder: list.folder, slug: list.slug, id: task.id }, task: refOf(list, task), space: task.space, feature: task.feature, featureOwner:task.featureOwner },
-      { review: view => openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
-        props: { ref: view.task, folder: view.key.folder, machine: view.key.machine, title: view.title, featureOwner:view.featureOwner, key:`${view.key.slug}#${view.key.id}`, feature:view.feature,space:view.space } }) });
+  async accept(p, token, guard) {
+    const refuse = () => notify({ title: "Review unavailable", body: "The task changed or could not be verified. Refresh tasks and try again.", level: "error" });
+    if (!guard || !this.permits(token)) { if (!this.closed) refuse(); return; }
+    const request = ++this.reviewSequence;
+    const current = () => this.permits(token) && this.reviewSequence === request;
+    try {
+      const verified = await verifyTaskAction(guard, current);
+      if (!verified || !current() || !["ready", "deferred"].includes(this.currentPlace(verified.list, verified.task).section)) {
+        if (!this.closed && this.reviewSequence === request) refuse();
+        return;
+      }
+      const { list, task } = verified;
+      const key = `${list.machine ?? ""}:${list.folder}:${refOf(list, task)}`;
+      if (accepting(key)) return;
+      return await openWorkerView({ key: { machine: list.machine ?? null, folder: list.folder, slug: list.slug, id: task.id }, task: refOf(list, task), space: task.space, feature: task.feature, featureOwner:task.featureOwner },
+        { review: async view => {
+          const opening = shared("tasks.thread.opening");
+          const sameOpening = () => current() && shared("tasks.thread.opening") === opening;
+          try {
+            const fresh = await verifyTaskAction(guard, sameOpening);
+            if (!sameOpening()) return;
+            if (!fresh || !["ready", "deferred"].includes(this.currentPlace(fresh.list, fresh.task).section)) { refuse(); return; }
+            if (accepting(key)) return;
+            // The Accept card itself obtains fresh evidence; its existing
+            // decision token remains the authority for the eventual Accept.
+            openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
+              props: { ref: view.task, folder: view.key.folder, machine: view.key.machine, title: view.title, featureOwner:view.featureOwner, key:`${view.key.slug}#${view.key.id}`, feature:view.feature,space:view.space } });
+          } catch { if (sameOpening()) refuse(); }
+        } });
+    } catch { if (!this.closed && this.reviewSequence === request) refuse(); }
   }
 
   // One row (as Shepherdr's web Tasks list), three parts with one job each:

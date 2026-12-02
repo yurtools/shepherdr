@@ -37,6 +37,12 @@ RECIPE.md, preview.png   the herdr.dev listing (repo topic herdr-layout)
 The [worker-owned review receipt lifecycle](ordinary-review-lifecycle.md) documents
 the review commands, exact ownership checks, guarded fixtures and core limitations.
 
+## Read-only pane refresh
+
+See [the shared refresh contract](pane-refresh.md) for scope, validation,
+coalescing, presentation and dispatch authority. Native Tasks is the first
+consumer; other panes keep their existing readers until migrated.
+
 ## Native multi-repository Changes
 
 `mods/workspace-changes/main.js` owns the panel; `repositories.py` provides bounded

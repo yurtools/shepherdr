@@ -1,0 +1,66 @@
+// The native list's strictly read-only source. No helper invocation, sync,
+// scheduler, or mutation. Reuse this for an independent dispatch check.
+import { exec, hc, machines } from "herdr";
+import { READ_TASK_SNAPSHOT, SNAPSHOT_SCRIPT, taskSnapshot } from "./core/task-snapshot.js";
+import { remoteConnection } from "./core/remote-session.js";
+import { autoPrefix, sameFeatureBinding, bareSpace } from "./core/task-owner.js";
+
+export const ROW_LEASE = "tasks.rowAuthority";
+// Reading a connected store does not need its entire native space layout.
+// Decisions do need that current owner context.
+export const machineReadable = machine => machine == null || machines().some(m => m.name === machine && m.layout !== "unavailable");
+export const machineAvailable = machine => machine == null || machines().some(m => m.name === machine && m.layout === "ready");
+
+// A changed link or store path/inode is a new identity, not a stale read
+// of the old one. A disconnected link alone doesn't prove a new identity.
+export async function readTaskSnapshot(machine, { cached = null, onLink = () => {}, onStore = () => {}, current = () => true } = {}) {
+  let link = null;
+  try {
+    if (!machineReadable(machine)) throw new Error("Machine is not available.");
+    if (machine) link = JSON.stringify(await remoteConnection(hc, `${machine}/task`));
+    if (!current()) return { ok: false, error: "Task read was replaced." };
+    onLink(link);
+    const r = await exec("sh", ["-c", READ_TASK_SNAPSHOT, "sh", SNAPSHOT_SCRIPT], { on: machine ?? undefined });
+    if (!current()) return { ok: false, error: "Task read was replaced." };
+    if (machine) {
+      const after = JSON.stringify(await remoteConnection(hc, `${machine}/task`));
+      if (!current()) return { ok: false, error: "Task read was replaced." };
+      if (link !== after) {
+        onLink(after);
+        return { ok: false, error: "Machine connection changed during the read." };
+      }
+    }
+    if (!machineReadable(machine)) throw new Error("Machine is not available.");
+    const snapshot = taskSnapshot(r, cached);
+    if (snapshot.store) onStore(snapshot.store);
+    return { ...snapshot, link };
+  } catch {
+    return { ok: false, error: "Task store or machine could not be reached." };
+  }
+}
+
+export const sourceIdentity = (machine, link, store) => JSON.stringify([machine ?? null, link, store]);
+
+// Immutable evidence for a row's action, not an approval token. A task
+// record's creation time prevents a reused ID from inheriting a decision.
+// Compare the relevant list and full task record, not a title or ref alone.
+export function taskActionEligible(task) {
+  return Number.isFinite(task.created) && task.created > 0 &&
+    (!task.feature && !task.featureOwner || !!task.featureOwner && sameFeatureBinding(task.featureOwner, task.featureOwner)
+      && task.featureOwner.feature === task.feature && task.featureOwner.space === bareSpace(task.space));
+}
+export function taskActionStamp(list, task) {
+  if (!taskActionEligible(task)) return null;
+  // Usage and list-wide unrelated task updates do not change this task.
+  return JSON.stringify([list.slug, list.folder, list.project_id ?? null, list.kind ?? null, list.config ?? null, list.prefix || autoPrefix(list.folder), task]);
+}
+
+export async function verifyTaskAction(guard, current) {
+  if (!guard || !current() || !machineAvailable(guard.machine)) return null;
+  const snapshot = await readTaskSnapshot(guard.machine, { current });
+  if (!current() || !snapshot.ok || sourceIdentity(guard.machine, snapshot.link, snapshot.store) !== guard.scope) return null;
+  const list = snapshot.lists.find(l => l.slug === guard.slug && l.folder === guard.folder);
+  const task = list?.tasks.find(t => t.id === guard.id);
+  if (!task || taskActionStamp(list, task) !== guard.stamp) return null;
+  return { list: { ...list, machine: guard.machine, prefix: list.prefix || autoPrefix(list.folder), usage: snapshot.usage }, task };
+}

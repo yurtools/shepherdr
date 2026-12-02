@@ -1,0 +1,370 @@
+// Real Tasks controller and description builder, inert host, deterministic
+// schedule from SHEP-107. Can be copied to the accepted base for a before run.
+// No Herdr process, task/helper command, native window or real task data.
+import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { fakeHerdr } from "../../service/fake-herdr";
+import { fakeGpuiBase, fakeGpuiKit, built, byId, handler } from "../../service/fake-gpui";
+
+class Clock {
+  t = 0; jobs: any[] = []; errors: any[] = []; pendingFrame = false;
+  notifications = 0; frames = 0; intervals: { ms: number, fn: Function }[] = [];
+  suspended = false; onframe = () => {};
+  constructor(public delay: number) {}
+  after(ms: number, fn: Function) { const job = { at: this.t + ms, fn }; this.jobs.push(job); return { cancel: () => { job.fn = () => {}; } }; }
+  read(ms: number, value: any) { return new Promise((res, rej) => this.after(ms, () => value instanceof Error ? rej(value) : res(value))); }
+  notify() {
+    this.notifications++;
+    if (!this.pendingFrame) {
+      this.pendingFrame = true;
+      this.after(this.delay, () => { this.pendingFrame = false; this.frames++; this.onframe(); });
+    }
+  }
+  cx: any = {
+    notify: () => this.notify(), stop_propagation() {},
+    focus_handle: () => ({ focuses: 0, focus() { this.focuses++; } }),
+    spawn: (f: Function) => this.suspended ? undefined : Promise.resolve(f(this.cx)).catch(e => this.errors.push(e)),
+    sleep: (ms: number) => this.read(ms, undefined),
+    timer: { after: (ms: number, fn: Function) => this.after(ms, () => fn(this.cx)),
+      every: (ms: number, fn: Function) => { this.intervals.push({ ms, fn }); } },
+  };
+  async flush() { for (let i = 0; i < 30; i++) await Promise.resolve(); }
+  async run(to: number) {
+    let steps = 0;
+    for (;;) {
+      await this.flush();
+      this.jobs.sort((a, b) => a.at - b.at);
+      const job = this.jobs[0];
+      if (!job || job.at > to) break;
+      if (++steps > 10000) throw new Error("fixture runaway");
+      this.jobs.shift(); this.t = job.at; job.fn();
+    }
+    this.t = to; await this.flush();
+    if (this.errors.length) throw this.errors[0];
+  }
+}
+
+const wall = 1780000000000, oldNow = Date.now;
+const t = new Proxy({}, { get: (_, key) => String(key) });
+const rootLayout = { id: "root", children: [{ id: "tasks-thread" }] };
+let c: Clock, wait: number, ms: any[], spaces: any[], terms: any[], shown: any[], props: any, shared: Map<string, any>, saved: Map<string, string>;
+let files: Map<string, any[]>, stores: Map<string, any[]>, links: Map<string, string>, failures: Map<string, any>;
+let reads: any[], overlays: any[], notices: any[], commands: any[], closed: any[], prepares: number, rows: number, draws: number;
+let nextWatch: ((v: any) => void) | null, watches: number;
+
+const task = (id = 1, state = "ready", extra = {}) => ({ id, title: `Fixture task ${id}`, state, created: wall - 600000, space: "owner", ...extra });
+const list = (tasks = [task()], slug = "fixture", folder = "/synthetic") => ({ folder, name: "Synthetic", slug, prefix: "FIX", tasks });
+const put = (rows: any[], machine = "", slug = "fixture", folder = "/synthetic") => files.set(machine, [[slug + ".json", list(rows, slug, folder)]]);
+const result = (machine: string, legacy: boolean) => {
+  const failure = failures.get(machine);
+  const f = files.get(machine) ?? [];
+  const stdout = legacy ? f.map(([name, data]) => name + "\n" + JSON.stringify(data) + "\n@@herdr-task-list@@\n").join("")
+    : JSON.stringify({ version: 1, store: stores.get(machine) ?? ["/fixture/tasks", "1", "2"], complete: true, files: f });
+  if (failure instanceof Error) return failure;
+  if (failure === "partial") return { code: 0, stdout: JSON.stringify({ version: 1, store: stores.get(machine) ?? ["/fixture/tasks", "1", "2"], complete: false, files: f }), stderr: "" };
+  if (failure === "malformed") return { code: 0, stdout: stdout.slice(0, -5), stderr: "" };
+  if (failure === "nonzero") return { code: 1, stdout, stderr: "fixture error" };
+  return { code: 0, stdout, stderr: "" };
+};
+
+mock.module("gpui-kit", () => fakeGpuiKit());
+mock.module("gpui-base", () => fakeGpuiBase());
+mock.module("herdr", () => fakeHerdr({
+  home: () => "/fixture", appHome: () => "/fixture/app", theme: () => t, props: () => props,
+  shared: (k: string) => shared.get(k), setShared: (k: string, v: any) => { shared.set(k, v); },
+  layout: () => rootLayout, machines: () => ms, spaces: () => spaces, agents: () => shown, terminals: () => terms, panes: () => [],
+  nextCommand: () => new Promise(() => {}),
+  watchFolder: () => { watches++; const p: any = new Promise(r => { nextWatch = r; }); p.cancel = () => nextWatch?.([]); return p; },
+  readTextFile: async (path: string) => {
+    const hit = files.get("")?.find(([name]) => path.endsWith("/" + name));
+    return hit ? JSON.stringify(hit[1]) : null;
+  },
+  exec: async (bin: string, args: string[], opts: any) => {
+    // Only the actual inspected read-only commands are accepted. Schedule
+    // dispatch is recorded as a synthetic receipt, never a subprocess.
+    if (bin === "sh" && args[0] === "-c" && args[1].includes("SHEP_TASKS") && /@@herdr-task-list@@|exec python3 -c/.test(args[1])) {
+      const machine = opts?.on ?? "";
+      reads.push({ at: c.t, machine });
+      return c.read(wait, result(machine, args[1].includes("@@herdr-task-list@@")));
+    }
+    if (bin === "/fixture/app/mods/tasks/bin/herdr-task") {
+      commands.push({ bin, args }); return { code: 0, stdout: "{}", stderr: "" };
+    }
+    throw new Error("Unexpected fixture exec: " + bin);
+  },
+  hc: async (args: string[]) => {
+    if (args.join(" ") === "machine ls --json") return { code: 0, stdout: JSON.stringify({ machines: ms.filter(m => m.name).map(m => ({ name: m.name, id: links.get(m.name), state: m.layout !== "unavailable" ? "connected" : "disconnected", session: "fixture" })) }) };
+    if (args[0] === "get") return { code: 0, stdout: JSON.stringify(terms.find(k => k.address === args[1]) ?? {}) };
+    throw new Error("Unexpected fixture hc: " + args[0]);
+  },
+  run: (cmd: string, data: any) => commands.push({ cmd, data }),
+  openOverlay: (p: any) => overlays.push(p), closeOverlay: (id: any) => closed.push(id), notify: (n: any) => notices.push(n),
+}));
+const { default: Tasks } = await import("../../mods/tasks/main.js");
+const { default: TasksMenu } = await import("../../mods/tasks-menu/main.js");
+const baseline = typeof (Tasks.prototype as any).source !== "function";
+
+beforeEach(() => {
+  c = new Clock(16); wait = 30; ms = [{ name: null, layout: "ready" }];
+  spaces = [{ id: "owner", folder: "/synthetic", name: "Synthetic", active: true, machine: null }];
+  terms = []; shown = []; props = null; shared = new Map(); saved = new Map();
+  files = new Map(); stores = new Map(); links = new Map(); failures = new Map();
+  reads = []; overlays = []; commands = []; notices = []; closed = [];
+  prepares = rows = draws = watches = 0; nextWatch = null;
+  Date.now = () => wall + c.t;
+  globalThis.localStorage = { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => saved.set(k, v) } as Storage;
+});
+afterEach(() => { Date.now = oldNow; built.length = 0; });
+
+const words = (e: any): string => typeof e === "string" || typeof e === "number" ? String(e) : (e?.kids ?? []).map(words).join(" ");
+const render = (p: any) => { built.length = 0; draws++; return p.render(c.cx); };
+const click = (id: string, kind = "on_click") => handler(byId(id), kind)!({}, c.cx);
+const stateOf = (p: any, machine = null) => p.lists.find((l: any) => (l.machine ?? null) === machine)?.tasks[0]?.state ?? "empty";
+const errorOf = (p: any, machine = "") => baseline ? p.error : p.sources.get(machine)?.lane.error;
+const load = (p: any, machine = null, manual = false) => p.load(c.cx, machine, manual);
+
+function panel({ watch = false } = {}) {
+  const p: any = Object.create(Tasks.prototype);
+  // Preserve actual init timer registration, but only the audit's injected
+  // read schedule drives the replay. Separate test drives the actual watch.
+  if (!watch) p.watch = () => {};
+  c.suspended = true; p.init({}, c.cx); c.suspended = false;
+  const query = { text: "", focuses: 0, value() { return this.text; }, set_value(v: string) { this.text = v; }, focus() { this.focuses++; } };
+  p.query = query; p.width = 760;
+  const merge = p.merge.bind(p); p.merge = () => { prepares++; return merge(); };
+  const row = p.row.bind(p); p.row = (...args: any[]) => { rows++; return row(...args); };
+  c.onframe = () => { render(p); };
+  return p;
+}
+async function once(p: any, machine: string | null = null) { void load(p, machine); await c.run(c.t + wait + c.delay + 5); }
+const stats = () => ({ reads: reads.length, prepares, notifications: c.notifications, proxyFrames: c.frames, draws, rowBuilds: rows });
+
+for (const lag of [false, true]) test(`audit schedule: ${lag ? "delayed" : "idle"} (same 10s Ready overlap)`, async () => {
+  c = new Clock(lag ? 250 : 16); wait = lag ? 750 : 30;
+  const p = panel(), timeline: any[] = [];
+  put([task(1, "running")]);
+  c.onframe = () => { render(p); timeline.push([c.t, stateOf(p), !!errorOf(p)]); };
+  c.after(0, () => load(p)); c.after(1000, () => load(p)); c.after(2000, () => load(p));
+  c.after(3000, () => load(p)); c.after(3010, () => { put([task(1, "ready")]); load(p); load(p); });
+  c.after(6000, () => { failures.set("", Error("synthetic read failure")); load(p); });
+  c.after(7500, () => { failures.clear(); load(p); });
+  c.after(9000, () => { failures.set("", "nonzero"); put([task(1, "done")]); load(p); });
+  await c.run(10000);
+  const readyLatencyMs = timeline.find(x => x[1] === "ready")[0] - 3010;
+  const retainedOnError = timeline.some(x => x[1] === "ready" && x[2]);
+  const nonzeroExitAccepted = stateOf(p) === "done";
+  console.log(JSON.stringify({ case: "audit", mode: lag ? "delayed" : "idle", durationMs: 10000, ...stats(), readyLatencyMs, retainedOnError, nonzeroExitAccepted, timeline }));
+  expect(reads).toHaveLength(8); expect(readyLatencyMs).toBe(lag ? 1740 : 66);
+  expect(retainedOnError).toBe(true); expect(nonzeroExitAccepted).toBe(false);
+  expect(prepares).toBe(2); expect(c.notifications).toBe(5); expect(c.frames).toBe(5);
+  expect(c.intervals.map(x => x.ms)).toEqual([10000, 10000, 60000]);
+});
+
+for (const lag of [false, true]) test(`100 identical healthy reads on 120 rows: ${lag ? "delayed" : "idle"}`, async () => {
+  c = new Clock(lag ? 250 : 16); wait = lag ? 750 : 30;
+  const p = panel(); put(Array.from({ length: 120 }, (_, i) => task(i + 1, "todo")));
+  await once(p); const firstRows = rows, originalList = p.lists[0], originalTask = originalList.tasks[0];
+  expect(firstRows).toBe(120);
+  reads.length = 0; prepares = rows = draws = c.notifications = c.frames = 0;
+  const start = c.t;
+  for (let i = 0; i < 100; i++) c.after(i * 1000, () => load(p));
+  await c.run(start + 101000);
+  console.log(JSON.stringify({ case: "100 equal", mode: lag ? "delayed" : "idle", rows: 120, durationMs: c.t - start, ...stats(),
+    sameList: p.lists[0] === originalList, sameTask: p.lists[0].tasks[0] === originalTask, intervals: c.intervals.map(x => x.ms) }));
+  expect(reads).toHaveLength(100); expect(prepares).toBe(0); expect(c.notifications).toBe(0); expect(c.frames).toBe(0);
+  expect(rows).toBe(0); expect(p.lists[0]).toBe(originalList); expect(p.lists[0].tasks[0]).toBe(originalTask);
+});
+
+test.skipIf(baseline)("manual burst, watchdog registration, equal recovery, real focus/search/filter/pin state", async () => {
+  const p = panel(); put([task(1, "todo"), task(2, "ready")]); await once(p);
+  expect(c.intervals.map(x => x.ms)).toEqual([10000, 10000, 60000]);
+  p.setFilters(["todo", "ready"]); p.here = true; p.query.set_value("Fixture");
+  shared.set("tasks.pinned", [":/synthetic#1"]); shared.set("tasks.group", "status");
+  p.searching = true;
+  const query = p.query, focus = p.listFocus, shut = p.shutKeys;
+  render(p); const refresh = handler(byId("task-refresh"), "on_click");
+  expect(byId("task-refresh").calls).toContainEqual(["accessibility_label", ["Refresh tasks"]]);
+  expect(byId("task-list").calls).toContainEqual(["track_focus", [focus]]);
+  reads.length = 0; prepares = 0;
+  // Request during an automatic read; only one trailing manual read.
+  void load(p); for (let i = 0; i < 15; i++) refresh!({}, c.cx);
+  await c.run(c.t + 35);
+  expect(reads).toHaveLength(2); expect(p.sources.get("").lane.manual).toBe(true);
+  await c.run(c.t + 90);
+  expect(reads).toHaveLength(2); expect(prepares).toBe(0); expect(p.sources.get("").lane.phase).toBe("ready");
+  render(p); expect(handler(byId("task-refresh"), "on_click")).toBe(refresh);
+  expect(p.query).toBe(query); expect(query.value()).toBe("Fixture"); expect(p.listFocus).toBe(focus); expect(p.shutKeys).toBe(shut);
+  expect(p.filters).toEqual(["ready", "todo"]); expect(p.here).toBe(true); expect(p.searching).toBe(true);
+  expect(shared.get("tasks.pinned")).toEqual([":/synthetic#1"]); expect(shared.get("tasks.group")).toBe("status");
+  expect(byId("task-list").calls).toContainEqual(["track_focus", [focus]]);
+  expect(commands).toEqual([]);
+});
+
+test.skipIf(baseline)("watch and 10s fallback use the real load path, no added timer", async () => {
+  const p = panel(); put([task(1, "todo")]); await once(p);
+  // Start the actual watch with inert watchFolder; no command loop or scheduler.
+  Tasks.prototype.watch.call(p, c.cx); await c.flush();
+  expect(watches).toBe(1);
+  put([task(1, "ready")]); nextWatch!(false); await c.run(c.t + 100);
+  expect(stateOf(p)).toBe("ready"); expect(reads).toHaveLength(2);
+  expect(watches).toBe(2);
+  // Independent registered local fallback callback, with a missed watch.
+  put([task(1, "done")]); c.intervals[1].fn(c.cx); await c.run(c.t + 100);
+  expect(stateOf(p)).toBe("done"); expect(reads).toHaveLength(3);
+  expect(c.intervals.map(x => x.ms)).toEqual([10000, 10000, 60000]); p.close();
+});
+
+test.skipIf(baseline)("nonzero, malformed, partial, repeated error, equal recovery and real empty preserve exactly the right data", async () => {
+  const p = panel();
+  failures.set("", "nonzero"); put([task()]); await once(p);
+  expect(p.sources.get("").lane.phase).toBe("error");
+  expect(words(render(p))).not.toContain("Nothing");
+  failures.clear(); await once(p);
+  const good = p.lists[0], token = p.authority(good);
+  for (const problem of ["nonzero", "malformed", "partial"]) {
+    failures.set("", problem); await once(p);
+    expect(p.lists[0]).toBe(good); expect(p.sources.get("").lane.phase).toBe("stale");
+    const text = words(render(p)); expect(text).toContain("Last verified"); expect(text).toContain("Fixture task 1");
+    expect(handler(byId("accept-:/synthetic:FIX-1"), "on_click")).toBeUndefined();
+    expect(p.permits(token)).toBe(false);
+    const n = c.notifications; await once(p); expect(c.notifications).toBe(n);
+    failures.clear(); const prep = prepares; await once(p);
+    expect(p.lists[0]).toBe(good); expect(prepares).toBe(prep);
+    expect(p.sources.get("").lane.phase).toBe("ready"); expect(p.permits(token)).toBe(false);
+  }
+  files.set("", []); await once(p);
+  expect(p.lists).toEqual([]); expect(p.sources.get("").lane.phase).toBe("ready");
+  expect(words(render(p))).toContain("No tasks");
+});
+
+test.skipIf(baseline)("each machine is isolated; disconnection, identity change and late scope removal cannot republish", async () => {
+  const p = panel(); ms.push({ name: "peer", layout: "ready" }); links.set("peer", "core-a");
+  put([task(1, "ready")]); put([task(1, "todo", { title: "Peer task" })], "peer");
+  await once(p); await once(p, "peer");
+  const local = p.lists.find((l: any) => l.machine == null), peer = p.lists.find((l: any) => l.machine === "peer");
+  const token = p.authority(peer);
+  failures.set("peer", "partial"); await once(p, "peer");
+  expect(p.lists.find((l: any) => l.machine == null)).toBe(local);
+  expect(p.lists.find((l: any) => l.machine === "peer")).toBe(peer);
+  expect(p.sources.get("").lane.phase).toBe("ready"); expect(p.sources.get("peer").lane.phase).toBe("stale");
+  expect(words(render(p))).toContain("peer: Last verified data"); expect(p.permits(token)).toBe(false);
+  ms[1].layout = "unavailable"; p.loadRemote(c.cx);
+  expect(p.lists.includes(peer)).toBe(true); expect(p.authority(peer)).toBeNull();
+  ms[1].layout = "ready"; failures.clear(); await once(p, "peer");
+  expect(p.lists.includes(peer)).toBe(true); expect(p.permits(token)).toBe(false);
+  // A new core with the same link name, then a partial read: no old peer rows.
+  links.set("peer", "core-b"); failures.set("peer", "partial"); await once(p, "peer");
+  expect(p.lists).toEqual([local]); expect(p.sources.get("peer").lane.phase).toBe("error");
+  failures.clear(); await once(p, "peer");
+  const previous = p.sources.get("peer");
+  wait = 750; void load(p, "peer"); await c.flush();
+  ms.pop(); p.loadRemote(c.cx); expect(previous.lane.disposed).toBe(true);
+  ms.push({ name: "peer", layout: "ready" }); links.set("peer", "core-c");
+  put([task(1, "done", { title: "New peer" })], "peer"); wait = 30; p.loadRemote(c.cx);
+  await c.run(c.t + 1000);
+  expect(p.sources.get("peer")).not.toBe(previous);
+  expect(p.lists.find((l: any) => l.machine === "peer").tasks[0].title).toBe("New peer");
+  // This space's Refresh only reads its machine, no cross-machine action.
+  ms[1].layout = "ready"; spaces[0].active = false;
+  spaces.push({ id: "peer/owner", machine: "peer", folder: "/synthetic", active: true });
+  p.here = true; reads.length = 0; p.refresh(c.cx); await c.run(c.t + 150);
+  expect(reads.map(x => x.machine)).toEqual(["peer"]);
+});
+
+test.skipIf(baseline)("Ready, progress, accepted helper foreground classifier and inbox still update with unchanged list polls", async () => {
+  const p = panel();
+  const owner = { address: "t1", state: "live", status: "idle", foreground: { name: "claude" }, created_ms: wall - 500000,
+    status_ms: wall - 120000, pid: 10, labels: { "herdr.task": "fixture#1", "herdr.role": "worker" } };
+  const helper = { address: "t2", parent: "t1", state: "live", status: "working", foreground: { name: "codex", argv: ["codex"] },
+    created_ms: wall - 400000, status_ms: wall - 200000, pid: 20, labels: { "herdr.task": "fixture#1", "herdr.role": "reviewer" } };
+  terms = [owner, helper]; shown = terms.map(k => ({ ...k, focused: k.address === "t1" }));
+  put([task(1, "running", { started: wall - 500000, progress: { text: "Checking work", done: 20 } })]); await once(p);
+  expect(p.place(p.lists[0], p.lists[0].tasks[0]).section).toBe("working");
+  expect(words(render(p))).toContain("Checking work");
+  put([task(1, "running", { started: wall - 500000, progress: { text: "New progress", done: 60 } })]); await once(p);
+  expect(words(render(p))).toContain("New progress");
+  // Host's independent live invalidation is not a Task list refresh.
+  terms[1] = { ...helper, foreground: { name: "bash", argv: ["bash", "-i"] } };
+  c.notify(); await c.run(c.t + 20);
+  expect(p.place(p.lists[0], p.lists[0].tasks[0]).section).toBe("needs");
+  shared.set("inbox.tasks", [{ kind: "check", ref: "OTHER-1", title: "New inbox item", folder: "/elsewhere" }]);
+  c.notify(); await c.run(c.t + 20); expect(words(render(p))).toContain("New inbox item");
+  put([task(1, "ready", { ready_at: wall + c.t })]); await once(p);
+  expect(p.place(p.lists[0], p.lists[0].tasks[0]).section).toBe("ready");
+  expect(words(render(p))).toContain("Review");
+});
+
+test.skipIf(baseline)("retained Review, row-menu lease, stale pin timer and actual dispatch validation (inert commands)", async () => {
+  const p = panel();
+  put([task(1, "ready"), task(2, "scheduled", { scheduled_for: wall + 3600000 })]); await once(p);
+  render(p); const review = handler(byId("accept-:/synthetic:FIX-1"), "on_click")!;
+  const right = handler(byId("task-:/synthetic#2"), "on_mouse_down")!;
+  right({}, c.cx); props = { ...overlays.at(-1).props, overlay: "row" };
+  const menu = new TasksMenu(); menu.init(props, c.cx);
+  expect(shared.get("tasks.rowAuthority")).not.toBeNull();
+  // A retained host description still has its old click callback. Failing a
+  // read then equal recovery invalidates that exact action permanently.
+  failures.set("", "partial"); await once(p);
+  menu.render(c.cx); expect(handler(byId("tm-start-now:0"), "on_click")).toBeUndefined();
+  review({}, c.cx); menu.choose(4); await c.run(c.t + 100);
+  expect(overlays.filter(o => o.mod === "accept-card")).toEqual([]); expect(commands).toEqual([]);
+  failures.clear(); await once(p); review({}, c.cx);
+  await c.run(c.t + 100); expect(overlays.filter(o => o.mod === "accept-card")).toEqual([]);
+  // Old right click may show Pin only, never scheduling.
+  right({}, c.cx); expect(overlays.at(-1).props.status).toBeNull();
+  // New menu, no new list read yet; actual underlying task changed before click.
+  render(p); click("task-:/synthetic#2", "on_mouse_down"); props = { ...overlays.at(-1).props, overlay: "next" };
+  const menu2 = new TasksMenu(); menu2.init(props, c.cx);
+  put([task(1, "ready"), task(2, "running")]);
+  menu2.choose(0); await c.run(c.t + 100); expect(commands).toEqual([]);
+  // Valid current schedule, one synthetic dispatch; duplicate retained
+  // callback can't repeat it.
+  put([task(1, "ready"), task(2, "scheduled", { scheduled_for: wall + 3600000 })]);
+  await once(p); render(p); click("task-:/synthetic#2", "on_mouse_down");
+  props = { ...overlays.at(-1).props, overlay: "current" };
+  const fresh = new TasksMenu(); fresh.init(props, c.cx); fresh.choose(0); fresh.choose(0);
+  await c.run(c.t + 100); expect(commands).toHaveLength(1);
+  expect(commands[0].args).toEqual(["edit", "FIX-2", "--in", "1h", "--json", "--folder", "/synthetic"]);
+  // A current verified Review only opens the evidence dialog, never Accept.
+  render(p); click("accept-:/synthetic:FIX-1"); await c.run(c.t + 100);
+  expect(overlays.filter(o => o.mod === "accept-card")).toHaveLength(1);
+  expect(commands).toHaveLength(1);
+  // A deferred prune enqueued when current is not authority after failure.
+  shared.set("tasks.pinned", [":/synthetic#99"]);
+  let prune: any;
+  p.prunePins(p.lists.flatMap((l: any) => l.tasks.map((x: any) => p.place(l, x))), { timer: { after: (_ms: number, f: Function) => { prune = f; } } });
+  failures.set("", "nonzero"); await once(p); prune();
+  expect(shared.get("tasks.pinned")).toEqual([":/synthetic#99"]);
+  const before = reads.length; p.close(); p.refresh(c.cx); await c.run(c.t + 100); expect(reads).toHaveLength(before);
+});
+
+test.skipIf(baseline)("usage refresh does not revoke unchanged task authority; unverified Feature and loading owner cannot act", async () => {
+  const p = panel();
+  put([task(1, "ready"), task(2, "ready", { feature: "old-feature-without-binding" })]);
+  await once(p);
+  const token = p.authority(p.lists[0]);
+  render(p);
+  expect(handler(byId("accept-:/synthetic:FIX-1"), "on_click")).toBeDefined();
+  expect(handler(byId("accept-:/synthetic:FIX-2"), "on_click")).toBeUndefined();
+  files.get("")!.push([".task-usage.json", { "fixture#1": { at: wall + c.t } }]);
+  await once(p); expect(p.permits(token)).toBe(true);
+  ms.push({ name: "peer", layout: "loading" }); links.set("peer", "core-a");
+  put([task(1, "ready")], "peer");
+  expect(p.refreshStatuses(null).find((s: any) => s.key === "peer").phase).toBe("pending");
+  p.loadRemote(c.cx); await c.run(c.t + 100);
+  const peer = p.lists.find((l: any) => l.machine === "peer");
+  expect(peer).toBeDefined(); expect(p.sources.get("peer").lane.phase).toBe("ready");
+  expect(p.authority(peer)).toBeNull();
+  ms[1].layout = "ready"; expect(p.authority(peer)).not.toBeNull();
+});
+
+test.skipIf(baseline)("menu expiry and disposal during verification are fail-closed", async () => {
+  const p = panel(); put([task(1, "scheduled", { scheduled_for: wall + 3600000 })]); await once(p);
+  render(p); click("task-:/synthetic#1", "on_mouse_down");
+  props = { ...overlays.at(-1).props, overlay: "expiry" };
+  const menu = new TasksMenu(); menu.init(props, c.cx);
+  // No timer to keep the lease alive or redraw an age label.
+  c.t += 120001; menu.choose(0); await c.run(c.t + 100); expect(commands).toEqual([]);
+  render(p); click("task-:/synthetic#1", "on_mouse_down"); props = { ...overlays.at(-1).props, overlay: "closing" };
+  const next = new TasksMenu(); next.init(props, c.cx); next.choose(0); await c.flush();
+  await next.close(); await c.run(c.t + 100); expect(commands).toEqual([]);
+});

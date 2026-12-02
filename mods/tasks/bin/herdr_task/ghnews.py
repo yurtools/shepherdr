@@ -5,6 +5,8 @@ import datetime
 import json
 import re
 
+from . import admission
+
 from .base import now
 from .agents import status_word
 from .github import BAD, gh
@@ -176,12 +178,13 @@ def pr_news(s, t, v, report):
                                             **({"conflict": True} if news_conflict else {})})
 
 
+@admission.guard('github-pr-news', 'news', skip=True)
 def pr_deliver(s, t, report):
     """Passes a Ready task's waiting GitHub news to its agent once, when it rests. News of an
     earlier ready, or older than NOTICE_KEEP_MS, is dropped."""
     pr = t.get("pr") or {}
     n = pr.get("news")
-    if not n:
+    if not n or (n.get("at") or 0) < (admission.cutoff("news") or 0):
         return
     if t["state"] != "ready" or n.get("since") != t.get("ready_at") or now() - (n.get("at") or 0) > NOTICE_KEEP_MS:
         pr.pop("news")
@@ -273,6 +276,7 @@ def main_check(s, base, w, report):
         return
 
 
+@admission.guard('github-main-news', 'news', skip=True)
 def main_pass(s, report):
     """Every watched base branch of this folder: checked every MAIN_EVERY while its watch lasts (or
     while it is red), and its news delivered to the space's Assistant."""
@@ -287,7 +291,7 @@ def main_pass(s, report):
             s.dirty = True
             main_check(s, base, w, report)
         n = w.get("notice")
-        if n and not n.get("sent") and not n.get("dropped"):
+        if n and not n.get("sent") and not n.get("dropped") and (n.get("at") or 0) >= (admission.cutoff("news") or 0):
             to = coordinator_in(n.get("space"))
             if to and news_send(to, n["text"]):
                 n["sent"] = now()

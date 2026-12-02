@@ -114,7 +114,7 @@ export function permissionAdvice(req, metadata, id) {
       processing:'Preparing an Advice worker…',
       pending:'Advice worker is preparing an explanation. The permission is still waiting.',
       unavailable:'Could not start an Advice worker. Check your Worker settings or decide here.',
-      busy:'Both Advice worker slots are in use. No new worker was started. Try again shortly.',
+      busy:v.reason==='reboot-preparation'?'Advice is deferred during reboot preparation. The permission is still waiting.':'Both Advice worker slots are in use. No new worker was started. Try again shortly.',
       failed:'Advice worker did not return a usable explanation. Try again or decide here.',
       expired:'Advice timed out. Try again or decide here.',
       cancelled:'Advice cancelled. No decision was sent.',

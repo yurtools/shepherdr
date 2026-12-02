@@ -15,6 +15,8 @@ import subprocess
 import sys
 import time
 
+from . import admission
+
 from .base import ASK_HOME, ENTRY, Fail, git, hc_json, now, run, WORKTREES
 from .settings import agent_key, agent_index, ASSISTANT_TEMPLATES, trust_roots, bare, BRANCH_PATTERN, branch_pattern_problem, keep_review, notes, notes_part, review_limits, settings_block, settings_for, bind_account, validate_account, codex_launch, codex_home
 from .templates import instructions
@@ -845,6 +847,7 @@ def agent_process_command(cmd, folder, name, labels, rel, key=None, transient=Fa
             *labels, *rel, "--", *low_priority(clean_env([*env, *in_shell(cmd)]), name)]
 
 
+@admission.guard('worker-launch')
 def launch(s, task, argv, space, message=None, parent=None, resume=None, role=None):
     """Starts one agent for the task with no tab or pane of its own (a space can hold thousands
     of tasks): an hc child of `parent`, which parent_for() makes the space's coordinator, reached
@@ -890,13 +893,16 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     # HERDR_BROWSER_TASK: which task's browser herdr-browser drives (HERD-57), for it and its children.
     if task.get("feature"):
         FT.parent(task, space, parent, hc=hc_json)
+    admission.dispatching()
     r = run(agent_process_command(cmd, folder, name, labels, rel, key))
     try:
         out = json.loads(r.stdout)
     except ValueError:
         out = {}
     if r.returncode != 0 or not out.get("address"):
+        admission.uncertain()
         raise Fail((r.stderr or r.stdout).strip() or "hc run failed")
+    admission.received(out["address"])
     a = {"address": out["address"], "agent": agent_key(argv), "argv": argv, "at": now()}
     if parent:
         a["parent"] = parent

@@ -24,6 +24,13 @@ mock.module('herdr',()=>fakeHerdr({
  knownAgents:async (opts:any)=>{const m=opts?.on??null;calls.push(['catalog',m]);await hold.get(m);if(failures.has(m))throw new Error('disconnected');return catalogs.get(m)??[];},
  exec:async (bin:string,args:string[],opts:any)=>{
   const m=opts?.on??null;
+  if(bin==='sh'&&args[2]==='managed-admission'){
+   const req=JSON.parse(args[3]),owner=m?'core-'+m:'fixture-local';
+   calls.push(['admission',m,req.op]);
+   if(req.op==='claim')return okay({version:1,owner,epoch:0,token:'fixture'});
+   if(req.op==='dispatch'){runs.push(req.argv);return okay({version:1,owner,epoch:0,result:okay({address:'t1',first_message:{sent:firstSent}})});}
+   return okay({version:1,owner,epoch:0});
+  }
   if(bin==='sh'&&args[1].includes('agent-profiles.json')){calls.push(['profiles',m]);return okay({profiles:profiles.get(m)??[]});}
   if(bin==='sh'&&args[2]==='defaults'){
    calls.push(['defaults',m,args[3],args[4]]);
@@ -114,7 +121,7 @@ test('missing account is visible, cancellation makes no write, explicit primary 
  expect(cfg.everywhere.coordinator).toEqual(primary);
  expect(await C.openCoordinator(manager,true)).toBe('remote-a/tab');
  expect(runs).toHaveLength(1);
- expect(runs[0].slice(runs[0].indexOf('--on'),runs[0].indexOf('--on')+4)).toEqual(['--on','remote-a','--cwd','/manager']);
+ expect(runs[0]).not.toContain('--on');expect(calls).toContainEqual(['admission','remote-a','dispatch']);expect(runs[0].slice(runs[0].indexOf('--cwd'),runs[0].indexOf('--cwd')+2)).toEqual(['--cwd','/manager']);
  expect(runs[0]).toContain('herdr.coordinator.space=space');
  expect(written).toHaveLength(1);expect(written[0][0]).toBe('remote-a');
  expect(written[0][1]).toContain('codex --no-daemon -m remote-override');
@@ -252,5 +259,5 @@ test('local initial instructions keep their existing deferred delivery receipt',
   firstSent=false;const spec={...request(null,local as any),task:'Synthetic local task'};
   expect(await R.startRole(spec)).toBe('t1');
   expect(R.roleStart(spec)?.task).toBe(spec.task);
-  expect(state.get('workspace.role.first')?.t1).toContain(spec.task);
+  expect(state.get('workspace.role.first')?.t1.text).toContain(spec.task);
 });

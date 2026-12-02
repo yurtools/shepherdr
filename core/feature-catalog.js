@@ -39,7 +39,7 @@ export function featureScope(target) {
 export function featureRequestArgs(scope, payload) {
   const { machine, owner, space } = featureScope(scope);
   if (['version', 'owner', 'machine', 'space'].some(k => k in payload)) throw invalid('Operation fields cannot override their owner or space.');
-  const wire = { ...payload, version: FEATURE_CATALOG_VERSION, owner, space };
+  const wire = { ...payload, ...(['create','create-native','fresh-start'].includes(payload.op)?{admission:1}:{}), version: FEATURE_CATALOG_VERSION, owner, space };
   if ('id' in wire) wire.id = unwrap(wire.id, machine, 'Feature');
   for (const field of ['tab', 'pane', 'terminal']) {
     if (wire[field] != null) wire[field] = unwrap(wire[field], machine, field);

@@ -14,6 +14,8 @@ import threading
 import time
 from pathlib import Path
 
+from . import admission
+
 from . import approvals as A, advice_worker as W
 
 SLOTS = 2
@@ -185,13 +187,20 @@ def request(path, expected_hash, terminal=None):
         ticket = {'source': 'worker', 'attempt': secrets.token_hex(16),
                   'key': A.request_key(req), 'identity': identity, 'context': ctx,
                   'expires': time.time()+EXPIRY, 'status': 'processing'}
-        if len(jobs()) >= SLOTS:
+        try:
+            gate = admission.status()
+            deferred = bool(gate["hold"]) or gate["lanes"]["advice"] is None
+        except admission.Refused:
+            deferred = True
+        if deferred:
+            ticket.update(status="busy", reason="reboot-preparation")
+        elif len(jobs()) >= SLOTS:
             ticket.update(status='busy', reason='capacity')
         else:
             # Publish a durable job first. If interrupted before the ticket
             # exists, the scheduler will discard this unlaunched job.
             A.write(job_path(ticket['attempt']), {'id': path.stem, 'attempt': ticket['attempt'],
-                      'phase': 'queued', 'expires': ticket['expires']})
+                      'phase': 'queued', 'created': int(time.time()*1000), 'expires': ticket['expires']})
         A.write(file, ticket)
         return public(path, req, ticket)
 
@@ -242,6 +251,8 @@ def advance(file, job):
     with state_lock():
         active = bound(job)
         if active and job['phase'] == 'queued' and time.time() < job['expires']:
+            if admission.cutoff('advice') and job.get('created', 0) < admission.cutoff('advice'):
+                return  # Old request stays deferred; never launch it after rearm.
             job['phase'] = 'launching'
             A.write(file, job)
             starting = True
@@ -304,6 +315,7 @@ def advance(file, job):
     cleanup(file, job)
 
 
+@admission.guard('advice-pass', 'advice', skip=True)
 def worker_pass():
     files = jobs()
     if not files:

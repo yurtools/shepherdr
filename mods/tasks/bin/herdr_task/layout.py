@@ -140,6 +140,10 @@ class Where:
         """Where `kind` is now: the new path once migrated, else the old one."""
         return self.new(kind) if self.migrated else self.old(kind)
 
+    def reboot_admission(self):
+        """New owner journal, always at a stable state path (no legacy move)."""
+        return os.path.join(self.roots["state"], "reboot-admission")
+
     def worktrees(self, setting=None):
         """Where new task worktrees go: the setting's folder (Settings > Tasks > Worktree folder), else
         the data folder's worktrees/ once migrated, else the old ~/.herdr/worktrees."""

@@ -10,7 +10,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mods/tasks/bin'))
-from herdr_task import revive
+from herdr_task import revive, admission
 from herdr_task.base import Fail
 
 SID = '01234567-89ab-cdef-0123-456789abcdef'
@@ -21,6 +21,8 @@ class RemoteRecovery(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
+        patch=mock.patch.object(admission,"directory",lambda:self.root/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.cwd = str(self.root / 'project')
         Path(self.cwd).mkdir()
         self.home = self.root / 'account'

@@ -11,6 +11,8 @@ import sys
 import threading
 import time
 
+from . import admission
+
 from .base import ENTRY, Fail, guard, hc_json, layout, now, STORE, WHERE
 from .when import parse_at
 from .settings import bare, set_task, settings_for, SET_KEYS, worker_argv, worktrees_on
@@ -206,7 +208,7 @@ def find_auto(s, ref):
 
 def auto_view(s, a):
     v = {k: a.get(k) for k in ("id", "title", "prompt", "mode", "agent", "set", "on", "match", "space", "paused",
-                                "next_run", "last_run", "last_task", "last_error", "runs", "created")}
+                                "next_run", "last_run", "last_task", "last_error", "runs", "created", "reboot_missed")}
     # machine: None here; herdr-task --on <machine> names it (cli.remote), so a list across machines says whose it is
     v.update(ref=auto_ref(s, a), **{"from": from_text(a["from"]) if a.get("from") else None}, folder=s.loc["folder"], machine=None, prefix=s.prefix, every=(a.get("every") or {}).get("text"),
              trigger=trigger_words(a), enabled=settings_for(s, a.get("space"))["automations"].get("enabled", True))
@@ -283,6 +285,13 @@ def set_auto_fields(s, a, args, adding=False):
 
 
 def cmd_auto(args):
+    if args.auto == "run-now":
+        with admission.admitted("automation-run-now"):
+            return auto_command(args)
+    return auto_command(args)
+
+
+def auto_command(args):
     sub = args.auto
     if sub == "list":
         return auto_list(args)
@@ -365,6 +374,7 @@ def event_brief(ev, f, src=None):
     return f"Set off by: task {f['ref']} ({' '.join(str(f['title']).split())}) {words}, in {where}."
 
 
+@admission.guard('automation-fire')
 def fire(s, a, why, brief=None):
     """Adds the automation's task again and starts it (or queues it, as start would). Returns the
     task. A start that fails is the automation's last error, and the task needs the person.
@@ -585,12 +595,17 @@ def from_events(s, a, feeds):
     return out
 
 
+@admission.guard('automation-pass', 'scheduler', skip=True)
 def automations_pass(s, seen, report, feeds=None):
     """Fires this folder's automations that are due: their time came (once), or an event they hear
     (once per event). feeds: the --from folders' tasks now (feeds_for)."""
     autos = [a for a in s.data.get("automations") or [] if not a.get("paused")]
     if not autos:
         return
+    cutoff = admission.cutoff("scheduler")
+    baseline = bool(cutoff and seen.get("_rebootRearm") != cutoff)
+    if baseline:
+        seen["_rebootRearm"] = cutoff
     enabled = settings_for(s)["automations"].get("enabled", True)
     happened = events_in(s, seen) if any(a.get("on") and not a.get("from") for a in autos) else []
     for a in autos:
@@ -611,6 +626,13 @@ def automations_pass(s, seen, report, feeds=None):
                 # Its own tasks never set it off again (no endless chains).
                 if ev in (a.get("on") or []) and t.get("automation") != a["id"] and matches(a, t):
                     whys.append((f"{ev}: {s.ref(t)}", event_brief(ev, {"ref": s.ref(t), "title": t["title"]})))
+        if baseline:
+            if whys:
+                missed = {"at": now(), "count": len(whys), "rearmedAt": cutoff}
+                a["reboot_missed"] = (a.get("reboot_missed", []) + [missed])[-10:]
+                s.dirty = True
+                report.setdefault("automationMissed", []).append({"automation": auto_ref(s, a), **missed})
+            continue
         if not on:
             continue
         for why, brief in whys:
@@ -649,6 +671,11 @@ def one_pass(report):
         schedule_worker_pass()
     except Exception:
         print("Advice worker pass could not finish; will reconcile next round.", flush=True)
+    return admitted_pass(report)
+
+
+@admission.guard("scheduler-pass", "scheduler", skip=True)
+def admitted_pass(report):
     lock = open(os.path.join(STORE, ".tick.lock"), "a")
     if not take_lock(lock, LOCK_WAIT_S):
         lock.close()

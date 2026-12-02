@@ -185,7 +185,7 @@ function runningAssistant(space, ps = panes()) {
 // its Assistant on the space's machine. show: go to it; else restore the view. settings ({ agent, model, effort, fast, perm }, from the New space
 // dialog): what it starts with. A machine that's offline gets it once it's back (watchNewSpaces).
 // Returns the Assistant tab's id on success, null if it could not be opened yet.
-export async function openCoordinator(space, show = true, settings = null) {
+export async function openCoordinator(space, show = true, settings = null, automatic = null, pending = false) {
   const present = coordinatorTab(space);
   if (present) {
     if (show) {
@@ -211,7 +211,7 @@ export async function openCoordinator(space, show = true, settings = null) {
     const running = runningAssistant(space);
     if(space.machine&&running?.labels?.["herdr.chat.slot"]){slot=running.labels["herdr.chat.slot"];setShared("coordinator.opening",{...(shared("coordinator.opening")??{}),[space.id]:slot});}
     if(space.machine&&running){const before=await remoteTerminal(hc,running.address);if(!foregroundKind(before.t)){if(!show)throw new Error("Reopen the remote Assistant deliberately to resume its saved conversation.");await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},running.address,before.stamp);}}
-    const terminal = running?.address ?? await startRole({ role: 'coordinator', template: 'assistant', space, folder, slot, settings });
+    const terminal = running?.address ?? await startRole({ role: 'coordinator', template: 'assistant', space, folder, slot, settings, ...(automatic!==null?{automatic:true,born:automatic,pending}:{}) });
     return await withRoleView(async () => {
       const was = focused();
       try {
@@ -431,6 +431,7 @@ const wasReady = new Set();
 // Called from the tab bar's render: every new space gets a coordinator tab, on this computer and on
 // other machines (one with a Shepherdr window of its own sees to its own). Spaces there when this
 // first ran, made while it was off, or made on a machine while it was away, are left alone.
+const pendingAttempts=new Map();
 export function watchNewSpaces(spaces) {
   if (machines().find((m) => m.name == null)?.layout !== "ready") return;
   // A menu that closes at once (the + menu, a space's Start Assistant) asks the tab bar to open a
@@ -450,7 +451,15 @@ export function watchNewSpaces(spaces) {
       const space = spaces.find((s) => s.id === id);
       if (Date.now() - (w.at ?? 0) > 7 * 86400000) continue;
       if (!space ? !machineReady(machineOfSpace(id)) : !machineReady(space.machine)) { left[id] = w; continue; }
-      if (space && !coordinatorTab(space)) openCoordinator(space, false, w.settings ?? null);
+      if (space && !coordinatorTab(space)) {
+        left[id]=w;
+        if(!pendingAttempts.has(id)||Date.now()-pendingAttempts.get(id)>15000){
+          pendingAttempts.set(id,Date.now());
+          openCoordinator(space,false,w.settings??null,w.at??0,true).then(tab=>{
+            if(tab){const current={...(shared("coordinator.pending")??{})};if(current[id]?.at===w.at){delete current[id];setShared("coordinator.pending",current);}}
+          });
+        }
+      }
     }
     if (Object.keys(left).length !== Object.keys(pending).length) setShared("coordinator.pending", left);
   }
@@ -488,7 +497,7 @@ export function watchNewSpaces(spaces) {
   // A new space's first tab appears with it: once it has one, the coordinator goes in front. The
   // person lands in it when the new space is the one they're looking at; a space made elsewhere
   // (an agent's) leaves the view where it was.
-  for (const s of fresh) if (s.tabs.length && !coordinatorTab(s)) openCoordinator(s, s.active);
+  for (const s of fresh) if (s.tabs.length && !coordinatorTab(s)) openCoordinator(s, s.active, null, Date.now());
 }
 
 // Other machines' new spaces, as watchNewSpaces does this computer's: shared

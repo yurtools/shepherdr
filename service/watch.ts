@@ -13,6 +13,8 @@ import { HOME } from "./paths.ts";
 import * as SC from "../core/screens.js";
 import * as CV from "../core/chat-view.js";
 import * as AG from "../core/agents.js";
+import { withOwnerAdmission } from "../core/managed-admission.js";
+import { exec } from "./model.ts";
 import { layoutScript } from "./layout-scripts.ts";
 
 const { ScreenWatch, starting, cliOf, readScreen, screenText, pressKeys, SCREEN } = SC as any;
@@ -110,7 +112,9 @@ export class AgentWatch {
       const msg = lostMessage({ ref, template });
       if (t.state === "live") {
         // hc send pastes the line into the shell and presses Enter
-        const r = await this.hub.send(addr, [...fresh, msg].map(shellWord).join(" "));
+        const send=()=>this.hub.send(addr,[...fresh,msg].map(shellWord).join(" "));
+        const managed=t.labels?.["herdr.task"]||t.labels?.["herdr.role"]==="coordinator"||["assistant","coordinator"].includes(t.template);
+        const r=managed?await withOwnerAdmission({hc:this.hc,invoke:(argv,on)=>exec(this.hub,argv,on,35)},{kind:"lost-session",lane:"recovery",born:t.created_ms??0},permit=>permit.effect(send)):await send();
         if (r.code !== 0) throw new Error((r.stderr ?? "").trim() || "It didn't go through.");
       } else {
         // herdr-task would resume the same gone session again: its task starts it anew
@@ -119,7 +123,7 @@ export class AgentWatch {
         const script = layoutScript("restart.sh");
         if (!pane || !script) throw new Error("its chat isn't open in the Herdr window.");
         const p = Bun.spawn(["bash", script, addr, JSON.stringify([...fresh, msg])], { stdout: "pipe", stderr: "pipe", stdin: "ignore",
-          env: { ...process.env, HERDR_RESTART_CHAT: pane, HERDR_RESTART_RESUME: "1" } });
+          env: { ...process.env, HERDR_RESTART_CHAT: pane, HERDR_RESTART_RESUME: "1", HERDR_RESTART_AUTO:"1" } });
         const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
         if ((await p.exited) !== 0 || !out.trim()) throw new Error(err.trim() || "The agent didn't restart.");
       }

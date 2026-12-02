@@ -12,6 +12,8 @@
 export const LAYOUT = 2;
 export const LEGACY = ".herdr";
 export const ROLLBACK = ".layout-rollback";
+// A new state kind with no legacy path: never move an active owner lock.
+export const rebootAdmissionPath = (home, env = {}) => `${roots(home, env).state}/reboot-admission`;
 
 // kind: [old path under home, base, new path under base]
 export const KINDS = {

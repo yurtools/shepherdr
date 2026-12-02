@@ -10,11 +10,13 @@ import { appendInstructions, spaceInstructions } from './core/instructions.js';
 import { cleanCommand } from './core/clean-env.js';
 import { asPerson } from './core/person.js';
 import { remoteTerminal, remoteConnection, foregroundKind, REMOTE_UNREADY } from './core/remote-session.js';
+import { withOwnerAdmission } from './core/managed-admission.js';
 import { FIND } from './core/session-find.js';
 
 const TEMPLATE = 'dir="$HOME/.config/herdr-core/templates"; ';
 const FIRST = 'workspace.role.first';
 const personHc = asPerson({ hc, exec });
+export const nativeAdmission = (spec, work) => withOwnerAdmission({hc,invoke:(argv,on)=>exec(argv[0],argv.slice(1),{on,timeout:30000}),pause:()=>exec("sleep",["0.1"])},spec,work);
 const quote = a => /^[\w@%+=:,./-]+$/.test(a) ? a : `'${String(a).replace(/'/g, "'\\''")}'`;
 
 export function featureTask(record, task = '') {
@@ -117,12 +119,24 @@ export async function startRole(spec) {
     }
     if (roleStart(spec)?.token !== prior.token) return startRole(spec);
   }
+  const hadPreviousStart = Boolean(prior?.address || prior?.pending || prior?.hadPreviousStart);
+  const found=await findRole(spec,hadPreviousStart);
+  if(found){
+    if(found.stopped)return null;
+    return found.address;
+  }
+  return nativeAdmission({machine:spec.space?.machine,kind:"role-start",pending:!!spec.pending,...(spec.restore||spec.automatic?{lane:"native",born:spec.born??0}:spec.born!==undefined?{born:spec.born}:{})},async permit=>{
+  // The owner claim precedes the controller receipt. Recheck after the await.
+  if(roleStart(spec)?.token!==prior?.token){
+    const current=roleStart(spec);
+    if(current?.address){if(spec.space?.machine)return verifyRemoteRole(spec,current.address,current.core);const r=await hc(["get",current.address,"--json"]);let t;try{t=JSON.parse(r.stdout);}catch{}if(!r.code&&t?.state==="live")return current.address;}
+    throw new Error("The role request changed. Open it again deliberately.");
+  }
   // Reserve before the first await: the old lazy Chat and the tab owner share this claim.
   const token = `${Date.now()}-${Math.random()}`;
-  const hadPreviousStart = Boolean(prior?.address || prior?.pending || prior?.hadPreviousStart);
   setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, pending: true, at: Date.now() } });
   try {
-    const { address, started, stopped, firstSent, core } = await launchRole(spec, hadPreviousStart);
+    const { address, started, stopped, firstSent, core } = await launchRole(spec, hadPreviousStart, permit);
     if (stopped) {
       setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, skipped:true, hadPreviousStart:true, at:Date.now() } });
       return null;
@@ -133,8 +147,9 @@ export async function startRole(spec) {
     setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, pending: !!error.uncertain, ...(spec.featureRecord&&(hadPreviousStart||error.hadPreviousStart)?{hadPreviousStart:true}:{}), error: String(error.message ?? error), at: Date.now() } });
     throw error;
   }
+  });
 }
-async function launchRole(spec, hadPreviousStart) {
+async function findRole(spec, hadPreviousStart) {
   const { slot, space, folder, role, featureRecord: record } = spec;
   const machine = space?.machine ?? null;
   const existing = () => terminals().find(k => k.state === 'live' && k.labels?.['herdr.chat.slot'] === slot &&
@@ -205,12 +220,18 @@ async function launchRole(spec, hadPreviousStart) {
     }
     return running[0];
   };
-  const found = await findExisting();
-  if (found) return { address: found.address, started: false, stopped: found.stopped,core:found.core };
+  return findExisting();
+}
+
+async function launchRole(spec, hadPreviousStart, permit) {
+  const { slot,space,folder,role,featureRecord:record }=spec;
+  const machine=space?.machine??null;
+  const found=await findRole(spec,hadPreviousStart);
+  if(found)return {address:found.address,started:false,stopped:found.stopped,core:found.core};
   const tpl = record?.session ? { name: null, words: '', done: async () => {} } : await roleTemplate(spec);
   try {
     // A lazy Chat may have completed its start while settings were being resolved.
-    const started = await findExisting();
+    const started = await findRole(spec,hadPreviousStart);
     if (started) return { address: started.address, started: false, stopped: started.stopped,core:started.core };
     const task = spec.task ?? featureTask(record, record?.context && !record.session ? 'Start this feature from the supplied context. Plan its work and coordinate the implementation.' : '');
     const link=machine?await remoteConnection(hc,`${machine}/t0`):null;
@@ -226,26 +247,14 @@ async function launchRole(spec, hadPreviousStart) {
       const at = resume.findIndex(a => /(^|\/)codex$/.test(a));
       resume = [...agent.launchPrefix('codex', resume, record.home), ...resume.slice(at + 1)];
     }
-    const r = await hc(['run', '--bg', '--json', '--no-parent', '--keep', ...(machine ? ['--on', machine] : []),
+    const r = await permit.run(['run', '--bg', '--json', '--no-parent', '--keep',
       ...(folder ? ['--cwd', folder] : []), ...Object.entries(labels).flatMap(([k, v]) => ['--label', `${k}=${v}`]),
-      ...(resume ? ['--', ...resume] : [tpl.name, ...(task ? [task] : [])])]).catch(e => ({code:1,stdout:'',stderr:String(e.message??e)}));
+      ...(resume ? ['--', ...resume] : [tpl.name, ...(task ? [task] : [])])]).catch(e => {throw Object.assign(e,{uncertain:true});});
     let out = {}; try { out = JSON.parse(r.stdout || '{}'); } catch {}
-    let late = (!out.address || r.code) && (record ? null : existing());
-    if ((!out.address || r.code) && !late) {
-      // hc may have started the process despite timing out at folder trust. Ask the core;
-      // a delayed native terminal list must never authorize another launch.
-      const listed = await (machine?exec('hc',['ls','--json'],{on:machine}):hc(['ls','--json'])).catch(() => null);
-      let all; try { all = JSON.parse(listed?.stdout ?? '').terminals; } catch {}
-      if (!Array.isArray(all) || listed?.code) throw Object.assign(new Error(r.stderr || 'Cannot confirm whether the role started.'), {uncertain:true});
-      try {
-        late = record ? await findExisting() : all.find(k => k.state === 'live' && k.labels?.['herdr.chat.slot'] === slot && k.labels?.['herdr.role'] === role && !k.labels?.['herdr.feature']);
-      } catch(error) { throw Object.assign(error,{uncertain:true}); }
-    }
-    if (late?.address) out = { address: late.address, first_message: { sent: false } };
-    if (!out.address || (r.code && !late)) throw new Error(r.stderr || 'The role did not start.');
+    if (!out.address || r.code) throw Object.assign(new Error(r.stderr || 'The owner launch receipt is uncertain.'), {uncertain:true});
     const address = machine && !out.address.includes('/') ? `${machine}/${out.address}` : out.address;
     if(machine)try{await verifyRemoteRole(spec,address,link.id);}catch(e){throw Object.assign(e,{uncertain:true});}
-    if (!machine && !resume && out.first_message?.sent === false) setShared(FIRST, { ...(shared(FIRST) ?? {}), [address]: [tpl.words, task].filter(Boolean).join('\n\n') });
+    if (!machine && !resume && out.first_message?.sent === false) setShared(FIRST, { ...(shared(FIRST) ?? {}), [address]: {text:[tpl.words, task].filter(Boolean).join('\n\n'),at:Date.now(),epoch:permit.epoch} });
     return { address, started: true, firstSent:out.first_message?.sent,core:link?.id };
   } finally { await tpl.done(); }
 }
@@ -253,17 +262,23 @@ async function launchRole(spec, hadPreviousStart) {
 // The tab bar survives pane/view changes. Trust remains the CLI's decision; only deliver the
 // original instructions when it becomes idle, and never replay them after its first turn.
 export async function deliverRoleInstructions() {
-  for (const [address, text] of Object.entries(shared(FIRST) ?? {})) {
+  for (const [address, pending] of Object.entries(shared(FIRST) ?? {})) {
+    const text=typeof pending==='string'?pending:pending.text;
     if(address.includes('/'))continue; // legacy pending remote text needs an explicit retry
     const r = await hc(['get', address, '--json']);
     if (r.code) continue;
     let t; try { t = JSON.parse(r.stdout); } catch { continue; }
     if (t.state === 'live' && !(t.turn > 0)) {
       if ((t.status?.state ?? t.status) !== 'idle') continue;
-      const sent = await personHc(['send', address, text]).catch(() => null);
+      const sent = await nativeAdmission({kind:'role-first',lane:'first-send',born:pending.at??0,epoch:pending.epoch,pending:pending.epoch===undefined},async permit=>{
+        const current=await hc(['get',address,'--json']);
+        let latest;try{latest=JSON.parse(current.stdout);}catch{}
+        if(current.code||!latest||latest.state!=='live'||latest.turn>0||latest.created_ms!==t.created_ms||latest.pid!==t.pid||latest.foreground?.pid!==t.foreground?.pid||(latest.status?.state??latest.status)!=='idle')return null;
+        return permit.effect(()=>personHc(['send', address, text]));
+      }).catch(()=>null);
       if (sent?.code !== 0) continue;
     }
-    const left = { ...(shared(FIRST) ?? {}) }; if (left[address] === text) delete left[address]; setShared(FIRST, left);
+    const left = { ...(shared(FIRST) ?? {}) }; if (JSON.stringify(left[address]) === JSON.stringify(pending)) delete left[address]; setShared(FIRST, left);
   }
 }
 export function watchRoleInstructions(cx) {

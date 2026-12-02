@@ -2149,6 +2149,10 @@ class DoneWorktreesGo(unittest.TestCase):
         import herdr_task.tick as tick
         self.github, self.tick = github, tick
         self.root = tempfile.mkdtemp()
+        from herdr_task import admission
+        from pathlib import Path
+        patch=mock.patch.object(admission,"directory",lambda:Path(self.root)/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.addCleanup(shutil.rmtree, self.root, True)
         self.main, wt = os.path.join(self.root, "repo"), os.path.join(self.root, "wt")
         self.git(self.root, "init", "-q", "-b", "main", self.main)
@@ -2430,6 +2434,10 @@ class MergedOnlyWithOwnWork(unittest.TestCase):
         import herdr_task.tick as tick
         self.commands, self.tick = commands, tick
         self.root = tempfile.mkdtemp()
+        from herdr_task import admission
+        from pathlib import Path
+        patch=mock.patch.object(admission,"directory",lambda:Path(self.root)/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.addCleanup(shutil.rmtree, self.root, True)
         self.main, wt = os.path.join(self.root, "repo"), os.path.join(self.root, "wt")
         self.git(self.root, "init", "-q", "-b", "main", self.main)
@@ -3319,6 +3327,10 @@ class Scheduled(unittest.TestCase):
         self.commands, self.tick, self.store_mod, self.Fail = commands, tick, store, Fail
         self.argparse, self.io, self.redirect = argparse, io, contextlib.redirect_stdout
         self.tmp = tempfile.mkdtemp()
+        from herdr_task import admission
+        from pathlib import Path
+        patch = mock.patch.object(admission,"directory",lambda:Path(self.tmp)/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.folder = os.path.join(self.tmp, "app")
         os.makedirs(self.folder)
@@ -3780,6 +3792,10 @@ class Revive(unittest.TestCase):
         import herdr_task.revive as revive
         self.r, self.mock = revive, mock
         self.dir = tempfile.mkdtemp()
+        from herdr_task import admission
+        from pathlib import Path
+        patch=mock.patch.object(admission,"directory",lambda:Path(self.dir)/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.log = os.path.join(self.dir, "S1.jsonl")
         open(self.log, "w").close()
         self.terms = {}
@@ -5062,6 +5078,10 @@ class TaskFlow(unittest.TestCase):
         import herdr_task.commands as commands
         self.commands, self.mock = commands, mock
         self.root = tempfile.mkdtemp()
+        from herdr_task import admission
+        from pathlib import Path
+        patch=mock.patch.object(admission,"directory",lambda:Path(self.root)/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.addCleanup(shutil.rmtree, self.root, True)
         self.main, wt = os.path.join(self.root, "repo"), os.path.join(self.root, "wt")
         self.git(self.root, "init", "-q", "-b", "main", self.main)

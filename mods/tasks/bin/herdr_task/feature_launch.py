@@ -15,6 +15,8 @@ import subprocess
 import time
 from pathlib import Path
 
+from . import admission
+
 from . import features as F
 from . import approvals as A, base, revive, settings as S
 from .templates import FRONT
@@ -240,6 +242,7 @@ def launch_plan(root, row):
             "argv": effective, "body": body, "task": task, "mode": out["mode"]}
 
 
+@admission.guard('feature-create', wait=5)
 def create_native(root, owner, space, payload):
     fields = {k: payload[k] for k in ("id", "name", "context", "source", "autoName") if k in payload}
     fields["space"] = space
@@ -264,7 +267,8 @@ def create_native(root, owner, space, payload):
         F.validate_create(fields)
         row = {k: fields[k] for k in F.CREATE if k in fields}
         row.update(id=fields["id"], space=space, name=F.title(fields.get("name", "New feature")),
-                   creation=digest, created=int(time.time()*1000), status="active", started=False)
+                   creation=digest, created=int(time.time()*1000), status="active", started=False,
+                   admissionEpoch=admission.epoch())
         if "request" in fields:
             row["launchIntent"] = fields["request"]
         records[row["id"]] = row
@@ -402,13 +406,13 @@ def reconcile(root, owner, space, ident, request, run_result=None):
             try:
                 synced = sync_locked(root, records, owner, row, request)
                 if run_result is not None:
-                    F.atomic(root / "data/workspace-features.json", records)
+                    F.atomic(root / "data/workspace-features.json", records, durable=True)
                 return synced
             except F.CatalogError as error:
                 state = 'failed' if launch.get('initialSent') is False else 'stopped' if error.code == 'stopped' else 'retained-unknown'
                 if launch.get('state') != state or run_result is not None:
                     launch['state'] = state
-                    F.atomic(root / "data/workspace-features.json", records)
+                    F.atomic(root / "data/workspace-features.json", records, durable=True)
                 return row
         state, receipt = observe(owner, row, found)
         if launch.get("invalidReceipt") or (launch.get("reportedTerminal") and receipt and receipt["address"] != launch["reportedTerminal"]):
@@ -421,11 +425,35 @@ def reconcile(root, owner, space, ident, request, run_result=None):
         if state == "running" and launch.get("initialSent") is False:
             state = "failed"
         launch["state"] = state
-        F.atomic(root / "data/workspace-features.json", records)
+        F.atomic(root / "data/workspace-features.json", records, durable=True)
         return row
 
 
-def fresh_start(root, owner, space, ident, request):
+def fresh_start(root, owner, space, ident, request, expected_epoch=None):
+    # Reconciliation of an existing durable Feature claim is observation,
+    # not a new launch. It remains available while preparation drains.
+    if owner != F.owner_id():
+        refuse('owner-mismatch', 'The Feature belongs to another owner.')
+    row = F.lookup(F.rows(root), ident, space)
+    prior = row.get('launch')
+    if prior:
+        if prior.get('request') != request:
+            refuse('claim-mismatch', 'This Feature already has a different fresh-start claim. Observe it instead.')
+        row = reconcile(root, owner, space, ident, request)
+        if (row.get("launch", {}).get("receipt") and row["launch"].get("state") in ("running", "failed")
+                and row["launch"].get("attemptFinished") and type(row["launch"].get("initialSent")) is bool):
+            kind = "feature-launch:" + hashlib.sha256(("\0".join((owner, space, ident, request))).encode()).hexdigest()
+            admission.observed(kind)
+        return row
+    kind = 'feature-launch:' + hashlib.sha256(('\0'.join((owner, space, ident, request))).encode()).hexdigest()
+    if expected_epoch is not None:
+        with admission.expect(owner, expected_epoch), admission.admitted(kind):
+            return _fresh_start(root, owner, space, ident, request)
+    with admission.admitted(kind):
+        return _fresh_start(root, owner, space, ident, request)
+
+
+def _fresh_start(root, owner, space, ident, request):
     plan = None
     with F.writer(root, owner) as records:
         row = F.lookup(records, ident, space)
@@ -469,6 +497,7 @@ def fresh_start(root, owner, space, ident, request):
                 *[arg for key, value in labels_for(owner, row, request).items() for arg in ("--label", f"{key}={value}")],
                 template, plan["task"]]
         base.guard(args)
+        admission.dispatching()
         result = {}  # beyond this boundary, failure may still have started hc
         r = subprocess.run(args, capture_output=True, text=True, timeout=20)
         parsed = json.loads(r.stdout)
@@ -483,7 +512,12 @@ def fresh_start(root, owner, space, ident, request):
         if 'stream' in locals():
             with contextlib.suppress(OSError):
                 file.unlink()
-    return reconcile(root, owner, space, ident, request, result)
+    receipt = reconcile(root, owner, space, ident, request, result)
+    if result.get("notInvoked") or (receipt.get("launch", {}).get("receipt") and type(receipt["launch"].get("initialSent")) is bool):
+        admission.received(receipt.get("terminal"))
+    else:
+        admission.uncertain()
+    return receipt
 
 
 def view_candidates(row, owner, route=None):

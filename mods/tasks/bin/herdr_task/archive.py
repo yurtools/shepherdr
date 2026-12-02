@@ -3,6 +3,8 @@
 import os
 import re
 
+from . import admission
+
 from .base import hc_json, now
 from .settings import settings_for
 from .agents import status_word
@@ -46,6 +48,7 @@ class _Folder:
         self.loc = {"folder": folder}
 
 
+@admission.guard('archive-pass', 'scheduler', skip=True)
 def archive_pass(report, folder=None):
     """Archives Done tasks past their folder's Archive Done after, and brings back archived ones
     whose agent works again. A list is only opened (locked, written) when one of its tasks changes."""

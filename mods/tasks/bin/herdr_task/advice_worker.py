@@ -9,6 +9,8 @@ import re
 import subprocess
 from types import SimpleNamespace
 
+from . import admission
+
 from . import advice_evidence as E
 from . import launch, settings, agents, sessions
 from .base import guard, Fail
@@ -53,6 +55,7 @@ def hc(*args):
         return None
 
 
+@admission.guard('advice-launch', 'advice')
 def start(job, ctx, req):
     """Fresh worker, using the originating space's normal Worker settings.
     There is no task record, original task label, browser identity or approval
@@ -84,13 +87,16 @@ def start(job, ctx, req):
         guard(call)
     except (Fail, OSError, ValueError, TypeError, KeyError) as error:
         raise Unavailable('Advice worker is unavailable.') from error
+    admission.dispatching()
     r = subprocess.run(call, capture_output=True, text=True, timeout=HC_LIMIT)
     try:
         address = json.loads(r.stdout).get('address')
     except (ValueError, AttributeError):
         address = None
     if r.returncode or not isinstance(address, str) or not re.fullmatch(r'[\w.-]+', address):
+        admission.uncertain()
         raise Fail('Worker launch not confirmed.')
+    admission.received(address)
     return address
 
 

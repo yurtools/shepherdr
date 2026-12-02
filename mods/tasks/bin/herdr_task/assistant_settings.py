@@ -13,6 +13,8 @@ import os
 import sys
 from pathlib import Path
 
+from . import admission
+
 from .base import addon_off, hc_json, MAX_RUNNING, now, run, STORE
 from .settings import DEFAULTS, LOCAL_MACHINE, MUST_WORDS, SETTINGS, agent_key, bare, read_settings, resolve_layers
 from .launch import coordinators, is_coordinator
@@ -204,6 +206,7 @@ def cmd_session_note(args):
         sys.stdout.write(json.dumps(" " + text, ensure_ascii=False)[1:-1])
 
 
+@admission.guard('settings-news', 'news', skip=True)
 def settings_pass(report, quiet):
     """Tells each live Assistant here what changed in its settings since it was last told (its
     LABEL), in one message. One without the label (started before this) gets the whole block once
@@ -215,6 +218,8 @@ def settings_pass(report, quiet):
         mtime = os.path.getmtime(SETTINGS)
     except OSError:
         mtime = 0
+    if mtime*1000 < (admission.cutoff("news") or 0):
+        return  # no stale settings prompt after preparation
     try:
         with open(STATE) as f:
             st = json.load(f)

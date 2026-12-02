@@ -1,0 +1,54 @@
+import {expect,test} from 'bun:test';
+import {withOwnerAdmission} from './managed-admission.js';
+
+function fixture(){
+  const f={id:'owner-one',epoch:0,held:false,old:false,lose:false,calls:[],claims:0,runs:0};
+  const result=v=>({code:0,stdout:JSON.stringify(v),stderr:''});
+  f.io={
+    hc:async args=>{expect(args).toEqual(['machine','ls','--json']);return result({machines:[{name:'linked',id:f.id,state:'connected'}]});},
+    invoke:async(argv,on)=>{
+      expect(on).toBe('linked');
+      const r=JSON.parse(argv.at(-1));f.calls.push(r);
+      if(f.old)return {code:2,stdout:'',stderr:'unknown helper'};
+      expect(r.owner).toBe(f.id);
+      const common={version:1,owner:r.owner,epoch:f.epoch};
+      if(r.op==='status')return result({...common,hold:f.held?{operation:'prepare'}:null});
+      if(r.op==='claim'){
+        if(f.held||r.epoch!==f.epoch)return {code:1,stdout:JSON.stringify({...common,error:'This machine is preparing for reboot.'})};
+        f.claims++;return result({...common,token:'opaque-fixture'});
+      }
+      if(r.op==='dispatch'){
+        expect(r.token).toBe('opaque-fixture');expect(r.argv).not.toContain('--on');
+        f.runs++;if(f.lose)throw new Error('lost response');
+        return result({...common,result:result({address:'t9',first_message:{sent:true}})});
+      }
+      return result(common);
+    }
+  };
+  return f;
+}
+const spec={kind:'role-start',machine:'linked'};
+const argv=['run','--bg','--json','--no-parent','--label','herdr.role=coordinator','assistant'];
+
+test('held or incompatible linked owner refuses before any controller work or launch',async()=>{
+ for(const mode of ['held','old']){
+  const f=fixture();f[mode]=true;
+  await expect(withOwnerAdmission(f.io,spec,()=>{throw new Error('must not mutate');})).rejects.toThrow();
+  expect(f.claims).toBe(0);expect(f.runs).toBe(0);expect(f.calls.map(r=>r.op)).toEqual(['status']);
+ }
+});
+test('the owner receives one claim, dispatch and durable completion even when hold begins after admission',async()=>{
+ const f=fixture();
+ const r=await withOwnerAdmission(f.io,spec,async p=>{f.held=true;f.epoch++;return p.run(argv);});
+ expect(r.code).toBe(0);expect(f.runs).toBe(1);
+ expect(f.calls.map(r=>r.op)).toEqual(['status','claim','dispatch','finish']);
+ expect(f.calls[1].epoch).toBe(0);expect(f.calls.at(-1).outcome).toBe('settled');
+});
+test('route replacement and lost launch response do not dispatch or retry another owner',async()=>{
+ const f=fixture();
+ await expect(withOwnerAdmission(f.io,spec,async p=>{f.id='owner-two';return p.run(argv);})).rejects.toThrow('compatible');
+ expect(f.runs).toBe(0);
+ const g=fixture();g.lose=true;
+ await expect(withOwnerAdmission(g.io,spec,p=>p.run(argv))).rejects.toThrow('lost response');
+ expect(g.runs).toBe(1);expect(g.calls.at(-1).outcome).toBe('uncertain');
+});

@@ -101,6 +101,7 @@ function fixture() {
   t.labels['herdr.resume']=JSON.stringify({core:alpha.owner,owner:Object.fromEntries(Object.entries(bindingOf(t)).slice(0,8)),created:identity.created,pid:identity.pid,agent_pid:identity.foreground,kind:identity.kind,cwd:folder,session,log:path,argv});
  };
  const recover=async(on,args)=>{
+  if(on===alpha.machine&&args[1]==='reboot-admission')return ok({version:1,owner:alpha.owner,hold:null,claim:null,epoch:0});
   commands.push(['recover',on,args[0]]);
   if(on!==alpha.machine||args[1]!=='_remote-session')throw Error('Wrong owner helper');
   const req=JSON.parse(args[2]);
@@ -161,7 +162,7 @@ test('scoped list, create, exact reply, rename and status never use controller f
  expect((await f.io.catalog.list(beta)).features[0].name).toBe('Beta');
  await c.create(alpha,{id:'f1',request,name:'From plus',folder:'/controller/cwd',settings:{agent:'claude'}});
  const create=f.requests.at(-1).w;
- expect(create).toEqual({id:'f1',request,name:'From plus',op:'create-native',version:1,owner:alpha.owner,space:'sp1'});
+ expect(create).toEqual({id:'f1',request,name:'From plus',op:'create-native',admission:1,version:1,owner:alpha.owner,space:'sp1'});
  await c.createFromReply(alpha,{id:'f1',request},{address:f.t.address,kind:'codex',path,items,row:reply});
  expect(f.requests.at(-1).w.source).toEqual({session,message:'reply'});
  expect(f.requests.at(-1).w.context).not.toContain('Unrelated later reply');

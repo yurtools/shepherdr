@@ -20,6 +20,9 @@ RESULT = {'explanation': 'Normally lists changed files.',
 class IndependentAdvice(unittest.TestCase):
     def setUp(self):
         policy.ApprovalPolicy.setUp(self)
+        from herdr_task import admission
+        patch=mock.patch.object(admission,"directory",lambda:self.base/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.meta['status'] = {'state': 'blocked'}
         self.meta['labels'].update({'herdr.feature': 'fixture-feature', 'herdr.owner': 'assistant'})
         self.workers = {}
@@ -55,6 +58,26 @@ class IndependentAdvice(unittest.TestCase):
         self.assertEqual(self.state()['state'], 'ready')
         D.worker_pass()  # confirm the ended worker is gone
         return self.state()
+
+    def test_preparation_defers_advice_without_creating_a_worker_or_decision(self):
+        from herdr_task import admission
+        original=self.path.read_bytes()
+        admission.control("hold","advice-hold",revision=admission.status()["revision"])
+        self.assertEqual(self.request()["state"],"busy")
+        self.assertEqual(self.state()["reason"],"reboot-preparation")
+        D.worker_pass()
+        self.start.assert_not_called()
+        self.assertFalse(D.jobs())
+        self.assertFalse(self.ans.exists())
+        self.assertEqual(self.path.read_bytes(),original)
+        admission.control("release","advice-hold")
+        self.assertEqual(self.request()["state"],"busy")
+        admission.control("rearm","advice-hold",lane="advice")
+        self.assertEqual(self.request()["state"],"processing")
+        D.worker_pass()
+        self.start.assert_called_once()
+        self.assertFalse(self.ans.exists())
+        print("Advice held and released: no worker or decision; only deliberate rearm and new request permit a worker.")
 
     def test_blocked_requester_and_busy_or_missing_owner_use_no_owner_lookup(self):
         for _ in range(3):

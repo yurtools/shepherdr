@@ -11,15 +11,7 @@ function appArgs(args:string[]) {
  if(args[2]?.startsWith('{'))return JSON.parse(args[2]);
  return Object.fromEntries(Array.from({length:(args.length-2)/2},(_,i)=>[args[i*2+2].slice(2),args[i*2+3]]));
 }
-mock.module('gpui-kit',()=>fakeGpuiKit());mock.module('gpui-base',()=>fakeGpuiBase());
-mock.module('herdr',()=>fakeHerdr({
- appHome:()=>'/app',home:()=>'/person',shared:(k:string)=>state?.get(k),setShared:(k:string,v:any)=>state.set(k,v),
- spaces:()=>ss,panes:()=>ps,terminals:()=>ts,machines:()=>[{name:null,layout:'ready'},{name:'remote',layout:'ready'}],
- focused:()=>({...focus}),props:()=>props,layout:()=>tree,theme:()=>new Proxy({},{get:()=> '#444444'}),settings:()=>({zoom:1}),keys:()=>[],window:()=>({platform:'linux'}),
- knownAgents:async()=>[{key:'codex',name:'Codex',installed:true,run:['codex']}],
- readTextFile:async(path:string)=>path.endsWith('/task-fixture.json')?JSON.stringify({folder:'/project',prefix:'T',tasks:[{id:1,title:'One',space:'space',state:'running'},{id:2,title:'Two',space:'space',state:'running'}]}):path.endsWith('workspace-folders.json')?'{}':JSON.stringify(cfg),
- run:(name:string,data:any)=>{calls.push([name,data]);if(name==='space.select')focus.space=data.id;if(name==='pane.focus')focus.pane=data.pane;},
- hc:async(args:string[])=>{
+async function fakeHc(args:string[]){
   calls.push(['hc',args]);
   if(args[0]==='run'){
    const address=`t${++serial}`,labels=Object.fromEntries(args.flatMap((a,i)=>a==='--label'?[args[i+1].split(/=(.*)/s).slice(0,2)]:[]));
@@ -32,9 +24,26 @@ mock.module('herdr',()=>fakeHerdr({
   if(args[0]==='ls'){const [key,value]=args[args.indexOf('--label')+1]?.split('=')??[];return ok({terminals:[...core.values()].filter(t=>(args.includes('--all')||t.state==='live')&&(!args.includes('--label')||t.labels?.[key]===value))});}
   if(args[0]==='label'){const t=core.get(args[1]);if(t)for(const label of args.slice(2)){const at=label.indexOf('=');t.labels[label.slice(0,at)]=label.slice(at+1);}}
   return ok();
- },
+ }
+let admissionActive=false;
+mock.module('gpui-kit',()=>fakeGpuiKit());mock.module('gpui-base',()=>fakeGpuiBase());
+mock.module('herdr',()=>fakeHerdr({
+ appHome:()=>'/app',home:()=>'/person',shared:(k:string)=>state?.get(k),setShared:(k:string,v:any)=>state.set(k,v),
+ spaces:()=>ss,panes:()=>ps,terminals:()=>ts,machines:()=>[{name:null,layout:'ready'},{name:'remote',layout:'ready'}],
+ focused:()=>({...focus}),props:()=>props,layout:()=>tree,theme:()=>new Proxy({},{get:()=> '#444444'}),settings:()=>({zoom:1}),keys:()=>[],window:()=>({platform:'linux'}),
+ knownAgents:async()=>[{key:'codex',name:'Codex',installed:true,run:['codex']}],
+ readTextFile:async(path:string)=>path.endsWith('/task-fixture.json')?JSON.stringify({folder:'/project',prefix:'T',tasks:[{id:1,title:'One',space:'space',state:'running'},{id:2,title:'Two',space:'space',state:'running'}]}):path.endsWith('workspace-folders.json')?'{}':JSON.stringify(cfg),
+ run:(name:string,data:any)=>{calls.push([name,data]);if(name==='space.select')focus.space=data.id;if(name==='pane.focus')focus.pane=data.pane;},
+ hc:fakeHc,
  exec:async(bin:string,args:string[])=>{
   if(bin==='sleep'){await Bun.sleep(1);return ok();}
+  if(bin==='sh'&&args[2]==='managed-admission'){
+   const req=JSON.parse(args[3]),owner='fixture-owner';
+   if(req.op==='claim'){if(admissionActive)return {code:1,stdout:JSON.stringify({version:1,error:'Another managed operation is unresolved on this owner.'}),stderr:''};admissionActive=true;return ok({version:1,owner,epoch:0,token:'fixture'});}
+   if(req.op==='dispatch'){const result=await fakeHc(req.argv);return result.code?{code:1,stdout:JSON.stringify({version:1,error:'The owner launch receipt is uncertain.'}),stderr:''}:ok({version:1,owner,result});}
+   if(req.op==='finish'){if(req.outcome==='settled')admissionActive=false;return ok({version:1,owner,epoch:0});}
+   return ok({version:1,owner,epoch:0});
+  }
   if(bin==='test')return unavailableHomes.has(args[1])?{code:1,stdout:'',stderr:''}:ok();
   if(bin==='sh'){
    if(args[1].includes('agent-profiles.json'))return ok({profiles:[{id:'account-two',name:'Second',agent:'codex',home:'/account-two'}]});
@@ -80,7 +89,7 @@ const {openTaskThread}=await import('../../mods/chat/panel.js');
 const spec=()=>({slot:'slot',space:ss[0],folder:'/project',role:'coordinator',template:'assistant',settings:cfg.everywhere.coordinator});
 const launches=()=>calls.filter(c=>c[0]==='hc'&&c[1][0]==='run');
 beforeEach(()=>{
- serial=0;state=new Map();ps=[];ts=[];core=new Map();calls=[];files=[];props={};holdRun=null;runRelease=null;sent=true;failKeep=false;runTimeout=false;
+ admissionActive=false;serial=0;state=new Map();ps=[];ts=[];core=new Map();calls=[];files=[];props={};holdRun=null;runRelease=null;sent=true;failKeep=false;runTimeout=false;
  getResults=new Map();screen='';lookups=[];featureRows=[];unavailableHomes=new Set();
  ss=[{id:'space',folder:'/project',machine:null,active:true,tabs:[]}];focus={space:'original-space',pane:'original-pane'};
  tree={id:'tasks-thread-body',active:'tasks-thread-chat'};
@@ -510,9 +519,9 @@ test('simultaneous hidden openings in different spaces restore the original focu
  expect(launches()).toHaveLength(2);expect(focus).toEqual({space:'original-space',pane:'original-pane'});
 });
 
-test('a timed-out launch is adopted from core labels even before native snapshots know it',async()=>{
- runTimeout=true;expect(await R.startRole(spec())).toBe('t1');expect(await OtherR.startRole(spec())).toBe('t1');
- expect(launches()).toHaveLength(1);expect(state.get('workspace.role.first').t1).toContain('Global assistant');
+test('an uncertain owner launch retains its claim and never replays its first message',async()=>{
+ runTimeout=true;await expect(R.startRole(spec())).rejects.toThrow('uncertain');
+ expect(launches()).toHaveLength(1);expect(admissionActive).toBe(true);expect(state.get('workspace.role.first')).toBeUndefined();
 });
 
 test('lazy Chat can win the shared start while the native owner waits on the same slot',async()=>{

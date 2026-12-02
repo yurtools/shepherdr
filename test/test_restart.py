@@ -28,7 +28,7 @@ case $1 in
     printf '%s\n' "$@" >"$FAKE_DIR/exec-args"
     [ "$FAKE_STATE" = connected ] || exit 1
     echo t9 ;;
-  machine) printf '{"machines":[{"name":"vmb","state":"%s"}]}\n' "$FAKE_STATE" ;;
+  machine) printf '{"machines":[{"name":"vmb","id":"fixture-core","state":"%s"}]}\n' "$FAKE_STATE" ;;
   *) echo "the local core was used: $*" >&2; exit 9 ;;
 esac
 """
@@ -64,12 +64,12 @@ class RemoteRestart(unittest.TestCase):
         self.assertEqual(json.loads(tail[3]), ["claude", "--model", "sonnet"])
         self.assertEqual(read(os.path.join(d, "stdin")), read(SCRIPT))
         # nothing ran on this machine's core
-        self.assertTrue(all(c.startswith("exec ") for c in read(os.path.join(d, "calls")).splitlines()))
+        self.assertTrue(all(c.startswith(("exec ", "machine ls")) for c in read(os.path.join(d, "calls")).splitlines()))
 
     def test_no_env_without_a_chat(self):
         r, d = self.run_script("connected")
         self.assertEqual(r.returncode, 0, r.stderr)
-        self.assertNotIn("--env", read(os.path.join(d, "exec-args")).split("\n"))
+        self.assertIn("HERDR_RESTART_OWNER=fixture-core", read(os.path.join(d, "exec-args")).split("\n"))
 
     def test_offline_says_so(self):
         r, _ = self.run_script("disconnected")
@@ -88,6 +88,25 @@ case $1 in
 esac
 """
 
+FAKE_TASK = r"""#!/usr/bin/env bash
+if [ "$1" = reboot-admission ]; then
+  req=$2
+  op=$(jq -r '.op' <<<"$req")
+  case $op in
+    check-restart) echo '{"version":1,"authorized":true}' ;;
+    restart)
+      if [ "${FAKE_HELD:-}" = 1 ]; then echo '{"version":1,"error":"Preparation hold"}';exit 1;fi
+      export HERDR_RESTART_ADMISSION=fixture HERDR_RESTART_OWNER=fixture-core
+      out=$(bash "$FAKE_SCRIPT" "$(jq -r .old <<<"$req")" "$(jq -r .argv <<<"$req")") || exit 1
+      jq -nc --arg addr "$out" '{version:1,address:$addr}' ;;
+    *) exit 1 ;;
+  esac
+  exit
+fi
+printf '%s\n' "$*" > "$FAKE_DIR/instruction-args"
+printf '%s' "${FAKE_EXTRA:-}"
+"""
+
 
 class ChatLabel(unittest.TestCase):
     """The new agent's herdr.chat holds its pane as its own machine names it, never a window's "<machine>/<pane>"
@@ -101,9 +120,9 @@ class ChatLabel(unittest.TestCase):
             f.write(LOCAL_HC)
         os.chmod(hc, 0o755)
         helper=os.path.join(d,"bin","herdr-task")
-        with open(helper,"w") as f:f.write('#!/bin/sh\nprintf "%s\\n" "$*" > "$FAKE_DIR/instruction-args"\nprintf "%s" "${FAKE_EXTRA:-}"\n')
+        with open(helper,"w") as f:f.write(FAKE_TASK)
         os.chmod(helper,0o755)
-        e = {"PATH": f"{d}/bin:/usr/bin:/bin", "HOME": d, "HERDR_APP_HOME": d, "FAKE_DIR": d, "HERDR_RESTART_RESUME": "1", **env}
+        e = {"PATH": f"{d}/bin:/usr/bin:/bin", "HOME": d, "HERDR_APP_HOME": d, "FAKE_DIR": d, "FAKE_SCRIPT": SCRIPT, "HERDR_RESTART_RESUME": "1", **env}
         r = subprocess.run(["bash", SCRIPT, "t2", json.dumps(["claude", "--resume", "s1"])], env=e,
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -134,12 +153,18 @@ class NoTab(unittest.TestCase):
             f.write(LOCAL_HC.replace(LOCAL_HC.split("\n")[3], f"  get) echo '{rec}' ;;"))
         os.chmod(hc, 0o755)
         helper=os.path.join(d,"bin","herdr-task")
-        with open(helper,"w") as f:f.write('#!/bin/sh\nprintf "%s\\n" "$*" > "$FAKE_DIR/instruction-args"\nprintf "%s" "${FAKE_EXTRA:-}"\n')
+        with open(helper,"w") as f:f.write(FAKE_TASK)
         os.chmod(helper,0o755)
-        e = {"PATH": f"{d}/bin:/usr/bin:/bin", "HOME": d, "HERDR_APP_HOME": d, "FAKE_DIR": d, "HERDR_RESTART_RESUME": "1", **(env or {})}
+        e = {"PATH": f"{d}/bin:/usr/bin:/bin", "HOME": d, "HERDR_APP_HOME": d, "FAKE_DIR": d, "FAKE_SCRIPT": SCRIPT, "HERDR_RESTART_RESUME": "1", **(env or {})}
         r = subprocess.run(["bash", SCRIPT, "t2", json.dumps(list(argv))], env=e, capture_output=True, text=True, timeout=30)
         p = os.path.join(d, "run-args")
         return r, (read(p).split("\n") if os.path.exists(p) else None)
+
+    def test_held_managed_restart_refuses_before_launch_or_old_end(self):
+        r,args=self.restart({"herdr.role":"coordinator","herdr.space":"sp1"},{"FAKE_HELD":"1"})
+        self.assertNotEqual(r.returncode,0)
+        self.assertIn("Preparation hold",r.stderr)
+        self.assertIsNone(args)
 
     def test_a_space_alone_restarts_in_the_background(self):
         r, args = self.restart({"herdr.space": "sp1", "herdr.coordinator.space": "sp1", "herdr.role": "coordinator"})
@@ -174,7 +199,7 @@ class NoTab(unittest.TestCase):
             f.write(FAKE_HC.replace("    echo t9 ;;", '    [ -n "$FAKE_WHY" ] && { echo "$FAKE_WHY" >&2; exit 1; }\n    echo t9 ;;'))
         os.chmod(hc, 0o755)
         helper=os.path.join(d,"bin","herdr-task")
-        with open(helper,"w") as f:f.write('#!/bin/sh\nprintf "%s\\n" "$*" > "$FAKE_DIR/instruction-args"\nprintf "%s" "${FAKE_EXTRA:-}"\n')
+        with open(helper,"w") as f:f.write(FAKE_TASK)
         os.chmod(helper,0o755)
         e = {"PATH": f"{d}/bin:/usr/bin:/bin", "HOME": d, "FAKE_DIR": d, "FAKE_STATE": "connected",
              "FAKE_WHY": "t2 has no space, tab or chat to restart into."}
@@ -194,7 +219,7 @@ class Bash32(unittest.TestCase):
             f.write(LOCAL_HC)
         os.chmod(hc, 0o755)
         helper=os.path.join(d,"bin","herdr-task")
-        with open(helper,"w") as f:f.write('#!/bin/sh\nprintf "%s\\n" "$*" > "$FAKE_DIR/instruction-args"\nprintf "%s" "${FAKE_EXTRA:-}"\n')
+        with open(helper,"w") as f:f.write(FAKE_TASK)
         os.chmod(helper,0o755)
         templates=os.path.join(d,".config","herdr-core","templates");os.makedirs(templates,exist_ok=True)
         with open(os.path.join(templates,"assistant.md"),"w") as f:f.write("---\ncommand: claude\n---\nGlobal instructions\n")
@@ -202,7 +227,7 @@ class Bash32(unittest.TestCase):
         old = os.path.join(d, "bash32")
         with open(old, "w") as f:
             f.write("enable -n mapfile readarray\n")
-        e = {"PATH": f"{d}/bin:/usr/bin:/bin", "HOME": d, "HERDR_APP_HOME": d, "FAKE_DIR": d, "BASH_ENV": old, **env}
+        e = {"PATH": f"{d}/bin:/usr/bin:/bin", "HOME": d, "HERDR_APP_HOME": d, "FAKE_DIR": d, "FAKE_SCRIPT": SCRIPT, "BASH_ENV": old, **env}
         r = subprocess.run(["bash", SCRIPT, "t2", json.dumps(["claude", "--model", "a b"])], env=e,
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stderr)

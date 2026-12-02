@@ -104,6 +104,14 @@ export async function reopenRemote(io,addr,expected = null) {
   const before = await remoteTerminal(io.hc,addr);
   if (expected && !same(expected,before.stamp)) throw new Error(REMOTE_UNREADY);
   const request = { core:before.link.id, terminal:addr.split('/').pop(), stamp:before.stamp, captureOnly:!!expected&&!!expected.kind };
+  const labels=before.t.labels??{},managed=labels["herdr.task"]||labels["herdr.feature"]||labels["herdr.coordinator.space"]||["coordinator","feature","worker"].includes(labels["herdr.role"])||["assistant","coordinator"].includes(before.t.template);
+  if(managed&&!request.captureOnly){
+    const gate=await io.exec(before.link.machine,['herdr-task','reboot-admission',JSON.stringify({version:1,op:"status",owner:before.link.id})]);
+    let state;try{state=JSON.parse(gate.stdout);}catch{}
+    if(gate.code||state?.version!==1||state.owner!==before.link.id||!Number.isInteger(state.epoch)||state.hold||state.claim)throw new Error("Managed admission is held or unavailable on this owner.");
+    request.admissionEpoch=state.epoch;
+    if(!same(before.link,await remoteConnection(io.hc,addr)))throw new Error(REMOTE_UNREADY);
+  }
   const r = await io.exec(before.link.machine,['herdr-task','_remote-session',JSON.stringify(request)]);
   if (r?.code !== 0) {
     let message; try { message = JSON.parse(r.stdout).error; } catch {}

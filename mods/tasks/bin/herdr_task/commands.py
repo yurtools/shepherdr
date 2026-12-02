@@ -10,6 +10,8 @@ import subprocess
 import sys
 import time
 
+from . import admission
+
 from . import sandbox, feature_tasks as FT
 from .base import Fail, git, guard, now, run, STORE, stop_note, VERSION
 from .settings import (
@@ -100,6 +102,7 @@ def cmd_list(args):
             print("No archived tasks." if args.archived else "No tasks.")
 
 
+@admission.guard('task-add')
 def cmd_add(args):
     prompt = args.prompt or ""
     if args.prompt_file:
@@ -280,6 +283,7 @@ def cmd_show(args):
     say(args, v, "\n".join(text))
 
 
+@admission.guard('begin')
 def begin(s, t, argv, space, parent=None):
     """Starts the task's first agent. Returns its record."""
     parent = task_parent(t,space,parent) if t.get("feature") or FT.BINDING in t else parent_for(parent,space)
@@ -314,6 +318,7 @@ def just_started(t):
     return fresh[-1] if t.get("state") == "running" and fresh else None
 
 
+@admission.guard('task-start')
 def cmd_start(args):
     with open_store(args) as s:
         t = s.find(args.id)
@@ -788,24 +793,39 @@ def finalize(s, t):
                "pass and GitHub says it can merge; a failing check or a conflict comes back to you to fix.")
     policy = merge_policy(s, t)
     if policy in ("auto", "checks"):
-        t["auto_merge"] = policy
-        if t.get("pr"):
-            if policy == "auto":
-                err = merge_now(s, t)
-                return msg + (f" Merging it waits: {err}" if err else " Merged; done.")
-            return msg + " It merges by itself once its checks pass."
         try:
-            sent, started = tell(s, t, local_merge_msg(s, t), None)
-            t["merge_requested"] = now()
-            return msg + " Settings say merge it right away: the next message says how."
-        except Fail as e:
-            t["attention"] = f"Couldn't ask for the merge: {e}"
-    else:
-        t.pop("auto_merge", None)
+            with admission.admitted("ready-auto-merge", "scheduler"):
+                return finalize_auto(s, t, msg, policy)
+        except admission.Refused:
+            return msg + " Automatic merging is deferred during reboot preparation."
+    t.pop("auto_merge", None)
+    return msg + " The person accepts it in the Tasks panel, which merges it."
+
+
+def finalize_auto(s, t, msg, policy):
+    t["auto_merge"] = policy
+    if t.get("pr"):
+        if policy == "auto":
+            err = merge_now(s, t)
+            return msg + (f" Merging it waits: {err}" if err else " Merged; done.")
+        return msg + " It merges by itself once its checks pass."
+    try:
+        sent, started = tell(s, t, local_merge_msg(s, t), None)
+        t["merge_requested"] = now()
+        return msg + " Settings say merge it right away: the next message says how."
+    except Fail as e:
+        t["attention"] = f"Couldn't ask for the merge: {e}"
     return msg + " The person accepts it in the Tasks panel, which merges it."
 
 
 def cmd_review(args):
+    if not args.passed:
+        with admission.admitted('task-review'):
+            return review_command(args)
+    return review_command(args)
+
+
+def review_command(args):
     """A reviewer's verdict: --pass (on to merging) or --changes (back to the worker). Only for
     reviewers herdr-task started before task agents ran their own review: kept so they finish."""
     if bool(args.passed) == bool(args.changes or args.changes_file):
@@ -961,6 +981,7 @@ def last_agent(t):
     return t["agents"][-1] if t["agents"] else None
 
 
+@admission.guard('start_again')
 def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None, nudge=None):
     """Starts an agent for the task: the last agent's own session when it's the same kind of agent
     and the session is known; else a fresh one with a handoff. `message` goes after either; `nudge`
@@ -993,6 +1014,7 @@ RESUME_NUDGE = ("Shepherdr resumed your session because your agent had stopped. 
                 "what is already done with `herdr-task show`, then keep going with the task.")
 
 
+@admission.guard('task-resume')
 def cmd_resume(args):
     with open_store(args) as s:
         t = s.find(args.id)
@@ -1036,6 +1058,7 @@ def end_agent(s, t, address):
     run(["hc", "kill", address])
 
 
+@admission.guard('task-switch')
 def cmd_switch(args):
     with open_store(args) as s:
         t = s.find(args.id)
@@ -1086,6 +1109,7 @@ def workers(s, t):
             if agent_running(k) and FT.task_worker(k, t, s.key(t)) and (k.get("labels") or {}).get("herdr.role") != "reviewer"]
 
 
+@admission.guard('tell')
 def tell(s, t, msg, args):
     """Sends the task's worker a message, or starts one with it when none is left.
     Returns (terminal, started)."""
@@ -1216,6 +1240,7 @@ def own_open_pr(s, t):
     return t["pr"]
 
 
+@admission.guard('task-merge')
 def cmd_merge(args):
     error = None
     with open_store(args) as s:
@@ -1277,6 +1302,7 @@ def ff_merge(s, t):
     return git(main, "fetch", ".", f"{br}:{base}")[0]
 
 
+@admission.guard('task-accept', wait=5)
 def cmd_accept(args):
     """The person's Accept on a Ready task (the one thing they do in the Tasks panel): Done at
     once when there is nothing to merge, else merged first, as the merge settings say how: a pull
@@ -1385,6 +1411,7 @@ def cmd_accept(args):
     say(args, {**v, "accepted": how, "terminal": sent, "new_agent": started}, text)
 
 
+@admission.guard('task-fix')
 def cmd_fix(args):
     with open_store(args) as s:
         t = s.find(args.id)

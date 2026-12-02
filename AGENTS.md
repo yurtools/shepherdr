@@ -28,6 +28,8 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   the actual `INSTALL` script in isolated scratch homes; build web first to include the real viewer fixture.
 - If sandbox-injected `.agents`/`.codex`/`.aws` entries break installer source copies, test a clean `git archive`
   of the tested commit without `node_modules`; do not copy injected entries or weaken home guards.
+- For full installer discovery in a clean `git archive`, initialize and populate a disposable Git index in the
+  scratch tree (the fresh-clone fixture uses `git ls-files`); copy completed `web/dist`, not `node_modules` or injected entries.
 - herdr-browser's library check: `test/test_herdr_browser_libs.py` fakes ldd and agent-browser; a real missing-library
   Chrome needs gcc, linking a library built with `-Wl,-soname` and then deleted.
 - herdr-browser's AppArmor case: test with `HERDR_BROWSER_USERNS_SYSCTL` and `HERDR_BROWSER_APPARMOR_D` stand-ins; a real

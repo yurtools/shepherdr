@@ -511,6 +511,9 @@ def review_refusal(s, t, wt):
     block says Review: on. A worktree task's final commit must be one a round was recorded on; a
     task in the folder itself needs a round recorded since it started. Out of rounds, only the
     Assistant adds one (review-more): the task then waits, saying so (review_out)."""
+    from .review_attempts import pending
+    if pending(t):
+        return "An ordinary review helper is unresolved. Reconcile its exact attempt with review-check before ready."
     on, rounds = review_limits(s, t)
     if not on or not t.get("review_gate"):
         return None
@@ -534,9 +537,10 @@ def review_refusal(s, t, wt):
         return (f"All {rounds} review rounds are used and {what} isn't reviewed. A fix made after the last round needs a round "
                 f"of its own: say why in your chat (what the fix changed), set your status line to it, and end your turn: only "
                 f"your Assistant can add a round (herdr-task review-more {ref}).")
+    recorder = ("review-start, review-check and review-finish as in your brief" if t.get("brief_reviewer") else
+                f"`{ht} reviewed {ref} --folder {folder} --report \"<findings, a line>\"`")
     return (f"Review is on and {what} isn't reviewed. Have it reviewed as your brief says, fix what must be fixed, record the "
-            f"round with `{ht} reviewed {ref} --folder {folder} --report \"<findings, a line>\"` (on the commit you'd say "
-            f"ready at), then run ready again. {rounds - rounds_used(t)} of {rounds} rounds left.")
+            f"round with {recorder} (on the commit you'd say ready at), then run ready again. {rounds - rounds_used(t)} of {rounds} rounds left.")
 
 
 def unchanged_folder(s, t):
@@ -572,12 +576,49 @@ def base_merges_only(s, t, wt, reviewed, head):
     return False
 
 
+def review_head(s, t, named=None):
+    """Resolve the commit used by both legacy and managed ordinary review."""
+    wt = t.get("worktree") if t.get("mode") == "worktree" else None
+    where = wt if wt and os.path.isdir(wt) else (s.loc["folder"] if s.loc["kind"] == "repo" else None)
+    if named:
+        ok, head, _ = git(where, "rev-parse", "--verify", "--quiet", f"{named}^{{commit}}") if where else (False, "", "")
+        if not ok or not head:
+            raise Fail(f"--commit {named} isn't a commit here.")
+        if not git(where, "merge-base", "--is-ancestor", head, "HEAD")[0]:
+            raise Fail(f"--commit {named} isn't on this task's branch (HEAD or before it).")
+        return head
+    if wt and os.path.isdir(wt):
+        if git(wt, "status", "--porcelain", "--untracked-files=no")[1]:
+            raise Fail(f"{wt} has uncommitted changes: a review is of a commit. Commit first, then review it "
+                       "(or name the commit it reviewed with --commit).")
+        return git(wt, "rev-parse", "HEAD")[1]
+    if s.loc["kind"] == "repo":
+        return git(s.loc["folder"], "rev-parse", "HEAD")[1] or None
+    return None
+
+
+def record_review(s, t, used, head, report, attempt=None):
+    text = " ".join(str(report or "").split())[:2000]
+    rec = {"round": used + 1, "result": "report", "text": text, "at": now(), "head": head,
+           "by": os.environ.get("HC_TERMINAL_ID")}
+    if attempt:
+        rec["attempt"] = attempt
+    t.setdefault("reviews", []).append(rec)
+    t.pop("review_out", None)
+    s.dirty = True
+
+
 def cmd_reviewed(args):
     """A task's agent records one review round of its current commit (its own review: a helper agent
     it started as its hc child, as its brief says). Uses one of its Review rounds; `ready` then accepts that
     commit. Out of rounds it is refused: only the Assistant adds one (review-more)."""
     with open_store(args) as s:
         t = s.find(args.id)
+        # Old briefs and other review methods retain their existing round
+        # recorder. Never let it double-count or bypass a managed attempt.
+        from .review_attempts import claims
+        if any(r["binding"]["started"] == t.get("started") or not r.get("closed") for r in claims(t)):
+            raise Fail("This task has a managed ordinary review attempt. Use review-finish or review-check, not reviewed.")
         if t["state"] not in ("running", "ready"):
             raise Fail(f"{s.ref(t)} isn't being worked on ({STATUSES.get(t['state'], t['state'])}).")
         on, rounds = review_limits(s, t)
@@ -587,29 +628,8 @@ def cmd_reviewed(args):
         if used >= rounds:
             raise Fail(f"All {rounds} review rounds of {s.ref(t)} are used. Say why in your chat and end your turn: only your "
                        f"Assistant can add a round (herdr-task review-more {s.ref(t)}).")
-        wt = t.get("worktree") if t.get("mode") == "worktree" else None
-        head = None
-        where = wt if wt and os.path.isdir(wt) else (s.loc["folder"] if s.loc["kind"] == "repo" else None)
-        named = getattr(args, "commit", None)
-        if named:
-            # The commit the round reviewed (#797), fixes perhaps committed since: one on this branch.
-            ok, head, _ = git(where, "rev-parse", "--verify", "--quiet", f"{named}^{{commit}}") if where else (False, "", "")
-            if not ok or not head:
-                raise Fail(f"--commit {named} isn't a commit here.")
-            if not git(where, "merge-base", "--is-ancestor", head, "HEAD")[0]:
-                raise Fail(f"--commit {named} isn't on this task's branch (HEAD or before it).")
-        elif wt and os.path.isdir(wt):
-            if git(wt, "status", "--porcelain", "--untracked-files=no")[1]:
-                raise Fail(f"{wt} has uncommitted changes: a review is of a commit. Commit first, then review it "
-                           "(or name the commit it reviewed with --commit).")
-            head = git(wt, "rev-parse", "HEAD")[1]
-        elif s.loc["kind"] == "repo":
-            head = git(s.loc["folder"], "rev-parse", "HEAD")[1] or None
-        text = " ".join(str(args.report or "").split())[:2000]
-        t.setdefault("reviews", []).append({"round": used + 1, "result": "report", "text": text, "at": now(), "head": head,
-                                            "by": os.environ.get("HC_TERMINAL_ID")})
-        t.pop("review_out", None)
-        s.dirty = True
+        head = review_head(s, t, getattr(args, "commit", None))
+        record_review(s, t, used, head, args.report)
         v = view(s, t)
     on_what = f" for commit {head[:7]}" if head else ""
     say(args, {**v, "round": used + 1, "rounds": rounds}, f"{s.ref(t)}: review round {used + 1} of {rounds} recorded{on_what}.")
@@ -640,9 +660,11 @@ def cmd_review_more(args):
         if live:
             ht, folder = own_path(), shlex.quote(s.loc["folder"])
             from .news import send_or_hold
+            recorder = ("review-start, review-check and review-finish as in your brief" if t.get("brief_reviewer") else
+                        f"`{ht} reviewed {s.ref(t)} --folder {folder} --report \"<findings, a line>\"`")
             r = send_or_hold(live[-1]["address"],
                      f"Your Assistant added one review round to {s.ref(t)}: {rounds + 1} in all. Have your final commit reviewed, "
-                     f"record it with `{ht} reviewed {s.ref(t)} --folder {folder} --report \"<findings, a line>\"`, then run ready again.")
+                     f"record it with {recorder}, then run ready again.")
             told = live[-1]["address"] if r else None
         v = view(s, t)
     say(args, {**v, "rounds": rounds + 1, "told": told},

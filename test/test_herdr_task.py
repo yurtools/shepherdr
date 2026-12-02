@@ -2793,7 +2793,10 @@ class ReviewAsAHelperAgent(unittest.TestCase):
         with open(os.path.join(ROOT, "templates", "worker.md")) as f:
             worker = f.read()
         for words in (templates.WORKER_MD, worker):
-            self.assertIn("--label herdr.role=reviewer", words)
+            self.assertIn("review-start", words)
+            self.assertIn("review-check", words)
+            self.assertIn("review-finish", words)
+            self.assertIn("--label herdr.role=helper", words)
             self.assertIn("herdr.task=$HERDR_BROWSER_TASK", words)
             self.assertIn("codex --no-daemon --sandbox read-only", words)
             self.assertIn("claude --permission-mode plan", words)

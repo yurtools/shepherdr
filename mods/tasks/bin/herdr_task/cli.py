@@ -191,6 +191,8 @@ def main():
         return cli(argv[1:])
     if argv[:1] == ["--on"] and len(argv) > 1:
         try:
+            if argv[2:3] in (["review-start"], ["review-check"], ["review-finish"]):
+                raise Fail("Ordinary review runs only from the exact owner-local worker, without --on.")
             if argv[2:3] in (["reboot-inventory"], ["reboot-admission"], ["reboot-control"], ["reboot-ui-state"]):
                 raise Fail("Reboot inventory uses the installed owner helper through the existing link, not --on.")
             if any(a.split("=",1)[0] in ("--feature-owner","--task-key") for a in argv[2:]):
@@ -313,6 +315,17 @@ def main():
                                       "accepts that commit; uses one of its Review rounds")
     c.add_argument("--report", help="the round's findings in a line (levels, what was fixed)")
     c.add_argument("--commit", help="the commit the round reviewed, when fixes were committed since (default: HEAD)")
+    from . import review_attempts
+    c = cmd("review-start", review_attempts.cmd_start, "claim and start an ordinary interactive reviewer as this worker's child")
+    c.add_argument("--round", type=int, required=True, help="the next review round")
+    c.add_argument("--prompt", required=True, help="the task brief and review instructions")
+    c.add_argument("--retry", help="exact closed, unrecorded attempt ID; never retry an unknown allocation")
+    c = cmd("review-check", review_attempts.cmd_check, "observe and collect the exact ordinary review attempt")
+    c.add_argument("--attempt", help="attempt ID; default: this worker's outstanding attempt")
+    c.add_argument("--wait", type=int, choices=(0, 15, 30, 60), default=0, help="bounded optional wait, in seconds")
+    c = cmd("review-finish", review_attempts.cmd_finish, "record a collected round and retire its exact ordinary reviewer")
+    c.add_argument("--attempt", required=True)
+    c.add_argument("--report", required=True, help="the findings in a line")
     cmd("review-more", cmd_review_more, "the Assistant gives a task one more review round, once all are used (never its own agent)")
     c = cmd("status", cmd_status, "a task's agent says what it's doing now, at the start, each natural step and at least every 5 minutes: status 4 \"Fixing the two failing tests\" --done 40 --left 5m")
     c.add_argument("text", help=f"what it is doing, at most {LINE_MAX} characters (longer is cut at a word)")

@@ -35,6 +35,10 @@ from .browsers import browser_line, browser_path
 # How long Codex waits on the permission hook: as the chat's card waits (ask-hook.sh).
 ASK_TIMEOUT = 1800
 OWN = ["ready", "reviewed", "status", "alert", "feedback", "show", "list", "where"]
+# Codex already allows a worker to run/wait/read/end its read-only reviewer
+# outside the sandbox. These owner-checked commands replace that workflow.
+# Claude's ordinary permission policy still applies (not in OWN or own_rules).
+OWN_REVIEW = ["review-start", "review-check", "review-finish"]
 # herdr-secret's agent commands (~/.config/herdr-app/bin/herdr-secret): asking for a secret and
 # using one by name never ask either, as Shepherdr's secret commands. Written by its full path or
 # its bare name. Reviewers get none (launch() skips own_argv for them; herdr-secret refuses them).
@@ -217,6 +221,8 @@ def own_command(path, text, sandboxed=False):
         words.append(UNQUOTE.sub(lambda g: g.group(1) if g.group(1) is not None else re.sub(r"\\(.)", r"\1", g.group(2)), m.group(0)))
         at = m.end()
     if len(words) >= 2 and words[0] == path and words[1] in OWN:
+        return True
+    if sandboxed and len(words) >= 2 and words[0] == path and words[1] in OWN_REVIEW:
         return True
     bp = browser_path()
     if bp and len(words) >= 2 and words[0] in (bp, "herdr-browser"):
@@ -590,9 +596,14 @@ def closing_line(s, task, parent=None, argv=None):
             f"about setting up or testing this repo that its AGENTS.md lacks). The person accepts it from there; never mark it done yourself.")
     on, rounds = review_limits(s, task)
     if on:
-        text += (f" Review is on: after each review round, record it on the commit it reviewed with `{ht} reviewed {s.ref(task)} "
-                 f"--folder {shlex.quote(s.loc['folder'])} --report \"<its findings in a line>\"` (add `--commit <sha>` if you committed fixes since; at most {rounds} rounds); "
-                 f"ready refuses a final commit no round was recorded on.")
+        target = f"{s.ref(task)} --folder {shlex.quote(s.loc['folder'])}"
+        text += (f" Review is on: for ordinary code review use `{ht} review-start {target} --round <next round> "
+                 f"--prompt \"<reviewer's prompt>\"` after committing. It starts the exact Reviewer command below and returns an attempt ID. "
+                 f"Use `{ht} review-check {target} --attempt <id> --wait 60` to collect its report (omit the attempt ID if the launch reply was lost). "
+                 f"After reading the report, record the round and retire that helper together with `{ht} review-finish {target} --attempt <id> "
+                 f"--report \"<its findings in a line>\"`. If busy, check later; if unknown or cleanup is pending, reconcile with review-check, "
+                 f"not another launch or a raw hc kill. A definitively stopped unrecorded attempt can be replaced with review-start --retry <id> "
+                 f"for the same round. At most {rounds} recorded rounds; ready refuses an unreviewed final commit or unresolved managed helper.")
     text += (f" At the start, at each natural step and at least every 5 minutes while you work, say how it's going: `{ht} status {s.ref(task)} --folder {shlex.quote(s.loc['folder'])} "
              f"\"<what you're doing now, at most {LINE_MAX} characters>\" --done <% of the whole task> --left <your best guess of how long is left, like 20m>`: "
              f"always give `--left`, from your very first status on, and revise it honestly each time from how the work is really going; "
@@ -612,7 +623,7 @@ def closing_line(s, task, parent=None, argv=None):
                  "(then end your turn), `herdr-secret run NAME -- <command>`, `herdr-secret list`; these run without asking too.")
     if argv and agent_key(argv) == "codex":
         text += (" Codex's sandbox can't reach Herdr nor write git's data, so give those commands, herdr-artifact's (your proof), "
-                 "`git add`/`git commit` and your review's `hc run`/`hc wait`/`hc read`/`hc kill` (its prompt in single quotes) "
+                 "`git add`/`git commit`, the managed review commands, and other helper's `hc run`/`hc wait`/`hc read`/`hc kill` (its prompt in single quotes) "
                  "sandbox_permissions \"require_escalated\" from the first try, each as one plain command (no && chains, no $(…), "
                  "no git options before the verb): then they run without asking.")
     # No "report to your coordinator": Herdr tells the Assistant itself (news_pass).
@@ -635,7 +646,7 @@ def brief(s, task, parent=None, space=None, argv=None):
     body = "Your task, " + s.ref(task) + ":\n" + ((task.get("prompt") or "").strip() or task["title"])
     finish = notes_part("Before you say ready", notes(s, task, "finish", space))
     return "\n\n".join(x for x in [worker_instructions(s,task,space,load=instructions), start, body, where_line(task), finish, closing_line(s, task, parent, argv),
-                                    settings_block(s, task, space, argv, live=True)] if x)
+                                    settings_block(s, task, space, argv, live=True, keep_reviewer=True)] if x)
 
 
 def handoff(s, task, prev, parent=None, argv=None):
@@ -649,7 +660,7 @@ def handoff(s, task, prev, parent=None, argv=None):
     lines.append(notes_part("Before you continue, if it isn't done yet", notes(s, task, "start")))
     lines.append(notes_part("Before you say ready", notes(s, task, "finish")))
     lines.append(closing_line(s, task, parent, argv))
-    lines.append(settings_block(s, task, None, argv, live=True))
+    lines.append(settings_block(s, task, None, argv, live=True, keep_reviewer=True))
     return "\n\n".join(x for x in lines if x)
 
 
@@ -912,6 +923,8 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     if role:
         task.setdefault("reviewers", []).append(a)
         return a
+    if task.get("brief_reviewer"):
+        a["brief_reviewer"] = task["brief_reviewer"]
     task["agents"].append(a)
     # A tab from before tasks had none stays with its old agent, not the task.
     task["space"] = bare(space)

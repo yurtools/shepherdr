@@ -32,6 +32,11 @@ RECIPE.md, preview.png   the herdr.dev listing (repo topic herdr-layout)
   live terminal or artifact ids in the layout. `test/test_repo.py` checks.
 - Version: `VERSION` in `bin/shepherdr`, the top of `CHANGELOG.md`, `RECIPE.md` and the README say the same.
 
+## Ordinary task review
+
+The [worker-owned review receipt lifecycle](ordinary-review-lifecycle.md) documents
+the review commands, exact ownership checks, guarded fixtures and core limitations.
+
 ## Native multi-repository Changes
 
 `mods/workspace-changes/main.js` owns the panel; `repositories.py` provides bounded

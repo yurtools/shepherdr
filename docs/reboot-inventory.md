@@ -3,7 +3,7 @@
 This is a **read-only prerequisite**, not a reboot control. No send, stop,
 permission answer, recovery, hold, admission change, or reboot is performed
 by this inventory. See [stage 2 owner admission](reboot-admission.md) for the
-separate managed start barrier. The existing Chat Stop (turn interrupt) is unchanged. The separate
+separate managed start barrier and [stage 3 owner control](reboot-control.md) for the separately confirmed best-effort red mode. The existing Chat Stop (turn interrupt) is unchanged. The separate
 remote Feature gate is unchanged as well.
 
 ## Owner-local API, version 1
@@ -142,9 +142,15 @@ collateral and restart boundary; it is not evidence of exact-agent atomicity.
    must be reconcilable without repeating the action or following a successor.
    A receipt for accepting a request is not an exit receipt.
 
-No such capability is verified. Both the owner helper and service negotiation
-therefore report it unavailable; there is no stop route or executable fallback.
-The later hold/checkpoint/control stages must not enable actions on this basis.
+No such **exact atomic** capability is verified. Both inventory and service
+negotiation still report it unavailable; the yellow automated message/exit
+path remains disabled. After this audit the person separately accepted the
+existing-core **best-effort terminal stop** for red only (stage 3). That owner
+control uses fresh strict verification and the documented `terminal.kill`
+with explicit frozen-scope confirmation, but does **not** supply the missing
+atomic contract. The non-atomic replacement race and possible foreground/job
+collateral, abrupt work loss, and partial or unknown results must be disclosed.
+See [stage 3](reboot-control.md); this inventory itself remains read-only.
 
 ## Validation
 

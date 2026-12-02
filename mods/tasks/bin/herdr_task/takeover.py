@@ -204,6 +204,8 @@ def handover(s, t, running, kind, reason, log):
 def takeover(s, t, k, row, log, report):
     """A task worker's provider row is over: its backup takes over (once per task), or the row's
     reason says why none did. Returns the row to keep, or None when the backup started."""
+    if admission.prepared_terminal(k) or admission.prepared_worker(s.key(t), (t.get("agents") or [None])[-1]):
+        return {**row, "stale":True, "deferred":True}
     if row.get("handled") or not takes_over(row.get("reason")):
         return row
     row["handled"] = True

@@ -3,8 +3,10 @@
 Stage 2 is the machine-owned **start barrier**, not a reboot or stop button.
 The [stage 1 inventory](reboot-inventory.md) still observes exact managed
 instances; the absence of an outstanding launch is not evidence of agent
-exit. No automatic checkpoint message, permission answer, stop, or OS reboot
-is added. The remote Feature gate remains unchanged.
+exit. This admission API does not deliver a checkpoint message, permission answer,
+stop or OS reboot. [Stage 3 owner control](reboot-control.md) uses this same
+barrier for its separately confirmed best-effort terminal stop and manual
+checkpoint guidance. The remote Feature gate remains unchanged.
 
 ## Owner protocol v1
 
@@ -125,8 +127,9 @@ suspended while held.
   independent.
 
 A release is not an approval to merge, clean up, start over or stop a
-conversation. Intentional-stop tombstones, exact instance control and
-deliberate same-session resume are subsequent stages. Readiness UI must
+conversation. The stage-3 journal retains intentional stop/unknown target observations
+and deliberate same-session resume claims, without enabling automatic replay.
+The exact atomic core capability remains unavailable. Readiness UI must
 present pending and unknown outcomes explicitly.
 
 ## Compatibility and evidence boundary

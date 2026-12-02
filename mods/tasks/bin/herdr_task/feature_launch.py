@@ -528,7 +528,9 @@ def view_candidates(row, owner, route=None):
     """Read the authoritative owner layout, not controller slot receipts."""
     layout = owner_space(row["space"])
     launch = row["launch"]
-    terminal = launch["receipt"]["address"]
+    from .feature_session import validate_receipt
+    _, receipt = validate_receipt(row, launch["request"])
+    terminal = receipt["address"]
     binding = {"owner": owner, "space": row["space"], "id": row["id"],
                "request": launch["request"], "terminal": terminal}
     found = []

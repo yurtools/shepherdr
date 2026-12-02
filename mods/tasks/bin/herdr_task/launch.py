@@ -856,6 +856,8 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     which keeps it under a restarted coordinator) and herdr.role=reviewer for a reviewer, kept
     apart from the task's agents. Returns its record."""
     from . import feature_tasks as FT
+    if not role and admission.prepared_worker(s.key(task), (task.get("agents") or [None])[-1]):
+        raise Fail(admission.EXACT_RESUME)
     if not task.get("feature") and FT.BINDING not in task and parent and ("/" in parent or not owns_tasks(hc_json("get", parent), space)):
         parent = coordinator_in(space)
     key = s.key(task)

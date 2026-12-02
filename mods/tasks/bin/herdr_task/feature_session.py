@@ -22,35 +22,75 @@ def owned(owner, row, request):
     return validate_owned(owner, row, request, found)
 
 
-def validate_receipt(row, request):
+def valid_identity(receipt, launch, folder):
+    return (isinstance(receipt, dict) and F.bare(receipt.get('address'))
+            and all(type(receipt.get(key)) is int and receipt[key] > 0 for key in ('created','pid','foreground'))
+            and receipt.get('kind') == launch.get('kind') and receipt.get('folder') == folder and receipt.get('cwd') == folder)
+
+
+def receipts(row, request):
+    """The initial create receipt is immutable. Explicit verified-stop
+    successors have their own durable receipt, never a fresh Feature intent.
+    Old exact finished holders can remain in history; no live predecessor
+    or unknown second claimant is adopted.
+    """
     launch = row.get('launch') or {}
     receipt = launch.get('receipt') or {}
-    if not isinstance(receipt, dict) or not all(type(receipt.get(key)) is int and receipt[key] > 0 for key in ('created','pid','foreground')) or receipt.get('kind') != launch.get('kind') or receipt.get('folder') != row.get('folder') or receipt.get('cwd') != row.get('folder'):
-        L.refuse('retained-unknown', 'The original Feature receipt is invalid.')
-    if (not row.get('creation') or launch.get('version') != 1 or launch.get('request') != request
+    if (not valid_identity(receipt, launch, row.get('folder')) or not row.get('creation')
+            or launch.get('version') != 1 or launch.get('request') != request
             or launch.get('initialSent') is False or launch.get('invalidReceipt')
-            or not receipt or row.get('terminal') != receipt.get('address')
             or launch.get('reportedTerminal', receipt.get('address')) != receipt.get('address')):
         L.refuse('retained-unknown', 'No consistent original Feature launch receipt exists.')
-    return launch, receipt
+    history = [receipt]
+    successors = row.get('rebootSuccessors', [])
+    if not isinstance(successors, list) or len(successors) > 1000:
+        L.refuse('retained-unknown', 'The Feature resume history is invalid.')
+    for successor in successors:
+        if not isinstance(successor,dict):
+            L.refuse('retained-unknown', 'The Feature resume receipt is invalid.')
+        old, new = successor.get('from'), successor.get('receipt')
+        if (not valid_identity(old, launch, row.get('folder')) or not valid_identity(new, launch, row.get('folder'))
+                or (old['address'],old['created']) != (history[-1]['address'],history[-1]['created'])
+                or any((r['address'],r['created']) == (new['address'],new['created']) for r in history)
+                or not row.get('session') or successor.get('session') != row['session']
+                or not F.bare(successor.get('plan')) or not F.bare(successor.get('target'))
+                or not isinstance(successor.get('stopped'),dict) or successor['stopped'].get('reason') not in ('exited','killed')):
+            L.refuse('retained-unknown', 'The Feature resume receipt is invalid.')
+        history.append(new)
+    if row.get('terminal') != history[-1]['address']:
+        L.refuse('retained-unknown', 'The current Feature owner does not match its receipt.')
+    return launch, history
+
+
+def validate_receipt(row, request):
+    launch, history = receipts(row, request)
+    return launch, history[-1]
 
 
 def validate_owned(owner, row, request, found):
     """Validate the accepted receipt and candidate set. Inventory supplies
     fresh owner-local observations over its existing read-only connection."""
-    launch, receipt = validate_receipt(row, request)
-    if len(found) != 1:
+    launch, history = receipts(row, request)
+    receipt = history[-1]
+    active = []
+    for k in found:
+        labels = k.get('labels') or {}
+        if (any(labels.get(key) != val for key, val in L.labels_for(owner, row, request).items())
+                or labels.get('herdr.task') or labels.get('herdr.task.space')
+                or labels.get('herdr.space') not in (None, '', row['space'])
+                or k.get('cwd') != row.get('folder') or launch.get('folder') != row.get('folder')):
+            L.refuse('retained-unknown', 'The exact kept Feature owner changed.')
+        if any(k.get('address') == r['address'] and k.get('created_ms') == r['created'] for r in history[:-1]):
+            if k.get('state') != 'finished':
+                L.refuse('retained-unknown', 'A previous Feature owner is not finished.')
+            continue
+        if (k.get('address') != receipt.get('address') or k.get('created_ms') != receipt.get('created')
+                or (k.get('state') == 'live' and not R.foreground_kind(k) and k.get('keep') is not True)):
+            L.refuse('retained-unknown', 'The exact kept Feature owner changed.')
+        active.append(k)
+    if len(active) != 1:
         L.refuse('retained-unknown', 'The exact Feature owner is missing or ambiguous.')
-    k = found[0]
-    labels = k.get('labels') or {}
-    if (any(labels.get(key) != val for key, val in L.labels_for(owner, row, request).items())
-            or labels.get('herdr.task') or labels.get('herdr.task.space')
-            or labels.get('herdr.space') not in (None, '', row['space'])
-            or k.get('address') != receipt.get('address') or k.get('created_ms') != receipt.get('created')
-            or k.get('cwd') != row.get('folder') or launch.get('folder') != row.get('folder')
-            or (k.get('state') == 'live' and not R.foreground_kind(k) and k.get('keep') is not True)):
-        L.refuse('retained-unknown', 'The exact kept Feature owner changed.')
-    return k
+    return active[0]
 
 
 def same_provider(row, rec, owner, k):

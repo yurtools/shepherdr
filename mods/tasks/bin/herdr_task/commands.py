@@ -286,6 +286,8 @@ def cmd_show(args):
 @admission.guard('begin')
 def begin(s, t, argv, space, parent=None):
     """Starts the task's first agent. Returns its record."""
+    if admission.prepared_worker(s.key(t), last_agent(t)):
+        raise Fail(admission.EXACT_RESUME)
     parent = task_parent(t,space,parent) if t.get("feature") or FT.BINDING in t else parent_for(parent,space)
     argv = bind_account(argv)
     validate_account(argv)  # A failed delayed start keeps its queue and identity intact.
@@ -322,6 +324,8 @@ def just_started(t):
 def cmd_start(args):
     with open_store(args) as s:
         t = s.find(args.id)
+        if admission.prepared_worker(s.key(t), last_agent(t)):
+            raise Fail(admission.EXACT_RESUME)
         live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))] or [a for a in [just_started(t)] if a]
         if live:
             raise Fail(f"{s.ref(t)} is already running ({live[0]['address']}). Use switch or resume.")
@@ -978,7 +982,7 @@ def cmd_rm(args):
 
 
 def last_agent(t):
-    return t["agents"][-1] if t["agents"] else None
+    return (t.get("agents") or [None])[-1]
 
 
 @admission.guard('start_again')
@@ -988,6 +992,8 @@ def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None
     is a resumed session's first message when no `message` is given (a handoff needs none)."""
     FT.bind(t, space)
     prev = last_agent(t)
+    if admission.prepared_worker(s.key(t), prev):
+        raise Fail(admission.EXACT_RESUME)
     hint=parent or (prev or {}).get("parent")
     parent = task_parent(t,space,hint,explicit=parent) if t.get("feature") or FT.BINDING in t else parent_for(hint,space)
     space = bare(space)
@@ -1018,6 +1024,8 @@ RESUME_NUDGE = ("Shepherdr resumed your session because your agent had stopped. 
 def cmd_resume(args):
     with open_store(args) as s:
         t = s.find(args.id)
+        if admission.prepared_worker(s.key(t), last_agent(t)):
+            raise Fail(admission.EXACT_RESUME)
         live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))] or [a for a in [just_started(t)] if a]
         if live:
             raise Fail(f"{s.ref(t)} still has an agent ({live[0]['address']}). Use switch to replace it.")
@@ -1062,6 +1070,8 @@ def end_agent(s, t, address):
 def cmd_switch(args):
     with open_store(args) as s:
         t = s.find(args.id)
+        if admission.prepared_worker(s.key(t), last_agent(t)):
+            raise Fail(admission.EXACT_RESUME)
         live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))]
         refresh_sessions(s, t, live)
         old = live[-1] if live else None

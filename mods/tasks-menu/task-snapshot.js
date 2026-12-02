@@ -31,7 +31,9 @@ export async function readTaskSnapshot(machine, { cached = null, onLink = () => 
       }
     }
     if (!machineReadable(machine)) throw new Error("Machine is not available.");
-    const snapshot = taskSnapshot(r, cached);
+    // A different link can coincidentally return byte-identical data and
+    // store metadata. Validate/parse anew rather than borrow the old epoch.
+    const snapshot = taskSnapshot(r, cached?.link === link ? cached : null);
     if (snapshot.store) onStore(snapshot.store);
     return { ...snapshot, link };
   } catch {

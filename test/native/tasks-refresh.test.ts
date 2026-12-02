@@ -355,6 +355,14 @@ test.skipIf(baseline)("usage refresh does not revoke unchanged task authority; u
   expect(peer).toBeDefined(); expect(p.sources.get("peer").lane.phase).toBe("ready");
   expect(p.authority(peer)).toBeNull();
   ms[1].layout = "ready"; expect(p.authority(peer)).not.toBeNull();
+  const previousTask = peer.tasks[0];
+  const previousAuthority = p.authority(peer);
+  // Even byte-identical output on a replacement link is a new epoch.
+  links.set("peer", "core-replacement"); await once(p, "peer");
+  const replacement = p.lists.find((l: any) => l.machine === "peer");
+  expect(replacement.tasks[0]).toEqual(previousTask);
+  expect(replacement.tasks[0]).not.toBe(previousTask);
+  expect(p.permits(previousAuthority)).toBe(false);
 });
 
 test.skipIf(baseline)("menu expiry and disposal during verification are fail-closed", async () => {

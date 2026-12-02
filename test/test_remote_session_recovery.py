@@ -68,6 +68,23 @@ class RemoteRecovery(unittest.TestCase):
     def test_live_agent_reuse_then_exact_resume_no_prompt_replay(self):
         self.capture();self.crash();r=self.reopen();self.assertEqual(r['session'],SID);self.assertEqual(r['pid'],201)
         self.assertEqual(len(self.sent),1);self.assertIn(f'CODEX_HOME={self.home}',self.sent[0]);self.assertIn(f'resume --no-daemon {SID}',self.sent[0]);self.assertNotIn('first words',self.sent[0]);self.assertNotIn('Carry on',self.sent[0]);self.reopen();self.assertEqual(len(self.sent),1)
+    def test_held_remote_resume_refuses_before_label_or_shell_input(self):
+        self.capture()
+        self.crash()
+        before=copy.deepcopy(self.k)
+        admission.control("hold","recovery-hold",revision=admission.status()["revision"])
+        with self.assertRaises(admission.Refused):
+            self.reopen()
+        self.assertEqual(self.k,before)
+        self.assertFalse(self.sent)
+        revive.revive_pass({})
+        self.assertFalse(self.sent)
+        admission.control("release","recovery-hold")
+        revive.revive_pass({})
+        self.assertFalse(self.sent)
+        self.assertEqual(self.reopen()["session"],SID)
+        self.assertEqual(len(self.sent),1)
+
     def test_intentional_stop_not_replaced(self):
         self.capture();self.crash(pid=100)
         with self.assertRaises(Fail):self.reopen()

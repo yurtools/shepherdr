@@ -52,3 +52,9 @@ test('route replacement and lost launch response do not dispatch or retry anothe
  await expect(withOwnerAdmission(g.io,spec,p=>p.run(argv))).rejects.toThrow('lost response');
  expect(g.runs).toBe(1);expect(g.calls.at(-1).outcome).toBe('uncertain');
 });
+
+test('a first-send intent from the pre-preparation epoch cannot be replayed on release',async()=>{
+ const f=fixture();f.epoch=1;
+ await expect(withOwnerAdmission(f.io,{...spec,kind:'role-first',lane:'first-send',epoch:0},()=>{throw new Error('must not send');})).rejects.toThrow('predates preparation');
+ expect(f.calls.map(r=>r.op)).toEqual(['status']);expect(f.claims).toBe(0);
+});

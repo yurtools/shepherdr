@@ -435,6 +435,8 @@ def fresh_start(root, owner, space, ident, request, expected_epoch=None):
     if owner != F.owner_id():
         refuse('owner-mismatch', 'The Feature belongs to another owner.')
     row = F.lookup(F.rows(root), ident, space)
+    if row.get("launchIntent") and row["launchIntent"] != request:
+        refuse("claim-mismatch", "This Feature has a different durable create intent.")
     prior = row.get('launch')
     if prior:
         if prior.get('request') != request:

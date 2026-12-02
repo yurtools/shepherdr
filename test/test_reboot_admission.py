@@ -130,6 +130,28 @@ with A.admitted('start-crash',owner='fixture-owner'):
         self.assertTrue(self.op("status")["admissionDrained"])
         print("Final owner launch: admitted-before-hold runs once; linked --on and duplicate dispatch refused.")
 
+    def test_linked_managed_dispatch_requires_installed_owner_epoch_without_install(self):
+        from herdr_task import cli, link
+        calls=[]
+        def run(argv):
+            calls.append(argv)
+            if argv[:3]==["hc","machine","ls"]:
+                return subprocess.CompletedProcess(argv,0,json.dumps({"machines":[{"name":"peer","id":OWNER,"state":"connected"}]}),"")
+            self.assertEqual(argv[:4],["hc","exec","--on","peer"])
+            return subprocess.CompletedProcess(argv,0,json.dumps({"version":1,"owner":OWNER,"epoch":3,"hold":None}),"")
+        with mock.patch.object(cli,"run",side_effect=run), mock.patch.object(cli,"bundle",side_effect=AssertionError("remote install")),                 mock.patch.object(cli,"install_secret",side_effect=AssertionError("remote install")), mock.patch.object(link,"action",return_value=None) as action:
+            cli.remote_run("peer",["start","T-1","--now"])
+            self.assertEqual(len(calls),2)
+            self.assertEqual(action.call_args.args[0],"peer")
+            self.assertEqual(action.call_args.args[1][-6:],["--admission-protocol","1","--admission-owner",OWNER,"--admission-epoch","3"])
+        def old(argv):
+            return run(argv) if argv[:3]==["hc","machine","ls"] else subprocess.CompletedProcess(argv,2,"","unknown helper")
+        with mock.patch.object(cli,"run",side_effect=old), mock.patch.object(cli,"bundle",side_effect=AssertionError("remote install")), mock.patch.object(link,"action") as action:
+            with self.assertRaisesRegex(base.Fail,"no verified managed admission"):
+                cli.remote_run("peer",["start","T-1","--now"])
+            action.assert_not_called()
+        print("Linked task dispatch requires the installed owner protocol and epoch; old helper refused without install or action.")
+
     def test_corrupt_state_and_stale_operation_fail_closed(self):
         state=self.op("status")
         self.hold()

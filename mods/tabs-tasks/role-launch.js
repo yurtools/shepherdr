@@ -263,7 +263,10 @@ async function launchRole(spec, hadPreviousStart, permit) {
 // original instructions when it becomes idle, and never replay them after its first turn.
 export async function deliverRoleInstructions() {
   for (const [address, pending] of Object.entries(shared(FIRST) ?? {})) {
-    const text=typeof pending==='string'?pending:pending.text;
+    if(pending?.source==='web')continue;
+    const text=typeof pending==='string'?pending:pending?.text;
+    if(typeof text!=='string'||!text.trim())continue;
+    const clear=()=>{const left={...(shared(FIRST)??{})};if(JSON.stringify(left[address])===JSON.stringify(pending)){delete left[address];setShared(FIRST,left);}};
     if(address.includes('/'))continue; // legacy pending remote text needs an explicit retry
     const r = await hc(['get', address, '--json']);
     if (r.code) continue;
@@ -274,11 +277,13 @@ export async function deliverRoleInstructions() {
         const current=await hc(['get',address,'--json']);
         let latest;try{latest=JSON.parse(current.stdout);}catch{}
         if(current.code||!latest||latest.state!=='live'||latest.turn>0||latest.created_ms!==t.created_ms||latest.pid!==t.pid||latest.foreground?.pid!==t.foreground?.pid||(latest.status?.state??latest.status)!=='idle')return null;
-        return permit.effect(()=>personHc(['send', address, text]));
+        if(JSON.stringify(shared(FIRST)?.[address])!==JSON.stringify(pending))return null;
+        const sent=await permit.effect(()=>personHc(['send', address, text]));
+        clear();
+        return sent;
       }).catch(()=>null);
       if (sent?.code !== 0) continue;
-    }
-    const left = { ...(shared(FIRST) ?? {}) }; if (JSON.stringify(left[address]) === JSON.stringify(pending)) delete left[address]; setShared(FIRST, left);
+    } // Otherwise keep the exact pending record for a deliberate decision.
   }
 }
 export function watchRoleInstructions(cx) {

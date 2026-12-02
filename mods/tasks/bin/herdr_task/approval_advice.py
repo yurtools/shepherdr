@@ -181,26 +181,43 @@ def request(path, expected_hash, terminal=None):
     with state_lock():
         pending(path, req, identity, ctx)
         old = A.read(file)
-        if same(old, identity, ctx, req) and (old.get('status') == 'ready' or
-                old.get('status') in ACTIVE and old.get('expires', 0) > time.time()):
-            return public(path, req, old)
-        ticket = {'source': 'worker', 'attempt': secrets.token_hex(16),
-                  'key': A.request_key(req), 'identity': identity, 'context': ctx,
-                  'expires': time.time()+EXPIRY, 'status': 'processing'}
         try:
             gate = admission.status()
             deferred = bool(gate["hold"]) or gate["lanes"]["advice"] is None
         except admission.Refused:
-            deferred = True
+            gate, deferred = None, True
+        if same(old, identity, ctx, req) and (old.get('status') == 'ready' or
+                old.get('status') in ACTIVE and old.get('expires', 0) > time.time()):
+            queued = A.read(job_path(old['attempt']))
+            if not queued or queued.get('phase') != 'queued':
+                return public(path, req, old)
+            if deferred:
+                return public(path, req, {**old, 'status':'busy', 'reason':'reboot-preparation'})
+            if not gate["epoch"] or queued.get("admissionEpoch",0) == gate["epoch"]:
+                return public(path, req, old)
+            # The person explicitly retried an old never-dispatched job.
+            # Retire only that queued attempt, not a running or unknown one.
+            job_path(old['attempt']).unlink(missing_ok=True)
+            old['status'] = 'cancelled'
+            A.write(file, old)
+        ticket = {'source': 'worker', 'attempt': secrets.token_hex(16),
+                  'key': A.request_key(req), 'identity': identity, 'context': ctx,
+                  'expires': time.time()+EXPIRY, 'status': 'processing'}
         if deferred:
             ticket.update(status="busy", reason="reboot-preparation")
         elif len(jobs()) >= SLOTS:
             ticket.update(status='busy', reason='capacity')
         else:
-            # Publish a durable job first. If interrupted before the ticket
-            # exists, the scheduler will discard this unlaunched job.
-            A.write(job_path(ticket['attempt']), {'id': path.stem, 'attempt': ticket['attempt'],
-                      'phase': 'queued', 'created': int(time.time()*1000), 'expires': ticket['expires']})
+            try:
+                # The queued launch intent itself is admitted, before any job
+                # allocation. A hold winning this race leaves no new job.
+                with admission.admitted("advice-request", "advice"):
+                    A.write(job_path(ticket['attempt']), {'id': path.stem, 'attempt': ticket['attempt'],
+                              'phase': 'queued', 'created': int(time.time()*1000), 'admissionEpoch': admission.epoch(), 'expires': ticket['expires']})
+                    A.write(file, ticket)
+                    return public(path, req, ticket)
+            except admission.Refused:
+                ticket.update(status='busy', reason='reboot-preparation')
         A.write(file, ticket)
         return public(path, req, ticket)
 
@@ -251,7 +268,7 @@ def advance(file, job):
     with state_lock():
         active = bound(job)
         if active and job['phase'] == 'queued' and time.time() < job['expires']:
-            if admission.cutoff('advice') and job.get('created', 0) < admission.cutoff('advice'):
+            if admission.cutoff('advice') and job.get('admissionEpoch',0) != admission.epoch():
                 return  # Old request stays deferred; never launch it after rearm.
             job['phase'] = 'launching'
             A.write(file, job)

@@ -84,7 +84,8 @@ handoff and retirement. `--now` bypasses only the ordinary resource queue
 rules, never this barrier. Plain shell and unmanaged tab opening are not
 managed starts. A shell-only new space remains usable if its Assistant
 cannot be admitted. Existing live views can be focused/observed without a
-start. Manual input to an existing running conversation remains separate.
+start. Verified running-session capture remains available while held or
+reconciling a claim. Manual input to an existing running conversation remains separate.
 
 Linked task commands use the verified owner plus its epoch and versioned
 installed-helper flags; no managed-command self-install or unscoped fallback.
@@ -109,7 +110,8 @@ suspended while held.
   first post-rearm baseline; no historical task is created.
 - **native**, **first-send**: only new provable intents; old restored starts,
   offline pending requests and first messages from a prior epoch require
-  deliberate retry. A failed first-send is not guessed to be unsent.
+  deliberate retry. The web retains a delayed first-message record rather
+  than reconstructing its timer after controller loss. A failed first-send is not guessed to be unsent.
 - **recovery**: resumes automatic recovery/provider retry only after rearm.
   Old lost shells and old provider cuts stay for deliberate recovery; an
   already running session observed after rearm may be captured for future

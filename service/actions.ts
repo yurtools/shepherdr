@@ -124,19 +124,21 @@ function drain() {
 
 // An Assistant whose CLI showed a screen of its own (trust this folder) before hc could hand it its first message: the
 // template's words and the task go once it is idle past that screen, as the window's chat does (mods/chat follow()).
-function firstWhenIdle(hub: Hub, addr: string, text: string, epoch: number, onDeferred: (message:string)=>void) {
-  const born = Date.now();
+function firstWhenIdle(hub: Hub, addr: string, pending: {text:string,at:number,epoch:number}, onDeferred: (message:string)=>void, stillPending:()=>boolean, clear:()=>Promise<void>) {
+  const {text,epoch,at:born}=pending;
   const until = Date.now() + 15 * 60_000;
   const timer = setInterval(async () => {
     const t: any = hub.terminals.get(addr);
-    if (!t || t.state !== "live" || (t.turn ?? 0) > 0 || Date.now() > until) return clearInterval(timer);
+    if (!t || t.state !== "live" || (t.turn ?? 0) > 0 || Date.now() > until || !stillPending()) return clearInterval(timer);
     if (t.status?.state !== "idle") return;
     clearInterval(timer);
     if(!addr.includes("/"))try{
       await withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{kind:"web-first",lane:"first-send",born,epoch},async permit=>{
         const latest:any=hub.terminals.get(addr);
         if(!latest||latest.state!=="live"||latest.turn>0||latest.created_ms!==t.created_ms||latest.pid!==t.pid||latest.status?.state!=="idle")throw new Error("The Assistant changed. Send the message deliberately.");
+        if(!stillPending())throw new Error("The pending first message changed.");
         await permit.effect(()=>hub.send(addr,text));
+        await clear();
       });
     }catch(e){onDeferred(String(e instanceof Error?e.message:e));}
   }, 2000);
@@ -745,7 +747,17 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     // what the person asked, for its chat to show apart from the template (the window's data/chat-first)
     const first = join(appHome(), "data", "chat-first");
     const addr = sp.machine && !String(out.address).includes("/") ? `${sp.machine}/${out.address}` : String(out.address);
-    if (out.first_message?.sent === false && tpl.words) {if(sp.machine)throw new Error("The remote Assistant started but did not take the message. Your text is retained; reopen and retry deliberately.");firstWhenIdle(hub, addr, `${tpl.words}\n\n${task}`,permit.epoch,why=>{if(typeof b.cid==="string")noteFailed(addr,b.cid,why);});}
+    if(out.first_message?.sent===false&&tpl.words){
+      if(sp.machine)throw new Error("The remote Assistant started but did not take the message. Your text is retained; reopen and retry deliberately.");
+      const shared=compat.shared,key="workspace.role.first";
+      if(!shared)throw new Error("The Assistant started but its pending first message could not be retained. Retry deliberately.");
+      const pending={source:"web",text:`${tpl.words}\n\n${task}`,at:Date.now(),epoch:permit.epoch};
+      await shared.set(key,{...(shared.value(key)??{}),[addr]:pending});
+      const stillPending=()=>JSON.stringify(shared.value(key)?.[addr])===JSON.stringify(pending);
+      firstWhenIdle(hub,addr,pending,why=>{if(typeof b.cid==="string")noteFailed(addr,b.cid,why);},stillPending,async()=>{
+        if(stillPending()){const left={...(shared.value(key)??{})};delete left[addr];await shared.set(key,left);}
+      });
+    }
     try { mkdirSync(first, { recursive: true }); writeFileSync(writable(join(first, `${String(slot ?? addr).replace(/[^\w.-]/g, "_")}.txt`)), text); } catch {}
     return { ok: true, started: true };
     });

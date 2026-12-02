@@ -79,6 +79,23 @@ class IndependentAdvice(unittest.TestCase):
         self.assertFalse(self.ans.exists())
         print("Advice held and released: no worker or decision; only deliberate rearm and new request permit a worker.")
 
+    def test_old_queued_advice_requires_a_new_explicit_request(self):
+        from herdr_task import admission
+        self.assertEqual(self.request()["state"],"processing")
+        old=self.state()["attempt"]
+        admission.control("hold","advice-hold",revision=admission.status()["revision"])
+        self.assertEqual(self.request()["state"],"busy")
+        self.assertEqual(self.state()["attempt"],old)
+        admission.control("release","advice-hold")
+        admission.control("rearm","advice-hold",lane="advice")
+        D.worker_pass()
+        self.start.assert_not_called()
+        self.assertEqual(self.request()["state"],"processing")
+        self.assertNotEqual(self.state()["attempt"],old)
+        D.worker_pass()
+        self.start.assert_called_once()
+        self.assertFalse(self.ans.exists())
+
     def test_blocked_requester_and_busy_or_missing_owner_use_no_owner_lookup(self):
         for _ in range(3):
             self.file.unlink(missing_ok=True)

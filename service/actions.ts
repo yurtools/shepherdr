@@ -23,7 +23,7 @@ import { sameFeatureBinding } from "../core/task-owner.js";
 import type { Compat } from "./compat.ts";
 import { worktreeAct } from "./worktrees.ts";
 import { layoutScript } from "./layout-scripts.ts";
-import { noteFailed, noteWithdrawn, once, wasWithdrawn } from "./send-once.ts";
+import { noteFailed, noteWithdrawn, once, onceFeature, wasWithdrawn } from "./send-once.ts";
 import { execTemplate } from "./spaces.ts";
 import * as MA from "../core/machine-add.js";
 import { exec } from "./model.ts";
@@ -260,16 +260,17 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if(b.type==='send') {
       const a=f.addr(key), reader=a&&compat.reader?.(a);
       if(!a||!reader||b.hold)throw new Error('Open the verified Feature Chat before sending. Held sends are unavailable for linked Features.');
-      const send=async(again:boolean)=>{
-        if(again)throw new Error('The previous delivery may be in the input box. Inspect the exact terminal before retrying.');
-        const guarded=await f.delivery(key,hub,reader,b.remoteHistory);
+      if(typeof b.cid!=='string'||!b.cid||b.cid.length>80)throw new Error('Use the original Feature message request identity.');
+      if(Array.isArray(b.attachments)&&b.attachments.length)throw new Error('Linked Feature attachments are unavailable until owner-scoped transfer is verified.');
+      const send=async(claim:()=>void)=>{
+        const guarded=await f.delivery(key,hub,reader,b.remoteHistory,claim);
         if(guarded.address!==a)throw new Error(REMOTE_UNREADY);
         const quote=typeof b.reply==='string'?reader.conv?.items?.find((x:any)=>x.id===b.reply)?.text:null;
         if(b.reply&&!quote)throw new Error('The quoted reply changed.');
         const tags=mentionedIn(String(b.text??''),compat.tasksFor(key)).map((x:any)=>taskTag(x,x.ref)).join('');
-        return sendNow(hub,{...b,addr:a,quote,tags},compat,again,guarded);
+        return sendNow(hub,{...b,addr:a,quote,tags},compat,false,guarded);
       };
-      return typeof b.cid==='string'&&b.cid ? once(`${key}:${b.cid.slice(0,80)}`,send) : send(false);
+      return onceFeature(`${key}:${b.cid}`,send);
     }
     if(b.type==='chat-refresh'||b.type==='earlier'){
       const a=f.addr(key);if(!a)throw new Error(REMOTE_UNREADY);
@@ -558,7 +559,8 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   if ((b?.type === "tab-close" || b?.type === "tab-move" || b?.type === "tab-end") && typeof b.tab === "string" && /^[\w./:-]{1,200}$/.test(b.tab)) {
     // the tab bar's ×, a tab dragged onto another (index: from 1), and the pane header's End agent (its agent ends, its
     // tab closes), as the window's
-    if(compat.nativeFeatureTab?.(b.tab)||featureChat(b.chat))throw new Error('Use the durable Feature view, not a native tab address.');
+    const targeted=typeof b.chat==='string'?compat.addrOf(b.chat):null;
+    if(compat.nativeFeatureTab?.(b.tab)||featureChat(b.chat)||targeted&&nativeFeatureWeb(hub.terminals.get(targeted),targeted))throw new Error('Use the durable Feature view, not a native tab address.');
     if (b.type === "tab-end" && typeof b.chat === "string") { const a = compat.addrOf(b.chat); if (a) await hc(["kill", a]); }
     const r = b.type === "tab-move"
       ? await run(["herdr-app", "do", "tab.move", "--id", b.tab, "--index", String(Math.max(1, Math.floor(Number(b.index) || 1)))])

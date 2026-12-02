@@ -1,4 +1,7 @@
 import {expect,test} from 'bun:test';
+import {mkdtempSync, writeFileSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import {Compat} from './compat';
 import {webFeatures} from './web-features';
 import {REMOTE_FEATURES_ENABLED} from '../core/feature-launch.js';
@@ -39,7 +42,7 @@ test('late listing cannot replace another core or resurrect offline ownership; r
 
 test('chosen reply once, lost create and lost start reconcile original request; wrong helper, profile and stale reply refuse',async()=>{
  const f=fixture(), body={type:'feature-create',target:a,id:newId,request:newRequest,name:'From reply',source:{chat:'p:alpha:sp1',history:'h1',message:'chosen',text:reply.text}};
- f.setCap(false);await expect(f.features.action(body)).rejects.toThrow('compatible web Feature helper');expect(f.launches).toEqual([]);
+ f.setCap(false);await expect(f.features.action(body)).rejects.toThrow('compatible integrated Feature helper');expect(f.launches).toEqual([]);
  f.setCap(true);await expect(f.features.action({...body,source:{...body.source,text:'Stale'}})).rejects.toThrow('selected reply changed');
  f.loseCreate();await expect(f.features.action(body)).rejects.toThrow('lost create result');
  const create=f.calls.find(x=>x.w.op==='create-native');expect(create.on).toBe('alpha');expect(create.w.context.match(/Chosen objective/g)).toHaveLength(1);expect(create.w.context).toContain('Earlier context');expect(create.w.context).not.toContain('Not selected');
@@ -109,4 +112,99 @@ test('late exact reply verification refuses a source row edited before the owner
  await Bun.sleep(5);f.reader.conv.items=f.reader.conv.items.map(x=>x.id==='chosen'?{...x,text:'Changed reply'}:x);release();
  await expect(pending).rejects.toThrow('reply changed');
  expect(f.calls.some(x=>x.w.op==='create-native')).toBe(false);expect(f.launches).toEqual([]);
+});
+
+test('a helper failure without its own cache cannot erase the service’s last known Feature',async()=>{
+ const f=fixture();await f.features.refresh(a);
+ const call=f.controller.list.bind(f.controller);
+ f.controller.list=async()=>({status:'unsupported',stale:false,features:null,fetchedAt:null,error:'Older helper'});
+ await f.features.refresh(a);
+ expect(f.features.addr(key)).toBeNull();
+ expect(f.features.tabs('alpha/sp1')[0]).toMatchObject({term:key,feature:{stale:true,state:'unavailable'}});
+ expect(f.features.listing('alpha/sp1')).toMatchObject({status:'unsupported',stale:true});
+ f.controller.list=async()=>({status:'error',stale:true,features:[],fetchedAt:null,error:'Failed cached empty result'});
+ await f.features.refresh(a);
+ expect(f.features.addr(key)).toBeNull();
+ expect(f.features.tabs('alpha/sp1')[0]).toMatchObject({term:key,feature:{stale:true,state:'unavailable'}});
+ f.controller.list=call;await f.features.refresh(a);
+ expect(f.features.addr(key)).toBe('alpha/t1');
+});
+
+test('a Feature send cannot outlive the selected reader history or a link disconnect',async()=>{
+ const f=fixture();await f.features.refresh(a);
+ const reader={kind:'codex',pid:11,path,historyKey:'selected',epoch:1};
+ const first=await f.features.delivery(key,f.hub,reader,'selected');
+ reader.historyKey='replacement';
+ expect((await first.io.hc(['send',first.address,'old draft'])).code).not.toBe(0);
+ expect(f.sends).toEqual([]);
+ const second=await f.features.delivery(key,f.hub,reader,'replacement');
+ f.links[0].state='offline';f.snap();
+ f.links[0].state='connected';f.snap();await f.features.refresh(a);
+ expect((await second.io.hc(['send',second.address,'old connection'])).code).not.toBe(0);
+ expect(f.sends).toEqual([]);
+ const third=await f.features.delivery(key,f.hub,reader,'replacement');
+ expect((await third.io.hc(['send',third.address,'explicit retry'])).code).toBe(0);
+ expect(f.sends).toEqual([['alpha/t1','explicit retry','idle']]);
+});
+
+test('an uncertain Feature send receipt must never replay the same outbox request',async()=>{
+ const data=process.env.SHEPHERDR_DATA;
+ // The root suite includes other fixtures that replace and remove their
+ // SHEPHERDR_DATA. The actual receipt ledger needs its own existing folder.
+ process.env.SHEPHERDR_DATA=mkdtempSync(join(tmpdir(),'feature-send-receipt-'));
+ try{
+  const f=fixture();await f.features.refresh(a);
+  f.compat.reader=(addr:string)=>addr==='alpha/t1'?{kind:'codex',pid:11,path,historyKey:'exact',epoch:1}:null;
+  let dispatched=0;
+  f.hub.send=async()=>{dispatched++;return {code:1,stdout:'',stderr:'Lost the delivery receipt'};};
+  const body={type:'send',chat:key,text:'One request',cid:'stage5-uncertain-send',remoteHistory:'exact'};
+  await expect(act(f.hub,body,f.compat)).rejects.toThrow('may already have arrived');
+  await expect(act(f.hub,body,f.compat)).rejects.toThrow('may already have arrived');
+  expect(dispatched).toBe(1);
+ }finally{if(data===undefined)delete process.env.SHEPHERDR_DATA;else process.env.SHEPHERDR_DATA=data;}
+
+});
+
+test('Feature send refuses unverified attachments and missing message identity before dispatch',async()=>{
+ const f=fixture();await f.features.refresh(a);
+ f.compat.reader=(addr:string)=>addr==='alpha/t1'?{kind:'codex',pid:11,path,historyKey:'exact'}:null;
+ const body={type:'send',chat:key,text:'One request',remoteHistory:'exact'};
+ await expect(act(f.hub,body,f.compat)).rejects.toThrow('request identity');
+ await expect(act(f.hub,{...body,cid:'with-file',attachments:['/synthetic/a.png']},f.compat)).rejects.toThrow('owner-scoped transfer');
+ expect(f.sends).toEqual([]);
+});
+
+test('gated native Feature tabs cannot reappear as generic web tabs when parked or on their owner',async()=>{
+ const {spacesFromDoc}=await import('../core/spaces.js');
+ const root={spaces:[{id:'sp1',name:'Twin',folder,tabs:[
+  {id:'parked',name:'Parked native Feature',root:{content:{mod:'chat',props:{role:'feature',featureBinding:{owner:'core-alpha',space:'sp1',id:'f1',request,terminal:'t8'},terminal:'t8'}}}},
+  {id:'live',name:'Live native Feature',root:{content:{terminal:'t1'}}},
+  {id:'ordinary',name:'Ordinary chat',root:{content:{terminal:'t0'}}}
+ ]}]};
+ const f=fixture(), c=new Compat();
+ (c as any).terminalsOf=(addr:string)=>f.terms.get(addr);
+ f.terms.set('t1',{...f.alphaTerm,address:'t1'});
+ f.terms.set('t0',{address:'t0',state:'live',labels:{'herdr.role':'feature','herdr.feature':'legacy-local'}});
+ const spaces=[...spacesFromDoc(root,'alpha' as any),...spacesFromDoc(root,null)];
+ const snap=c.snapshot({host:'local',user:'Person',spaces,machines:[{name:'alpha',state:'connected',coreId:a.owner,here:false},{name:'local',state:'connected',here:true}],sections:[],rows:[]});
+ expect(c.nativeFeatureTab('alpha/parked')).toBe(true);
+ expect(c.nativeFeatureTab('parked')).toBe(true);
+ expect(c.nativeFeatureTab('alpha/live')).toBe(true);
+ expect(c.nativeFeatureTab('live')).toBe(true);
+ expect(c.nativeFeatureTab('ordinary')).toBe(false);
+ expect(snap.places.find(p=>p.id==='alpha/sp1')?.tabs?.map(t=>t.id)).toEqual(['alpha/ordinary']);
+ expect(snap.places.find(p=>p.id==='sp1')?.tabs?.map(t=>t.id)).toEqual(['ordinary']);
+ expect(c.addrOf('t:alpha/t8')).toBeNull();
+ expect(c.addrOf('t:t1')).toBeNull();
+ expect(c.addrOf('t:t0')).toBe('t0');
+ // A direct stale tab command must refuse before touching any host. Point
+ // at an inert executable even if a future regression crosses the guard.
+ const fake=join(mkdtempSync(join(tmpdir(),'feature-tab-command-')),'herdr-app');
+ writeFileSync(fake,'#!/bin/sh\nexit 1\n',{mode:0o755});
+ const before=process.env.SHEPHERDR_HERDR_APP;process.env.SHEPHERDR_HERDR_APP=fake;
+ try{
+  await expect(act(f.hub,{type:'tab-rename',tab:'alpha/parked',name:'Wrong'},c)).rejects.toThrow('durable Feature');
+  await expect(act(f.hub,{type:'tab-close',tab:'parked'},c)).rejects.toThrow('durable Feature');
+  await expect(act(f.hub,{type:'tab-move',tab:'alpha/live',index:1},c)).rejects.toThrow('durable Feature');
+ }finally{if(before===undefined)delete process.env.SHEPHERDR_HERDR_APP;else process.env.SHEPHERDR_HERDR_APP=before;}
 });

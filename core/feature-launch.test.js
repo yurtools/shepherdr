@@ -65,9 +65,9 @@ function fixture() {
   if(w.owner!==alpha.owner)return ok({version:1,owner:beta.owner,space:'sp1',features:[{id:'f1',space:'sp1',name:'Beta'}]});
   let result={version:1,owner:alpha.owner,space:'sp1'};
   if(w.generation&&JSON.stringify(w.generation)!==JSON.stringify(rec.sessionOwner))throw Error('Stale Feature generation');
-  if(w.op==='capabilities')result.capabilities={catalog:1,nativeFreshStart:1,nativeSession:1,remoteLaunch:false,featureTemplatePresent:true,approvalHelperPresent:true};
+  if(w.op==='capabilities')result.capabilities={catalog:1,nativeFreshStart:1,nativeSession:1,nativeTasks:1,webIntent:1,remoteLaunch:false,featureTemplatePresent:true,approvalHelperPresent:true};
   else if(w.op==='list')result.features=[rec];
-  else if(w.op==='create-native')result.feature={...rec,started:false,context:w.context,source:w.source};
+  else if(w.op==='create-native')result.feature={...rec,started:false,launchIntent:w.request,context:w.context,source:w.source};
   else if(w.op==='session-sync'||w.op==='session-check'){
    const stamp={...terminalStamp(t),address:'t1'},p=rec.sessionOwner??rec.launch.receipt;
    const {binding,...identity}=stamp;
@@ -159,16 +159,16 @@ test('scoped list, create, exact reply, rename and status never use controller f
  expect(featureKey(alpha,'f1')).not.toBe(featureKey({...alpha,owner:'other-core'},'f1'));
  expect((await f.io.catalog.list(alpha)).features[0].name).toBe('Named Feature');
  expect((await f.io.catalog.list(beta)).features[0].name).toBe('Beta');
- await c.create(alpha,{id:'f1',name:'From plus',folder:'/controller/cwd',settings:{agent:'claude'}});
+ await c.create(alpha,{id:'f1',request,name:'From plus',folder:'/controller/cwd',settings:{agent:'claude'}});
  const create=f.requests.at(-1).w;
- expect(create).toEqual({id:'f1',name:'From plus',op:'create-native',version:1,owner:alpha.owner,space:'sp1'});
- await c.createFromReply(alpha,'f1',{address:f.t.address,kind:'codex',path,items,row:reply});
+ expect(create).toEqual({id:'f1',request,name:'From plus',op:'create-native',version:1,owner:alpha.owner,space:'sp1'});
+ await c.createFromReply(alpha,{id:'f1',request},{address:f.t.address,kind:'codex',path,items,row:reply});
  expect(f.requests.at(-1).w.source).toEqual({session,message:'reply'});
  expect(f.requests.at(-1).w.context).not.toContain('Unrelated later reply');
  const count=f.requests.length;
- await expect(c.createFromReply(alpha,'f1',{address:f.peer.address,kind:'codex',path,items,row:reply})).rejects.toThrow('owner space');
- await expect(c.createFromReply(alpha,'f1',{address:f.t.address,kind:'codex',path:'/different'+path,items,row:reply})).rejects.toThrow('another conversation');
- await expect(c.createFromReply(alpha,'f1',{address:f.t.address,kind:'codex',path,items,row:{...reply,of:'stale'}})).rejects.toThrow();
+ await expect(c.createFromReply(alpha,{id:'f1',request},{address:f.peer.address,kind:'codex',path,items,row:reply})).rejects.toThrow('owner space');
+ await expect(c.createFromReply(alpha,{id:'f1',request},{address:f.t.address,kind:'codex',path:'/different'+path,items,row:reply})).rejects.toThrow('another conversation');
+ await expect(c.createFromReply(alpha,{id:'f1',request},{address:f.t.address,kind:'codex',path,items,row:{...reply,of:'stale'}})).rejects.toThrow();
  expect(f.requests.length).toBe(count);
  await c.rename(alpha,'alpha/f1','Changed'); await c.status(alpha,'f1','completed');
  expect(f.rec().name).toBe('Changed');expect(f.rec().status).toBe('completed');
@@ -367,4 +367,31 @@ test('an old helper cannot start a native Feature or recover a captured shell vi
  f.t.pid=20;f.t.foreground={name:'bash',pid:20,cwd:folder};f.t.status=null;
  await expect(c.restore(alpha,'f1',request)).rejects.toMatchObject({status:'unsupported'});
  expect(f.requests.some(r=>r.w.op==='fresh-start')).toBe(false);expect(f.commands.some(q=>q[0]==='recover')).toBe(false);
+});
+
+// Stage 5: native + and reply use the same immutable create/start request as
+// web. An older helper must not get a weaker unbound create or startup.
+test('integrated native create binds the original request before any start',async()=>{
+ const f=fixture(),c=f.controller;
+ const original=f.io.catalog.call.bind(f.io.catalog);
+ f.io.catalog.call=async(...args)=>{
+  const r=await original(...args);
+  if(args[1]==='capabilities')return {...r,nativeTasks:1,webIntent:1};
+  if(args[1]==='create-native')return {...r,launchIntent:args[2].request};
+  return r;
+ };
+ const intent={id:'f1',request:'native-request',name:'From plus'};
+ const created=await c.create(alpha,intent);
+ expect(f.requests.at(-1).w.request).toBe(intent.request);
+ expect(created.launchIntent).toBe(intent.request);
+});
+
+test('stage 3-only helper cannot create or claim a new integrated Feature',async()=>{
+ const f=fixture(),c=f.controller;
+ const call=f.io.catalog.call.bind(f.io.catalog);
+ f.io.catalog.call=async(...args)=>{const r=await call(...args);if(args[1]==='capabilities'){const {nativeTasks,webIntent,...old}=r;return old;}return r;};
+ // The helper predates the integrated intent and task capability.
+ await expect(c.create(alpha,{id:'f1',request:'native-request',name:'New'})).rejects.toMatchObject({status:'unsupported'});
+ await expect(c.start(alpha,'f1',request)).rejects.toMatchObject({status:'unsupported'});
+ expect(f.requests.some(r=>['create-native','fresh-start'].includes(r.w.op))).toBe(false);
 });

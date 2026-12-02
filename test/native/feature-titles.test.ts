@@ -70,3 +70,23 @@ test('Rename edits the durable feature while an ordinary tab still uses the host
  ts[0].labels={};state.set('coordinator.slots',{});actions=[];renameTab(ss[0].tabs[0]);viewProps=actions.at(-1)[1].props;
  expect(viewProps.title).toBe('Rename tab');p.text='Manual tab';p.submit();expect(actions.at(-1)).toEqual(['tab.rename',{id:'tab',name:'Manual tab'}]);
 });
+
+test('native + and direct dialog refuse linked creation; local owner-native rows cannot enter legacy launch',async()=>{
+ const {startFeature,openFeature,nativeRemoteFeatures}=await import('../../mods/workspace-launchers/features.js');
+ const {queueNativeFeature}=await import('../../mods/workspace-launchers/native-feature-routing.js');
+ const {default:Launchers}=await import('../../mods/workspace-launchers/main.js');
+ const linked={id:'alpha/space',machine:'alpha',name:'Peer twin',folder:rec.folder,tabs:[],active:true};
+ ss.push(linked);ss[0].active=false;
+ startFeature(linked);
+ const dialog:any=Object.create(Launchers.prototype);dialog.mode='feature';dialog.space=linked.id;dialog.fields={name:{value:()=>rec.name}};
+ dialog.save(cx);
+ expect(dialog.error).toContain('local spaces only');
+ expect(()=>queueNativeFeature({type:'create',scope:{machine:'alpha',owner:'core-alpha',space:'space'},name:'No launch'})).toThrow('local spaces only');
+ expect(()=>nativeRemoteFeatures()).toThrow('local spaces only');
+ await expect(openFeature({...rec,creation:'owner-native-digest'})).rejects.toThrow('local spaces only');
+ expect(state.get('workspace.feature.request')).toBeUndefined();
+ expect(actions).toEqual([]);
+ // A local legacy Feature + still opens its own dialog.
+ startFeature(ss[0]);
+ expect(actions.at(-1)).toMatchObject(['overlay',{props:{mode:'feature',space:rec.space}}]);
+});

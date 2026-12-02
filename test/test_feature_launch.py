@@ -246,7 +246,14 @@ class FreshFeature(unittest.TestCase):
         print("Missing template, hook, profile, CLI and unreadable policy: refused before the launch claim.")
 
     def test_duplicate_cross_client_claim_lost_reply_and_late_reconciliation(self):
-        self.create()
+        # Both stage-5 clients bind the original request at create time.
+        first_row = self.create(request="request")
+        self.assertEqual(self.create(request="request"), first_row)
+        with self.assertRaisesRegex(F.CatalogError, "different create request"):
+            self.create(request="other-request")
+        with self.assertRaisesRegex(F.CatalogError, "different durable create intent"):
+            self.start("other-request")
+        self.assertEqual(self.run_calls, [])
         self.reply = None
         self.release = threading.Event()
         with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
@@ -254,7 +261,7 @@ class FreshFeature(unittest.TestCase):
             self.assertTrue(self.started.wait(5))
             two = pool.submit(self.start)
             self.assertEqual(two.result(timeout=5)["launch"]["state"], "starting")
-            with self.assertRaisesRegex(F.CatalogError, "different fresh-start claim"):
+            with self.assertRaisesRegex(F.CatalogError, "different durable create intent"):
                 self.start("other-request")
             self.release.set()
             result = one.result(timeout=5)

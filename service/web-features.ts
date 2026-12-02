@@ -113,7 +113,9 @@ export class WebFeatures {
       catch(e) { listing={scope,status:'offline',stale:true,features:this.listings.get(k)?.features??null,error:message(e)}; }
       if(!current())return;
       const old=this.listings.get(k);
-      if(listing.stale && !listing.features) listing.features=old?.features??null;
+      // Only an authoritative successful list may remove known rows. An
+      // unsupported/failed helper can lack its own cache (stale:false).
+      if(listing.status!=='ok'||listing.stale)listing={...listing,stale:true,features:old?.features??listing.features??null};
       const found=new Set<string>(), next=new Map<string,Entry>();
       for (const row of listing.features??[]) {
         if (!row.creation) continue; // legacy/misplaced records are not native owner launches
@@ -133,6 +135,7 @@ export class WebFeatures {
       }
       if(!current())return;
       this.listings.set(k,listing);
+      if(listing.stale)for(const e of this.entries.values())if(this.scopeKey(e.ref)===k){e.live=undefined;e.taskScope=undefined;e.error=listing.error??'Owner unavailable';}
       for(const [key,e] of next)this.entries.set(key,e);
       if(!listing.stale)for(const [key,e] of this.entries)if(this.scopeKey(e.ref)===k&&!found.has(key))this.entries.delete(key);
       this.changed();
@@ -157,19 +160,36 @@ export class WebFeatures {
   taskScope(key:string) { return this.entry(key)?.taskScope; }
   unavailable(key:string): Chat { const e=this.entry(key); return {key,cli:e?.row.kind??'',messages:[],remote:true,notice:'remote-unready',note:e?.error??'The saved Feature is not ready. Reopen its exact conversation.',working:false}; }
   async verify(key:string, reader?:any) {
+    const selected=parseFeatureRoute(key);
+    if(!selected)throw new Error('Invalid Feature route.');
+    const k=this.scopeKey(selected), epoch=this.scopeEpochs.get(k)??0;
     const c=this.controller(), {ref,s,id}=await this.resolve(key,c), e=this.entry(key);
     if(!e?.row.launch?.request)throw new Error('This Feature has no verified launch claim.');
     const before=reader&&[reader.path,reader.pid,reader.historyKey,reader.epoch];
     const live=await c.verifiedOwner(s,id,e.row.launch.request,null,true);
-    if(!same(this.entry(key)?.ref,ref) || !this.connected.has(this.scopeKey(s)) || e.row.creation!==live.record.creation || (e.row.session && live.record.session!==e.row.session) ||
+    if(!this.enabled() || epoch!==(this.scopeEpochs.get(k)??0) || !same(this.entry(key)?.ref,ref) || !this.connected.has(this.scopeKey(s)) || e.row.creation!==live.record.creation || (e.row.session && live.record.session!==e.row.session) ||
       (reader && (!same(before,[reader.path,reader.pid,reader.historyKey,reader.epoch])||!reader.path || reader.pid!==live.stamp.foreground || !sameSession(live.record.kind,live.record.log,reader.path))))throw new Error(REMOTE_UNREADY);
     return live;
   }
-  async delivery(key:string,hub:Hub,reader:any,history:string) {
-    if(!reader?.historyKey || history!==reader.historyKey)throw new Error(REMOTE_UNREADY);
-    const live=await this.verify(key,reader), epoch=hub.connectionEpoch, address=live.address;
-    const io=remoteChatIo({hc:checkedHC(hub,epoch),send:(a:string,text:string,condition:'idle'|'working')=>epoch===hub.connectionEpoch?hub.send(a,text,condition):Promise.resolve(remoteFailure()),sleep:(ms:number)=>Bun.sleep(ms),status:()=>hub.terminals.get(address)?.status?.state??null,
-      checkSession:async()=>{const now=await this.verify(key,reader);return epoch===hub.connectionEpoch&&now.address===address&&same(now.stamp,live.stamp)&&same(now.record.sessionOwner,live.record.sessionOwner);}},address,live.record.kind,expectedStamp(live.terminal));
+  async delivery(key:string,hub:Hub,reader:any,history:string,claim=()=>{}) {
+    const ref=parseFeatureRoute(key);
+    if(!ref || !reader?.historyKey || history!==reader.historyKey)throw new Error(REMOTE_UNREADY);
+    const k=this.scopeKey(ref), scopeEpoch=this.scopeEpochs.get(k)??0, epoch=hub.connectionEpoch;
+    const readerIdentity=()=>[reader.kind,reader.path,reader.pid,reader.historyKey,reader.epoch];
+    const original=readerIdentity();
+    const selected=()=>hub.connected&&epoch===hub.connectionEpoch&&this.enabled()&&
+      this.connected.has(k)&&scopeEpoch===(this.scopeEpochs.get(k)??0)&&
+      same(this.entry(key)?.ref,ref)&&same(readerIdentity(),original);
+    const live=await this.verify(key,reader), address=live.address;
+    if(!selected())throw new Error(REMOTE_UNREADY);
+    const io=remoteChatIo({hc:checkedHC(hub,epoch),send:(a:string,text:string,condition:'idle'|'working')=>{
+      if(!selected())return Promise.resolve(remoteFailure());
+      // The service records the exact outbox intent before crossing the
+      // conditional input boundary. A missing receipt must not replay it.
+      claim();
+      return hub.send(a,text,condition);
+    },sleep:(ms:number)=>Bun.sleep(ms),status:()=>hub.terminals.get(address)?.status?.state??null,
+      checkSession:async()=>{if(!selected())return false;const now=await this.verify(key,reader);return selected()&&now.address===address&&same(now.stamp,live.stamp)&&same(now.record.sessionOwner,live.record.sessionOwner);}},address,live.record.kind,expectedStamp(live.terminal));
     await io.verify(); return {address,io};
   }
   async verifyTask(machine:string,expected:any) {
@@ -197,8 +217,7 @@ export class WebFeatures {
       if(typeof b.name!=='string'||b.name.length>80)throw new Error('Use a Feature name of up to 80 characters.');
       const input=JSON.stringify([b.name,b.source??null]);
       return this.exclusive(key,async()=>{
-        const cap=await c.call(s,'capabilities',{});
-        if(cap.webIntent!==1||cap.nativeTasks!==1)throw new Error('The owner needs a compatible web Feature helper.');
+        await c.requireCapability(s,true);
         // A lost create reply is reconciled by the durable request in the
         // exact row, not by re-reading a newer source conversation.
         let row:any;
@@ -225,10 +244,7 @@ export class WebFeatures {
             prepared={request:b.request,input,intent};this.prepared.set(key,prepared);
           }
           await this.target(s,c);
-          const {id,name,context,source,autoName,request}=prepared.intent;
-          await c.requireCapability(s);
-          row=await c.call(s,'create-native',{id,name,context,source,autoName,request});
-          if(row.launchIntent!==request)throw new Error('The owner did not retain the create intent.');
+          row=await c.create(s,prepared.intent);
         }
         // Reusing the claim after a lost result observes only. Never start
         // an unrelated row or automatically replay its original prompt.
@@ -242,7 +258,7 @@ export class WebFeatures {
     if(b.type==='feature-rename') { await c.rename(s,id,b.name); }
     else if(b.type==='feature-status') { await c.status(s,id,b.status); }
     else if(b.type==='feature-reopen') { await c.restore(s,id,row.launch?.request??'',{resume:true}); }
-    else if(b.type==='feature-start') { const cap=await c.call(s,'capabilities',{});if(cap.webIntent!==1||cap.nativeTasks!==1)throw new Error('The owner needs a compatible web Feature helper.');if(!row.launchIntent)throw new Error('No original web create intent.');await c.start(s,id,row.launchIntent); }
+    else if(b.type==='feature-start') { await c.requireCapability(s,true);if(!row.launchIntent)throw new Error('No original web create intent.');await c.start(s,id,row.launchIntent); }
     else throw new Error('Unknown Feature action.');
     await this.refreshAfter(s); return {ok:true,key:featureRoute(ref)};
   }

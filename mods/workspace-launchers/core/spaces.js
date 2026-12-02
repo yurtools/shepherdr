@@ -105,6 +105,16 @@ function terminalsIn(node, out = []) {
   return out;
 }
 
+// This marker is a refusal hint only. A saved Chat with native Feature
+// binding can outlive its terminal observation; generic web tab controls
+// must not treat that absence as permission to mutate the native view.
+function nativeFeatureIn(node) {
+  if(!node || typeof node!=="object")return false;
+  const c=node.content;
+  return (c?.mod==="chat" && c.props && Object.prototype.hasOwnProperty.call(c.props,"featureBinding")) ||
+    (node.children??[]).some(nativeFeatureIn);
+}
+
 // One machine's spaces from its "herdr-app" document. machine: null here, else its name (ids then read
 // "<machine>/<id>", as the window's spaces() has them).
 export function spacesFromDoc(doc, machine = null) {
@@ -116,7 +126,7 @@ export function spacesFromDoc(doc, machine = null) {
     machine,
     name: s.name ?? "",
     folder: s.folder ?? "",
-    tabs: (s.tabs ?? []).map((t) => ({ id: at(t.id), name: t.name ?? "", terminals: terminalsIn(t.root).map(atTerm) })),
+    tabs: (s.tabs ?? []).map((t) => ({ id: at(t.id), name: t.name ?? "", terminals: terminalsIn(t.root).map(atTerm), ...(nativeFeatureIn(t.root)?{nativeFeature:true}:{}) })),
   }));
 }
 

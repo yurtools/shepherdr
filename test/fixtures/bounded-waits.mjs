@@ -33,7 +33,15 @@ function clock() {
 function method(file,name,next) {
   const text=source(file),start=text.indexOf(`  ${name}(`);
   assert.ok(start>=0,name);
-  return text.slice(start,text.indexOf(next,start));
+  const end=text.indexOf(next,start);
+  assert.ok(end>=0,`missing method boundary for ${file} ${name}`);
+  return text.slice(start,end);
+}
+function tasksWatch() {
+  // Include the actual watch and close, not refresh/source methods that
+  // follow them. Keep the accepted pre-lane boundary for before replays.
+  const file='mods/tasks/main.js', next=source(file).includes('\n  source(machine)')?'\n  source(machine)':'\n  // Every connected';
+  return method(file,'watch',next);
 }
 function makeMethod(text,env) {
   return new Function(...Object.keys(env),`return class {${text}}`)(...Object.values(env)).prototype;
@@ -71,7 +79,7 @@ for(const value of [undefined,false,null,[]]) test(`actual Tasks.watch: quiet fo
   const env={watchFolder:()=>{opens++;return d.promise;},dirs:()=>({tasks:'/fixture/tasks'})};
   // The helper is absent on the before tree; the original loop still runs here.
   try {Object.assign(env,await import(new URL('lib/bounded-wait.js',root)));}catch(e){if(e.code!=='ERR_MODULE_NOT_FOUND')throw e;}
-  const proto=makeMethod(method('mods/tasks/main.js','watch','\n  // Every connected'),env);
+  const proto=makeMethod(tasksWatch(),env);
   const self={load:async()=>{updates++;throw STOP;}};
   c.cx.spawn=fn=>{job=fn(c.cx).catch(e=>{if(e!==STOP)throw e;});};
   proto.watch.call(self,c.cx);await flush();
@@ -172,11 +180,15 @@ if(helper) {
 
   test('actual Tasks.watch rejection retries after five seconds, and close cancels its watch',async()=>{
     const c=clock(),a=deferred(),b=deferred();let opens=0,job,updates=0;
-    const proto=makeMethod(method('mods/tasks/main.js','watch','\n  // Every connected'),{...helper,watchFolder:()=>++opens===1?a.promise:b.promise,dirs:()=>({tasks:'/tasks'})});
-    const self={load:async()=>{updates++;}};c.cx.spawn=fn=>{job=fn(c.cx);};proto.watch.call(self,c.cx);await flush();
+    const proto=makeMethod(tasksWatch(),{...helper,watchFolder:()=>++opens===1?a.promise:b.promise,dirs:()=>({tasks:'/tasks'})});
+    let laneDisposals=0, revoked=0;
+    const self={load:async()=>{updates++;},sources:new Map([['',{lane:{dispose(){laneDisposals++;}}}]]),revokeMenu(){revoked++;}};c.cx.spawn=fn=>{job=fn(c.cx);};proto.watch.call(self,c.cx);await flush();
     a.reject(STOP);await flush();assert.equal(opens,1);assert.equal([...c.timers][0].ms,5000);assert.equal(updates,0);
     await c.tick();assert.equal(opens,2);
     proto.close.call(self);await job;assert.equal(b.cancellations,1);assert.equal(c.timers.size,0);
+    if(source('mods/tasks/main.js').includes('this.sources = new Map()')) {
+      assert.equal(self.closed,true);assert.equal(laneDisposals,1);assert.equal(revoked,1);
+    }
   });
 
   test('actual Inbox: bounded quiet polling, disposal/reopen, old cleanup cannot release the new guard',async()=>{

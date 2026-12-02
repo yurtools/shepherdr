@@ -33,7 +33,7 @@ function panel() {
   const p: any = Object.create(Tasks.prototype);
   p.watch = () => {}; p.loadRemote = () => {};
   p.init({}, cx);
-  p.query = query(); p.ready = true; p.width = 900;
+  p.query = query(); p.width = 900;
   p.lists = [
     { folder: '/shop', slug: 'shop', prefix: 'SHOP', name: 'Shop', tasks: [
       { id: 1, title: 'Needs attention', state: 'running' },
@@ -45,6 +45,7 @@ function panel() {
     ], automations: [{ title: 'Daily report' }] },
     { folder: '/other', slug: 'other', prefix: 'OTHER', name: 'Other', tasks: [{ id: 7, title: 'Working elsewhere', state: 'running' }] },
   ];
+  p.source(null).lane.good = { data: p.lists, contentKey: "fixture", authorityKey: "fixture" };
   p.live = (_list: any, task: any) => [1, 2, 7].includes(task.id) ? [{ address: `t${task.id}`, status: task.id === 1 ? 'blocked' : 'working' }] : [];
   p.statusLine = (p: any) => p.section;
   p.row = (p: any) => element().child(p.task.title);

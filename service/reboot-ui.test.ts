@@ -135,3 +135,15 @@ test('another controller hold can be cancelled and released only by its exact ow
   expect(v.state.plan).toBeNull()
   expect(f.calls.filter(c=>['stop','resume','rearm','confirm'].includes(c.op))).toHaveLength(0)
 })
+
+test('a deduplicated alias changing owner invalidates scope instead of following it',async()=>{
+  const {f,go,view}=await setup()
+  await go('hold');await go('freeze');const confirmation=stopConfirmation(view().state.plan)
+  await go('confirm',{confirmation});f.aliasDrift()
+  await go('stop',{owner:'core-local',target:'a'.repeat(64),confirmation})
+  expect(view().state.plan.invalidated).toBe(true)
+  expect(f.calls.filter(c=>c.op==='stop')).toHaveLength(0)
+  await go('cancel')
+  await go('release',{owner:'core-peer'})
+  expect(f.state['core-peer'].hold).toBeNull() // still the original frozen primary
+})

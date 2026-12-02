@@ -61,20 +61,28 @@ async function scopeOf(io, selected) {
   return {owners:owners.map(o=>({...o,names:o.aliases.map(a=>selected.find(s=>s.machine===a).name),unavailable:entries.find(e=>e.machine===o.machine)?.unavailable??null})),missing};
 }
 
-async function route(io, o) {
-  if(o.machine===null)must(await localId(io)===o.owner,'The local owner changed.');
-  else {
-    const matches=(await links(io)).filter(m=>m.name===o.machine);
-    must(matches.length===1&&matches[0].id===o.owner&&matches[0].state==='connected'&&(matches[0].session??null)===o.session&&[null,'default',undefined].includes(matches[0].session),'The frozen direct owner route changed or is unreachable.');
+async function route(io, o, verifyAliases=true) {
+  const aliases=verifyAliases?(o.aliases??[o.machine]):[o.machine];
+  if(aliases.includes(null))must(await localId(io)===o.owner,'The local owner changed.');
+  if(aliases.some(a=>a!==null)){
+    const list=await links(io);
+    for(const alias of aliases.filter(a=>a!==null)){
+      const matches=list.filter(m=>m.name===alias),m=matches[0];
+      // An offline alias can still identify the same reachable owner. A
+      // removed/reassigned alias cannot silently remain in a confirmed scope.
+      must(matches.length===1&&m.id===o.owner&&(m.session??'default')===(o.session??'default')&&
+        (alias!==o.machine||m.state==='connected'&&(m.session??null)===o.session),
+        'The frozen direct owner route or alias changed or is unreachable.');
+    }
   }
 }
-function guarded(io, o, before=async()=>{}) {
+function guarded(io, o, before=async()=>{},verifyAliases=true) {
   return {
     // Filter temporary links even for the stage-3 remoteConnection fence.
     hc: async args => args[0]==='machine' ? {code:0,stdout:JSON.stringify({machines:await links(io)})} : io.hc(args),
     invoke: async (argv,machine) => {
       must(machine===o.machine,'Attempted to change the frozen owner route.');
-      await route(io,o); await before(); const r=await io.invoke(argv,machine); await route(io,o); return r;
+      await route(io,o,verifyAliases); await before(); const r=await io.invoke(argv,machine); await route(io,o,verifyAliases); return r;
     },
   };
 }
@@ -84,7 +92,7 @@ const ctrl = async (io,s,o,op,extra,before) => {
   must(r.plan?.plan===s.plans[o.owner]&&r.plan.operation===s.operation&&r.plan.mode===s.mode&&r.plan.owner?.core===o.owner&&Array.isArray(r.plan.targets),'The owner returned a different preparation plan.');
   return r;
 };
-const adm = (io,o,fields,before) => admissionCall(guarded(io,o,before).invoke,o.machine,o.owner,fields);
+const adm = (io,o,fields,before,verifyAliases=true) => admissionCall(guarded(io,o,before,verifyAliases).invoke,o.machine,o.owner,fields);
 
 // Keep only redacted, necessary fields in the controller. Private resume
 // evidence stays owner-local. Counts never fall back to zero.
@@ -157,8 +165,9 @@ async function refresh(io,s,before, journalOnly=false) {
   for(const o of s.owners){
     const d=s.details[o.owner];d.fresh=false;
     if(!o.reachable)continue;
+    let admissionObserved=false;
     try{
-      d.admission=await adm(io,o,{op:'status'});
+      d.admission=await adm(io,o,{op:'status'},undefined,false);admissionObserved=true;
       d.issue=d.unsupported?'Unsupported core for best-effort terminal stop':null;
       if(activeHold(d,s)||released(d,s))d.holdUncertain=false;
       if(d.holdUncertain&&!activeHold(d,s)&&!released(d,s))d.issue='Hold outcome unknown. Inspect again before choosing another scope.';
@@ -169,7 +178,7 @@ async function refresh(io,s,before, journalOnly=false) {
         if(!frozen(s,o)&&s.plan)invalidate(s);
       }
       else if(s.phase==='preview')await inspectOwner(io,o,d,s.mode);
-    }catch(e){d.issue=msg(e);d.admission=null;d.fresh=false;if(frozen(s,o))invalidate(s);}
+    }catch(e){d.issue=msg(e);if(!admissionObserved)d.admission=null;d.fresh=false;if(frozen(s,o))invalidate(s);}
   }
   refreshPhase(s);
 }
@@ -289,8 +298,8 @@ export async function rebootUiAction(io,request) {
       // Read the exact hold independently of a lost receipt. Never create a
       // hold while cancelling, and never act on another operation.
       for(const o of s.owners){const d=s.details[o.owner];if(!d.holdAttempted)continue;
-        try{d.admission=await adm(io,o,{op:'status'},before);
-          if(activeHold(d,s)){d.admission=await adm(io,o,{op:'cancel',operation:s.operation},before);d.holdUncertain=false;}
+        try{d.admission=await adm(io,o,{op:'status'},before,false);
+          if(activeHold(d,s)){d.admission=await adm(io,o,{op:'cancel',operation:s.operation},before,false);d.holdUncertain=false;}
           else if(released(d,s))d.holdUncertain=false;
           else if(supersedingHold)d.holdUncertain=true;
           else if(!d.holdUncertain&&!d.admission.hold)d.holdAttempted=false;
@@ -304,7 +313,7 @@ export async function rebootUiAction(io,request) {
       d.admission=await adm(io,selected,{op:op==='cancel-existing'?'cancel':'release',operation:request.operation},before);
       d.issue=d.admission.hold?'Managed starts are already held on this owner.':d.unsupported?'Unsupported core for best-effort terminal stop':null;
     }else if(op==='release'||op==='rearm'){
-      d.admission=await adm(io,selected,{op,operation:s.operation,...(op==='rearm'?{lane:request.lane}:{})},before);
+      d.admission=await adm(io,selected,{op,operation:s.operation,...(op==='rearm'?{lane:request.lane}:{})},before,op!=='release');
       d.issue=null;invalidate(s);refreshPhase(s);
     }else{
       const extra={target:t.identity,...(op==='checkpoint'?{stage:request.stage}:{}),...(['abandon','resume-abandon'].includes(op)?{inspected:true}:{})};
@@ -383,7 +392,7 @@ export function preparationScreen(view, scope) {
       ].filter(Boolean).join(' · '),actions:a});
     }
     const uncertain=plan?.uncertain??d.inventory?.rows.filter(r=>r.state==='uncertain')??[];
-    return {name:namesOf(o),status:ownerState(s,o),counts:c?((s.plan&&!verifiedFrozen||d.unsupported)?'Eligible count unknown · observed: ':'')+roles.map(r=>roleName(r)+': '+c[r]).join(' · ')+' · Uncertain: '+c.uncertain+' · Excluded: '+c.excluded:'Agent count unknown',
+    return {name:namesOf(o),status:ownerState(s,o),counts:c?((s.plan&&!verifiedFrozen||d.unsupported||d.issue)?'Eligible count unknown · observed: ':'')+roles.map(r=>roleName(r)+': '+c[r]).join(' · ')+' · Uncertain: '+c.uncertain+' · Excluded: '+c.excluded:'Agent count unknown',
       detail:[existing?'Existing hold '+existing.operation+'. Recovery affects this owner only; no other controller plan is adopted.':null,o.aliases.length>1?'Aliases deduplicated by verified owner ID.':null,plan?.reason,reply?.priorUnknown?.length?'Earlier stop outcomes unknown: '+reply.priorUnknown.length:null,reply?.priorUncertain?.length?'Earlier uncertain candidates: '+reply.priorUncertain.length:null, d.admission?.claim?'Outstanding claim: '+d.admission.claim.kind+' / '+d.admission.claim.phase:null,plan?.capability?.available===false&&s.mode===STOP_NOW?'Compatible best-effort stop unavailable.':null].filter(Boolean).join(' '),
       targets,uncertain:uncertain.map(r=>[r.address,roleName(r.role),(r.reasons??[]).map(x=>typeof x==='string'?x:x.reason??x.message??x.code??'uncertain').join('; ')].filter(Boolean).join(' · ')),
       actions};
@@ -404,7 +413,7 @@ export function preparationScreen(view, scope) {
       actions.push(make('confirm','Confirm '+s.plan.verifiedCount+' verified target'+(s.plan.verifiedCount===1?'':'s')+' · best effort',{confirmation:stopConfirmation(s.plan)},'red'));
     if(!s.pending&&s.phase==='released')actions.push(make('discard','Finish / choose new scope'));
   }
-  const unknown=(s.plan?s.owners.filter(o=>!frozen(s,o)||!s.details[o.owner].admission).length:s.owners.filter(o=>!s.details[o.owner].inventory).length)+s.missing.length;
+  const unknown=(s.plan?s.owners.filter(o=>!frozen(s,o)||!s.details[o.owner].admission||s.details[o.owner].issue).length:s.owners.filter(o=>!s.details[o.owner].inventory).length)+s.missing.length;
   const currentCount=s.plan?s.plan.verifiedCount:sumTargets(s);
   const lines=[
     'Frozen scope: '+[...s.owners.map(namesOf),...s.missing.map(o=>o.name)].join(' · '),

@@ -20,12 +20,12 @@ export const fixtureMachines = [
 ] as const
 export const fixtureScope=fixtureMachines.map(m=>({machine:'here' in m?null:m.machine,name:m.name,coreId:m.coreId}))
 export function fakeOwners(){
-  let revision=0, value:any=null, nonce=0, routeDrift=false, loseStop=false, stale=false
+  let revision=0, value:any=null, nonce=0, routeDrift=false, aliasDrift=false, loseStop=false, stale=false
   const calls:{op:string,owner:string,target?:string}[]=[]
   const state:any=Object.fromEntries(Object.entries(owners).map(([id,o])=>[id,{...copy(o),epoch:0,revision:0,hold:null,last:null,claim:null,lanes:Object.fromEntries(lanes.map(l=>[l,0])),plans:{},plan:null,drift:false}]))
   const links=()=>({machines:[
     {name:'peer',id:routeDrift?'replacement':'core-peer',session:'default',state:'connected'},
-    {name:'alias',id:'core-peer',session:'default',state:'connected'},
+    {name:'alias',id:aliasDrift?'replacement':'core-peer',session:'default',state:'connected'},
     {name:'old',id:'core-old',session:'default',state:'connected'},
     {name:'offline',id:'core-offline',session:'default',state:'unreachable'},
     {name:'temporary',id:'core-temp',session:'default',state:'connected',temporary:true},
@@ -112,5 +112,5 @@ export function fakeOwners(){
     if(method==='machine.exec'){const r=await io.invoke(p.argv,p.on??null);return {...r,stdout:Buffer.from(r.stdout).toString('base64'),stderr:Buffer.from(r.stderr).toString('base64')}}
     throw Error('Unexpected fake RPC: '+method)
   }}
-  return {io,hub,calls,state,stored:()=>copy(value),routeDrift:()=>{routeDrift=true},loseStop:()=>{loseStop=true},drift:(id='core-peer')=>{state[id].drift=true},stale:()=>{stale=true}}
+  return {io,hub,calls,state,stored:()=>copy(value),routeDrift:()=>{routeDrift=true},aliasDrift:()=>{aliasDrift=true},loseStop:()=>{loseStop=true},drift:(id='core-peer')=>{state[id].drift=true},stale:()=>{stale=true}}
 }

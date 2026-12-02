@@ -24,6 +24,7 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   `git archive` of the tree, since `herdr_task` lives beside `bin/`.
 - Run full Python installer discovery after the web build finishes: it copies `web/dist`, and Vite replaces
   that directory during builds, so running both at once can break the copy.
+- When moving Tasks.watch/close or adjacent source methods, preserve real-loop extraction in `test/fixtures/bounded-waits.mjs`; assert watch/lane disposal as well as falsey watch events.
 - For helper sync regression tests, `test/test_machine_sync.py` enforces the serialized stdin ceiling and executes
   the actual `INSTALL` script in isolated scratch homes; build web first to include the real viewer fixture.
 - If sandbox-injected `.agents`/`.codex`/`.aws` entries break installer source copies, test a clean `git archive`

@@ -166,11 +166,12 @@ def save(s):
 
 def result(args, r, state, message, report=False):
     data = dict(attempt=r['attempt'], round=r['round'], head=r['head'], state=state,
+                helper_name=r['name'], address=r.get('address'),
                 recorded=bool(r.get('recorded')), closed=bool(r.get('closed')), message=message)
     if report and r.get('collection'):
         data['report'] = r['collection']['report']
         message += '\n\n' + data['report']
-    say(args, data, f"Review {r['attempt']} (round {r['round']}): {message}")
+    say(args, data, f"Review {r['attempt']} (round {r['round']}, helper {r['name']}): {message}")
 
 
 def labels(r):

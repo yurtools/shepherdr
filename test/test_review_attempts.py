@@ -572,10 +572,19 @@ class ReviewAttempts(unittest.TestCase):
         self.assertFalse(self.actions('kill'))
 
     def test_existing_legacy_record_and_gate_compatible(self):
+        # A prior worker has no frozen Reviewer line in its record.
+        with store.Store(store.locate(str(self.repo))) as s:
+            rv = s.find(self.ref)['agents'][-1].pop('brief_reviewer')
+            s.dirty = True
         with redirect_stdout(io.StringIO()):
             commands.cmd_reviewed(self.args())
         self.assertEqual(len(self.task()['reviews']), 1)
         self.assertIsNone(self.ready_reason())
+        with store.Store(store.locate(str(self.repo))) as s:
+            s.find(self.ref)['agents'][-1]['brief_reviewer'] = rv
+            s.dirty = True
+        with self.assertRaises(base.Fail):
+            commands.cmd_reviewed(self.args())
         a = self.start(round=2)
         with self.assertRaises(base.Fail):
             commands.cmd_reviewed(self.args())

@@ -614,11 +614,14 @@ def cmd_reviewed(args):
     commit. Out of rounds it is refused: only the Assistant adds one (review-more)."""
     with open_store(args) as s:
         t = s.find(args.id)
-        # Old briefs and other review methods retain their existing round
-        # recorder. Never let it double-count or bypass a managed attempt.
+        # Old briefs retain their recorder. A fresh ordinary-review brief
+        # must not accidentally take the old untracked record-only path,
+        # even before its first managed claim. Never double-count a receipt.
         from .review_attempts import claims
-        if any(r["binding"]["started"] == t.get("started") or not r.get("closed") for r in claims(t)):
-            raise Fail("This task has a managed ordinary review attempt. Use review-finish or review-check, not reviewed.")
+        worker = (t.get("agents") or [{}])[-1]
+        if ((worker.get("brief_reviewer") or {}).get("command")
+                or any(r["binding"]["started"] == t.get("started") or not r.get("closed") for r in claims(t))):
+            raise Fail("This worker uses managed ordinary review. Use review-start, review-check and review-finish, not reviewed.")
         if t["state"] not in ("running", "ready"):
             raise Fail(f"{s.ref(t)} isn't being worked on ({STATUSES.get(t['state'], t['state'])}).")
         on, rounds = review_limits(s, t)

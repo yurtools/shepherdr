@@ -43,8 +43,9 @@ The Assistant does not wait or dispatch these steps. An unresolved claim
 prevents a new ordinary launch and Ready, even after the review round has
 been saved. Starting another ordinary review from Ready returns the task to
 work. The existing round limit, review gate, and Assistant-only extra-round
-decision remain. Existing tasks that have not used managed review can still
-record their legacy review with `reviewed`; unmarked helpers, other helper
+decision remain. Workers with prior briefs can still
+record their legacy review with `reviewed`; a fresh managed brief cannot
+accidentally record a round without its receipt. Unmarked helpers, other helper
 roles and previous reviews are not swept or adopted.
 
 ## Evidence and boundaries

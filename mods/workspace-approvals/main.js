@@ -62,19 +62,19 @@ async function readList(mode,space,id=null){
 export default class Approvals extends View {
  init(_props,cx){
   this.rows=[];this.mode=props()?.mode??'rules';this.scope='task';this.match='exact';this.hours=1;this.decision='allow';this.error=null;
-  this.origin=this.originKey();this.formVersion=0;
+  this.origin=this.originKey();this.formVersion=0;this.originRetired=false;
   this.holder=`dialog:approvals:${props()?.overlay??'manager'}`;keepKeys(this.holder);cx.timer.every(1500,()=>keepKeys(this.holder));
   this.handle=cx.focus_handle();this.handle.focus();this.prefix=InputState.new({placeholder:'Command prefix, for example git status'});this.prefix.on('change',(_e,cx)=>this.queuePreview(cx));
   this.load(cx);
   // Reconciliation is the existing presentation journal operation, NOT Refresh.
   // It already notifies on meaningful transitions; healthy equal ticks don't.
-  if(this.mode==='grant'&&props()?.requestHash)cx.timer.every(3000,cx=>{const ask=this.liveAsk();if(!this.closed&&this.origin===this.originKey()&&ask)pollNativePermission(ask,null,`${appHome()}/data/chat-asks`,cx);});
+  if(this.mode==='grant'&&props()?.requestHash)cx.timer.every(3000,cx=>{const ask=this.liveAsk();if(!this.closed&&!this.originRetired&&this.origin===this.originKey()&&ask)pollNativePermission(ask,null,`${appHome()}/data/chat-asks`,cx);});
  }
  originKey(){const p=props()??{};return key([appHome(),p.overlay??'',p.mode??'rules',p.space??'',p.id??'',p.terminal??'',p.requestHash??'']);}
  args(){const p=props()??{};return['--request',`${appHome()}/data/chat-asks/req/${p.id}.json`,...(p.terminal?['--terminal',p.terminal]:[]),...(p.requestHash?['--hash',p.requestHash]:[])];}
  liveAsk(){const p=props();return p?.id&&p.requestHash?{id:p.id,requestHash:p.requestHash,terminal:p.terminal}:null;}
  progress(){const ask=this.liveAsk();return ask?nativePermission(ask,null):null;}
- listCurrent(lane,mode,origin){return !this.closed&&this.lane===lane&&this.mode===mode&&this.origin===origin&&this.originKey()===origin;}
+ listCurrent(lane,mode,origin){return !this.closed&&!this.originRetired&&this.lane===lane&&this.mode===mode&&this.origin===origin&&this.originKey()===origin;}
  listChanged(lane,cx,delta){
   if(this.closed||this.lane!==lane)return;
   if(delta.content)this.rows=lane.good?.data.rows??[];
@@ -83,12 +83,12 @@ export default class Approvals extends View {
  refreshList(cx,manual=false){
   if(this.closed)return;
   const origin=this.originKey(),p=props()??{};
-  if(origin!==this.origin){
+  if(origin!==this.origin||this.originRetired){
    // A replacement overlay/scope never sees the former list or editor. A
    // retained list Refresh must not enter the request/grant setup path.
    if(!listMode(p.mode??'rules'))return;
    this.lane?.dispose();this.lane=null;this.rows=[];this.info=null;this.historySelection=null;
-   this.origin=origin;this.mode=p.mode??'rules';this.invalidatePreview();this.formVerified=false;
+   this.origin=origin;this.originRetired=false;this.mode=p.mode??'rules';this.invalidatePreview();this.formVerified=false;
    this.error=null;this.notice=null;cx.notify();
   }
   if(!listMode(this.mode))return;
@@ -109,17 +109,19 @@ export default class Approvals extends View {
  }
  load(cx){
   if(this.mode!=='grant')return this.refreshList(cx);
+  if(this.closed||this.originRetired||this.originKey()!==this.origin)return;
   // Existing rule-editor setup/partial-save continuation. Its inspector may
   // maintain policy and context; it is deliberately not wired to Refresh.
   const origin=this.origin,version=this.invalidatePreview(),args=this.args();this.loading=true;this.formVerified=false;
-  const current=()=>!this.closed&&this.mode==='grant'&&this.originKey()===origin&&version===this.previewVersion;
+  const current=()=>!this.closed&&!this.originRetired&&this.mode==='grant'&&this.originKey()===origin&&version===this.previewVersion;
   cx.spawn(async cx=>{try{
+   if(!current())return;
    const info=await approvalCall('inspect',args);
    if(!current())return;
    if(!validInfo(info)||!nonempty(info.request_hash)||info.request_hash!==this.liveAsk()?.requestHash)throw Error('The original request is not verified.');
    this.info=info;this.stage=info.stage??0;this.formVerified=true;this.error=null;
    this.prefix.set_value(info.suggested_prefix??'');await this.refreshPreview(cx,this.previewVersion);
-  }catch(e){if(current())this.error=reason(e);}finally{if(!this.closed&&this.originKey()===origin){this.loading=false;cx.notify();}}});
+  }catch(e){if(current())this.error=reason(e);}finally{if(!this.closed&&!this.originRetired&&this.originKey()===origin){this.loading=false;cx.notify();}}});
  }
  listLease(){const lane=this.lane;return {lane,token:lane?.authority(),mode:this.mode,origin:this.origin,space:props()?.space??''};}
  permitsList(lease){return !!lease&&this.listCurrent(lease.lane,lease.mode,lease.origin)&&lease.lane?.permits(lease.token);}
@@ -157,7 +159,7 @@ export default class Approvals extends View {
    this.prefix.set_value(info.suggested_prefix??'');this.error=null;await this.refreshPreview(cx,this.previewVersion);
   }catch(e){this.refuseList(lease,cx,e);}finally{this.busy=false;if(!this.closed)cx.notify();}});
  }
- backToHistory(cx){if(this.closed||this.originKey()!==this.origin||this.mode!=='history-grant')return;this.invalidatePreview();this.mode='history';this.info=null;this.historySelection=null;this.formVerified=false;this.error=null;this.refreshList(cx);}
+ backToHistory(cx){if(this.closed||this.originRetired||this.originKey()!==this.origin||this.mode!=='history-grant')return;this.invalidatePreview();this.mode='history';this.info=null;this.historySelection=null;this.formVerified=false;this.error=null;this.refreshList(cx);}
  listAction(command,row,lease,cx){
   if(this.busy)return;
   if(!this.permitsList(lease)){this.obsoleteList(lease,cx);return;}
@@ -176,7 +178,7 @@ export default class Approvals extends View {
 
  formArgs(){const history=this.mode==='history-grant';return [...(history?['--id',this.historyId]:this.args()),'--scope',this.scope,'--match',this.match,'--prefix',this.prefix.value(),'--hours',String(this.hours),'--decision',this.decision,...(this.info.stages?.length>1?['--stage',String(this.stage)]:[]),...(history?[]:['--respond','--hash',this.info.request_hash])];}
  formLease(){return {origin:this.origin,mode:this.mode,version:this.formVersion,previewVersion:this.previewVersion,info:this.info,selection:this.historySelection,requestArgs:this.mode==='grant'?this.args():null,args:this.formArgs()};}
- currentForm(lease){return !this.closed&&this.originKey()===lease.origin&&this.origin===lease.origin&&this.mode===lease.mode&&this.info===lease.info&&this.historySelection===lease.selection&&this.formVersion===lease.version&&this.previewVersion===lease.previewVersion&&same(this.formArgs(),lease.args);}
+ currentForm(lease){return !this.closed&&!this.originRetired&&this.originKey()===lease.origin&&this.origin===lease.origin&&this.mode===lease.mode&&this.info===lease.info&&this.historySelection===lease.selection&&this.formVersion===lease.version&&this.previewVersion===lease.previewVersion&&same(this.formArgs(),lease.args);}
  canSave(lease){return this.currentForm(lease)&&this.formVerified&&!this.previewing&&this.preview?.valid===true;}
  saveForm(lease,cx){
   if(this.busy)return;
@@ -204,9 +206,9 @@ export default class Approvals extends View {
        if(!this.canSave(lease))throw Error('The rule editor changed before saving.');
        this.formVerified=false;
        const out=await approvalCall(command,lease.args);
-       if(!this.closed&&this.originKey()===lease.origin){this.notice=out.reason??'';this.error=null;if(out.pending_stages)this.load(cx);}
+       if(!this.closed&&!this.originRetired&&this.originKey()===lease.origin){this.notice=out.reason??'';this.error=null;if(out.pending_stages)this.load(cx);}
        return ['wait','saved'].includes(out.action)?'saved':'delivered';
-      }catch(e){if(!this.closed&&this.originKey()===lease.origin)this.error=reason(e);throw e;}
+      }catch(e){if(!this.closed&&!this.originRetired&&this.originKey()===lease.origin)this.error=reason(e);throw e;}
       finally{this.busy=false;}
      });
     }else{
@@ -219,10 +221,10 @@ export default class Approvals extends View {
   });
  }
  invalidatePreview(){this.previewVersion=(this.previewVersion??0)+1;this.previewing=true;this.preview=null;return this.previewVersion;}
- queuePreview(cx){if(this.closed||this.origin!==this.originKey()||!this.info)return;const version=this.invalidatePreview();cx.notify();cx.spawn(async cx=>this.refreshPreview(cx,version));}
+ queuePreview(cx){if(this.closed||this.originRetired||this.origin!==this.originKey()||!this.info)return;const version=this.invalidatePreview();cx.notify();cx.spawn(async cx=>this.refreshPreview(cx,version));}
  async refreshPreview(cx,version=this.invalidatePreview()){
   const origin=this.origin,mode=this.mode;
-  const current=()=>!this.closed&&origin===this.originKey()&&mode===this.mode&&version===this.previewVersion;
+  const current=()=>!this.closed&&!this.originRetired&&origin===this.originKey()&&mode===this.mode&&version===this.previewVersion;
   if(!current()||!this.info)return;
   const history=mode==='history-grant';
   try{const out=await approvalCall(history?'history-preview':'preview',[...(history?['--id',this.historyId]:this.args()),'--match',this.match,'--prefix',this.prefix.value(),...(this.info.stages?.length>1?['--stage',String(this.stage)]:[]),...(!history&&this.info.request_hash?['--hash',this.info.request_hash]:[])]);if(current()){if(!record(out)||typeof out.valid!=='boolean'||out.partial||out.valid&&!text(out.coverage))throw Error('Incomplete rule coverage preview.');this.preview=out;this.previewReadError=false;}}
@@ -231,10 +233,14 @@ export default class Approvals extends View {
  }
  chooseStage(stage,cx){this.stage=stage;this.info.words=this.info.stages[stage];this.info.prefix_available=this.info.stage_prefix_available?.[stage]??Boolean(this.info.words);if(this.match==='prefix'&&!this.info.prefix_available)this.match='exact';this.prefix.set_value(this.info.stage_prefixes?.[stage]??'');if(this.match==='exact'&&!this.info.stage_exact?.[stage])this.scope='task';this.queuePreview(cx);}
 
- render(cx){const p=props()??{},t=theme(),origin=this.originKey(),current=this.origin===origin;
+ render(cx){const p=props()??{},t=theme(),origin=this.originKey();
   // If the host gives a retained copy different overlay props, retire its
   // authority even if the scope changes back before a Refresh is pressed.
-  if(!current&&(this.lane||this.info||this.formVerified)){this.lane?.dispose();this.lane=null;this.rows=[];this.info=null;this.historySelection=null;this.formVerified=false;this.invalidatePreview();}
+  if(this.origin!==origin&&!this.originRetired){
+   this.originRetired=true;this.lane?.dispose();this.lane=null;this.rows=[];this.info=null;this.historySelection=null;
+   this.formVerified=false;this.loading=false;this.invalidatePreview();
+  }
+  const current=this.origin===origin&&!this.originRetired;
   const mode=current?this.mode:p.mode??'rules',isList=listMode(mode),lane=current&&this.listMode===mode?this.lane:null;
   const lease=isList&&lane?this.listLease():null,enabled=this.permitsList(lease)&&!this.busy,rows=lane?this.rows:[];
   const status=lane?.status??{phase:'pending',hasGood:false,manual:false};

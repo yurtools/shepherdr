@@ -147,3 +147,10 @@ test('hidden model does not add a reveal poll; covered and unfocused still recei
   if(!mounted){mounted=true;draw(v);}expect(words(rendered)).toContain('git status 2');expect(reads.length-before).toBe(1);v.close();
  }
 });
+
+test('an observed request scope A-B-A switch retires even a pending first inspection',async()=>{
+ dialog={mode:'grant',id:'fixture',terminal:'fixture',requestHash:hash,overlay:'fixture'};lag=750;
+ const original={...dialog},v=open();await c.run(10);dialog={...dialog,id:'replacement',requestHash:'replacement-hash'};draw(v);
+ dialog=original;draw(v);await c.run(1800);
+ expect(v.info==null).toBe(true);expect(byId('approval-save-rule')).toBeUndefined();expect(words(rendered)).toContain('Approval context changed');expect(actions).toHaveLength(0);v.close();
+});

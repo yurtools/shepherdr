@@ -464,7 +464,8 @@ history inventory's canonical SHA-256 revision, including entries outside the
 space, without returning their contents. A history editor binds its selected
 historic row and original inspected account/folder evidence; the save handler
 re-verifies that evidence and the rendered draft. Entering and leaving the
-editor retires the previous list handlers. The live request editor's existing
+editor retires the previous list handlers. An observed overlay replacement also retires a pending first inspection,
+even if the original props return. The live request editor's existing
 setup and preview are not list Refresh: they can maintain policy/context as
 before. Before explicitly saving, a separate pure request observation verifies
 the exact captured request hash, existing context and absence of an answer/end

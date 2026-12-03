@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import * as presentation from '../core/permission-presentation.js';
 import * as asks from '../core/asks.js';
 import { historyHost } from './chat-preparation.test';
-import { model } from './fixtures/chat-presentation';
+import { model } from '../test/fixtures/chat-presentation';
 import { columnEdges, innerOf, PERMISSION_GAP, PERMISSION_HEIGHT } from '../mods/chat/permission-layout.js';
 
 // Use the real card implementations. Only native input/keyboard handles and

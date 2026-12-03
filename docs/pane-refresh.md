@@ -754,7 +754,7 @@ node test/fixtures/changes-refresh-replay.mjs "$PWD" --assert-resilient
 ```
 
 The before-stage archive of `7e81007e` can run the same new tests: copy their
-fixture source (`service/fixtures/chat-presentation.ts`, the pure
+fixture source (`test/fixtures/chat-presentation.ts`, the pure
 `mods/chat/presentation.js` test oracle and modified test files), leaving the
 archived Chat/Tasks controller source and `Preparation` unchanged. The hidden
 replay and folded-builder assertions fail there. For cumulative before checks

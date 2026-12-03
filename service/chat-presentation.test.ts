@@ -1,6 +1,6 @@
 import { expect, test } from 'bun:test';
 import { bindChatMount, paneMayBeAbsent, paneMount, layoutMount } from '../mods/chat/presentation.js';
-import { model, node } from './fixtures/chat-presentation';
+import { model, node } from '../test/fixtures/chat-presentation';
 
 test('only the sole possible drawn Chat root binds; tab, space and zoom exclusion use the exact pane', () => {
   const h = model();

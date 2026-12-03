@@ -2,7 +2,7 @@ import { expect, test } from 'bun:test';
 import { historyHost } from './chat-preparation.test';
 import { deferred } from './chat-flicker.test';
 import { element } from './fake-gpui';
-import { model, node } from './fixtures/chat-presentation';
+import { model, node } from '../test/fixtures/chat-presentation';
 
 const at = 1772946000000;
 const messages = () => Array.from({ length: 160 }, (_, i) => ({

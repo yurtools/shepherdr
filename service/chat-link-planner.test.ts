@@ -8,7 +8,7 @@ import * as mentions from '../core/mentions.js';
 import { equal } from '../core/chat-preparation.js';
 import { taskTimelineInputs } from '../mods/chat/task-timeline.js';
 import {element,built} from './fake-gpui';
-import {model} from './fixtures/chat-presentation';
+import {model} from '../test/fixtures/chat-presentation';
 
 // Exercise the actual window methods without Chat.init(), live APIs or a window.
 const source=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8');

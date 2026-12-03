@@ -32,7 +32,7 @@ mock.module("herdr", () => fakeHerdr({
 mock.module("gpui-kit", () => fakeGpuiKit());
 mock.module("gpui-base", () => fakeGpuiBase());
 const C = await import("../mods/pane-chat/companions.js");
-const S = await import("../mods/tabs-tasks/native-switch.js");
+const S = await import("../mods/tabs-tasks/native-switch-controller.js");
 let tick:any, job:Promise<any>|null;
 const controller:any={timer:{every:(_ms:number,f:any)=>tick=()=>f(controller)},notify(){},sleep:async()=>{},spawn:(f:any)=>job=f(controller)};
 async function mode(pane:string, value:string){C.requestCompanionMode(C.companionFor(pane),value);tick();await job;}

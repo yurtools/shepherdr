@@ -24,7 +24,7 @@ mock.module('herdr',()=>fakeHerdr({
   return {code:0,stdout:'{}'};
  }
 }));
-const S=await import('../../mods/tabs-tasks/native-switch.js');
+const S=await import('../../mods/tabs-tasks/native-switch-controller.js');
 const {default:Tabs}=await import('../../mods/tabs-tasks/main.js');
 const {default:Pane}=await import('../../mods/pane-chat/main.js');
 const {default:Prompt}=await import('../../mods/prompt-chat/main.js');

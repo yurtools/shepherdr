@@ -19,7 +19,7 @@ import { tabName } from "./core/menus.js";
 import { inRender, panes } from "./live.js";
 import { dirsReady } from "./dirs.js";
 import { directionFor } from "./companions.js";
-import { watchNativeSwitches } from "./native-switch.js";
+import { watchNativeSwitches } from "./native-switch-controller.js";
 import { watchFeatures, startFeature, featureViewState } from "./features.js";
 import { featureViews } from "./core/spaces.js";
 import { watchSessionHistory, openHistory } from "./session-history.js";

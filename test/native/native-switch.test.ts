@@ -196,7 +196,7 @@ mock.module("herdr", () => fakeHerdr({
   notify:(e:any)=>h.note("toast",{title:e?.title}), agents:()=>[],
 }));
 const { default: Header } = await import("../../mods/pane-chat/main.js");
-const S = await import("../../mods/tabs-tasks/native-switch.js");
+const S = { ...await import("../../mods/tabs-tasks/native-switch.js"), ...await import("../../mods/tabs-tasks/native-switch-controller.js") };
 const C = await import("../../mods/pane-chat/companions.js");
 const { default: Chat } = await import("../../mods/chat/main.js");
 const header = () => Object.create(Header.prototype);

@@ -89,7 +89,7 @@ const F=await import('../../mods/tabs-tasks/features.js');
 const {default:NewMenu}=await import('../../mods/new-menu-tasks/main.js');
 const B=await import('../../mods/pane-chat/companions.js');
 const {default:Pane}=await import('../../mods/pane-chat/main.js');
-const S=await import('../../mods/tabs-tasks/native-switch.js');
+const S=await import('../../mods/tabs-tasks/native-switch-controller.js');
 const {workspaceCall}=await import('../../mods/tabs-tasks/workspace-store.js');
 const {openTaskThread}=await import('../../mods/chat/panel.js');
 const spec=()=>({slot:'slot',space:ss[0],folder:'/project',role:'coordinator',template:'assistant',settings:cfg.everywhere.coordinator});

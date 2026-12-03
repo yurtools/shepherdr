@@ -11,7 +11,7 @@ const stamp=(root:string,ino='1')=>[root,'1',ino];
 const identity=(root:string,ino='1')=>[stamp(root,ino),stamp(root+'/.git',ino)];
 const HEAD='a'.repeat(40);
 const response=(folder:string,repos:any[],other:any={})=>({repos,roots:repos.map(r=>r.root),folderIdentity:stamp(folder),warnings:[],discoveryWarnings:[],partial:false,...other});
-const preview=(p:any,lines:unknown[],other:any={})=>({root:p.root,path:p.path,identity:identity(p.root),head:HEAD,folderIdentity:stamp(p.folder),lines,partial:false,...other});
+const preview=(p:any,lines:unknown[],other:any={})=>({root:p.root,path:p.path,identity:identity(p.root),head:HEAD,receipt:'c'.repeat(64),folderIdentity:stamp(p.folder),lines,partial:false,...other});
 const wire=(body:any,code=0)=>({code,stdout:JSON.stringify(body)});
 
 const reset=()=>{built.length=0};
@@ -19,7 +19,7 @@ const flush=async()=>{for(let i=0;i<30;i++)await Promise.resolve()};
 const source=readFileSync(new URL('../mods/workspace-changes/main.js',import.meta.url),'utf8')
  .replace(/^import[^\n]+\n/gm,'').replace('export default class WorkspaceChanges','class WorkspaceChanges');
 const deferred=()=>{let resolve:any;const promise=new Promise<any>(r=>resolve=r);return {resolve,promise}};
-const repo=(root:string,path='same.txt')=>({root,name:root.split('/').pop(),branch:'main',identity:identity(root),head:HEAD,hasHead:true,count:1,files:[{path,status:'M',fresh:false,add:1,del:1}]});
+const repo=(root:string,path='same.txt')=>({root,name:root.split('/').pop(),branch:'main',identity:identity(root),head:HEAD,hasHead:true,receipt:'b'.repeat(64),count:1,files:[{path,status:'M',fresh:false,add:1,del:1}]});
 function harness(){
  let space:any={active:true,id:'space-a',folder:'/projects',machine:null},roots:any={},storage=new Map<string,string>(),link='machine-1',connected=true,notifications=0;
  const timers:number[]=[];
@@ -257,7 +257,7 @@ test('fresh rendered Enter dispatches exactly one guarded commit and never retri
  reset();h.view.render(h.cx);const key=handler(byId('changes-commit-input'),'on_key_down')!;
  key({key:'enter'},h.cx);key({key:'enter'},h.cx);await h.settle();
  const commits=h.calls.map(c=>JSON.parse(c[1][2])).filter(p=>p.command==='commit');
- expect(commits).toHaveLength(1);expect(commits[0].expected.repo.identity).toEqual(identity('/projects/a'));
+ expect(commits).toHaveLength(1);expect(commits[0].expected.repoReceipt).toBe(repo('/projects/a').receipt);expect(commits[0].expected.folderIdentity).toEqual(stamp('/projects'));
  expect(commits[0].message).toBe('Current draft');expect(h.value).toBe('Current draft');
 });
 
@@ -342,4 +342,17 @@ test('a validated replacement folder retires old data even on partial read; malf
  h.view.refresh(h.cx);await h.settle();
  expect(old.disposed).toBe(true);expect(h.view.rows).toEqual([]);expect(h.view.listRows()).toEqual([]);
  expect(h.view.context.snapshot.phase).toBe('error');
+});
+
+test('large verified preview sends only bounded owner receipts in the explicit commit request',async()=>{
+ const h=harness();await h.settle();
+ const lines=Array.from({length:200},(_,i)=>'+'+String(i).padEnd(1000,'x'));
+ h.setBackend((p:any)=>p.command==='snapshot'?response(p.folder,[repo('/projects/a'),repo('/projects/b')]):
+  p.command==='diff'?preview(p,lines):{error:'Synthetic refusal'});
+ h.view.select('/projects/a',h.cx);h.type('Large preview');h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+ expect(JSON.stringify(lines).length).toBeGreaterThan(128*1024);
+ h.view.commit(h.cx);await h.settle();
+ const call=h.calls.find(c=>JSON.parse(c[1][2]).command==='commit');expect(call).toBeDefined();
+ expect(call[1][2].length).toBeLessThan(1024);expect(JSON.parse(call[1][2]).expected.diff).toEqual({path:'same.txt',receipt:'c'.repeat(64)});
+ expect(h.value).toBe('Large preview');
 });

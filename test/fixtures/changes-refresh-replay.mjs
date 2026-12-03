@@ -22,7 +22,7 @@ for(const lag of [false,true]){
  let lines=['+old'],failDiff=false,snapshots=0,diffs=0,value='draft',diffPrepares=0,listPrepares=0,visibleDiff=[];
  const stamp=p=>[p,'1','1'];
  const repo={root:'/synthetic',name:'Synthetic',branch:'main',count:1,files:[{path:'a.txt',status:'M',add:1,del:1,fresh:false}],
-   identity:[stamp('/synthetic'),stamp('/synthetic/.git')],head:'a'.repeat(40),hasHead:true};
+   identity:[stamp('/synthetic'),stamp('/synthetic/.git')],head:'a'.repeat(40),hasHead:true,receipt:'b'.repeat(64)};
  const deps={View:class{},RefreshLane,spaces:()=>[{active:true,id:'s',folder:'/synthetic'}],shared:()=>({}),
    projectFolder:async()=>'/synthetic',localStorage:{getItem:()=>null,setItem(){}},Date:class extends Date{static now(){return 100000+g.t}},
    InputState:{new:()=>({set_value:x=>value=x,value:()=>value, on(){},release(){}})},Input:{},Scrollbar:{},v_virtual_list:()=>{}};
@@ -30,7 +30,7 @@ for(const lag of [false,true]){
  const gv=Object.assign(new G,{repos:[],rows:[],roots:[],warnings:[],drafts:{},filter:'',collapsed:new Set(),request:0,previewRequest:0,
    input:{set_value:x=>value=x,value:()=>value,release(){}},backend:(ctx,what,file)=>{
      if(what==='snapshot'){snapshots++;return g.read(wait,{repos:[structuredClone(repo)],roots:[repo.root],warnings:[],discoveryWarnings:[],partial:false,folderIdentity:stamp('/synthetic')})}
-     assert.equal(what,'diff');diffs++;return g.read(wait,failDiff?Error('synthetic diff failure'):{lines:[...lines],partial:false,root:file.root,path:file.path,identity:repo.identity,head:repo.head,folderIdentity:stamp('/synthetic')})
+     assert.equal(what,'diff');diffs++;return g.read(wait,failDiff?Error('synthetic diff failure'):{lines:[...lines],partial:false,root:file.root,path:file.path,identity:repo.identity,head:repo.head,receipt:'c'.repeat(64),folderIdentity:stamp('/synthetic')})
    }});
  const setLines=gv.setLines;gv.setLines=function(lines){diffPrepares++;return setLines.call(this,lines)};
  if(gv.prepareList){const prep=gv.prepareList;gv.prepareList=function(){listPrepares++;return prep.call(this)}}

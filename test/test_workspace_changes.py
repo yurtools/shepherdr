@@ -234,8 +234,8 @@ class WorkspaceChanges(unittest.TestCase):
         self.assertEqual(preview["identity"], repo["identity"])
         self.assertEqual(preview["head"], repo["head"])
         self.assertFalse(preview["partial"])
-        expected = {"folderIdentity": snap["folderIdentity"], "repo": repo,
-                    "diff": {"path": "same.txt", "lines": preview["lines"]}}
+        expected = {"folderIdentity": snap["folderIdentity"], "repoReceipt": repo["receipt"],
+                    "diff": {"path": "same.txt", "receipt": preview["receipt"]}}
         (root / "same.txt").write_text("bravo\n")  # same line counts, different diff
         actual = changes.required
         def no_write(root, args, write=False):

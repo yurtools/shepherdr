@@ -4,6 +4,7 @@ Derived diff/status behavior from Herdr's Changes mod (Apache-2.0; LICENSE-herdr
 The native mod also sends this source to a remote machine's python3 unchanged.
 """
 import json
+import hashlib
 import os
 import subprocess
 import sys
@@ -63,6 +64,14 @@ def top(root):
     if code == 128 and "not a git repository" in err:
         return None
     raise ValueError(err or "Repository root could not be verified")
+
+
+def receipt(data):
+    # Keep the guarded commit request bounded even for a 2 MB diff. The
+    # lane itself uses full equality keys; this is the owner-side receipt
+    # over the complete canonical result, not a timestamp or count.
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=True,
+                                     separators=(",", ":")).encode("ascii")).hexdigest()
 
 
 def identity(path):
@@ -180,8 +189,9 @@ def status(root, roots):
         files.append({"path": path, "status": kind, "fresh": xy == "??", **stats.get(path, {"add": 0, "del": 0})})
     if repo_identity(root) != stamp or head_state(root) != (branch, head):
         raise ValueError("Repository changed during status read")
-    return {"root": root, "identity": stamp, "branch": branch, "head": head, "hasHead": has_head,
+    data = {"root": root, "identity": stamp, "branch": branch, "head": head, "hasHead": has_head,
             "count": len(files), "files": files[:MAX_FILES]}
+    return {**data, "receipt": receipt(data)}
 
 
 def snapshot(folder, known=None):
@@ -233,8 +243,9 @@ def diff(folder, root, path):
     def result(lines):
         if identity(folder) != folder_stamp or repo_identity(root) != repo["identity"] or head_state(root) != (repo["branch"], repo["head"]):
             raise ValueError("Repository changed during diff read")
-        return {"root": root, "path": path, "folderIdentity": folder_stamp, "identity": repo["identity"],
+        data = {"root": root, "path": path, "folderIdentity": folder_stamp, "identity": repo["identity"],
                 "head": repo["head"], "lines": lines, "partial": partial}
+        return {**data, "receipt": receipt(data)}
     if file is None:
         partial = repo["count"] > len(repo["files"])
         return result(["File is no longer changed"])
@@ -301,9 +312,9 @@ def commit(folder, root, message, known, expected=None, requested_folder=None):
     if expected is not None:
         if expected.get("diff") is not None:
             preview = diff(folder, root, expected["diff"]["path"])
-            if preview["partial"] or preview["lines"] != expected["diff"]["lines"]:
+            if preview["partial"] or preview["receipt"] != expected["diff"]["receipt"]:
                 raise ValueError("Selected diff changed; refresh before committing")
-        if status(root, roots) != expected.get("repo") or identity(requested_folder or folder) != expected.get("folderIdentity") or repository(folder, root) != root:
+        if status(root, roots)["receipt"] != expected.get("repoReceipt") or identity(requested_folder or folder) != expected.get("folderIdentity") or repository(folder, root) != root:
             raise ValueError("Repository changed; refresh before committing")
     required(root, ["add", "-A", "--", *paths], write=True)
     required(root, ["commit", "-m", message.strip()], write=True)

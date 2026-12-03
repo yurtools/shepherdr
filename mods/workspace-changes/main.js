@@ -37,8 +37,8 @@ const repoStamp = (value, root) => Array.isArray(value) && value.length === 2 &&
 const strings = value => Array.isArray(value) && value.every(v => typeof v === 'string');
 const count = n => Number.isSafeInteger(n) && n >= 0;
 const head = v => v === null || typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
-const repoState = ({ name, ...repo }) => repo;
-const presentation = ({ identity, head, hasHead, ...repo }) => repo;
+const receipt = v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+const presentation = ({ identity, head, hasHead, receipt, ...repo }) => repo;
 
 // The Python collector explicitly distinguishes complete and bounded/failed
 // output. Validate the whole inventory before equality or selection pruning.
@@ -59,7 +59,7 @@ function snapshotData(data) {
       return { root: r.root, error: r.error };
     }
     if (!repoStamp(r.identity, r.root) || typeof r.name !== 'string' ||
-        typeof r.branch !== 'string' || !head(r.head) || r.hasHead !== (r.head !== null) ||
+        typeof r.branch !== 'string' || !receipt(r.receipt) || !head(r.head) || r.hasHead !== (r.head !== null) ||
         !count(r.count) || !Array.isArray(r.files) || r.files.length > r.count)
       throw Error('Malformed repository status');
     if (r.files.length !== r.count) errors.push('Incomplete repository file inventory');
@@ -72,7 +72,7 @@ function snapshotData(data) {
       return { path: f.path, status: f.status, fresh: f.fresh, add: f.add, del: f.del, ...(f.binary === undefined ? {} : { binary: f.binary }) };
     });
     total += files.length;
-    return { root: r.root, identity: r.identity, name: r.name, branch: r.branch, head: r.head, hasHead: r.hasHead, count: r.count, files };
+    return { root: r.root, identity: r.identity, name: r.name, branch: r.branch, head: r.head, hasHead: r.hasHead, receipt: r.receipt, count: r.count, files };
   });
   if (total > 1000) throw Error('Malformed repository file inventory');
   if (roots.size) errors.push('Incomplete repository inventory');
@@ -298,7 +298,7 @@ export default class WorkspaceChanges extends View {
       if (!active()) return failure('Selection changed');
       if (!same(link, after)) { this.sourceChanged(context, cx); return failure('Machine connection changed'); }
       if (data?.root !== file.root || data?.path !== file.path || !stamp(data.folderIdentity) || !repoStamp(data.identity, file.root) || !head(data.head) ||
-          typeof data.partial !== 'boolean' || !strings(data.lines)) return failure('Malformed diff');
+          typeof data.partial !== 'boolean' || !receipt(data.receipt) || !strings(data.lines)) return failure('Malformed diff');
       if (!same(data.folderIdentity, context.folderIdentity)) {
         this.sourceChanged(context, cx); return failure('Diff source changed');
       }
@@ -310,11 +310,12 @@ export default class WorkspaceChanges extends View {
         return failure('Repository changed');
       }
       if (data.partial || data.lines.length > 1501 || data.lines.some(line => line.length > 4000)) return failure('Incomplete diff · preview limit reached');
-      return verified(data.lines);
+      const contentKey = JSON.stringify(data.lines);
+      return verified({ lines: data.lines, receipt: data.receipt }, contentKey, JSON.stringify([data.lines, data.receipt]));
     }, delta => {
       if (!this.valid(context) || context.diff !== lane) return;
-      if (delta.content) this.setLines(lane.good.data);
-      if (delta.content || delta.status) cx.notify();
+      if (delta.content) this.setLines(lane.good.data.lines);
+      if (delta.content || delta.status || delta.authority) cx.notify();
     });
   }
   sourceChanged(context, cx) {
@@ -367,8 +368,8 @@ export default class WorkspaceChanges extends View {
         const link = await this.readLink(context);
         if (!same(link, context.link) || !this.permitsCommit(guard)) throw Error('Machine or repository changed; refresh before committing');
         const receipt = await this.backend(context, 'commit', { root, message, known: this.roots,
-          expected: { folderIdentity: context.folderIdentity, repo: repoState(repo),
-            ...(guard.diff ? { diff: { path: guard.file.path, lines: guard.diff.good.data } } : {}) } });
+          expected: { folderIdentity: context.folderIdentity, repoReceipt: repo.receipt,
+            ...(guard.diff ? { diff: { path: guard.file.path, receipt: guard.diff.good.data.receipt } } : {}) } });
         if (receipt.committed !== root) throw Error('Commit result could not be verified; draft retained');
         if (this.valid(context)) {
           // A newer draft typed while a commit runs must survive completion.

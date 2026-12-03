@@ -67,7 +67,9 @@ folder, device/inode and worktree Git directory; the selected diff also binds
 the HEAD revision, path and remote connection identity. Retained commit and
 Enter handlers bind the displayed repository, draft and read authority. The
 existing commit-all operation checks the selected status and any displayed
-diff again before staging; this is a refusal fence, not an atomic Git
+diff again before staging, using SHA-256 receipts over complete canonical read
+results to keep the command arguments bounded. The lane uses exact full
+equality keys. This is a refusal fence, not an atomic Git
 transaction or a review of every file byte.
 
 Run `node test/fixtures/changes-refresh-replay.mjs "$PWD" --assert-resilient`

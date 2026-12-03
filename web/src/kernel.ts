@@ -1,5 +1,5 @@
 import { agentTabChat, featureChat, parseFeatureRoute } from "@shared/feature-route.ts"
-import { retainChat, sameJson } from './chat-state.ts'
+import { retainChat, sameJson, readsComplete, chatInventoryComplete } from './chat-state.ts'
 import { taskRoute } from "./task-route.ts";
 import { loadFilters, normalizeFilters, saveFilters, toggleFilter } from "@core/task-filters.js"
 import { findArtifact } from "@core/artifact-owner.js"
@@ -323,6 +323,8 @@ export interface UI {
 /* ---------- store ---------- */
 
 interface State {
+  snapshotFresh: boolean
+  chatFresh: Record<string, boolean>
   snap: Snapshot | null
   chats: Record<string, Chat>
   terms: Record<string, TermScreen>
@@ -413,6 +415,7 @@ const params = new URLSearchParams(location.search)
 // a reload for a new build draws at once what it showed: the last snapshot and the chats on screen, until the server's
 const { text: keptText, snap: keptSnap, chats: keptChats, ...keptUI } = kept()
 let state: State = {
+  snapshotFresh: false, chatFresh: {},
   snap: keptSnap ?? null,
   chats: keptChats ?? {},
   terms: {},
@@ -560,7 +563,7 @@ export function useStore<T>(pick: (s: State) => T): T {
 /** change what waits to show in the chats; what a chat already shows goes at once */
 export function setOutbox(fn: (out: Outgoing[]) => Outgoing[]) {
   let out = fn(state.outbox)
-  for (const key of new Set(out.map((o) => o.chat))) if (state.chats[key]) out = settle(out, state.chats[key])
+  for (const key of new Set(out.map((o) => o.chat))) if (state.chatFresh[key] && state.chats[key] && !state.chats[key].readError) out = settle(out, state.chats[key])
   putOutbox(out)
   emit()
 }
@@ -764,10 +767,18 @@ addEventListener('resize', () => {
 let ws: WebSocket | null = null
 let watched = ''
 
+export function currentTask(t: Task) {
+  const current = state.snap?.tasks.find(x => x.id === t.id);
+  return !!current && state.snapshotFresh && !current.readError && current.readRevision === t.readRevision;
+}
 export async function act(a: Action, signal?: AbortSignal) {
   const req=a as any;
-  const taskId=typeof req.task==='string'?req.task:typeof req.chat==='string'&&req.chat.endsWith('/worker')?req.chat.slice(0,-7):null;
+  const taskId=typeof req.task==='string'?req.task:typeof req.chat==='string'&&/\/(worker|Agent)$/.test(req.chat)?req.chat.replace(/\/(worker|Agent)$/,''):null;
   const row=taskId&&state.snap?.tasks.find(t=>t.id===taskId);
+  if (row && ['evidence','accept','later','schedule','close','delete','archive','reopen','task-resume'].includes(req.type)) {
+    if (!state.snapshotFresh || row.readError || req.readRevision !== undefined && req.readRevision !== row.readRevision) throw new Error('Task data changed or is stale. Refresh before trying again.')
+    a = {...a, readRevision: req.readRevision ?? row.readRevision} as unknown as Action
+  }
   if(row&&row.featureOwner&&req.featureOwner===undefined)a={...a,featureOwner:row.featureOwner,taskKey:row.taskKey} as unknown as Action;
   noteAct(a as { type: string; cid?: string; key?: unknown })
   const r = await fetch('api/action', { method: 'POST', headers: { 'content-type': 'application/json', 'x-shepherdr': '1' }, body: JSON.stringify(a), signal })
@@ -816,14 +827,24 @@ export function connect() {
     if (ws!==sock)return
     if (pinging) clearTimeout(pinging)
     pinging = null
-    const msg = JSON.parse(ev.data) as ServerEvent
+    let msg: ServerEvent
+    try { msg = JSON.parse(ev.data) as ServerEvent } catch { return }
+    const before = state
     if (msg.type === 'pong') return
     if (msg.type === 'show') return openArtifact(msg.artifact, undefined, msg.machine, msg.origin)
     if (msg.type === 'snapshot') {
       // an add-on switched on or off in Settings › Window: the page starts again with its plugins in or out (main.tsx)
       const booted = (window as { shepherdrOff?: string[] }).shepherdrOff
       if (booted && msg.snapshot.off && [...msg.snapshot.off].sort().join() !== [...booted].sort().join()) return location.reload()
-      if (!sameJson(state.snap, msg.snapshot)) state = { ...state, snap: msg.snapshot }
+      if (!msg.snapshot || (msg.snapshot as any).error || (msg.snapshot as any).partial ||
+          !Array.isArray(msg.snapshot.places) || !msg.snapshot.places.every(p=>p && typeof p.id==='string' && typeof p.chat==='string') ||
+          !Array.isArray(msg.snapshot.tasks) || !msg.snapshot.tasks.every(t=>t && typeof t.id==='string' && typeof t.name==='string') ||
+          !Array.isArray(msg.snapshot.machines) || !msg.snapshot.machines.every(m=>m && typeof m.id==='string')) {
+        if (state.snapshotFresh) { state = {...state,snapshotFresh:false}; emit() }
+        return
+      }
+      const same = sameJson(state.snap,msg.snapshot)
+      if (!same || !state.snapshotFresh) state = { ...state, snap: same ? state.snap : msg.snapshot, snapshotFresh:true }
       followOff(msg.snapshot.off)
       noteView(state.ui)
       stayOnShown()
@@ -833,21 +854,27 @@ export function connect() {
       // once loaded, the first snapshot with every machine in reach says which chats are gone (one connecting or out
       // of reach may not list its chats yet: then none is dropped); later ones don't, so a failed one left open a day
       // keeps its Retry
-      if (!pruned && msg.snapshot.machines.every((m) => !m.connecting && m.status !== 'off')) {
+      if (!pruned && chatInventoryComplete(msg.snapshot) && msg.snapshot.machines.every((m) => !m.connecting && m.status !== 'off')) {
         putOutbox(prune(state.outbox, Date.now(), chatIn(msg.snapshot)))
         pruned = true
       }
     } else if (msg.type === 'chat') {
+      if (!msg.chat || typeof msg.chat.key !== 'string' || typeof msg.chat.cli !== 'string' || !Array.isArray(msg.chat.messages) ||
+          msg.chat.messages.some(m => !m || typeof m.id !== 'string')) {
+        if (msg.chat?.key && state.chatFresh[msg.chat.key]) { state = {...state,chatFresh:{...state.chatFresh,[msg.chat.key]:false}}; emit() }
+        return
+      }
       const old = state.chats[msg.chat.key]
       const chat = retainChat(old, msg.chat)
       if (chat !== old) state = { ...state, chats: { ...state.chats, [chat.key]: chat } }
-      putOutbox(settle(state.outbox, chat))
+      if (!state.chatFresh[chat.key]) state = {...state,chatFresh:{...state.chatFresh,[chat.key]:true}}
+      if (!chat.readError) putOutbox(settle(state.outbox, chat))
     }
     else if (msg.type === 'terminal') state = { ...state, terms: { ...state.terms, [msg.chat]: { ansi: msg.ansi, cols: msg.cols, rows: msg.rows } } }
     else if (msg.type === 'update') state = { ...state, update: msg.update }
     else if (msg.type === 'build' && BUILD && msg.id && msg.id !== BUILD) reloadSoon()
     if (msg.type === 'snapshot') watchVisible()
-    emit()
+    if (state !== before) emit()
   }
   sock.onclose = () => drop(sock)
 }
@@ -864,6 +891,10 @@ function drop(sock: WebSocket) {
 /** let go of the socket, whatever it is doing */
 function forget() {
   if (!ws) return
+  if (state.snapshotFresh || Object.keys(state.chatFresh).length) {
+    state = {...state, snapshotFresh:false, chatFresh:{}}
+    emit()
+  }
   ws.onopen = ws.onmessage = ws.onclose = null
   ws.close()
   ws = null
@@ -1043,7 +1074,7 @@ function stayOnShown() {
     if (r.place) { stayOnPlace(); return; }
     // A connecting machine may not have its task yet. Wait until the data is
     // complete before refusing the saved URL, never render it under another owner.
-    if (snap.machines.some(m => m.connecting)) return
+    if (snap.machines.some(m => m.connecting) || !chatInventoryComplete(snap)) return
     const split = ui.split.panes.length && ui.split.pane < 0 ? splitTo({ ...ui.split, pane: 0 }) : {}
     state = { ...state, ui: { ...ui, ...split, task: null, taskError: r.error } }
     linked = true
@@ -1068,6 +1099,7 @@ function stayOnPlace() {
     if (new URLSearchParams(location.search).get('place') !== slugOf(snap, ui.place)) syncUrl(true)
     return
   }
+  if (!readsComplete(snap.spaceReads)) return
   state = { ...state, ui: { ...ui, place: home(snap), task: null } }
   syncUrl(true)
 }
@@ -1142,7 +1174,7 @@ export function archivedIn(snap: Snapshot, list: Pick<ListView, 'chips'>) {
 /** archive a task (its agent stops first) or bring it back; only Done tasks' own archiving, and plugins, still put one away */
 export function archiveTask(t: Task, on: boolean) {
   const key = t.agent?.chat ?? `${t.id}/Agent`
-  return act({ type: 'archive', chat: key, on })
+  return act({ type: 'archive', chat: key, on, readRevision:t.readRevision } as Action)
 }
 
 /** pin a task to the top of its lists, or unpin it */
@@ -1153,7 +1185,8 @@ export function pinTask(t: Task, on: boolean) {
 /** SHEP-38: start a task by itself later ({ at: "fri 8:15" } or { in: "6h" }), take that back ({ off: true }) or start a
  *  scheduled one now ({ now: true }); error: herdr-task's words for a time it doesn't know */
 export function scheduleTask(t: Task, when: { at?: string; in?: string; off?: boolean; now?: boolean }): Promise<{ ok?: boolean; error?: string; why?: string }> {
-  return act({ type: 'schedule', chat: t.agent?.chat ?? `${t.id}/Agent`, ...when })
+  if (!currentTask(t)) return Promise.reject(new Error('Task data changed or is stale. Refresh before trying again.'))
+  return act({ type: 'schedule', chat: t.agent?.chat ?? `${t.id}/Agent`, readRevision:t.readRevision, ...when } as Action)
 }
 
 /** pause a working task: its agent is interrupted and the task is To do until written to */
@@ -1168,12 +1201,12 @@ export function stopTask(t: Task) {
 
 /** mark a task done with nothing merged: refused (held: what it holds) while it holds unmerged work, unless force */
 export function closeTask(t: Task, force = false): Promise<{ ok?: boolean; error?: string; held?: string[]; waiting?: boolean }> {
-  return act({ type: 'close', chat: t.agent?.chat ?? `${t.id}/Agent`, force })
+  return act({ type: 'close', chat: t.agent?.chat ?? `${t.id}/Agent`, force,readRevision:t.readRevision } as Action)
 }
 
 /** delete a task for good: refused (held: what it holds) while it holds work, unless force */
 export function deleteTask(t: Task, force = false): Promise<{ ok?: boolean; error?: string; held?: string[]; stopped?: boolean; waiting?: boolean }> {
-  return act({ type: 'delete', chat: t.agent?.chat ?? `${t.id}/Agent`, force })
+  return act({ type: 'delete', chat: t.agent?.chat ?? `${t.id}/Agent`, force,readRevision:t.readRevision } as Action)
 }
 
 /** Shepherdr forgets a space (its folder stays on disk): refused (error) while one of its tasks is working, and for a

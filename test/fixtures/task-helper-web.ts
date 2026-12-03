@@ -27,7 +27,8 @@ for (const [i, c] of cases.entries()) {
 const terminals = new Map(terms.map(k => [k.address, k]));
 const hub = { terminals, up: true, call: async () => { throw Error("Inert fixture; no core calls"); } };
 const model: any = new Model(hub as any, { put() {} } as any);
-model.lists = new Map([[null, [{ slug, name: "Activity fixture", prefix: "DEMO", folder, machine: null, tasks }]]]);
+model.taskSources.sync([]);
+await model.taskSources.request(null,async()=>({ok:true,store:'["/fixture/tasks","1","2"]',data:{lists:[{slug,name:"Activity fixture",prefix:"DEMO",folder,machine:null,tasks}]},contentKey:"fixture"}));
 model.doc = () => ({ spaces: [{ id: space, name: "Activity fixture", folder }] });
 model.readGit = async () => {};
 const compat: any = new Compat();

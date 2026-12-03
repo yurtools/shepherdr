@@ -1,3 +1,4 @@
+import type { Diff } from '@shared/types.ts'
 import { FeatureDialog, openFeature, hasPendingFeature } from "@client/screens/Feature.tsx"
 import { agentTabChat, featureChat } from "@shared/feature-route.ts"
 // Coordinators: a space's Assistant and its tabs, as 3.0's tab bar (mods/tabs-tasks), + menu (mods/new-menu-tasks), tab
@@ -21,7 +22,7 @@ import { AttentionBadge, DiffIcon, Dot, field, FolderIcon, ic, IconButton, Keybo
 import { openAddSpace } from '@plugins/places/add.tsx'
 import { toast } from '@plugins/alerts/toasts.tsx'
 import { openKeybinds } from '@plugins/keyboard/client.tsx'
-import { DiffView, FilesView } from '@plugins/worktree/client.tsx'
+import { DiffView, FilesView, type Got } from '@plugins/worktree/client.tsx'
 import type { Place, PlaceTab, Snapshot, Task, TabState } from '@shared/types.ts'
 import * as CF from '@core/confirm.js'
 import * as MNc from '@core/menus.js'
@@ -649,27 +650,29 @@ function AppMenuItems({ place, close }: { place: Place; close: () => void }) {
  *  its uncommitted changes against HEAD, a file's diff under them, and Herdr's commit box. The task view's views
  *  (web/plugins/worktree), asked of the space's folder (service: /api/worktree?space=). */
 function SpacePanel({ place, what }: { place: Place; what: 'files' | 'changes' }) {
-  const source = { id: `space:${place.id}` } as Task
+  const source = { id: `space:${place.id}`, worktreeScope: place.worktreeScope } as Task
   if (what === 'files') return <FilesView key={place.id} task={source} />
   return (
-    <>
-      <DiffView key={place.id} task={source} />
-      <Commit place={place} />
-    </>
+    <DiffView key={place.id} task={source} footer={read=><Commit place={place} read={read}/>} />
   )
 }
 
 /** Herdr's Changes' commit box: "Commit message", Commit (everything, git add -A), "Commit failed: …" */
-function Commit({ place }: { place: Place }) {
+function Commit({ place, read }: { place: Place; read: Got<Diff> }) {
+  const fresh = useStore(s=>s.snapshotFresh)
   const [message, setMessage] = useState('')
+  const [draftSource,setDraftSource] = useState<string|undefined>()
+  const source=(read.data as any)?.readSource as string|undefined
+  const draftCurrent=!message.trim() || draftSource===source
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
   useEffect(() => { setMessage(''); setNote('') }, [place.id])
   const go = async () => {
     if (!message.trim() || busy) return
+    if (!read.current() || !draftCurrent) { setNote('Changes source is not verified. Refresh and confirm the draft before committing.'); return }
     setBusy(true); setNote('')
     try {
-      const r = (await act({ type: 'space-commit', place: place.id, message } as never)) as { error?: string }
+      const r = (await act({ type: 'space-commit', place: place.id, message, scope:place.worktreeScope, observed:read.data } as never)) as { error?: string }
       if (r.error) throw new Error(r.error)
       setMessage('')
     } catch (e) {
@@ -679,11 +682,12 @@ function Commit({ place }: { place: Place }) {
   }
   return (
     <>
+      {!draftCurrent && read.data ? <p role="status" className="px-3 pb-2 text-xs text-need-fg">Repository changed. Edit the message to confirm this source.</p> : null}
       {note ? <p role="alert" className="px-3 pb-2 text-[0.75rem] text-need-fg">{note}</p> : null}
       <div className="flex shrink-0 items-center gap-2 border-t border-line p-2.5">
-        <input value={message} onChange={(e) => setMessage(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void go()} placeholder="Commit message" aria-label="Commit message"
+        <input value={message} onChange={(e) => {setMessage(e.target.value);setDraftSource(source)}} onKeyDown={(e) => e.key === 'Enter' && void go()} placeholder="Commit message" aria-label="Commit message"
           className={`${field} h-8 min-w-0 flex-1 rounded-full bg-bg px-3 text-[0.8125rem] coarse:h-11`} />
-        <Primary disabled={!message.trim() || busy} onClick={() => void go()}>{busy ? 'Committing…' : 'Commit'}</Primary>
+        <Primary disabled={!message.trim() || busy || !draftCurrent || !fresh || !read.data || !!read.error || read.manual} onClick={() => void go()}>{busy ? 'Committing…' : 'Commit'}</Primary>
       </div>
     </>
   )

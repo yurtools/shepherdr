@@ -1,3 +1,5 @@
+import { SourceRefresh } from '@client/SourceRefresh.tsx'
+import { currentTask } from '@client/kernel.ts'
 // Tasks, as Shepherdr 3's Tasks panel (mods/tasks): every task on every machine, grouped by the toggle under the search
 // box (kept on this device, SHEP-182). Status, the default: what needs the person first (Needs you, Ready), then Working,
 // Queued and the rest, each row saying its machine and space, Done hidden behind its count at the end. Place: each
@@ -121,12 +123,13 @@ function TaskRow({ t, ix, where, now }: { t: Task; ix: number; where?: string[];
   // its menu (Pin or Unpin) on a right click, or a finger held on it, as the window's right click (not an archived
   // task's: archived ones drop out of Pinned)
   const menu = useRowMenu()
+  const fresh = useStore(s => s.snapshotFresh)
   const busy = useAccepting(t.id) || !!t.accepting
   // Review (opens the Accept card) at a Ready row's end, soft as the chat header's Review: one per Ready row, so never the
   // filled look; "Accepting…" while its accept runs
   const accept =
     ['ready', 'deferred'].includes(t.status) && !t.archived ? (
-      <button type="button" disabled={busy} onClick={() => openAccept(t.id)}
+      <button type="button" disabled={busy || !fresh || !!t.readError} onClick={() => { if (currentTask(t)) openAccept(t.id) }}
         className="press-dim pointer-events-auto relative z-1 h-6 shrink-0 rounded-full bg-bubble px-2.5 text-[0.75rem] font-medium whitespace-nowrap text-fg after:absolute after:-inset-x-1 after:-inset-y-2.5 enabled:hover:bg-sel disabled:opacity-60 phone:px-3 phone:text-[0.8125rem]">
         {busy ? 'Accepting…' : 'Review'}
       </button>
@@ -147,7 +150,7 @@ function TaskRow({ t, ix, where, now }: { t: Task; ix: number; where?: string[];
       left={t.archived ? undefined : t.status === 'work' ? t.left : t.status === 'scheduled' && t.startsAt ? (TK.untilShort as (ms: number) => string)(t.startsAt) : undefined}
       leftQuiet={t.status === 'scheduled'}
       dim={t.status === 'done'}
-      where={where?.join(' · ')}
+      where={[...(where??[]),...(t.readError?['Last verified']:[])].join(' · ') || undefined}
       action={accept}
       // with ⌘ (Ctrl off a Mac), beside the focused pane in split view
       onOpen={(e) => !menu.held() && (splitClick(e) ? openSplit({ kind: 'task', id: t.id }) : openTask(t.id))}
@@ -232,11 +235,15 @@ const OTHER = MN.SCHEDULE_OTHER as { placeholder: string; label: string; button:
  *  yet also Start later (SHEP-38): a few times, or one typed in herdr-task's words (Other time…), and a scheduled one
  *  Start now and Unschedule. What herdr-task refuses (a time it doesn't know) shows under it, the menu kept open. */
 function TaskActions({ task: t, close }: { task: Task; close: () => void }) {
+  const openedRevision=useRef(t.readRevision)
+  const fresh=useStore(s=>s.snapshotFresh)
+  const stale=!fresh||!!t.readError||openedRevision.current!==t.readRevision
   const [typing, setTyping] = useState(false)
   const [text, setText] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const go = async (when: Parameters<typeof scheduleTask>[1]) => {
+    if (stale || !currentTask(t)) { setError('Task data changed or is stale. Refresh before trying again.'); return }
     setBusy(true)
     setError(null)
     const r = await scheduleTask(t, when).catch((e: Error) => ({ ok: false, error: e.message }))
@@ -251,30 +258,31 @@ function TaskActions({ task: t, close }: { task: Task; close: () => void }) {
         if (it.sep) return <MenuSeparator key={`sep${i}`} />
         if (it.heading) return <MenuLabel key={it.heading}>{t.status === 'scheduled' && t.sub ? `${it.heading} · ${capital(t.sub)}` : it.heading}</MenuLabel>
         if (it.id === 'schedule')
-          return <MenuItem key={it.label} disabled={busy} icon={<ClockIcon className={ic} />} onClick={() => void go(it.in ? { in: it.in } : { at: it.at })}>{it.label}</MenuItem>
+          return <MenuItem key={it.label} disabled={busy || stale} icon={<ClockIcon className={ic} />} onClick={() => void go(it.in ? { in: it.in } : { at: it.at })}>{it.label}</MenuItem>
         if (it.id === 'schedule-other')
           return typing ? (
             <div key="other">
             <form className="flex items-center gap-2 px-2 py-1 phone:px-3" onSubmit={(e) => { e.preventDefault(); if (text.trim()) void go({ at: text }) }}>
-              <input name="when" aria-label={OTHER.label} autoFocus placeholder={OTHER.placeholder} value={text} disabled={busy}
+              <input name="when" aria-label={OTHER.label} autoFocus placeholder={OTHER.placeholder} value={text} disabled={busy || stale}
                 onChange={(e) => { setText(e.target.value); setError(null) }}
                 className={clsx(field, 'h-7 min-w-0 flex-1 rounded-md bg-bg px-2 text-[0.8125rem] max-sm:text-base/6 phone:h-9')} />
-              <button type="submit" disabled={busy || !text.trim()} className="press-dim h-7 shrink-0 rounded-md bg-bubble px-2.5 text-[0.75rem] font-medium text-fg enabled:hover:bg-sel disabled:opacity-40 phone:h-9 phone:px-3 phone:text-[0.8125rem]">{OTHER.button}</button>
+              <button type="submit" disabled={busy || stale || !text.trim()} className="press-dim h-7 shrink-0 rounded-md bg-bubble px-2.5 text-[0.75rem] font-medium text-fg enabled:hover:bg-sel disabled:opacity-40 phone:h-9 phone:px-3 phone:text-[0.8125rem]">{OTHER.button}</button>
             </form>
             {/* what herdr-task refused, under the field, never widening the menu */}
             {error ? <p role="alert" className="w-0 min-w-full px-2 pb-1.5 text-[0.75rem]/4 text-need-fg phone:px-3 phone:text-[0.8125rem]/5">{error}</p> : null}
             </div>
           ) : (
-            <MenuItem key="other" disabled={busy} icon={<ClockIcon className={ic} />} onClick={() => setTyping(true)}>{it.label}</MenuItem>
+            <MenuItem key="other" disabled={busy || stale} icon={<ClockIcon className={ic} />} onClick={() => setTyping(true)}>{it.label}</MenuItem>
           )
-        if (it.id === 'start-now') return <MenuItem key="now" disabled={busy} icon={<PlayIcon className={ic} />} onClick={() => void go({ now: true })}>{it.label}</MenuItem>
-        if (it.id === 'unschedule') return <MenuItem key="off" disabled={busy} icon={<XIcon className={ic} />} onClick={() => void go({ off: true })}>{it.label}</MenuItem>
+        if (it.id === 'start-now') return <MenuItem key="now" disabled={busy || stale} icon={<PlayIcon className={ic} />} onClick={() => void go({ now: true })}>{it.label}</MenuItem>
+        if (it.id === 'unschedule') return <MenuItem key="off" disabled={busy || stale} icon={<XIcon className={ic} />} onClick={() => void go({ off: true })}>{it.label}</MenuItem>
         return (
           <MenuItem key={it.label} icon={t.pinned ? <UnpinIcon className={ic} /> : <PinTaskIcon className={ic} />} onClick={() => { close(); void pinTask(t, !t.pinned).catch(() => undefined) }}>
             {it.label}
           </MenuItem>
         )
       })}
+      {stale ? <p role="status" className="px-2 py-1 text-xs text-need-fg">Task changed or is stale. Reopen its menu after refresh.</p> : null}
       {error && !typing ? <p role="alert" className="w-0 min-w-full px-2 pt-1 pb-1.5 text-[0.75rem]/4 text-need-fg phone:px-3 phone:text-[0.8125rem]/5">{error}</p> : null}
     </>
   )
@@ -311,14 +319,14 @@ function agentNeeds(snap: Snapshot, chips: string[]): AgentNeed[] {
     const m = machine && machine !== snap.host ? snap.machines?.find((x) => x.machine === machine)?.name ?? machine : undefined
     return [m, name].filter(Boolean).join(' · ') || undefined
   }
-  const asks = snap.needs.filter((n) => !n.task && n.chat && inList(snap, chips, n.place)).map((n) => {
+  const asks = snap.needs.filter((n) => (!n.task || snap.tasks.find(t=>t.id===n.task)?.readError && (n.question || n.secret)) && n.chat && inList(snap, chips, n.place)).map((n) => {
     const p = snap.places.find((x) => x.id === n.place)
     // why, in the window's words (core/needs.js REASONS, reqReason): a plan, a permission's own words, a question
     const q = n.question
     const why = q ? (q.kind === 'Plan' ? REASONS.plan : fit(q.title) || (q.choices?.[0]?.label === 'Allow' ? REASONS.permission : REASONS.question))
       : n.secret ? fit(`Wants the secret ${n.secret.name}`) : REASONS.question
     // an agent's item: its name (a space's agent is its Assistant), where it is: its machine and space
-    return { id: n.id, chat: n.chat, who: 'Assistant', why, where: where(p?.machine, p?.name), space: p?.name }
+    return { id: n.id, chat: n.chat, who: n.task ?? 'Assistant', why, where: where(p?.machine, p?.name), space: p?.name }
   })
   // an automation goes by its name, with no id: "Didn't run" or "Didn't start its task"
   const autos = autosIn(snap, chips).filter((a) => a.error)
@@ -482,7 +490,10 @@ function TaskList(_: { placeId: string }) {
     return () => seen.disconnect()
   }, [archived])
   if (archived) return <ArchivedList list={view} />
-  const loaded = !!snap.places.length || !!snap.tasks.length
+  const relevantMachines = snap.machines.filter(m => !view.chips.length || view.chips.includes(m.id) || snap.places.some(p => p.machine === m.machine && view.chips.includes(p.id))).map(m => m.here ? null : m.machine)
+  const sourceStatus = snap.taskReads?.filter(s=>relevantMachines.includes(s.machine)) ?? []
+  const loaded = (!!snap.places.length || !!snap.tasks.length) && !sourceStatus.some(s=>s.error || s.pending)
+  const refresh = <SourceRefresh kind="tasks" machines={relevantMachines} label="Refresh tasks" />
   // what the search field holds: only what matches it shows, in its group (the window's matches())
   const asks = agentNeeds(snap, view.chips).filter((n) => !q || matches(q, n.who, n.why, n.where))
   const live = tasksIn(snap, view).filter((t) => !q || found(snap, t, q))
@@ -500,11 +511,12 @@ function TaskList(_: { placeId: string }) {
     const autoRows = automations.map((a) => <AutoRow key={`${a.machine ?? ''}:${a.listName}:${a.name}`} a={a} where={autoWhere(snap, a)} from={autoFrom(snap, a)} />)
     return <>
       <TaskFilter listKey={view.search} order={order} />
+      {refresh}
       {statusRow}
       <div ref={list} className="relative pt-1">
         <List>{order.filter((t) => t.status === 'need').map(row)}{needs.map((n) => <AgentNeedRow key={n.id} n={n} listKey={key} spaceOnly />)}{order.filter((t) => t.status !== 'need').map(row)}</List>
         {autoRows.length ? <>{selected.length > 1 ? <GroupHeading label="Automations" count={autoRows.length} /> : null}<List>{autoRows}</List></> : null}
-        {!loaded ? <Empty className="pt-3 text-fg3">Reading tasks…</Empty> : null}
+        {!loaded && !sourceStatus.length ? <Empty className="pt-3 text-fg3">Reading tasks…</Empty> : null}
         {loaded && !order.length && !needs.length && !autoRows.length ? <Empty className="pt-3 text-fg3">{q ? `No tasks in the selected statuses match “${q}”.` : 'Nothing in the selected statuses.'}</Empty> : null}
       </div>
     </>
@@ -536,10 +548,11 @@ function TaskList(_: { placeId: string }) {
   return (
     <>
       <TaskFilter listKey={view.search} order={order} />
+      {refresh}
       {statusRow}
       <ByToggle />
       <div ref={list} className="relative">
-        {!loaded ? <Empty className="pt-3 text-fg3">Reading tasks…</Empty> : null}
+        {!loaded && !sourceStatus.length ? <Empty className="pt-3 text-fg3">Reading tasks…</Empty> : null}
         {groups.filter((g) => g !== archivedGroup).map((g) => {
           const fold: Fold | undefined = q ? undefined : { shut: g.shut, toggle: (all) => toggleShut(key, g.key, all ? groups.filter((x) => x !== g).map((x) => x.key) : []) }
           const extra = g.key === 'need' ? asks : []

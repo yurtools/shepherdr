@@ -1,0 +1,34 @@
+import { expect,test } from "bun:test";
+import { ReadSources } from "./read-sources.ts";
+import type { Hub } from "./hub.ts";
+
+test("machine lanes retain disconnected data, equal recovery and only current link/store authority",async()=>{
+  let identity="core-a",session="s",connected=true;
+  const hub={up:true,connectionEpoch:1,call:async()=>({machines:[{name:"peer",id:identity,session,state:connected?"connected":"off"}]})} as unknown as Hub;
+  let changes=0,reads=0;
+  const lanes=new ReadSources<string[]>(hub,()=>changes++);
+  const sync=()=>lanes.sync([{name:"peer",coreId:identity,state:connected?"connected":"off"}]);
+  const read=async()=>{reads++;return {ok:true,store:"store-1",data:["row"],contentKey:"row"}};
+  sync();await lanes.request("peer",read);
+  const good=lanes.good("peer"),n=changes;
+  for(let i=0;i<100;i++)await lanes.request("peer",read);
+  expect([reads,changes]).toEqual([101,n]);
+  expect(lanes.good("peer")).toBe(good);
+  connected=false;sync();
+  expect(lanes.good("peer")).toBe(good);
+  expect(lanes.status().find(s=>s.machine==="peer")?.error).toBeDefined();
+  expect(await lanes.verify("peer",async()=>true)).toBe(false);
+  connected=true;sync();await lanes.request("peer",read);
+  expect(lanes.good("peer")).toBe(good);
+  expect(lanes.status().find(s=>s.machine==="peer")?.error).toBeUndefined();
+  let release!:()=>void;
+  const old=lanes.request("peer",async()=>{await new Promise<void>(r=>release=r);return {ok:true,store:"store-1",data:["late"],contentKey:"late"}});
+  while(!release)await Bun.sleep(0);
+  identity="core-b";session="new";sync();await lanes.request("peer",async()=>({ok:true,store:"store-2",data:[],contentKey:"[]"}));
+  release();await old;
+  expect(lanes.good("peer")).toEqual([]);
+  expect(lanes.status().find(s=>s.machine==="peer")?.error).toBeUndefined();
+  expect(await lanes.verify("peer",async()=>true)).toBe(true);
+  lanes.sync([]);
+  expect(lanes.good("peer")).toBeUndefined();
+});

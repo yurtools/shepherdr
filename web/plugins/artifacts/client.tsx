@@ -1,3 +1,4 @@
+import { SourceRefresh } from '@client/SourceRefresh.tsx'
 import { artifactChatMachine, artifactInPlace } from "@client/artifact-route.ts"
 import { artifactKey, findArtifact } from "@core/artifact-owner.js"
 // Artifacts any agent makes (shepherdr artifact): a card in the chat where it was made, in a sealed frame; full screen
@@ -769,6 +770,7 @@ function setAll(on: boolean) {
  *  first. A row opens it right here, in place of the list (‹ Artifacts goes back). */
 function ArtifactList(_: { placeId: string }) {
   const snap = useSnap()!
+  const fresh=useStore(s=>s.snapshotFresh)
   const view = useStore((s) => listView(s.ui, snap))
   const place = useUI((u) => u.place)
   const panes = useUI((u) => panesHere(u))
@@ -808,6 +810,7 @@ function ArtifactList(_: { placeId: string }) {
           All
         </button>
       </div>
+      <SourceRefresh kind="artifacts" machines={[here.machine === snap.host ? null : here.machine]} label="Refresh artifacts" />
       <FilterBox
         label="Filter artifacts"
         hint={keys ? 'F' : undefined}
@@ -817,7 +820,7 @@ function ArtifactList(_: { placeId: string }) {
       {!items.length ? (
         <div className="flex flex-col items-center gap-1.5 px-5 pt-7 pb-4 text-center">
           <PageIcon className={clsx(ic, 'text-fg3')} />
-          <p className="pt-1 font-medium">No artifacts.</p>
+          <p className="pt-1 font-medium">{snap.artifactReads?.some(s=>s.machine===(here.machine===snap.host?null:here.machine) && (s.error||s.pending)) ? 'Artifact list not verified' : 'No artifacts.'}</p>
           <p className="max-w-64 text-[0.8125rem] text-pretty text-fg2 phone:text-[0.9375rem]">
             {all ? 'Reports, boards and forms agents make show here.' : `Reports, boards and forms agents make for ${store?.name ?? here.name} show here. Ask an agent to make one.`}
           </p>
@@ -827,7 +830,7 @@ function ArtifactList(_: { placeId: string }) {
           {list.map((a) => {
             const sel = lastShown[key] === artifactKey(a)
             return (
-              <Row key={a.id} two sel={sel} onActivate={() => showInPanel(artifactKey(a))} className="gap-3! py-2!">
+              <Row key={a.id} two sel={sel} aria-disabled={!fresh || snap.artifactReads?.some(r=>r.machine===(a.machine??null) && (r.error||r.pending)) || undefined} onActivate={() => { if (currentArtifact(a)) showInPanel(artifactKey(a)) }} className="aria-disabled:opacity-60 gap-3! py-2!">
                 <PageIcon className={clsx(ic, 'mt-0.5 shrink-0 self-start', sel || isOpen(a) ? 'text-focus' : 'text-fg3')} />
                 <RowText sub={<>{isOpen(a) ? 'Open · ' : ''}{detailOf(a)}</>}>
                   <span className="block truncate">{a.title}</span>
@@ -847,8 +850,15 @@ function ArtifactList(_: { placeId: string }) {
 /** A task's Artifacts tab (SHEP-60): what its agent and its helpers made or updated (the service finds them:
  *  core/task-artifacts.js), its proof first and marked so, then newest first; each with its title (without the task's
  *  id in front), how many versions and when. A tap opens it in the viewer (its versions, Mark up). None: a quiet line. */
+function currentArtifact(a: Artifact) {
+  const s = getState();
+  return s.snapshotFresh && !s.snap?.artifactReads?.some(r=>r.machine===(a.machine??null) && (r.error||r.pending)) &&
+    !!s.snap?.artifacts?.some(n=>artifactKey(n)===artifactKey(a) && n.v===a.v && n.folder===a.folder && n.place===a.place)
+}
+
 function TaskArtifacts({ task }: { task: Task; chatKey: string }) {
   const snap = useSnap()!
+  const fresh=useStore(s=>s.snapshotFresh)
   // "2h ago" moves on by the minute
   const [, tick] = useState(0)
   useEffect(() => {
@@ -858,20 +868,23 @@ function TaskArtifacts({ task }: { task: Task; chatKey: string }) {
   const ref = task.id.slice(task.id.lastIndexOf(':') + 1)
   const all = snap.artifacts ?? []
   const list = (task.artifacts ?? []).map((id) => findArtifact(all, id, task.reviewMachine ?? null)).filter((a): a is Artifact => !!a)
+  const machine = task.reviewMachine ?? null
+  const refresh = <><SourceRefresh kind="task-artifacts" machines={[machine]} label="Refresh task artifacts" />{task.artifactReadError && <p role="status" className="px-3 py-1 text-xs text-need-fg">{task.artifactReadError}</p>}</>
+  const unavailable = snap.artifactReads?.some(s=>s.machine===machine && (s.error || s.pending)) || !!task.readError || !!task.artifactReadError
   if (!list.length)
     return (
-      <div className="flex flex-col items-center gap-1.5 px-5 pt-10 pb-4 text-center">
+      <>{refresh}<div className="flex flex-col items-center gap-1.5 px-5 pt-10 pb-4 text-center">
         <PageIcon className={clsx(ic, 'text-fg3')} />
-        <p className="pt-1 font-medium">No artifacts yet</p>
+        <p className="pt-1 font-medium">{unavailable ? "Artifact list not verified" : "No artifacts yet"}</p>
         <p className="max-w-64 text-[0.8125rem] text-pretty text-fg2 phone:text-[0.9375rem]">Reports and proofs this task's agent makes show here.</p>
-      </div>
+      </div></>
     )
   return (
-    <List className="py-1.5">
+    <>{refresh}<List className="py-1.5">
       {list.map((a) => {
         const proof = a.id === task.proof
         return (
-          <Row key={a.id} two onActivate={() => openArtifact(a.id, undefined, a.machine ?? null)} data-task-artifact={a.id} className="gap-3! py-2!">
+          <Row key={a.id} two aria-disabled={!fresh || unavailable || undefined} onActivate={() => { if (currentArtifact(a) && !task.readError && !task.artifactReadError && getState().snap?.tasks.find(t=>t.id===task.id)?.artifacts?.includes(a.id)) openArtifact(a.id, undefined, a.machine ?? null) }} data-task-artifact={a.id} className="aria-disabled:opacity-60 gap-3! py-2!">
             <PageIcon className={clsx(ic, 'mt-0.5 shrink-0 self-start', proof ? 'text-focus' : 'text-fg3')} />
             <RowText sub={[`${a.v} ${a.v === 1 ? 'version' : 'versions'}`, a.at ? ago(a.at) : null].filter(Boolean).join(' · ')}>
               <span className="flex min-w-0 items-center gap-2">
@@ -882,7 +895,7 @@ function TaskArtifacts({ task }: { task: Task; chatKey: string }) {
           </Row>
         )
       })}
-    </List>
+    </List></>
   )
 }
 

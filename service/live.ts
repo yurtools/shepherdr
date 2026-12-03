@@ -103,6 +103,7 @@ export class Live {
         publish(reader,t,force);
       };
       const publish: Watcher = (reader,t,force) => {
+        if (compat.addrOf(k) !== addr || ws.data.chats?.get(k)?.watcher !== watcher || !this.pages.has(ws)) return;
         current = reader;
         inputs = compat.taskChatKey?.(k, reader, t);
         const text = JSON.stringify({ type: "chat", chat: compat.chat(k, reader, t) });

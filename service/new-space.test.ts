@@ -71,6 +71,7 @@ test("the snapshot has the new space before the page is answered, once vmb's doc
     terminals: new Map(),
     on: () => () => {},
     async call(method: string, p: any) {
+      if (method === "machine.list") return {machines:[{name:"vmb",id:"vmb-core",state:"connected"}]};
       if (method === "doc.get") return { value: p.on === "vmb" ? doc(++reads) : { spaces: [] }, version: 1 };
       throw new Error(method);
     },
@@ -78,6 +79,7 @@ test("the snapshot has the new space before the page is answered, once vmb's doc
   const put: Record<string, any> = {};
   const m = new Model(fake, { put: (k: string, v: any) => { put[k] = v; } } as any);
   (m as any).machines = ["vmb"];
+  (m as any).known = [{name:"vmb",coreId:"vmb-core",state:"connected"}];
   expect(await m.waitSpace("vmb/sp9")).toBe(true);
   expect(put.spaces.spaces.map((s: any) => s.id)).toContain("vmb/sp9");
   expect(reads).toBeGreaterThan(1);

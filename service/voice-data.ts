@@ -33,6 +33,7 @@ export const SOURCES: Record<string, { about: string; arg?: "task" | "task-or-sp
 
 /** The web app's reads that are not data to see, each with why (the guard test needs every one in SOURCES or here). */
 export const NOT_DATA: Record<string, string> = {
+  "api:refresh": "read-only request to sample the current pane source; its data and status arrive through the existing snapshot and Chat stream",
   "api:ws": "the live snapshot and chats: look data reads the snapshot, look chat the chats",
   "api:action": "the actions themselves (act; their read ones are SOURCES)",
   "api:reboot-control": "explicit scoped preparation, confirmation and stop receipts; the person uses the dedicated Spaces dialog, never a voice-owned action or read",

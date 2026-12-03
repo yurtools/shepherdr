@@ -77,6 +77,7 @@ export interface PlaceTab {
  *  space (its home folder, ~), always first under it and never removed: its coordinator also keeps an eye on the
  *  machine, and the main machine's on every machine. Spaces are the only places with a chat. */
 export interface Place {
+  worktreeScope?: string
   featureCatalog?: { target: import("./feature-route.ts").FeatureTarget; status: string; stale: boolean; error?: string }
   reviewScope?: { kind: 'space' | 'feature'; space: string; folder: string; machine: string | null; feature?: string; featureOwner?: FeatureTaskOwner; name?: string }
   id: string
@@ -306,6 +307,10 @@ export interface TaskUsage {
 export interface FeatureTaskOwner { owner: string; space: string; feature: string; creation: string; request: string; session: string }
 
 export interface Task {
+  worktreeScope?: string
+  readError?: string
+  readRevision?: string
+  artifactReadError?: string
   taskKey?: string
   ref?: string
   feature?: string
@@ -867,6 +872,7 @@ export const cardMessage = (card: UpdateCard, at?: number): Message => ({
 })
 
 export interface Chat {
+  readError?: string
   key: string
   /** the agent's and yours, and Shepherdr's update cards among them */
   messages: Message[]
@@ -1229,7 +1235,12 @@ export interface PullRequest {
 /** what the side panel asks of a task's worktree */
 export type WorktreeAsk = { task: string } & ({ what: 'dir'; path?: string } | { what: 'marks' } | { what: 'files' } | { what: 'file'; path: string } | { what: 'diff' } | { what: 'patch'; path: string } | { what: 'pr' })
 
+export type SourceReadStatus = { machine: string | null; error?: string; pending?: boolean; manual?: boolean; hasGood: boolean }
+
 export interface Snapshot {
+  taskReads?: SourceReadStatus[]
+  spaceReads?: SourceReadStatus[]
+  artifactReads?: SourceReadStatus[]
   terminalTransport?: 'core'
   name: string
   /** Main machine's stable key; its human-facing name is in machines. */

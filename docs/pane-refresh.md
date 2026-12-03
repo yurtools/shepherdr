@@ -488,3 +488,68 @@ unchanged genuine event-to-visible-description latency (46 ms/1,000 ms).
 These counts are controller/fake-builder evidence, not GPUI pixels or production
 latency. The inert native fixture bypasses the manager's init and stubs every
 approval command; it checks only eager description materialization.
+
+## Web parity (SHEP-115)
+
+The web app has no native QuickJS error strip. It uses the same accepted
+`RefreshLane` state machine, through a React-neutral HTTP adapter and
+machine-scoped service readers. No change to the core lane API or to the
+native refresh presentation. The service's ChatReader strict path uses the
+accepted `verifiedRecords` parser; its shared copy is regenerated. The
+ordinary non-strict companion history reader keeps its existing behavior.
+
+- Files directories, marks, text previews, Changes list and selected patch,
+  PR and expanded Chat activity use one active read plus a dirty trailing
+  read for an exact source/selection. HTTP, incomplete/mismatched payloads and
+  nonzero commands cannot replace last-good data. Genuine empty data and
+  the existing explicit file/list/diff limits are still valid. The service
+  checks folder/repository identity and named connection around worktree
+  reads (including selected file/directory identity); the browser retires
+  late selections. This is the existing single-repository web Changes
+  boundary, not native multi-repository discovery.
+- Tasks and artifact indexes reuse the strict native task/detail collectors,
+  not task or artifact helpers. A registered disconnected machine retains
+  its last verified data with its own error. A verified replacement link or
+  store, or removal from the registry, retires that epoch. Space documents
+  use the same observation lanes so an open task does not jump to another
+  space on a temporary outage. A stale linked space is offline, not a
+  newly verified location. The existing model watch and 10 s fallback,
+  artifact watch and 15 s fallback, and 150 ms snapshot coalescing stay.
+  Equal watch reads do not request new builds; the periodic model build
+  still evaluates independent live status, usage and relative time.
+- Manual Tasks, Artifacts (including task membership), and Chat Refresh
+  use dedicated read-only `/api/refresh/*` requests. They acknowledge a
+  sample request; data and freshness still arrive in the existing socket
+  subscriptions. The old Chat refresh action is kept for compatibility
+  and delegates to the same read-only function. The one-second Chat
+  sweep, terminal nudge, scoped reader and earlier paging remain.
+  A missed push or transport reconnect is not itself evidence of a fresh
+  conversation. Stable history rows, drafts, outbox and activity updates
+  use their existing reconciliation.
+- Manual progress and persistent errors/retry are separate from content.
+  Review/schedule and Changes commit dispatch check the current row/source
+  and independently observe the selected record or repository before the
+  existing action. Existing owner evidence, permission request hashes
+  and conditional Accept remain the decision authority. Stale history
+  cards do not offer current decisions; an independently current Needs
+  request can still use its existing owner-verified card. No refresh
+  starts an agent, issues a decision, commits, installs a helper, or
+  retries a mutation. These observation fences are not an atomic
+  cross-service compare-and-swap between verification and action entry.
+- No page reload, additional socket or new periodic schedule. Exact source
+  checks add bounded metadata verification to the existing reads (not
+  extra poll clocks). Static versions, editors, terminal/browser-only
+  views and native-only managers are outside this stage.
+
+Use `bun test service/model-refresh.test.ts service/read-sources.test.ts
+service/worktree-refresh.test.ts service/chats.test.ts web/src/read-lane.test.ts`.
+For the reproducible proxy replay, extract the accepted pre-change
+`web/plugins/worktree/client.tsx` from `fb15348a` and pass its path to
+`bun test/fixtures/web-refresh-replay.ts`. It executes the baseline
+controller and the real new adapter over identical injected schedules;
+counted preparations are committed data references observed by subscribers,
+not GPU/QuickJS frames. The inert browser fixture
+`bun test/fixtures/web-refresh-browser.ts web/dist <port>` serves only the
+built app and synthetic reads/pushes; its control API changes fixture
+conditions and its action endpoint refuses mutations. No live service or
+native window is involved.

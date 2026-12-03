@@ -1,3 +1,7 @@
+import { sameJson } from '@client/chat-state.ts'
+import { readJson } from '@client/read-lane.ts'
+import { Refresh } from '@client/Refresh.tsx'
+import { useRead } from '@client/use-read.ts'
 import { featureChat } from "@shared/feature-route.ts"
 import { sameRefs } from '@client/chat-state.ts'
 import { artifactChatMachine } from "@client/artifact-route.ts"
@@ -9,7 +13,7 @@ import * as SL from '@core/slash.js'
 const { typing: slashTyping, match: slashMatch } = SL as any
 import { openAccept } from '@client/screens/Accept.tsx'
 import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ComponentType, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from 'react'
-import { act, chatName, definePlugin, getDraft, getState, goChat, has, holdReload, openArtifact, openItem, openNeeds, openTask, registry, setDraft, setOutbox, setUI, taskOf, useDraft, useSnap, useStore, useUI, type UI } from '@client/kernel.ts'
+import { act, currentTask, chatName, definePlugin, getDraft, getState, goChat, has, holdReload, openArtifact, openItem, openNeeds, openTask, registry, setDraft, setOutbox, setUI, taskOf, useDraft, useSnap, useStore, useUI, type UI } from '@client/kernel.ts'
 import { anchorOf, keyOf, partsOf, placesOf, priorOf, reasonOf, retryCid, SEND_TIMEOUT, type Outgoing } from '@client/outbox.ts'
 import { dropFiles, keepFile, keptFile, postFile, retrying, sweepFiles } from '@client/uploads.ts'
 import { AlertIcon, BackIcon, CameraIcon, CheckIcon, CopyIcon, Count, DeleteIcon, dimmed, Dot, DownIcon, DownloadIcon, Empty, field, FileIcon, ic, IconButton, KeyIcon, LinkButton, LiveWave, MachineIcon, Menu, MenuItem, MenuSeparator, MenuSetting, MicIcon, ModeIcon, MoreIcon, NextIcon, PageIcon, PlanIcon, PlusIcon, Primary, QuestionIcon, ReplyIcon, RestartIcon, roundBtn, SearchIcon, SecretField, Sent, SmileIcon, Tab, Tabs, TextBox, UpIcon, useElapsed, XIcon } from '@client/ui.tsx'
@@ -1425,15 +1429,28 @@ export function CardShell({ title, plan, icon, action, source, head, neutral, ch
 /** a hook ask's card header, as the window's: whose ask ("Claude asks"), "Answer in terminal" (no decision here:
  *  the CLI asks in its terminal, which then shows) and "Dismiss" (or Esc on the card: closed without an answer, as Esc
  *  in the CLI's prompt; the agent hears it was declined and carries on). A CLI's start screen has no Dismiss. */
+function questionCurrent(chat: Chat, q: Question) {
+  const s = getState(), current = s.chats[chat.key]
+  if (!s.snapshotFresh) return false
+  const matches = (candidate?: Question) => !!candidate && sameJson(candidate,q) && !candidate.closed && candidate.sent === undefined
+  // Needs has its own independently observed request, not retained log
+  // authority. A history card must still bind to the current history.
+  if (!chat.historyKey && s.snap?.needs?.some(n => n.chat === chat.key && matches(n.question))) return true
+  return !!current && !current.readError && !!s.chatFresh[chat.key] && current.historyKey === chat.historyKey &&
+    current.messages.some(m => matches(m.question))
+}
+
 function askHead(q: Question, chat: Chat, progress?: PermissionProgress, current = () => true) {
   const controlled = !!progress?.key
   const dismiss = q.press ? undefined : () => {
+    if (!questionCurrent(chat,q)) return
     if (controlled) void progress!.start('dismiss',{type:'answer',chat:chat.key,question:q.id,hash:q.requestHash,choice:-1,dismiss:true})
     else void act({ type:'answer',chat:chat.key,question:q.id,dismiss:true } as never).catch(()=>undefined)
   }
   const last = dismiss ? [{label:'Dismiss',fn:dismiss,disabled:controlled && progress!.blocked('dismiss')}] : []
   if (q.by) return {who:q.by.ref,links:[{label:'Open chat',fn:()=>goChat(q.by!.chat)},...last],dismiss}
   const terminal = () => {
+    if (!questionCurrent(chat,q)) return
     if (controlled) void progress!.start('terminal',{type:'answer',chat:chat.key,question:q.id,hash:q.requestHash,choice:-1,terminal:true}).then(ok=>{if(ok && current())openTerminal(chat.key)})
     else void act({type:'answer',chat:chat.key,question:q.id,terminal:true} as never).then(()=>openTerminal(chat.key),()=>undefined)
   }
@@ -1445,7 +1462,7 @@ function askHead(q: Question, chat: Chat, progress?: PermissionProgress, current
 function ChatAbout({ q, chat }: { q: Question; chat: Chat }) {
   return (
     <div className="flex flex-col gap-0.5">
-      <button type="button" onClick={() => void act({ type: 'answer', chat: chat.key, question: q.id, talk: true } as never).then(() => (q.by ? goChat(q.by.chat) : setUI({ focus: chat.key })), () => undefined)}
+      <button type="button" onClick={() => questionCurrent(chat,q) && void act({ type: 'answer', chat: chat.key, question: q.id, talk: true } as never).then(() => (q.by ? goChat(q.by.chat) : setUI({ focus: chat.key })), () => undefined)}
         className="self-start text-[0.8125rem] font-medium text-fg2 hover:text-fg hover:underline">
         Chat about this
       </button>
@@ -1543,6 +1560,7 @@ function StepsCard({ q, chat, source, steady }: { q: Question & { parts: NonNull
     if (!done || busy) return
     setBusy(true); setErr('')
     try {
+      if (!questionCurrent(chat,q)) return
       const r = await act({ type: 'answer', chat: chat.key, question: q.id, answers: q.parts.map((_, i) => answerOf(i)) } as never)
       if ((r as { ok?: boolean })?.ok === false) { setErr((r as { error?: string }).error ?? "That didn't go through."); setBusy(false) }
     } catch (e) { setErr(reasonOf(e)); setBusy(false) }
@@ -1617,8 +1635,11 @@ function StepsCard({ q, chat, source, steady }: { q: Question & { parts: NonNull
 
 /** steady: in Needs you, the card keeps its height while it sends */
 export function QuestionCard(props: { q: Question; chat: Chat; msg: string; from: string; source?: CardSource; steady?: boolean }) {
-  const { q } = props
-  return q.parts && q.parts.length > 1 ? <StepsCard {...props} q={{ ...q, parts: q.parts }} /> : <OneQuestionCard key={q.requestHash ?? q.id} {...props} />
+  const { q, chat } = props
+  const stale = useStore(s => !s.snapshotFresh || (chat.historyKey ? !!s.chats[chat.key]?.readError || !s.chatFresh[chat.key] : false))
+  const card = q.parts && q.parts.length > 1 ? <StepsCard {...props} q={{ ...q, parts: q.parts }} /> : <OneQuestionCard key={q.requestHash ?? q.id} {...props} />
+  return <div className="min-w-0 max-w-full">{stale && !q.closed && q.sent === undefined && <p role="status" className="py-1 text-xs text-need-fg">Decision not verified. Refresh the conversation.</p>}
+    <fieldset className="w-full min-w-0 max-w-full border-0 p-0" disabled={stale && !q.closed && q.sent === undefined}>{card}</fieldset></div>
 }
 
 function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; chat: Chat; msg: string; from: string; source?: CardSource; steady?: boolean }) {
@@ -1645,7 +1666,7 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
   const immediate = (tap && !composing && !note && !other || q.press === true) && !sent
   const choose = (j: number) => setSel(q.multi ? (sel.includes(j) ? sel.filter((x) => x !== j) : [...sel, j]) : [j])
   const send = async (reject = false, choice = sel[0] ?? -1) => {
-    if (sent || busy || sending.current) return
+    if (sent || busy || sending.current || !questionCurrent(chat,q)) return
     // sending a plan back needs a note: the box says so and takes the focus
     if (needNote && !note.trim()) return noteRef.current?.focus()
     if (permission) {
@@ -3048,11 +3069,12 @@ function placeholderOf(chatKey: string, chat: Chat | undefined, fallback: string
 
 /** a task whose agent has ended: the window's line and its Resume, in place of the message box */
 function Ended({ chatKey }: { chatKey: string }) {
+  const task = useStore(s=>s.snap?.tasks.find(t=>t.id===taskChatId(chatKey)))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const resume = async () => {
     setBusy(true); setError('')
-    try { await act({ type: 'task-resume', chat: chatKey } as never) } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+    try { if(!task||!currentTask(task))throw new Error('Task data changed. Refresh first.'); await act({ type: 'task-resume', chat: chatKey,readRevision:task.readRevision } as never) } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
   }
   return (
     <div className="mx-auto flex w-full max-w-read items-center gap-3 px-5 pt-2 pb-[max(env(safe-area-inset-bottom),--spacing(3))] text-[0.8125rem] text-fg2 phone:text-[0.9375rem]">
@@ -3066,30 +3088,22 @@ function Ended({ chatKey }: { chatKey: string }) {
 /** The same read-only action as native Chat. A fixed-height toolbar keeps
  *  the timeline's viewport stable while the request is pending or retryable. */
 function RefreshBar({chatKey}: {chatKey:string}) {
-  const [status,setStatus]=useState("")
-  const [busy,setBusy]=useState(false)
-  const pending=useRef<AbortController|null>(null)
-  useEffect(()=>()=>{pending.current?.abort();pending.current=null},[])
-  const refresh=async()=>{
-    if(pending.current)return
-    const request=pending.current=new AbortController()
-    setBusy(true);setStatus("Refreshing…")
-    try {
-      await act({type:'chat-refresh',chat:chatKey,historyKey:getState().chats[chatKey]?.historyKey},request.signal)
-      if(pending.current===request)setStatus("Recorded messages checked")
-    } catch {
-      if(pending.current===request)setStatus("Could not refresh. Try again.")
-    } finally {
-      if(pending.current===request){pending.current=null;setBusy(false)}
-    }
-  }
-  return <div className="flex h-10 shrink-0 items-center gap-2 px-3">
-    <span role="status" className="min-w-0 flex-1 truncate text-[0.75rem] text-fg3">{status}</span>
-    <button type="button" aria-disabled={busy} aria-busy={busy} onMouseDown={e=>e.preventDefault()}
-      onClick={()=>void refresh()} className={clsx("flex shrink-0 items-center gap-1.5 rounded-md border border-line px-2.5 py-1.5 text-[0.8125rem] font-medium text-fg2 phone:py-2",busy?"opacity-50 cursor-wait":"hover:bg-hover")}>
-      Refresh
-    </button>
-  </div>
+  const chat = useStore(s => s.chats[chatKey])
+  const fresh = useStore(s => s.chatFresh[chatKey])
+  const historyKey = chat?.historyKey
+  const [recovered,setRecovered] = useState(false)
+  const hadReadError=useRef(false)
+  useEffect(()=>{
+    if (chat?.readError) hadReadError.current=true
+    else if (hadReadError.current && fresh) {hadReadError.current=false;setRecovered(true)}
+  },[chat?.readError,fresh])
+  useEffect(()=>{hadReadError.current=false;setRecovered(false)},[historyKey])
+  const {state:request,refresh} = useRead(JSON.stringify(['chat-refresh',chatKey,historyKey]), () => readJson<{ok:true}>('api/refresh/chat', x => (x as any)?.ok === true, {
+    method:'POST', headers:{'content-type':'application/json','x-shepherdr':'1'}, body:JSON.stringify({chat:chatKey, historyKey})
+  }), {automatic:false})
+  return <Refresh label="Refresh chat" state={{data:chat ? true : undefined,manual:request.manual,loading:!chat,
+    error:chat?.readError || (!fresh && chat ? 'Waiting for a current conversation update.' : undefined) || (!recovered ? request.error : undefined)}}
+    refresh={()=>{setRecovered(false);refresh()}} />
 }
 
 function ChatView({ chatKey, placeholder, unreachable }: { chatKey: string; placeholder: string; unreachable?: string }) {

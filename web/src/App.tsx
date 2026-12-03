@@ -1,3 +1,4 @@
+import { SourceRefresh } from './SourceRefresh.tsx'
 import { agentTabChat, featureChat, parseFeatureRoute } from "@shared/feature-route.ts"
 import { taskRoute } from "./task-route.ts";
 import { artifactKey, findArtifact } from "@core/artifact-owner.js"
@@ -491,11 +492,14 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
   const keyboard = useUI((u) => u.keyboard)
   const coordinator = placeOf(snap, task.place).name
   const accepting = useAccepting(task.id) || !!task.accepting
+  const fresh=useStore(s=>s.snapshotFresh)
+  const stale=!fresh||!!task.readError
+  const refresh=stale?<SourceRefresh kind="tasks" machines={[task.reviewMachine??null]} label="Refresh task details"/>:null
   // as 3.0's task header (mods/chat/panel.js barRow): Review (opens the Accept card) once it is Ready ("Accepting…" while
   // its accept runs), sized as the header's other buttons; then its tabs (TaskTabs). No Pin here (SHEP-62): the task row's
   // menu pins it
   const sheet = useUI(u => u.sheet)
-  const review = ['ready', 'deferred'].includes(task.status) && !task.archived ? <HeadButton disabled={accepting} onClick={() => openAccept(task.id)}>{accepting ? 'Accepting…' : 'Review'}</HeadButton> : null
+  const review = ['ready', 'deferred'].includes(task.status) && !task.archived ? <HeadButton disabled={accepting || stale} onClick={() => openAccept(task.id)}>{accepting ? 'Accepting…' : 'Review'}</HeadButton> : null
   const search = g && !gone && (!sheet || pane !== undefined) ? registry.agentHeader.map(({View},i)=><View key={i} chatKey={g.chat}/>) : null
   const tools = review || search?.length ? <>{review}{search}</> : null
   // its title alone on the first line, so it keeps the room; under it, quieter, its id in the list's monospace, then what
@@ -537,6 +541,7 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
       <section className="flex min-h-0 flex-1 flex-col">
         <TaskTop back={back} task={task} sub={sub} tools={tools} />
         <TaskTabs task={task} />
+        {refresh}
         {/* no bar under a task's chat: the message box keeps clear of the home indicator itself */}
         <div className={clsx('flex min-h-0 flex-1 flex-col', !keyboard && 'pb-[env(safe-area-inset-bottom)]')}>
           <Scroll chat><TabBody task={task} chatKey={g?.chat ?? ''}>{body}</TabBody></Scroll>
@@ -553,7 +558,7 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
             <PaneButtons i={pane} />
           </div>
         </Head>
-        <Scroll chat={!!g && !gone}>{body}</Scroll>
+        {refresh}<Scroll chat={!!g && !gone}>{body}</Scroll>
       </section>
     )
   return (
@@ -576,7 +581,7 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
           <TaskTabs task={task} head />
         </div>
       </Head>
-      <Scroll chat><TabBody task={task} chatKey={g?.chat ?? ''}>{body}</TabBody></Scroll>
+      {refresh}<Scroll chat><TabBody task={task} chatKey={g?.chat ?? ''}>{body}</TabBody></Scroll>
     </section>
   )
 }

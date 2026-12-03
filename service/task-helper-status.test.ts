@@ -33,7 +33,7 @@ function web(terms: any[]) {
   hub.terminals = new Map(terms.map(k => [k.address, k]));
   const puts: Record<string, any> = {};
   const model: any = new Model(hub, { put: (k: string, v: any) => { puts[k] = v; } } as any);
-  model.lists = new Map([[null, [list]]]);
+
   return { hub, model, puts };
 }
 function section(view: any, l: any, t: any, native = false) {
@@ -105,14 +105,15 @@ test("verified helpers do not override the worker's question or unrelated backgr
   expect(section(web([worker, shell]).model, list, independent)).toBe("working");
 });
 
-test("web Model publishes the matching helper status, never a stale at-work badge", () => {
+test("web Model publishes the matching helper status, never a stale at-work badge", async () => {
   const past = Date.now() - 600_000;
   const t = { ...task, started: past };
   const w = { ...worker, created_ms: past, status_ms: past };
   for (const c of fixture.cases) {
     const h = { ...record(c), created_ms: past + 20, status_ms: past + 30, finished_ms: past + 50 };
     const { model, puts } = web([w, h]);
-    model.lists = new Map([[null, [{ ...list, tasks: [t] }]]]);
+    model.taskSources.sync([]);
+    await model.taskSources.request(null,async()=>({ok:true,store:'["/fixture/tasks","1","2"]',data:{lists:[{...list,tasks:[t]}]},contentKey:"fixture"}));
     model.build();
     const row = puts.tasks.find((r: any) => r.id === t.id);
     expect(row.section).toBe(c.section);

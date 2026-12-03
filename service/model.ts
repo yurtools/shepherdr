@@ -1,4 +1,3 @@
-import { REMOTE_FEATURES_ENABLED } from "../core/feature-gate.js";
 // What the web app shows, built with the shared core from the same data the window reads: every machine's
 // spaces (Herdr's "herdr-app" documents), their Assistants and unread marks, and every task list (herdr-task's
 // files, through READ_LISTS) with each task's status from its live agents. Kept fresh from herdr-core's events,
@@ -8,7 +7,9 @@ import { join } from "node:path";
 import type { Hub } from "./hub.ts";
 import type { Live } from "./live.ts";
 import { HOME, settingsFile, where } from "./paths.ts";
-import { READ_LISTS, taskLists, fileIn } from "../core/tasklists.js";
+import { READ_TASK_SNAPSHOT, SNAPSHOT_SCRIPT, taskSnapshot } from "../core/task-snapshot.js";
+import { ReadSources } from "./read-sources.ts";
+import { READ_DETAIL, DETAIL_SCRIPT, detailEnvelope } from "../core/detail-snapshot.js";
 import * as T from "../core/tasks.js";
 import { liveTaskTerminal, taskOwner } from "../core/task-owner.js";
 import { taskHelpers, taskHelperMatches } from "../core/task-helpers.js";
@@ -47,9 +48,24 @@ export const sh = (hub: Hub, script: string, args: string[], on: string | null) 
 type List = any;
 
 export class Model {
-  private lists = new Map<string | null, List[]>();   // machine (null: here) -> its task lists
-  private docOwners=new Map<string,string>();
-  private docs = new Map<string | null, any>();       // machine -> its herdr-app document
+  private taskSources: ReadSources<any>;
+  private taskRevisions = new Map<string, {stamp:string; token:string}>();
+  private taskStamp(scope:string|undefined,list:List,task:any,error?:string) {
+    const {tasks,usage,...meta}=list;
+    return JSON.stringify([scope,this.taskSources.revision(list.machine),Object.entries(meta).sort(([a],[b])=>a.localeCompare(b)),task,error??null]);
+  }
+  private taskRevision(list: List, task: any, error?: string) {
+    const key = taskKey(list, task);
+    const stamp = this.taskStamp(this.taskSources.scope(list.machine),list,task,error);
+    const old = this.taskRevisions.get(key);
+    if (old?.stamp === stamp) return old.token;
+    const token = crypto.randomUUID();
+    this.taskRevisions.set(key, {stamp, token});
+    return token;
+  }
+  taskReadStatus() { return this.taskSources.status(); }
+  spaceReadStatus() { return this.docSources.status(); }
+  private docSources: ReadSources<any>;
   private machines: string[] = [];                    // connected other machines
   private known: { name: string; state: string; coreId?: string }[] = []; // every other machine, with its state (the sidebar's headers)
   private shared: any = {};
@@ -62,19 +78,22 @@ export class Model {
   /** The service's shared document (the person's pins, sidebar and Notify, in step with the window: lib/bridge.js). */
   doc: () => Record<string, any> = () => ({});
 
-  constructor(private hub: Hub, private live: Live) {}
+  constructor(private hub: Hub, private live: Live) {
+    this.taskSources = new ReadSources(hub, () => this.soon());
+    this.docSources = new ReadSources(hub, () => this.soon());
+  }
 
   /** A shared value: the document's, else the window's own (a window not on 3.1 yet). */
   value(key: string) { const d = this.doc(); return key in d ? d[key] : this.shared[key]; }
 
   start() {
     this.hub.on((e) => {
-      if (e.type === "reset") { this.soon(); void this.refresh(); }
+      if (e.type === "reset") { this.taskSources.sync(this.known, this.hub.up); this.docSources.sync(this.known,this.hub.up); this.soon(); void this.refresh(); }
       else if (e.type === "doc" && (e as any).data?.name === "herdr-app") void this.readDocs();
       else if ("terminal" in e && e.terminal) this.soon();
     });
     const tasks = where().tasks;
-    if (existsSync(tasks)) watch(tasks, () => this.soon(() => Promise.all([this.readAutopilot(), this.readLists(null)]).then(() => {})));
+    if (existsSync(tasks)) watch(tasks, () => { void this.readAutopilot().then(changed => { if (changed) this.soon(); }); void this.readLists(null); });
     if (existsSync(SHARED)) watch(SHARED, () => this.soon(() => this.readShared()));
     setInterval(() => void this.refresh(), 10_000);
     void this.refresh();
@@ -125,15 +144,29 @@ export class Model {
     }
   }
 
-  private async refresh() {
+  private refreshing: Promise<void> | null = null;
+  private refreshAgain = false;
+  private refresh() {
+    if (this.refreshing) { this.refreshAgain = true; return this.refreshing; }
+    const run = async () => { do { this.refreshAgain = false; await this.refreshOnce(); } while (this.refreshAgain); };
+    return this.refreshing = run().finally(() => { this.refreshing = null; });
+  }
+  private async refreshOnce() {
     try {
+      const epoch = this.hub.connectionEpoch;
       const r = await this.hub.call<{ machines: any[] }>("machine.list", {});
+      if(epoch !== this.hub.connectionEpoch) return;
+      if(!Array.isArray(r.machines) || r.machines.some(m=>!m || typeof m.name!=="string" || typeof m.state!=="string") ||
+          new Set(r.machines.map(m=>m.name)).size!==r.machines.length) throw new Error("Incomplete machine registry.");
       this.machines = r.machines.filter((m) => m.state === "connected").map((m) => m.name);
       // every machine the window's sidebar lists, connected or not (a temporary one aside): an offline one reads "Offline"
       this.known = r.machines.filter((m) => !m.temporary).map((m) => ({ name: m.name, state: String(m.state ?? ""),coreId:m.id||this.known.find(x=>x.name===m.name)?.coreId }));
     } catch {}
+    this.taskSources.sync(this.known, this.hub.up !== false);
+    this.docSources.sync(this.known,this.hub.up!==false);
     this.readShared();
     await Promise.all([this.readAutopilot(), this.readDocs(), this.readLists(null), ...this.machines.map((m) => this.readLists(m))]);
+    if (this.timer) { clearTimeout(this.timer); this.timer=null; }
     this.build();
   }
 
@@ -146,11 +179,12 @@ export class Model {
   /** Autopilot as Everywhere has it on this machine (herdr-task's view: its schedule, events, heartbeat's words and
    *  what wakes it in words) */
   pilotEverywhere: any = { ...everywhereOf(null), words: STARTER };
-  private reading: Promise<void> | null = null;
+  private reading: Promise<boolean> | null = null;
   /** Everywhere's Autopilot and each space's on this machine, as herdr-task tells it (what applies there, its own or
    *  Everywhere's, its switch, next and last wake, progress, the heartbeat's words). One read at a time. */
   readAutopilot() {
     return this.reading ??= (async () => {
+      const before = JSON.stringify([this.autopilot,this.pilotEverywhere,this.settings]);
       try { this.settings = JSON.parse(readFileSync(settingsFile(), "utf8")) ?? {}; } catch {}
       try {
         // this machine's own (--here: other machines' are read with their lists); a herdr-task from before --here lists only its own
@@ -167,6 +201,7 @@ export class Model {
         const list = Array.isArray(out.spaces) ? out.spaces : [];
         this.autopilot = Object.fromEntries(list.map((a: any) => [a.space, a]));
       } catch {}
+      return before !== JSON.stringify([this.autopilot,this.pilotEverywhere,this.settings]);
     })().finally(() => { this.reading = null; });
   }
 
@@ -201,25 +236,62 @@ export class Model {
   }
 
   private async readDocs() {
-    await Promise.all([null, ...this.machines].map(async (m) => {
-      try {
-        const expected=this.known.find(x=>x.name===m)?.coreId,epoch=this.hub.connectionEpoch;
-        const d = await this.hub.call<{ value: any }>("doc.get", { name: "herdr-app", ...(m ? { on: m } : {}) });
-        if(m&&REMOTE_FEATURES_ENABLED){if(!expected||epoch!==this.hub.connectionEpoch||expected!==this.known.find(x=>x.name===m)?.coreId)return;this.docOwners.set(m,expected);}
-        this.docs.set(m, d.value);
-      } catch {}
-    }));
-    this.soon();
+    this.docSources.sync(this.known,this.hub.up!==false);
+    await Promise.all(this.docSources.machines().map(m=>this.docSources.request(m,async()=>{
+      const r = await this.hub.call<{value:any}>("doc.get",{name:"herdr-app",...(m?{on:m}:{})});
+      const d = r.value;
+      if (d !== null && (!d || !Array.isArray(d.spaces) || d.spaces.some((s:any)=>!s || typeof s.id!=="string" ||
+          typeof s.folder!=="string" || s.tabs!=null && (!Array.isArray(s.tabs) || s.tabs.some((t:any)=>!t || typeof t.id!=="string"))) ||
+          new Set(d.spaces.map((s:any)=>s.id)).size!==d.spaces.length)) return {ok:false,error:"Space records are incomplete."};
+      return {ok:true,data:d,contentKey:JSON.stringify(d)};
+    })));
   }
 
-  private async readLists(m: string | null) {
-    try {
-      const r = await sh(this.hub, READ_LISTS, [], m);
-      if (r.code !== 0) return;
-      if (m) this.pilots.set(m, fileIn(r.stdout, ".autopilot.json") ?? {});
-      const usage = fileIn(r.stdout, USAGE_FILE);
-      this.lists.set(m, taskLists(r.stdout).map((d: any) => ({ ...d, usage, machine: m, prefix: d.prefix || autoPrefix(d.folder), tasks: Array.isArray(d.tasks) ? d.tasks : [] })));
-    } catch {}
+  private async readLists(m: string | null, manual = false) {
+    await this.taskSources.request(m, async cached => {
+      const r = await sh(this.hub, READ_TASK_SNAPSHOT, ["sh", SNAPSHOT_SCRIPT], m);
+      const snapshot: any = taskSnapshot(r, cached?.snapshot ?? null);
+      if (!snapshot.ok) return snapshot;
+      const envelope = JSON.parse(snapshot.raw);
+      const pilot = m ? envelope.files.find((p: any[]) => p[0] === ".autopilot.json")?.[1] ?? {} : null;
+      const data = { snapshot, pilot, lists: snapshot.lists.map((d: any) => ({ ...d, usage: snapshot.usage, machine: m, prefix: d.prefix || autoPrefix(d.folder) })) };
+      return { ok: true, store: snapshot.store, data, contentKey: snapshot.contentKey + "\n" + JSON.stringify(pilot), authorityKey: snapshot.authorityKey };
+    }, manual);
+  }
+
+  /** Explicit read of the selected registered stores only. No scheduler,
+   * helper invocation, autopilot read or whole page reload. */
+  async refreshTasks(machines: (string | null)[]) {
+    const wanted = this.taskSources.machines().filter(m => machines.includes(m));
+    await Promise.all(wanted.map(m => this.readLists(m, true)));
+  }
+
+  taskMachines() { return this.known; }
+
+  /** A row is a presentation fence, not permission. Re-read just its
+   * selected list, independently of the background snapshot, before the
+   * existing task command/owner verification. */
+  async verifyTaskRead(row: any) {
+    if (!row || row.readError || !row.readRevision || this.taskRevisions.get(row.key)?.token !== row.readRevision) return false;
+    return this.taskSources.verify(row.machine ?? null, async (data,scope) => {
+      const before = data.lists.find((l:any) => l.slug===row.slug && l.folder===row.folder);
+      const task = before?.tasks.find((t:any) => t.id===row.id);
+      if (!task || !Number.isFinite(task.created) || task.created <= 0 || this.taskRevisions.get(row.key)?.stamp !== this.taskStamp(scope,before,task)) return false;
+      const r = await exec(this.hub, ["sh","-c",READ_DETAIL,"task",DETAIL_SCRIPT,"task",row.slug,""],row.machine ?? null);
+      const envelope:any = detailEnvelope(r);
+      if (!envelope.ok || JSON.stringify(envelope.envelope.store) !== data.snapshot.store) return false;
+      const snap:any = taskSnapshot({code:0,stdout:JSON.stringify(envelope.envelope)},null);
+      if (!snap.ok) return false;
+      const list = snap.lists.find((l:any) => l.slug===row.slug && l.folder===row.folder);
+      const exact = list?.tasks.find((t:any) => t.id===row.id);
+      if (!exact) return false;
+      const normalized={...list,machine:row.machine??null,prefix:list.prefix||autoPrefix(list.folder)};
+      const live=this.agentsOf(normalized,exact);
+      const helpers=this.helpersOf(normalized,exact,live);
+      return this.taskStamp(scope,before,task)===this.taskStamp(scope,normalized,exact) &&
+        place(normalized,exact,{live,helpers}).section===row.section &&
+        this.taskRevisions.get(row.key)?.token===row.readRevision;
+    });
   }
 
   /** A task's agents now: live terminals labelled with its key, on the folder's machine, not shells. */
@@ -252,7 +324,12 @@ export class Model {
     const terminals = [...this.hub.terminals.values()];
     const pinList = this.value("tasks.pinned");
     const pins = new Set<string>(Array.isArray(pinList) ? pinList : []);
-    const lists = [null, ...this.machines].flatMap((m) => this.lists.get(m) ?? []);
+    const lists = this.taskSources.machines().flatMap(m => {
+      const data = this.taskSources.good(m);
+      if (m && data) this.pilots.set(m, data.pilot);
+      return data?.lists ?? [];
+    });
+    const readStatuses = new Map(this.taskSources.status().map(s => [s.machine, s]));
 
     let settles = Infinity;
     const rows = lists.flatMap((list) => list.tasks.map((task: any) => {
@@ -273,7 +350,9 @@ export class Model {
         // what its agent last said (core reportOf), as the window's task header shows it: working, and frozen while it
         // needs the person
         said: w?.text ? { text: w.text, done: w.done ?? null, left: w.left ?? null, paused: !!w.paused } : null,
-        machine: list.machine, folder: list.folder, slug: list.slug, id: task.id, list: list.name,
+        machine: list.machine, folder: list.folder, slug: list.slug, id: task.id, list: list.name, created: task.created ?? null,
+        sourceScope: this.taskSources.scope(list.machine), readError: readStatuses.get(list.machine)?.error,
+        readRevision: this.taskRevision(list, task, readStatuses.get(list.machine)?.error),
         // the space whose Assistant started it (herdr-task keeps it): the window counts and lists it there
         feature: task.feature ?? null, featureOwner: task.featureOwner ?? null,
         space: task.space ? (list.machine && !task.space.includes("/") ? `${list.machine}/${task.space}` : task.space) : null,
@@ -293,6 +372,8 @@ export class Model {
         logs: (Array.isArray(task.agents) ? task.agents : []).map((a: any) => a.log).filter((x: unknown) => typeof x === "string"),
       };
     }));
+    const activeKeys = new Set(rows.map((r:any) => r.key));
+    for (const key of this.taskRevisions.keys()) if (!activeKeys.has(key)) this.taskRevisions.delete(key);
     this.live.put("tasks", rows);
     // a task in its grace before Needs you (core GRACE_MS): built again the moment it ends, not up to 10 s later
     if (this.settleTimer) clearTimeout(this.settleTimer);
@@ -302,7 +383,8 @@ export class Model {
     const seen = this.shared["chat.seen"] ?? {};
     // the window's spaces (its herdr-app documents), and the service's own (a web-only install: no window)
     const own = (Array.isArray(this.doc().spaces) ? this.doc().spaces : []).map((x: any) => ({ id: x.machine ? `${x.machine}/${x.id}` : x.id, machine: x.machine ?? null, name: x.name, folder: x.folder, tabs: [], own: true }));
-    const fromDocs = [null, ...(REMOTE_FEATURES_ENABLED ? this.known.filter(m=>m.coreId&&m.coreId===this.docOwners.get(m.name)).map(m=>m.name) : this.machines)].flatMap((m) => spacesFromDoc(this.docs.get(m), m));
+    const docStatuses = new Map(this.docSources.status().map(s=>[s.machine,s]));
+    const fromDocs = this.docSources.machines().flatMap(m => spacesFromDoc(this.docSources.good(m),m).map((s:any)=>({...s,readError:docStatuses.get(m)?.error})));
     // each machine's spaces in the order the person dragged them into (core/spaces.js inOrder), Herdr's for the rest
     // and the machines in the order the person dragged them into (SHEP-153)
     const spaces = byMachineOrder(inOrder([...fromDocs, ...own.filter((x: any) => !fromDocs.some((y: any) => y.id === x.id))], this.value("spaces-chat")?.order), machineOrderOf(this.value("spaces-chat"))).map((s: any, at: number) => {

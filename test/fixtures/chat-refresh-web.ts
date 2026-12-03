@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { Compat } from '../../service/compat.ts';
 import { Live } from '../../service/live.ts';
 import { Chats } from '../../service/chats.ts';
-import { act } from '../../service/actions.ts';
+import { refreshChatRead } from '../../service/actions.ts';
 import { FIND, LOG } from '../../core/chat-log.js';
 
 const [dist, portArg] = process.argv.slice(2);
@@ -64,11 +64,10 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
     else return new Response('unknown control',{status:400});
     return Response.json(state());
   }
-  if(p==='/api/action'&&req.method==='POST'){
+  if(p==='/api/refresh/chat'&&req.method==='POST'){
     const body=await req.json() as any;
-    if(body.type!=='chat-refresh')return new Response('Only refresh is allowed in this fixture',{status:400});
     actions++;
-    try{return Response.json(await act(hub,body,compat));}
+    try{return Response.json(await refreshChatRead(hub,compat,body.chat,body.historyKey));}
     catch(e){return new Response((e as Error).message,{status:400});}
   }
   if(p==='/api/reach')return Response.json({from:'fixture',spaces:[],checked:0});

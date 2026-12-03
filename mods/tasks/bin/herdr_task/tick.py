@@ -8,6 +8,9 @@ import secrets
 import subprocess
 import time
 
+from . import admission
+
+from . import feature_tasks as FT
 from .base import Fail, git, guard, hc_json, now, PR_EVERY, run, SHELLS, STORE, stop_note
 from .settings import machine_name, worker_argv
 from .agents import (
@@ -254,11 +257,14 @@ def settle_back(s, t, report):
     return True
 
 
+@admission.guard('task-scheduled', 'scheduler', skip=True)
 def due_pass(s, report):
     """Scheduled tasks whose time has come (SHEP-38), a time passed while the machine was off too, join
     the queue in the order they were due: the queue below starts them (after their --after tasks,
     when there's room), each once."""
     for t in s.data["tasks"]:
+        if admission.pinned_task(s.key(t),t):
+            continue
         if t["state"] == "scheduled" and (t.get("scheduled_for") or 0) <= now():
             t["state"], t["queued_at"] = "queued", t.get("scheduled_for") or now()
             t.pop("scheduled_for", None)
@@ -266,10 +272,13 @@ def due_pass(s, report):
             report.setdefault("due", []).append(s.ref(t))
 
 
+@admission.guard('task-queue', 'scheduler', skip=True)
 def tick_store(s, report):
     """One folder's turn: Ready tasks back at work are Working again, merged tasks become done,
     auto-merges go when they can, and queued tasks start while there's room."""
     for t in s.data["tasks"]:
+        if admission.pinned_task(s.key(t),t):
+            continue
         if t["state"] == "ready":
             back_pass(s, t, report)
         elif t["state"] == "running" and (t.get("back") or {}).get("auto"):
@@ -290,6 +299,8 @@ def tick_store(s, report):
     n = running_count(s) if queued else 0
     budget = [3]  # other machines asked this pass, at most
     for t in queued:
+        if admission.pinned_task(s.key(t),t):
+            continue
         waits = bool(waiting_for(s, t))
         if not waits:
             refresh_ext(s, t, budget=budget)
@@ -386,6 +397,7 @@ def end_done(s, t, report, pressed=False):
     return ended
 
 
+@admission.guard('task-cleanup', 'scheduler', skip=True)
 def end_done_pass(report, folder=None, pressed=False):
     """Every Done task here with agents left ends them (end_done()), and once none is left its
     worktree goes (tidy_done(), SHEP-161). Cheap when nothing's left: a task is looked at once after
@@ -399,6 +411,8 @@ def end_done_pass(report, folder=None, pressed=False):
             continue
         with Store(locate(d["folder"])) as s:
             for t in s.data["tasks"]:
+                if admission.pinned_task(s.key(t),t):
+                    continue
                 if ending(t):
                     ended += end_done(s, t, report, pressed)
                 if not ending(t) and tidy_due(t):
@@ -425,6 +439,7 @@ def quiet_hc(verb, k):
     return subprocess.run(["hc", verb, k["address"]], env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True)
 
 
+@admission.guard('memory-guard', 'scheduler', skip=True)
 def memory_guard(report):
     """Past GUARD_MEMORY% memory in use, before oomd ends everything: idle agents of Done tasks
     end first (whatever their grace), then the person is told (an alert from the scheduler's
@@ -475,13 +490,19 @@ RETRIES = os.path.join(STORE, ".retries.json")
 STALE_CUT_MS = 30 * 60000
 
 
+@admission.guard('provider-nudge', 'recovery')
 def retry_one(row, k, log, report):
     """One agent's provider retry: the row it has now (None: no cut). The row is
     {address, role, space, log, cut, tries, reason, due | over, nudged}."""
     addr = k["address"]
+    if admission.prepared_terminal(k):
+        return {**row, "stale":True, "deferred":True} if row else None
     cut = provider_cut(log) if log else None
     if not cut:
         return None
+    cutoff = admission.cutoff("recovery")
+    if cutoff and (cut.get("at") or 0) < cutoff:
+        return {**(row or {}), "address": addr, "log": log, "cut": cut["id"], "stale": True, "deferred": True}
     if not row or row.get("cut") != cut["id"]:
         # One that ended long before Herdr first saw it is left to the person (old news).
         if (not row or not row.get("cut")) and cut.get("at") and now() - cut["at"] > STALE_CUT_MS:
@@ -496,13 +517,16 @@ def retry_one(row, k, log, report):
         report["retries"].append({"address": addr, "reason": row["reason"], "tries": row["tries"], "over": bool(row.get("over"))})
     # Not into words the person is writing to it (HERD-71): the next round tries again.
     if row.get("due") and row["due"] <= now() and status_word(k) != "working" and not typing(addr, k):
+        admission.dispatching()
         r = run(["hc", "send", addr, NUDGE.format(row["reason"].lower())])
+        admission.received()
         if r.returncode == 0:
             row = {**row, "nudged": now()}
             row.pop("due")
     return row
 
 
+@admission.guard('provider-retry', 'recovery', skip=True)
 def retry_pass(report):
     """Provider retries for every live coordinator and task worker here: a turn its provider cut
     off (its own log says so) gets "carry on" after 1, 2, 4 and 8 minutes; the fifth cut, or an
@@ -544,7 +568,12 @@ def retry_pass(report):
                     if t.pop("retry", None):
                         s.dirty = True
                     continue
-                mine = [detail(k) for k in live_agents(s.key(t))]
+                mine = [k for k in map(detail, live_agents(s.key(t))) if FT.task_worker(k,t,s.key(t))]
+                if t.get(FT.BINDING):
+                    try:
+                        FT.parent(t,t["space"])
+                    except Fail:
+                        continue  # preserve retry state; don't transfer or nudge another owner
                 want = None
                 for k in mine:
                     if (k.get("labels") or {}).get("herdr.role") == "reviewer" or not agent_running(k) or held_ask(k["address"]):
@@ -594,6 +623,21 @@ def retry_pass(report):
 
 
 def cmd_tick(args):
+    try:
+        with admission.admitted('task-tick','scheduler'):
+            return managed_tick(args)
+    except admission.Refused as error:
+        # Preserve verified running-session capture without dispatch, cleanup
+        # or queue/status changes. The scheduler itself stays alive.
+        report = {'admission': str(error)}
+        try:
+            revive_pass(report, capture_only=True)
+        except Exception:
+            report['capture'] = 'Session capture unavailable.'
+        say(args, report, str(error))
+
+
+def managed_tick(args):
     """Starts queued tasks that can go now and finds merged ones. Cheap when nothing waits; one
     at a time (a second tick while one runs does nothing)."""
     os.makedirs(STORE, exist_ok=True)

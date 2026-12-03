@@ -2,12 +2,15 @@
 // from the agent's log: the server gives it back the screen's id (cid), and it takes the pending one's place. It goes in
 // at once even while the agent works; a busy CLI may keep it until its next step, so it can take a while to come back.
 import type { Chat, Message, ReplyQuote } from '@shared/types.ts'
+import { featureChat } from '@shared/feature-route.ts'
 import { GIVE_UP } from './uploads.ts'
 
 export interface Outgoing {
   /** the screen's own id for it: the message comes back with it */
   cid: string
   chat: string
+  remote?: boolean
+  remoteHistory?: string
   text: string
   files: { name: string; path: string }[]
   /** the message it answers, and its quote to show at once */
@@ -252,6 +255,13 @@ export function placesOf(rows: { id: string; cid?: string }[], out: Pick<Outgoin
     at.set(o.cid, n)
   }
   return at
+}
+
+/** A lost ordinary Chat row may deliberately resend as a new message.
+ * A Feature's missing transcript/receipt is not proof of non-delivery: keep
+ * the original request even on Retry so the service cannot replay input. */
+export function retryCid(out: Pick<Outgoing,'chat'|'cid'|'lost'>, fresh:()=>string) {
+  return out.lost && !featureChat(out.chat) ? fresh() : out.cid
 }
 
 /** a message's place in the list: what you sent keeps one from the moment you tap Send, so the swap redraws nothing */

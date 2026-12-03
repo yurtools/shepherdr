@@ -24,6 +24,8 @@ import re
 import subprocess
 import threading
 
+from . import admission
+
 from .base import APP_HOME, Fail, guard, HOME, hc_json, now, run, STORE, WHERE
 from .settings import LOCAL_MACHINE, SETTINGS
 from .output import say
@@ -369,6 +371,7 @@ def deliver(to, lines, quiet=None, idle_only=False):
     return True
 
 
+@admission.guard('home-news', 'news', skip=True)
 def home_pass(report, force=False, only=None, to=None):
     """A window's round, at most every EVERY_MS: each home machine's health news to its own home
     Assistant; every machine's task news and each home machine's health news, one line each, to

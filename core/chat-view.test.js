@@ -1,7 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { WORDS, clock, bandActs, bandOrder, senderName, briefLabel, newsWords, newsTimeline, resolveArtifacts, fitThumbs, dayLabel, imagesLine, questionsBelow, notSent, unsigned, elapsed, reportMsg, doingWords, ownWords, outsideTerminal, fromName, sentTo, selfName, initialOf, literal, firstUser, firstKeys } from "./chat-view.js";
+import { WORDS, clock, newsDateTime, bandActs, bandOrder, senderName, briefLabel, newsWords, newsTimeline, resolveArtifacts, fitThumbs, dayLabel, imagesLine, questionsBelow, notSent, unsigned, elapsed, reportMsg, doingWords, ownWords, outsideTerminal, fromName, sentTo, selfName, initialOf, literal, firstUser, firstKeys } from "./chat-view.js";
 
 const ROOT = join(import.meta.dir, "..");
 const read = (p) => readFileSync(join(ROOT, p), "utf8");
@@ -30,6 +30,33 @@ describe("rows", () => {
     expect(clock(new Date(2026, 10, 4, 14, 5).getTime(), now)).toBe("14:05");
     expect(clock(new Date(2026, 10, 3, 9, 7).getTime(), now)).toBe("3 Nov 09:07");
     expect(clock(0)).toBe("");
+  });
+  test("task news has an absolute local date, year, time and historical UTC offset", () => {
+    const instants = ["2025-01-01T01:05:00Z", "2026-11-01T05:30:00Z", "2026-11-01T06:30:00Z"];
+    const inZone = (TZ) => {
+      const p = Bun.spawnSync([process.execPath, "-e", `
+        import { newsDateTime } from "./core/chat-view.js";
+        const times = ${JSON.stringify(instants)}.map(s => Date.parse(s));
+        Date.now = () => Date.parse("2030-01-01T00:00:00Z");
+        console.log(JSON.stringify(times.map(newsDateTime)));
+      `], { cwd: ROOT, env: { ...process.env, TZ } });
+      expect(p.exitCode).toBe(0);
+      const out = JSON.parse(p.stdout.toString());
+      expect(out.map(x => x.iso)).toEqual(instants.map(s => new Date(s).toISOString()));
+      return out.map(x => x.label);
+    };
+    expect(inZone("America/New_York")).toEqual([
+      "31 Dec 2024 · 20:05 UTC-05:00", "1 Nov 2026 · 01:30 UTC-04:00", "1 Nov 2026 · 01:30 UTC-05:00",
+    ]);
+    expect(inZone("Asia/Kolkata")).toEqual([
+      "1 Jan 2025 · 06:35 UTC+05:30", "1 Nov 2026 · 11:00 UTC+05:30", "1 Nov 2026 · 12:00 UTC+05:30",
+    ]);
+    expect(inZone("UTC")[0]).toBe("1 Jan 2025 · 01:05 UTC");
+  });
+  test("unknown or invalid news dates are explicit, not 1970 or the current time", () => {
+    for (const at of [undefined, null, 0, -1, NaN, Infinity, 9e15, "2026-11-27T12:00:00Z"]) {
+      expect(newsDateTime(at)).toEqual({ label: "Date/time not recorded", iso: null });
+    }
   });
   test("the band's actions: rewind on yours (not a /command), fork on the agent's", () => {
     expect(bandActs("user", "hi")).toEqual(["reply", "copy", "rewind"]);
@@ -94,6 +121,13 @@ describe("rows", () => {
   test("no ready line while its checks still run (SHEP-175)", () => {
     const tasks = new Map([["H-1", { title: "A", status: "working", started: 100, ready_at: 300 }]]);
     expect(newsTimeline([{ kind: "agent", at: 50 }], tasks, { start: 0 }).map((e) => e.event)).toEqual(["started"]);
+  });
+  test("a record-only Ready line keeps its date and id when deferred, merging or done", () => {
+    for (const status of ["ready", "deferred", "merging", "done"]) {
+      const tasks = new Map([["H-1", { title: "A", status, started: 100, ready_at: 300, ...(status === "done" ? { done_at: 400 } : {}) }]]);
+      const row = newsTimeline([], tasks, { start: 0 }).find(e => e.event === "ready");
+      expect(row).toMatchObject({ id: "tn:H-1:ready:300", at: 300, accept: status === "ready" });
+    }
   });
   test("which artifact a publish made", () => {
     const arts = [{ id: "a", title: "Plan", version: 2, versions: [{ v: 1, at: 1000, publisher: "t7" }, { v: 2, at: 9000, publisher: "t7" }] }];
@@ -197,13 +231,13 @@ test("subagentsOf: its own hc children labelled reviewer or helper, never worker
   const now = 10_000_000;
   const terms = [
     { address: "t1", state: "live", labels: { "herdr.task": "x#1" } },
-    { address: "t2", parent: "t1", state: "live", status: { state: "working" }, created_ms: 100, name: "x-1-review", labels: { "herdr.task": "x#1", "herdr.role": "reviewer", "herdr.agent": "codex" } },
+    { address: "t2", parent: "t1", state: "live", status: { state: "working" }, created_ms: 100, name: "x-1-review", foreground: { name: "codex" }, labels: { "herdr.task": "x#1", "herdr.role": "reviewer", "herdr.agent": "codex" } },
     // a worker: an Assistant's child with a task, no helper role
     { address: "t3", parent: "t0", state: "live", labels: { "herdr.task": "x#2" } },
-    { address: "t4", parent: "t1", state: "live", status: { state: "blocked" }, created_ms: 50, agent: "claude-code", labels: { "herdr.role": "helper" } },
+    { address: "t4", parent: "t1", state: "live", status: { state: "blocked" }, created_ms: 50, agent: "claude-code", foreground: { name: "claude" }, labels: { "herdr.role": "helper", "herdr.task": "x#1" } },
     // ended an hour and more ago: gone
-    { address: "t5", parent: "t1", state: "finished", finished_ms: now - 2 * 3600000, labels: { "herdr.role": "reviewer" } },
-    { address: "t6", parent: "t1", state: "finished", created_ms: 10, finished_ms: now - 60000, labels: { "herdr.role": "reviewer", "herdr.agent": "claude" } },
+    { address: "t5", parent: "t1", state: "finished", finished_ms: now - 2 * 3600000, labels: { "herdr.role": "reviewer", "herdr.task": "x#1" } },
+    { address: "t6", parent: "t1", state: "finished", created_ms: 10, finished_ms: now - 60000, labels: { "herdr.role": "reviewer", "herdr.agent": "claude", "herdr.task": "x#1" } },
     // another machine's: its parent named there
     { address: "vm/t8", parent: "t7", state: "live", status: "idle", created_ms: 1, labels: { "herdr.role": "reviewer" } },
   ];
@@ -256,4 +290,28 @@ test("bgGroups: one row per kind, subagents first, the newest and their shared s
     ["sub", "2 subagents", "a1", "working", 2], ["proc", "3 background processes", "m1", "working", 3]]);
   expect(bgGroups([{ kind: "child", at: 1, status: "done" }, { kind: "child", at: 2, status: "needs" }, { kind: "child", at: 3, status: "working" }])[0].status).toBe("needs");
   expect(bgGroups([{ kind: "child", at: 1, status: "done" }, { kind: "child", at: 2, status: "done" }])[0].status).toBe("done");
+});
+
+test('news for duplicate refs requires the exact source folder, including synthesized Ready rows', () => {
+  const a = { ref: 'APP-5', title: 'First', folder: '/p/ui', status: 'ready', ready_at: 12 };
+  const b = { ...a, title: 'Second', folder: '/other/ui', ready_at: 13 };
+  const items = [{ kind: 'news', id: 'old', ref: 'APP-5', event: 'ready', at: 10 },
+    { kind: 'news', id: 'new', ref: 'APP-5', folder: a.folder, event: 'ready', at: 12 }];
+  const result = newsTimeline(items, [['APP-5', a], ['APP-5', b]], { start: 0 });
+  expect(result.find(x => x.id === 'old').task).toBeNull();
+  expect(result.find(x => x.id === 'old').accept).toBe(false);
+  expect(result.find(x => x.id === 'new').task).toBe(a);
+  expect(result.find(x => x.made).task).toBe(b);
+});
+
+test("task child rows distinguish retained shells and unavailable status without changing ordinary helpers", () => {
+  const parent = { address: "t1", state: "live", labels: { "herdr.task": "x#1" } };
+  const child = { address: "t2", parent: "t1", state: "live", status: { state: "blocked" },
+    labels: { "herdr.task": "x#1", "herdr.role": "reviewer" } };
+  const stale = { ...child, foreground: { name: "bash", argv: ["bash", "-i"] } };
+  expect(subagentsOf([parent, stale], "t1")[0].status).toBe("done");
+  expect(subagentsOf([parent, child], "t1")[0].status).toBe("unknown");
+  expect(subagentsOf([parent, child], "t1", Date.now(), new Map([["t2", "blocked"]]))[0].status).toBe("needs");
+  expect(subagentsOf([parent, { ...child, labels: { ...child.labels, "herdr.task": "x#2" } }], "t1")).toEqual([]);
+  expect(subagentsOf([{ ...parent, labels: {} }, { ...child, labels: { "herdr.role": "helper" } }], "t1")[0].status).toBe("needs");
 });

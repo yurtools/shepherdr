@@ -1,3 +1,7 @@
+import { checkedWorktree } from './worktree.ts';
+import { withOwnerAdmission, admissionCall } from "../core/managed-admission.js";
+import { featureChat } from "../web/shared/feature-route.ts";
+import { requireWebFeatures } from "./web-features.ts";
 // What a web page may do, each the same way the window does it (the shared core, hc and herdr-task): send the
 // person's words to an agent, stop it, mark an Assistant read, accept a Ready task, read a task's evidence.
 // Anything else is refused. Inputs are checked here; commands run with argument lists, never a shell line.
@@ -8,6 +12,8 @@ import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { sendBody, steerNow, messageBody, refusal, reactionLine, mentionedIn, taskTag } from "../core/send.js";
 import { kindOf } from "../core/chat-reader.js";
+import { remoteChatIo, remoteConnection, remoteTerminal, reopenRemote, expectedStamp, foregroundKind, sameSession, remoteFailure, REMOTE_UNREADY } from "../core/remote-session.js";
+import { discardableTurn, FIND, LOG, records } from "../core/chat-log.js";
 import { WORDS } from "../core/chat-view.js";
 import { settle } from "../core/pending.js";
 import * as AGa from "../core/agents.js";
@@ -15,10 +21,11 @@ import { answerCodex } from "./codex-ask.ts";
 const { sessionOf, forkArgv, liveTaskAgent, FORK_LIVE } = AGa as any;
 import * as SP from "../core/spaces.js";
 const { READ, withMove, withSection, withoutSection, withSectionName, withIcon, withMachineLook, withOrder, withMachineOrder, DELETED, deletedSection, withRestoredSection } = SP as any;
+import { sameFeatureBinding } from "../core/task-owner.js";
 import type { Compat } from "./compat.ts";
 import { worktreeAct } from "./worktrees.ts";
 import { layoutScript } from "./layout-scripts.ts";
-import { noteFailed, once } from "./send-once.ts";
+import { noteFailed, noteWithdrawn, once, onceFeature, wasWithdrawn } from "./send-once.ts";
 import { execTemplate } from "./spaces.ts";
 import * as MA from "../core/machine-add.js";
 import { exec } from "./model.ts";
@@ -42,13 +49,14 @@ const MACHINE = /^[\w.-]+$/;
 
 /** One page's message to its agent, its files' paths after its words. -> { ok, at } once it is in the agent's terminal
  *  (Claude Code's box clear: core/send.js settleBox), or { waiting } held for the agent's turn; else it throws. */
-async function sendNow(hub: Hub, b: any, compat: Compat, again = false) {
+async function sendNow(hub: Hub, b: any, compat: Compat, again = false, guarded?: {address:string;io:ReturnType<typeof chatIo>}) {
   const a = addr(b.addr);
   const text = str(b.text ?? "").trim();
   if (!text && !(Array.isArray(b.attachments) && b.attachments.length)) throw new Error("nothing to send");
   const t = hub.terminals.get(a);
   if (!t || t.state !== "live") throw new Error("That agent isn't running.");
-  const io = { hc: asPerson(hub), sleep: (ms: number) => Bun.sleep(ms), status: () => (hub.terminals.get(a) as any)?.status?.state ?? null };
+  const io = guarded?.io ?? chatIo(hub,a,t,compat.reader?.(a));
+  if(io.verify)await io.verify();
   // files sent with it: their paths after the words, as the window's chat sends them (copied first to another machine)
   const sent: string[] = Array.isArray(b.attachments) ? b.attachments : [];
   // never some of them quietly
@@ -70,14 +78,14 @@ async function sendNow(hub: Hub, b: any, compat: Compat, again = false) {
     const cid = typeof b.cid === "string" ? b.cid.slice(0, 80) : undefined;
     // once it goes: the chat knows it again by its words (its id and files), so the page sees it went in
     const note = () => { if (cid) compat.noteSend?.(a, { cid, text, files: sent, at: Date.now() }); };
-    held.push({ addr: a, kind: kindOf(t) ?? "", body, hub, cid, note });
+    held.push({ addr: a, kind: kindOf(t) ?? "", body, hub, cid, note, io });
     drain();
     return { ok: true, waiting: true, waitsFor: "turn" };
   }
   // when it began to go in, by this clock: the page knows it again in the chat by it (web/src/outbox.ts sameAs)
   const at = Date.now();
   // what it was, so the chat knows it again while it waits in the CLI's queue
-  if (typeof b.cid === "string") compat.noteSend?.(a, { cid: b.cid.slice(0, 80), text, files: sent, at });
+  if (typeof b.cid === "string") compat.noteSend?.(guarded?b.chat:a, { cid: b.cid.slice(0, 80), text, files: sent, at });
   const r: any = await sendBody(io, a, kindOf(t) ?? "", body, again);
   // (stuck: it stayed in Claude Code's box; sent again with this id it gets only its Enter: send-once.ts)
   if (r.code !== 0) throw Object.assign(new Error(refusal(r).message), { stuck: !!r.stuck });
@@ -85,7 +93,7 @@ async function sendNow(hub: Hub, b: any, compat: Compat, again = false) {
 }
 
 // Messages held until their agent is free, sent in order, each once.
-const held: { addr: string; kind: string; body: string; hub: Hub; cid?: string; now?: boolean; note?: () => void }[] = [];
+const held: { addr: string; kind: string; body: string; hub: Hub; cid?: string; now?: boolean; note?: () => void; io: ReturnType<typeof chatIo> }[] = [];
 let draining: ReturnType<typeof setInterval> | null = null, busy = false;
 function drain() {
   draining ??= setInterval(async () => {
@@ -96,6 +104,7 @@ function drain() {
       for (const m of [...held]) {
         const st = (m.hub.terminals.get(m.addr) as any)?.status?.state;
         const alive = m.hub.terminals.get(m.addr)?.state === "live";
+        if(m.io.verify)try{await m.io.verify();}catch{held.splice(held.indexOf(m),1);if(m.cid)noteFailed(m.addr,m.cid,REMOTE_UNREADY);continue;}
         if (alive && !m.now && (st === "working" || st === "blocked")) continue;
         const i = held.indexOf(m);
         if (i < 0) continue;
@@ -103,7 +112,7 @@ function drain() {
         // one that can't go now is told to its page (Chat.failed: Not sent, with Retry), never dropped quietly
         if (alive) m.note?.();
         const r: any = alive
-          ? await sendBody({ hc: asPerson(m.hub), sleep: (ms: number) => Bun.sleep(ms), status: () => (m.hub.terminals.get(m.addr) as any)?.status?.state ?? null }, m.addr, m.kind, m.body).catch((e: Error) => ({ code: 1, stderr: e.message }))
+          ? await sendBody(m.io, m.addr, m.kind, m.body).catch((e: Error) => ({ code: 1, stderr: e.message }))
           : { code: 1, stderr: "That agent isn't running." };
         if (r.code !== 0 && m.cid) noteFailed(m.addr, m.cid, refusal(r).message, !!r.stuck);
       }
@@ -114,32 +123,25 @@ function drain() {
   }, 1000);
 }
 
-// An Assistant's first message for a space whose machine is offline (the window's chat does the same): kept here and
-// sent again, so the Assistant starts there once the machine is back. One per space, the latest words; a day at most.
-const starts = new Map<string, { b: any; hub: Hub; compat: Compat; at: number }>();
-let startTimer: ReturnType<typeof setInterval> | null = null;
-function startWhenBack() {
-  startTimer ??= setInterval(async () => {
-    const up = new Set((await addedMachines()).filter((m: any) => m.state === "connected").map((m: any) => m.name));
-    for (const [space, w] of [...starts]) {
-      const machine = space.split("/")[0];
-      if (Date.now() - w.at > 86_400_000) starts.delete(space);
-      else if (up.has(machine)) { starts.delete(space); await act(w.hub, w.b, w.compat).catch(() => null); }
-    }
-    if (!starts.size && startTimer) { clearInterval(startTimer); startTimer = null; }
-  }, 15_000);
-}
-
 // An Assistant whose CLI showed a screen of its own (trust this folder) before hc could hand it its first message: the
 // template's words and the task go once it is idle past that screen, as the window's chat does (mods/chat follow()).
-function firstWhenIdle(hub: Hub, addr: string, text: string) {
+function firstWhenIdle(hub: Hub, addr: string, pending: {text:string,at:number,epoch:number}, onDeferred: (message:string)=>void, stillPending:()=>boolean, clear:()=>Promise<void>) {
+  const {text,epoch,at:born}=pending;
   const until = Date.now() + 15 * 60_000;
   const timer = setInterval(async () => {
     const t: any = hub.terminals.get(addr);
-    if (!t || t.state !== "live" || (t.turn ?? 0) > 0 || Date.now() > until) return clearInterval(timer);
+    if (!t || t.state !== "live" || (t.turn ?? 0) > 0 || Date.now() > until || !stillPending()) return clearInterval(timer);
     if (t.status?.state !== "idle") return;
     clearInterval(timer);
-    await hub.send(addr, text);
+    if(!addr.includes("/"))try{
+      await withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{kind:"web-first",lane:"first-send",born,epoch},async permit=>{
+        const latest:any=hub.terminals.get(addr);
+        if(!latest||latest.state!=="live"||latest.turn>0||latest.created_ms!==t.created_ms||latest.pid!==t.pid||latest.status?.state!=="idle")throw new Error("The Assistant changed. Send the message deliberately.");
+        if(!stillPending())throw new Error("The pending first message changed.");
+        await permit.effect(()=>hub.send(addr,text));
+        await clear();
+      });
+    }catch(e){onDeferred(String(e instanceof Error?e.message:e));}
   }, 2000);
 }
 
@@ -167,6 +169,35 @@ export async function findMachines(go: boolean) {
 
 // hc for core/send.js, its sends as the person's (Hub.send: no <hc from=…> tag on another machine)
 const asPerson = (hub: Hub) => (args: string[]) => args[0] === "send" ? hub.send(args[1], args[2]) : hc(args);
+// Stage 4 owns remote Feature web lifecycle. A native owner row is not a
+// generic web agent destination (even if serving from its owner machine).
+const nativeFeatureWeb = (t:any,a:string) => !!t?.labels?.['herdr.feature.start'] || !!t?.labels?.['herdr.feature.binding'] || a.includes('/') && t?.labels?.['herdr.role']==='feature';
+function chatIo(hub:Hub,a:string,t:any,reader?:any){
+  const base={hc:asPerson(hub),send:(addr:string,text:string,condition:"idle"|"working")=>hub.send(addr,text,condition),sleep:(ms:number)=>Bun.sleep(ms),status:()=>hub.terminals.get(a)?.status?.state??null};
+  if(nativeFeatureWeb(t,a))return {...base,verify:async()=>{throw new Error(REMOTE_UNREADY);},hc:async()=>remoteFailure()};
+  if(!a.includes('/'))return remoteChatIo(base,a,kindOf(t));
+  // Use the same live service connection for the link/terminal check and send.
+  // The rest of the service may reconnect; an in-flight message may not.
+  const epoch=hub.connectionEpoch;
+  const checked=async(args:string[])=>{
+    if(!hub.connected||epoch!==hub.connectionEpoch)return {code:1,stdout:'',stderr:REMOTE_UNREADY};
+    try{
+      const result=args[0]==='machine'?await hub.call('machine.list'):args[0]==='get'?await hub.call('terminal.get',{terminal:args[1]}):null;
+      if(epoch!==hub.connectionEpoch)return {code:1,stdout:'',stderr:REMOTE_UNREADY};
+      return result?{code:0,stdout:JSON.stringify(result),stderr:''}:base.hc(args);
+    }catch{return {code:1,stdout:'',stderr:REMOTE_UNREADY};}
+  };
+  const expectedPid=reader?.pid,expectedPath=reader?.path,kind=reader?.kind??kindOf(t);
+  const checkSession=async (current:any)=>{
+    if(nativeFeatureWeb(current,a))return false;
+    if(expectedPid&&current.foreground?.pid!==expectedPid)return false;
+    if(!expectedPath||!kind||!sessionOf(kind,expectedPath))return true;
+    const found=await exec(hub,['sh','-c',FIND,'chat',kind,String(current.foreground.pid)],a.split('/')[0]);
+    return found.code===0&&sameSession(kind,expectedPath,found.stdout.trim().split('\n').pop());
+  };
+  const io=remoteChatIo({...base,hc:checked,checkSession,send:(addr:string,text:string,condition:"idle"|"working")=>epoch===hub.connectionEpoch?hub.send(addr,text,condition):Promise.resolve({code:1,stdout:'',stderr:REMOTE_UNREADY})},a,kind,expectedStamp(t));
+  return io;
+}
 
 /** The machines added (hc machine ls), as Add machine marks them: not the temporary ones. */
 async function addedMachines() {
@@ -176,6 +207,29 @@ async function addedMachines() {
 // still running there after a slow or dropped link: its real result, followed (core/pending.js, SHEP-227)
 const task = async (args: string[], folder: string, machine: string | null) =>
   settle((a: string[]) => run(["herdr-task", ...a]), await run(["herdr-task", ...(machine ? ["--on", machine] : []), ...args, "--folder", folder, "--json"]));
+
+async function scopedTaskCall(hub: Hub, compat: Compat, args: string[], folder: string, machine: string | null, ref: string, expected: any, expectedKey?:string) {
+  const t = compat.taskByScope?.(machine, folder, ref);
+  if (!t?.featureOwner && !expected) return task(args, folder, machine);
+  if (!t?.featureOwner || !expected || !sameFeatureBinding(t.featureOwner,expected)||expectedKey!==t.key)
+    throw new Error("Use the verified Feature task route. The task owner could not be confirmed.");
+  const scope = ["--feature-owner", JSON.stringify(t.featureOwner), "--task-key", t.key, ...(["start","resume","switch","fix","accept"].includes(args[0])?["--admission-protocol","1"]:[])];
+  if (machine) {
+    await requireWebFeatures(compat.features).verifyTask(machine,t.featureOwner);
+    const link = await remoteConnection(hc, `${machine}/task`);
+    if (link.id !== t.featureOwner.owner) throw new Error("The Feature task belongs to another owner core.");
+    if(["start","resume","switch","fix","accept"].includes(args[0])){
+      const state=await admissionCall((argv,on)=>exec(hub,argv,on,35),machine,link.id,{op:"status"});
+      if(!Number.isInteger(state.epoch)||state.hold)throw new Error("Managed starts are held or unavailable on this owner.");
+      scope.push("--admission-owner",link.id,"--admission-epoch",String(state.epoch));
+    }
+    // The target helper verifies the owner and exact task under its own
+    // list lock. Old helpers refuse the scoped flags; no unscoped fallback.
+    return exec(hub, ["sh","-c",'exec "$HOME/.local/bin/herdr-task" "$@"',"feature-task",
+      ...args,...scope,"--folder",folder,"--json"],machine,120);
+  }
+  return run(["herdr-task",...args,...scope,"--folder",folder,"--json"]);
+}
 
 function str(v: unknown, max = 100_000) {
   if (typeof v !== "string" || v.length > max) throw new Error("bad input");
@@ -207,16 +261,89 @@ async function knownAgents(hub: Hub, compat: Compat, machine: string | null): Pr
   return Object.entries(AGENTS).map(([kind, a]) => ({ kind, name: a.name, installed: have.has(kind), run: a.run }));
 }
 
+/** The dedicated read-only web Refresh route and the legacy compatibility
+ * action share the same exact existing Chat lane. No action retry,
+ * restoration, send or lifecycle method is reachable here. */
+export async function refreshChatRead(hub:Hub,compat:Compat,key:string,historyKey?:string) {
+  if (featureChat(key)) {
+    const f=requireWebFeatures(compat.features),addr=f.addr(key);
+    if (!addr || !compat.refreshChat) throw new Error(REMOTE_UNREADY);
+    await f.verify(key,compat.reader?.(addr));
+    if(f.addr(key)!==addr)throw new Error("Conversation changed. Try again.");
+    await compat.refreshChat(addr,historyKey);
+    await f.verify(key,compat.reader?.(addr));
+    if(f.addr(key)!==addr)throw new Error("Conversation changed. Try again.");
+    return {ok:true};
+  }
+  const addr=compat.addrOf(key);
+  if(!addr || nativeFeatureWeb(hub.terminals.get(addr),addr))throw new Error("Conversation is unavailable.");
+  if(!compat.refreshChat)throw new Error("Refresh is unavailable. Try again.");
+  await compat.refreshChat(addr,historyKey);
+  if(compat.addrOf(key)!==addr)throw new Error("Conversation changed. Try again.");
+  return {ok:true};
+}
+
 export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
+  // A retained task row cannot silently dispatch against a replacement.
+  // This is an independent read fence; the existing owner-side evidence
+  // and task command checks still decide whether the operation is allowed.
+  if (compat.verifyTaskRead && ['close','delete','archive','reopen','task-resume','schedule','evidence','accept','later'].includes(b?.type)) {
+    const id = typeof b.task === 'string' ? b.task : typeof b.chat === 'string' && /\/(worker|Agent)$/.test(b.chat) ? b.chat.replace(/\/(worker|Agent)$/,'') : null;
+    if (id) {
+      const row = compat.taskRow(id);
+      if (!row || b.readRevision !== undefined && b.readRevision !== row.readRevision || !await compat.verifyTaskRead(row) ||
+          compat.taskRow(id)?.readRevision !== row.readRevision) throw new Error("Task data changed or is stale. Refresh before trying again.");
+    }
+  }
   // 2.1's screen names a chat by its key (compat.ts): its terminal here.
   const chat = (key: unknown) => {
     const a = typeof key === "string" ? compat.addrOf(key) : null;
     if (!a) throw new Error("That chat isn't here any more.");
+    if(nativeFeatureWeb(hub.terminals.get(a),a)&&!['earlier','chat-refresh','send','react','remote-reopen','model-menu','restart','restart-info','rewind'].includes(b.type))throw new Error(REMOTE_UNREADY);
     return a;
   };
+  if (b?.type==="chat-refresh" && typeof b.chat==="string") return refreshChatRead(hub,compat,b.chat,typeof b.historyKey==="string"?b.historyKey:undefined);
+  if(typeof b?.type==='string'&&b.type.startsWith('feature-'))return requireWebFeatures(compat.features).action(b);
+  if(featureChat(b?.chat)) {
+    const f=requireWebFeatures(compat.features), key=b.chat;
+    if(b.type==='remote-reopen')return f.action({type:'feature-reopen',key});
+    if(b.type==='send') {
+      const a=f.addr(key), reader=a&&compat.reader?.(a);
+      if(!a||!reader||b.hold)throw new Error('Open the verified Feature Chat before sending. Held sends are unavailable for linked Features.');
+      if(typeof b.cid!=='string'||!b.cid||b.cid.length>80)throw new Error('Use the original Feature message request identity.');
+      if(Array.isArray(b.attachments)&&b.attachments.length)throw new Error('Linked Feature attachments are unavailable until owner-scoped transfer is verified.');
+      const send=async(claim:()=>void)=>{
+        const guarded=await f.delivery(key,hub,reader,b.remoteHistory,claim);
+        if(guarded.address!==a)throw new Error(REMOTE_UNREADY);
+        const quote=typeof b.reply==='string'?reader.conv?.items?.find((x:any)=>x.id===b.reply)?.text:null;
+        if(b.reply&&!quote)throw new Error('The quoted reply changed.');
+        const tags=mentionedIn(String(b.text??''),compat.tasksFor(key)).map((x:any)=>taskTag(x,x.ref)).join('');
+        return sendNow(hub,{...b,addr:a,quote,tags},compat,false,guarded);
+      };
+      return onceFeature(`${key}:${b.cid}`,send);
+    }
+    if(b.type==='earlier'){
+      const a=f.addr(key);if(!a)throw new Error(REMOTE_UNREADY);
+      await f.verify(key,compat.reader?.(a));
+      await (compat as any).earlier?.(a);
+      await f.verify(key,compat.reader?.(a));return {ok:true};
+    }
+    throw new Error('This action is unavailable for linked Features. Use the verified Feature view or its own terminal.');
+  }
+  const workerId=typeof b?.chat==='string'&&b.chat.endsWith('/worker')?b.chat.slice(0,-7):null;
+  if(workerId&&compat.taskOf(workerId)?.featureOwner&&['send','react','answer','rewind','discard-latest','fork','keys','text','stop','steer','stop-job','restart','restart-info','model-menu','tab-switch','remote-reopen','call'].includes(b.type))throw new Error('Use the exact Feature worker terminal. Chat actions are unavailable here.');
+  if (b?.type === 'permission-state') {
+    if (!compat.asks?.observe) return {state:'unknown'};
+    return compat.asks.observe(str(b.question,200),str(b.hash,64));
+  }
   if (b?.type === 'permission-info') {
-    if (!compat.asks?.information || !['advice','review'].includes(b.command)) throw new Error('Choose Advice or Ask Assistant on a permission card.');
-    await compat.asks.information(str(b.question,200),str(b.hash,64),b.command,argv=>exec(hub,argv,null,20));
+    if (!compat.asks?.information || !['advice','review','cancel-advice'].includes(b.command)) throw new Error('Choose Advice or Ask Assistant on a permission card.');
+    const id = str(b.question,200), hash = str(b.hash,64);
+    if (b.command==='cancel-advice' && (typeof b.attempt!=='string' || !/^[a-f0-9]{32}$/.test(b.attempt))) throw new Error('Refresh the advice attempt before cancelling.');
+    const run = () => compat.asks!.information!(id,hash,b.command,argv=>exec(hub,argv,null,20),b.command==='cancel-advice'?b.attempt:undefined);
+    // Cancellation must not wait for (or share the lock of) the in-flight advice call.
+    if (b.command==='cancel-advice') await run();
+    else if (compat.asks.permissionOperation) await compat.asks.permissionOperation(id,hash,b.command,run); else await run();
     return {ok:true};
   }
   if (b?.type === "answer" && typeof b.question === "string" && b.question.startsWith("scr-")) {
@@ -231,18 +358,21 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     const a = chat(b.chat);
     const item = (compat.reader?.(a)?.conv?.items ?? []).find((x: any) => x.kind === "ask" && x.id === b.question.slice(3));
     if (!item?.questions?.length || item.closed) throw new Error("That question was answered already.");
-    const why = await answerCodex(hc, a, item.questions, b);
+    const io=chatIo(hub,a,hub.terminals.get(a),compat.reader?.(a));
+    const why = await answerCodex(io.hc, a, item.questions, b);
     if (why) throw new Error(why);
     return { ok: true };
   }
   if (b?.type === "answer" && typeof b.question === "string") {
     // a hook ask's card (its id is the request's): answered as the window's card answers it
     if (!compat.asks) throw new Error("No questions here.");
-    await (compat.asks as any).answer(str(b.question, 200), { choice: typeof b.choice === "number" ? b.choice : undefined,
+    const id = str(b.question,200), hash = typeof b.hash === "string" ? str(b.hash,64) : undefined;
+    const run = () => (compat.asks as any).answer(id, { hash, choice: typeof b.choice === "number" ? b.choice : undefined,
       choices: Array.isArray(b.choices) ? b.choices.filter((n: unknown) => typeof n === "number") : undefined,
       note: typeof b.note === "string" ? b.note.slice(0, 4000) : undefined, other: typeof b.other === "string" ? b.other.slice(0, 4000) : undefined,
       answers: Array.isArray(b.answers) ? b.answers.slice(0, 20).map((x: unknown) => String(x ?? "").slice(0, 4000)) : undefined,
       terminal: b.terminal === true, talk: b.talk === true, dismiss: b.dismiss === true });
+    if (hash && compat.asks.permissionOperation) await compat.asks.permissionOperation(id,hash,'deny',run); else await run();
     return { ok: true };
   }
   if (b?.type === "react" && typeof b.chat === "string" && typeof b.message === "string" && typeof b.emoji === "string" && b.emoji.length <= 16) {
@@ -252,7 +382,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (!item?.text) throw new Error("That message isn't in the chat any more.");
     const mine = (r.conv.reactions.get(b.message) ?? []).some((x: any) => x.by === "you" && x.emoji === b.emoji);
     if ((hub.terminals.get(a) as any)?.status?.state === "blocked") throw new Error("It's asking you something: answer that first.");
-    const res = await hub.send(a, reactionLine(b.emoji, item.text, !mine));
+    const res = await chatIo(hub,a,hub.terminals.get(a),r).hc(["send",a,reactionLine(b.emoji,item.text,!mine)]);
     if (res.code !== 0) throw new Error(refusal(res).message);
     return { ok: true };
   }
@@ -384,6 +514,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     // the model menu: what it runs on and its choices (model-menu: the window's, mods/chat-models); a restart on
     // another model, effort, speed, permission mode or CLI
     const a = chat(b.chat), reader = compat.reader?.(a);
+    if(nativeFeatureWeb(hub.terminals.get(a),a))throw new Error(REMOTE_UNREADY);
     if (b.type === "restart-info") return compat.agents.info(a, reader);
     if (b.type === "model-menu") return { ok: true, menu: await (compat.agents as any).menu(a, reader) };
     if (!["claude", "codex"].includes(b.kind)) throw new Error("Pick Claude Code or Codex.");
@@ -444,9 +575,17 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   }
   if ((b?.type === "held-now" || b?.type === "held-drop") && typeof b.cid === "string") {
     // a queued message (the window's Send now and ×): sent at once, or taken back unsent
-    const m = held.find((x) => x.cid === b.cid);
-    if (!m) throw new Error("That message has gone in already.");
-    if (b.type === "held-drop") held.splice(held.indexOf(m), 1);
+    const a = chat(b.chat), cid = str(b.cid, 80);
+    const m = held.find((x) => x.cid === cid && x.addr === a && x.hub === hub);
+    if (b.type === "held-drop" && wasWithdrawn(a, cid)) return { ok: true, withdrawn: true };
+    if (!m) throw new Error("That message is no longer held. It may already have reached the agent. Check the conversation.");
+    if (b.type === "held-drop") {
+      // No await between finding the queue entry and taking it: the drain
+      // claims entries synchronously before beginning delivery.
+      noteWithdrawn(a, cid);
+      held.splice(held.indexOf(m), 1);
+      return { ok: true, withdrawn: true };
+    }
     else { m.now = true; drain(); }
     return { ok: true };
   }
@@ -456,6 +595,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     const a = typeof b.place === "string" ? compat.addrOf(`p:${b.place.replace("/", ":")}`) : null, t: any = a ? hub.terminals.get(a) : null;
     const tab = typeof b.tab === "string" ? b.tab : t?.labels?.["herdr.coordinator.tab"], name = b.name.trim().slice(0, 80);
     if (!tab || !/^[\w./:-]{1,200}$/.test(tab)) throw new Error("This space has no Assistant tab.");
+    if(compat.nativeFeatureTab?.(tab))throw new Error('Use the durable Feature rename action.');
     const r = await run(["herdr-app", "do", "tab.rename", "--id", tab, "--name", name]);
     if (r.code !== 0) {
       // no window: its saved name; a tab's place reads the space's machine ("vm/…"), the Assistant's label its own id
@@ -468,6 +608,8 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   if ((b?.type === "tab-close" || b?.type === "tab-move" || b?.type === "tab-end") && typeof b.tab === "string" && /^[\w./:-]{1,200}$/.test(b.tab)) {
     // the tab bar's ×, a tab dragged onto another (index: from 1), and the pane header's End agent (its agent ends, its
     // tab closes), as the window's
+    const targeted=typeof b.chat==='string'?compat.addrOf(b.chat):null;
+    if(compat.nativeFeatureTab?.(b.tab)||featureChat(b.chat)||targeted&&nativeFeatureWeb(hub.terminals.get(targeted),targeted))throw new Error('Use the durable Feature view, not a native tab address.');
     if (b.type === "tab-end" && typeof b.chat === "string") { const a = compat.addrOf(b.chat); if (a) await hc(["kill", a]); }
     const r = b.type === "tab-move"
       ? await run(["herdr-app", "do", "tab.move", "--id", b.tab, "--index", String(Math.max(1, Math.floor(Number(b.index) || 1)))])
@@ -492,6 +634,13 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     const sp = compat.spaceOf(b.place), message = b.message.trim().slice(0, 10_000);
     if (!sp) throw new Error("That space isn't here any more.");
     if (!message) throw new Error("Type a commit message first.");
+    if (b.scope !== undefined || b.observed !== undefined) {
+      const scope = compat.worktreeScope(`space:${b.place}`);
+      if (sp.readError || scope !== b.scope || !b.observed || !b.observed.readSource) throw new Error("Changes are not verified. Refresh before committing.");
+      const current = await checkedWorktree(hub,sp,"diff",undefined,scope ? JSON.parse(scope)[0] : undefined);
+      if (compat.worktreeScope(`space:${b.place}`) !== scope || current.error || JSON.stringify(current)!==JSON.stringify(b.observed))
+        throw new Error("Changes or the repository changed. Refresh before committing.");
+    }
     const r = await exec(hub, ["sh", "-c", 'cd "$1" && cd "$(git rev-parse --show-toplevel)" && git add -A && git commit -m "$2"', "commit", sp.folder, message], sp.machine ?? null);
     if (r.code !== 0) throw new Error(`Commit failed: ${(r.stderr || r.stdout).trim().split("\n").pop() ?? ""}`);
     return { ok: true };
@@ -501,6 +650,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     // Code or Codex (no kind: as it runs now; an Assistant again from its template)
     const a = compat.addrOf(b.chat), t: any = a ? hub.terminals.get(a) : null;
     if (!a || !t) throw new Error("Its agent isn't running.");
+    if(nativeFeatureWeb(t,a))throw new Error(REMOTE_UNREADY);
     const known = await knownAgents(hub, compat, a.includes("/") ? a.split("/")[0] : null);
     const base = (s: unknown) => String(s ?? "").split(/[\\/]/).pop();
     const now = known.find((x) => x.kind === t.labels?.["herdr.agent"]) ?? known.find((x) => base(x.run?.[0]) === base(t.foreground?.argv?.[0] ?? t.argv?.[0]));
@@ -534,6 +684,33 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     }
     return { ok: true };
   }
+  if (b?.type === "discard-latest" && typeof b.chat === "string" && typeof b.message === "string" && typeof b.token === "string") {
+    // The person confirms the actual rewind in Codex's own terminal. No keys
+    // or history writes here: verify the exact latest turn and original writer,
+    // then let the page open that terminal, not a second agent.
+    const a = chat(b.chat), reader = compat.reader?.(a), path = reader?.path;
+    const pid = reader?.pid, session = sessionOf("codex", path);
+    if (reader?.kind !== "codex" || reader.pinned || !pid || !session || !path) throw new Error("That Codex conversation isn't live.");
+    if (reader.historyMode !== "paginated") throw new Error("This Codex history format does not support native turn revert.");
+    const check = async () => {
+      if (chat(b.chat) !== a || held.some(m => m.addr === a && m.hub === hub)) throw new Error("The chat changed or has queued messages. Try again once they are withdrawn or settled.");
+      const r = await hc(["get", a, "--json"]);
+      let t: any = null; try { t = JSON.parse(r.stdout); } catch {}
+      if (r.code || t?.state !== "live" || kindOf(t) !== "codex" || t.foreground?.pid !== pid ||
+          !["idle", "done"].includes(t.status?.state)) throw new Error("Stop the original agent and wait until it is idle.");
+    };
+    await check();
+    const machine = a.includes("/") ? a.split("/")[0] : null;
+    const f = await exec(hub, ["sh", "-c", FIND, "chat", "codex", String(pid)], machine);
+    if (f.code || f.stdout.trim() !== path) throw new Error("The active session changed. Select the latest prompt again.");
+    const log = await exec(hub, ["sh", "-c", LOG, "log", "page", path, "999999999999999", "200"], machine);
+    const parsed = records(log.stdout);
+    const latest = !log.code && parsed.head[3] === "paginated" && discardableTurn(parsed.records, session);
+    if (!latest || !latest.closed || latest.id !== b.message || latest.token !== b.token)
+      throw new Error("That is no longer the latest completed or interrupted turn.");
+    await check();
+    return { ok: true, terminal: true };
+  }
   if (b?.type === "rewind" && typeof b.chat === "string" && typeof b.message === "string") {
     // the CLI's own rewind on that message, as the window's: Claude Code's /rewind lists the prompts newest last (Up
     // once per later prompt); Codex's Esc Esc browses back from the last (Left). Then its terminal shows it.
@@ -541,8 +718,9 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (t?.status?.state === "working") throw new Error("The agent is working: stop it first, then rewind.");
     const users = (r?.conv?.items ?? []).filter((x: any) => x.kind === "user" && !x.from && !/^\//.test(x.text ?? ""));
     const i = users.findIndex((u: any) => u.id === b.message), back = i < 0 ? 1 : users.length - i;
-    if ((kindOf(t) ?? "claude") === "claude") { await hub.send(a, "/rewind"); await Bun.sleep(700); await hc(["keys", a, ...Array(back).fill("up")]); }
-    else { await hc(["keys", a, "esc", "esc"]); await Bun.sleep(500); if (back > 1) await hc(["keys", a, ...Array(back - 1).fill("left")]); }
+    const io=chatIo(hub,a,t,r);if(io.verify)await io.verify();
+    if ((kindOf(t) ?? "claude") === "claude") { const sent=await io.hc(["send",a,"/rewind"]);if(sent.code)throw new Error(refusal(sent).message);await Bun.sleep(700); await io.hc(["keys", a, ...Array(back).fill("up")]); }
+    else { await io.hc(["keys", a, "esc", "esc"]); await Bun.sleep(500); if (back > 1) await io.hc(["keys", a, ...Array(back - 1).fill("left")]); }
     return { ok: true, terminal: true };
   }
   if (b?.type === "earlier" && typeof b.chat === "string") {
@@ -553,6 +731,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   if (b?.type === "fork" && typeof b.chat === "string") {
     // a copy of the conversation in a new tab of its space, through the CLI's own fork (the window makes the tab)
     const a = chat(b.chat), t: any = hub.terminals.get(a), r = compat.reader?.(a);
+    if(nativeFeatureWeb(t,a))throw new Error(REMOTE_UNREADY);
     const kind = kindOf(t) ?? "claude", session = sessionOf(kind, r?.path ?? null);
     if (!session) throw new Error("This conversation has no saved session to fork.");
     // #1050: the task's agent still runs in that folder: the person says first whether a second agent should
@@ -574,38 +753,58 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (!sp) throw new Error("That space isn't here any more.");
     const bare = String(sp.id).split("/").pop()!;
     const slots: Record<string, any> = compat.shared?.value("coordinator.slots") ?? {};
-    const [slot, rec] = Object.entries(slots).find(([, r]) => r && (r.space === sp.id || r.space === bare)) ?? [];
+    const [slot, rec] = Object.entries(slots).find(([key, r]) => !key.startsWith("feature-") && r && !r.feature && !String(r.slot??"").startsWith("feature-") && (r.space === sp.id || (!sp.machine && r.space === bare))) ?? [];
     const text = str(b.text ?? "").trim();
     if (!text) throw new Error("nothing to send");
     const files = Array.isArray(b.attachments) && !sp.machine ? b.attachments.filter((p: unknown) => typeof p === "string" && p.startsWith(attachDir() + "/") && !p.includes("/../")) : [];
     const task = [text, ...files].join("\n\n");
     // its machine offline: it waits (the web shows it waiting to be reached) and starts once the machine is back
-    if (sp.machine && !(await addedMachines()).some((m: any) => m.name === sp.machine && m.state === "connected")) {
-      const was = starts.get(space)?.b.text;
-      starts.set(space, { b: { ...b, text: was ? `${was}\n\n${text}` : text }, hub, compat, at: Date.now() });
-      startWhenBack();
-      return { ok: true, waiting: true };
+    if(sp.machine){
+      await remoteConnection(hc,`${sp.machine}/t0`);
+      const listed=await exec(hub,['hc','ls','--all','--json','--label',`herdr.coordinator.space=${bare}`,'--label','herdr.role=coordinator'],sp.machine);
+      let rows;try{rows=JSON.parse(listed.stdout).terminals;}catch{}
+      if(listed.code||!Array.isArray(rows)||rows.length)throw new Error(REMOTE_UNREADY);
     }
     const labels = slot
       ? ["--label", `herdr.chat=${SP.chatLabel(rec.pane)}`, "--label", `herdr.chat.slot=${slot}`, "--label", `herdr.chat.origin=slot:${slot}`, "--label", "herdr.role=coordinator",
         "--label", `herdr.coordinator.space=${bare}`, ...(rec.tab ? ["--label", `herdr.coordinator.tab=${String(rec.tab).split("/").pop()}`] : [])]
       : ["--label", "herdr.role=coordinator", "--label", `herdr.coordinator.space=${bare}`, "--label", `herdr.space=${bare}`];
+    return withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{machine:sp.machine,kind:"web-role-start"},async permit=>{
     const tpl = await execTemplate(hub, "assistant", sp.machine ?? null, compat.assistantPick?.(sp.id) ?? null,compat.assistantInstructions?.(sp.id)??"");
-    const r = await hc(["run", "--bg", "--json", "--no-parent", "--keep", ...(sp.machine ? ["--on", sp.machine] : []), ...(sp.folder ? ["--cwd", sp.folder] : []), ...labels, tpl.name, task]);
-    tpl.done();
+    let r;
+    try {r=await permit.run(["run","--bg","--json","--no-parent","--keep",...(sp.folder?["--cwd",sp.folder]:[]),...labels,tpl.name,task]);}
+    finally{tpl.done();}
     let out: any = {};
     try { out = JSON.parse(r.stdout || "{}"); } catch {}
     if (r.code !== 0 || !out.address) throw new Error((r.stderr || r.stdout).trim().split("\n").pop() || "The Assistant didn't start.");
     // what the person asked, for its chat to show apart from the template (the window's data/chat-first)
     const first = join(appHome(), "data", "chat-first");
     const addr = sp.machine && !String(out.address).includes("/") ? `${sp.machine}/${out.address}` : String(out.address);
-    if (out.first_message?.sent === false && tpl.words) firstWhenIdle(hub, addr, `${tpl.words}\n\n${task}`);
+    if(out.first_message?.sent===false&&tpl.words){
+      if(sp.machine)throw new Error("The remote Assistant started but did not take the message. Your text is retained; reopen and retry deliberately.");
+      const shared=compat.shared,key="workspace.role.first";
+      if(!shared)throw new Error("The Assistant started but its pending first message could not be retained. Retry deliberately.");
+      const pending={source:"web",text:`${tpl.words}\n\n${task}`,at:Date.now(),epoch:permit.epoch};
+      await shared.set(key,{...(shared.value(key)??{}),[addr]:pending});
+      const stillPending=()=>JSON.stringify(shared.value(key)?.[addr])===JSON.stringify(pending);
+      firstWhenIdle(hub,addr,pending,why=>{if(typeof b.cid==="string")noteFailed(addr,b.cid,why);},stillPending,async()=>{
+        if(stillPending()){const left={...(shared.value(key)??{})};delete left[addr];await shared.set(key,left);}
+      });
+    }
     try { mkdirSync(first, { recursive: true }); writeFileSync(writable(join(first, `${String(slot ?? addr).replace(/[^\w.-]/g, "_")}.txt`)), text); } catch {}
     return { ok: true, started: true };
+    });
+  }
+  if(b?.type==="remote-reopen"&&typeof b.chat==="string"){
+    const a=chat(b.chat);if(!a.includes("/"))throw new Error(REMOTE_UNREADY);
+    const before=await remoteTerminal(hc,a);if(nativeFeatureWeb(before.t,a))throw new Error(REMOTE_UNREADY);
+    await reopenRemote({hc,exec:(machine:string,args:string[])=>exec(hub,args,machine,35)},a,before.stamp);
+    return {ok:true};
   }
   if (b?.type === "send" && typeof b.chat === "string") {
     // what it replies to (2.1 names the message by id) and the tasks it mentions, as the window's chat sends them
     const a = chat(b.chat), r = compat.reader?.(a);
+    if(a.includes("/") && b.remoteHistory && r?.historyKey!==b.remoteHistory)throw new Error(REMOTE_UNREADY);
     const quoted = typeof b.reply === "string" ? r?.conv?.items?.find((x: any) => x.id === b.reply)?.text ?? null : null;
     const tags = mentionedIn(String(b.text ?? ""), compat.tasksFor(b.chat)).map((x: any) => taskTag(x, x.ref ?? `#${x.id}`)).join("");
     b = { ...b, addr: a, quote: quoted, tags };
@@ -658,12 +857,13 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       // Send now on a message in Claude Code's own queue (#662): its Ctrl+Enter, only while its screen offers it
       const a = addr(b.addr), t = hub.terminals.get(a);
       if (!t || t.state !== "live") throw new Error("That agent isn't running.");
-      const io = { hc: asPerson(hub), sleep: (ms: number) => Bun.sleep(ms), status: () => (hub.terminals.get(a) as any)?.status?.state ?? null };
+      const io=chatIo(hub,a,t,compat.reader?.(a));
       if (!(await steerNow(io, a))) throw new Error(WORDS.notNow);
       return { ok: true };
     }
     case "stop": {
-      const r = await hc(["interrupt", addr(b.addr)]);
+      const destination=addr(b.addr);if(nativeFeatureWeb(hub.terminals.get(destination),destination))throw new Error(REMOTE_UNREADY);
+      const r = await hc(["interrupt", destination]);
       return { ok: r.code === 0 };
     }
     case "read": {
@@ -674,7 +874,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     }
     case "evidence": {
       const { ref, folder, machine } = taskOf(b);
-      const r = await task(["show", ref, "--evidence"], folder, machine);
+      const r = await scopedTaskCall(hub,compat,["show", ref, "--evidence"], folder, machine, ref,b.featureOwner,b.taskKey);
       if (r.code !== 0) throw new Error(r.stderr.trim() || "herdr-task show failed");
       return JSON.parse(r.stdout);
     }
@@ -683,7 +883,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       if (b.expect != null && (typeof b.expect !== "string" || !/^[a-f0-9]{64}$/.test(b.expect))) throw new Error("Invalid review evidence. Refresh the card.");
       const preceding = b.preceding ?? [];
       if (!Array.isArray(preceding) || preceding.length > 200 || preceding.some((x: unknown) => typeof x !== "string" || !/^[a-f0-9]{64}$/.test(x))) throw new Error("Invalid preceding review results.");
-      const r = await task(["accept", ref, ...(b.expect ? ["--expect", b.expect] : []), ...preceding.flatMap((x: string) => ["--after-accept", x])], folder, machine);
+      const r = await scopedTaskCall(hub,compat,["accept", ref, ...(b.expect ? ["--expect", b.expect] : []), ...preceding.flatMap((x: string) => ["--after-accept", x])], folder, machine, ref,b.featureOwner,b.taskKey);
       let out: any = null;
       try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error) throw new Error(out?.error || r.stderr.trim() || "herdr-task accept failed");
@@ -691,7 +891,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     }
     case "later": {
       const { ref, folder, machine } = taskOf(b);
-      const r = await task(["later", ref, ...(b.restore ? ["--restore"] : [])], folder, machine);
+      const r = await scopedTaskCall(hub,compat,["later", ref, ...(b.restore ? ["--restore"] : [])], folder, machine, ref,b.featureOwner,b.taskKey);
       let out: any; try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error) throw new Error(out?.error || r.stderr.trim() || "Could not change Later.");
       return out;
@@ -699,7 +899,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     case "task-resume": {
       // an ended task's Resume (the window's): herdr-task starts its agent again on its session
       const { ref, folder, machine } = taskOf(b);
-      const r = await task(["resume", ref], folder, machine);
+      const r = await scopedTaskCall(hub,compat,["resume", ref], folder, machine, ref,b.featureOwner,b.taskKey);
       let out: any = null;
       try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error || !out?.terminal) throw new Error(out?.error || r.stderr.trim().split("\n").pop() || "Its agent didn't start.");
@@ -710,7 +910,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       const { ref, folder, machine } = taskOf(b);
       const args = b.now ? ["start", ref, "--now"] : b.off ? ["edit", ref, "--at", ""]
         : typeof b.in === "string" ? ["edit", ref, "--in", str(b.in, 80)] : ["edit", ref, "--at", str(b.at, 80)];
-      const r = await task(args, folder, machine);
+      const r = await scopedTaskCall(hub,compat,args,folder,machine,ref,b.featureOwner,b.taskKey);
       let out: any = null;
       try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error) return { ok: false, error: out?.error || r.stderr.trim().split("\n").pop() || "herdr-task refused it." };
@@ -720,7 +920,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     case "close": case "delete": case "archive": case "reopen": {
       if (b.type === "archive" && b.on !== false) throw new Error("Done tasks archive themselves: Settings › Tasks › Archive Done after.");
       const { ref, folder, machine } = taskOf(b);
-      const r = await task([b.type === "close" ? "done" : b.type === "delete" ? "rm" : b.type === "reopen" ? "reopen" : "unarchive", ref], folder, machine);
+      const r = await scopedTaskCall(hub,compat,[b.type === "close" ? "done" : b.type === "delete" ? "rm" : b.type === "reopen" ? "reopen" : "unarchive", ref], folder, machine, ref,b.featureOwner,b.taskKey);
       let out: any = null;
       try { out = JSON.parse(r.stdout); } catch {}
       if (r.code !== 0 || out?.error) return { ok: false, error: out?.error || r.stderr.trim().split("\n").pop() || "herdr-task refused it." };

@@ -1,3 +1,6 @@
+import { useRead } from '@client/use-read.ts'
+import { readJson } from '@client/read-lane.ts'
+import { Refresh } from '@client/Refresh.tsx'
 // What an agent does, calmly and in plain words: a turn's steps as a few quiet rows ("Edited 2 files: app.ts, panel.tsx",
 // "Ran tests: 41 passed"), what it does now in one line while the turn runs ("Checking the task list"), and a small tag
 // above the message box while background work runs (subagents, shells). A row opens to its command, output or diff;
@@ -22,7 +25,7 @@ import {
   PencilSquareIcon,
   WrenchIcon,
 } from '@heroicons/react/16/solid'
-import { act, setUI, useStore } from '@client/kernel.ts'
+import { act, setUI, useStore, getState } from '@client/kernel.ts'
 import { Sheet, SheetClose } from '@client/Stack.tsx'
 import { countJobs, jobsWords, rowsOf, stepText, took } from '@shared/activity.ts'
 import type { ActivityAnswer, Chat, Job, Step, StepKind, StepRow, TurnActivity } from '@shared/types.ts'
@@ -59,41 +62,18 @@ function useTick(on = true) {
 
 /* ---------- asking the server ---------- */
 
-type Got = { data?: ActivityAnswer; loading: boolean }
-const got = new Map<string, Got>()
-const listeners = new Set<() => void>()
-
-async function ask(chat: string, what: 'turn' | 'output' | 'job', id: string) {
-  const k = `${chat}|${what}|${id}`
-  got.set(k, { ...(got.get(k) ?? {}), loading: true })
-  listeners.forEach((l) => l())
-  try {
-    const r = await fetch(`api/activity?${new URLSearchParams({ chat, what, id })}`)
-    const b = (await r.json().catch(() => ({}))) as ActivityAnswer
-    got.set(k, { data: r.ok ? b : { error: ('error' in b && b.error) || `It said ${r.status}.` }, loading: false })
-  } catch {
-    got.set(k, { ...(got.get(k) ?? {}), data: { error: "Can't reach Shepherdr right now." }, loading: false })
-  }
-  listeners.forEach((l) => l())
+function validActivity(x: unknown) {
+  if (!x || typeof x !== 'object') return false
+  const d = x as any
+  if (d.error || d.partial === true || d.complete === false) return false
+  return typeof d.output === 'string' || Array.isArray(d.steps) && d.steps.every((s:any)=>s && typeof s.id === 'string' && typeof s.title === 'string' && typeof s.kind === 'string')
 }
-
-/** what the server says of a turn, a step's output or a job: asked when shown, and again every `every` ms */
-function useActivity(chat: string, what: 'turn' | 'output' | 'job', id: string, every = 0): Got {
-  const k = `${chat}|${what}|${id}`
-  const v = useSyncExternalStore(
-    (l) => {
-      listeners.add(l)
-      return () => listeners.delete(l)
-    },
-    () => got.get(k),
-  )
-  useEffect(() => {
-    void ask(chat, what, id)
-    if (!every) return
-    const t = setInterval(() => void ask(chat, what, id), every)
-    return () => clearInterval(t)
-  }, [k, every])
-  return v ?? { loading: true }
+function useActivity(chat: string, what: 'turn' | 'output' | 'job', id: string, every = 0, revision = '') {
+  const history = useStore(s => s.chats[chat]?.historyKey)
+  const key = JSON.stringify(['activity',chat,history,id,what])
+  const {state,refresh} = useRead<ActivityAnswer>(key, () => readJson(`api/activity?${new URLSearchParams({chat,what,id,...(history ? {history} : {})})}`,validActivity),{every,revision})
+  const status = <Refresh state={state} refresh={refresh} label="Refresh activity" />
+  return {...state,status}
 }
 
 /* ---------- what opens: a turn's steps, a step's output, the background work, one job ---------- */
@@ -137,18 +117,18 @@ const Lines = ({ added, removed }: { added?: number; removed?: number }) =>
 function Output({ chat, id, job, live, tail }: { chat: string; id: string; job?: boolean; live?: boolean; tail?: boolean }) {
   const g = useActivity(chat, job ? 'job' : 'output', id, live ? 2000 : 0)
   const d = g.data
-  const text = !d ? 'Loading…' : 'error' in d ? d.error : 'output' in d ? d.output || '(no output)' : ''
+  const text = !d ? g.error ? '' : 'Loading…' : 'error' in d ? d.error : 'output' in d ? d.output || '(no output)' : ''
   const box = useRef<HTMLPreElement>(null)
   useEffect(() => { if (tail && box.current) box.current.scrollTop = box.current.scrollHeight }, [tail, text])
   return (
-    <pre ref={box} data-output className={clsx(tail ? 'max-h-40' : 'max-h-72', 'overflow-auto rounded-row bg-well px-3 py-2 font-mono text-[0.75rem]/5 whitespace-pre-wrap text-fg2')}>
+    <>{g.status}<pre ref={box} data-output className={clsx(tail ? 'max-h-40' : 'max-h-72', 'overflow-auto rounded-row bg-well px-3 py-2 font-mono text-[0.75rem]/5 whitespace-pre-wrap text-fg2')}>
       {/* a diff reads in its colours */}
       {text.split('\n').map((l, i) => (
         <span key={i} className={clsx('block', /^\+(?!\+\+)/.test(l) && 'text-[var(--ready)]', /^-(?!--)/.test(l) && 'text-[var(--need)]')}>
           {l || ' '}
         </span>
       ))}
-    </pre>
+    </pre></>
   )
 }
 
@@ -181,17 +161,17 @@ function StepDetail({ s, chat, alone }: { s: Step; chat: string; alone: boolean 
 function RowSteps({ chat, what, id, ids, live }: { chat: string; what: 'turn' | 'job'; id: string; ids: string[]; live?: boolean }) {
   const g = useActivity(chat, what, id, live ? 2000 : 0)
   const d = g.data
-  if (!d) return <p className={quiet}>Loading…</p>
+  if (!d) return g.status
   if ('error' in d) return <p className={quiet}>{d.error}</p>
   if (!('steps' in d)) return null
   const steps = d.steps.filter((s) => ids.includes(s.id))
-  if (!steps.length) return <p className={quiet}>{d.catchingUp ? 'Loading the rest of this log…' : d.warning || 'It is no longer in its log.'}</p>
+  if (!steps.length) return <>{g.status}<p className={quiet}>{d.catchingUp ? 'Loading the rest of this log…' : d.warning || 'It is no longer in its log.'}</p></>
   return (
-    <ul role="list" className="flex flex-col gap-2">
+    <>{g.status}<ul role="list" className="flex flex-col gap-2">
       {steps.map((s) => (
         <StepDetail key={s.id} s={s} chat={chat} alone={steps.length === 1} />
       ))}
-    </ul>
+    </ul></>
   )
 }
 
@@ -239,9 +219,10 @@ function AllRows({ chat, what, id, live, fallback }: { chat: string; what: 'turn
   if (d && 'error' in d) return <p className={clsx(quiet, 'px-1.5 py-0.5')}>{d.error}</p>
   if (d && 'output' in d) return <Output chat={chat} id={id} job live={live} />
   const rows = d && 'steps' in d ? rowsOf(d.steps) : fallback
-  if (!rows) return <p className={clsx(quiet, 'px-1.5 py-0.5')}>Loading…</p>
+  if (!rows) return g.status
   const detail = d && 'steps' in d ? d : undefined
   return <>
+    {g.status}
     {detail?.warning ? <p className={clsx(quiet, 'px-1.5 py-0.5')}>{detail.warning}</p> : null}
     {rows.length ? <Rows rows={rows} chat={chat} what={what} id={id} live={live} /> : detail?.catchingUp ? null : <p className={clsx(quiet, 'px-1.5 py-0.5')}>No steps yet.</p>}
     {detail?.catchingUp ? <p className={clsx(quiet, 'px-1.5 py-0.5')}>Loading the rest of this log…</p> : null}
@@ -336,12 +317,16 @@ export function TurnLine({ a, chat }: { a: TurnActivity; chat: string }) {
 
 /** an open tools row: each call's line, and under it what it printed (asked of the server as the row opens) */
 function ToolSteps({ a, chat }: { a: TurnActivity; chat: string }) {
-  const g = useActivity(chat, 'turn', a.id)
+  // New calls/results are published in the turn's ordinary chat update. Keep
+  // expanded rows open, show new steps at once and ask for their output only
+  // when the revision really changes (no extra polling).
+  const g = useActivity(chat, 'turn', a.id, 0, JSON.stringify(a.rows))
   const d = g.data
-  const steps: { id: string; line: string; out?: string }[] = d && 'steps' in d ? d.steps.map((s) => ({ id: s.id, line: s.title, out: s.out })) : a.rows.map((r) => ({ id: r.key, line: r.text }))
+  const outputs = new Map(d && 'steps' in d ? d.steps.map(s => [s.id, s.out]) : [])
+  const steps: { id: string; line: string; out?: string }[] = a.rows.map(r => ({ id: r.key, line: r.text, out: outputs.get(r.key) }))
   return (
     <div className="flex flex-col gap-[3px] pt-1 pb-0.5 pl-[24px] text-[0.75rem] text-fg2 phone:text-[0.8125rem]">
-      {d && 'error' in d ? <p className="text-fg3">{d.error}</p> : null}
+      {g.status}
       {steps.map((s) => (
         <div key={s.id} className="flex min-w-0 flex-col">
           {s.line.split('\n').map((l, i) => <div key={i} className="truncate">{l}</div>)}
@@ -499,7 +484,7 @@ export const useSubagent = () =>
 /** its status as the dot the task rows use: amber and pulsing at work, red asking, a quiet check once done */
 function SubDot({ status }: { status?: Job['status'] }) {
   if (status === 'done') return <CheckIcon aria-hidden className="size-3 shrink-0 fill-[var(--fg3)]" />
-  return <span aria-hidden className={clsx('size-1.5 shrink-0 rounded-full', status === 'needs' ? 'bg-[var(--need)]' : 'live-dot bg-[var(--work)]')} />
+  return <span aria-hidden className={clsx('size-1.5 shrink-0 rounded-full', status === 'needs' ? 'bg-[var(--need)]' : status === 'unknown' ? 'bg-fg3' : 'live-dot bg-[var(--work)]')} />
 }
 
 /** a subagent's last words, from its own chat (followed while open) */

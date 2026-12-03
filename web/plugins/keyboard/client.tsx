@@ -1,3 +1,4 @@
+import { agentTabChat } from "@shared/feature-route.ts"
 import { Search } from './search.tsx'
 // Keys, as the window's: Herdr's and Shepherdr's keys (keys.json) that mean something on the web, under the window's
 // Keybinds names (core/keys.js; Ctrl+Shift+? or the tab bar's menu opens the Keybinds dialog). Those a browser keeps
@@ -125,9 +126,9 @@ export default definePlugin({
           toggleCall(chatNow())
           return true
         }
-        if (e.ctrlKey && !e.shiftKey && !e.altKey && !e.metaKey && e.code === 'KeyF') {
+        if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && e.code === 'KeyF') {
           e.preventDefault()
-          openFind(chatNow())
+          openFind((e.target as Element)?.closest?.<HTMLElement>('[data-find-chat]')?.dataset.findChat ?? chatNow())
           return true
         }
         if (e.shiftKey && e.key === 'F2') {
@@ -140,7 +141,7 @@ export default definePlugin({
           const place = snap.places.find((p) => p.id === ui.place)
           if (!place) return false
           const tabs = [null, ...(place.tabs ?? []).map((t) => t.term)]
-          const now = Math.max(0, tabs.indexOf(ui.term?.startsWith('t:') ? ui.term : null))
+          const now = Math.max(0, tabs.indexOf(agentTabChat(ui.term) ? ui.term : null))
           const to = e.code.startsWith('Digit') ? Number(e.code.slice(5)) - 1 : (now + (e.code === 'ArrowRight' || e.code === 'BracketRight' ? 1 : tabs.length - 1)) % tabs.length
           if (to >= tabs.length) return false
           e.preventDefault()

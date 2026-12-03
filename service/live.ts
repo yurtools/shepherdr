@@ -1,3 +1,4 @@
+import { featureChat } from "../web/shared/feature-route.ts";
 // Live updates for web pages: one socket each. The service keeps a few named views ("machines", "state", ...);
 // a page gets all of them when it joins, then only the views whose content changed (never the whole lot again).
 import type { ServerWebSocket } from "bun";
@@ -9,7 +10,7 @@ import type { Chats, Watcher } from "./chats.ts";
 import type { Compat } from "./compat.ts";
 
 // A page's socket: the chats it follows (by 2.1's chat key), each with the terminal and the watcher it holds.
-type WS = ServerWebSocket<{ who: string; keys?: string[]; chats?: Map<string, { addr: string; watcher: Watcher }>; push?: string | null; visible?: boolean; seen?: number }>;
+type WS = ServerWebSocket<{ who: string; keys?: string[]; chats?: Map<string, { addr: string; watcher: Watcher; refresh?: () => void }>; push?: string | null; visible?: boolean; seen?: number }>;
 
 export class Live {
   private pages = new Set<WS>();
@@ -60,9 +61,14 @@ export class Live {
     // a chat key may map to another terminal now (a task's worker restarted in a new one, SHEP-90): follow it there
     for (const ws of this.pages) if (ws.data.keys) this.watch(ws, ws.data.keys);
     const text = JSON.stringify({ type: "snapshot", snapshot });
-    if (text === this.snap) return;
-    this.snap = text;
-    for (const ws of this.pages) if (ws.getBufferedAmount() < 1 << 20) ws.send(text);
+    if (text !== this.snap) {
+      this.snap = text;
+      for (const ws of this.pages) if (ws.getBufferedAmount() < 1 << 20) ws.send(text);
+    }
+    // Some task metadata is visible in chat even when its parent snapshot is
+    // byte-identical. Only the watchers whose actual dependencies changed
+    // prepare a new chat. A new watch still receives its current full chat.
+    for (const ws of this.pages) for (const w of ws.data.chats?.values() ?? []) w.refresh?.();
   }
 
   /** The chats a page has open now (2.1 sends their keys): followed until it closes them. */
@@ -71,17 +77,44 @@ export class Live {
     if (!chats || !compat) return;
     ws.data.keys = keys;
     const want = new Map<string, string>();
-    for (const k of keys.slice(0, 40)) { const a = compat.addrOf(k); if (a) want.set(k, a); }
+    for (const k of keys.slice(0, 40)) { const a = compat.addrOf(k); if (a) want.set(k, a); else if(featureChat(k)) ws.send(JSON.stringify({type:"chat",chat:compat.features?.unavailable(k)??{key:k,cli:"",messages:[],remote:true,notice:"remote-unready",working:false}})); }
     ws.data.chats ??= new Map();
     for (const [k, w] of ws.data.chats) if (want.get(k) !== w.addr) { chats.unwatch(w.addr, w.watcher); ws.data.chats.delete(k); }
     for (const [k, addr] of want) {
       if (ws.data.chats.has(k)) continue;
-      let sent = "";
-      const watcher: Watcher = (reader, t) => {
-        const text = JSON.stringify({ type: "chat", chat: compat.chat(k, reader, t) });
-        if (text !== sent && ws.readyState === 1) { sent = text; ws.send(text); }
+      let sent = "", inputs: string | undefined;
+      let current: Parameters<Watcher>[0] | undefined;
+      let generation=0;
+      const watcher: Watcher = (reader, t, force) => {
+        const worker=k.endsWith('/worker')&&compat.taskOf?.(k.slice(0,-7))?.featureOwner;
+        if(worker){
+          const mine=++generation;
+          if(!compat.features){ws.send(JSON.stringify({type:'chat',chat:{key:k,cli:'',messages:[],remote:true,notice:'remote-unready',note:'The bound Feature worker route is unavailable.',working:false}}));return;}
+          void compat.features.verifyWorker(k.slice(0,-7)).then(live=>{
+            if(mine!==generation||compat.addrOf(k)!==addr||live.address!==addr||reader.pid!==live.stamp.foreground||ws.data.chats?.get(k)?.watcher!==watcher)return;
+            publish(reader,live.terminal,force);
+          },()=>{if(mine===generation&&ws.data.chats?.get(k)?.watcher===watcher)ws.send(JSON.stringify({type:'chat',chat:{key:k,cli:'',messages:[],remote:true,notice:'remote-unready',note:'The bound Feature worker could not be verified.',working:false}}));});return;
+        }
+        if(featureChat(k)){
+          const mine=++generation;
+          void compat.features?.verify(k,reader).then(live=>{if(mine!==generation||compat.addrOf(k)!==addr||!ws.data.keys?.includes(k)||ws.data.chats?.get(k)?.watcher!==watcher)return;publish(reader,live.terminal,force);},()=>{if(mine===generation&&ws.data.keys?.includes(k)&&ws.data.chats?.get(k)?.watcher===watcher)ws.send(JSON.stringify({type:"chat",chat:compat.features!.unavailable(k)}));});
+          return;
+        }
+        publish(reader,t,force);
       };
-      ws.data.chats.set(k, { addr, watcher });
+      const publish: Watcher = (reader,t,force) => {
+        if (compat.addrOf(k) !== addr || ws.data.chats?.get(k)?.watcher !== watcher || !this.pages.has(ws)) return;
+        current = reader;
+        inputs = compat.taskChatKey?.(k, reader, t);
+        const text = JSON.stringify({ type: "chat", chat: compat.chat(k, reader, t) });
+        if ((force || text !== sent) && ws.readyState === 1) { sent = text; ws.send(text); }
+      };
+      const refresh = () => {
+        if (!current || !compat.taskChatKey) return;
+        const t = this.hub.terminals.get(addr);
+        if (inputs !== compat.taskChatKey(k, current, t)) watcher(current, t);
+      };
+      ws.data.chats.set(k, { addr, watcher, refresh });
       chats.watch(addr, watcher);
     }
   }
@@ -93,7 +126,7 @@ export class Live {
     if (m?.type === "ping" || m?.type === "watch") ws.data.seen = Date.now();
     if (m?.type === "ping") ws.send(JSON.stringify({ type: "pong", at: m.at ?? null }));
     else if (m?.type === "watch" && Array.isArray(m.chats)) {
-      this.watch(ws, m.chats.filter((k: unknown) => typeof k === "string" && k.length < 200));
+      this.watch(ws, m.chats.filter((k: unknown) => typeof k === "string" && k.length < 800));
       ws.data.push = typeof m.push === "string" ? m.push : null;
       ws.data.visible = m.visible !== false;
       this.visibleNow();

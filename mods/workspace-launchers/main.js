@@ -2,7 +2,8 @@ import { launcherAgents } from './workspace-store.js';
 import { View, div, svg, image } from 'gpui-kit';
 import { h_flex, v_flex, Input, InputState } from 'gpui-base';
 import { props, theme, closeOverlay, knownAgents, shared, setShared, spaces } from 'herdr';
-import { workspaceCall } from './features.js';
+import { workspaceCall, REMOTE_FEATURES_GATED, REMOTE_FEATURES_ENABLED } from './features.js';
+import { linkedFeatureListing, queueNativeFeature } from './native-feature-routing.js';
 import { button, segmented, plainError, dialogFooter } from './ui.js';
 import { keepKeys, dropKeys } from './keyholder.js';
 const LABELS={id:'Launcher ID',name:'Name',command:'Launch command',icon:'Icon path',url:'Website URL',profile:'Browser profile'};
@@ -30,6 +31,11 @@ export default class Launchers extends View {
   if(this.mode==='feature'){
    const name=this.fields.name.value().trim(),space=spaces().find(s=>s.id===this.space);
    if(!name||!space){this.error=!name?'Enter a feature name.':'Choose a space.';cx.notify();return;}
+   if(space.machine||space.id.includes('/')){
+    if(!REMOTE_FEATURES_ENABLED){this.error=REMOTE_FEATURES_GATED;cx.notify();return;}
+    try{queueNativeFeature({type:'create',scope:linkedFeatureListing(space)?.scope,name});closeOverlay(props().overlay);}
+    catch(e){this.error=String(e.message??e);cx.notify();}return;
+   }
    setShared('workspace.feature.request',{create:{name,space:space.id,folder:shared('workspace.roots')?.[space.id]??space.folder},at:Date.now(),nonce:Math.random()});
    closeOverlay(props().overlay);return;
   }
@@ -80,7 +86,7 @@ export default class Launchers extends View {
    .child(this.field('name',t,'Feature name').flex_none())
    .when(Boolean(this.error),el=>el.child(div().text_size(12).text_color(t.blocked).child(this.error)))
    .child(div().flex_1().min_h(0))
-   .child(dialogFooter({onCancel:()=>closeOverlay(props().overlay),primary:{id:'feature-create',label:'Create feature',disabled:!this.fields.name.value().trim()||!space,onClick:(_e,cx)=>this.save(cx)}}));
+   .child(dialogFooter({onCancel:()=>closeOverlay(props().overlay),primary:{id:'feature-create',label:'Create feature',disabled:!this.fields.name.value().trim()||!space||!!space.machine&&!REMOTE_FEATURES_ENABLED,onClick:(_e,cx)=>this.save(cx)}}));
  }
  render(cx){const t=theme(),simple=this.mode!=='manage';
   if(this.mode==='feature')return this.featureForm(t,cx);

@@ -1,3 +1,5 @@
+import { featureFromReply } from "@client/screens/Feature.tsx"
+import { featureChat } from "@shared/feature-route.ts"
 // Reactions, the way iMessage, WhatsApp, Telegram and Slack do them. On a touch screen, hold a message (or tap it
 // twice): it lifts out of the chat, which dims and blurs behind it, with your most used emoji above it and Reply, Copy
 // and Select text below (Reply alone for a file), all kept on screen. With a mouse, the smiley beside a message opens the bar next to it. + opens
@@ -24,6 +26,7 @@ export const RewindIcon = (p: { className?: string }) => (
 import type { Message } from '@shared/types.ts'
 import { canReply, startReply } from '@plugins/chat/reply.ts'
 import { forkChat } from '@plugins/chat/fork.ts'
+import { discardChat } from '@plugins/chat/rows.tsx'
 import { frequent, loadEmoji, quickRow, remember, search, setTone, tone, TONES, withTone, type Emoji, type Group } from './emoji.ts'
 import { setDown } from './leave.ts'
 
@@ -374,7 +377,7 @@ function Lifted({ msg, chat }: { msg: Message; chat: string }) {
         <Row msg={msg} chat={chat} pick={pick} />
       </div>
       {canReply(msg) ? (
-        <div ref={menu} role="menu" aria-label="Message" className={clsx('popover absolute w-56', you ? 'origin-top-right' : 'origin-top-left')}>
+        <div ref={menu} role="menu" aria-label="Message" className={clsx('popover absolute', msg.discard ? 'w-72 max-w-[calc(100vw-24px)]' : 'w-56', you ? 'origin-top-right' : 'origin-top-left')}>
           <MenuItem icon={<ReplyIcon className={ic} />} onClick={() => startReply(chat, msg)}>
             Reply
           </MenuItem>
@@ -392,9 +395,14 @@ function Lifted({ msg, chat }: { msg: Message; chat: string }) {
               </MenuItem>
               {/* Shepherdr 3: an agent's message forks the conversation into a new tab; yours rewinds it there (the CLI's own) */}
               {/* as the window's: Rewind on yours but a /command, Fork on the agent's */}
-              {msg.card || (msg.who !== 'agent' && msg.text?.trimStart().startsWith('/')) ? null : msg.who === 'agent' ? (
+              {msg.featureReply?<MenuItem onClick={()=>leave(()=>featureFromReply(chat,msg))}>Create Feature from reply</MenuItem>:null}
+              {featureChat(chat)||msg.card || (msg.who !== 'agent' && msg.text?.trimStart().startsWith('/')) ? null : msg.who === 'agent' ? (
                 <MenuItem icon={<ForkIcon className={ic} />} onClick={() => leave(() => void forkChat(chat).catch((e) => alert(e.message)))}>
                   Fork
+                </MenuItem>
+              ) : msg.discard ? (
+                <MenuItem icon={<RewindIcon className={ic} />} onClick={() => leave(() => void discardChat(chat, msg))}>
+                  Discard mistaken turn…
                 </MenuItem>
               ) : (
                 <MenuItem icon={<RewindIcon className={ic} />} onClick={() => leave(() => void act({ type: 'rewind', chat, message: msg.id } as never).catch((e) => alert(e.message)))}>

@@ -1,3 +1,7 @@
+import { agentTabChat, featureChat, parseFeatureRoute } from "@shared/feature-route.ts"
+import { retainChat, sameJson, readsComplete, chatInventoryComplete } from './chat-state.ts'
+import { taskRoute } from "./task-route.ts";
+import { loadFilters, normalizeFilters, saveFilters, toggleFilter } from "@core/task-filters.js"
 import { findArtifact } from "@core/artifact-owner.js"
 import { artifactRoute } from "./artifact-route.ts"
 import { actionable, attentionCounts } from './attention.ts'
@@ -8,7 +12,7 @@ import { expire, loadOutbox, prune, saveOutbox, settle, type Outgoing } from './
 import { HttpError, wakeAll } from './uploads.ts'
 import { keptOf, mayReload, type Kept } from './reload.ts'
 import { OPEN_WITHIN, PONG_WITHIN, retryIn, SAY_LOST_AFTER } from './link.ts'
-import { groupTasks, loadAllDone, loadGroups, loadShut, keepTasks, namesFor, saveAllDone, saveGroups, saveShut, shownGroup, type GroupBy, type TaskGroup } from './groups.ts'
+import { groupTasks, loadAllDone, loadGroups, loadShut, keepTasks, namesFor, saveAllDone, saveGroups, saveShut, selectedTaskRows, shownGroup, type GroupBy, type TaskGroup } from './groups.ts'
 import { canDock, CHAT_READ, fit as fitSidebars, focused, loadSidebars, PANEL, RIGHT, saveSidebars, showPanel, toggleFocus as focusTo, type Sidebars } from './sidebars.ts'
 import { hush } from './motion.ts'
 import { closed, loadPanes, MAX_PANES, normal, only, opened, PANE_MIN, replaced, samePane, savePanes, type Pane, type Panes } from './panes.ts'
@@ -211,6 +215,7 @@ export interface UI {
   place: string
   /** the open task: its agent's chat */
   task: string | null
+  taskError?: string | null
   /** phone: Chat, Needs you, Tasks or Artifacts */
   tab: 'chat' | 'needs' | 'tasks' | 'artifacts'
   /** a wide screen's right-hand column: Needs you, the place's Tasks or its Artifacts, remembered on this device */
@@ -267,6 +272,8 @@ export interface UI {
   menu: boolean
   /** how the Tasks panel groups its tasks (by status or by place), remembered on this device */
   groups: GroupBy
+  /** Chosen status categories (empty: all), remembered on this device. */
+  taskStatuses: string[]
   /** task groups showing all their Done tasks ("place|group"), remembered on this device */
   allDone: string[]
   /** task headings folded shut, each view its own ("place|group", "place|m:machine"), remembered on this device */
@@ -307,7 +314,7 @@ export interface UI {
   dictError: { chat: string; text: string } | null
   files: Record<string, { name: string; path?: string }[]>
   /** search in a chat: its words, and the match shown (by message id; none: the newest) */
-  find: { chat: string; q: string; id: string | null } | null
+  find: { chat: string; q: string; id: string | null; part?: number; start?: number; historyKey?: string } | null
   /** the message each chat's box replies to, with its quote */
   reply: Record<string, ReplyQuote & { id: string }>
   offline: number | null
@@ -316,6 +323,8 @@ export interface UI {
 /* ---------- store ---------- */
 
 interface State {
+  snapshotFresh: boolean
+  chatFresh: Record<string, boolean>
   snap: Snapshot | null
   chats: Record<string, Chat>
   terms: Record<string, TermScreen>
@@ -406,6 +415,7 @@ const params = new URLSearchParams(location.search)
 // a reload for a new build draws at once what it showed: the last snapshot and the chats on screen, until the server's
 const { text: keptText, snap: keptSnap, chats: keptChats, ...keptUI } = kept()
 let state: State = {
+  snapshotFresh: false, chatFresh: {},
   snap: keptSnap ?? null,
   chats: keptChats ?? {},
   terms: {},
@@ -421,12 +431,13 @@ let state: State = {
     settings: null,
     drawer: false,
     sidebars: loadSidebars(),
-    split: loadPanes(),
+    split: params.get('task') ? { ...loadPanes(), pane: -1 } : loadPanes(),
     viewer: params.get('artifact') ? { artifact: params.get('artifact')!, origin: params.get('origin') ?? undefined, ...(Number(params.get('v')) > 0 ? { v: Number(params.get('v')) } : {}) } : null,
     photo: null,
     search: false,
     adding: false,
-    term: null,
+    term: parseFeatureRoute(params.get('feature'))?params.get('feature'):null,
+    ...(parseFeatureRoute(params.get('feature'))?{tabView:{[params.get('feature')!]:params.get('featureView')==='terminal'?'terminal' as const:'chat' as const}}:{}),
     arts: null,
     sheet: params.get('task') && deviceFor(innerWidth) !== 'desktop' ? itemOfUrl(params.get('item')) : null,
     taskMenu: false,
@@ -440,6 +451,7 @@ let state: State = {
     plus: null,
     menu: false,
     groups: loadGroups(),
+    taskStatuses: loadFilters("shepherdr.taskStatuses"),
     allDone: loadAllDone(),
     shut: loadShut(),
     archived: null,
@@ -510,6 +522,7 @@ export function setUI(patch: Partial<UI> | ((ui: UI) => Partial<UI>)) {
   if (p.task !== undefined && p.task !== state.ui.task) p = { sheet: null, taskMenu: false, ...p }
   // a link to a place the screen doesn't list (All machines with a single machine) goes to the top
   if (p.place !== undefined && state.snap) p.place = placeOf(state.snap, p.place).id
+  if(p.place!==undefined&&p.place!==state.ui.place&&p.term===undefined&&featureChat(state.ui.term))p={...p,term:null}
   // following, another place puts back its own chips: what was edited stayed with the place it was edited at
   if (p.place !== undefined && p.place !== state.ui.place && !p.lists && !state.ui.lists.pinned && state.ui.lists.at) p = { ...p, lists: { pinned: false, chips: [], at: null } }
   // split, a place picked (the sidebar, search, a key) opens in the focused pane
@@ -520,12 +533,13 @@ export function setUI(patch: Partial<UI> | ((ui: UI) => Partial<UI>)) {
   if ((Object.keys(p) as (keyof UI)[]).every((k) => Object.is(p[k], state.ui[k]))) return
   const resolvingArtifact = !!state.ui.viewer && !state.ui.viewer.owner && !!p.viewer?.owner
   state = { ...state, ui: { ...state.ui, ...p } }
-  if ((Object.keys(p) as (keyof UI)[]).some((k) => STEP_FIELDS.has(k))) syncUrl(resolvingArtifact)
+  if ((Object.keys(p) as (keyof UI)[]).some((k) => STEP_FIELDS.has(k)) || p.term!==undefined || p.tabView) syncUrl(resolvingArtifact)
   // usage insights (usage.ts): the screen shown, and the time on the one before
   noteView(state.ui)
   if (p.sidebars) saveSidebars(p.sidebars)
   if (p.split) savePanes(p.split)
   if (p.groups) saveGroups(p.groups)
+  if (p.taskStatuses) saveFilters("shepherdr.taskStatuses", p.taskStatuses)
   if (p.allDone) saveAllDone(p.allDone)
   if (p.shut) saveShut(p.shut)
   if (p.lists) saveLists(p.lists)
@@ -549,7 +563,7 @@ export function useStore<T>(pick: (s: State) => T): T {
 /** change what waits to show in the chats; what a chat already shows goes at once */
 export function setOutbox(fn: (out: Outgoing[]) => Outgoing[]) {
   let out = fn(state.outbox)
-  for (const key of new Set(out.map((o) => o.chat))) if (state.chats[key]) out = settle(out, state.chats[key])
+  for (const key of new Set(out.map((o) => o.chat))) if (state.chatFresh[key] && state.chats[key] && !state.chats[key].readError) out = settle(out, state.chats[key])
   putOutbox(out)
   emit()
 }
@@ -588,17 +602,24 @@ const subscribeDrafts = (l: () => void) => {
   }
 }
 
-export const getDraft = (key: string): string | undefined => drafts[key]
+export const getDraft = (key: string): string | undefined => {
+  if(Object.hasOwn(drafts,key))return drafts[key]
+  // The linked Feature's route survives a browser/connection reload. Its
+  // draft stays in this browser tab, never in another owner's chat or server.
+  try { if(parseFeatureRoute(key))return sessionStorage.getItem(`shepherdr.feature-draft:${key}`)??undefined } catch {}
+  return undefined
+}
 
 export function setDraft(key: string, text: string) {
-  if (drafts[key] === text) return
+  if (getDraft(key) === text) return
   drafts = { ...drafts, [key]: text }
+  try { if(parseFeatureRoute(key)){const store=`shepherdr.feature-draft:${key}`;if(text)sessionStorage.setItem(store,text);else sessionStorage.removeItem(store)} } catch {}
   draftListeners.forEach((l) => l())
 }
 
 /** a half-typed text that survives a reload (the screen reloads itself on a new build); undefined until first set */
 export function useDraftOf(key: string): string | undefined {
-  return useSyncExternalStore(subscribeDrafts, () => drafts[key])
+  return useSyncExternalStore(subscribeDrafts, () => getDraft(key))
 }
 
 /** a half-typed text that survives a reload, and its setter */
@@ -667,13 +688,16 @@ startUsage(() => state.ui)
 /** go where an alert's link points (its place, task and card), as a tap on the alert does with the app open */
 export function openLink(href: string) {
   const q = new URL(href, location.href).searchParams
-  const place = q.get('place')
-  if (!place) return
+  const requested = q.get('place')
   const task = q.get('task')
+  if (!requested && !task) return
   const closed = { settings: null, drawer: false, search: false, adding: false, menu: false, pick: null, pickAll: false, viewer: null, photo: null, cur: 0 }
-  // a task elsewhere comes with its place as a step before it, so Back from it goes to its place
-  if (task && (state.ui.place !== place || state.ui.task)) setUI({ ...closed, place, task: null, tab: 'chat' })
-  setUI({ ...closed, place, task, tab: 'chat', jump: q.get('focus') })
+  if (task && state.snap) {
+    if (!openTask(task)) return
+    setUI({ ...closed, tab: 'chat', jump: q.get('focus') })
+  } else if (requested) {
+    setUI({ ...closed, place: requested, task, tab: 'chat', jump: q.get('focus') })
+  }
   forgetJump()
 }
 
@@ -704,6 +728,7 @@ addEventListener('popstate', (e) => {
     ...state,
     ui: {
       ...state.ui,
+      ...(featureChat(state.ui.term)?{term:null}:{}),
       ...(st?.shep ? st.screen : screenOfUrl(location.search, state.ui.device === 'desktop', tabOf)),
       menu: false,
       taskMenu: false,
@@ -742,7 +767,19 @@ addEventListener('resize', () => {
 let ws: WebSocket | null = null
 let watched = ''
 
+export function currentTask(t: Task) {
+  const current = state.snap?.tasks.find(x => x.id === t.id);
+  return !!current && state.snapshotFresh && !current.readError && current.readRevision === t.readRevision;
+}
 export async function act(a: Action, signal?: AbortSignal) {
+  const req=a as any;
+  const taskId=typeof req.task==='string'?req.task:typeof req.chat==='string'&&/\/(worker|Agent)$/.test(req.chat)?req.chat.replace(/\/(worker|Agent)$/,''):null;
+  const row=taskId&&state.snap?.tasks.find(t=>t.id===taskId);
+  if (row && ['evidence','accept','later','schedule','close','delete','archive','reopen','task-resume'].includes(req.type)) {
+    if (!state.snapshotFresh || row.readError || req.readRevision !== undefined && req.readRevision !== row.readRevision) throw new Error('Task data changed or is stale. Refresh before trying again.')
+    a = {...a, readRevision: req.readRevision ?? row.readRevision} as unknown as Action
+  }
+  if(row&&row.featureOwner&&req.featureOwner===undefined)a={...a,featureOwner:row.featureOwner,taskKey:row.taskKey} as unknown as Action;
   noteAct(a as { type: string; cid?: string; key?: unknown })
   const r = await fetch('api/action', { method: 'POST', headers: { 'content-type': 'application/json', 'x-shepherdr': '1' }, body: JSON.stringify(a), signal })
   // with its status: a proxy's 502 is the network (uploads.ts transient), the server's own no is not
@@ -787,16 +824,27 @@ export function connect() {
     watchVisible()
   }
   sock.onmessage = (ev) => {
+    if (ws!==sock)return
     if (pinging) clearTimeout(pinging)
     pinging = null
-    const msg = JSON.parse(ev.data) as ServerEvent
+    let msg: ServerEvent
+    try { msg = JSON.parse(ev.data) as ServerEvent } catch { return }
+    const before = state
     if (msg.type === 'pong') return
     if (msg.type === 'show') return openArtifact(msg.artifact, undefined, msg.machine, msg.origin)
     if (msg.type === 'snapshot') {
       // an add-on switched on or off in Settings › Window: the page starts again with its plugins in or out (main.tsx)
       const booted = (window as { shepherdrOff?: string[] }).shepherdrOff
       if (booted && msg.snapshot.off && [...msg.snapshot.off].sort().join() !== [...booted].sort().join()) return location.reload()
-      state = { ...state, snap: msg.snapshot }
+      if (!msg.snapshot || (msg.snapshot as any).error || (msg.snapshot as any).partial ||
+          !Array.isArray(msg.snapshot.places) || !msg.snapshot.places.every(p=>p && typeof p.id==='string' && typeof p.chat==='string') ||
+          !Array.isArray(msg.snapshot.tasks) || !msg.snapshot.tasks.every(t=>t && typeof t.id==='string' && typeof t.name==='string') ||
+          !Array.isArray(msg.snapshot.machines) || !msg.snapshot.machines.every(m=>m && typeof m.id==='string')) {
+        if (state.snapshotFresh) { state = {...state,snapshotFresh:false}; emit() }
+        return
+      }
+      const same = sameJson(state.snap,msg.snapshot)
+      if (!same || !state.snapshotFresh) state = { ...state, snap: same ? state.snap : msg.snapshot, snapshotFresh:true }
       followOff(msg.snapshot.off)
       noteView(state.ui)
       stayOnShown()
@@ -806,19 +854,27 @@ export function connect() {
       // once loaded, the first snapshot with every machine in reach says which chats are gone (one connecting or out
       // of reach may not list its chats yet: then none is dropped); later ones don't, so a failed one left open a day
       // keeps its Retry
-      if (!pruned && msg.snapshot.machines.every((m) => !m.connecting && m.status !== 'off')) {
+      if (!pruned && chatInventoryComplete(msg.snapshot) && msg.snapshot.machines.every((m) => !m.connecting && m.status !== 'off')) {
         putOutbox(prune(state.outbox, Date.now(), chatIn(msg.snapshot)))
         pruned = true
       }
     } else if (msg.type === 'chat') {
-      state = { ...state, chats: { ...state.chats, [msg.chat.key]: msg.chat } }
-      putOutbox(settle(state.outbox, msg.chat))
+      if (!msg.chat || typeof msg.chat.key !== 'string' || typeof msg.chat.cli !== 'string' || !Array.isArray(msg.chat.messages) ||
+          msg.chat.messages.some(m => !m || typeof m.id !== 'string')) {
+        if (msg.chat?.key && state.chatFresh[msg.chat.key]) { state = {...state,chatFresh:{...state.chatFresh,[msg.chat.key]:false}}; emit() }
+        return
+      }
+      const old = state.chats[msg.chat.key]
+      const chat = retainChat(old, msg.chat)
+      if (chat !== old) state = { ...state, chats: { ...state.chats, [chat.key]: chat } }
+      if (!state.chatFresh[chat.key]) state = {...state,chatFresh:{...state.chatFresh,[chat.key]:true}}
+      if (!chat.readError) putOutbox(settle(state.outbox, chat))
     }
     else if (msg.type === 'terminal') state = { ...state, terms: { ...state.terms, [msg.chat]: { ansi: msg.ansi, cols: msg.cols, rows: msg.rows } } }
     else if (msg.type === 'update') state = { ...state, update: msg.update }
     else if (msg.type === 'build' && BUILD && msg.id && msg.id !== BUILD) reloadSoon()
     if (msg.type === 'snapshot') watchVisible()
-    emit()
+    if (state !== before) emit()
   }
   sock.onclose = () => drop(sock)
 }
@@ -835,6 +891,10 @@ function drop(sock: WebSocket) {
 /** let go of the socket, whatever it is doing */
 function forget() {
   if (!ws) return
+  if (state.snapshotFresh || Object.keys(state.chatFresh).length) {
+    state = {...state, snapshotFresh:false, chatFresh:{}}
+    emit()
+  }
   ws.onopen = ws.onmessage = ws.onclose = null
   ws.close()
   ws = null
@@ -999,6 +1059,27 @@ export function placeIdOf(snap: Snapshot, s: string) {
 /** The screen stays on a space it lists, else goes to the main home space: a space gone. A space on a machine still
  * connecting (just after Shepherdr restarted for an update) isn't gone: the screen stays on it. */
 function stayOnShown() {
+  const { snap, ui } = state
+  if (snap && ui.task) {
+    const r = taskRoute(snap, ui.task)
+    if (r.place && (!ui.split.panes.length || ui.split.pane < 0)) {
+      if (ui.place !== r.place) {
+        state = { ...state, ui: { ...ui, place: r.place, ...(ui.split.panes.length ? { split: { ...ui.split, pane: -1 } } : {}) } }
+        syncUrl(true)
+      }
+      // Saved split views must not be repointed by a task URL.
+      linked = true
+      return
+    }
+    if (r.place) { stayOnPlace(); return; }
+    // A connecting machine may not have its task yet. Wait until the data is
+    // complete before refusing the saved URL, never render it under another owner.
+    if (snap.machines.some(m => m.connecting) || !chatInventoryComplete(snap)) return
+    const split = ui.split.panes.length && ui.split.pane < 0 ? splitTo({ ...ui.split, pane: 0 }) : {}
+    state = { ...state, ui: { ...ui, ...split, task: null, taskError: r.error } }
+    linked = true
+    syncUrl(true)
+  }
   stayOnPlace()
   linkToPane()
 }
@@ -1006,6 +1087,8 @@ function stayOnShown() {
 function stayOnPlace() {
   const { snap, ui } = state
   if (!snap) return
+  const ref=parseFeatureRoute(ui.term);
+  if(ref){const id=`${ref.machine}/${ref.space}`;if(ui.place!==id){state={...state,ui:{...ui,place:id}};syncUrl(true)}return;}
   const id = placeIdOf(snap, ui.place)
   if (id !== ui.place && (snap.places.some((p) => p.id === id) || awaited(snap, id))) {
     state = { ...state, ui: { ...ui, place: id } }
@@ -1016,6 +1099,7 @@ function stayOnPlace() {
     if (new URLSearchParams(location.search).get('place') !== slugOf(snap, ui.place)) syncUrl(true)
     return
   }
+  if (!readsComplete(snap.spaceReads)) return
   state = { ...state, ui: { ...ui, place: home(snap), task: null } }
   syncUrl(true)
 }
@@ -1046,6 +1130,8 @@ function awaited(snap: Snapshot, id: string): Place | undefined {
 }
 
 export function placeOf(snap: Snapshot, id: string): Place {
+  const route=parseFeatureRoute(state.ui.term);
+  if(route&&id===`${route.machine}/${route.space}`&&!snap.places.some(p=>p.id===id))return {id,machine:route.machine,name:'Saved Feature space',level:2,status:'off',mode:'regular',chat:`p:${route.machine}:${route.space}`};
   const shown = shownPlaces(snap)
   return shown.find((p) => p.id === id) ?? awaited(snap, id) ?? shown.find((p) => p.id === placeIdOf(snap, id)) ?? shown.find((p) => p.id === home(snap)) ?? shown[0] ?? noSpace(snap)
 }
@@ -1088,7 +1174,7 @@ export function archivedIn(snap: Snapshot, list: Pick<ListView, 'chips'>) {
 /** archive a task (its agent stops first) or bring it back; only Done tasks' own archiving, and plugins, still put one away */
 export function archiveTask(t: Task, on: boolean) {
   const key = t.agent?.chat ?? `${t.id}/Agent`
-  return act({ type: 'archive', chat: key, on })
+  return act({ type: 'archive', chat: key, on, readRevision:t.readRevision } as Action)
 }
 
 /** pin a task to the top of its lists, or unpin it */
@@ -1099,7 +1185,8 @@ export function pinTask(t: Task, on: boolean) {
 /** SHEP-38: start a task by itself later ({ at: "fri 8:15" } or { in: "6h" }), take that back ({ off: true }) or start a
  *  scheduled one now ({ now: true }); error: herdr-task's words for a time it doesn't know */
 export function scheduleTask(t: Task, when: { at?: string; in?: string; off?: boolean; now?: boolean }): Promise<{ ok?: boolean; error?: string; why?: string }> {
-  return act({ type: 'schedule', chat: t.agent?.chat ?? `${t.id}/Agent`, ...when })
+  if (!currentTask(t)) return Promise.reject(new Error('Task data changed or is stale. Refresh before trying again.'))
+  return act({ type: 'schedule', chat: t.agent?.chat ?? `${t.id}/Agent`, readRevision:t.readRevision, ...when } as Action)
 }
 
 /** pause a working task: its agent is interrupted and the task is To do until written to */
@@ -1114,12 +1201,12 @@ export function stopTask(t: Task) {
 
 /** mark a task done with nothing merged: refused (held: what it holds) while it holds unmerged work, unless force */
 export function closeTask(t: Task, force = false): Promise<{ ok?: boolean; error?: string; held?: string[]; waiting?: boolean }> {
-  return act({ type: 'close', chat: t.agent?.chat ?? `${t.id}/Agent`, force })
+  return act({ type: 'close', chat: t.agent?.chat ?? `${t.id}/Agent`, force,readRevision:t.readRevision } as Action)
 }
 
 /** delete a task for good: refused (held: what it holds) while it holds work, unless force */
 export function deleteTask(t: Task, force = false): Promise<{ ok?: boolean; error?: string; held?: string[]; stopped?: boolean; waiting?: boolean }> {
-  return act({ type: 'delete', chat: t.agent?.chat ?? `${t.id}/Agent`, force })
+  return act({ type: 'delete', chat: t.agent?.chat ?? `${t.id}/Agent`, force,readRevision:t.readRevision } as Action)
 }
 
 /** Shepherdr forgets a space (its folder stays on disk): refused (error) while one of its tasks is working, and for a
@@ -1132,7 +1219,8 @@ export function removeSpace(placeId: string): Promise<{ ok?: boolean; error?: st
 export function openNeeds() {
   const { ui, snap } = state
   if (!snap) return
-  // 3.0: the Tasks panel, its Needs you
+  // The Tasks panel, its Needs you (even if another status was selected).
+  setTaskStatusFilter("needs")
   setUI(ui.device === 'phone' ? { task: null, tab: 'tasks', pick: null, plus: null, menu: false } : { task: ui.task && !taskInMiddle(ui, snap) ? null : ui.task, side: 'tasks' })
 }
 
@@ -1191,6 +1279,14 @@ export function setGroup(by: GroupBy) {
   setUI((ui) => ({ groups: by, lists: { ...ui.lists, chips: state.snap ? ownChips(ui, state.snap) : [], at: ui.place }, cur: 0 }))
 }
 
+/** The status chips toggle independently; explicit navigation replaces the selection. */
+export function pickTaskStatus(key: string) {
+  setUI((ui) => ({ taskStatuses: toggleFilter(ui.taskStatuses, key), cur: 0 }))
+}
+export function setTaskStatusFilter(value: unknown) {
+  setUI({ taskStatuses: normalizeFilters(value), cur: 0 })
+}
+
 /** whether every word typed is in one of these, any case: ⌘K's search and the lists' filters */
 export function matches(q: string, ...fields: (string | number | undefined)[]) {
   const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean)
@@ -1220,6 +1316,7 @@ export function filteredGroups(snap: Snapshot, list: ListView, q: string, ui: Pi
 export function orderedTasks(snap: Snapshot, list: ListView) {
   if (state.ui.archived === list.key) return archivedIn(snap, list)
   const q = filterOf(state.ui, list.search, 'tasks')
+  if (snap.look?.filters !== false && state.ui.taskStatuses.length) return selectedTaskRows(tasksIn(snap, list), state.ui.taskStatuses).filter((t) => !q || taskMatches(t, q))
   if (q) return filteredGroups(snap, list, q).flatMap((g) => g.tasks)
   return shownGroups(snap, list).flatMap((g) => g.tasks)
 }
@@ -1233,17 +1330,18 @@ export function placeKind(snap: Snapshot, p: Place) {
 
 /** the open task's agent, whose chat is on screen */
 export function agentChat(ui: UI, snap: Snapshot) {
-  return taskOf(snap, ui.task)?.agent ?? null
+  return ui.task && taskRoute(snap, ui.task).place ? taskOf(snap, ui.task)?.agent ?? null : null
 }
 
 /** whether a chat is still there: a space's coordinator's, or a task's agent's (an archived task's too) */
 export function chatIn(snap: Snapshot) {
   const keys = new Set([...snap.places.flatMap((p) => [p.chat, ...(p.tabs ?? []).map((t) => t.term)]), ...snap.tasks.flatMap((t) => (t.agent ? [t.agent.chat] : []))])
-  return (key: string) => keys.has(key)
+  return (key: string) => keys.has(key) || !!parseFeatureRoute(key)
 }
 
 /** "GTM-15 agent", "gtm" */
 export function chatName(snap: Snapshot, key: string) {
+  if(featureChat(key))return snap.places.flatMap(p=>p.tabs??[]).find(t=>t.term===key)?.name??'Saved Feature';
   if (key.includes('/')) {
     const id = taskChatId(key)!, role = key.slice(key.lastIndexOf('/') + 1)
     return `${id} ${role.toLowerCase()}`
@@ -1254,7 +1352,7 @@ export function chatName(snap: Snapshot, key: string) {
 
 export function visibleChats(ui: UI, snap: Snapshot): string[] {
   // a space's other agent tab shown as its chat (3.0's Chat | Terminal) takes the place of its Assistant's chat
-  const tabChat = ui.term?.startsWith('t:') && ui.tabView?.[ui.term] === 'chat' ? ui.term : null
+  const tabChat = agentTabChat(ui.term) && ui.tabView?.[ui.term] === 'chat' ? ui.term : null
   const place = tabChat ?? placeOf(snap, ui.place).chat
   const ag = agentChat(ui, snap)?.chat
   const subs = ui.subs ?? []
@@ -1263,7 +1361,7 @@ export function visibleChats(ui: UI, snap: Snapshot): string[] {
   // split, each pane's chat
   const panes = panesHere(ui)
   // (focus on the open task hides them)
-  if (panes.length) return [...new Set([...(focusHere(ui, snap) ? [] : panes.map((p) => paneChat(snap, p))), ag, ...subs])].filter(Boolean) as string[]
+  if (panes.length) return [...new Set([...(focusHere(ui, snap) ? [] : panes.map((p) => p.kind==='place'&&p.id===ui.place&&tabChat?tabChat:paneChat(snap, p))), ag, ...subs])].filter(Boolean) as string[]
   // a task in the middle covers its place's chat
   return [...new Set([taskInMiddle(ui, snap) ? null : place, ag, ...subs])].filter(Boolean) as string[]
 }
@@ -1374,7 +1472,7 @@ export function setChips(chips: string[]) {
  *  beside it; in focus the task has the window as always */
 export function taskInMiddle(ui: UI, snap: Snapshot | null) {
   // split, an open task shows on the right
-  return ui.device !== 'phone' && !panesHere(ui).length && !!snap && listsPinned(ui, snap) && !!taskOf(snap, ui.task) && !focusHere(ui, snap)
+  return ui.device !== 'phone' && !panesHere(ui).length && !!snap && listsPinned(ui, snap) && !!ui.task && !!taskRoute(snap, ui.task).place && !focusHere(ui, snap)
 }
 
 /* ---------- an open task's side panel ---------- */
@@ -1468,35 +1566,36 @@ export function goPlace(id: string) {
 }
 
 /** a task opens straight into its agent's chat */
-export function openTask(id: string) {
+export function openTask(id: string): boolean {
   const snap = state.snap
-  const t = snap && taskOf(snap, id)
-  // split, one open in a pane already gets the focus there
+  if (!snap) return false
+  const route = taskRoute(snap, id)
+  if (!route.place) { setUI({ taskError: route.error }); return false }
+  // A duplicate opens the existing pane rather than creating a new view.
   const at = panesHere(state.ui).findIndex(samePane({ kind: 'task', id }))
-  if (at >= 0) return focusPane(at)
-  // the tab it was opened from stays: Back goes to it, as on iOS
-  // one from the lists beside it stays over this place's chat; another goes to its own place. Split, the panes stay
-  // as they are (the place is the focused pane's) and the task takes the keys
+  if (at >= 0) {
+    focusPane(at)
+    setUI({ place: route.place, taskError: null, split: state.ui.split })
+    return true
+  }
   setUI((ui) => ({
     ...(panesHere(ui).length ? { split: { ...ui.split, pane: -1 } } : {}),
-    task: id,
-    pick: null,
-    cur: 0,
-    drawer: false,
-    place: t && !panesHere(ui).length && t.place !== ui.place && !inList(snap!, listChips(ui, snap!), t.place) ? t.place : ui.place,
+    task: id, taskError: null, pick: null, cur: 0, drawer: false,
+    place: route.place, sideShut: false, side: 'tasks',
   }))
+  return true
 }
 
 /** the space a chat is in: its Assistant's own, or its task's (a voice call's mark goes on it, SHEP-51) */
 export function chatPlace(snap: Snapshot, key: string): string | null {
-  const own = snap.places.find((p) => p.chat === key)
+  const own = snap.places.find((p) => p.chat === key || p.tabs?.some(t=>t.term===key))
   if (own) return own.id
   if (key.includes('/')) return taskOf(snap, taskChatId(key)!)?.place ?? null
   return snap.places.some((p) => p.id === key) ? key : null
 }
 
 export function goChat(key: string) {
-  if (key.includes('/')) openTask(taskChatId(key)!)
+  if (key.endsWith('/worker')) openTask(taskChatId(key)!)
   // a space's chat key (p:<id>) goes to its space (SHEP-51: it went to the home space)
   else setUI({ place: state.snap?.places.find((p) => p.chat === key)?.id ?? key, task: null, tab: 'chat', drawer: false })
 }
@@ -1540,14 +1639,14 @@ export const splitClick = (e: { metaKey: boolean; ctrlKey: boolean }) => state.u
 /** the place a pane belongs to: the sidebar marks it and the lists on the right show it while it has the focus */
 export function placeOfPane(snap: Snapshot, p: Pane): string | null {
   if (p.kind === 'place' || p.kind === 'tasks') return p.id
-  if (p.kind === 'task') return taskOf(snap, p.id)?.place ?? null
+  if (p.kind === 'task') return taskRoute(snap, p.id).place ?? null
   return findArtifact(snap.artifacts, p.id)?.place ?? null
 }
 
 /** the chat a pane shows, if any */
 export function paneChat(snap: Snapshot, p: Pane): string | null {
   if (p.kind === 'place') return placeOf(snap, p.id).chat
-  if (p.kind === 'task') return taskOf(snap, p.id)?.agent?.chat ?? null
+  if (p.kind === 'task') return taskRoute(snap, p.id).place ? taskOf(snap, p.id)?.agent?.chat ?? null : null
   return null
 }
 
@@ -1560,7 +1659,7 @@ export function keysChat(ui: UI, snap: Snapshot): string {
 /** the patch that puts the panes at `v`, the place following the focused one */
 function splitTo(v: Panes): Partial<UI> {
   const p = v.panes[v.pane]
-  const place = p && state.snap ? placeOfPane(state.snap, p) : null
+  const place = state.snap ? (p ? placeOfPane(state.snap, p) : v.pane < 0 && state.ui.task ? taskRoute(state.snap, state.ui.task).place : null) : null
   return { split: v, ...(place && state.snap ? { place: placeOf(state.snap, place).id } : {}) }
 }
 
@@ -1581,6 +1680,13 @@ export function roomFor(ui: UI, snap: Snapshot, width = innerWidth) {
 
 /** open in split view (desktop): beside the focused pane, or beside the middle as it shows now */
 export function openSplit(p: Pane) {
+  if (p.kind === 'task' && state.snap) {
+    const route = taskRoute(state.snap, p.id)
+    if (!route.place) return setUI({ taskError: route.error })
+    const at = panesHere(state.ui).findIndex(samePane(p))
+    if (at >= 0) return focusPane(at)
+    if (roomFor(state.ui, state.snap) < 2) { openTask(p.id); return }
+  }
   if (p.kind === 'artifact') {
     const r = state.snap && artifactRoute(state.snap, p.id)
     if (!r?.place) return openArtifact(p.id)

@@ -21,12 +21,12 @@ function load(): Map<string, Done> {
   return done;
 }
 
-function save() {
+function save(strict = false) {
   try {
     const tmp = `${FILE()}.tmp`;
     writeFileSync(tmp, JSON.stringify(Object.fromEntries([...load()].filter(([, v]) => !(v.result as { waiting?: boolean })?.waiting))), { mode: 0o600 });
     renameSync(tmp, FILE());
-  } catch {}
+  } catch (e) { if (strict) throw e; }
 }
 
 /** sends on their way now, by the page's id */
@@ -61,6 +61,58 @@ export function once(cid: string, go: (again: boolean) => Promise<unknown>): Pro
   return p;
 }
 
+// A linked Feature send is scoped to its immutable route and page request.
+// Unlike ordinary Chat retry, an attempted conditional send with no receipt
+// is not evidence that input did not arrive. Persist a small claim (no text)
+// immediately before input, and never expire it into permission to replay.
+// This is a service-process fence, not a core compare-and-send operation.
+const uncertainFeature = () => new Error("This Feature message may already have arrived. Inspect its exact conversation before composing a new message.");
+const FEATURE_FILE = () => join(process.env.SHEPHERDR_DATA || DATA, "feature-sent.json");
+type FeatureReceipt = { at: number; result: unknown; uncertain?: true };
+const featureGoing = new Map<string, Promise<unknown>>();
+// Do not let the ordinary short-lived, best-effort send cache age out or
+// overwrite this ledger. Missing is new; unreadable/invalid is a refusal.
+function featureReceipts(): Record<string, FeatureReceipt> {
+  let data: unknown;
+  try { data=JSON.parse(readFileSync(FEATURE_FILE(),"utf8")); }
+  catch(e:any) { if(e?.code==="ENOENT")return {}; throw new Error("Cannot read the Feature delivery ledger."); }
+  if(!data || typeof data!=="object" || Array.isArray(data) || !Object.values(data).every(v=>
+    v && typeof v==="object" && Number.isFinite(v.at) && (v.uncertain===true ? v.result===null : v.result?.ok===true)))
+    throw new Error("Cannot verify the Feature delivery ledger.");
+  return data as Record<string,FeatureReceipt>;
+}
+function saveFeatureReceipt(cid:string, receipt:FeatureReceipt) {
+  const data=featureReceipts(), file=FEATURE_FILE(), tmp=file+".tmp";
+  data[cid]=receipt;
+  writeFileSync(tmp,JSON.stringify(data),{mode:0o600});
+  renameSync(tmp,file);
+}
+export function onceFeature(cid: string, go: (claim: () => void) => Promise<unknown>): Promise<unknown> {
+  const on=featureGoing.get(cid);
+  if(on)return on;
+  const receipts=featureReceipts(), was=Object.hasOwn(receipts,cid)?receipts[cid]:null;
+  if(was)return was.uncertain?Promise.reject(uncertainFeature()):Promise.resolve(was.result);
+  let claimed=false;
+  const claim=()=>{
+    if(claimed || Object.hasOwn(featureReceipts(),cid))throw uncertainFeature();
+    saveFeatureReceipt(cid,{at:Date.now(),result:null,uncertain:true});
+    claimed=true;
+  };
+  const p=Promise.resolve().then(async()=>{
+    try {
+      const result=await go(claim);
+      if(!claimed)throw new Error("No Feature delivery was dispatched.");
+      saveFeatureReceipt(cid,{at:Date.now(),result});
+      return result;
+    } catch(e) {
+      if(claimed)throw uncertainFeature();
+      throw e;
+    } finally { featureGoing.delete(cid); }
+  });
+  featureGoing.set(cid,p);
+  return p;
+}
+
 /** held messages that couldn't go once the agent was free, by agent address: the page shows them failed with Retry */
 const heldFailed = new Map<string, { cid: string; error: string; at: number }[]>();
 export function noteFailed(addr: string, cid: string, error: string, stayed = false) {
@@ -75,10 +127,30 @@ export function failedOf(addr: string | null | undefined): { cid: string; error:
   return (heldFailed.get(addr ?? "") ?? []).filter((f) => Date.now() - f.at < KEEP).map(({ cid, error }) => ({ cid, error }));
 }
 
+/** A genuinely unsent held message was taken back. Keep its id spent so a
+ * delayed HTTP retry (even after restart) cannot deliver the withdrawn text.
+ * Record this before removing it from the queue, or do not claim withdrawal. */
+export function noteWithdrawn(addr: string, cid: string) {
+  const d = load(), was = d.get(cid);
+  d.set(cid, { at: Date.now(), result: { ok: true, withdrawn: true, addr } });
+  try { save(true); }
+  catch (e) {
+    if (was) d.set(cid, was); else d.delete(cid);
+    throw e;
+  }
+}
+
+export function wasWithdrawn(addr: string, cid: string) {
+  const entry = load().get(cid);
+  const r = entry?.result as { withdrawn?: boolean; addr?: string } | undefined;
+  return !!entry && Date.now() - entry.at < KEEP && r?.withdrawn === true && r.addr === addr;
+}
+
 /** tests: a restart (what is on disk is read again) */
 export function forgetAll() {
   done = null;
   going.clear();
   stuck.clear();
   heldFailed.clear();
+  featureGoing.clear();
 }

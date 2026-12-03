@@ -1,8 +1,8 @@
 import { afterAll, expect, test, beforeAll } from "bun:test";
-import { mkdtempSync } from "node:fs";
+import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { failedOf, forgetAll, noteFailed, once } from "./send-once.ts";
+import { failedOf, forgetAll, noteFailed, noteWithdrawn, once, onceFeature, wasWithdrawn } from "./send-once.ts";
 
 const was = process.env.SHEPHERDR_DATA;
 beforeAll(() => { process.env.SHEPHERDR_DATA = mkdtempSync(join(tmpdir(), "send-once-")); forgetAll(); });
@@ -45,4 +45,66 @@ test("a held one that couldn't go is told to its page, and its Retry goes again"
   forgetAll();
   await once("c-3", hold);
   expect(went).toBe(3);
+});
+
+test("a confirmed withdrawal spends the send id, including after a service restart", async () => {
+  let deliveries = 0;
+  const hold = async () => { deliveries++; return { ok: true, waiting: true, waitsFor: "turn" }; };
+  await once("c-4", hold);
+  noteWithdrawn("t9", "c-4");
+  expect(wasWithdrawn("t9", "c-4")).toBe(true);
+  expect(wasWithdrawn("t8", "c-4")).toBe(false);
+  expect(await once("c-4", hold)).toEqual({ ok: true, withdrawn: true, addr: "t9" });
+  forgetAll();
+  expect(wasWithdrawn("t9", "c-4")).toBe(true);
+  expect(await once("c-4", hold)).toEqual({ ok: true, withdrawn: true, addr: "t9" });
+  expect(deliveries).toBe(1);
+});
+
+test("a withdrawal that cannot be saved does not claim success", async () => {
+  const before = process.env.SHEPHERDR_DATA;
+  await once("c-5", async () => ({ ok: true, waiting: true, waitsFor: "turn" }));
+  try {
+    process.env.SHEPHERDR_DATA = join(before!, "missing-directory");
+    expect(() => noteWithdrawn("t9", "c-5")).toThrow();
+    expect(wasWithdrawn("t9", "c-5")).toBe(false);
+  } finally { process.env.SHEPHERDR_DATA = before; }
+  expect(await once("c-5", async () => null)).toEqual({ ok: true, waiting: true, waitsFor: "turn" });
+});
+
+test("Feature send claims before dispatch, retains unknown receipts across restart and permits a known preflight refusal", async () => {
+  let sent=0;
+  const refuse=async()=>{throw Error("Preflight refused");};
+  await expect(onceFeature("f:alpha:core:space:id:cid",refuse)).rejects.toThrow("Preflight refused");
+  const uncertain=async(claim:()=>void)=>{claim();sent++;throw Error("Lost receipt");};
+  await expect(onceFeature("f:alpha:core:space:id:cid",uncertain)).rejects.toThrow("may already have arrived");
+  forgetAll();
+  await expect(onceFeature("f:alpha:core:space:id:cid",uncertain)).rejects.toThrow("may already have arrived");
+  expect(sent).toBe(1);
+  // A sibling route with a twin client ID is independent.
+  const sure=async(claim:()=>void)=>{claim();sent++;return {ok:true,at:1};};
+  expect(await onceFeature("f:beta:core2:space:id:cid",sure)).toEqual({ok:true,at:1});
+  forgetAll();
+  expect(await onceFeature("f:beta:core2:space:id:cid",sure)).toEqual({ok:true,at:1});
+  expect(sent).toBe(2);
+});
+test("Feature send without a durable claim does not dispatch", async()=>{
+  const before=process.env.SHEPHERDR_DATA;
+  let sent=0;
+  try{
+    process.env.SHEPHERDR_DATA=join(before!,"missing-directory");
+    await expect(onceFeature("f:alpha:core:space:id:no-store",async claim=>{claim();sent++;})).rejects.toThrow();
+    expect(sent).toBe(0);
+  }finally{process.env.SHEPHERDR_DATA=before;}
+});
+
+test("Feature delivery refuses corrupt receipt storage rather than replaying", async()=>{
+  const before=process.env.SHEPHERDR_DATA, dir=mkdtempSync(join(tmpdir(),"corrupt-feature-send-"));
+  let sent=0;
+  try{
+    process.env.SHEPHERDR_DATA=dir;
+    writeFileSync(join(dir,"feature-sent.json"),"{invalid");
+    await expect(async()=>onceFeature("f:alpha:core:space:id:corrupt",async claim=>{claim();sent++;})).toThrow("Cannot read");
+    expect(sent).toBe(0);
+  }finally{process.env.SHEPHERDR_DATA=before;}
 });

@@ -33,8 +33,10 @@ export const SOURCES: Record<string, { about: string; arg?: "task" | "task-or-sp
 
 /** The web app's reads that are not data to see, each with why (the guard test needs every one in SOURCES or here). */
 export const NOT_DATA: Record<string, string> = {
+  "api:refresh": "read-only request to sample the current pane source; its data and status arrive through the existing snapshot and Chat stream",
   "api:ws": "the live snapshot and chats: look data reads the snapshot, look chat the chats",
   "api:action": "the actions themselves (act; their read ones are SOURCES)",
+  "api:reboot-control": "explicit scoped preparation, confirmation and stop receipts; the person uses the dedicated Spaces dialog, never a voice-owned action or read",
   "api:dictate": "dictation turns speech into text, nothing shown",
   "api:upload": "uploads a file to send",
   "api:spaces": "makes a new space (a change, the space's Assistant or screen does it)",
@@ -46,14 +48,22 @@ export const NOT_DATA: Record<string, string> = {
   "api:commands": "the / picker's command list above the message box",
   "api:reach": "the # picker's spaces above the message box (the same spaces as the snapshot's places)",
   "api:machines": "Find machines (Settings › Machines): reading it lists hosts nobody linked, pressing it logs in to them; only the person starts it (#967)",
+  "action:permission-state": "request-bound reconciliation for an in-flight card; its ordinary approval status is already in the chat snapshot",
   "action:earlier": "a chat's older messages: look chat reads further back itself",
+  "action:chat-refresh": "rechecks the open chat log; look chat already reads the conversation",
+  "action:feature-list": "the linked Feature catalog is projected in the web snapshot; no voice-owned launch or recovery",
+  "action:feature-create": "explicit scoped web create intent, not a voice action",
+  "action:feature-rename": "explicit scoped web record edit, not a voice action",
+  "action:feature-status": "explicit scoped web record edit, not a voice action",
+  "action:feature-reopen": "explicit scoped web session recovery, not a voice action",
+  "action:feature-start": "explicit continuation of the original web intent, not a voice action",
 };
 
 /** The web app's actions that change something (act, send or screen do them), not data to read. */
 export const WRITES = ["plugin", "limits-check", "send", "react", "secret", "secret-saved", "answer", "permission-info", "page-send", "page-note", "artifact-send",
   "artifact-note", "artifact-say", "artifact-delete", "browser-notes", "mode", "autopilot-run", "setting", "accept", "later", "close", "delete", "archive",
   "reopen", "task-resume", "schedule", "stop", "stop-job", "steer", "pin", "rename", "order", "move", "section", "space-remove", "space-commit",
-  "assistant-close", "tab-new", "tab-close", "tab-rename", "tab-switch", "tab-move", "restart", "model-pin", "rewind", "fork", "handback", "held-drop",
+  "assistant-close", "tab-new", "tab-close", "tab-rename", "tab-switch", "tab-move", "restart", "model-pin", "rewind", "discard-latest", "fork", "handback", "held-drop",
   "held-now", "read", "keys", "text", "dictation", "call", "machine-add", "machine-mac-open", "secrets-move", "serve-from", "pause", "usage",
   "automation", "effort", "model"];
 

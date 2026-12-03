@@ -25,6 +25,7 @@ import { machineName, NAME_MAX, nameProblem, slugify, type Machine, type Place, 
 import { AddSpace, asTyped, openAddSpace } from './add.tsx'
 import { dragging, press } from './drag.ts'
 import { openNewSection, openRename, SectionDialogs } from './section.tsx'
+import { RebootButton, RebootOverlay } from './reboot.tsx'
 import * as MN from '@core/menus.js'
 import * as CF from '@core/confirm.js'
 import * as SPc from '@core/spaces.js'
@@ -723,6 +724,7 @@ function MachineHeading({ m, shut, order, className }: { m: Machine; shut: boole
       onContextMenu={(e) => (dragging() ? e.preventDefault() : menu.press.onContextMenu(e))}
     >
       {off ? <Meta>{m.connecting ? 'Connecting…' : 'Offline'}</Meta> : null}
+      <RebootButton machines={[m]} />
       {off ? null : <AddButton machine={m.machine} name={m.name} />}
       {off ? null : <MachineMeter m={m} />}
       {off ? null : <HealthDot m={m} />}
@@ -786,14 +788,14 @@ function EmptySection({ inner, machine }: { inner: boolean; machine?: string }) 
 
 /** the "Spaces" heading over the list, as the window's: its word, and its + (New space or section, on the shown space's
  *  machine) */
-function SpacesHeading() {
+function SpacesHeading({ machines }: { machines: Machine[] }) {
   const snap = useSnap()
   const place = useUI((u) => u.place)
   const m = snap?.machines?.find((x) => x.machine === snap.places.find((p) => p.id === place)?.machine) ?? snap?.machines?.[0]
   return (
     <div className="flex h-8 items-center justify-between pr-3.5 pl-4 text-[0.75rem] font-medium text-fg3 phone:h-10 phone:pr-5 phone:pl-5 phone:text-[0.8125rem]">
       <h2>Spaces</h2>
-      {m ? <span className="flex"><AddButton machine={m.machine} name={m.name} label="New space or section" /></span> : null}
+      <span className="flex items-center gap-1"><RebootButton machines={machines} top />{m ? <AddButton machine={m.machine} name={m.name} label="New space or section" /> : null}</span>
     </div>
   )
 }
@@ -910,7 +912,7 @@ function Places() {
   }, [snap])
   return (
     <>
-      <SpacesHeading />
+      <SpacesHeading machines={tree.map(x => x.m)} />
       {top.length ? (
         <List>
           {top.map((g, i) => (
@@ -954,7 +956,7 @@ export default definePlugin({
   name: 'places',
   setup(reg) {
     reg.views.places = Places
-    reg.overlays.push(AddSpace, ConfirmRemove, MarkRead, SectionDialogs)
+    reg.overlays.push(AddSpace, ConfirmRemove, MarkRead, SectionDialogs, RebootOverlay)
     reg.keys.push({ order: 1, handle: ({ e, ui, snap }) => stepPlace(e, ui, snap) })
   },
 })

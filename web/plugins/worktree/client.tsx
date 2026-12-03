@@ -5,13 +5,19 @@
 // checks, a link). Their words are the window's own (core/worktree.js VIEW_WORDS). The server reads only that task's
 // or space's folder (service/worktree.ts).
 import clsx from 'clsx'
-import { useEffect, useMemo, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react'
+import { ReadLane, pendingRead, readJson, type ReadState } from '@client/read-lane.ts'
+import { Refresh } from '@client/Refresh.tsx'
+import { validWorktree } from '@shared/worktree-read.ts'
 import { useCopy } from '@client/copy.ts'
-import { definePlugin, setUI, useStore } from '@client/kernel.ts'
+import { definePlugin, setUI, useStore, getState } from '@client/kernel.ts'
 import { escapeHtml, highlighter, HIGHLIGHT_MAX, highlightLine, highlightLines, languageOf, loadHighlighter } from '@client/highlight.ts'
-import { BackIcon, CheckCircleIcon, ClockIcon, CopyIcon, DiffIcon, FileIcon, FolderIcon, ic, IconButton, MinusCircleIcon, NextIcon, OpenIcon, PrIcon, Small, XCircleIcon } from '@client/ui.tsx'
+import { BackIcon, DownIcon, SearchIcon, XIcon, roundBtn, CheckCircleIcon, ClockIcon, CopyIcon, DiffIcon, FileIcon, FolderIcon, ic, IconButton, MinusCircleIcon, NextIcon, OpenIcon, PrIcon, Small, XCircleIcon } from '@client/ui.tsx'
 import type { Diff, DiffFile, FileText, Patch, PrCheck, PullRequest, Task } from '@shared/types.ts'
 import * as W from '@core/worktree.js'
+import { documentKind } from '@core/documents.js'
+import { FIND, findRanges } from '@core/document-find.js'
+import { markLine, type TextHit } from '@client/document-find.ts'
 
 const WORDS = W.VIEW_WORDS as Record<string, string>
 const CHANGE = W.CHANGE_WORDS as Record<string, string>
@@ -25,53 +31,65 @@ const filesCount = W.filesCount as (n: number) => string
 /* ---------- asking the server ---------- */
 
 type Ask = { what: 'diff' | 'pr' | 'marks' } | { what: 'file' | 'patch'; path: string } | { what: 'dir'; path: string }
-type Got<T> = { data?: T; error?: string; loading: boolean }
+export type Got<T> = ReadState<T> & { refresh: () => void; current: () => boolean }
+type Entry = { refs: number; lane: ReadLane<any> }
+const entries = new Map<string, Entry>()
+const keyOf = (task: Task, a: Ask) => JSON.stringify([task.id, task.worktreeScope ?? null, a.what, 'path' in a ? a.path : ''])
+const idle = () => {}
 
-/** what each ask last got, kept while the screen is open: a tab shown again draws at once, then reads again */
-const got = new Map<string, Got<unknown>>()
-const listeners = new Set<() => void>()
-const changed = () => listeners.forEach((l) => l())
-
-const keyOf = (task: string, a: Ask) => `${task}|${a.what}|${'path' in a ? a.path : ''}`
-
-async function ask(task: string, a: Ask) {
-  const k = keyOf(task, a)
-  got.set(k, { ...(got.get(k) ?? {}), loading: true })
-  changed()
-  try {
-    // "space:<id>": the tab bar's Files and Changes (Herdr's panels), the space's folder (SpaceSource)
-    const q = new URLSearchParams({ ...(task.startsWith('space:') ? { space: task.slice(6) } : { task }), what: a.what, ...('path' in a && a.path ? { path: a.path } : {}) })
-    const r = await fetch(`api/worktree?${q}`)
-    const b = (await r.json().catch(() => ({}))) as { error?: string }
-    // the server says why it has nothing as { error } too: the view says those words, as the window's does
-    got.set(k, r.ok && !b.error ? { data: b, loading: false } : { error: b.error ?? `It said ${r.status}.`, loading: false })
-  } catch {
-    got.set(k, { ...(got.get(k) ?? {}), error: "Can't reach Shepherdr right now.", loading: false })
+function entryOf(task: Task, a: Ask) {
+  const key = keyOf(task, a)
+  let entry = entries.get(key)
+  if (!entry) {
+    const q = new URLSearchParams({ ...(task.id.startsWith('space:') ? { space: task.id.slice(6) } : { task: task.id }),
+      what: a.what, ...('path' in a && a.path ? { path: a.path } : {}),
+      ...(task.worktreeScope ? { scope: task.worktreeScope } : {}) })
+    entry = { refs: 0, lane: new ReadLane(key, () => readJson(`api/worktree?${q}`, x => validWorktree(a.what, x, 'path' in a ? a.path : undefined))) }
+    entries.set(key, entry)
   }
-  changed()
+  return entry
 }
 
-/** an ask's answer, asked when shown and again every `every` ms while it shows (the window reads again every 10 s
- *  and when the folder changes) */
-function useAsk<T>(task: string, a: Ask | null, every = 0): Got<T> {
-  const k = a ? keyOf(task, a) : ''
-  const v = useSyncExternalStore(
-    (l) => {
-      listeners.add(l)
-      return () => listeners.delete(l)
-    },
-    () => (k ? got.get(k) : undefined),
-  ) as Got<T> | undefined
+/** One active read per exact source, including multiple views of it. A
+ * retired selection cannot publish a late result to a later A → B → A. */
+function useAsk<T>(task: Task, a: Ask | null, every = 0, revision?: unknown): Got<T> {
+  const key = a ? keyOf(task, a) : ''
+  const [entry, setEntry] = useState<Entry>()
+  const active = entry?.lane.key === key ? entry : undefined
   useEffect(() => {
     if (!a) return
-    ask(task, a)
-    if (!every) return
-    const t = setInterval(() => document.visibilityState === 'visible' && ask(task, a), every)
-    return () => clearInterval(t)
-    // the key says all an ask is
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [k, every])
-  return v ?? { loading: !!a }
+    const e = entryOf(task, a)
+    e.refs++
+    setEntry(e)
+    if (e.refs === 1) void e.lane.request()
+    const t = every ? setInterval(() => document.visibilityState === 'visible' && e.lane.request(), every) : undefined
+    return () => {
+      clearInterval(t)
+      if (!--e.refs) { e.lane.dispose(); entries.delete(key) }
+    }
+    // Exact immutable source and selected path determine this read.
+  }, [key, every])
+  const previous = useRef(revision)
+  useEffect(() => {
+    if (previous.current !== revision && active) void active.lane.request()
+    previous.current = revision
+  }, [revision, active])
+  const v = useSyncExternalStore(active?.lane.subscribe ?? (() => idle), active?.lane.snapshot ?? (() => pendingRead)) as ReadState<T>
+  const authority = active?.lane.lane.authority()
+  return { ...v, refresh: () => void active?.lane.request(true), current: () => !!active?.lane.lane.permits(authority) && currentSource(task) }
+}
+
+function currentSource(task: Task) {
+  const snap = getState().snap
+  const now = task.id.startsWith('space:') ? snap?.places.find(p => p.id === task.id.slice(6)) : snap?.tasks.find(t => t.id === task.id)
+  return !!now && getState().snapshotFresh && now.worktreeScope === task.worktreeScope
+}
+
+function refreshTree(task: Task, mode: "files"|"changes" = "files") {
+  for (const [key, entry] of entries) {
+    const [id, scope, what] = JSON.parse(key)
+    if (id === task.id && scope === (task.worktreeScope ?? null) && (mode === 'files' ? what === 'dir' || what === 'marks' : what === 'diff' || what === 'patch')) void entry.lane.request(true)
+  }
 }
 
 /** what a tab has picked, by task (kept while the screen is open, so another tab and back keeps it) */
@@ -105,19 +123,39 @@ function useHighlighter() {
   return h
 }
 
-/** A file's text with its line numbers, highlighted once highlight.js is in */
-function Code({ text, path }: { text: string; path: string }) {
+/** A file's text with its line numbers, highlighted once highlight.js is in.
+ * Search ranges use original offsets, not syntax HTML or a synthetic limit note. */
+function Code({ text, path, hits, current }: { text: string; path: string; hits: TextHit[]; current: number }) {
   const h = useHighlighter()
+  const scroll = useRef<HTMLDivElement>(null)
   const lines = useMemo(() => {
     const lang = h && text.length <= HIGHLIGHT_MAX ? languageOf(path, h) : null
     const t = text.endsWith('\n') ? text.slice(0, -1) : text
-    return lang && h ? highlightLines(t, lang, h) : t.split('\n').map(escapeHtml)
+    const html = lang && h ? highlightLines(t, lang, h) : t.split('\n').map(escapeHtml)
+    let start = 0
+    return t.split('\n').map((value, i) => {
+      const line = { html: html[i], start, end: start + value.length }
+      start += value.length + 1
+      return line
+    })
   }, [h, text, path])
+  const marked = useMemo(() => {
+    let first = 0
+    return lines.map(line => {
+      while (first < hits.length && hits[first].end <= line.start) first++
+      let last = first
+      while (last < hits.length && hits[last].start < line.end) last++
+      return markLine(line.html, line.start, hits.slice(first, last), current)
+    })
+  }, [lines, hits, current])
+  useLayoutEffect(() => {
+    if (current >= 0) scroll.current?.querySelector('.document-match-current')?.scrollIntoView({ block: 'center', inline: 'center' })
+  }, [current, hits, marked])
   return (
-    <div className="code-view min-h-0 flex-1 overflow-auto">
+    <div ref={scroll} className="code-view min-h-0 flex-1 overflow-auto">
       <table className="min-w-full border-collapse">
         <tbody>
-          {lines.map((l, i) => (
+          {marked.map((l, i) => (
             <tr key={i}>
               <td className="sticky left-0 w-px bg-bg pr-3 pl-4 text-right align-top text-fg3 tabular-nums select-none">{i + 1}</td>
               <td className="pr-4 align-top whitespace-pre" dangerouslySetInnerHTML={{ __html: l || ' ' }} />
@@ -143,24 +181,27 @@ type Dir = { root: string; entries: { name: string; dir: boolean }[]; limited?: 
 export function FilesView({ task }: { task: Task }) {
   const [file, pick] = usePicked(task.id, 'files')
   const [open, setOpen] = useState(() => new Set<string>())
-  const top = useAsk<Dir>(task.id, { what: 'dir', path: '' }, 10_000)
-  const marks = useAsk<{ marks: Record<string, string> }>(task.id, { what: 'marks' }, 10_000).data?.marks ?? {}
+  const top = useAsk<Dir>(task, { what: 'dir', path: '' }, 10_000)
+  const markRead = useAsk<{ marks: Record<string, string> }>(task, { what: 'marks' }, 10_000)
+  const marks = markRead.data?.marks ?? {}
   const toggle = (p: string) => {
     const s = new Set(open)
     if (s.has(p)) for (const x of [...s]) (x === p || x.startsWith(`${p}/`)) && s.delete(x)
     else s.add(p)
     setOpen(s)
   }
-  if (file) return <FileView task={task} path={file} onBack={() => pick(undefined)} />
+  if (file) return <FileView key={`${task.id}:${file}`} task={task} path={file} onBack={() => pick(undefined)} />
   const entries = top.data?.entries ?? []
   return (
     <>
       <Bar>
         <span className="min-w-0 truncate text-fg3">{top.data?.root ?? ''}</span>
       </Bar>
+      <Refresh state={top} refresh={() => refreshTree(task)} label="Refresh files" />
+      {markRead.error && <Refresh state={markRead} refresh={markRead.refresh} label="Refresh file marks" />}
       <div role="tree" aria-label="Files" className="min-h-0 flex-1 touch-pan-y overflow-y-auto overscroll-contain p-1.5">
         <Entries task={task} prefix="" entries={entries} depth={0} open={open} toggle={toggle} pick={pick} marks={marks} />
-        {top.error || !entries.length ? <Note>{top.error ? (task.id.startsWith('space:') ? top.error : WORDS.folderGone) : top.loading || !top.data ? WORDS.loadingFiles : WORDS.noFiles}</Note> : null}
+        {!top.error && !entries.length ? <Note>{!top.data ? WORDS.loadingFiles : WORDS.noFiles}</Note> : null}
         {top.data?.limited ? <Note>{WORDS.limited}</Note> : null}
       </div>
     </>
@@ -195,31 +236,80 @@ function Entries({ task, prefix, entries, depth, open, toggle, pick, marks }: {
 
 /** an open folder's entries, read when it opens */
 function Folder({ task, path, depth, open, toggle, pick, marks }: { task: Task; path: string; depth: number; open: Set<string>; toggle: (p: string) => void; pick: (p: string) => void; marks: Record<string, string> }) {
-  const d = useAsk<Dir>(task.id, { what: 'dir', path }, 10_000)
-  if (d.error) return <Note>{WORDS.folderGone}</Note>
-  return <Entries task={task} prefix={path} entries={d.data?.entries ?? []} depth={depth} open={open} toggle={toggle} pick={pick} marks={marks} />
+  const d = useAsk<Dir>(task, { what: 'dir', path }, 10_000)
+  return <>{(d.error || d.manual) && <Refresh state={d} refresh={d.refresh} label={`Refresh folder ${path}`} />}<Entries task={task} prefix={path} entries={d.data?.entries ?? []} depth={depth} open={open} toggle={toggle} pick={pick} marks={marks} /></>
 }
 
 function FileView({ task, path, onBack }: { task: Task; path: string; onBack: () => void }) {
-  const f = useAsk<FileText>(task.id, { what: 'file', path })
+  const f = useAsk<FileText>(task, { what: 'file', path })
+  const frame = useRef<HTMLDivElement>(null), input = useRef<HTMLInputElement>(null)
+  const [finding, setFinding] = useState(false), [query, setQuery] = useState(''), [index, setIndex] = useState(0)
+  const text = f.data?.text ?? ''
+  const supported = ['text','markdown','csv'].includes(documentKind(path))
+  const usable = supported && !!f.data && !f.data.binary
+  const q = finding ? query.trim() : ''
+  const found = useMemo(() => findRanges(usable ? text : '', q.length <= FIND.queryChars ? q : ''), [text, q, usable])
+  const hits = useMemo(() => found.hits.map((hit, i) => ({...hit, index: i})), [found])
+  const current = hits.length ? Math.min(index, hits.length - 1) : -1
+  const partial = !!f.data?.tooBig || found.limited
+  const open = () => { setFinding(true); if (finding) input.current?.focus({preventScroll: true}) }
+  const close = () => { setFinding(false); setQuery(''); setIndex(0); frame.current?.focus({preventScroll: true}) }
+  const step = (by: number) => {
+    if (hits.length) setIndex((current + by + hits.length) % hits.length)
+    input.current?.focus({ preventScroll: true })
+  }
+  useLayoutEffect(() => { frame.current?.focus({preventScroll:true}) }, [])
+  useLayoutEffect(() => { if (finding) input.current?.focus({preventScroll:true}) }, [finding])
+  useLayoutEffect(() => { setIndex(0) }, [text])
   return (
-    <>
+    <div ref={frame} tabIndex={0} aria-label={`File preview: ${path}`} className="flex min-h-0 flex-1 flex-col outline-none"
+      onKeyDownCapture={e => {
+        if ((e.ctrlKey || e.metaKey) && !e.altKey && !e.shiftKey && e.key.toLowerCase() === 'f') {
+          e.preventDefault(); e.stopPropagation(); open()
+        } else if (finding && e.key === 'Escape') {
+          e.preventDefault(); e.stopPropagation(); close()
+        } else if (finding && e.key === 'Enter' && e.target === input.current) {
+          e.preventDefault(); e.stopPropagation(); step(e.shiftKey ? -1 : 1)
+        }
+      }}>
       <Bar>
         <IconButton label={WORDS.allFiles} onClick={onBack} className="-ml-1.5">
           <BackIcon className={ic} />
         </IconButton>
         <span className="min-w-0 flex-1 truncate text-fg">{path}</span>
+        <IconButton label="Find in document (Ctrl/Cmd+F)" pressed={finding} onClick={open}>
+          <SearchIcon className={ic} />
+        </IconButton>
       </Bar>
-      {f.error ? (
-        <Note>{f.error}</Note>
-      ) : !f.data ? (
-        <Note>{WORDS.loadingFile}</Note>
-      ) : f.data.binary ? (
-        <Note>{WORDS.binaryFile}</Note>
+      <Refresh state={f} refresh={f.refresh} label="Refresh file" />
+      {finding && <div className="shrink-0 border-b border-line px-2 py-1.5">
+        <div role="search" className="round-box flex items-center gap-1 bg-bg p-1 pl-2 shadow-box has-[input:focus]:shadow-box-focus">
+          <SearchIcon className={`${ic} text-fg3`} />
+          <input ref={input} type="search" aria-label="Find in document" placeholder="Find in document" value={query}
+            autoComplete="off" enterKeyHint="search" onChange={e => { setQuery(e.target.value); setIndex(0) }}
+            className="h-[34px] min-w-0 flex-1 bg-transparent px-1 outline-none placeholder:text-fg3 phone:h-11 [&::-webkit-search-cancel-button]:hidden" />
+          <span role="status" className="shrink-0 text-[0.75rem] text-fg2 tabular-nums">
+            {f.loading ? 'Reading…' : !usable ? 'Unavailable' : q.length > FIND.queryChars ? 'Query too long' : !q ? '' : hits.length ? `${current + 1} of ${hits.length}${partial ? '+' : ''}` : partial ? 'No matches here' : 'No matches'}
+          </span>
+          <IconButton label="Previous match (Shift+Enter)" className={roundBtn} disabled={hits.length < 2} onClick={() => step(-1)}><DownIcon className={`${ic} rotate-180`} /></IconButton>
+          <IconButton label="Next match (Enter)" className={roundBtn} disabled={hits.length < 2} onClick={() => step(1)}><DownIcon className={ic} /></IconButton>
+          <IconButton label="Close Find (Escape)" className={roundBtn} onClick={close}><XIcon className={ic} /></IconButton>
+        </div>
+        <div className="px-2 pt-1 text-xs text-fg3">
+          {f.loading ? 'Reading the latest file contents.' : !usable ? 'Search needs a readable text preview.' : f.data?.tooBig ? 'Only the first 400,000 file bytes are searchable in web Files.' : found.limited ? 'Search stopped at the match limit.' : q.length > FIND.queryChars ? `Find supports up to ${FIND.queryChars} characters.` : 'Web Files searches raw text, not rendered Office or PDF pages.'}
+        </div>
+      </div>}
+      {!f.data ? (
+        <Note>{f.error ? '' : WORDS.loadingFile}</Note>
+      ) : f.data.binary || !supported ? (
+        <Note>{f.data.binary ? WORDS.binaryFile : 'This document format is not rendered in web Files.'} Web Files supports text previews only.</Note>
       ) : (
-        <Code text={f.data.tooBig ? `${f.data.text ?? ''}\n${WORDS.truncated}` : (f.data.text ?? '')} path={path} />
+        <>
+          {f.data.tooBig && <Note>{WORDS.truncated}</Note>}
+          <Code text={text} path={path} hits={hits} current={current} />
+        </>
       )}
-    </>
+    </div>
   )
 }
 
@@ -235,8 +325,8 @@ const KIND: Record<DiffFile['status'], [string, string]> = {
 /** Changes, as the window's: the files it changed against where it left its base (a colored dot, its word on
  *  hover; the folder dim, the name; lines added and taken out), and under the list the picked file's diff (the first
  *  until you pick another) */
-export function DiffView({ task }: { task: Task }) {
-  const d = useAsk<Diff>(task.id, { what: 'diff' }, 10_000)
+export function DiffView({ task, footer }: { task: Task; footer?: (read:Got<Diff>)=>ReactNode }) {
+  const d = useAsk<Diff>(task, { what: 'diff' }, 10_000)
   const [picked, pick] = usePicked(task.id, 'diff')
   const files = d.data?.files ?? []
   const n = files.length
@@ -259,6 +349,7 @@ export function DiffView({ task }: { task: Task }) {
           </span>
         ) : null}
       </Bar>
+      <Refresh state={d} refresh={()=>refreshTree(task,"changes")} label="Refresh changes" />
       <div role="list" aria-label="Changed files" className="max-h-[200px] shrink-0 touch-pan-y overflow-y-auto overscroll-contain border-b border-line p-1.5 phone:max-h-[40%]">
         {files.map((x) => {
           const at = x.path.lastIndexOf('/')
@@ -281,7 +372,8 @@ export function DiffView({ task }: { task: Task }) {
         {!n ? <Note>{empty}</Note> : null}
       </div>
       {n >= 1000 ? <Note>{WORDS.firstThousand}</Note> : null}
-      {f ? <PatchView key={`${f.path}|${f.add}|${f.del}`} task={task} file={f} /> : n ? <Note>{task.id.startsWith('space:') ? 'Select a file to view its changes' : WORDS.pickChange}</Note> : <div className="flex-1" />}
+      {f ? <PatchView key={f.path} task={task} file={f} revision={JSON.stringify([f, label])} /> : n ? <Note>{task.id.startsWith('space:') ? 'Select a file to view its changes' : WORDS.pickChange}</Note> : <div className="flex-1" />}
+      {footer?.(d)}
     </>
   )
 }
@@ -314,8 +406,8 @@ export function patchLines(patch: string): Line[] {
   return out
 }
 
-function PatchView({ task, file }: { task: Task; file: DiffFile }) {
-  const p = useAsk<Patch>(task.id, { what: 'patch', path: file.path })
+function PatchView({ task, file, revision }: { task: Task; file: DiffFile; revision?: string }) {
+  const p = useAsk<Patch>(task, { what: 'patch', path: file.path }, 0, revision)
   const h = useHighlighter()
   const lines = useMemo(() => (p.data?.text ? patchLines(p.data.text) : []), [p.data?.text])
   const lang = h ? languageOf(file.path, h) : null
@@ -323,12 +415,12 @@ function PatchView({ task, file }: { task: Task; file: DiffFile }) {
     () => lines.map((l) => (l.kind === 'hunk' || l.kind === 'note' || !lang || !h || (p.data?.text.length ?? 0) > HIGHLIGHT_MAX ? escapeHtml(l.text) : highlightLine(l.text, lang, h))),
     [lines, lang, h, p.data?.text],
   )
-  if (p.error) return <Note error>{WORDS.cantDiff}</Note>
-  if (!p.data) return <div className="flex-1" />
-  if (p.data.binary) return <Note>{file.status === 'added' ? WORDS.binaryDiff : WORDS.binaryChanged}</Note>
-  if (!lines.length) return <Note>{WORDS.noTextDiff}</Note>
+  const refresh = <Refresh state={p} refresh={p.refresh} label="Refresh diff" />
+  if (!p.data) return <>{refresh}<div className="flex-1" /></>
+  if (p.data.binary) return <>{refresh}<Note>{file.status === 'added' ? WORDS.binaryDiff : WORDS.binaryChanged}</Note></>
+  if (!lines.length) return <>{refresh}<Note>{WORDS.noTextDiff}</Note></>
   return (
-    <div className="code-view min-h-0 flex-1 overflow-auto">
+    <>{refresh}<div className="code-view min-h-0 flex-1 overflow-auto">
       <table className="min-w-full border-collapse" aria-label={`Changes in ${file.path}`}>
         <tbody>
           {lines.map((l, i) =>
@@ -348,7 +440,7 @@ function PatchView({ task, file }: { task: Task; file: DiffFile }) {
           )}
         </tbody>
       </table>
-    </div>
+    </div></>
   )
 }
 
@@ -382,27 +474,30 @@ function BranchIcon({ className }: { className?: string }) {
 }
 
 /** a secondary button, as the window's: a thin outline, its icon then its words */
-const outline = 'press-dim relative inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[0.8125rem] whitespace-nowrap text-fg2 shadow-[inset_0_0_0_1px_var(--line2)] after:absolute after:-inset-x-0.5 after:-inset-y-2 hover:bg-hover coarse:h-9 phone:h-9 phone:text-[0.875rem]'
+const outline = 'aria-disabled:opacity-45 aria-disabled:cursor-not-allowed disabled:opacity-45 press-dim relative inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[0.8125rem] whitespace-nowrap text-fg2 shadow-[inset_0_0_0_1px_var(--line2)] after:absolute after:-inset-x-0.5 after:-inset-y-2 hover:bg-hover coarse:h-9 phone:h-9 phone:text-[0.875rem]'
 
 /** Pull request, as the window's: GitHub asked on showing, then every 30 s */
 function PrView({ task }: { task: Task }) {
-  const p = useAsk<{ pr?: PullRequest; why?: string }>(task.id, { what: 'pr' }, 30_000)
+  const p = useAsk<{ pr?: PullRequest; why?: string }>(task, { what: 'pr' }, 30_000)
+  const fresh=useStore(s=>s.snapshotFresh)
+  const linkDisabled=!fresh||!!p.error||p.manual
   const { copied: done, copy } = useCopy()
   const copied = done === 'pr'
   const pr = p.data?.pr
   if (!pr) {
     const text = p.error ? `GitHub didn't answer: ${p.error}` : p.data ? (p.data.why ?? WORDS.noPr) : WORDS.askingGitHub
     return (
-      <div className="grid flex-1 place-items-center px-6 text-center">
+      <><Refresh state={p} refresh={p.refresh} label="Refresh pull request" /><div className="grid flex-1 place-items-center px-6 text-center">
         <div className="flex max-w-[300px] flex-col items-center gap-2">
           <PrIcon className="size-[18px] text-fg3" />
           <Small className={clsx('text-pretty', p.error ? 'text-need-fg' : 'text-fg3')}>{text}</Small>
         </div>
-      </div>
+      </div></>
     )
   }
   return (
     <>
+      <Refresh state={p} refresh={p.refresh} label="Refresh pull request" />
       {/* the bar the other views have: its state and number, the size of the change */}
       <Bar>
         <span className={clsx('rounded-full px-2 text-[0.75rem]/5 font-medium phone:text-[0.8125rem]/6', PR_TONE[pr.state])}>{STATE[pr.state]}</span>
@@ -423,11 +518,11 @@ function PrView({ task }: { task: Task }) {
               </div>
             ) : null}
             <div className="flex flex-wrap gap-1.5 pt-1">
-              <a href={pr.url} target="_blank" rel="noreferrer" className={outline}>
+              <a role="link" href={linkDisabled ? undefined : pr.url} onClick={e => { if (!p.current()) e.preventDefault() }} aria-disabled={linkDisabled} target="_blank" rel="noreferrer" className={outline}>
                 <OpenIcon className={ic} />
                 {WORDS.openOnGitHub}
               </a>
-              <button type="button" onClick={(e) => void copy(pr.url, 'pr', e)} className={outline}>
+              <button type="button" disabled={linkDisabled} onClick={(e) => { if (p.current()) void copy(pr.url, 'pr', e) }} className={outline}>
                 <CopyIcon className={ic} />
                 {copied ? WORDS.copied : WORDS.copyLink}
               </button>
@@ -456,7 +551,7 @@ function PrView({ task }: { task: Task }) {
                   return (
                     <li key={`${c.name}${i}`}>
                       {c.url ? (
-                        <a href={c.url} target="_blank" rel="noreferrer" className="press flex min-h-[30px] items-center gap-2 rounded-row px-2 text-[0.8125rem] hover:bg-hover coarse:min-h-11 phone:min-h-11 phone:text-[0.9375rem]">
+                        <a role="link" href={linkDisabled ? undefined : c.url} onClick={e => { if (!p.current()) e.preventDefault() }} aria-disabled={linkDisabled} target="_blank" rel="noreferrer" className="press aria-disabled:opacity-45 flex min-h-[30px] items-center gap-2 rounded-row px-2 text-[0.8125rem] hover:bg-hover coarse:min-h-11 phone:min-h-11 phone:text-[0.9375rem]">
                           {body}
                         </a>
                       ) : (

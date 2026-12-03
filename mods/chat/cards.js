@@ -1,4 +1,5 @@
-import { rememberedControls, adviceControl } from "./approval-cards.js";
+import { permissionFeedback } from "./core/permission-presentation.js";
+import { rememberedControls, adviceControl, cancelAdviceControl } from "./approval-cards.js";
 // The card that answers what Claude asks through the PermissionRequest hook (asks.js): a
 // permission or a plan (Allow / Deny), or questions (AskUserQuestion: steps, options, "Other…",
 // "Chat about this", one Submit). The chat shows it in the conversation where it was asked, as
@@ -12,7 +13,7 @@ import { rememberedControls, adviceControl } from "./approval-cards.js";
 
 import { div } from "gpui-kit";
 import { InputState } from "gpui-base";
-import { permissionStatus, allow, deny, answer, answers, annotationsOf, chatAbout, dismiss, release } from "./core/asks.js";
+import { permissionStatus, INFORMATION_NOTE, allow, deny, answer, answers, annotationsOf, chatAbout, dismiss, release } from "./core/asks.js";
 
 // A card's first strip. opts: { who ("Claude", "HERD-12"), asks (false: what follows `who`
 // instead, e.g. "Kept"), dot (its color; default red), links ([ctl] at the right) }.
@@ -66,6 +67,12 @@ export class AskCards {
         out.push({key:'advice-note',kind:'text',tone:'muted',text:advice.note});
       }
     }
+    // Fixed-height rows, kept even before the click, so the manual actions
+    // don't move under the pointer when the helper is slow.
+    if (w.kind === "permission" && ask.req && !w.unread) {
+      const progress = this.host.presentation?.(ask);
+      for (const lane of status ? ['decision','advice'] : ['decision']) out.push({key:`permission-feedback-${lane}`,kind:'permission-feedback',lane,text:permissionFeedback(progress,lane)});
+    }
     if (w.detail) out.push({ key: "detail", kind: "detail", lines: w.detail.split("\n"), clip: long && !open ? SHORT : null });
     if (w.cut) out.push({ key: "cut", kind: "text", tone: "dim", text: "Some of it is too long for the chat; the terminal shows it all." });
     if (w.kind === "question") {
@@ -75,30 +82,35 @@ export class AskCards {
     } else {
       const ctls = [];
       // Always answerable here; only a request the chat couldn't read at all goes to the terminal.
-      if (!w.unread) ctls.push({ id: `ask-allow-${id}`, label: w.kind === "plan" ? "Approve" : "Allow once", look: "primary", fn: (cx) => this.host.reply(ask,allow(),cx) });
-      ctls.push({ id: `ask-deny-${id}`, label: w.kind === "plan" ? "Keep planning" : "Deny", look: "secondary",
+      if (!w.unread) ctls.push({ id: `ask-allow-${id}`, label: w.kind === "plan" ? "Approve" : "Allow once", permissionAction: "allow", look: "primary", fn: (cx) => this.host.reply(ask,allow(),cx) });
+      ctls.push({ id: `ask-deny-${id}`, label: w.kind === "plan" ? "Keep planning" : "Deny", permissionAction: "deny", look: "secondary",
         fn: (cx) => this.host.reply(ask,w.kind === "plan" ? deny("The person didn't approve this plan yet. Ask them what to change.") : deny(),cx) });
       if(status&&!w.unread)ctls.push(adviceControl(ask,this.host));
       out.push({ key: "actions", kind: "controls", align: "start", ctls });
+      if (status && !w.unread) out.push({key:'advice-wait',kind:'controls',ctls:[cancelAdviceControl(ask,this.host)]});
       if(w.kind==='permission'&&(ask.machine??this.host.machine?.()))out.push({key:'advice-remote',kind:'text',tone:'muted',text:'Advice and Assistant review require the original machine’s compatible permission card.'});
       const remembered=rememberedControls(ask,this.host);
       if(remembered.length){out.push({key:"rule-actions",kind:"controls",align:"start",ctls:remembered.slice(0,2)});out.push({key:"review-action",kind:"controls",align:"start",ctls:remembered.slice(2)});}
+      if(status&&!w.unread)out.push({key:'information-note',kind:'text',tone:'muted',text:INFORMATION_NOTE});
     }
     return out;
   }
 
   // "Answer in terminal": a quiet link, always at the header's right.
   terminalLink(ask) {
-    return linkCtl(`ask-terminal-${ask.id}`, "Answer in terminal", (cx) => { this.drop(ask); this.host.reply(ask, release(), cx); this.host.toTerminal(ask, cx); });
+    return {...linkCtl(`ask-terminal-${ask.id}`, "Answer in terminal", (cx) => {
+      if (ask.words.kind === "permission" && ask.req) this.host.reply(ask, release(), cx);
+      else { this.drop(ask); this.host.reply(ask, release(), cx); this.host.toTerminal(ask, cx); }
+    }), permissionAction:"terminal"};
   }
 
   // "Dismiss": a quiet link, the header's last.
   dismissLink(ask) {
-    return linkCtl(`ask-dismiss-${ask.id}`, "Dismiss", (cx) => this.dismiss(ask, cx));
+    return {...linkCtl(`ask-dismiss-${ask.id}`, "Dismiss", (cx) => this.dismiss(ask, cx)), permissionAction:"dismiss"};
   }
 
   dismiss(ask, cx) {
-    this.drop(ask);
+    if (ask.words.kind !== "permission") this.drop(ask);
     this.host.reply(ask, dismiss(ask.words.kind), cx);
   }
 
@@ -132,12 +144,25 @@ export class AskCards {
     for (const b of q?.boxes ?? []) b?.release();
     this.states.delete(ask.id);
     this.open.delete(ask.id);
-    if (this.keyed?.id === ask.id) this.keyed = null;
+    if (this.keyed?.id === ask.id) this.keyed = this.keyedFrame = null;
   }
 
   // Drops the state of asks no longer there.
   keep(ids) {
     for (const id of [...this.states.keys(), ...this.open]) if (!ids.includes(id)) this.drop({ id });
+    if (this.keyed && !ids.includes(this.keyed.id)) this.keyed = this.keyedFrame = null;
+  }
+
+  // The own-request reader replaces its objects on a status refresh. Keep
+  // the same keyboard handle on that exact permission; never carry a keyed
+  // card over to another payload, machine, or conversation generation.
+  refreshPermissionFocus(asks) {
+    const old = this.keyed;
+    if (old?.words?.kind !== "permission") return;
+    this.keyed = asks.find(a => a.words.kind === "permission" && a.id === old.id && old.requestHash &&
+      a.requestHash === old.requestHash && a.sourceAddress === old.sourceAddress &&
+      a.sourceEpoch === old.sourceEpoch && a.machine === old.machine) ?? null;
+    if (!this.keyed) this.keyedFrame = null;
   }
 
   // Words written in the chat's box instead of on the card. One question left to answer takes
@@ -154,8 +179,8 @@ export class AskCards {
         return;
       }
     }
-    this.drop(ask);
-    this.host.reply(ask, deny(`The person didn't use the card and wrote in the chat instead: ${text}`), cx);
+    if (ask.words.kind !== "permission") this.drop(ask);
+    return this.host.reply(ask, deny(`The person didn't use the card and wrote in the chat instead: ${text}`), cx);
   }
 
   submit(ask, cx) {
@@ -168,15 +193,16 @@ export class AskCards {
 
   // A press on one of this ask's strips: its card takes the keys (Esc; a questions card's arrows,
   // Tab, digits too).
-  pressed(ask) {
+  pressed(ask, plan = null) {
     this.keyed = ask;
+    this.keyedFrame = plan ? {owner: plan.owner, scope: plan.scope} : null;
     this.focus.focus();
   }
 
   // Where the keys come in: out of sight, outside the list (rows take no handlers).
   sink(name, current = () => true) {
     return div().id(`ask-keys-${name}`).absolute().size(0).track_focus(this.focus)
-      .on_key_down((e, cx) => { if (current() && this.keyed) this.key(this.keyed, e, cx); });
+      .on_key_down((e, cx) => { if (this.keyed && current(this.keyed)) this.key(this.keyed, e, cx); });
   }
 
   key(ask, e, cx) {

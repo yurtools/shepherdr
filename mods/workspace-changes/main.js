@@ -1,8 +1,11 @@
 // Multi-repository workspace panel. Diff rendering derived from Herdr Changes (Apache-2.0; LICENSE-herdr).
 import { View, div } from 'gpui-kit';
 import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from 'gpui-base';
-import { spaces, shared, exec, readTextFile, appHome, theme, settings } from 'herdr';
+import { spaces, shared, exec, readTextFile, appHome, theme, settings, hc } from 'herdr';
 import { projectFolder } from './project-folder.js';
+import { RefreshLane } from './core/pane-refresh.js';
+import { remoteConnection } from './core/remote-session.js';
+import { refreshButton, refreshDetail } from './pane-refresh-view.js';
 
 const current = () => {
   const space = spaces().find(s => s.active);
@@ -23,13 +26,69 @@ function diffRows(lines) {
   });
 }
 
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const failure = error => ({ ok: false, error });
+const verified = (data, contentKey = JSON.stringify(data), authorityKey = contentKey) => ({ ok: true, data, contentKey, authorityKey });
+const absolute = path => typeof path === 'string' && path.startsWith('/') && !path.includes('\0');
+const relative = path => typeof path === 'string' && !!path && path.split('/').every(p => p && p !== '.' && p !== '..' && !p.includes('\0'));
+const stamp = value => Array.isArray(value) && value.length === 3 && absolute(value[0]) &&
+  value.slice(1).every(v => typeof v === 'string' && /^\d+$/.test(v));
+const repoStamp = (value, root) => Array.isArray(value) && value.length === 2 && stamp(value[0]) && value[0][0] === root && stamp(value[1]);
+const strings = value => Array.isArray(value) && value.every(v => typeof v === 'string');
+const count = n => Number.isSafeInteger(n) && n >= 0;
+const head = v => v === null || typeof v === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(v);
+const receipt = v => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+const presentation = ({ identity, head, hasHead, receipt, ...repo }) => repo;
+
+// The Python collector explicitly distinguishes complete and bounded/failed
+// output. Validate the whole inventory before equality or selection pruning.
+function snapshotData(data) {
+  if (!data || !stamp(data.folderIdentity) || !strings(data.roots) || !data.roots.every(absolute) ||
+      !strings(data.warnings) || !strings(data.discoveryWarnings) || !Array.isArray(data.repos) ||
+      typeof data.partial !== 'boolean') throw Error('Malformed repository snapshot');
+  const roots = new Set(data.roots);
+  if (roots.size !== data.roots.length || data.repos.length > roots.size || roots.size > 50) throw Error('Malformed repository inventory');
+  let total = 0;
+  const errors = [...data.warnings, ...data.discoveryWarnings];
+  const repos = data.repos.map(r => {
+    if (!r || !roots.delete(r.root)) throw Error('Malformed repository inventory');
+    if (r.error !== undefined) {
+      if (!data.partial || typeof r.error !== 'string' || !r.error || r.count !== 0 ||
+          !Array.isArray(r.files) || r.files.length) throw Error('Malformed repository status error');
+      errors.push(r.error);
+      return { root: r.root, error: r.error };
+    }
+    if (!repoStamp(r.identity, r.root) || typeof r.name !== 'string' ||
+        typeof r.branch !== 'string' || !receipt(r.receipt) || !head(r.head) || r.hasHead !== (r.head !== null) ||
+        !count(r.count) || !Array.isArray(r.files) || r.files.length > r.count)
+      throw Error('Malformed repository status');
+    if (r.files.length !== r.count) errors.push('Incomplete repository file inventory');
+    const paths = new Set();
+    const files = r.files.map(f => {
+      if (!f || !relative(f.path) || paths.has(f.path) || !['A', 'D', 'M', 'U'].includes(f.status) ||
+          !count(f.add) || !count(f.del) || typeof f.fresh !== 'boolean' ||
+          (f.binary !== undefined && typeof f.binary !== 'boolean')) throw Error('Malformed changed file');
+      paths.add(f.path);
+      return { path: f.path, status: f.status, fresh: f.fresh, add: f.add, del: f.del, ...(f.binary === undefined ? {} : { binary: f.binary }) };
+    });
+    total += files.length;
+    return { root: r.root, identity: r.identity, name: r.name, branch: r.branch, head: r.head, hasHead: r.hasHead, receipt: r.receipt, count: r.count, files };
+  });
+  if (total > 1000) throw Error('Malformed repository file inventory');
+  if (roots.size) errors.push('Incomplete repository inventory');
+  // A complete envelope must not contradict itself. A valid partial
+  // envelope can establish source identity but cannot establish freshness.
+  if (!data.partial && errors.length) throw Error(errors.join(' · '));
+  repos.sort((a, b) => Number(Boolean(b.count)) - Number(Boolean(a.count)) || (a.name ?? '').localeCompare(b.name ?? '') || a.root.localeCompare(b.root));
+  return { data: { repos, roots: [...data.roots].sort(), folderIdentity: data.folderIdentity },
+    error: data.partial ? [...new Set(errors)].join(' · ') || 'Incomplete repository snapshot' : null };
+}
+
 export default class WorkspaceChanges extends View {
   init(_props, cx) {
-    this.repos = []; this.rows = []; this.roots = []; this.warnings = []; this.diffWidth = 300;
-    this.drafts = {}; this.filter = ''; this.collapsed = new Set(); this.request = 0; this.previewRequest = 0;
-    this.handle = cx.focus_handle(); this.input = InputState.new({ placeholder: 'Commit message' });
-    this.input.on('change', (_e, cx) => { if (!this.restoring && this.filter) { this.drafts[this.filter] = this.input.value(); this.save(); } cx.notify(); });
-    this.input.on('submit', (_e, cx) => this.commit(cx));
+    this.repos = []; this.roots = []; this.rows = []; this.diffWidth = 300;
+    this.drafts = {}; this.filter = ''; this.collapsed = new Set();
+    this.handle = cx.focus_handle();
     this.refresh(cx, true);
     cx.timer.every(10000, cx => this.refresh(cx));
   }
@@ -37,130 +96,332 @@ export default class WorkspaceChanges extends View {
     if (!this.stateKey) return;
     localStorage.setItem(this.stateKey, JSON.stringify({ filter: this.filter, collapsed: [...this.collapsed], drafts: this.drafts }));
   }
-  restore(key) {
+  restore(key, drawing = false) {
     this.stateKey = `repositories:${key}`;
     let saved; try { saved = JSON.parse(localStorage.getItem(this.stateKey) || '{}'); } catch { saved = {}; }
     this.filter = typeof saved?.filter === 'string' ? saved.filter : '';
     this.collapsed = new Set(Array.isArray(saved?.collapsed) ? saved.collapsed : []);
     this.drafts = saved?.drafts && typeof saved.drafts === 'object' && !Array.isArray(saved.drafts) ? saved.drafts : {};
-    this.restoreInput();
+    if (drawing) { this.retiredInput ??= this.input; this.input = null; }
+    else this.restoreInput();
   }
-  restoreInput() { this.restoring = true; this.input.set_value(this.drafts[this.filter] || ''); this.restoring = false; }
+  // A retained input/submit handler belongs to one repository selection.
+  // Keep the same native input on polls; only replace it on scope/filter change.
+  restoreInput() {
+    const context = this.context, root = this.filter;
+    const oldInput = this.input ?? this.retiredInput;
+    this.retiredInput = null;
+    const input = this.input = InputState.new({ placeholder: 'Commit message' });
+    input.set_value(this.drafts[root] || '');
+    const selected = () => this.valid(context) && this.input === input && this.filter === root;
+    input.on('change', (_e, cx) => {
+      if (!selected()) return;
+      if (root) { this.drafts[root] = input.value(); this.save(); }
+      cx.notify();
+    });
+    oldInput?.release();
+    // Enter is bound to the same rendered guard as the Commit button, not
+    // a retained InputState submit callback which could acquire new authority.
+  }
   async backend(context, command, payload = {}) {
     this.source ??= await readTextFile(`${appHome()}/mods/workspace-changes/repositories.py`);
     if (!this.source) throw new Error('Changes helper is missing; reinstall Yurherdr');
     const r = await exec('python3', ['-c', this.source, JSON.stringify({ command, folder: context.folder, ...payload })],
       { on: context.on, timeout: command === 'commit' ? 120000 : 45000 });
     let result; try { result = JSON.parse(r.stdout); } catch { throw new Error(r.stderr || 'Changes requires Python 3 and Git on the space machine'); }
-    if (r.code || result.error) throw new Error(result.error || r.stderr || 'Changes operation failed');
+    if (r.code !== 0 || !result || typeof result !== 'object' || result.error) throw new Error(result?.error || r.stderr || 'Changes operation failed');
     return result;
   }
-  valid(context) { return this.context === context && current().key === context.key; }
-  refresh(cx, force = false) {
-    const { space, key } = current();
-    if (this.context?.key !== key) {
-      this.save(); this.context = { key, space, on: space?.machine ?? null };
-      this.repos = []; this.roots = []; this.warnings = []; this.scanWarnings = []; this.open = null; this.setLines([]);
-      this.loading = false; this.error = null; this.note = null; this.picker = false; this.scanned = 0;
-      this.previewRequest++; this.restore(key);
-    }
-    if (!space || this.loading || this.busy) return;
-    const context = this.context, request = ++this.request;
-    this.loading = true;
+  valid(context) { return !!context && !this.closed && this.context === context && current().key === context.key; }
+  async readLink(context) {
+    if (!context.on) return null;
+    try { return await remoteConnection(hc, context.on + '/changes'); }
+    catch { throw Error('Machine connection could not be verified'); }
+  }
+  retire(context) {
+    if (!context) return;
+    context.cycle.dispose(); context.snapshot.dispose(); context.diff?.dispose();
+  }
+  clearDiff() {
+    this.context.diff?.dispose(); this.context.diff = null; this.open = null;
+    this.setLines([]);
+  }
+  startContext(space, key, drawing = false) {
+    this.save(); this.retire(this.context);
+    const context = this.context = { key, space, on: space?.machine ?? null, cycle: new RefreshLane(key),
+      snapshot: new RefreshLane(key), diff: null, force: true, scanned: 0 };
+    this.repos = []; this.roots = []; this.open = null; this.rows = []; this.diffWidth = 300;
+    this.note = null; this.picker = false; this.manualShown = false;
+    this.restore(key, drawing); this.prepareList();
+    context.refreshClick = (_e, cx) => { cx.stop_propagation(); if (this.valid(context)) this.refresh(cx, true); };
+    context.refreshKey = (e, cx) => { if (['enter', 'space', ' '].includes(e.key)) context.refreshClick(e, cx); };
+    return context;
+  }
+  refresh(cx, force = false, drawing = false) {
+    if (this.closed) return;
+    const { space, key } = current(), changed = this.context?.key !== key, old = this.context;
+    const context = changed ? this.startContext(space, key, drawing) : old;
+    if (changed && old && !drawing) cx.notify();
+    context.force ||= force;
+    // No read may race an already dispatched commit in the same pane. The
+    // commit completion always forces discovery and satisfies queued intent.
+    if (this.busy) return;
     cx.spawn(async cx => {
-      try {
-        const folder = await projectFolder(space);
-        // projectFolder publishes persisted roots; re-key before starting an operation on a changed root.
-        if (!this.valid(context)) { if (this.context === context) this.loading = false; this.refresh(cx, true); return; }
-        if (!folder) { this.error = 'No space folder'; return; }
-        if (context.folder && context.folder !== folder) { this.open = null; this.setLines([]); this.scanned = 0; }
-        context.folder = folder;
-        const scan = force || !this.scanned || Date.now() - this.scanned > 60000;
-        const data = await this.backend(context, 'snapshot', scan ? {} : { known: this.roots });
-        if (!this.valid(context) || request !== this.request) return;
-        if (scan) this.scanWarnings = data.discoveryWarnings || [];
-        this.repos = data.repos.sort((a, b) => Number(Boolean(b.count)) - Number(Boolean(a.count)) || a.name.localeCompare(b.name));
-        this.roots = data.roots; this.warnings = [...new Set([...this.scanWarnings, ...data.warnings])]; this.error = null;
-        if (scan) this.scanned = Date.now();
-        if (this.filter && !this.repos.some(r => r.root === this.filter)) { this.filter = ''; this.restoreInput(); this.save(); }
-        if (this.open && !this.repos.some(r => r.root === this.open.root && r.files.some(f => f.path === this.open.path))) {
-          this.open = null; this.previewRequest++; this.setLines([]);
+      if (!this.valid(context)) return;
+      if (!this.input) this.restoreInput();
+      return context.cycle.request(() => this.scan(context, cx), () => {
+        if (this.valid(context) && this.manualShown !== context.cycle.manual) {
+          this.manualShown = context.cycle.manual; cx.notify();
         }
-        if (this.open) await this.load(this.open, context, cx);
-      } catch (e) { if (this.valid(context)) this.error = String(e); }
-      finally { if (this.context === context && request === this.request) this.loading = false; cx.notify(); }
+      }, { manual: force });
     });
-    cx.notify();
+  }
+  bindSource(context, ticket, link, folderIdentity, cx) {
+    const lane = context.snapshot;
+    const replaced = (context.link !== undefined && !same(link, context.link)) ||
+      (context.folderIdentity && folderIdentity && !same(folderIdentity, context.folderIdentity));
+    context.link = link;
+    if (folderIdentity) context.folderIdentity = folderIdentity;
+    else if (replaced) context.folderIdentity = null;
+    if (replaced) {
+      this.clearDiff(); this.filter = ''; this.restoreInput(); this.save();
+      context.scanned = 0; context.force = true;
+      this.note = null; this.picker = false;
+    }
+    lane.rebase(ticket, JSON.stringify([context.key, context.link, context.folderIdentity ?? null]), delta => this.snapshotChanged(context, delta, cx));
+  }
+  snapshotChanged(context, delta, cx) {
+    if (!this.valid(context)) return;
+    const lane = context.snapshot, data = lane.good?.data;
+    if (delta.content || delta.authority) {
+      const previous = this.open && this.repos.find(r => r.root === this.open.root)?.files.find(f => f.path === this.open.path);
+      this.repos = data?.repos ?? []; this.roots = data?.roots ?? [];
+      if (data) {
+        if (this.filter && !this.repos.some(r => r.root === this.filter)) { this.filter = ''; this.restoreInput(); this.save(); }
+        if (this.open) {
+          const repo = this.repos.find(r => r.root === this.open.root);
+          if (!repo?.files.some(f => f.path === this.open.path)) this.clearDiff();
+          else if (this.context.diff.scope !== this.diffScope(context, repo, this.open.path)) {
+            // Same path in a replaced repository/baseline is not the old diff.
+            this.resetDiff(context, repo, this.open.path);
+          } else if (!same(previous, repo.files.find(f => f.path === this.open.path))) {
+            context.diff.unavailable('Selected file status changed; checking diff', () => {});
+          }
+        }
+      }
+      if (delta.content) this.prepareList();
+    }
+    if (lane.error && context.diff) context.diff.unavailable('Repository status could not be verified', () => {});
+    if (delta.content || delta.status || (delta.authority && data)) cx.notify();
+  }
+  async scan(context, cx) {
+    const lane = context.snapshot, forced = context.force;
+    context.force = false;
+    await lane.request(async ticket => {
+      const active = () => this.valid(context) && lane.current(ticket);
+      if (!context.space) return failure('No space folder');
+      const folder = await projectFolder(context.space);
+      if (!active()) {
+        // The persisted root may have been published by projectFolder.
+        if (this.context === context && !this.closed) this.refresh(cx, true);
+        return failure('Space folder changed');
+      }
+      if (!folder) return failure('No space folder');
+      if (context.folder && context.folder !== folder) return failure('Space folder changed');
+      context.folder = folder;
+      const link = await this.readLink(context);
+      if (!active()) return failure('Space changed');
+      this.bindSource(context, ticket, link, null, cx);
+      const scan = forced || !context.scanned || Date.now() - context.scanned > 60000;
+      let raw;
+      try { raw = await this.backend(context, 'snapshot', scan ? {} : { known: this.roots }); }
+      catch (e) { context.force ||= scan; throw e; }
+      if (!active()) return failure('Space changed');
+      const after = await this.readLink(context);
+      if (!active()) return failure('Space changed');
+      if (!same(link, after)) {
+        this.bindSource(context, ticket, after, null, cx);
+        return failure('Machine connection changed during refresh');
+      }
+      const { data, error } = snapshotData(raw);
+      this.bindSource(context, ticket, link, data.folderIdentity, cx);
+      if (error) {
+        // A *validated* partial envelope can reveal a replaced repo, but it
+        // cannot certify any rows. Retire a different identity's diff.
+        if (this.open) {
+          const repo = data.repos.find(r => r.root === this.open.root);
+          if (repo?.identity && this.context.diff.scope !== this.diffScope(context, repo, this.open.path)) {
+            this.clearDiff(); cx.notify();
+          }
+        }
+        return failure(error);
+      }
+      if (scan) context.scanned = Date.now();
+      const contentKey = JSON.stringify(data.repos.map(presentation));
+      return verified(data, contentKey, JSON.stringify(data));
+    }, delta => this.snapshotChanged(context, delta, cx));
+    if (!this.valid(context)) return failure('Space changed');
+    if (lane.error) { context.force = true; return failure(lane.error); }
+    if (this.open) await this.load(context, cx);
+    return verified(null);
   }
   select(root, cx) {
-    if (this.busy) return;
-    this.filter = root; this.restoreInput(); this.picker = false; this.note = null;
-    if (this.open && root && this.open.root !== root) { this.open = null; this.previewRequest++; this.setLines([]); }
+    if (this.busy || !this.valid(this.context) || (root && !this.repos.some(r => r.root === root))) return;
+    if (this.filter !== root) { this.filter = root; this.restoreInput(); this.prepareList(); }
+    this.picker = false; this.note = null;
+    if (this.open && root && this.open.root !== root) this.clearDiff();
     this.save(); cx.notify();
   }
-  setLines(lines) { this.rows = diffRows(lines); this.diffWidth = Math.max(300, ...this.rows.map(r => (r.text.length + 1) * 7 + 50)); }
-  async load(file, context, cx) {
-    const request = ++this.previewRequest;
-    try {
+  setLines(lines) {
+    this.rows = diffRows(lines);
+    this.diffWidth = this.rows.reduce((width, r) => Math.max(width, (r.text.length + 1) * 7 + 50), 300);
+  }
+  diffScope(context, repo, path) {
+    return JSON.stringify([context.key, context.link, context.folderIdentity, repo.identity, repo.head, path]);
+  }
+  resetDiff(context, repo, path) {
+    this.clearDiff();
+    this.open = { root: repo.root, path };
+    context.diff = new RefreshLane(this.diffScope(context, repo, path));
+  }
+  async load(context, cx) {
+    const lane = context.diff, file = this.open, repo = this.repos.find(r => r.root === file?.root);
+    if (!lane || !repo || !this.valid(context) || context.snapshot.error) return;
+    await lane.request(async ticket => {
+      const active = () => this.valid(context) && context.diff === lane && lane.current(ticket);
+      const link = await this.readLink(context);
+      if (!active()) return failure('Selection changed');
+      if (!same(link, context.link)) { this.sourceChanged(context, cx); return failure('Machine connection changed'); }
       const data = await this.backend(context, 'diff', file);
-      if (this.valid(context) && request === this.previewRequest && this.open?.root === file.root && this.open?.path === file.path) this.setLines(data.lines);
-    } catch (e) { if (this.valid(context) && request === this.previewRequest) this.setLines([String(e)]); }
-    cx.notify();
+      if (!active()) return failure('Selection changed');
+      const after = await this.readLink(context);
+      if (!active()) return failure('Selection changed');
+      if (!same(link, after)) { this.sourceChanged(context, cx); return failure('Machine connection changed'); }
+      if (data?.root !== file.root || data?.path !== file.path || !stamp(data.folderIdentity) || !repoStamp(data.identity, file.root) || !head(data.head) ||
+          typeof data.partial !== 'boolean' || !receipt(data.receipt) || !strings(data.lines)) return failure('Malformed diff');
+      if (!same(data.folderIdentity, context.folderIdentity)) {
+        this.sourceChanged(context, cx); return failure('Diff source changed');
+      }
+      if (lane.scope !== this.diffScope(context, data, file.path)) {
+        // A different worktree/HEAD has been observed. Keep the old list
+        // explicitly stale, but never show the other source's diff.
+        this.resetDiff(context, repo, file.path);
+        context.snapshot.unavailable('Repository changed; refresh before viewing changes', delta => this.snapshotChanged(context, delta, cx));
+        return failure('Repository changed');
+      }
+      if (data.partial || data.lines.length > 1501 || data.lines.some(line => line.length > 4000)) return failure('Incomplete diff · preview limit reached');
+      const contentKey = JSON.stringify(data.lines);
+      return verified({ lines: data.lines, receipt: data.receipt }, contentKey, JSON.stringify([data.lines, data.receipt]));
+    }, delta => {
+      if (!this.valid(context) || context.diff !== lane) return;
+      if (delta.content) this.setLines(lane.good.data.lines);
+      if (delta.content || delta.status || delta.authority) cx.notify();
+    });
+  }
+  sourceChanged(context, cx) {
+    if (!this.valid(context)) return;
+    const { space, key } = current();
+    const next = this.startContext(space, key);
+    next.snapshot.unavailable('Changes source changed; refresh to verify it', () => cx.notify());
   }
   pick(root, path, cx) {
-    const file = { root, path }; this.open = file; this.setLines(['Loading diff…']);
-    const context = this.context; cx.spawn(cx => this.load(file, context, cx)); cx.notify();
+    const context = this.context, repo = this.repos.find(r => r.root === root && r.files.some(f => f.path === path));
+    if (!this.valid(context) || !repo) return;
+    if (context.diff?.scope !== this.diffScope(context, repo, path)) {
+      this.resetDiff(context, repo, path);
+      if (context.snapshot.error) context.diff.unavailable('Repository status could not be verified', () => {});
+      cx.notify();
+    }
+    const lane = context.diff;
+    cx.spawn(cx => { if (context.diff === lane) return this.load(context, cx); });
   }
-  commit(cx) {
-    const context = this.context, root = this.filter, message = this.input.value().trim();
-    if (!root || !message || this.busy || this.loading || this.error || !this.valid(context) || !this.repos.some(r => r.root === root && !r.error && r.count)) return;
+  commitGuard() {
+    const context = this.context, root = this.filter, message = this.input?.value().trim();
+    const repo = this.repos.find(r => r.root === root);
+    const token = context?.snapshot.authority();
+    const diff = this.open?.root === root ? context?.diff : null;
+    return { context, root, repo, message, token, input: this.input, diff, diffToken: diff?.authority(), file: this.open };
+  }
+  permitsCommit(guard) {
+    const { context, root, repo, message, token, input, diff, diffToken, file } = guard;
+    const selectedDiff = this.open?.root === root ? context?.diff : null;
+    return this.valid(context) && context.snapshot.permits(token) && !context.cycle.flight &&
+      !!root && !!message && !!repo?.count && this.filter === root && this.input === input &&
+      selectedDiff === diff && (!diff || (diff.permits(diffToken) && same(file, this.open))) &&
+      this.input.value().trim() === message && same(repo, this.repos.find(r => r.root === root));
+  }
+  commit(cx, guard = this.commitGuard()) {
+    if (this.busy) return;
+    if (!this.permitsCommit(guard)) {
+      if (this.valid(guard.context) && guard.context.snapshot.permits(guard.token) &&
+          guard.context.cycle.flight && guard.input === this.input && guard.message === this.input.value().trim()) {
+        this.note = 'Repository refresh in progress; try Commit again after it finishes'; cx.notify();
+      }
+      return;
+    }
+    const { context, root, repo, message } = guard;
     this.busy = true; this.note = null;
     cx.spawn(async cx => {
       try {
         const folder = await projectFolder(context.space);
-        if (folder !== context.folder || !this.valid(context)) throw new Error('Space folder changed; refresh before committing');
-        await this.backend(context, 'commit', { root, message, known: this.roots });
+        if (folder !== context.folder || !this.permitsCommit(guard)) throw Error('Space or repository changed; refresh before committing');
+        const link = await this.readLink(context);
+        if (!same(link, context.link) || !this.permitsCommit(guard)) throw Error('Machine or repository changed; refresh before committing');
+        const receipt = await this.backend(context, 'commit', { root, message, known: this.roots,
+          expected: { folderIdentity: context.folderIdentity, repoReceipt: repo.receipt,
+            ...(guard.diff ? { diff: { path: guard.file.path, receipt: guard.diff.good.data.receipt } } : {}) } });
+        if (receipt.committed !== root) throw Error('Commit result could not be verified; draft retained');
         if (this.valid(context)) {
           // A newer draft typed while a commit runs must survive completion.
-          if ((this.drafts[root] || '').trim() === message) { delete this.drafts[root]; if (this.filter === root) this.restoreInput(); }
+          if ((this.drafts[root] || '').trim() === message) { delete this.drafts[root]; if (this.filter === root) this.input.set_value(''); }
           this.note = 'Committed ' + root; this.save();
         }
       } catch (e) { if (this.valid(context)) this.note = 'Commit failed: ' + e; }
-      finally { this.busy = false; this.refresh(cx, true); cx.notify(); }
+      finally { this.busy = false; if (!this.closed) { this.refresh(cx, true); cx.notify(); } }
     });
     cx.notify();
+  }
+  close() {
+    this.save(); this.closed = true; this.retire(this.context);
+    this.input?.release(); this.retiredInput?.release();
   }
   button(id, text, click, t, enabled = true) {
     return div().id(id).px(8).py(5).rounded(6).flex_none().bg(t.raised).text_color(enabled ? t.foreground : t.dim)
       .when(enabled, e => e.cursor_pointer().hover(s => s.bg(t.hover)).on_click(click)).child(text);
   }
-  listRows() {
-    const rows = [];
-    for (const repo of this.repos.filter(r => !this.filter || r.root === this.filter)) {
-      rows.push({ repo });
+  prepareList() {
+    const rows = [], visible = this.repos.filter(r => !this.filter || r.root === this.filter);
+    let add = 0, del = 0, files = 0;
+    for (const repo of visible) {
+      const added = repo.files.reduce((n, f) => n + f.add, 0), deleted = repo.files.reduce((n, f) => n + f.del, 0);
+      add += added; del += deleted; files += repo.count;
+      rows.push({ repo, added, deleted });
       if (!this.collapsed.has(repo.root)) {
-        if (repo.error || !repo.count) rows.push({ repo, note: repo.error || 'No uncommitted changes' });
+        if (!repo.count) rows.push({ repo, note: 'No uncommitted changes' });
         for (const file of repo.files) rows.push({ repo, file });
       }
     }
-    return rows;
+    this.list = rows; this.listIndex = new Map(rows.map(row => [this.rowKey(row), row]));
+    this.summary = { add, del, files };
   }
+  listRows() { return this.list; }
   rowKey(row) { return JSON.stringify([row.repo.root, row.file ? 'file' : row.note ? 'note' : 'repo', row.file?.path || '']); }
-  activate(key, cx) {
-    const row = this.listRows().find(r => this.rowKey(r) === key);
+  activate(key, cx, context = this.context, rows = this.list) {
+    if (!this.valid(context) || rows !== this.list) return;
+    const row = this.listIndex.get(key);
     if (!row || row.note) return;
     if (row.file) { this.pick(row.repo.root, row.file.path, cx); return; }
     if (this.collapsed.has(row.repo.root)) this.collapsed.delete(row.repo.root); else this.collapsed.add(row.repo.root);
-    this.save(); cx.notify();
+    this.prepareList(); this.save(); cx.notify();
   }
   listRow(row, t, cx) {
-    const { repo, file, note } = row;
+    const { repo, file, note, added = 0, deleted = 0 } = row;
     if (note) return div().h(28).px(14).text_size(11).text_color(t.dim).truncate().child(note);
     if (!file) return h_flex().h(28).gap(6).items_center().px(8).bg(t.raised)
       .child(div().flex_1().min_w(0).truncate().cursor_pointer()
         .child(`${this.collapsed.has(repo.root) ? '▸' : '▾'} ${repo.name === '.' ? repo.root.split(/[\\/]/).pop() : repo.name} · ${repo.branch} · ${repo.count} files`))
-      .child(div().text_size(11).text_color(t.ansi2).child(`+${repo.files.reduce((n, f) => n + f.add, 0)}`))
-      .child(div().text_size(11).text_color(t.ansi1).child(`−${repo.files.reduce((n, f) => n + f.del, 0)}`));
+      .child(div().text_size(11).text_color(t.ansi2).child(`+${added}`))
+      .child(div().text_size(11).text_color(t.ansi1).child(`−${deleted}`));
     return h_flex().id(fileKey(repo.root, file.path)).h(28).px(12).gap(8).items_center().cursor_pointer()
       .when(this.open?.root === repo.root && this.open?.path === file.path, e => e.bg(t.selected)).hover(s => s.bg(t.hover))
       .child(div().w(14).flex_none().text_color(file.status === 'A' ? t.ansi2 : file.status === 'D' || file.status === 'U' ? t.ansi1 : t.blocked).child(file.status))
@@ -175,42 +436,52 @@ export default class WorkspaceChanges extends View {
       .child(div().flex_1().min_w(0).truncate().child(text));
   }
   render(cx) {
-    if (current().key !== this.context?.key) this.refresh(cx);
-    const t = theme(), rows = this.listRows(), repo = this.repos.find(r => r.root === this.filter);
-    const enabled = Boolean(repo?.count && !repo.error && !this.error && this.input.value().trim() && !this.loading && !this.busy);
-    const visible = this.repos.filter(r => !this.filter || r.root === this.filter);
-    const files = visible.flatMap(r => r.files), add = files.reduce((n, f) => n + f.add, 0), del = files.reduce((n, f) => n + f.del, 0);
+    if (current().key !== this.context?.key) this.refresh(cx, false, true);
+    return this.view(cx);
+  }
+  view(cx) {
+    const context = this.context, t = theme(), rows = this.listRows(), repo = this.repos.find(r => r.root === this.filter);
+    const guard = this.commitGuard(), enabled = !this.busy && !this.manualShown && context.snapshot.permits(guard.token) && (!guard.diff || guard.diff.permits(guard.diffToken)) && !!repo?.count && !!guard.message;
+    const { add, del, files } = this.summary;
+    const statuses = [{ key: 'repositories', label: 'Repositories', ...context.snapshot.status, manual: this.manualShown }];
+    if (context.diff) statuses.push({ key: 'diff', label: 'Diff', ...context.diff.status, manual: this.manualShown });
+    const detail = refreshDetail('changes-refresh-status', statuses, t);
+    const revision = context.snapshot.authorityRevision;
+    const scoped = fn => (_e, cx) => { if (this.valid(context) && rows === this.list && revision === context.snapshot.authorityRevision) fn(cx); };
+    const diffRows = this.rows;
     return v_flex().id('workspace-changes').size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(12).track_focus(this.handle)
       .child(h_flex().h(40).px(10).gap(8).items_center().flex_none()
-        .child(div().font_semibold().child('Changes')).child(div().text_color(t.dim).child(`${visible.reduce((n, r) => n + r.count, 0)} files`))
+        .child(div().font_semibold().child('Changes')).child(div().text_color(t.dim).child(context.snapshot.good ? `${files} files` : 'Files not read'))
         .child(div().flex_1()).child(div().text_color(t.ansi2).child(`+${add}`)).child(div().text_color(t.ansi1).child(`−${del}`))
-        .child(this.button('changes-refresh', this.loading ? 'Refreshing…' : 'Refresh', (_e, cx) => this.refresh(cx, true), t, !this.loading && !this.busy)))
+        .child(refreshButton('changes-refresh', 'Refresh changes', t, context.refreshClick, context.refreshKey)))
       .child(h_flex().px(10).pb(6).gap(6).items_center().flex_none()
-        .child(div().flex_1().min_w(0).truncate().cursor_pointer().on_click((_e, cx) => { this.picker = !this.picker; cx.notify(); })
-          .child(`${repo?.name || 'All repositories'} ▾`)).child(div().text_color(t.dim).child(`${this.repos.length} repositories`)))
+        .child(div().flex_1().min_w(0).truncate().cursor_pointer().on_click(scoped(cx => { this.picker = !this.picker; cx.notify(); }))
+          .child(`${repo?.name || 'All repositories'} ▾`)).child(div().text_color(t.dim).child(context.snapshot.good ? `${this.repos.length} repositories` : 'Repositories not read')))
       .when(this.picker, e => e.child(v_flex().id('changes-repositories').max_h(160).overflow_y_scroll().px(10).pb(6)
-        .child(this.button('changes-all', 'All repositories', (_e, cx) => this.select('', cx), t, !this.busy))
-        .children(this.repos.map(r => this.button(`repository-${r.root}`, `${r.name} · ${r.branch}`, (_e, cx) => this.select(r.root, cx), t, !this.busy)))))
-      .when(Boolean(this.error || this.warnings.length), e => e.child(div().px(10).py(4).text_size(11).text_color(this.error ? t.ansi1 : t.dim).child(this.error || this.warnings.join(' · '))))
+        .child(this.button('changes-all', 'All repositories', scoped(cx => this.select('', cx)), t, !this.busy))
+        .children(this.repos.map(r => this.button(`repository-${r.root}`, `${r.name} · ${r.branch}`, scoped(cx => this.select(r.root, cx)), t, !this.busy)))))
+      .when(!!detail, e => e.child(detail))
       .child(div().flex_1().min_h(54).max_h(Math.max(54, Math.min(300, rows.length * 28))).relative().border_b(1).border_color(t.border)
         .child(div().absolute().inset_0().child(v_virtual_list('changes-repo-files', rows.length, 28, i => this.rowKey(rows[i]),
           range => rows.slice(range.start, range.end).map(r => this.listRow(r, t, cx)))
-          .on_item_click((key, cx) => this.activate(key, cx)).size_full()))
+          .on_item_click((key, cx) => revision === context.snapshot.authorityRevision && this.activate(key, cx, context, rows)).size_full()))
         .child(Scrollbar.vertical('changes-repo-files').viewport_from_layout().absolute().inset_0())
-        .when(!rows.length, e => e.child(div().p(10).text_color(t.dim).child(this.loading ? 'Discovering repositories…' : this.error ? 'Unable to load repositories' : 'No repositories found in the space folder'))))
+        .when(!rows.length, e => e.child(div().p(10).text_color(t.dim).child(!context.snapshot.good ? (context.snapshot.error ? 'Unable to load repositories' : 'Discovering repositories…') : 'No repositories found in the space folder'))))
       .when(Boolean(this.open), e => e.child(div().px(10).py(4).text_size(11).text_color(t.dim).truncate().child(`${this.open.root} / ${this.open.path}`)))
       .child(div().flex_1().min_h(0).relative().font_family(settings().font_family ?? 'JetBrains Mono').text_size(11)
         .child(div().id('changes-repo-diff-x').size_full().overflow_x_scrollbar()
-          .child(div().w_full().min_w(this.diffWidth).h_full().child(v_virtual_list('changes-repo-diff', this.rows.length, 20, i => String(i),
-            range => this.rows.slice(range.start, range.end).map(r => this.diffRow(r, t))).size_full())))
+          .child(div().w_full().min_w(this.diffWidth).h_full().child(v_virtual_list('changes-repo-diff', diffRows.length, 20, i => String(i),
+            range => diffRows.slice(range.start, range.end).map(r => this.diffRow(r, t))).size_full())))
         .child(Scrollbar.vertical('changes-repo-diff').viewport_from_layout().absolute().inset_0())
         .when(!this.open, e => e.child(div().absolute().top(6).left(0).px(12).py(8).text_color(t.dim).child('Select a file to view its changes'))))
       .when(Boolean(this.note), e => e.child(div().px(10).py(4).text_size(11).child(this.note)))
       .when(Boolean(repo), e => e.child(div().px(10).py(4).text_size(11).text_color(t.dim).truncate().child('Commit all changes in: ' + repo.root)))
       .child(h_flex().p(10).gap(8).flex_none().border_t(1).border_color(t.border)
-        .when(Boolean(repo), e => e.child(div().flex_1().min_w(0).h(32).px(8).flex().items_center().border_1().border_color(t.border).rounded(6)
-          .on_mouse_down('left', (_e, cx) => cx.stop_propagation()).child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
-          .child(this.button('changes-commit', this.busy ? 'Committing…' : 'Commit', (_e, cx) => this.commit(cx), t, enabled)))
+        .when(Boolean(repo && this.input), e => e.child(div().id('changes-commit-input').flex_1().min_w(0).h(32).px(8).flex().items_center().border_1().border_color(t.border).rounded(6)
+          .on_mouse_down('left', (_e, cx) => cx.stop_propagation())
+          .on_key_down((e, cx) => { if (e.key === 'enter') { cx.stop_propagation(); this.commit(cx, guard); } })
+          .child(Input.new(this.input).h_full().text_size(12).text_color(t.foreground)))
+          .child(this.button('changes-commit', this.busy ? 'Committing…' : 'Commit', (_e, cx) => this.commit(cx, guard), t, enabled)))
         .when(!repo, e => e.child(div().text_color(t.dim).child('Select a repository to commit'))));
   }
 }

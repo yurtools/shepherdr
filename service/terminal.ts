@@ -32,25 +32,29 @@ export function keyBytes(keys: string[]): string | null {
 }
 type Socket = { send(data: Uint8Array | string): void; close(): void; buffered(): number };
 
-export function terminalBridge(hub: Hub, address: string, ws: Socket) {
+export function terminalBridge(hub: Hub, address: string, ws: Socket, guard?: ()=>Promise<boolean>) {
   let ended = false, opened = false, pending = 0, last = 0, repainting = false, watches = 0;
   let stream: Stream | undefined, typist: { stream: Stream; cols: number; rows: number } | undefined;
   let shown: { cols: number; rows: number } | undefined, idle: ReturnType<typeof setTimeout> | undefined;
   let chain = Promise.resolve();
+  let checking=false;
+  const timer=guard?setInterval(()=>{if(ended||checking)return;checking=true;void guard().then(ok=>{if(!ok)fail()},fail).finally(()=>checking=false)},2000):undefined;
   const first = hub.terminals.get(address);
   const live = () => hub.terminals.get(address);
   const valid = () => !ended && !!first && live()?.state === "live" && live()?.pid === first.pid;
   const fail = () => { if (!ended) { finish(); ws.close(); } };
   const moved = () => { const now = live(); return !!now && !!shown && (now.cols !== shown.cols || now.rows !== shown.rows); };
   const unwatch = hub.on((e) => {
+    if(guard && (e.type === "reset" || ("terminal" in e && e.terminal === address && ["foreground","labels","finished","removed","lost","restarted"].includes(e.type))))return fail();
     if (ended || !("terminal" in e) || e.terminal !== address || repainting || !moved()) return;
     repainting = true;
     chain = chain.then(() => { repainting = false; return moved() ? watch() : undefined; }).catch(fail);
   });
   const stopTyping = () => { clearTimeout(idle); typist?.stream.close(); typist = undefined; };
-  function finish() { ended = true; unwatch(); stopTyping(); stream?.close(); }
+  function finish() { ended = true; clearInterval(timer); unwatch(); stopTyping(); stream?.close(); }
 
   async function watch() {
+    if(guard && !await guard())return fail();
     const { cols, rows } = live()!, mine = ++watches;
     stream?.close(); stream = undefined;
     shown = { cols, rows };
@@ -72,6 +76,7 @@ export function terminalBridge(hub: Hub, address: string, ws: Socket) {
       const mine: NonNullable<typeof typist> = { cols, rows, stream: await core.attach(address, { data() {}, close() { if (typist === mine) typist = undefined; } }, cols, rows) };
       typist = mine;
     }
+    if(guard && !await guard())return fail();
     typist.stream.input(bytes);
     clearTimeout(idle); idle = setTimeout(stopTyping, 2000);
   }
@@ -82,7 +87,7 @@ export function terminalBridge(hub: Hub, address: string, ws: Socket) {
       if (raw.length > 32_768 || pending >= 64) return fail();
       pending++;
       chain = chain.then(async () => {
-        if (!valid()) return fail();
+        if (!valid() || (guard && !await guard())) return fail();
         const m = JSON.parse(raw);
         if (!Number.isSafeInteger(m.id) || m.id <= last) return fail();
         last = m.id;

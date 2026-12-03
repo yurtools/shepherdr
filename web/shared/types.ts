@@ -58,6 +58,7 @@ export function nameProblem(name: string, taken: string[] = []): string | undefi
 export type TabState = 'working' | 'blocked' | 'done' | 'idle'
 /** a space's tab other than its Assistant's (Shepherdr 3's tab bar) */
 export interface PlaceTab {
+  feature?: { status: string; state: string; error?: string; stale: boolean }
   reviewScope?: Place["reviewScope"]
   id?: string
   name: string
@@ -76,7 +77,9 @@ export interface PlaceTab {
  *  space (its home folder, ~), always first under it and never removed: its coordinator also keeps an eye on the
  *  machine, and the main machine's on every machine. Spaces are the only places with a chat. */
 export interface Place {
-  reviewScope?: { kind: 'space' | 'feature'; space: string; folder: string; machine: string | null; feature?: string; name?: string }
+  worktreeScope?: string
+  featureCatalog?: { target: import("./feature-route.ts").FeatureTarget; status: string; stale: boolean; error?: string }
+  reviewScope?: { kind: 'space' | 'feature'; space: string; folder: string; machine: string | null; feature?: string; featureOwner?: FeatureTaskOwner; name?: string }
   id: string
   /** nobody named it: Herdr names it after its folder (its Rename field starts empty, this name its placeholder) */
   unnamed?: boolean
@@ -293,9 +296,25 @@ export interface TaskAgent {
   note: string
 }
 
+export interface TaskUsage {
+  state: 'current' | 'stale' | 'unavailable'
+  at: number | null
+  cpu_pct: number | null
+  rss_bytes: number | null
+  coverage?: 'scope+tree' | 'tree'
+}
+
+export interface FeatureTaskOwner { owner: string; space: string; feature: string; creation: string; request: string; session: string }
+
 export interface Task {
+  worktreeScope?: string
+  readError?: string
+  readRevision?: string
+  artifactReadError?: string
+  taskKey?: string
   ref?: string
   feature?: string
+  featureOwner?: FeatureTaskOwner
   reviewMachine?: string | null
   reviewSpace?: string
   /** short name, as people say it: GTM-15 */
@@ -308,6 +327,8 @@ export interface Task {
   place: string
   /** second line in lists */
   sub?: string
+  /** Host-sampled task-owned process usage, only while Working. */
+  usage?: TaskUsage
   /** Working: the minutes left under its row's dot, in the window's words ("6m", "<1m", "2h"), once its agent gave them;
    *  Scheduled: the time until it starts ("6h", "2d") */
   left?: string
@@ -339,7 +360,7 @@ export interface Task {
   /** its proof artifact's id (herdr-task ready --proof) */
   proof?: string
   /** its worker's own helper agents (SHEP-54: a reviewer it started), newest last */
-  subagents?: { chat: string; title: string; status: 'working' | 'needs' | 'done'; at: number; ended?: number }[]
+  subagents?: { chat: string; title: string; status: 'working' | 'needs' | 'done' | 'unknown'; at: number; ended?: number }[]
   desc?: string
   said?: string
   /** its facts line when done: PR, commit, checks, review, what is not proven */
@@ -361,7 +382,7 @@ export interface Task {
   pinned?: number
   /** the shared browser (the browser plugin), for a task not merged: whether it works on its machine, and if not why */
   browser?: { ready: boolean; hint?: string }
-  /** what its row says it is in (3.0's Tasks): the space working in its list's folder, else the list's name */
+  /** its recorded owning space's name, else the source list's name */
   listName?: string
 }
 
@@ -413,7 +434,7 @@ export interface Question {
   title: string
   kind: 'Form' | 'Question' | 'Plan'
   /** Execution permission lifecycle; absent on ordinary questions, plans and older sources. */
-  approval?: { state: string; text: string; detail?: string; attention: boolean; advice?: { state: string; text: string; detail?: string; note: string; owner?: string; ownerType?: string; requestHash: string } }
+  approval?: { state: string; text: string; detail?: string; attention: boolean; advice?: { state: string; text: string; detail?: string; note: string; owner?: string; ownerType?: string; requestHash: string; source?: 'worker' | 'independent'; attempt?: string } }
   requestHash?: string
   permissionLocal?: boolean
   steps?: string[]
@@ -552,6 +573,7 @@ export interface Reaction {
 }
 
 export interface Message {
+  featureReply?: boolean
   id: string
   who: 'you' | 'agent'
   /** the agent's suggested next message (its reply's last line): greyed out in the box until something is typed (SHEP-186) */
@@ -560,6 +582,9 @@ export interface Message {
   updated?: number
   /** plain text (yours) or markdown (the agent's) */
   text?: string
+  /** Provider turn + item identity for the exact latest Codex prompt, not a
+   * display-row offset. The server revalidates before opening rewind. */
+  discard?: string
   /** "Answered “Rerun CI on main?”" */
   answered?: string
   /** answered on the question's copy in a space's chat: a link there */
@@ -595,7 +620,8 @@ export interface Message {
    *  to: whom, on a message this chat's own agent sent another (from is then itself: "Assistant" → "SHEP-4") */
   brief?: { label: string; bare?: boolean; from?: string; to?: string }
   /** 3.0's task news line in an Assistant's chat (core/chat-view.js newsWords): its mark, what happened, the rest;
-   *  live: still needs you (red); accept: the newest ready line of a task still Ready */
+   *  live: still needs you (red); accept: the newest ready line of a task still Ready.
+   *  Message.at is this event's recorded timestamp, absent when it wasn't recorded. */
   news?: { task: string; ref: string; mark: 'started' | 'needs' | 'ready' | 'done' | 'other'; what: string; text: string; live?: boolean; accept?: boolean }
   /** the agent's own question as the log has it (3.0's "Asked you" box): open, answered, or closed without one */
   asked?: 'open' | 'answered' | 'dismissed'
@@ -684,6 +710,8 @@ export interface StepRow {
   removed?: number
   /** how many of its steps failed */
   failed?: number
+  /** the ordinary tool result is available in the log (fetch only when expanded) */
+  result?: true
   /** its steps (Step.id), in order */
   steps: string[]
 }
@@ -728,7 +756,7 @@ export interface Job {
   stop?: boolean
   /** a child: its chat's key (t:<address>), working / needs / done, its role and CLI, when it ended */
   chat?: string
-  status?: 'working' | 'needs' | 'done'
+  status?: 'working' | 'needs' | 'done' | 'unknown'
   role?: string
   cli?: string
   ended?: number
@@ -844,6 +872,7 @@ export const cardMessage = (card: UpdateCard, at?: number): Message => ({
 })
 
 export interface Chat {
+  readError?: string
   key: string
   /** the agent's and yours, and Shepherdr's update cards among them */
   messages: Message[]
@@ -860,6 +889,11 @@ export interface Chat {
    *  as the chat scrolls up ("Loading earlier…") */
   top?: boolean
   earlier?: boolean
+  historyLimited?: boolean
+  /** Opaque identity of the current retained log, not its path. */
+  historyKey?: string
+  /** Remote conversation delivery must not retry automatically on a lost link. */
+  remote?: boolean
   /** 3.0's working line over the box: what it does now (empty: "Working"); waits: only waiting (a clock, no spinner) */
   doing?: string
   waits?: boolean
@@ -869,7 +903,7 @@ export interface Chat {
   /** a note at the conversation's end (a lost session being started again) */
   note?: string
   /** 3.0's notice instead of the conversation: opening it, not a chat agent, its log not found, its agent ended */
-  notice?: 'opening' | 'unsupported' | 'none' | 'ended' | 'gone'
+  notice?: 'opening' | 'unsupported' | 'none' | 'ended' | 'gone' | 'history-unavailable' | 'remote-unready'
   /** the turn that runs now: how far it got and its step on now, drawn as one quiet line at the end of the chat */
   live?: TurnActivity
   /** what it started in the background that still runs: subagents, shells, headless agents */
@@ -1025,7 +1059,7 @@ export interface RoleAgent {
   unset?: boolean
   other?: boolean
 }
-export interface AgentPick { agent: string; model?: string | null; effort?: string | null; fast?: boolean; perm?: string | null }
+export interface AgentPick { agent: string; profile?: string | null; model?: string | null; effort?: string | null; fast?: boolean; perm?: string | null }
 
 /** Settings › Agents' model menu, as the window's (mods/chat-models, settings mode; core/agents.js menuFor) */
 export interface ModelMenus {
@@ -1201,7 +1235,12 @@ export interface PullRequest {
 /** what the side panel asks of a task's worktree */
 export type WorktreeAsk = { task: string } & ({ what: 'dir'; path?: string } | { what: 'marks' } | { what: 'files' } | { what: 'file'; path: string } | { what: 'diff' } | { what: 'patch'; path: string } | { what: 'pr' })
 
+export type SourceReadStatus = { machine: string | null; error?: string; pending?: boolean; manual?: boolean; hasGood: boolean }
+
 export interface Snapshot {
+  taskReads?: SourceReadStatus[]
+  spaceReads?: SourceReadStatus[]
+  artifactReads?: SourceReadStatus[]
   terminalTransport?: 'core'
   name: string
   /** Main machine's stable key; its human-facing name is in machines. */
@@ -1243,8 +1282,16 @@ export interface Snapshot {
   sections?: Section[]
 }
 
-export type Action =
+export type Action = (
+  | { type: 'feature-list'; target: import('./feature-route').FeatureTarget }
+  | { type: 'feature-create'; target: import('./feature-route').FeatureTarget; id: string; request: string; name: string; source?: { chat: string; history: string; message: string; text: string }; reconcileOnly?: boolean }
+  | { type: 'feature-rename'; key: string; name: string }
+  | { type: 'feature-status'; key: string; status: 'active' | 'completed' }
+  | { type: 'feature-reopen' | 'feature-start'; key: string }
+  | { type: 'chat-refresh'; chat: string; historyKey?: string }
+  | { type: 'permission-state'; question: string; hash: string }
   | { type: 'permission-info'; question: string; hash: string; command: 'advice' | 'review' }
+  | { type: 'permission-info'; question: string; hash: string; command: 'cancel-advice'; attempt: string }
   | { type: 'evidence'; task: string }
   | { type: 'accept'; task: string; expect?: string; preceding?: string[] }
   | { type: 'later'; task: string; restore?: boolean }
@@ -1254,7 +1301,7 @@ export type Action =
   /** cid: the screen's own id for what it sent, which comes back on the message (Message.cid); reply: the id of the
       message it answers; human: said in the app itself, the only kind of message that can take back a merge yes. Scripts
       leave it off */
-  | { type: 'send'; chat: string; text: string; attachments?: string[]; cid?: string; reply?: string; human?: boolean }
+  | { type: 'send'; chat: string; text: string; attachments?: string[]; cid?: string; reply?: string; human?: boolean; remoteHistory?: string }
   | { type: 'react'; chat: string; message: string; emoji: string }
   /** a secret kept at a level (all, m:<machine>, p:<machine>:<space>), or removed (null); kept on the main machine, so
       it names no chat or place to be passed on by. card: the agent's ask it answers, told once it is kept */
@@ -1263,7 +1310,7 @@ export type Action =
   | { type: 'secret-saved'; chat: string; card: string; name: string; level: string }
   /** fromAlert: a notification's button, which answers only the card the chat still waits on (an old alert's can't
       answer what came after, or a card already settled in words) */
-  | { type: 'answer'; chat: string; question: string; choice: number; choices?: number[]; note?: string; other?: string; fromAlert?: boolean }
+  | { type: 'answer'; chat: string; question: string; choice: number; hash?: string; terminal?: boolean; dismiss?: boolean; choices?: number[]; note?: string; other?: string; fromAlert?: boolean }
   | { type: 'page-send'; chat: string; page: string; text: string }
   | { type: 'page-note'; chat: string; page: string; note: string; target?: string }
   /** an artifact's page sent something, you noted on it, or wrote about it in its viewer: to its keeper. By its place,
@@ -1335,6 +1382,7 @@ export type Action =
   /** chats you have read, each up to its Snapshot.last as the screen saw it. Kept by the machine the screen talks to,
       never sent on to another */
   | { type: 'read'; chats: Record<string, number> }
+) & { featureOwner?: FeatureTaskOwner; taskKey?: string; owner?: string }
 
 /** an agent's terminal as herdr draws it: its recent lines (ANSI), and the pane's size in cells (none from an older
  *  machine) */
@@ -1370,4 +1418,39 @@ export interface UpdateStatus {
   release?: string
   error?: string
   at: number
+}
+
+// Explicit Spaces control requests; never part of ordinary Action / Voice.
+export type RebootMode = 'manual-checkpoint' | 'best-effort-terminal-stop'
+export interface RebootScopeEntry { machine: string | null; name: string; coreId?: string }
+export interface RebootConfirmation {
+  operation: string
+  scope: { owner: string; plan: string | null; targets: string[] | null }[]
+  count: number
+  risk: 'abrupt-work-loss-and-non-atomic-terminal-stop'
+}
+export type RebootRequest =
+  | { op: 'open' }
+  | { op: 'preview'; revision: number; mode: RebootMode; scope: RebootScopeEntry[] }
+  | { op: 'hold' | 'freeze' | 'refresh' | 'cancel' | 'discard'; revision: number }
+  | { op: 'confirm'; revision: number; confirmation: RebootConfirmation }
+  | { op: 'stop'; revision: number; owner: string; target: string; confirmation: RebootConfirmation }
+  | { op: 'release'; revision: number; owner: string }
+  | { op: 'cancel-existing' | 'release-existing'; revision: number; owner: string; operation: string }
+  | { op: 'rearm'; revision: number; owner: string; lane: string }
+  | { op: 'checkpoint'; revision: number; owner: string; target: string; stage: 'checkpointing' | 'acknowledged' | 'exiting' }
+  | { op: 'resume' | 'resume-reconcile'; revision: number; owner: string; target: string }
+  | { op: 'abandon' | 'resume-abandon'; revision: number; owner: string; target: string; inspected: true }
+export interface RebootView { revision: number; state: null | { version: 1; operation: string; mode: RebootMode; phase: string; ready: boolean; pending: unknown } }
+
+export interface RebootPresentationAction { label: string; tone: string; request: RebootRequest }
+export interface RebootPresentation {
+  title: string
+  lines: string[]
+  actions: RebootPresentationAction[]
+  groups: {
+    name: string; status: string; counts: string; detail: string; uncertain: string[]
+    actions: RebootPresentationAction[]
+    targets: { name: string; identity: string; stage: string; detail: string; actions: RebootPresentationAction[] }[]
+  }[]
 }

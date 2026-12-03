@@ -16,16 +16,34 @@ Assistants, Feature Assistants, resumed sessions and **Beside** views. Use the
 existing **Chat / Terminal** switch to change views of the same running agent.
 Opening an already-open view focuses it and keeps its current selection.
 
+Chat follows the running agent's recorded conversation automatically. If a
+message seems late, choose **Refresh** at the top of Chat (native or web).
+Refresh checks the current session's recorded messages again; it does not
+send anything, restart the agent, or clear your draft. If the log cannot be
+read, try Refresh again when it is available. Chat is not a copy of Terminal
+scrollback: commands, menus, output or messages the provider did not record
+in its supported conversation log may be visible only in Terminal.
+
 Feature status includes its live workers, so a waiting Feature Assistant with a
 working worker shows **Working · 1 worker**, rather than Paused. Worker Chat selects
 the main CLI conversation even when Codex also holds internal Auto-review logs.
 Large incoming context messages fold like long replies; expanded text is divided
 into bounded rows, keeping the full message available for Copy.
 
+Use **Ctrl+F** to find literal words and punctuation in the current Chat. Find
+counts each matching occurrence, highlights it, opens folded text or diagram
+source when needed, and can load earlier pages. The web Chat header also has a
+Find button. See [Find in Chat](chat-find.md) for navigation and search limits.
+
 Chat previews supported Mermaid flowcharts inline in both user and agent
 messages. **Show source / Show preview** switches views; **Copy** keeps the
 original Mermaid text. See [inline flowcharts](chat-flowcharts.md) for supported
 syntax, web/mobile behavior and fallback limits.
+
+For a mistaken prompt sent to the wrong agent, use the guided **Discard mistaken
+turn…** action on supported Codex history, or withdraw an unsent held message.
+See [discarding a mistaken turn](chat-context.md) for the exact context boundary,
+provider support and what is not undone.
 
 | Action | Control |
 | --- | --- |
@@ -40,6 +58,34 @@ The **Agents** button opens a right-hand panel listing the space's Assistant and
 running agents, including task workers. **Open** focuses their existing view;
 **Beside** shows the same session alongside the current pane. It does not launch
 another agent. **Sessions** below Spaces remains the saved local Codex history; **Features** is the default tab for named feature work.
+
+## Prepare or stop managed agents
+
+The Spaces **Reboot** control and the control in each machine header open an
+explicit scope preview. Yellow holds managed starts and provides manual
+checkpoint guidance. Red is a separately confirmed, non-atomic best-effort
+terminal stop only on verified compatible owners. Neither reboots a computer.
+See [managed agent controls](reboot-controls-ui.md) for the unknown-count,
+confirmation, release and deliberate recovery boundaries.
+
+## Reconnect a linked machine
+
+In the native Spaces sidebar, **Needs login** means the local core reports that
+the existing SSH link needs to authenticate again. Click **Reconnect** on that
+machine's entry to open `hc machine login` in a local terminal over your current
+view. Answer authentication prompts in the terminal itself; press Ctrl+C there to cancel.
+If you close the view while login is still running, **Continue** reopens the same
+terminal. The status changes when the core reports a new state. If login ends
+without reconnecting, you can try again.
+
+**Connecting…** means the core is trying to connect. **Disconnected** means
+the link is not connected, but does not establish why. **Refresh** only checks
+the link status: the supported manual login command is for links that need
+login, not a general network or core repair. A different core answering on a
+linked machine needs separate attention. Reconnect does not remove or replace
+the link, change trust, close spaces, or stop their terminals. On a narrow sidebar
+rail the action uses a compact symbol (↻ to check or reconnect, › to continue)
+and an accessible description; expand the rail for the full words.
 
 ## Features
 
@@ -93,6 +139,14 @@ Feature records are machine-local `data/workspace-features.json` in Herdr's app
 folder. Native Feature creation currently supports local spaces. Existing remote
 Assistant and task behavior is retained. Ordinary Sessions history still indexes
 Codex logs; named feature records also retain Claude sessions captured by a live view.
+
+## Watch task resource usage
+
+Working tasks show CPU and combined resident memory (RSS) beneath their task
+row and in their task header, also on the web. CPU can exceed 100% when a task
+uses multiple cores. The totals include owned child processes and helpers, not
+other tasks or the machine's overall usage. See [task usage](task-usage.md) for
+scope coverage, sampling, memory units and unavailable states.
 
 ## Review completed work
 
@@ -252,6 +306,11 @@ separate ChatGPT logins separate; the account definitions contain no credentials
 
 In **Space settings → Agents**, select Codex and choose the account beside the
 Assistant's model control. The account is assigned there, not in the chat composer.
+For a linked space, these controls offer the agents and accounts on that space's
+machine. An unavailable saved assignment is not replaced automatically. Choose
+plain Codex explicitly to use that machine's default account; when repairing an
+unavailable account, the role's other settings are retained. If the machine is
+offline, reconnect it before choosing an account.
 Worker and Reviewer choices come from the space, then its legacy machine settings,
 then Everywhere. Each role is a whole choice: selecting plain Codex uses the default
 account, even when an inherited role or Assistant uses a named account. Resetting a
@@ -343,9 +402,15 @@ when reopening that file. A conflicting external change leaves the draft intact;
 refresh automatically. Large read-only pages ask you to reload if the file changes.
 Remote text files are read only. Office and PDF files have no Edit or Save action.
 
+**Find** (Ctrl/Cmd+F in the active document) highlights matching text or cells
+and goes to the matching page/sheet. Enter/Shift+Enter or the arrows step
+through matches; Escape closes Find without altering the file. Bounded or
+unsearchable previews explain their limits. See [Document Find](document-preview.md#find-within-a-document)
+for mode-specific behavior, including searchable PDFs and the web text-prefix limit.
+
 Ctrl+Shift+P selects Preview; Ctrl+Shift+O selects Source in a document pane.
 The equivalent commands are `workspace-document.preview`,
-`workspace-document.source`, and `workspace-document.save`.
+`workspace-document.source`, `workspace-document.find`, and `workspace-document.save`.
 
 Full-buffer editing is limited to 400,000 UTF-16 units and 1 MiB of UTF-8. CSV/TSV
 preview supports 32 MiB files and up to two million records, with 40 rows and 16
@@ -525,3 +590,22 @@ options are retained when available; folder history restores the recorded model,
 thinking level and basic permissions, defaulting to workspace write with approval
 when older logs contain no permission metadata. Session availability depends on
 the original CLI logs still existing and the original account remaining configured.
+
+### Reopening a remote conversation after a restart
+
+A linked machine may still show a kept terminal and its old Assistant or Chat labels
+when the program in front is now a shell. Those labels do not mean its agent is
+running. Chat sends check the current linked core, terminal and foreground agent
+before delivering text, including a held message and a retry. A refused message
+stays available for a deliberate Retry; opening a conversation does not resend it.
+
+Use **Reopen conversation** in a stopped remote Chat, or switch the retained agent
+terminal to Chat. With the updated machine-local helper and a verified saved session,
+this resumes the original conversation in its recorded folder and account. A running
+agent is reused. If the session, owner, account or link cannot be verified, the
+conversation stays stopped; no replacement conversation is invented. Older records
+that lack the session or its ownership identity cannot be used to guess a resume.
+Terminal mode remains available for deliberate manual inspection or input. Free-text
+answers to a blocked remote Codex question use Terminal, because the core has no
+conditional send for that blocked state. These checks do not add remote Feature
+Assistant creation or account setup.

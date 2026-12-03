@@ -1,4 +1,5 @@
 #!/bin/sh
+# feature-launch-capability: 1
 # The PermissionRequest hook of Claude Code (~/.claude/settings.json) and Codex (~/.codex/hooks.json,
 # and a task worker's own `herdr-task _allow`, which hands it what it doesn't allow itself, also on a
 # machine that only runs tasks, where a sync keeps a copy in ~/.local/share/herdr/ask/): lets

@@ -3,6 +3,8 @@
 import os
 import re
 
+from . import admission
+
 from .base import hc_json, now
 from .settings import settings_for
 from .agents import status_word
@@ -46,6 +48,7 @@ class _Folder:
         self.loc = {"folder": folder}
 
 
+@admission.guard('archive-pass', 'scheduler', skip=True)
 def archive_pass(report, folder=None):
     """Archives Done tasks past their folder's Archive Done after, and brings back archived ones
     whose agent works again. A list is only opened (locked, written) when one of its tasks changes."""
@@ -59,11 +62,11 @@ def archive_pass(report, folder=None):
         slug = os.path.basename(p)[:-5]
 
         def due(t):
-            return (ms and t.get("state") == "done" and not t.get("archived") and t.get("done_at")
+            return (not admission.pinned_task(f"{slug}#{t['id']}",t) and ms and t.get("state") == "done" and not t.get("archived") and t.get("done_at")
                     and t0 - max(t["done_at"], t.get("unarchived") or 0) >= ms and f"{slug}#{t['id']}" not in busy)
 
         def back(t):
-            return t.get("archived") and (t.get("state") != "done" or f"{slug}#{t['id']}" in busy)
+            return not admission.pinned_task(f"{slug}#{t['id']}",t) and t.get("archived") and (t.get("state") != "done" or f"{slug}#{t['id']}" in busy)
 
         if busy is None:
             busy = busy_task_keys()

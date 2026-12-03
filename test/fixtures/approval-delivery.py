@@ -1,4 +1,4 @@
-"""Drive real policy/helper persistence with fake hc only; never run the proposed command."""
+"""Drive real policy/helper persistence with fake hc and worker lifecycle; never launch or execute a reviewed command."""
 import importlib.util, json, os, sys, threading
 from pathlib import Path
 from unittest import mock
@@ -11,8 +11,8 @@ def fixture(folder):
  app=Path(folder)/'app'
  spec=importlib.util.spec_from_file_location('delivery_ui',ROOT/'mods/chat/approval-policy.py')
  ui=importlib.util.module_from_spec(spec);spec.loader.exec_module(ui)
- owner={'state':'live','pid':42,'argv':['claude'],'status':{'state':'idle'},'labels':{'herdr.role':'feature','herdr.feature':'fixture-feature','herdr.coordinator.space':'fixture-space'}}
- worker={'state':'live','pid':43,'argv':['claude'],'labels':{'herdr.role':'worker','herdr.task':'FIX-1','herdr.task.space':'fixture-space','herdr.owner':'fixture-owner','herdr.feature':'fixture-feature'}}
+ owner={'state':'live','pid':42,'argv':['claude'],'status':{'state':'working'},'labels':{'herdr.role':'feature','herdr.feature':'fixture-feature','herdr.coordinator.space':'fixture-space'}}
+ worker={'state':'live','pid':43,'argv':['claude'],'status':{'state':'blocked'},'labels':{'herdr.role':'worker','herdr.task':'FIX-1','herdr.task.space':'fixture-space','herdr.owner':'fixture-owner','herdr.feature':'fixture-feature'}}
  entered=threading.Event();resume=threading.Event();errors=[]
  def meta(terminal):
   if threading.current_thread().name=='delivery-poll':entered.set();resume.wait(5)
@@ -34,13 +34,22 @@ def fixture(folder):
   finally:resume.set();thread.join(5)
   if thread.is_alive() or errors:raise AssertionError(errors or 'poll did not finish')
   handback=A.read(path.with_suffix('.status'))
-  call('advice','--request',str(path),'--terminal','fixture-worker','--hash',A.status_key(req))
-  advice_pending=A.read(path.with_suffix('.advice'))
-  advice=A.read(D.ticket_path(path.stem));review_before=(A.store()/'pending'/path.name).read_bytes()
-  with mock.patch.dict(os.environ,{'HC_TERMINAL_ID':'fixture-owner'}):
-   call('advice-input','--id',advice['id'],'--token',advice['token'])
-   call('advise','--id',advice['id'],'--token',advice['token'],'--summary','Copies report.txt to /tmp/shared-report.txt. It may replace that file.',
-        '--detail','Reads the project report and writes outside the project. No network or extra process is apparent beyond cp. The source contents and current destination are unknown; nothing has been run or approved.')
+  review_before=(A.store()/'pending'/path.name).read_bytes()
+  advice_pending=None
+  def complete(job,meta):
+   nonlocal advice_pending
+   advice_pending=A.read(path.with_suffix('.advice'))
+   assert advice_pending['state']=='pending'
+   evidence=D.W.E.evidence(req)
+   assert evidence['stages'][0]['program']=='cp'
+   assert 'report.txt' not in json.dumps(evidence)
+   return {'explanation':'Copies a file; it may replace the destination.',
+           'risks':'May write outside the intended project.',
+           'uncertainties':'Source and destination details were withheld.',
+           'recommendation':'Check the original request before deciding.'}
+  with mock.patch.object(D.W,'start',return_value='fixture-advisor'),mock.patch.object(D.W,'inspect',return_value={'address':'fixture-advisor'}),mock.patch.object(D.W,'observe',side_effect=complete),mock.patch.object(D.W,'stop'),mock.patch.object(A,'resolve_reviewer',side_effect=AssertionError('Advice must not resolve an owner')):
+   assert call('advice','--request',str(path),'--terminal','fixture-worker','--hash',A.status_key(req))['state']=='processing'
+   D.worker_pass();D.worker_pass()
   assert not (path.parent.parent/'ans'/path.name).exists()
   assert review_before==(A.store()/'pending'/path.name).read_bytes()
   assert A.read(path.with_suffix('.status'))==handback

@@ -24,6 +24,29 @@ import sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(os.path.realpath(__file__)))
 
+# Feature operations never run the general --on/install/task dispatch or data migration.
+# The destination already has this bundle, supplied by the protected helper sync.
+if __name__ == "__main__":
+    # Inventory is strictly owner-local and read-only, even on an older
+    # layout. Never run migration/heal or the --on bundle installer for it.
+    if sys.argv[1:2] == ["reboot-inventory"]:
+        from herdr_task.reboot import cli
+        sys.exit(cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["--on"] and sys.argv[3:4] == ["reboot-inventory"]:
+        sys.exit("Reboot inventory uses the installed owner helper through the existing link, not herdr-task --on.")
+    if sys.argv[1:2] == ["reboot-admission"]:
+        from herdr_task.admission import cli
+        sys.exit(cli(sys.argv[2:]))
+    if sys.argv[1:2] == ["--on"] and sys.argv[3:4] == ["reboot-admission"]:
+        sys.exit("Use the installed owner admission helper through the verified link, not --on.")
+    feature_commands = ("feature-catalog", "feature-name")
+    if len(sys.argv) > 1 and sys.argv[1] in feature_commands:
+        from herdr_task.features import cli
+        sys.exit(cli(sys.argv[1], sys.argv[2:]))
+    if len(sys.argv) > 3 and sys.argv[1] == "--on" and sys.argv[3] in feature_commands:
+        # General --on would self-install the bundle, even for a read.
+        sys.exit("Feature operations use the installed owner helper through the existing link, not herdr-task --on.")
+
 # Shepherdr's data in its own folders: moved there once, before anything reads a path (herdr_task/layout.py).
 from herdr_task import layout  # noqa: E402
 

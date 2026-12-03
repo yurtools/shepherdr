@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """Machine-local workspace catalog and feature records. No authentication is read or copied."""
-import fcntl, json, os, re, shlex, sys, tempfile, time, uuid
+import fcntl, json, os, re, shlex, sys, tempfile, uuid
 from pathlib import Path
 from urllib.parse import urlsplit
+# The Feature catalog lives in the helper bundle, not a second desktop database.
+sys.dont_write_bytecode=True
+sys.path.insert(0,str(Path(__file__).resolve().parents[2]/'tasks/bin'))
 ROOT=Path(os.environ.get('HERDR_APP_HOME',str(Path.home()/'.config/herdr-app')))
 def load(path, default):
  try:return json.loads(path.read_text())
@@ -24,11 +27,13 @@ def url(value):
  return v
 
 def main(command,p):
+ if command=='features' or command in ('feature-create','feature-get','feature-update','feature-name'):
+  from herdr_task.features import legacy
+  return legacy(command,p,ROOT)
  data=ROOT/'data';data.mkdir(parents=True,exist_ok=True)
  with (data/'workspace-state.lock').open('a') as lock:
   fcntl.flock(lock,fcntl.LOCK_EX)
   catpath=data/'workspace-launchers.json';cat=load(catpath,{'chats':[{'id':'chatgpt','name':'ChatGPT','url':'https://chatgpt.com/','profile':'default'}],'hidden_agents':[]})
-  path=data/'workspace-features.json';features=load(path,{})
   if command=='catalog':
    programs=load(ROOT/'programs.json',{}).get('programs',{})
    import shutil
@@ -72,28 +77,6 @@ def main(command,p):
      for k in ('url','name','target','tab','terminal','open'):
       if k in p:row[k]=url(p[k]) if k=='url' else p[k]
    if command!='browser-get':atomic(bp,pages)
-   return row
-  if command=='features':return {'features':list(features.values())}
-  if command=='feature-create':
-   name=str(p.get('name') or 'New feature').strip()[:80]
-   if not p.get('space'):raise ValueError('Choose a space first.')
-   ident=uuid.uuid4().hex
-   row={k:v for k,v in p.items() if k in ('space','folder','settings','context','source','autoName')}
-   row.update(id=ident,name=name,created=int(time.time()*1000),status='active',started=False);features[ident]=row;atomic(path,features);return row
-  if command in ('feature-get','feature-update','feature-name'):
-   row=features.get(p.get('id'))
-   if not row:raise ValueError('This feature is no longer available.')
-   if command=='feature-name' and not row.get('autoName'):return row
-   if command!='feature-get':
-    if p.get('name'):row['autoName']=False
-    allowed=('name',) if command=='feature-name' else ('name','status','tab','pane','session','home','argv','terminal','model','effort','sandbox','approval','kind','view')
-    # The absence of a session on a legacy record is not proof it never ran.
-    # Only newly created records can explicitly say they have not started.
-    if command=='feature-update' and p.get('started') is True:row['started']=True
-    for k in allowed:
-     if k in p:row[k]=str(p[k]).strip()[:80] if k=='name' else p[k]
-    if not row['name']:raise ValueError('Enter a name.')
-    atomic(path,features)
    return row
   raise ValueError('Unknown workspace operation.')
 if __name__=='__main__':

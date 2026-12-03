@@ -1,7 +1,8 @@
 import {expect,test,mock} from 'bun:test';
 import {fakeHerdr} from './fake-herdr';
 mock.module('herdr',()=>fakeHerdr({}));
-const {launcherAgents,executeTerminalClipboard}=await import('../lib/workspace-store.js');
+// Test the installed mod's copy: its shared core imports resolve within the mod.
+const {launcherAgents,executeTerminalClipboard}=await import('../mods/workspace-launchers/workspace-store.js');
 const {skillSuggestions}=await import('../mods/chat/slash.js');
 import {commandList,match} from '../core/slash.js';
 test('configured account launchers appear first even when not returned by knownAgents',()=>{

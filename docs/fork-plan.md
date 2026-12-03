@@ -12,8 +12,8 @@ is Yurherdr; the repository remains `yurtools/shepherdr` and the runtime's
 | --- | --- | --- | --- |
 | 1 | Agent workspace | Terminal-first native openings; same-session Chat / Terminal; collapsible activity; wide chat; extra views beside existing agents | Codex/Claude Code Chat and space roles; other CLI launchers are Terminal only |
 | 2 | Features and coordination | Named Feature Assistants alongside the space Assistant; own task ownership; shared Worker / Reviewer settings; sidebar activity includes workers | Local spaces; integration checkout is not created automatically; worker/task worktree settings control code isolation |
-| 3 | Accounts and agent controls | Named Codex profiles retained through launch/resume/fork/restart; model/thinking/permissions; Feature role override; skills picker and `/status` | Named profiles are Codex-only; authentication remains in each CLI's account home |
-| 4 | Project files and documents | Persistent space-rooted tree; separate text editing and preview panes; read-only PDF pages; indexed CSV/TSV pages and bounded Markdown/source; lexical highlighting; DOCX/Excel content; file references and links; multi-repository native Changes | Bounded [document previews](document-preview.md); large text/table reads need Python on the file machine; native PDF needs local Linux/macOS with Poppler; multi-repository Changes is native-only |
+| 3 | Accounts and agent controls | Named Codex profiles retained through launch/resume/fork/restart; model/thinking/permissions; Feature role override; skills picker and `/status`; [scoped managed reboot preparation and best-effort stop](reboot-controls-ui.md) | Manual checkpoint only; non-atomic terminal stop on compatible verified owners, not OS-wide readiness. Named profiles are Codex-only; authentication remains in each CLI's account home |
+| 4 | Project files and documents | Persistent space-rooted tree; separate text editing and preview panes; read-only PDF pages; indexed CSV/TSV pages and bounded Markdown/source; lexical highlighting; document Find with page/cell highlights; DOCX/Excel content; file references and links; multi-repository native Changes | Bounded [document previews](document-preview.md); large text/table reads need Python on the file machine; native PDF needs local Linux/macOS with Poppler; multi-repository Changes is native-only |
 | 5 | Approvals | Role defaults, bounded exact/prefix rules, Assistant review, native Codex handoff, source-labeled history and future rules from history | Codex owns its final native decision; old contextless history is not guessed |
 | 6 | Sessions and project instructions | Space-scoped history below Spaces; click to resume/focus; preview/Open dialog; role-specific additions to current global prompts | General remote/non-Codex history indexing remains limited |
 | 7 | Browser pages and launchers | Persistent native browser pages, editable URLs, configured chat shortcuts, profile isolation, Manage launchers and system-browser fallback | Launchers do not add role adapters; website verification can fail; pages do not inherit Codex skills or login |
@@ -49,8 +49,16 @@ switches views without launching another account or claiming a companion's agent
 `herdr-task` maintains task records, ownership, scheduling and approval policy.
 The Bun service and React web app reuse shared logic, with explicit native/web
 boundaries documented in [parity scope](parity.md).
+The [machine-owned Feature catalog contract](feature-catalog.md) is the record
+and helper foundation for remote Features; remote launch remains guarded.
 
-Feature records have durable IDs independent of tabs and panes. Worker ownership
+Feature records have durable IDs independent of tabs and panes. The linked
+owner catalog and [gated native fresh-start/view contract](feature-launch.md)
+are implemented as callable machinery, including exact recovery, task ownership,
+and the [gated Stage 4 web view](feature-web.md). Remote Feature controls
+remain disabled: [Stage 5 integrated source acceptance](feature-acceptance.md)
+found and addressed fixture-reproducible gaps, but independent linked runtime
+acceptance and host-action safety prerequisites remain outstanding. Worker ownership
 is bound to those records; a working worker keeps the Feature active even when
 its coordinating conversation waits. Native terminal status is a word, unlike
 `hc get`'s status object, so state interpretation normalizes both forms.

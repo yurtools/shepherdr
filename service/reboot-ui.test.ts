@@ -1,0 +1,149 @@
+import { test, expect } from 'bun:test'
+import { rebootAction } from './reboot-ui.ts'
+import { preparationScreen, STOP_NOW, CHECKPOINT } from '../core/reboot-ui.js'
+import { stopConfirmation } from '../core/reboot-control.js'
+import type { RebootPresentation, RebootScopeEntry } from '../web/shared/types.ts'
+import { fakeOwners, fixtureScope } from '../test/fixtures/reboot-ui-owners.ts'
+
+const local = [fixtureScope[0]]
+async function setup(mode=STOP_NOW,scope:RebootScopeEntry[]=fixtureScope){
+  const f=fakeOwners()
+  let v:any=await rebootAction(f.hub,{op:'open'})
+  const go=async(op:string,extra:any={})=>{
+    v=await rebootAction(f.hub,{op,revision:v.revision,...extra} as any);return v
+  }
+  await go('preview',{mode,scope})
+  return {f,go,view:()=>v,screen:()=>preparationScreen(v,scope) as unknown as RebootPresentation}
+}
+test('preview deduplicates actual owner and excludes unsupported, offline and temporary routes',async()=>{
+  const {f,go,view,screen}=await setup()
+  expect(view().state.owners).toHaveLength(4)
+  expect(screen().groups.find(g=>g.name.includes('Workshop alias'))?.status).toBe('Available for preview')
+  expect(screen().lines.join(' ')).toContain('4 observed managed agent(s) · 1 owner(s) with unknown counts')
+  expect(f.calls.filter(c=>c.op==='inventory')).toHaveLength(3)
+  expect(f.calls.every(c=>['inventory','status'].includes(c.op))).toBe(true)
+  await go('hold');await go('freeze')
+  expect(view().state.plan.verifiedCount).toBe(3)
+  expect(view().state.plan.unknownOwners).toEqual(['core-offline','core-old'])
+  expect(screen().groups.find(g=>g.name.startsWith('Older core'))?.counts).toContain('Eligible count unknown')
+  expect(screen().groups.find(g=>g.name.includes('Workshop'))?.uncertain[0]).toContain('Observed dependent child')
+  expect(screen().groups.find(g=>g.name.startsWith('Offline desk'))?.counts).toBe('Agent count unknown')
+  expect(f.calls.filter(c=>c.op==='stop')).toHaveLength(0)
+  expect(view().state.ready).toBe(false)
+  const confirm=stopConfirmation(view().state.plan)
+  await go('confirm',{confirmation:confirm})
+  expect(f.calls.filter(c=>c.op==='stop')).toHaveLength(0)
+  await go('cancel')
+  expect(view().state.plan.invalidated).toBe(true)
+  expect(screen().groups.flatMap(g=>g.targets.flatMap(t=>t.actions)).some(a=>a.request.op==='stop')).toBe(false)
+  for(const owner of ['core-local','core-peer'])await go('release',{owner})
+  expect(view().state.phase).toBe('released')
+  expect(f.calls.filter(c=>c.op==='rearm')).toHaveLength(0)
+  await go('discard')
+  expect(view().state).toBeNull()
+})
+test('stale revision, drift and duplicate clicks cannot dispatch a later or replacement target',async()=>{
+  const {f,go,view}=await setup()
+  await go('hold');await go('freeze')
+  const confirm=stopConfirmation(view().state.plan), oldRevision=view().revision
+  await go('confirm',{confirmation:confirm})
+  const stop={op:'stop',owner:'core-local',target:'a'.repeat(64),confirmation:confirm}
+  await expect(rebootAction(f.hub,{...stop,revision:oldRevision} as any)).rejects.toThrow('changed')
+  const rev=view().revision
+  const result=await Promise.allSettled([rebootAction(f.hub,{...stop,revision:rev} as any),rebootAction(f.hub,{...stop,revision:rev} as any)])
+  expect(result.filter(x=>x.status==='fulfilled')).toHaveLength(1)
+  expect(f.calls.filter(c=>c.op==='stop')).toHaveLength(1)
+  const reopened:any=await rebootAction(f.hub,{op:'open'})
+  f.drift()
+  const r:any=await rebootAction(f.hub,{...stop,target:'b'.repeat(64),revision:reopened.revision} as any)
+  expect(r.state.plan.invalidated).toBe(true)
+  expect(r.state.confirmation).toBeNull()
+  expect(r.state.error).toContain('Reconfirm')
+  expect(f.calls.filter(c=>c.op==='stop')).toHaveLength(1)
+  await expect(rebootAction(f.hub,{...stop,revision:r.revision} as any)).rejects.toThrow('not available')
+})
+test('route reassignment blocks all later steps; no alias substitute',async()=>{
+  const {f,go,view}=await setup()
+  await go('hold');await go('freeze');const confirmation=stopConfirmation(view().state.plan)
+  await go('confirm',{confirmation});f.routeDrift()
+  await go('stop',{owner:'core-local',target:'a'.repeat(64),confirmation})
+  expect(view().state.plan.invalidated).toBe(true)
+  expect(f.calls.filter(c=>c.op==='stop')).toHaveLength(0)
+})
+test('manual mode never calls red or sends; acknowledgement is not stop evidence',async()=>{
+  const {f,go,view,screen}=await setup(CHECKPOINT,local)
+  await go('hold');await go('freeze')
+  for(const stage of ['checkpointing','acknowledged','exiting'])await go('checkpoint',{owner:'core-local',target:'a'.repeat(64),stage})
+  expect(screen().groups[0].targets[0].stage).toContain('manual report')
+  await go('refresh')
+  expect(view().state.ready).toBe(false)
+  expect(f.calls.filter(c=>c.op==='stop'||c.op==='confirm')).toHaveLength(0)
+  await go('cancel');await go('release',{owner:'core-local'})
+  await go('rearm',{owner:'core-local',lane:'scheduler'})
+  expect(f.calls.filter(c=>c.op==='rearm')).toHaveLength(1)
+})
+test('only fresh all-owner stopped evidence establishes ready; release and resume are deliberate',async()=>{
+  const {f,go,view}=await setup(STOP_NOW,local)
+  await go('hold');await go('freeze');const confirmation=stopConfirmation(view().state.plan)
+  await go('confirm',{confirmation})
+  for(const target of ['a','b'].map(x=>x.repeat(64)))await go('stop',{owner:'core-local',target,confirmation})
+  expect(view().state.ready).toBe(false) // receipt alone
+  await go('refresh');expect(view().state.ready).toBe(true)
+  const reopened:any=await rebootAction(f.hub,{op:'open'});expect(reopened.state.ready).toBe(false)
+  await go('release',{owner:'core-local'});expect(view().state.ready).toBe(false)
+  expect(f.calls.filter(c=>c.op==='resume'||c.op==='rearm')).toHaveLength(0)
+  await go('resume',{owner:'core-local',target:'a'.repeat(64)})
+  expect(f.calls.filter(c=>c.op==='resume')).toHaveLength(1)
+})
+test('lost stop receipt persists invalidation; only reconcile/cancel, no retry',async()=>{
+  const {f,go,view}=await setup(STOP_NOW,local)
+  await go('hold');await go('freeze');const confirmation=stopConfirmation(view().state.plan)
+  await go('confirm',{confirmation});f.loseStop()
+  await go('stop',{owner:'core-local',target:'a'.repeat(64),confirmation})
+  expect(view().state.plan.invalidated).toBe(true)
+  await go('refresh')
+  expect(view().state.details['core-local'].admission.claim.kind).toBe('reboot-stop')
+  await go('cancel')
+  await expect(go('release',{owner:'core-local'})).rejects.toThrow('not drained')
+  await go('abandon',{owner:'core-local',target:'a'.repeat(64),inspected:true})
+  await go('release',{owner:'core-local'})
+  expect(f.calls.filter(c=>c.op==='stop')).toHaveLength(1)
+})
+test('local-only and missing direct owner scope; unknown identities never red-confirm',async()=>{
+  const {f,go,view,screen}=await setup(STOP_NOW,[...local,{machine:'temporary',name:'Temporary',coreId:'core-temp'},{machine:'unlinked',name:'Not linked',coreId:'core-other'}])
+  expect(view().state.missing).toHaveLength(2)
+  expect(screen().groups.filter(g=>g.counts==='Agent count unknown')).toHaveLength(2)
+  await go('hold');await go('freeze')
+  await expect(go('confirm',{confirmation:stopConfirmation(view().state.plan)})).rejects.toThrow('No confirmable')
+  expect(f.calls.every(c=>c.owner==='core-local')).toBe(true)
+})
+
+test('another controller hold can be cancelled and released only by its exact owner operation; no adoption',async()=>{
+  const f=fakeOwners()
+  f.state['core-local'].hold={operation:'previous-controller',cancelled:false}
+  f.state['core-local'].lanes=Object.fromEntries(Object.keys(f.state['core-local'].lanes).map(l=>[l,null]))
+  let v:any=await rebootAction(f.hub,{op:'open'})
+  v=await rebootAction(f.hub,{op:'preview',revision:v.revision,mode:STOP_NOW,scope:local})
+  const screen=preparationScreen(v,local) as unknown as RebootPresentation
+  expect(screen.groups[0].detail).toContain('previous-controller')
+  expect(screen.actions.some(a=>a.request.op==='hold')).toBe(false)
+  await expect(rebootAction(f.hub,{op:'cancel-existing',revision:v.revision,owner:'core-local',operation:'wrong'})).rejects.toThrow('changed')
+  v=await rebootAction(f.hub,{op:'cancel-existing',revision:v.revision,owner:'core-local',operation:'previous-controller'})
+  expect(f.state['core-local'].hold.cancelled).toBe(true)
+  v=await rebootAction(f.hub,{op:'release-existing',revision:v.revision,owner:'core-local',operation:'previous-controller'})
+  expect(f.state['core-local'].hold).toBeNull()
+  expect(v.state.plan).toBeNull()
+  expect(f.calls.filter(c=>['stop','resume','rearm','confirm'].includes(c.op))).toHaveLength(0)
+})
+
+test('a deduplicated alias changing owner invalidates scope instead of following it',async()=>{
+  const {f,go,view}=await setup()
+  await go('hold');await go('freeze');const confirmation=stopConfirmation(view().state.plan)
+  await go('confirm',{confirmation});f.aliasDrift()
+  await go('stop',{owner:'core-local',target:'a'.repeat(64),confirmation})
+  expect(view().state.plan.invalidated).toBe(true)
+  expect(f.calls.filter(c=>c.op==='stop')).toHaveLength(0)
+  await go('cancel')
+  await go('release',{owner:'core-peer'})
+  expect(f.state['core-peer'].hold).toBeNull() // still the original frozen primary
+})

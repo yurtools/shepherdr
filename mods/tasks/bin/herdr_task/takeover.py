@@ -4,11 +4,13 @@ import json
 import os
 import re
 
+from . import admission
+
 from .base import APP_HOME, beside_store, git, hc_json, now, run, STORE, stop_note
 from .settings import AGENTS, argv_for, settings_for
 from .agents import fit, from_person, log_tail, said
 from .provider import provider_cut, provider_error
-from .launch import brief, launch, parent_for
+from .launch import brief, launch, task_parent
 
 
 # ---- which CLIs a machine can run -----------------------------------------------------------
@@ -198,9 +200,12 @@ def handover(s, t, running, kind, reason, log):
             f"The chat so far (latest last):\n{chat_tail(log) or 'none'}\n</herdr-backup>")
 
 
+@admission.guard('provider-takeover', 'recovery')
 def takeover(s, t, k, row, log, report):
     """A task worker's provider row is over: its backup takes over (once per task), or the row's
     reason says why none did. Returns the row to keep, or None when the backup started."""
+    if admission.prepared_terminal(k) or admission.prepared_worker(s.key(t), (t.get("agents") or [None])[-1]):
+        return {**row, "stale":True, "deferred":True}
     if row.get("handled") or not takes_over(row.get("reason")):
         return row
     row["handled"] = True
@@ -219,7 +224,7 @@ def takeover(s, t, k, row, log, report):
     t["backup"] = {"from": running, "to": kind, "why": row["reason"], "at": now(), "from_address": k["address"], "state": "starting"}
     s.dirty = True
     try:
-        parent = parent_for((t["agents"][-1] if t.get("agents") else {}).get("parent"), space, t.get("feature"))
+        parent = task_parent(t, space, (t["agents"][-1] if t.get("agents") else {}).get("parent"))
         text = handover(s, t, running, kind, row["reason"], log) + "\n\n" + brief(s, t, parent, space, argv)
         a = launch(s, t, argv, space, text, parent=parent)
     except Exception as e:  # never a second try: the person decides

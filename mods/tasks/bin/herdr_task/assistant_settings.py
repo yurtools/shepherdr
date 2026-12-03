@@ -11,11 +11,15 @@ import hashlib
 import json
 import os
 import sys
+from pathlib import Path
+
+from . import admission
 
 from .base import addon_off, hc_json, MAX_RUNNING, now, run, STORE
 from .settings import DEFAULTS, LOCAL_MACHINE, MUST_WORDS, SETTINGS, agent_key, bare, read_settings, resolve_layers
 from .launch import coordinators, is_coordinator
-from . import reactions
+from . import reactions, feature_tasks as FT
+from .base import Fail
 
 # What an Assistant was last told, on its terminal: "review:1a2b3c,merge:…", a short hash of each line.
 LABEL = "herdr.settings"
@@ -202,6 +206,7 @@ def cmd_session_note(args):
         sys.stdout.write(json.dumps(" " + text, ensure_ascii=False)[1:-1])
 
 
+@admission.guard('settings-news', 'news', skip=True)
 def settings_pass(report, quiet):
     """Tells each live Assistant here what changed in its settings since it was last told (its
     LABEL), in one message. One without the label (started before this) gets the whole block once
@@ -213,6 +218,8 @@ def settings_pass(report, quiet):
         mtime = os.path.getmtime(SETTINGS)
     except OSError:
         mtime = 0
+    if mtime*1000 < (admission.cutoff("news") or 0):
+        return  # no stale settings prompt after preparation
     try:
         with open(STATE) as f:
             st = json.load(f)
@@ -220,22 +227,40 @@ def settings_pass(report, quiet):
         st = {}
     if st.get("mtime") == mtime and now() - (st.get("at") or 0) < EVERY_MS:
         return
-    tmp = f"{STATE}.{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
-        json.dump({"mtime": mtime, "at": now()}, f)
-    os.replace(tmp, STATE)
+    st.update(mtime=mtime,at=now())
+    notices=st.setdefault("nativeNotices",{})
+    def save_state():
+        FT.F.atomic(Path(STATE),st,durable=True)
+    save_state()
     from .news import news_send, READ
     d = read_settings()
-    for addr in coordinators():
+    for addr in dict.fromkeys([*coordinators(), *sorted(FT.feature_addresses(hc_json))]):
         k = hc_json("get", addr) or {}
         if k.get("state") != "live" or not is_coordinator(k):
             continue
         labels = k.get("labels") or {}
+        binding = None
+        if labels.get("herdr.role") == "feature":
+            try:
+                verified, k, binding = FT.owner(space_of(k), labels.get("herdr.feature"), hc=hc_json, allow_native=True)
+                if verified != addr:
+                    continue
+                labels = k.get("labels") or {}
+            except Fail:
+                continue
+        elif labels.get("herdr.feature"):
+            continue
         rs = rows(space_of(k), d)
         had = parse(labels.get(LABEL))
         now_digest = parse(digest(rs))
+        notice_key=json.dumps(binding,sort_keys=True) if binding else None
         if had == now_digest:
+            if notice_key and notice_key in notices:
+                notices.pop(notice_key);save_state()
             continue
+        if notice_key and notices.get(notice_key)==digest(rs):
+            continue  # acknowledged or uncertain previous dispatch; no replay
+
         if had is None:
             if not k.get("turn"):
                 continue  # just started: its hook is about to tell it
@@ -250,11 +275,36 @@ def settings_pass(report, quiet):
                 run(["hc", "label", addr, f"{LABEL}={digest(rs)}"])
                 continue
             text = notice(changed)
-        if not news_send(addr, text):
+        if binding:
+            from .news import typing
+            if typing(addr):
+                continue
+            # Persist a bounded claim for this durable owner/digest before
+            # input. A lost reply or crash cannot send it a second time.
+            notices[notice_key]=digest(rs)
+            save_state()
+            sent = FT.guarded_send(addr, text, binding, k)
+            if sent is None:
+                # Unknown delivery must not be automatically replayed. The next
+                # settings digest (or session-note hook) can supersede this.
+                report.setdefault("settings_unconfirmed", []).append({"to": addr})
+                continue
+            elif not sent:
+                notices.pop(notice_key,None);save_state()
+                continue
+            try:
+                verified, latest, _ = FT.owner(binding["space"], binding["feature"], binding, check_only=True)
+                if verified != addr or FT.R.stamp(latest, addr) != FT.R.stamp(k, addr):
+                    continue
+            except Fail:
+                continue
+        elif not news_send(addr, text):
             continue  # busy with the person: next time
         run(["hc", "label", addr, f"{LABEL}={digest(rs)}"])
         on = next(r for r in rs if r["key"] == "reactions")["value"]
         run(["hc", "label", addr, f"{reactions.LABEL}={on}"])
+        if notice_key:
+            notices.pop(notice_key,None);save_state()
         report.setdefault("settings", []).append({"to": addr, "changed": [r["key"] for r in changed]})
         if str(labels.get(READ)) == str(k.get("turn")) and addr not in quiet:
-            quiet[addr] = {"turn": k.get("turn"), "at": now()}
+            quiet[addr] = {"turn": k.get("turn"), "at": now(), **({FT.BINDING:binding} if binding else {})}

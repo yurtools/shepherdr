@@ -1,3 +1,6 @@
+import { readRoleCatalog } from "./role-catalog.ts";
+import { webFeatures, requireWebFeatures } from "./web-features.ts";
+import { featureChat } from "../web/shared/feature-route.ts";
 // The Shepherdr service: one per machine, always on (user systemd / launchd). It does Shepherdr's background work
 // and serves the web app with its live updates, on 127.0.0.1 only; the tailnet reaches it through
 // tailscale serve --set-path /shepherdr (never funnel).
@@ -27,14 +30,15 @@ import { windowSection, setWindow, offList, offPlugins } from "./window.ts";
 import { record, deleteAll, note as noteUsage, followSwitch, isOn as insightsOn, logLines } from "./usage.ts";
 import { insightsSummary } from "./voice-data.ts";
 import { Chats } from "./chats.ts";
-import { act, findMachines, hc as hcRun } from "./actions.ts";
+import { act, refreshChatRead, findMachines, hc as hcRun } from "./actions.ts";
+import { rebootAction } from "./reboot-ui.ts";
 import { AgentWatch } from "./watch.ts";
-import { Compat, activity, newsKey, placeKey } from "./compat.ts";
+import { Compat, activity, placeKey } from "./compat.ts";
 import { keep, served as fileResponse, smaller } from "./media.ts";
 import { Asks } from "./asks.ts";
 import { Jobs } from "./jobs.ts";
 import { terminalBridge } from "./terminal.ts";
-import { worktree } from "./worktree.ts";
+import { checkedWorktree, worktree } from "./worktree.ts";
 import * as W from "../core/worktree.js";
 import * as SPm from "../core/spaces.js";
 import { browserRelay } from "./browser.ts";
@@ -43,7 +47,7 @@ import { hearing, type HearIO, type Hearing } from "./voice-hear.ts";
 import { voiceTool, type VoiceIO, type Where } from "./voice-tools.ts";
 import { Artifacts } from "./artifacts.ts";
 import { TaskLogs } from "./task-logs.ts";
-import { Settings, onWritten, PUSH, pushBody } from "./settings.ts";
+import { Settings, onWritten, PUSH, ROLE_PUSH, pushBody } from "./settings.ts";
 import { Secrets, SecretsHome } from "./secrets.ts";
 import { Agents } from "./agents.ts";
 import { Machines } from "./machines.ts";
@@ -130,11 +134,14 @@ const ownLink = () => (me ? webLink(me.dns, hp) : null);
 const live = new Live(hub, store, () => me, VERSION, ownLink);
 const compat = new Compat();
 const model = new Model(hub, live);
+compat.features = webFeatures(hub,compat,()=>model.rebuild(),()=>!offList().includes("machines"));
+if(compat.features) setInterval(()=>compat.features?.refreshAll(),8000);
 live.chats = new Chats(hub);
 live.compat = compat;
 compat.reader = (a) => live.chats?.reader(a) ?? null;
 // the chat scrolled to its top: the page before (as the window's loadEarlier)
 (compat as any).earlier = (a: string) => live.chats?.earlier(a);
+compat.refreshChat = (a, historyKey) => live.chats!.refresh(a, historyKey);
 const push = new Push(() => (me ? webOrigin(me.dns, hp) : "https://herdr.dev"));
 // only the machine that serves the web app sends push alerts (its pages subscribed there): never two of one alert
 const pushSend = push.send.bind(push);
@@ -268,14 +275,19 @@ setTimeout(() => void readDefaults(), 3000);
 setInterval(() => void readDefaults(), 10 * 60_000);
 // a change made on the web goes to the other machines' herdr-task as the window's does (one push at a time)
 let pushing: Promise<unknown> = Promise.resolve();
-onWritten((file) => { pushing = pushing.then(() => Promise.all(model.machineNames().map((m) => exec(hub, ["sh", "-c", PUSH, "sh", pushBody(file, m)], m).catch(() => null)))); });
+onWritten((file,previous,roleTarget) => {
+  pushing = pushing.then(() => Promise.all(model.machineNames()
+    .filter(m=>(!roleTarget||roleTarget.machine===m)&&(!previous||pushBody(previous,m)!==pushBody(file,m)))
+    .map(m=>exec(hub, ["sh","-c",roleTarget?ROLE_PUSH:PUSH,"sh",pushBody(file,m),...(roleTarget?[roleTarget.owner]:[])],m).catch(()=>null))));
+});
 settings.on(() => { model.rebuild(); void tailnet(); });
 settings.start();
 const artifacts = new Artifacts();
 compat.artifacts = artifacts;
 // other machines' artifacts, read there through herdr-core
+compat.verifyTaskRead = row => model.verifyTaskRead(row);
 artifacts.hub = hub;
-artifacts.machines = () => model.machineNames();
+artifacts.machines = () => model.taskMachines();
 artifacts.on(() => model.rebuild());
 // a task's chat logs, for its older artifacts that name no task (its Artifacts tab)
 const taskLogs = new TaskLogs();
@@ -313,7 +325,7 @@ compat.shared = { value: (k) => model.value(k), set: (k, v) => store.set(k, v) }
 store.on(() => model.rebuild());
 void store.load().catch(() => {});
 const snapshotOf = (b: Parameters<NonNullable<typeof model.onBuild>>[0]) => live.setSnapshot(alertNewAnd(compat.snapshot({
-  host: me?.host ?? "this machine", user: me?.name ?? "You", spaces: b.spaces, sections: b.sections, rows: b.rows, artifacts: artifacts.list, automations: b.automations,
+  host: me?.host ?? "this machine", user: me?.name ?? "You", spaces: b.spaces, sections: b.sections, rows: b.rows, artifacts: artifacts.list, automations: b.automations, taskReads: model.taskReadStatus(), spaceReads:model.spaceReadStatus(), artifactReads: artifacts.readStatus(),
   settings: [...settings.sections(webNow ?? ownLink(), b.spaces.map((s: any) => ({ id: s.id, name: s.name, machine: s.machine ?? null })), b.machines, me?.host ?? "this machine",
     // Settings › Autopilot (Everywhere's and each space's own), while its add-on is on
     offList().includes("autopilot") ? null : { everywhere: model.pilotEverywhere, trigger: (id) => model.pilotKnown(id)?.trigger }),
@@ -324,18 +336,11 @@ const snapshotOf = (b: Parameters<NonNullable<typeof model.onBuild>>[0]) => live
     windowSection((k) => model.value(k))], off: offList(), offPlugins: offPlugins(),
   // every machine the window's sidebar lists: one not connected reads "Offline" (or "Connecting…") under its header
   // in the order the person dragged them into (SHEP-153): this computer first until then
-  machines: (SPm.byMachineOrder as any)([{ name: me?.host ?? "this machine", here: true, state: "connected", coreId: host.me?.id }, ...b.known.map((m) => ({ name: m.name, here: false, state: m.state, coreId: host.machines.get(m.name)?.id ?? undefined }))],
+  machines: (SPm.byMachineOrder as any)([{ name: me?.host ?? "this machine", here: true, state: "connected", coreId: host.me?.id }, ...b.known.map((m) => ({ name: m.name, here: false, state: m.state, coreId: m.coreId ?? host.machines.get(m.name)?.id ?? undefined }))],
     (SPm.machineOrderOf as any)(model.value("spaces-chat")), (m: { name: string; here: boolean }) => (m.here ? null : m.name)),
 })));
-// a task that moved on (accepted, done) changes its news lines in its Assistant's chat, whose conversation may not move:
-// open chats are told again (compat.chat reads the rows the snapshot just took)
-let newsWas: string | null = null;
-model.onBuild = (b) => {
-  snapshotOf(b);
-  const now = newsKey(b.rows);
-  if (newsWas !== null && now !== newsWas) live.chats?.refreshAll();
-  newsWas = now;
-};
+// Live reconciles watched chat dependencies after Compat takes the snapshot.
+model.onBuild = snapshotOf;
 model.start();
 
 // The Web add-on (Shepherdr settings > Window > Add-ons, Everywhere's "off" in ~/.config/shepherdr/settings.json): off, the web
@@ -619,6 +624,16 @@ async function doAction(body: any): Promise<Response> {
       const sp = level !== "all" && !level.startsWith("m:") ? model.spaceById(level) : null;
       const folder = sp ? (await exec(hub, ["git", "-C", sp.folder || "~", "rev-parse", "--show-toplevel"], sp.machine ?? null).catch(() => null))?.stdout.trim() || sp.folder : null;
       let value = typeof body.value === "string" ? body.value : null;
+      let roleTarget: import('./settings.ts').RoleTarget|undefined;
+      if(body.key.startsWith('role.')&&sp?.machine){
+        if(offList().includes('machines'))throw new Error('Other machines is disabled.');
+        const catalog=await readRoleCatalog(hub,compat,level,body.owner);
+        if(catalog.readOnly)throw new Error('This owner keeps its own role settings. Change them on that machine.');
+        const pick=value===null?null:JSON.parse(value);
+        if(pick&&(!catalog.menus[pick.agent]||(pick.profile&&!catalog.profiles.some((p:any)=>p.id===pick.profile))))throw new Error('The chosen agent or account is unavailable on this machine.');
+        if(!catalog.owner)throw new Error('The owner core is not verified.');
+        roleTarget={machine:sp.machine,owner:catalog.owner};
+      }
       // Autopilot's schedule: herdr-task knows its words first (Custom…), as the window's
       if (body.key === "autopilot.every" && value !== null) value = await checkEvery(value);
       // Home Assistant's Make home space (and turning it on), as the window's: herdr-task's home round makes one
@@ -632,7 +647,7 @@ async function doAction(body: any): Promise<Response> {
           exec(hub, ["git", "-C", folder || sp.folder || "~", "show-ref", "--verify", "--quiet", ref], sp.machine ?? null).catch(() => null)))).some((r) => r?.code === 0);
         if (!there) return json({ ok: false, error: SC.BASE.missing(want) });
       }
-      settings.set(body.key, value, level, sp ? { id: sp.id, name: sp.name, machine: sp.machine ?? null, folder } : null);
+      settings.set(body.key, value, level, sp ? { id: sp.id, name: sp.name, machine: sp.machine ?? null, folder } : null,roleTarget);
       if (body.key.startsWith("autopilot.")) { await model.readAutopilot(); model.rebuild(); }
       return json({ ok: true });
     } catch (err) { return json({ ok: false, error: (err as Error).message }); }
@@ -661,7 +676,7 @@ async function doAction(body: any): Promise<Response> {
   if (body?.type === "role-info") {
     // Settings › Agents' model menu (the window's, settings mode): every installed CLI's models, levels, Fast and
     // permission modes, and the person's pinned and recent models
-    try { if (!settings.choices) await readDefaults(); return json({ ok: true, menus: settings.choices?.menus ?? {}, permDefault: settings.choices?.permDefault ?? {}, picks: (compat.agents as any).picks(), clis: await compat.agents!.choices(null) }); }
+    try { if(typeof body.level==='string')return json({ok:true,...await readRoleCatalog(hub,compat,body.level,body.owner)}); if (!settings.choices) await readDefaults(); return json({ ok: true, menus: settings.choices?.menus ?? {}, permDefault: settings.choices?.permDefault ?? {}, picks: (compat.agents as any).picks(), clis: await compat.agents!.choices(null) }); }
     catch (err) { return json({ ok: false, error: (err as Error).message }); }
   }
   try {
@@ -708,15 +723,32 @@ const server = Bun.serve<{ who: string }>({
     }
     if (path === "/api/terminal") {
       // a live terminal (2.1's terminal plugin): only a running one a chat names
-      const term = compat.addrOf(url.searchParams.get("chat") ?? "");
+      const key=url.searchParams.get("chat") ?? "";
+      let term = compat.addrOf(key), guard: (()=>Promise<boolean>)|undefined;
+      if(featureChat(key)) {
+        try {
+          const f=requireWebFeatures(compat.features), live=await f.verify(key), epoch=hub.connectionEpoch;
+          term=live.address;
+          guard=async()=>{try{const current=await f.verify(key);return hub.connectionEpoch===epoch&&current.address===term&&JSON.stringify(current.stamp)===JSON.stringify(live.stamp);}catch{return false;}};
+        }catch(err){return new Response((err as Error).message,{status:409});}
+      }
+      else if((key.endsWith('/worker')&&compat.taskOf(key.slice(0,-7))?.featureOwner)||typeof term==='string' && (hub.terminals.get(term)?.labels?.['herdr.feature.start']||hub.terminals.get(term)?.labels?.['herdr.feature.binding']||term.includes('/')&&hub.terminals.get(term)?.labels?.['herdr.role']==='feature')) {
+        try {
+          if(!key.endsWith('/worker'))throw new Error('Use the durable Feature or task route.');
+          const f=requireWebFeatures(compat.features),live=await f.verifyWorker(key.slice(0,-7)),epoch=hub.connectionEpoch;
+          term=live.address;guard=async()=>{try{const cur=await f.verifyWorker(key.slice(0,-7));return epoch===hub.connectionEpoch&&cur.address===term&&JSON.stringify(cur.stamp)===JSON.stringify(live.stamp);}catch{return false;}};
+        }catch(err){return new Response((err as Error).message,{status:409});}
+      }
       if (!term || term.startsWith("log:") || hub.terminals.get(term)?.state !== "live") return new Response("no such terminal", { status: 404 });
-      return srv.upgrade(req, { data: { who: pass.who, term } as any }) ? undefined : new Response("upgrade failed", { status: 400 });
+      return srv.upgrade(req, { data: { who: pass.who, term, guard } as any }) ? undefined : new Response("upgrade failed", { status: 400 });
     }
     if (path === "/api/voice") {
       // a voice call with Shepherdr (the Voice add-on, SHEP-105): from anywhere; chat, the chat whose call button
       // started it (its "here" while the screen shows no chat), if it is running
       if (offList().includes("voice")) return new Response("no calls here", { status: 404 });
-      const asked = (url.searchParams.get("chat") ?? "").slice(0, 300), addr = asked ? compat.addrOf(asked) : null;
+      const requested=url.searchParams.get("chat")??"";
+      if(featureChat(requested))return new Response('Voice calls are unavailable in linked Feature views.',{status:409});
+      const asked = requested.slice(0, 300), addr = asked ? compat.addrOf(asked) : null;
       const key = addr && !addr.startsWith("log:") ? asked : null;
       // SHEP-102: a page whose socket dropped (a locked phone) comes back to its call with the call's id
       const resume = (url.searchParams.get("resume") ?? "").slice(0, 64);
@@ -736,6 +768,7 @@ const server = Bun.serve<{ who: string }>({
       const key = url.searchParams.get("chat") ?? "", want = url.searchParams.get("path") ?? "";
       const upload = want.startsWith(ATTACH + "/") && !want.slice(ATTACH.length + 1).includes("/") && !!statSync(want, { throwIfNoEntry: false })?.isFile();
       const at = upload ? want : compat.fileOf(key, want);
+      if(!upload&&featureChat(key)){try{const a=compat.addrOf(key);if(!a||!compat.reader?.(a))throw new Error('Feature not open');const live=await requireWebFeatures(compat.features).verify(key,compat.reader?.(a));if(live.address!==a)throw new Error('Feature changed');}catch{return json({error:'Feature owner unavailable'},409);}}
       const addr = compat.addrOf(key) ?? "", on = !upload && addr.includes("/") ? addr.split("/")[0] : null;
       // (another machine's agent may name one in its home: ~/…, read there)
       if (!at || !(at.startsWith("/") || (on && at.startsWith("~/"))) || at.includes("/../") || (!on && !existsSync(at))) return json({ error: "not found" }, 404);
@@ -845,36 +878,75 @@ const server = Bun.serve<{ who: string }>({
       }
       if (path === "/api/push/test") return json(await push.test(endpoint));
     }
+    if (path === "/api/refresh/chat" && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      if (typeof body?.chat !== "string" || body.chat.length > 800 || (body.historyKey !== undefined && typeof body.historyKey !== "string")) return json({error:"Invalid conversation."},400);
+      try { return json(await refreshChatRead(hub,compat,body.chat,body.historyKey)); }
+      catch { return json({error:"Could not verify recorded messages. Try Refresh."},409); }
+    }
+    if (path === "/api/refresh/tasks" && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      if (!Array.isArray(body?.machines) || body.machines.length > 100 || !body.machines.every((m: unknown) => m === null || typeof m === "string")) return json({error:"Invalid task sources."},400);
+      await model.refreshTasks(body.machines);
+      return json({ok:true});
+    }
+    if ((path === "/api/refresh/artifacts" || path === "/api/refresh/task-artifacts") && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      if (!Array.isArray(body?.machines) || body.machines.length > 100 || !body.machines.every((m: unknown) => m === null || typeof m === "string")) return json({error:"Invalid artifact sources."},400);
+      await Promise.all([artifacts.refreshSources(body.machines), ...(path === "/api/refresh/task-artifacts" ? [model.refreshTasks(body.machines)] : [])]);
+      return json({ok:true});
+    }
     if (path === "/api/worktree" && url.searchParams.has("space")) {
       // the tab bar's Files and Changes (Herdr's own panels): the space's folder, its uncommitted changes against HEAD
-      const sp = compat.spaceOf(url.searchParams.get("space") ?? "");
+      const id = url.searchParams.get("space") ?? "";
+      const scope = compat.worktreeScope(`space:${id}`);
+      const sp = compat.spaceOf(id);
+      if (url.searchParams.has("scope") && url.searchParams.get("scope") !== scope) return json({error:"Folder changed. Refresh again."},409);
       if (!sp) return json({ error: "No folder" }, 404);
+      if (sp.readError) return json({error:"Space source is stale."},409);
       try {
         const what = url.searchParams.get("what") ?? "";
         if (!["dir", "marks", "file", "diff", "patch"].includes(what)) throw new Error("Ask for dir, marks, file, diff or patch.");
-        const out: any = await worktree(hub, { folder: sp.folder, machine: sp.machine }, what, url.searchParams.get("path") ?? undefined);
+        const out: any = await checkedWorktree(hub, { folder: sp.folder, machine: sp.machine }, what, url.searchParams.get("path") ?? undefined, scope ? JSON.parse(scope)[0] : undefined);
         // in Herdr's panels' own words, not a task's
         const HERDR: Record<string, string> = { [(W as any).VIEW_WORDS.notGit]: "Not a git repository", [(W as any).VIEW_WORDS.folderGone]: "No folder" };
+        if (compat.worktreeScope(`space:${id}`) !== scope) return json({error:"Folder changed during the read."},409);
         if (out?.error && HERDR[out.error]) out.error = HERDR[out.error];
         return json(out);
       } catch (err) { return json({ error: (err as Error).message }, 400); }
     }
     if (path === "/api/worktree") {
-      const t = compat.taskOf(url.searchParams.get("task") ?? "");
+      const id = url.searchParams.get("task") ?? "";
+      const scope = compat.worktreeScope(id);
+      const t = compat.taskOf(id);
+      if (url.searchParams.has("scope") && url.searchParams.get("scope") !== scope) return json({error:"Task source changed. Refresh again."},409);
       if (!t) return json({ error: "No such task." }, 404);
-      try { return json(await worktree(hub, t.where, url.searchParams.get("what") ?? "", url.searchParams.get("path") ?? undefined)); }
+      if (compat.taskRow(id)?.readError) return json({error:"Task source is stale. Refresh tasks first."},409);
+      try {
+        const out = await checkedWorktree(hub, t.where, url.searchParams.get("what") ?? "", url.searchParams.get("path") ?? undefined, scope ? JSON.parse(scope)[0] : undefined);
+        return compat.worktreeScope(id) === scope ? json(out) : json({error:"Task source changed during the read."},409);
+      }
       catch (err) { return json({ error: (err as Error).message }, 400); }
     }
     if (path === "/api/activity") {
-      const addr = compat.addrOf(url.searchParams.get("chat") ?? "");
+      const chat = url.searchParams.get("chat") ?? "", addr = compat.addrOf(chat);
       const r = addr ? live.chats?.reader(addr) : null;
+      const history = r?.historyKey, expected = url.searchParams.get("history");
+      if (!r || expected && expected !== history) return json({error:"Conversation changed."},409);
       const id = url.searchParams.get("id") ?? "";
-      // a background shell's or watcher's last lines (core/bg-jobs.js), asked again every few seconds while shown
+      // A retained result belongs only to the same reader and history.
+      let value: unknown;
       if (url.searchParams.get("what") === "job") {
-        const out = id.startsWith("b:") && r ? await r.jobOutput(id.slice(2)).catch(() => null) : null;
-        return json(out === null ? { error: "It isn't running any more." } : { output: out });
-      }
-      return json(await activity(r, id));
+        const out = id.startsWith("b:") ? await r.jobOutput(id.slice(2)).catch(() => null) : null;
+        value = out === null ? { error: "Job output is unavailable." } : { output: out };
+      } else value = await activity(r, id);
+      if (compat.addrOf(chat) !== addr || live.chats?.reader(addr!) !== r || r.historyKey !== history) return json({error:"Conversation changed during the read."},409);
+      return json(value);
+    }
+    // Separate from doAction: voice and generic agent tools cannot invoke these controls.
+    if (path === "/api/reboot-control" && req.method === "POST") {
+      try { return json(await rebootAction(hub, await req.json())); }
+      catch (err) { return new Response((err as Error).message, { status: 409 }); }
     }
     if (path === "/api/action" && req.method === "POST") return doAction(await req.json().catch(() => null));
     if (path === "/api/voice/tool" && req.method === "POST") {
@@ -926,7 +998,7 @@ const server = Bun.serve<{ who: string }>({
       if (d.voice) noteUsage("feature", { from: "web", type: "voice-call" });
       if (d.voice) d.bridge = voiceCall(hub, { io: voiceIO, hear: hearIO, where: { client: "web", call: d.voice.key, machine: me?.host ?? null },
         who: String(d.who ?? "") }, page);
-      else if (d.term) d.bridge = terminalBridge(hub, d.term, page);
+      else if (d.term) d.bridge = terminalBridge(hub, d.term, page,d.guard);
       else if (d.browser) d.bridge = browserRelay(d.browser, page);
       else live.join(ws);
     },

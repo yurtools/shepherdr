@@ -1,3 +1,4 @@
+import { featureChat } from "@shared/feature-route.ts"
 // Restart picks for either chat role, used once or saved for its space. Opened from the + or ⋯ menu.
 import clsx from 'clsx'
 import { ChevronUpDownIcon } from '@heroicons/react/20/solid'
@@ -531,6 +532,7 @@ export function AgentLine({ chatKey, cli }: { chatKey: string; cli: string }) {
   const words = useStore((s) => s.chats[chatKey]?.agent?.words)
   const open = useMenuOpen()
   const phone = useUI((u) => u.device === 'phone')
+  if(featureChat(chatKey))return <span className="min-w-0 truncate text-xs font-medium text-fg2" data-agent-line>{words??cli}</span>
   if (!words) return <OldAgentLine chatKey={chatKey} cli={cli} />
   // a narrow chat drops "· 1M" first, as the window's
   const shown = phone ? words.replace(/\s*·\s*1M\b/, '') : words

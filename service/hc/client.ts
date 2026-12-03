@@ -1,7 +1,7 @@
 import { connect } from 'node:net'
 import { spawn } from 'node:child_process'
 import { Duplex } from 'node:stream'
-import { CORE_GENERATION, CORE_MINIMUM, FRAME, MAX_FRAME, FrameReader, coreVersionAccepted, encodeFrame, type CoreHello, type CoreNotification, type CoreSnapshot } from './protocol.ts'
+import { CORE_GENERATION, CORE_MINIMUM, FRAME, MAX_FRAME, FrameReader, coreVersionAccepted, encodeFrame, rebootCapability, type RebootCapability, type CoreHello, type CoreNotification, type CoreSnapshot } from './protocol.ts'
 
 export class CoreError extends Error {
   constructor(readonly kind: string, message: string, readonly hint?: string) { super(message); this.name = 'CoreError' }
@@ -32,6 +32,10 @@ export class CoreClient {
   private plain = Buffer.alloc(0)
   private framed = false
   private ended = false
+  private reboot: RebootCapability | null = null
+  /** Only this negotiated local connection; never cache a peer's capability or
+   * carry it across a disconnect. An unavailable result does not disable Chat. */
+  get rebootCapability() { return this.ended || !this.reboot ? null : { ...this.reboot } }
   private upgradeId = 0
   private notifications = new Set<(event: CoreNotification) => void>()
   private disconnects = new Set<(error: Error) => void>()
@@ -96,6 +100,7 @@ export class CoreClient {
       if (!coreVersionAccepted(schema.info.version)) throw tooOld(schema.info.version)
       const undescribed = REQUIRED.filter(method => !schema.methods.some(item => item.name === method))
       if (undescribed.length) throw lacking(schema.info.version, undescribed)
+      client.reboot = rebootCapability(hello, schema)
       return client
     } catch (error) { client.close(); throw error }
   }

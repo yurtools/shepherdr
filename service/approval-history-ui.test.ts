@@ -6,18 +6,35 @@ import {join} from 'node:path';
 import {element} from './fake-gpui';
 import * as ruleUI from '../core/approval-history.js';
 const src=readFileSync(new URL('../mods/workspace-approvals/main.js',import.meta.url),'utf8');
+import { RefreshLane } from '../core/pane-refresh.js';
 function fixture(info:any={context:{account:'Account 2',cwd:'/original'},tool:'Bash',words:['git','status'],suggested_prefix:'git status'},backend?:any){
- const buttons:any[]=[],calls:any[]=[];let task=Promise.resolve();
- const klass=src.slice(src.indexOf('export default class')).replace('export default ','');
+ const buttons:any[]=[],calls:any[]=[];let task=Promise.resolve(), dialog:any={mode:'history'}, history:any[]=[];
+ const klass=src.slice(src.indexOf('// The manager is')).replace('export default class Approvals','class Approvals');
  const segments:any[]=[];
- const C=new Function('View','div','v_flex','h_flex','Input','button','segmented','approvalCall','props','closeOverlay','plainError','dropKeys',...Object.keys(ruleUI),'theme',`return ${klass}`)(class{},()=>element(),()=>element(),()=>element(),{new:()=>element()},(id:any,label:any,opts:any)=>{buttons.push({id,label,opts});return element()},(id:any,opts:any,value:any,pick:any)=>{segments.push({id,opts,value,pick});return element()},async(...a:any[])=>{calls.push(a);return backend?backend(...a):a[0].endsWith('preview')?{valid:true,coverage:'Literal arguments may vary.'}:info},()=>({}),()=>calls.push(['close']),String,()=>{},...Object.values(ruleUI),()=>({}));
- const v:any=new C();v.mode='history';v.prefix={set_value(x:any){this.text=x},value(){return this.text??''},release(){}};v.rows=[];v.load=()=>{};
+ const stored=()=>({complete:true,kind:'history',space:'',store:['/fixture','1','2'],rows:history,expired:0,revision:'a'.repeat(64)});
+ const dispatch=async(cmd:string,args:string[])=>{
+  calls.push([cmd,args]);
+  if(backend)return backend(cmd,args);
+  if(cmd==='observe-history')return {...stored(),...(args.includes('--id')?{info:{command:'Fixture action',...structuredClone(info)}}:{})};
+  if(cmd.endsWith('preview'))return {valid:true,coverage:'Literal arguments may vary.'};
+  return info;
+ };
+ const C=new Function('View','div','v_flex','h_flex','Input','button','segmented','approvalCall','props','closeOverlay','plainError','dropKeys','permissionBlocked','permissionFeedback','nativePermission','startNativePermission','appHome','RefreshLane','refreshButton','refreshDetail',...Object.keys(ruleUI),'theme',`${klass}; return Approvals`)(class{},()=>element(),()=>element(),()=>element(),{new:()=>element()},(id:any,label:any,opts:any)=>{buttons.push({id,label,opts});return element()},(id:any,opts:any,value:any,pick:any)=>{segments.push({id,opts,value,pick});return element()},dispatch,()=>dialog,()=>calls.push(['close']),String,()=>{},()=>false,()=>'',()=>null,(_a:any,_m:any,_action:any,cx:any,run:any)=>{cx.spawn(run);return true;},()=>'/fixture-app',RefreshLane,()=>element(),()=>null,...Object.values(ruleUI),()=>({}));
+ const v:any=new C();v.mode='history';v.origin=v.originKey();v.formVersion=0;v.formVerified=true;v.prefix={set_value(x:any){this.text=x},value(){return this.text??''},release(){}};v.rows=[];
  const cx:any={spawn:(fn:any)=>{task=fn(cx)},notify(){}};
- return {v,cx,buttons,calls,segments,wait:()=>task};
+ const choose=v.chooseHistory.bind(v),draw=v.grantForm.bind(v);
+ function seedRows(rows:any[]){
+  history=rows;const snapshot=backend?backend('observe-history',[]):stored();
+  v.lane=new RefreshLane('fixture');v.listMode='history';v.rows=snapshot.rows.slice().reverse();
+  v.lane.good={data:{...snapshot,rows:v.rows},contentKey:'fixture',authorityKey:'fixture'};
+ }
+ v.chooseHistory=(row:any,cx:any)=>{seedRows([{at:1,key:'fixture',command:'Fixture action',decision:'allow',...row}]);choose(v.rows.find((r:any)=>r.id===row.id),cx,v.listLease());};
+ v.grantForm=(...a:any[])=>{buttons.length=0;segments.length=0;return draw(...a);};
+ return {v,cx,buttons,calls,segments,seedRows,setDialog:(p:any)=>{dialog=p;v.origin=v.originKey();},wait:()=>task};
 }
 test('a history rule uses the historic ID and never sends an answer to the old approval',async()=>{
  const {v,cx,buttons,calls,wait}=fixture();v.chooseHistory({id:'historic',decision:'deny'},cx);await wait();
- expect(calls[0]).toEqual(['history-inspect',['--id','historic']]);expect(calls[1][0]).toBe('history-preview');expect(v.mode).toBe('history-grant');expect(v.decision).toBe('deny');
+ expect(calls[0]).toEqual(['observe-history',['--id','historic']]);expect(calls[1][0]).toBe('history-preview');expect(v.mode).toBe('history-grant');expect(v.decision).toBe('deny');
  v.hours=24;v.grantForm({},cx);const save=buttons.find(b=>b.id==='approval-save-rule');expect(save.label).toBe('Save rule for future requests');
  save.opts.onClick(null,cx);await wait();const request=calls.find(c=>c[0]==='history-grant');
  expect(request[1]).toContain('historic');expect(request[1]).not.toContain('--request');expect(request[1]).not.toContain('--respond');expect(calls.some(c=>c[0]==='close')).toBe(false);
@@ -46,7 +63,7 @@ test('edited prefixes use real validation and save their actual tokens without r
    if(prefix!=='tail')expect(f.v.preview.error).toContain('literal argument tokens');
   }
   expect(f.v.preview.coverage).toContain('arguments may vary');expect(f.v.preview.coverage).not.toContain('read-only');
-  f.v.scope='space';f.v.hours=0;f.buttons.find(b=>b.id==='approval-save-rule').opts.onClick(null,f.cx);await f.wait();
+  f.v.scope='space';f.v.hours=0;f.v.grantForm({},f.cx);f.buttons.find(b=>b.id==='approval-save-rule').opts.onClick(null,f.cx);await f.wait();
   const raw=`import sys,json;sys.path.insert(0,${JSON.stringify(new URL('../mods/tasks/bin',import.meta.url).pathname)});from herdr_task import approvals as A\nwith A.locked(): print(json.dumps(A.read(A.store()/'rules.json')))`;
   const rows=JSON.parse(execFileSync('python3',['-c',raw],{env,encoding:'utf8'}));
   expect(rows).toHaveLength(1);expect(rows[0]).toMatchObject({pattern:['tail'],match:'prefix',tool:'Bash',scope:'space',expires:0,account:context.account,cwd:context.cwd});
@@ -54,10 +71,10 @@ test('edited prefixes use real validation and save their actual tokens without r
   expect(f.calls.find(c=>c[0]==='history-grant')[1]).not.toContain('--respond');
   const pending=`import sys,json;sys.path.insert(0,${JSON.stringify(new URL('../mods/tasks/bin',import.meta.url).pathname)});from herdr_task import approvals as A;p=A.app_home()/'data/chat-asks/req/fixture.json';r={'tool_name':'Bash','tool_input':{'command':'tail "$(touch NEVER_RUN)"'}};A.write(p,r);A.write(p.with_suffix('.context'),{**${JSON.stringify(context)},'request_key':A.request_key(r)});print(p)`;
   const path=execFileSync('python3',['-c',pending],{env,encoding:'utf8'}).trim();
-  const p=fixture(undefined,backend);Object.assign(p.v,{mode:'grant',info:backend('inspect',['--request',path]),stage:0,match:'prefix',scope:'space',hours:1,decision:'allow',args:()=>['--request',path]});
+  const p=fixture(undefined,backend),inspected=backend('inspect',['--request',path]);p.setDialog({mode:'grant',id:'fixture',terminal:context.terminal,requestHash:inspected.request_hash});Object.assign(p.v,{mode:'grant',info:inspected,stage:0,match:'prefix',scope:'space',hours:1,decision:'allow',args:()=>['--request',path,'--terminal',context.terminal,'--hash',inspected.request_hash]});
   p.v.prefix.set_value('tail');await p.v.refreshPreview(p.cx);p.v.grantForm({},p.cx);
   const save=p.buttons.find(b=>b.id==='approval-save-rule');expect(save.label).toBe('Save rule for future requests');expect(save.opts.disabled).toBe(false);
-  save.opts.onClick(null,p.cx);await p.wait();
+  save.opts.onClick(null,p.cx);await p.wait();await p.wait();
   expect(p.v.notice).toContain('still waiting');expect(p.calls.some(c=>c[0]==='close')).toBe(false);
   expect(existsSync(path)).toBe(true);expect(existsSync(path.replace('/req/','/ans/'))).toBe(false);
   expect(JSON.parse(execFileSync('python3',['-c',raw],{env,encoding:'utf8'})).at(-1)).toMatchObject({pattern:['tail'],match:'prefix',scope:'space',tool:'Bash'});
@@ -76,7 +93,7 @@ test('unsupported actions show future-only coverage while named browser tools ke
  expect(tool.v.match).toBe('exact');expect(tool.v.preview.valid).toBe(true);
 });
 test('history shows readable sources and a create-rule action beside each row',()=>{
- const {v,cx,buttons}=fixture();v.rows=[{id:'old',source:'rule',decision:'allow',command:'git status',reason:'task exact rule abc'}];v.render(cx);
+ const {v,cx,buttons,seedRows}=fixture();seedRows([{id:'old',at:1,key:'fixture',source:'rule',decision:'allow',command:'git status',reason:'task exact rule abc'}]);v.render(cx);
  expect(buttons.find(b=>b.id==='history-rule-0').label).toBe('Create rule…');
  expect(ruleUI.approvalDecision({decision:'saved'})).toBe('Rule saved');
 });
@@ -84,7 +101,7 @@ test('Global and Forever are explicit, with Forever immediately after one year',
  const f=fixture();f.v.chooseHistory({id:'old'},f.cx);await f.wait();f.v.grantForm({},f.cx);
  expect(f.segments.find(s=>s.id==='approval-scope').opts).toContainEqual(['global','Global / Everywhere']);
  const expiry=f.segments.find(s=>s.id==='approval-expiry');expect(expiry.opts.slice(-2)).toEqual([[8760,'1 year'],[0,'Forever']]);
- expiry.pick(0,null,f.cx);f.v.scope='global';f.buttons.find(b=>b.id==='approval-save-rule').opts.onClick(null,f.cx);await f.wait();
+ expiry.pick(0,null,f.cx);f.v.scope='global';f.v.grantForm({},f.cx);f.buttons.find(b=>b.id==='approval-save-rule').opts.onClick(null,f.cx);await f.wait();
  expect(f.calls.find(c=>c[0]==='history-grant')[1]).toEqual(expect.arrayContaining(['--scope','global','--hours','0']));
  expect(ruleUI.approvalRuleLifetime({expires:0})).toBe('Forever');
  expect(ruleUI.approvalRuleScope({scope:'global',inherited:true})).toContain('inherited in this space');
@@ -96,14 +113,14 @@ test('named tool any-arguments is an explicit match and retains the full tool id
  expect(f.segments.find(s=>s.id==='approval-scope').opts).toHaveLength(1);
  f.segments.find(s=>s.id==='approval-match').pick('tool',null,f.cx);f.segments.length=0;f.v.grantForm({},f.cx);
  expect(f.segments.find(s=>s.id==='approval-scope').opts).toHaveLength(4);
- f.v.scope='global';f.segments.find(s=>s.id==='approval-match').pick('exact',null,f.cx);expect(f.v.scope).toBe('task');
+ f.v.scope='global';f.v.grantForm({},f.cx);f.segments.find(s=>s.id==='approval-match').pick('exact',null,f.cx);expect(f.v.scope).toBe('task');
  expect(ruleUI.approvalRuleTitle({tool,match:'tool',decision:'allow'})).toContain('openmemory_store_project · any arguments');
 });
 test('component selection in a conditional chain submits only the chosen command prefix',async()=>{
  const f=fixture({tool:'Bash',context:{account:'A',cwd:'/p'},words:['git','status'],stages:[['git','status'],['timeout','50s','hc','wait']],operators:['&&'],stage_prefixes:['git status','timeout 50s hc wait'],stage_commands:['git status','timeout 50s hc wait'],stage:0});
  f.v.chooseHistory({id:'pipeline'},f.cx);await f.wait();f.v.grantForm({},f.cx);
  expect(f.buttons.find(b=>b.id==='approval-stage-1').label).toContain('Command 2');
- f.buttons.find(b=>b.id==='approval-stage-1').opts.onClick(null,f.cx);expect(f.v.prefix.value()).toBe('timeout 50s hc wait');expect(f.v.info.words[0]).toBe('timeout');
+ f.buttons.find(b=>b.id==='approval-stage-1').opts.onClick(null,f.cx);expect(f.v.prefix.value()).toBe('timeout 50s hc wait');expect(f.v.info.words[0]).toBe('timeout');await f.wait();
  f.buttons.length=0;f.v.grantForm({},f.cx);f.buttons.find(b=>b.id==='approval-save-rule').opts.onClick(null,f.cx);await f.wait();
  expect(f.calls.find(c=>c[0]==='history-grant')[1]).toEqual(expect.arrayContaining(['--stage','1','--prefix','timeout 50s hc wait']));
 });

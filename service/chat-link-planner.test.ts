@@ -1,9 +1,14 @@
 import {expect,test} from 'bun:test';
 import {readFileSync} from 'node:fs';
 import * as links from '../core/chat-links.js';
+import * as find from '../core/chat-find.js';
+import * as findMarkdown from '../core/chat-find-markdown.js';
 import {literal,initialOf,clock,imagesLine,WORDS} from '../core/chat-view.js';
 import * as mentions from '../core/mentions.js';
+import { equal } from '../core/chat-preparation.js';
+import { taskTimelineInputs } from '../mods/chat/task-timeline.js';
 import {element,built} from './fake-gpui';
+import {model} from '../test/fixtures/chat-presentation';
 
 // Exercise the actual window methods without Chat.init(), live APIs or a window.
 const source=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8');
@@ -14,17 +19,18 @@ function method(name:string){
 }
 const theme={accent:'#0088ff',raised:'#222222',foreground:'#eeeeee',dim:'#888888',muted:'#aaaaaa',hover:'#333333'};
 const md=(id='one',text='[doc](/repo/a.md)',kind='agent'):any=>({id,text,kind});
-function host(){
+function host(native: Record<string, any> = {}){
  const stats={chars:0,scans:0,collects:0,notifies:0,reads:0,reconciled:0,cleanup:0};
  const div=()=>element('div');
  let reload:any=[];const execs:any[]=[];
- const dependencies:any={exec:async(...args:any[])=>{execs.push(args);return {stdout:JSON.stringify(reload)};},...links,literal,initialOf,clock,imagesLine,WORDS,mentions,div,h_flex:div,v_flex:div,svg:div,
+ const dependencies:any={exec:async(...args:any[])=>{execs.push(args);return {stdout:JSON.stringify(reload)};},...links,...find,...findMarkdown,literal,initialOf,clock,imagesLine,WORDS,mentions,equal,taskTimelineInputs,div,h_flex:div,v_flex:div,svg:div,
   LINE_H:21,QUIET_PY:1,BgJobs:class {},LinkedMarkdown:class {},zoomOf:()=>v.zoom,
-  taskRef:(x:any)=>x?.ref??String(x?.id),TextView:{markdown:(id:string,text:string)=>{const el=element('markdown');el.id(id).child(text);return el;}},
+  taskRef:(x:any)=>x?.ref??String(x?.id),TextView:{markdown:(id:string,text:string)=>{const el=element('markdown');el.id(id).child(text);return el;},html:(id:string,text:string)=>{const el=element('html');el.id(id).child(text);return el;}},
   scanChatLink:(scan:any,limit:number)=>{stats.scans++;const n=links.scanChatLink(scan,limit);stats.chars+=n;return n;},
+  ...native,
  };
  const helpers=source.slice(source.indexOf('const wrapLines ='),source.indexOf('const ICONS ='))+'\n'+source.match(/^const typed = .*$/m)![0];
- const methods=['loadTasks','loadSpaceTasks','taskSig','key','findMark','mentionsIn','mentionableTasks','rowBare','clearHistory','reset','close','linkedMarkdownStamp','linkedMarkdownInputs','linkedMarkdownCurrent','retireLinkedMarkdown','drainLinkedMarkdown','disposeLinkedMarkdown','reconcileLinkedMarkdown','clearLinkedMarkdown','prepareLinkedMarkdown','scheduleLinkedMarkdown','stepLinkedMarkdown','linkedMarkdownView'].map(method).join('\n');
+ const methods=['loadTasks','loadSpaceTasks','assistant','historyTaskInputs','taskSig','key','projectFind', 'findData','findFor','findActive','findColors','mentionsIn','mentionableTasks','rowBare','clearHistory','reset','close','linkedMarkdownStamp','linkedMarkdownInputs','linkedMarkdownCurrent','retireLinkedMarkdown','drainLinkedMarkdown','disposeLinkedMarkdown','reconcileLinkedMarkdown','clearLinkedMarkdown','prepareLinkedMarkdown','scheduleLinkedMarkdown','stepLinkedMarkdown','linkedMarkdownView','presentationAbsent'].map(method).join('\n');
  const C=new Function(...Object.keys(dependencies),`${helpers};return class {${methods}}`)(...Object.values(dependencies));
  const v:any=new C();
  Object.assign(v,{measureGen:1,width:1200,zoom:1,columnWidth:1000,opened:new Set(),unfolded:new Set(),rowRevisions:new Map(),results:new Map(),views:{},query:'',route:'pane',end:0,pending:[],replied:[]});
@@ -53,9 +59,9 @@ function host(){
   built.length=0;
  }
  function drain(){let n=0;while(jobs.length){if(++n>10000)throw Error('planner did not settle');one();}}
- function prepare(rows:any[],keys=true){if(keys)rows.forEach(r=>v.key(r));v.prepareLinkedMarkdown(rows,theme,cx,new Map(rows.map(r=>[r.id,r])));}
+ function prepare(rows:any[],keys=true){if(v.query)rows.forEach(r=>{r.find=v.findData(r,v.query);});if(keys)rows.forEach(r=>v.key(r));v.prepareLinkedMarkdown(rows,theme,cx,new Map(rows.map(r=>[r.id,r])));}
  const entry=(id='one')=>v.linkMarkdownWork.rows.get(id);
- const lookup=(row:any)=>{const p=entry(row.id)?.views?.values().next().value;return p?v.linkedMarkdownView(row,p.id,p.text):null;};
+ const lookup=(row:any)=>{const p=entry(row.id)?.views?.values().next().value;return p?v.linkedMarkdownView(row,p.id,p.text,p.format):null;};
  return {execs,reload(value:any){reload=value;},v,stats,jobs,views,steps,cx,one,drain,prepare,entry,lookup,onCreate(fn:()=>void){duringCreate=fn;}};
 }
 
@@ -114,7 +120,7 @@ test('layout, search, route and mention changes replan without rescanning unchan
  for(const mutate of [()=>h.v.measureGen++,()=>h.v.width--,()=>h.v.columnWidth--,()=>h.v.zoom=1.2,()=>h.v.query='doc',()=>h.v.route='other',()=>h.v.reach={spaces:[]},()=>h.v.tasks=[],()=>h.v.spaceTasks=[]]){
   mutate();h.prepare([{...row}]);expect(h.lookup(row)).toBeNull();h.drain();expect(h.lookup(row)).not.toBeNull();
  }
- expect(h.stats.chars).toBe(chars);expect(h.lookup(row).props.key).toBe('other');expect(h.lookup(row).props.text).toContain('**doc**');
+ expect(h.stats.chars).toBe(chars);expect(h.lookup(row).props.key).toBe('other');expect(h.lookup(row).props.text).toContain('<mark color="#0088ff55">doc</mark>');expect(h.lookup(row).props.format).toBe('html');
 });
 
 test('fold revisions, clipping and unfolding replan while preserving content classification',()=>{
@@ -144,7 +150,7 @@ test('stream revisions coalesce and leave stable rows and partial scans alone',(
 
 test('changes before the next draw cannot collect or publish stale work',()=>{
  for(const mutate of [(h:any)=>h.v.query='doc',(h:any)=>h.v.width--,(h:any)=>h.v.zoom++, (h:any)=>h.v.route='other',
-  (h:any)=>h.v.spaceTasks=[],(h:any)=>h.v.end++,(h:any)=>h.v.conv={items:[]},(h:any)=>h.v.pending.push(md('new')),
+  (h:any)=>h.v.spaceTasks=[],(h:any)=>h.v.conv={items:[]},(h:any)=>h.v.pending.push(md('new')),
   (h:any)=>h.v.opened.add('one'),(h:any)=>h.v.unfolded.add('one'),(h:any)=>h.v.rowRevisions.set('one',{revision:99,contentRevision:99})]){
   const h=host(),row=md();h.prepare([row]);mutate(h);h.one();expect(h.stats.collects).toBe(0);expect(h.views.length).toBe(0);
   h.prepare([row]);h.drain();expect(h.lookup(row)).not.toBeNull();
@@ -189,7 +195,7 @@ test('collection restores its state on error and rechecks context before and aft
 
 test('a source update during collection pauses work until draw without losing unchanged pending rows',()=>{
  const h=host(),rows=[md(),md('two')];h.prepare(rows);const bare=h.v.rowBare;
- h.v.rowBare=(...args:any[])=>{const result=bare(...args);h.v.end++;return result;};
+ h.v.rowBare=(...args:any[])=>{const result=bare(...args);h.v.conv={items:[md('new-source')]};return result;};
  h.one();expect(h.views.length).toBe(0);expect(h.jobs.length).toBe(0);
  h.v.rowBare=bare;h.prepare(rows);h.drain();expect(h.lookup(rows[0])).not.toBeNull();expect(h.lookup(rows[1])).not.toBeNull();
 });
@@ -309,4 +315,42 @@ test('same-size replacement by a previously removed ID still reconciles membersh
  h.prepare([a,b]);h.drain();expect(h.lookup(b)).not.toBeNull();
  h.prepare([b,c]);expect(h.lookup(a)).toBeNull();h.drain();
  expect(h.lookup(c)).not.toBeNull();expect(h.v.linkMarkdownWork.rows.has('a')).toBe(false);
+});
+
+ test('bookkeeping-only tail offsets do not pause an in-flight linked-Markdown collection',()=>{
+  const h=host(),row=md();h.prepare([row]);const bare=h.v.rowBare;
+  h.v.rowBare=(...args:any[])=>{const result=bare(...args);h.v.end++;return result;};
+  h.drain();expect(h.lookup(row)).not.toBeNull();const view=h.lookup(row),stats={...h.stats};
+  h.v.end++;h.prepare([row],false);h.drain();expect(h.lookup(row)).toBe(view);expect(h.stats).toEqual(stats);
+ });
+
+
+test('proven absent Chat defers linked Markdown preparation; cleanup and latest reveal remain bounded',()=>{
+ const env=model(),h=host(env.native);h.v.presentationMount=env.mount();
+ const fixed=md('fixed'),first=md('edited','[first](/repo/first.md)');
+ h.prepare([fixed,first]);h.drain();const retained=h.lookup(fixed),old=h.lookup(first);
+ const intermediate=[fixed,md('edited','[intermediate](/repo/intermediate.md)'),...Array.from({length:120},(_,i)=>md(`m${i}`,`[file](/repo/intermediate-${i}.md)`))];
+ h.v.conv={items:intermediate};h.prepare(intermediate);h.one();
+ const start={...h.stats};env.hide('off-tab');
+ // Even without another source change, the queued scanner must not finish
+ // obsolete presentation offscreen. On the old controller it builds all of
+ // these linked children while the root is absent.
+ h.drain();
+ console.log('linked offscreen work',JSON.stringify({scans:h.stats.scans-start.scans,collects:h.stats.collects-start.collects,
+   reconciled:h.stats.reconciled-start.reconciled,notifies:h.stats.notifies-start.notifies}));
+ expect(h.stats.scans).toBe(start.scans);expect(h.stats.collects).toBe(start.collects);expect(h.stats.reconciled).toBe(start.reconciled);
+ expect(h.jobs).toHaveLength(0);expect(h.stats.notifies-start.notifies).toBe(1);
+ // A genuine newer source while absent still supersedes the old children.
+ const latest=[fixed,md('edited','[latest](/repo/latest.md)'),...intermediate.slice(2).map((x:any)=>({...x,text:'[latest file](/repo/latest.md)'}))];
+ h.v.conv={items:latest};expect(h.lookup(intermediate[1])).toBeNull();
+ const paused={...h.stats};env.reveal();h.v.history={busy:true};h.prepare(intermediate);h.drain();expect(h.stats).toEqual(paused);
+ h.v.history.busy=false;h.prepare(latest);h.drain();
+ expect(h.lookup(fixed)).toBe(retained);expect(h.lookup(latest[1]).props.text).toBe(latest[1].text);
+ expect(old.released).toBe(1);expect(h.lookup(latest.at(-1)).props.text).toBe(latest.at(-1).text);
+ console.log('linked hidden replay',JSON.stringify({hiddenScans:paused.scans-start.scans,hiddenCollects:paused.collects-start.collects,
+   hiddenReconciled:paused.reconciled-start.reconciled,hiddenNotifies:paused.notifies-start.notifies,latestRows:latest.length,
+   catchUpCollects:h.stats.collects-paused.collects,retainedLink:retained===h.lookup(fixed),oldReleased:old.released}));
+ // Retiring a scope while hidden still releases every old retained child.
+ env.hide('off-space');h.v.clearLinkedMarkdown(false,h.cx);const collects=h.stats.collects;h.drain();
+ expect(h.stats.collects).toBe(collects);expect(h.views.every(v=>v.released===1)).toBe(true);
 });

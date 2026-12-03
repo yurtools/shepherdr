@@ -102,7 +102,7 @@
       "addon": "core",
       "title": "Tabs in a space",
       "core": [
-        "spaces"
+        "spaces", "feature-catalog", "feature-launch", "feature-gate"
       ],
       "herdr": {
         "mods": [
@@ -111,17 +111,21 @@
       },
       "web": {
         "files": [
-          "plugins/terminal/client.tsx"
+          "plugins/terminal/client.tsx",
+          "src/screens/Feature.tsx",
+          "shared/feature-route.ts"
         ]
       },
       "forms": {
         "herdr": "Tab bar: Assistant first, counts, dots, drag, rename, close, + menu",
-        "desktop": "Tab strip under the space header",
+        "desktop": "Tab strip under the space header; gated linked Feature record view",
         "tablet": "Same, scrolls sideways",
         "phone": "Space title opens a tab switcher sheet"
       },
       "service": [
-        "compat.ts"
+        "compat.ts",
+        "feature-catalog.ts",
+        "web-features.ts"
       ]
     },
     {
@@ -263,6 +267,7 @@
       },
       "service": [
         "settings.ts",
+        "role-catalog.ts",
         "window.ts",
         "autopilot.ts"
       ]
@@ -343,6 +348,7 @@
       "title": "Tasks list",
       "core": [
         "tasks",
+        "task-filters",
         "tasklists",
         "needs"
       ],
@@ -357,7 +363,7 @@
         ]
       },
       "forms": {
-        "herdr": "Groups, filters, group by, search (F), dots and %, Review on Ready rows, Scheduled and Start later, automations, archived",
+        "herdr": "Groups, multi-select status filters, group by, search (F), dots and %, Review on Ready rows, Scheduled and Start later, automations, archived",
         "desktop": "Right column",
         "tablet": "Column beside the chat",
         "phone": "Tasks tab in the bottom bar"
@@ -540,7 +546,8 @@
       "addon": "tasks",
       "title": "Pin from a row",
       "core": [
-        "tasks"
+        "tasks",
+        "task-filters"
       ],
       "herdr": {
         "mods": [
@@ -553,7 +560,7 @@
         ]
       },
       "forms": {
-        "herdr": "Right-click a row: Pin/Unpin, group by, filters",
+        "herdr": "Right-click a row: Pin/Unpin, group by, multi-select status filters",
         "desktop": "Right-click or \u22ef",
         "tablet": "Long-press",
         "phone": "Long-press: sheet"
@@ -702,6 +709,20 @@
       ]
     },
     {
+      "id": "chat-flowcharts",
+      "addon": "chat",
+      "title": "Chat flowchart viewer",
+      "core": ["chat-flowchart", "chat-flowchart-geometry"],
+      "herdr": { "mods": ["chat", "chat-flowchart"] },
+      "web": { "files": ["plugins/chat/flowchart.tsx"] },
+      "forms": {
+        "herdr": "Fitted overview; expand, pan and zoom in a dialog",
+        "desktop": "Fitted overview; expand, scroll and zoom",
+        "tablet": "Fitted overview; expand, swipe and zoom",
+        "phone": "Fitted overview; expand, swipe and zoom"
+      }
+    },
+    {
       "id": "attachments",
       "addon": "chat",
       "title": "Attachments and images",
@@ -819,7 +840,9 @@
       "addon": "chat",
       "title": "Find in chat",
       "core": [
-        "chat-log"
+        "chat-log",
+        "chat-find",
+        "chat-find-markdown"
       ],
       "herdr": {
         "mods": [
@@ -1197,6 +1220,21 @@
         "settings.ts",
         "qr.ts"
       ]
+    },
+    {
+      "id": "reboot-readiness",
+      "addon": "core",
+      "title": "Scoped managed agent preparation and best-effort stop",
+      "core": ["reboot-ui", "reboot-control", "managed-admission"],
+      "herdr": { "mods": ["spaces-chat"] },
+      "web": { "files": ["plugins/places/reboot.tsx", "plugins/places/client.tsx"] },
+      "forms": {
+        "herdr": "Spaces and machine headers: managed agent controls dialog",
+        "desktop": "Spaces and machine headers: scoped preview and preparation dialog",
+        "tablet": "Same",
+        "phone": "Same, scrollable sheet with explicit confirmation"
+      },
+      "service": ["reboot-ui.ts"]
     },
     {
       "id": "serve-from",

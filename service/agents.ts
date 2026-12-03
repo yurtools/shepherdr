@@ -7,7 +7,7 @@ import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 import type { Hub } from "./hub.ts";
 import { where, writable } from "./paths.ts";
-import { sh } from "./model.ts";
+import { sh, exec } from "./model.ts";
 import { layoutScript } from "./layout-scripts.ts";
 import * as AG from "../core/agents.js";
 import { chatLabel } from "../core/spaces.js";
@@ -101,6 +101,40 @@ export class Agents {
       if (d) out[k] = line({ agent: k, model: d.model, effort: d.effort ?? d.per?.[String(d.model ?? "").replace(/\[1m\]$/, "")] ?? null, fast: d.fast }).split(" · ").slice(1).join(" · ");
     }
     return out;
+  }
+
+  /** Role choices on the selected machine, including named Codex IDs only.
+   * A failed lookup is not a catalog of default local agents. */
+  async roleChoices(machine: string | null) {
+    const found=await exec(this.hub,['sh','-c','for c in "$@"; do command -v "$c" >/dev/null 2>&1 && printf "%s\\n" "$c"; done; exit 0','role-agents','claude','codex'],machine);
+    if(found.code!==0)throw new Error('Could not read agents on this machine.');
+    const have=new Set(found.stdout.trim().split('\n'));
+    const dflts:Record<string,any>={}, installed:Record<string,boolean>={};
+    for(const k of ['claude','codex']) {
+      installed[k]=have.has(k);
+      if(!installed[k])continue;
+      const r=await sh(this.hub,DEFAULTS,['defaults',k,'',''],machine);
+      if(r.code!==0)throw new Error('Could not read CLI defaults on the selected machine.');
+      dflts[k]=parseDefaults(k,r.stdout);
+    }
+    const {choicesFrom}=await import('../core/settings.js');
+    const data=choicesFrom(dflts,installed as any);
+    const profiles:{id:string;name:string;menu:any}[]=[];
+    if(installed.codex) {
+      const r=await exec(this.hub,['sh','-c',`f="\${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/agent-profiles.json"; if [ -f "$f" ]; then cat "$f"; else printf '{"profiles":[]}'; fi`],machine);
+      if(r.code!==0)throw new Error('Could not read account profiles on this machine.');
+      const rows=JSON.parse(r.stdout).profiles;
+      if(!Array.isArray(rows))throw new Error('Invalid account profile catalog.');
+      for(const p of rows) {
+        if(p?.agent!=='codex'||typeof p.id!=='string'||!/^\w[\w-]{0,127}$/.test(p.id)||typeof p.home!=='string'||!p.home.startsWith('/')||/[\0\r\n]/.test(p.home))continue;
+        if(rows.filter(x=>x?.id===p.id).length!==1)continue;
+        if((await exec(this.hub,['test','-d',p.home],machine)).code!==0)continue;
+        const defaults=await sh(this.hub,DEFAULTS,['defaults','codex',p.home,''],machine);
+        if(defaults.code!==0)continue;
+        profiles.push({id:p.id,name:typeof p.name==='string'?p.name:p.id,menu:menuFor('codex',parseDefaults('codex',defaults.stdout))});
+      }
+    }
+    return {...data,defaults:have.has('codex')||have.has('claude')?data.defaults:null,profiles,picks:this.picks()};
   }
 
   /** What each CLI offers on a machine (null: here), as the restart sheet lists them. */

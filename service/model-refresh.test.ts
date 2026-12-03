@@ -1,0 +1,59 @@
+import { expect,test } from "bun:test";
+import { Model } from "./model.ts";
+import { Artifacts } from "./artifacts.ts";
+import { ReadSources } from "./read-sources.ts";
+import { READ_DETAIL } from "../core/detail-snapshot.js";
+
+const baseStore=["/fixture/tasks","1","2"];
+const task={id:1,title:"Fixture",state:"todo",created:1000,space:"alpha"};
+const list={folder:"/fixture/project",name:"Fixture",prefix:"DEMO",tasks:[task]};
+const out=(data:unknown,code=0)=>({code,stdout:Buffer.from(JSON.stringify(data)).toString("base64"),stderr:""});
+
+test("actual Model list parser: equal watch skips build, failures retain exact rows, empty is distinct; decisions re-read selected list",async()=>{
+  let bad="",reads=0,notifies=0,rows:any[]=[],record=task,empty=false;
+  const hub:any={up:true,connectionEpoch:1,terminals:new Map(),async call(method:string,p:any){
+    if(method!=="machine.exec")throw Error("unexpected "+method);
+    reads++;
+    const files=empty?[]:[["fixture.json",{...list,tasks:[record]}]];
+    if(bad==="nonzero")return out({},1);
+    if(bad==="partial")return out({version:1,store:baseStore,complete:false,files:[],error:"partial"});
+    if(bad==="malformed")return out({version:1,store:baseStore,complete:true,files:[["fixture.json",{folder:"/fixture/project",tasks:"bad"}]]});
+    return out({version:1,store:baseStore,complete:true,files,error:null,...(p.argv.includes(READ_DETAIL)?{folder:null}:{})});
+  }};
+  const model:any=new Model(hub,{put(k:string,v:any){if(k==="tasks")rows=v}} as any);
+  model.soon=()=>notifies++;
+  model.taskSources.sync([]);
+  await model.readLists(null);model.build();
+  const good=model.taskSources.good(null),revision=rows[0].readRevision,initial=notifies;
+  for(let i=0;i<100;i++)await model.readLists(null);
+  expect(reads).toBe(101);expect(notifies).toBe(initial);expect(model.taskSources.good(null)).toBe(good);
+  for(const mode of ["nonzero","partial","malformed"]){
+    bad=mode;await model.readLists(null);model.build();
+    expect(rows[0].title).toBe("Fixture");expect(rows[0].readError).toBeDefined();expect(model.taskSources.good(null)).toBe(good);
+    expect(await model.verifyTaskRead(rows[0])).toBe(false);
+  }
+  bad="";await model.readLists(null);model.build();
+  expect(model.taskSources.good(null)).toBe(good);expect(rows[0].readError).toBeUndefined();
+  expect(rows[0].readRevision).not.toBe(revision);
+  expect(await model.verifyTaskRead(rows[0])).toBe(true);
+  record={...record,created:1234};
+  expect(await model.verifyTaskRead(rows[0])).toBe(false);
+  empty=true;await model.readLists(null);model.build();expect(rows).toEqual([]);
+});
+
+test("actual artifact index parser retains good list on partial/error and clears on valid empty",async()=>{
+  const store=["/fixture/artifacts","1","2"];
+  const art={id:"fixture-art",title:"Fixture",version:1,folder:"/fixture/project",at:1,files:[],versions:[{v:1,at:1}]};
+  let mode="good";
+  const hub:any={up:true,connectionEpoch:0,call:async()=>{
+    const files=mode==="empty"?[]:[["fixture.json",{folder:art.folder,artifacts:mode==="malformed"?null:[art]}]];
+    return out({version:1,store,folder:null,complete:mode!=="partial",files,error:mode==="partial"?"An index or folder could not be read.":null});
+  }};
+  const a:any=new Artifacts();a.hub=hub;a.sources=new ReadSources(hub,()=>a.publish());a.sources.sync([]);
+  await a.readSource(null);const good=a.list;
+  for(const failure of ["partial","malformed"]){
+    mode=failure;await a.readSource(null);expect(a.list).toBe(good);expect(a.readStatus()[0].error).toBeDefined();
+  }
+  mode="good";await a.readSource(null);expect(a.list).toBe(good);expect(a.readStatus()[0].error).toBeUndefined();
+  mode="empty";await a.readSource(null);expect(a.list).toEqual([]);
+});

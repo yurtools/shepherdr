@@ -15,6 +15,8 @@ import subprocess
 import sys
 import time
 
+from . import admission
+
 from .base import ASK_HOME, ENTRY, Fail, git, hc_json, now, run, WORKTREES
 from .settings import agent_key, agent_index, ASSISTANT_TEMPLATES, trust_roots, bare, BRANCH_PATTERN, branch_pattern_problem, keep_review, notes, notes_part, review_limits, settings_block, settings_for, bind_account, validate_account, codex_launch, codex_home
 from .templates import instructions
@@ -33,6 +35,10 @@ from .browsers import browser_line, browser_path
 # How long Codex waits on the permission hook: as the chat's card waits (ask-hook.sh).
 ASK_TIMEOUT = 1800
 OWN = ["ready", "reviewed", "status", "alert", "feedback", "show", "list", "where"]
+# Codex already allows a worker to run/wait/read/end its read-only reviewer
+# outside the sandbox. These owner-checked commands replace that workflow.
+# Claude's ordinary permission policy still applies (not in OWN or own_rules).
+OWN_REVIEW = ["review-start", "review-check", "review-finish"]
 # herdr-secret's agent commands (~/.config/herdr-app/bin/herdr-secret): asking for a secret and
 # using one by name never ask either, as Shepherdr's secret commands. Written by its full path or
 # its bare name. Reviewers get none (launch() skips own_argv for them; herdr-secret refuses them).
@@ -215,6 +221,8 @@ def own_command(path, text, sandboxed=False):
         words.append(UNQUOTE.sub(lambda g: g.group(1) if g.group(1) is not None else re.sub(r"\\(.)", r"\1", g.group(2)), m.group(0)))
         at = m.end()
     if len(words) >= 2 and words[0] == path and words[1] in OWN:
+        return True
+    if sandboxed and len(words) >= 2 and words[0] == path and words[1] in OWN_REVIEW:
         return True
     bp = browser_path()
     if bp and len(words) >= 2 and words[0] in (bp, "herdr-browser"):
@@ -588,9 +596,14 @@ def closing_line(s, task, parent=None, argv=None):
             f"about setting up or testing this repo that its AGENTS.md lacks). The person accepts it from there; never mark it done yourself.")
     on, rounds = review_limits(s, task)
     if on:
-        text += (f" Review is on: after each review round, record it on the commit it reviewed with `{ht} reviewed {s.ref(task)} "
-                 f"--folder {shlex.quote(s.loc['folder'])} --report \"<its findings in a line>\"` (add `--commit <sha>` if you committed fixes since; at most {rounds} rounds); "
-                 f"ready refuses a final commit no round was recorded on.")
+        target = f"{s.ref(task)} --folder {shlex.quote(s.loc['folder'])}"
+        text += (f" Review is on: for ordinary code review use `{ht} review-start {target} --round <next round> "
+                 f"--prompt \"<reviewer's prompt>\"` after committing. It starts the exact Reviewer command below and returns an attempt ID. "
+                 f"Use `{ht} review-check {target} --attempt <id> --wait 60` to collect its report (omit the attempt ID if the launch reply was lost). "
+                 f"After reading the report, record the round and retire that helper together with `{ht} review-finish {target} --attempt <id> "
+                 f"--report \"<its findings in a line>\"`. If busy, check later; if unknown or cleanup is pending, reconcile with review-check, "
+                 f"not another launch or a raw hc kill. A definitively stopped unrecorded attempt can be replaced with review-start --retry <id> "
+                 f"for the same round. At most {rounds} recorded rounds; ready refuses an unreviewed final commit or unresolved managed helper.")
     text += (f" At the start, at each natural step and at least every 5 minutes while you work, say how it's going: `{ht} status {s.ref(task)} --folder {shlex.quote(s.loc['folder'])} "
              f"\"<what you're doing now, at most {LINE_MAX} characters>\" --done <% of the whole task> --left <your best guess of how long is left, like 20m>`: "
              f"always give `--left`, from your very first status on, and revise it honestly each time from how the work is really going; "
@@ -610,7 +623,7 @@ def closing_line(s, task, parent=None, argv=None):
                  "(then end your turn), `herdr-secret run NAME -- <command>`, `herdr-secret list`; these run without asking too.")
     if argv and agent_key(argv) == "codex":
         text += (" Codex's sandbox can't reach Herdr nor write git's data, so give those commands, herdr-artifact's (your proof), "
-                 "`git add`/`git commit` and your review's `hc run`/`hc wait`/`hc read`/`hc kill` (its prompt in single quotes) "
+                 "`git add`/`git commit`, the managed review commands, and other helper's `hc run`/`hc wait`/`hc read`/`hc kill` (its prompt in single quotes) "
                  "sandbox_permissions \"require_escalated\" from the first try, each as one plain command (no && chains, no $(…), "
                  "no git options before the verb): then they run without asking.")
     # No "report to your coordinator": Herdr tells the Assistant itself (news_pass).
@@ -633,7 +646,7 @@ def brief(s, task, parent=None, space=None, argv=None):
     body = "Your task, " + s.ref(task) + ":\n" + ((task.get("prompt") or "").strip() or task["title"])
     finish = notes_part("Before you say ready", notes(s, task, "finish", space))
     return "\n\n".join(x for x in [worker_instructions(s,task,space,load=instructions), start, body, where_line(task), finish, closing_line(s, task, parent, argv),
-                                    settings_block(s, task, space, argv, live=True)] if x)
+                                    settings_block(s, task, space, argv, live=True, keep_reviewer=True)] if x)
 
 
 def handoff(s, task, prev, parent=None, argv=None):
@@ -647,7 +660,7 @@ def handoff(s, task, prev, parent=None, argv=None):
     lines.append(notes_part("Before you continue, if it isn't done yet", notes(s, task, "start")))
     lines.append(notes_part("Before you say ready", notes(s, task, "finish")))
     lines.append(closing_line(s, task, parent, argv))
-    lines.append(settings_block(s, task, None, argv, live=True))
+    lines.append(settings_block(s, task, None, argv, live=True, keep_reviewer=True))
     return "\n\n".join(x for x in lines if x)
 
 
@@ -830,6 +843,22 @@ def registered_worktree(main, path):
     return None
 
 
+def worker_command(argv, space, folder, approval_mode=None):
+    """Normal worker's launch hooks and provider permission settings."""
+    from .approvals import launch_argv
+    return launch_argv(own_argv(argv, folder), bare(space), "worker", folder, approval_mode)
+
+
+def agent_process_command(cmd, folder, name, labels, rel, key=None, transient=False):
+    """The same interactive, low-priority worker process, with its lifecycle
+    selected by the caller. A transient worker has no task browser or kept shell.
+    """
+    env = ["env", f"HERDR_BROWSER_TASK={key}"] if key else ["env", "-u", "HERDR_BROWSER_TASK"]
+    return ["hc", "run", "--bg", "--json", "--rm" if transient else "--keep", "--cwd", folder, "--name", name,
+            *labels, *rel, "--", *low_priority(clean_env([*env, *in_shell(cmd)]), name)]
+
+
+@admission.guard('worker-launch')
 def launch(s, task, argv, space, message=None, parent=None, resume=None, role=None):
     """Starts one agent for the task with no tab or pane of its own (a space can hold thousands
     of tasks): an hc child of `parent`, which parent_for() makes the space's coordinator, reached
@@ -837,6 +866,11 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     herdr.space, which Herdr gives a pane), herdr.agent, herdr.coordinator (its coordinator's tab,
     which keeps it under a restarted coordinator) and herdr.role=reviewer for a reviewer, kept
     apart from the task's agents. Returns its record."""
+    from . import feature_tasks as FT
+    if not role and admission.prepared_worker(s.key(task), (task.get("agents") or [None])[-1]):
+        raise Fail(admission.EXACT_RESUME)
+    if not task.get("feature") and FT.BINDING not in task and parent and ("/" in parent or not owns_tasks(hc_json("get", parent), space)):
+        parent = coordinator_in(space)
     key = s.key(task)
     argv = bind_account(argv)
     validate_account(argv)
@@ -844,22 +878,24 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
         resume = bind_account(resume)
         validate_account(resume)
     cmd = list(resume or argv)
-    if not role:
-        cmd = own_argv(cmd, folder_for(s, task))
     from .approvals import launch_argv
     approval_mode = task.get("approval_mode")
-    cmd = launch_argv(cmd, bare(space), "reviewer" if role else "worker", folder_for(s, task), approval_mode)
+    folder = folder_for(s, task)
+    cmd = launch_argv(cmd, bare(space), "reviewer", folder, approval_mode) if role else worker_command(cmd, space, folder, approval_mode)
     if message:
         cmd = cmd + [message]
+    if task.get("feature") or FT.BINDING in task:
+        # Last owner check after account/folder/brief preparation.
+        parent = FT.parent(task, space, parent, hc=hc_json)
     labels = ["--label", f"herdr.task={key}", "--label", f"herdr.task.space={bare(space)}",
               "--label", f"herdr.agent={agent_key(argv)}", "--label", f"herdr.role={role or 'worker'}",
               "--label", f"herdr.owner={parent or ''}"]
-    parent_meta = hc_json("get", parent) if parent else None
-    # A durable task owner wins over stale terminal metadata after an Assistant restarts.
-    feature = task.get("feature") or ((parent_meta or {}).get("labels") or {}).get("herdr.feature")
+    # Only the task's durable record can label a worker as Feature-owned.
+    feature = task.get("feature")
     if feature:
-        task["feature"] = feature
         labels += ["--label", f"herdr.feature={feature}"]
+        if FT.BINDING in task:
+            labels += ["--label", f"{FT.LABEL}={json.dumps(task[FT.BINDING], separators=(',', ':'))}"]
     ctab = coordinator_tab(parent)
     if approval_mode:
         labels += ["--label", f"herdr.approval.mode={approval_mode}"]
@@ -868,14 +904,18 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     rel = ["--parent", parent, "--outlive-parent"] if parent else ["--no-parent"]
     name = agent_name(s, task, "review" if role else None)
     # HERDR_BROWSER_TASK: which task's browser herdr-browser drives (HERD-57), for it and its children.
-    r = run(["hc", "run", "--bg", "--json", "--keep", "--cwd", folder_for(s, task), "--name", name,
-             *labels, *rel, "--", *low_priority(clean_env(["env", f"HERDR_BROWSER_TASK={key}", *in_shell(cmd)]), name)])
+    if task.get("feature"):
+        FT.parent(task, space, parent, hc=hc_json)
+    admission.dispatching()
+    r = run(agent_process_command(cmd, folder, name, labels, rel, key))
     try:
         out = json.loads(r.stdout)
     except ValueError:
         out = {}
     if r.returncode != 0 or not out.get("address"):
+        admission.uncertain()
         raise Fail((r.stderr or r.stdout).strip() or "hc run failed")
+    admission.received(out["address"])
     a = {"address": out["address"], "agent": agent_key(argv), "argv": argv, "at": now()}
     if parent:
         a["parent"] = parent
@@ -883,6 +923,8 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     if role:
         task.setdefault("reviewers", []).append(a)
         return a
+    if task.get("brief_reviewer"):
+        a["brief_reviewer"] = task["brief_reviewer"]
     task["agents"].append(a)
     # A tab from before tasks had none stays with its old agent, not the task.
     task["space"] = bare(space)
@@ -932,24 +974,30 @@ def owns_tasks(meta, space, feature=None):
     if bare(space) not in (labels.get("herdr.space"), labels.get("herdr.coordinator.space")):
         return False
     if feature:
-        return labels.get("herdr.role") == "feature" and labels.get("herdr.feature") == feature
+        from . import feature_tasks as FT
+        return FT.legacy_candidate(meta, meta.get("address"), space, feature)
     role = labels.get("herdr.role")
     return (role == "coordinator" or not role and meta.get("template") in ASSISTANT_TEMPLATES) and not labels.get("herdr.feature")
 
 
-def parent_for(parent, space, feature=None):
-    """Resolve ownership again at dispatch/resume; never adopt a worker or another feature."""
-    if parent and owns_tasks(hc_json('get', parent), space, feature):
+def parent_for(parent, space, feature=None, binding=None):
+    """Resolve ownership again; a supplied address cannot bypass verification."""
+    if feature or binding is not None:
+        from . import feature_tasks as FT
+        try:
+            return FT.owner(space, feature, binding, hc=hc_json)[0]
+        except Fail:
+            return None
+    if parent and "/" not in parent and owns_tasks(hc_json('get', parent), space):
         return parent
-    if feature:
-        caller = os.environ.get('HC_TERMINAL_ID')
-        if caller and owns_tasks(hc_json('get', caller), space, feature):
-            return caller
-        for k in (hc_json('ls', '--label', 'herdr.feature=' + feature) or {}).get('terminals', []):
-            meta=hc_json('get', k['address']) or {}
-            if owns_tasks(meta, space, feature): return k['address']
-        return None  # Never silently transfer feature work to the space Assistant.
     return coordinator_in(space)
+
+
+def task_parent(task, space, parent=None, explicit=None):
+    from . import feature_tasks as FT
+    if task.get("feature") or FT.BINDING in task:
+        return FT.parent(task, space, explicit, hc=hc_json)
+    return parent_for(parent, space)
 
 
 def agent_name(s, task, suffix=None):

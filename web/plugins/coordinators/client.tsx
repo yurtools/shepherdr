@@ -1,3 +1,6 @@
+import type { Diff } from '@shared/types.ts'
+import { FeatureDialog, openFeature, hasPendingFeature } from "@client/screens/Feature.tsx"
+import { agentTabChat, featureChat } from "@shared/feature-route.ts"
 // Coordinators: a space's Assistant and its tabs, as 3.0's tab bar (mods/tabs-tasks), + menu (mods/new-menu-tasks), tab
 // menu (mods/menu-tasks) and pane header (mods/pane-chat). The tab bar, a desktop's and a tablet's, lists the space's
 // tabs, its Assistant's first: what runs in each, its status (a spinner while working, what needs you and what is Ready
@@ -19,7 +22,7 @@ import { AttentionBadge, DiffIcon, Dot, field, FolderIcon, ic, IconButton, Keybo
 import { openAddSpace } from '@plugins/places/add.tsx'
 import { toast } from '@plugins/alerts/toasts.tsx'
 import { openKeybinds } from '@plugins/keyboard/client.tsx'
-import { DiffView, FilesView } from '@plugins/worktree/client.tsx'
+import { DiffView, FilesView, type Got } from '@plugins/worktree/client.tsx'
 import type { Place, PlaceTab, Snapshot, Task, TabState } from '@shared/types.ts'
 import * as CF from '@core/confirm.js'
 import * as MNc from '@core/menus.js'
@@ -72,7 +75,7 @@ function useRunNow(place: Place) {
 function AutopilotHeader({ place }: { place: Place }) {
   const a = place.pilot
   const phone = useUI((u) => u.device === 'phone')
-  const other = useUI((u) => !!u.term?.startsWith('t:'))
+  const other = useUI((u) => !!agentTabChat(u.term))
   const [want, setWant] = useState<boolean | null>(null)
   const lastWords = useRef('')
   // the status's own width, so it slides open and shut (and from "Waking" to "Next in 7 min") rather than jumping
@@ -161,7 +164,7 @@ function AutopilotHeader({ place }: { place: Place }) {
 /** On a phone, Run now is the shown tab's first item in ⋯ while Autopilot is on (the header has the switch alone) */
 function PhoneRunNow({ place }: { place: Place }) {
   const phone = useUI((u) => u.device === 'phone')
-  const other = useUI((u) => !!u.term?.startsWith('t:'))
+  const other = useUI((u) => !!agentTabChat(u.term))
   const { running, busy, run } = useRunNow(place)
   const a = place.pilot
   if (!phone || other || !a?.on || !has('autopilot')) return null
@@ -193,7 +196,7 @@ function Spin({ className }: { className?: string }) {
 
 /** what the shown tab of a space is: its Assistant's, or another (ui.term t:<address>) */
 function shownTab(place: Place, term: string | null) {
-  return term?.startsWith('t:') ? (place.tabs ?? []).find((t) => t.term === term) ?? null : null
+  return agentTabChat(term) ? (place.tabs ?? []).find((t) => t.term === term) ?? null : null
 }
 
 /** The pane header's status, in words: "Working…" with its spinner while its agent works, "Needs you" while it waits
@@ -289,6 +292,7 @@ function PlusItems({ place, done }: { place: Place; done: () => void }) {
       <MenuItem icon={<ModelIcon className={ic} />} disabled={!row.enabled} hint={(keys && row.hint) || undefined} onClick={assistant} className="disabled:text-fg3">
         {row.label}
       </MenuItem>
+      {place.featureCatalog ? <><MenuItem icon={<PlusIcon className={ic} />} disabled={place.featureCatalog.status==='offline'} onClick={()=>{done();openFeature(place)}}>{hasPendingFeature(place)?'Reconcile Feature creation':'New Feature Assistant'}</MenuItem>{place.featureCatalog.stale ? <Quiet>{place.featureCatalog.error??'Checking Features on this owner…'}</Quiet>:null}</>:null}
       <MenuLabel>{N.agents}</MenuLabel>
       {choices.map((a, i) => (
         <MenuItem key={a.kind} icon={<ModelIcon className={ic} />} disabled={!a.installed} hint={(a.installed && !keys ? '' : MN.agentHint(a, i)) || undefined} onClick={() => newTab(a.kind)} className="disabled:text-fg3">
@@ -336,13 +340,14 @@ interface BarTab {
   term: string | null
   /** on another machine: its agent restarts and switches from that machine's window only */
   remote: boolean
+  feature?: PlaceTab["feature"]
 }
 
 function barTabs(snap: Snapshot, place: Place): BarTab[] {
   const a = place.assistantTab
   return [
     { key: place.chat, id: a?.id, name: a?.name ?? 'Assistant', named: !!a?.named, state: a?.state ?? 'idle', agent: a?.agent ?? a?.cli, assistant: true, term: null, remote: place.machine !== snap.host },
-    ...(place.tabs ?? []).map((t: PlaceTab) => ({ key: t.term, id: t.id, name: t.name, named: !!t.named, state: t.state ?? 'idle', agent: t.agent ?? t.cli, assistant: false, term: t.term, remote: t.term.slice(2).includes('/') })),
+    ...(place.tabs ?? []).map((t: PlaceTab) => ({ key: t.term, id: t.id, name: t.name, named: !!t.named, state: t.state ?? 'idle', agent: t.agent ?? t.cli, assistant: false, term: t.term, remote: featureChat(t.term)||t.term.slice(2).includes('/'), feature:t.feature })),
   ]
 }
 
@@ -354,7 +359,7 @@ function countsOf(snap: Snapshot, place: Place, t: BarTab) {
 
 /** shows a tab: the Assistant's chat (as it was, chat or terminal), or another's terminal */
 function showTab(t: BarTab) {
-  setUI((ui) => (t.term ? { term: t.term, arts: null, menu: false, plus: null, pick: null } : ui.term?.startsWith('t:') ? { term: null, arts: null, menu: false } : {}))
+  setUI((ui) => (t.term ? { term: t.term, ...(t.feature&&!ui.tabView?.[t.term]?{tabView:{...ui.tabView,[t.term]:'chat' as const}}:{}), arts: null, menu: false, plus: null, pick: null } : agentTabChat(ui.term) ? { term: null, arts: null, menu: false } : {}))
 }
 
 /* the tab menu, open at a point (right-click), or under the shown tab's ⋯ on a touch screen */
@@ -403,7 +408,7 @@ function Tab({ place, t, on, i, drag }: { place: Place; t: BarTab; on: boolean; 
       )}
     >
       {t.agent ? <ModelIcon className={clsx(ic, 'text-fg3')} /> : t.assistant ? null : <TermIcon className={clsx(ic, 'text-fg3')} />}
-      <span className="max-w-[170px] truncate">{t.name}</span>
+      <span className="max-w-[170px] truncate">{t.name}</span>{t.feature&&(t.feature.stale||t.feature.state!=='running'||t.feature.status==='completed')?<span className="text-xs text-fg3">{t.feature.stale?'Offline':t.feature.status==='completed'?'Completed':t.feature.state==='not-started'?'Not started':'Unavailable'}</span>:null}
       {t.state === 'working' ? <Spin /> : null}
       {need || ready ? <AttentionBadge need={need} ready={ready} scope={t.name} /> : t.state === 'blocked' || t.state === 'done' ? <Dot s={t.state === 'blocked' ? 'need' : 'done'} className="shrink-0" /> : null}
       {on ? (
@@ -552,6 +557,14 @@ export function TabMenuItems({ place, tab, close }: { place: Place; tab: BarTab;
     const a = sub && /^[1-9]$/.test(k) ? installed[Number(k) - 1] : null
     return a ? (pick(a), true) : false
   })
+  if(tab.feature) {
+    const change=(type:string,extra={})=>{close();void act({type,key:tab.key,...extra} as never).catch(failed('Feature action refused'))}
+    return <><MenuLabel>{tab.feature.stale?'Owner unavailable':tab.feature.state==='running'?'Owner verified':tab.feature.error??tab.feature.state}</MenuLabel>
+      <MenuItem icon={<RenameIcon className={ic}/>} disabled={tab.feature.stale} onClick={()=>{close();openTabRename({place:place.id,key:tab.key})}}>Rename Feature…</MenuItem>
+      {tab.feature.state==='not-started'?<MenuItem disabled={tab.feature.stale} onClick={()=>change('feature-start')}>Continue original start</MenuItem>:<MenuItem disabled={tab.feature.stale} onClick={()=>change('feature-reopen')}>Reopen exact conversation</MenuItem>}
+      <MenuItem disabled={tab.feature.stale} onClick={()=>change('feature-status',{status:tab.feature!.status==='completed'?'active':'completed'})}>{tab.feature.status==='completed'?'Mark active':'Mark completed'}</MenuItem>
+      <MenuItem icon={<XIcon className={ic}/>} onClick={()=>{close();if(getState().ui.term===tab.key)setUI({term:null})}}>Close web view</MenuItem></>
+  }
   if (sub) {
     const S = MN.SWITCH_AGENT
     return (
@@ -637,27 +650,29 @@ function AppMenuItems({ place, close }: { place: Place; close: () => void }) {
  *  its uncommitted changes against HEAD, a file's diff under them, and Herdr's commit box. The task view's views
  *  (web/plugins/worktree), asked of the space's folder (service: /api/worktree?space=). */
 function SpacePanel({ place, what }: { place: Place; what: 'files' | 'changes' }) {
-  const source = { id: `space:${place.id}` } as Task
+  const source = { id: `space:${place.id}`, worktreeScope: place.worktreeScope } as Task
   if (what === 'files') return <FilesView key={place.id} task={source} />
   return (
-    <>
-      <DiffView key={place.id} task={source} />
-      <Commit place={place} />
-    </>
+    <DiffView key={place.id} task={source} footer={read=><Commit place={place} read={read}/>} />
   )
 }
 
 /** Herdr's Changes' commit box: "Commit message", Commit (everything, git add -A), "Commit failed: …" */
-function Commit({ place }: { place: Place }) {
+function Commit({ place, read }: { place: Place; read: Got<Diff> }) {
+  const fresh = useStore(s=>s.snapshotFresh)
   const [message, setMessage] = useState('')
+  const [draftSource,setDraftSource] = useState<string|undefined>()
+  const source=(read.data as any)?.readSource as string|undefined
+  const draftCurrent=!message.trim() || draftSource===source
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
   useEffect(() => { setMessage(''); setNote('') }, [place.id])
   const go = async () => {
     if (!message.trim() || busy) return
+    if (!read.current() || !draftCurrent) { setNote('Changes source is not verified. Refresh and confirm the draft before committing.'); return }
     setBusy(true); setNote('')
     try {
-      const r = (await act({ type: 'space-commit', place: place.id, message } as never)) as { error?: string }
+      const r = (await act({ type: 'space-commit', place: place.id, message, scope:place.worktreeScope, observed:read.data } as never)) as { error?: string }
       if (r.error) throw new Error(r.error)
       setMessage('')
     } catch (e) {
@@ -667,11 +682,12 @@ function Commit({ place }: { place: Place }) {
   }
   return (
     <>
+      {!draftCurrent && read.data ? <p role="status" className="px-3 pb-2 text-xs text-need-fg">Repository changed. Edit the message to confirm this source.</p> : null}
       {note ? <p role="alert" className="px-3 pb-2 text-[0.75rem] text-need-fg">{note}</p> : null}
       <div className="flex shrink-0 items-center gap-2 border-t border-line p-2.5">
-        <input value={message} onChange={(e) => setMessage(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void go()} placeholder="Commit message" aria-label="Commit message"
+        <input value={message} onChange={(e) => {setMessage(e.target.value);setDraftSource(source)}} onKeyDown={(e) => e.key === 'Enter' && void go()} placeholder="Commit message" aria-label="Commit message"
           className={`${field} h-8 min-w-0 flex-1 rounded-full bg-bg px-3 text-[0.8125rem] coarse:h-11`} />
-        <Primary disabled={!message.trim() || busy} onClick={() => void go()}>{busy ? 'Committing…' : 'Commit'}</Primary>
+        <Primary disabled={!message.trim() || busy || !draftCurrent || !fresh || !read.data || !!read.error || read.manual} onClick={() => void go()}>{busy ? 'Committing…' : 'Commit'}</Primary>
       </div>
     </>
   )
@@ -699,6 +715,7 @@ function PhoneTabItems({ place }: { place: Place }) {
 /** Closes a tab, as the window's: an Assistant with workers running asks what becomes of them; a space's last tab
  *  closes the space, so it asks as Close… does */
 async function closeTab(snap: Snapshot, place: Place, tab: BarTab) {
+  if(tab.feature){if(getState().ui.term===tab.key)setUI({term:null});return}
   const many = barTabs(snap, place).filter((t) => !t.assistant || assistantOpen(place)).length > 1
   try {
     if (tab.assistant && place.assistantTab?.live) {
@@ -742,7 +759,7 @@ function TabRename() {
     if (busy) return
     setBusy(true); setError('')
     try {
-      const r = (await act({ type: 'tab-rename', ...(tab.id ? { tab: tab.id } : { place: place.id }), name: name.trim() } as never)) as { error?: string }
+      const r = (await act(tab.feature?{type:'feature-rename',key:tab.key,name:name.trim()} as never:{ type: 'tab-rename', ...(tab.id ? { tab: tab.id } : { place: place.id }), name: name.trim() } as never)) as { error?: string }
       if (r.error) throw new Error(r.error)
       openTabRename(null)
     } catch (e) { setError((e as Error).message); setBusy(false) }
@@ -833,7 +850,7 @@ export default definePlugin({
     reg.placeHeader.push({ order: 12, View: StatusMark }, { order: 14, View: AutopilotHeader })
     reg.views.tabBar = TabBar
     reg.views.spacePanel = SpacePanel
-    reg.overlays.push(CloseAssistant, TabRename, TabMenu, CloseSpace)
+    reg.overlays.push(CloseAssistant, TabRename, TabMenu, CloseSpace, FeatureDialog)
     reg.placeMenu.push({ order: 80, View: PhoneTabItems, joined: true })
   },
 })

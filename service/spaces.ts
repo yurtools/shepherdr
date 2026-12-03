@@ -1,3 +1,4 @@
+import { withOwnerAdmission } from "../core/managed-admission.js";
 import {appendInstructions} from '../core/instructions.js';
 // New spaces from the web, and spaces without a Herdr window. With the window (Shepherdr's layout installed), a space
 // is the window's: it makes it (herdr-app do space.new), names it as New space does, and gives it its Assistant (new
@@ -116,7 +117,12 @@ export const placeId = (space: string, machine: string | null) => (!machine || s
  *  createSpace): a missing folder is made, makeRepo makes a folder outside git a repo (main, an empty first commit), it
  *  is named as Herdr names it ("Home" at home, else its repo's or folder's name; unnamed: left to follow its folder, as
  *  a worktree's), and `icon` is kept as the sidebar's Rename keeps it. */
-export async function newSpace(hub: Hub, opts: { machine: string | null; path: string; name?: string; unnamed?: boolean; makeRepo?: boolean; icon?: string | null; pick?: ((space: string) => any) | null; instructions?:((space:string)=>string)|null; store: { value(k: string): any; set(k: string, v: unknown): Promise<unknown> } }) {
+export async function newSpace(hub: Hub, opts: { machine: string | null; path: string; name?: string; unnamed?: boolean; makeRepo?: boolean; icon?: string | null; pick?: ((space: string) => any) | null; instructions?:((space:string)=>string)|null; store: { value(k: string): any; set(k: string, v: unknown): Promise<unknown> } }):Promise<string> {
+  if(withWindow()||opts.store.value("coordinator.auto")===false)return makeSpace(hub,opts,null);
+  return withOwnerAdmission({hc:async(args:string[])=>{const r=await run(["hc",...args]);return {code:r.code,stdout:r.out,stderr:r.err};},invoke:(argv,on)=>exec(hub,argv,on,35)},{machine:opts.machine,kind:"web-new-space"},permit=>makeSpace(hub,opts,permit));
+}
+
+async function makeSpace(hub:Hub, opts:Parameters<typeof newSpace>[1], permit:any):Promise<string> {
   const { machine } = opts;
   if (!opts.path || opts.path.includes("\0")) throw new Error("Pick a folder.");
   const home = (await homeOf(hub, machine)) ?? "";
@@ -155,8 +161,9 @@ export async function newSpace(hub: Hub, opts: { machine: string | null; path: s
   // Settings › Window › Assistant in new spaces off: it opens without one
   if (opts.store.value("coordinator.auto") === false) return machine ? `${machine}/${id}` : id;
   const t = await execTemplate(hub, "assistant", machine, opts.pick?.(machine ? `${machine}/${id}` : id) ?? null, opts.instructions?.(machine ? `${machine}/${id}` : id)??"");
-  await run(["hc", "run", "--bg", "--keep", "--no-parent", ...(machine ? ["--on", machine] : []), "--cwd", abs,
-    "--label", "herdr.role=coordinator", "--label", `herdr.coordinator.space=${id}`, "--label", `herdr.space=${id}`, t.name]);
-  t.done();
+  if(!permit)throw new Error("No owner admission for the Assistant.");
+  try {await permit.run(["run","--bg","--json","--keep","--no-parent","--cwd",abs,
+    "--label","herdr.role=coordinator","--label",`herdr.coordinator.space=${id}`,"--label",`herdr.space=${id}`,t.name]);}
+  finally {t.done();}
   return machine ? `${machine}/${id}` : id;
 }

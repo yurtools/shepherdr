@@ -18,8 +18,10 @@
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import { button, red, amber, RADIUS, TEXT } from "./ui.js";
+import { permissionHit, permissionHeight, CARD_PAD, PERMISSION_GAP, PERMISSION_HEIGHT } from "./permission-layout.js";
+export { innerOf } from "./permission-layout.js";
 
-const PAD = 12, LINK_GAP = 12;
+const LINK_GAP = 12;
 const GAPS = { controls: 6, pill: 4 };
 
 // A control as drawn, in a strip and in measure() alike: the shared button (ui.js) with the
@@ -44,12 +46,13 @@ const tone = (t, k) => ({ dim: t.dim, muted: t.muted, red: red(), fg: t.foregrou
 // What a strip's height depends on (main.js key()).
 export function sig(s) {
   const n = (v) => String(v ?? "").length;
-  return `${s.kind}.${s.gap ?? ""}.${n(s.text)}.${n(s.who)}.${(s.links ?? []).length}.${s.lines?.length ?? ""}.${s.clip ?? ""}.${n(s.label)}.${n(s.desc)}.${n(s.answer)}.${s.tag ? 1 : 0}.${(s.ctls ?? []).length}`;
+  return `${s.kind}.${s.gap ?? ""}.${n(s.text)}.${n(s.who)}.${(s.links ?? []).length}.${s.lines?.length ?? ""}.${s.clip ?? ""}.${n(s.label)}.${n(s.desc)}.${n(s.answer)}.${s.tag ? 1 : 0}.${(s.ctls ?? []).length}`
+    + (s.kind === "permission-controls" ? s.ctls.map(c => `:${c.width}`).join("") : s.kind === "permission-space" ? `:${s.height}` : "");
 }
 
 // One strip, in the card's frame. first / last: whether it draws the card's top / bottom edge.
 export function strip(t, s, first, last, pre = "") {
-  const frame = v_flex().w_full().bg(t.surface).border_1().border_color(t.border).px(PAD)
+  const frame = v_flex().w_full().bg(t.surface).border_1().border_color(t.border).px(CARD_PAD)
     .pt(first ? 10 : s.gap ?? 8).pb(last ? 10 : 0)
     .when(!first, (el) => el.border_t(0)).when(!last, (el) => el.border_b(0))
     .when(first, (el) => el.rounded_t(RADIUS.card)).when(last, (el) => el.rounded_b(RADIUS.card));
@@ -58,11 +61,23 @@ export function strip(t, s, first, last, pre = "") {
 
 function body(t, s, pre) {
   switch (s.kind) {
+    case "permission-space":
+      return div().h(permissionHeight(s)).flex_none();
+    case "permission-feedback":
+      return div().w_full().h(permissionHeight(s)).overflow_hidden().text_size(TEXT.label).line_height("18px").text_color(t.muted).child(s.text);
+    case "permission-controls":
+      return h_flex().w_full().h(PERMISSION_HEIGHT).gap(PERMISSION_GAP).items_center().flex_none()
+        .children(s.ctls.map(c => button(`${pre}${c.id}`, c.label, {
+          kind: c.look === "link" ? "plain" : c.look ?? "secondary", disabled: Boolean(c.disabled) || !c.fn,
+        }).w(c.width).h(PERMISSION_HEIGHT).justify_center().overflow_hidden()
+          .when(!c.disabled && Boolean(c.fn), el => el.cursor_pointer().hover(st => c.look === "primary"
+            ? st.opacity(0.88) : c.look === "link" ? st.bg(t.hover).text_color(t.foreground) : st.bg(t.hover)))));
     case "head":
       return h_flex().w_full().min_h(18).gap(LINK_GAP).items_center()
         .child(h_flex().flex_1().min_w(0).gap(8).items_center()
           .when(!s.neutral, el => el.child(div().size(8).flex_none().rounded(4).bg(s.dot ?? red())))
           .child(div().min_w(0).truncate().text_size(TEXT.label).font_medium().text_color(s.neutral || s.dot ? t.muted : red()).child(s.who)))
+        .when(Boolean(s.updating), el=>el.child(div().flex_none().text_size(TEXT.label).text_color(t.dim).child("Updating controls…")))
         .when((s.links ?? []).length > 0, (el) => el.child(h_flex().flex_none().gap(LINK_GAP).items_center().children(s.links.map((c) => ctlEl(t, c, pre)))));
     case "title":
       return div().min_w(0).text_size(TEXT.body).font_medium().text_color(t.foreground).child(s.text);
@@ -115,6 +130,7 @@ function body(t, s, pre) {
 // The controls a press at x (in the pane) lands on, or null. inner: the card's inside edges in
 // the pane ({ left, right }); widths: measured control widths by id.
 export function hit(s, x, inner, widths) {
+  if (s.kind === "permission-controls") return permissionHit(s, x, inner);
   if (x == null) return null;
   if (s.kind === "option" || s.kind === "review") return s.disabled || !s.fn ? null : s;
   if (s.kind === "input") return s;
@@ -138,9 +154,6 @@ export function hit(s, x, inner, widths) {
   }
   return c && !c.disabled && c.fn ? c : null;
 }
-
-// The card's inside edges, given the column's (main.js edges()): its border and padding in.
-export const innerOf = ({ left, right }) => ({ left: left + 1 + PAD, right: right - 1 - PAD });
 
 // Every control of these strips drawn once out of sight, each reporting its width (for hit()).
 // Built in render, outside the list, where handlers are allowed.

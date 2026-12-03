@@ -78,7 +78,9 @@ export default class ShepherdrSettings extends View {
   init(_props, cx) {
     const p = props() ?? {};
     // null: Everywhere; else the space whose own settings these are.
-    this.scope = p.space && spaceById(p.space) ? p.space : null;
+    // A linked space may disappear from the layout between the click and
+    // dialog initialization. Never turn its settings into Everywhere.
+    this.scope = typeof p.space === "string" && (spaceById(p.space) || p.space.includes("/")) ? p.space : null;
     const want = MOVED[p.section] ?? p.section;
     this.section = this.shows(want) ? want : "agents";
     // Usage insights (lib/usage.js): Settings opened, and each page shown.
@@ -93,6 +95,9 @@ export default class ShepherdrSettings extends View {
     this.raw = null;
     this.data = null; // the agents on offer (settings.js loadChoices)
     this.roles = {}; // role -> { sel, data, saved }: the model buttons' state for this scope
+    this.roleCatalog = null;
+    this.roleScopeBusy = true;
+    this.scopeRevision = 0;
     this.folders = {}; // space id -> its task folder (repo root)
     initFolderEditor(this,cx);
     this.handle = cx.focus_handle();
@@ -130,14 +135,18 @@ export default class ShepherdrSettings extends View {
     }
     cx.spawn(async (cx) => {
       await this.load();
-      try { this.data = await models.loadChoices(null); } catch { this.data = null; }
-      this.resetRoles();
-      this.resetNotes(); resetSpaceInstructions(this);
-      if (this.scope) await this.folderOf(this.scope);
+      if (this.scopeRevision === 0) {
+        this.resetNotes(); resetSpaceInstructions(this);
+        this.roleScopeBusy = false;
+        this.refreshRoleChoices(cx);
+        if (this.scope) await this.folderOf(this.scope);
+      }
       cx.notify();
       await this.pushRemotes();
       cx.notify();
     });
+    // Invalidate old machine choices on disconnect and retry on reconnect.
+    cx.timer.every(2000, cx => this.refreshRoleChoices(cx));
   }
 
   // Whether a page shows in this scope.
@@ -227,10 +236,11 @@ export default class ShepherdrSettings extends View {
   // Autopilot's Everywhere is always written: what it inherits is this machine's from before, and
   // another machine's may differ.
   set(key, field, value, cx) {
+    const scope = this.scope;
     const follows = !(key === "autopilot" && !this.scope) && JSON.stringify(value) === JSON.stringify(this.inherited(key, field).value);
     this.change((next) => {
-      if (follows) return this.drop(this.layerOf(next), key, field);
-      const tg = this.target(next);
+      if (follows) return this.drop(this.layerOf(next, scope), key, field);
+      const tg = this.target(next, scope);
       if (field) tg[key] = { ...(tg[key] ?? {}), [field]: value };
       else tg[key] = value;
     }, cx);
@@ -238,9 +248,10 @@ export default class ShepherdrSettings extends View {
 
   // Reset: this scope's own value goes, and what it inherits applies again.
   reset(key, field, cx) {
+    const scope = this.scope;
     cx.spawn(async (cx) => {
-      await this.apply((next) => this.drop(this.layerOf(next), key, field));
-      if (!field) this.resetRoles();
+      await this.apply((next) => this.drop(this.layerOf(next, scope), key, field));
+      if (!field && this.scope === scope) this.resetRoles();
       cx.notify();
     });
   }
@@ -300,13 +311,28 @@ export default class ShepherdrSettings extends View {
     const saving = Promise.all([this.flushNotes(), flushSpaceInstructions(this), autopilotFlush(this), approvalsFlush(this)]);
     this.promptScope=null;this.promptOpen=null;
     this.scope = id;
+    const revision = ++this.scopeRevision;
+    this.roleScopeBusy = true;
+    this.roleCatalog = this.data = null;
+    this.roles = {};
     resetFolderEditor(this,cx);
     this.listOpen = null;
     this.levelOpen = false;
     if (!this.shows(this.section)) this.section = "agents";
     this.secFor();
     this.handle.focus();
-    cx.spawn(async (cx) => { await saving; if (id) await this.folderOf(id); await this.load(); this.resetRoles(); this.resetNotes(); resetSpaceInstructions(this); cx.notify(); });
+    cx.spawn(async (cx) => {
+      await saving;
+      if (revision !== this.scopeRevision) return;
+      if (id) await this.folderOf(id);
+      if (revision !== this.scopeRevision) return;
+      await this.load();
+      if (revision !== this.scopeRevision) return;
+      this.resetNotes(); resetSpaceInstructions(this);
+      this.roleScopeBusy = false;
+      this.refreshRoleChoices(cx);
+      cx.notify();
+    });
   }
 
   // Secrets' Add is for the space whose settings these are, else Everywhere.
@@ -329,9 +355,51 @@ export default class ShepherdrSettings extends View {
     return worker === "codex" ? "claude" : "codex";
   }
 
+  // Everywhere's editor uses this computer. A space uses its own machine,
+  // even if the remote layout disappears while the settings dialog is open.
+  roleChoiceTarget() {
+    const scope = this.scope;
+    const machine = spaceById(scope)?.machine ?? (scope?.includes("/") ? machineOfSpace(scope) : null);
+    const layout = machine ? machines().find(m => m.name === machine)?.layout ?? "unavailable" : "ready";
+    return { machine, layout, key: JSON.stringify([scope, machine, layout]) };
+  }
+
+  refreshRoleChoices(cx, force = false) {
+    if (this.roleScopeBusy) return;
+    const target = this.roleChoiceTarget();
+    if (!force && this.roleCatalog?.key === target.key) return;
+    // A new scope or connection state must not inherit another machine's
+    // agents, account homes, or outstanding popup replies.
+    this.data = null;
+    this.roles = {};
+    const request = this.roleCatalog = { ...target, status: target.layout === "ready" ? "loading" : target.layout };
+    cx.notify();
+    if (target.layout !== "ready") return;
+    cx.spawn(async cx => {
+      let data;
+      try { data = await models.loadChoices(target.machine); }
+      catch { data = null; }
+      if (this.roleCatalog !== request || this.roleChoiceTarget().key !== target.key) return;
+      this.data = data;
+      request.status = data ? "ready" : "error";
+      this.resetRoles();
+      cx.notify();
+    });
+  }
+
+  roleChoicesStatus() {
+    switch (this.roleCatalog?.status) {
+      case "unavailable": return "Machine offline";
+      case "error": return "Could not check agents on this machine";
+      case "ready": return models.choiceIssue(this.data, null);
+      default: return LOADING_AGENTS;
+    }
+  }
+
   // The model buttons start from what applies in this scope. An unset role shows what runs: the
   // CLI's own defaults, and for the Reviewer the other CLI's (its button says "Other CLI").
   resetRoles() {
+    this.roles = {};
     const eff = shepherdrFor(this.cfg, this.scope);
     for (const r of ROLES) {
       let sel = eff[r.id] ?? (r.id === "feature" ? eff.coordinator : null);
@@ -341,12 +409,13 @@ export default class ShepherdrSettings extends View {
         sel = { agent: o, model: this.data.menus[o].models[0]?.id ?? null, effort: null, fast: false, perm: this.data.permDefault?.[o] ?? null };
       }
       sel ??= this.data?.defaults ?? null;
-      this.roles[r.id] = { ...(this.roles[r.id] ?? {}), sel: sel ? { ...sel } : null, data: this.data, saved: JSON.stringify(sel), unset };
+      this.roles[r.id] = { sel: sel ? { ...sel } : null, data: this.data, saved: JSON.stringify(sel), unset };
     }
   }
 
   // A model button's choice changed (it changes coord.sel itself): write it to this scope.
   saveRoles(cx) {
+    if (this.roleCatalog?.status !== "ready" || this.roleChoiceTarget().key !== this.roleCatalog.key) return;
     for (const r of ROLES) {
       const c = this.roles[r.id];
       if (!c?.sel) continue;
@@ -501,6 +570,8 @@ export default class ShepherdrSettings extends View {
     this.saveRoles(cx);
     return v_flex()
       .child(this.title(t, page("agents")))
+      .when(this.roleCatalog?.status === "error" || (this.roleCatalog?.status === "ready" && !Object.keys(this.data?.menus ?? {}).length),
+        el => el.child(button("role-agents-retry", "Check agents again", { kind: "plain", onClick: (_e, cx) => this.refreshRoleChoices(cx, true) })))
       .children(ROLES.map((r) => this.roleRow(t, r, cx)))
       .child(approvalsSection(this, t, cx))
       .child(this.backupRow(t))
@@ -513,9 +584,9 @@ export default class ShepherdrSettings extends View {
   // An unset Reviewer's button says what runs: "Other CLI (Codex)".
   roleRow(t, r, cx) {
     const c = this.roles[r.id];
-    const label = r.id === "reviewer" && c?.unset ? otherCliWords(this.otherCli()) : undefined;
+    const label = r.id === "reviewer" && c?.unset && this.data?.menus?.[this.otherCli()] ? otherCliWords(this.otherCli()) : undefined;
     const control = h_flex().gap(8).items_center().flex_wrap()
-      .child(c?.sel ? models.modelButton(t, c, { label }, cx) : div().text_size(TEXT.label).text_color(t.dim).child(LOADING_AGENTS))
+      .child(c?.sel && this.data ? models.modelButton(t, c, { label }, cx) : div().text_size(TEXT.label).text_color(t.dim).child(this.roleChoicesStatus() ?? LOADING_AGENTS))
       .when(!this.scope && r.id === "reviewer" && c && !c.unset,
         (el) => el.child(button("reviewer-other", USE_OTHER_CLI, { kind: "plain", onClick: (_e, cx) => this.reset("reviewer", null, cx) })))
       .when(!this.scope, (el) => el.child(button(`edit-${r.id}`, EDIT_INSTRUCTIONS,

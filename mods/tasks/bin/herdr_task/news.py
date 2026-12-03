@@ -7,7 +7,10 @@ import re
 import select
 import subprocess
 import time
+from pathlib import Path
 from contextlib import contextmanager
+
+from . import admission
 
 from .base import guard, hc_json, now, run, STORE
 from .settings import bare
@@ -17,9 +20,11 @@ from .agents import (
 )
 from .sessions import session_of
 from .launch import coordinator_in, parent_for
+from . import feature_tasks as FT
 from .store import locate, read_list, Store, store_files
 from .output import line, minutes, view
 from .takeover import backup_news
+from .task_usage import owned_records, sample_pass
 
 
 # ---- news -----------------------------------------------------------------------------------
@@ -80,13 +85,13 @@ def news_line(s, t, v, event, words=None):
             "backup": f"{ref} backup: {words} ({title})",
             "done": f"{ref} is done" + (": merged" if t.get("merged") else ": nothing to merge" if t.get("nothing_to_merge")
                                         else ": accepted" if t.get("accepted_at") else "") + f" ({title})"}[event]
-    return f'<herdr-news task="{attr(ref)}" event="{event}">{text.replace("<", "‹").replace(">", "›")}</herdr-news>'
+    return f'<herdr-news task="{attr(ref)}" event="{event}" folder="{attr(s.loc["folder"])}">{text.replace("<", "‹").replace(">", "›")}</herdr-news>'
 
 
-def news_state(s, t, live):
+def news_state(s, t, live, helper_records=None):
     """What news would say of this task now: {status, why, event, stall}, with live = its running agents."""
     if t["state"] in ("running", "ready"):
-        v = view(s, t, live)
+        v = view(s, t, live) if helper_records is None else view(s, t, live, helper_records=helper_records)
     else:
         v = {"status": t["state"] if t["state"] in STATUSES else "todo", "needs": None, "why": None}
     event = {"ready": "ready", "done": "done", "needs": "needs-you"}.get(v["status"])
@@ -96,6 +101,7 @@ def news_state(s, t, live):
     return v, event, stall
 
 
+@admission.guard('automatic-news', 'news', skip=True)
 def news_pass(report, folder=None):
     """Notes each task's status; queues a line for each change worth telling, and sends the lines
     that settled, one message per Assistant. Runs inside the tick lock (scheduler, tick)."""
@@ -105,7 +111,10 @@ def news_pass(report, folder=None):
     except (OSError, ValueError):
         state = {}
     seen, outbox, quiet = state.setdefault("seen", {}), state.setdefault("outbox", []), state.setdefault("quiet", {})
+    def save_state():
+        FT.F.atomic(Path(NEWS),state,durable=True)
     current = {}  # key -> (status, stall mark), to check queued lines against
+    usage = {}    # reuse this pass's existing task/terminal status lookups
     for path in store_files(folder):
         d = read_list(path)
         if not d or not os.path.isdir(d.get("folder") or ""):
@@ -114,12 +123,19 @@ def news_pass(report, folder=None):
         with Store(locate(d["folder"]), write=active) as s:
             mine = seen.setdefault(s.slug, {})
             # The first look at a list only notes how its tasks are: old news isn't news.
-            first = "_init" not in mine
+            cutoff = admission.cutoff("news")
+            first = "_init" not in mine or bool(cutoff and mine.get("_rebootRearm") != cutoff)
+            if cutoff: mine["_rebootRearm"] = cutoff
             mine["_init"] = True
             for t in s.data["tasks"]:
                 key = f"{s.slug}#{t['id']}"
-                live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k)] if t["state"] in ("running", "ready") else []
-                v, event, stall = news_state(s, t, live)
+                live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k,t,s.key(t))] if t["state"] in ("running", "ready") else []
+                helpers = []
+                v, event, stall = news_state(s, t, live, helpers if folder is None else None)
+                if folder is None and v["status"] == "working" and not t.get("archived"):
+                    records = owned_records(key, t, live, helpers)
+                    if records:
+                        usage[key] = records
                 # The Tasks panel reads the store, not the log: why its agent waits (its own status
                 # line, its question, its last words), as `list` says it, it shows from here.
                 waits = v["why"] if v.get("needs") in ("reply", "asks") else None
@@ -155,7 +171,18 @@ def news_pass(report, folder=None):
                     else:
                         t.pop("own_work", None)
                     s.dirty = True
-                cur = {"status": v["status"], "why": v.get("why"), "stall": stall[0] if stall else None}
+                # The light terminal lists sometimes omit foreground. Keep only
+                # the owner's verified, identity-stamped helper observations; the
+                # UI expires them and prefers current foreground metadata.
+                observations = v.get("helper_activity") or []
+                if s.write and (t.get("helper_activity") or []) != observations:
+                    if observations:
+                        t["helper_activity"] = observations
+                    else:
+                        t.pop("helper_activity", None)
+                    s.dirty = True
+                cur = {"status": v["status"], "why": v.get("why"), "stall": stall[0] if stall else None,
+                       "space": t.get("space") if t.get("feature") else bare(t.get("space")), "feature": t.get("feature"), FT.BINDING: t.get(FT.BINDING), "archived":bool(t.get("archived"))}
                 current[key] = cur
                 prev = mine.get(str(t["id"]))
                 mine[str(t["id"])] = {"status": cur["status"], "stall": cur["stall"] or (prev or {}).get("stall"),
@@ -183,27 +210,63 @@ def news_pass(report, folder=None):
                     # A backup's line stands apart: it neither replaces nor is replaced.
                     outbox[:] = [x for x in outbox if not (x["key"] == key and "backup" not in (ev, x["event"])
                                                            and (x["event"] == ev or ev != "stalled"))]
-                    outbox.append({"key": key, "space": bare(t["space"]), "feature": t.get("feature"), "folder": os.path.basename(s.loc["folder"]), "event": ev, "status": v["status"],
+                    outbox.append({"key": key, "space": t["space"] if t.get("feature") else bare(t["space"]), "feature": t.get("feature"), FT.BINDING: t.get(FT.BINDING), "folder": os.path.basename(s.loc["folder"]), "event": ev, "status": v["status"],
                                    "stall": stall[0] if ev == "stalled" else None, "text": text, "at": now()})
             ids = {str(t["id"]) for t in s.data["tasks"]}
-            for k in [k for k in mine if k not in ids and k != "_init"]:
+            for k in [k for k in mine if k not in ids and k not in ("_init", "_rebootRearm")]:
                 mine.pop(k)
+    # Both the scheduler and ordinary ticks already hold the tick lock. Folder-only
+    # passes must not replace the entire machine's sample or baseline.
+    if folder is None:
+        try:
+            sample_pass(STORE, usage)
+        except Exception:
+            # Failure is visible as unavailable/stale, never as a queue or news failure.
+            report["task_usage_unavailable"] = True
     report.setdefault("news", [])
     # Still true? A line whose task moved on since (or was removed) goes unsaid.
     def holds(x):
         c = current.get(x["key"])
-        if (folder and c is None) or x["event"] == "backup":
-            return True  # another folder's task: not looked at this time; a backup's line is news either way
-        return bool(c) and (c["stall"] == x["stall"] if x["event"] == "stalled" else c["status"] == x["status"])
-    outbox[:] = [x for x in outbox if holds(x) and now() - x["at"] < NEWS_KEEP_MS]
-    for space, feature in dict.fromkeys((x["space"], x.get("feature")) for x in outbox):
-        batch = [x for x in outbox if x["space"] == space and x.get("feature") == feature]
-        if now() - min(x["at"] for x in batch) < NEWS_SETTLE_MS:
+        if folder and c is None:
+            return True  # another folder's task: not inspected by this pass
+        if not c or c.get("archived") or any(x.get(key) != c.get(key) for key in ("space", "feature", FT.BINDING)):
+            return False
+        return x["event"] == "backup" or (c["stall"] == x["stall"] if x["event"] == "stalled" else c["status"] == x["status"])
+    outbox[:] = [x for x in outbox if (admission.cutoff("news") and x["at"] < admission.cutoff("news")) or holds(x) and (x.get(FT.BINDING) or now() - x["at"] < NEWS_KEEP_MS)]
+    def scope(x):
+        return (x["space"], x.get("feature"), json.dumps(x.get(FT.BINDING), sort_keys=True))
+    for space, feature, encoded in dict.fromkeys(scope(x) for x in outbox):
+        batch = [x for x in outbox if scope(x) == (space, feature, encoded) and not x.get("delivery_unknown") and not x.get("dispatching") and x["at"] >= (admission.cutoff("news") or 0)]
+        if not batch or now() - min(x["at"] for x in batch) < NEWS_SETTLE_MS:
             continue
-        to = parent_for(None, space, feature) if feature else coordinator_in(space)
+        binding = json.loads(encoded)
+        to = parent_for(None, space, feature, binding) if feature else coordinator_in(space)
         k = hc_json("get", to) if to else None
-        if to and news_send(to, "\n".join(x["text"] for x in batch)):
+        if not to:
+            continue
+        text = "\n".join(x["text"] for x in batch)
+        if binding:
+            # A retained shell, an unverified recovered provider, or a
+            # different launch cannot receive this batch. No unguarded retry.
+            if not k or typing(to):
+                continue
+            # Commit the one-time dispatch claim before the input RPC. A
+            # process crash or lost result retains it, never replays the batch.
+            for x in batch:x["dispatching"] = True
+            save_state()
+            delivered = FT.guarded_send(to,text,binding,k)
+            for x in batch:x.pop("dispatching",None)
+            if delivered is False:
+                save_state()  # explicit refusal before input; safe to try again
+        else:
+            delivered = news_send(to, text)
+        if delivered is None and binding:
+            for x in batch:
+                x["delivery_unknown"] = True
+            report.setdefault("news_unconfirmed", []).append({"to": to, "keys": [x["key"] for x in batch]})
+        if delivered:
             outbox[:] = [x for x in outbox if x not in batch]
+            if binding:save_state()
             report["news"].append({"to": to, "lines": [x["text"] for x in batch]})
             # Kept for the main machine's home Assistant, which keeps every machine's overview.
             try:
@@ -214,7 +277,7 @@ def news_pass(report, folder=None):
             # Read before the news: a <no-reply> to it leaves it read (news_read()).
             read = (k.get("labels") or {}).get(READ) if k else None
             if k and str(read) == str(k.get("turn")) and to not in quiet:
-                quiet[to] = {"turn": k.get("turn"), "at": now()}
+                quiet[to] = {"turn": k.get("turn"), "at": now(), **({FT.BINDING:binding} if binding else {})}
     # Settings changed for a space: its running Assistant told once, in one message (assistant_settings.py).
     try:
         from .assistant_settings import settings_pass
@@ -229,10 +292,7 @@ def news_pass(report, folder=None):
         report["reactions_error"] = str(e)
     news_read(quiet)
     held_pass(report)
-    tmp = f"{NEWS}.{os.getpid()}.tmp"
-    with open(tmp, "w") as f:
-        json.dump(state, f)
-    os.replace(tmp, NEWS)
+    save_state()
 
 
 READ = "herdr.chat.read"  # the Assistant's turn last read (mods/chat/unread.js)
@@ -245,6 +305,14 @@ def news_read(quiet):
     it too. quiet = {address: {turn, at}}, the ones told while read; done ones leave it."""
     for addr, q in list(quiet.items()):
         k = hc_json("get", addr) or {}
+        if q.get(FT.BINDING):
+            try:
+                verified, latest, _ = FT.owner(q[FT.BINDING]["space"],q[FT.BINDING]["feature"],q[FT.BINDING],check_only=True)
+                if verified!=addr or FT.R.stamp(latest,addr)!=FT.R.stamp(k,addr):
+                    continue
+            except (FT.base.Fail,KeyError):
+                if now()-q["at"]>30*60000:quiet.pop(addr,None)
+                continue
         if k.get("state") != "live" or now() - q["at"] > 30 * 60000:
             quiet.pop(addr)
             continue
@@ -444,22 +512,26 @@ def send_or_hold(address, text, how="send"):
     return "sent" if run(["hc", "send", address, text]).returncode == 0 else None
 
 
+@admission.guard('held-news', 'news', skip=True)
 def held_pass(report):
     """Sends what was held for agents the person no longer writes to, one message per agent and
     kind. Dropped once its agent has ended, or after NEWS_KEEP_MS."""
     if not os.path.exists(HELD):
         return
+    cutoff = admission.cutoff("news") or 0
     with held_messages() as held:
         for addr, items in list(held.items()):
-            items[:] = [x for x in items if now() - (x.get("at") or 0) < NEWS_KEEP_MS]
+            old = [x for x in items if (x.get("at") or 0) < cutoff]
+            items[:] = [x for x in items if x in old or now() - (x.get("at") or 0) < NEWS_KEEP_MS]
             k = hc_json("get", addr) if items else None
             if not k or k.get("state") != "live":
-                held.pop(addr)
+                if old: held[addr] = old
+                else: held.pop(addr)
                 continue
             if typing(addr, k):
                 continue
             for how in ("news", "send"):
-                batch = [x for x in items if x.get("how", "send") == how]
+                batch = [x for x in items if x not in old and x.get("how", "send") == how]
                 if not batch:
                     continue
                 text = "\n\n".join(x["text"] for x in batch)

@@ -10,7 +10,9 @@ import subprocess
 import sys
 import time
 
-from . import sandbox
+from . import admission
+
+from . import sandbox, feature_tasks as FT
 from .base import Fail, git, guard, now, run, STORE, stop_note, VERSION
 from .settings import (
     agent_argv, agent_key, bare, merge_policy, review_limits, set_opts, settings_block, settings_for, space_base,
@@ -26,7 +28,7 @@ from .github import (already_merged, checks_missing, github_unreachable, pr_for_
 from .github import CHECKS_RUNNING as PR_CHECKS_RUNNING
 from .launch import (
     base_ref, brief, caller_labels, caller_space, current_base, default_space, folder_for, handoff, launch, name_tabs,
-    own_path, parent_for, resume_argv, retag_tabs, set_branch, tab_title, task_tabs,
+    own_path, parent_for, task_parent, resume_argv, retag_tabs, set_branch, tab_title, task_tabs,
 )
 from .store import bare_by_mistake, is_task_list, locate, open_store, prefixes_in_use, read_list, Store, store_files
 from .queues import after_refs, parse_after, queue_reason, set_after
@@ -48,6 +50,10 @@ def cmd_where(args):
 
 
 def cmd_list(args):
+    expected = getattr(args,"feature_owner",None)
+    scope = FT.verify_binding(expected) if expected is not None else None
+    if scope and not getattr(args,"read_only",False):
+        raise Fail("Scoped Feature listing is read-only.")
     if args.all:
         folders = [d["folder"] for d in map(read_list, store_files()) if is_task_list(d)]
     else:
@@ -60,9 +66,13 @@ def cmd_list(args):
             out = []
             archived = sum(1 for t in s.data["tasks"] if t.get("archived"))
             for t in s.data["tasks"]:
+                if scope and (t.get(FT.BINDING)!=scope or t.get("space")!=scope["space"] or t.get("feature")!=scope["feature"]):
+                    continue
                 if bool(t.get("archived")) != args.archived:
                     continue
                 mine = live_agents(s.key(t)) if t["state"] in ("running", "ready") else []
+                if t.get("feature"):
+                    mine = [k for k in map(detail,mine) if FT.task_worker(k,t,s.key(t))]
                 if mine and not getattr(args, "read_only", False):
                     refresh_sessions(s, t, mine)
                 v = view(s, t, [detail(k) for k in mine] if mine else [])
@@ -92,6 +102,7 @@ def cmd_list(args):
             print("No archived tasks." if args.archived else "No tasks.")
 
 
+@admission.guard('task-add')
 def cmd_add(args):
     prompt = args.prompt or ""
     if args.prompt_file:
@@ -106,13 +117,16 @@ def cmd_add(args):
         if args.worktree and not repo:
             raise Fail("Worktrees need a git repo; this folder isn't one.")
         # The person's setting wins: worktrees off for this repo means in the folder, --worktree or not.
-        space = bare(args.space) if args.space else caller_space()
+        space = args.space if args.space else caller_space()
+        # Verify before allocating a task ID, never strip a foreign Feature scope.
+        owned = {}
+        FT.bind(owned, space, first=True)
+        space = bare(space)
         mode = "here" if args.here or not worktrees_on(s, space) else "worktree"
         t = s.new(args.title.strip(), prompt, mode)
         if space:
             t["space"] = bare(space)
-        feature = caller_labels().get("herdr.feature")
-        if feature: t["feature"] = feature
+        t.update(owned)
         set_opts(t, args, s)
         set_base(s, t, args.base, space, new=True)
         set_branch(s, t, getattr(args, "branch", None))
@@ -220,7 +234,7 @@ def cmd_show(args):
     reading_evidence = getattr(args, "evidence", False)
     with open_store(args, write=False if reading_evidence else "try") as s:
         t = s.find(args.id)
-        live = [detail(k) for k in live_agents(s.key(t))]
+        live = [k for k in map(detail,live_agents(s.key(t))) if FT.task_worker(k,t,s.key(t))]
         if not reading_evidence: refresh_sessions(s, t, live)
         # Back at work since it said ready: saved at once, so the Accept card (which reads this)
         # says it's Working, not Ready.
@@ -269,16 +283,15 @@ def cmd_show(args):
     say(args, v, "\n".join(text))
 
 
+@admission.guard('begin')
 def begin(s, t, argv, space, parent=None):
     """Starts the task's first agent. Returns its record."""
+    if admission.prepared_worker(s.key(t), last_agent(t)):
+        raise Fail(admission.EXACT_RESUME)
+    parent = task_parent(t,space,parent) if t.get("feature") or FT.BINDING in t else parent_for(parent,space)
     argv = bind_account(argv)
     validate_account(argv)  # A failed delayed start keeps its queue and identity intact.
     t["space"] = bare(space)
-    t["state"], t["started"] = "running", now()
-    # Its brief teaches `reviewed`: ready waits for a review of its final commit (review_refusal).
-    t["review_gate"] = True
-    for k in ("queue", "queued_at", "attention", "held", "scheduled_for"):
-        t.pop(k, None)
     if t.get("mode") == "worktree" and not t.get("worktree") and not worktrees_on(s, space):
         t["mode"] = "here"
     folder_for(s, t)
@@ -286,8 +299,14 @@ def begin(s, t, argv, space, parent=None):
         # The folder's commit as it starts: still there, and nothing tracked changed, at ready means
         # it changed nothing, so there is nothing to review (review_refusal, #744).
         t["folder_start"] = git(s.loc["folder"], "rev-parse", "HEAD")[1] or None
-    parent = parent_for(parent, space, t.get("feature"))
-    return launch(s, t, argv, space, brief(s, t, parent, space, argv), parent=parent)
+    a = launch(s, t, argv, space, brief(s, t, parent, space, argv), parent=parent)
+    t["state"], t["started"] = "running", now()
+    # Its brief teaches `reviewed`: ready waits for a review of its final commit (review_refusal).
+    t["review_gate"] = True
+    for k in ("queue", "queued_at", "attention", "held", "scheduled_for"):
+        t.pop(k, None)
+    s.dirty = True
+    return a
 
 
 # #1053: an agent just launched still shows its shell for a moment (agent_running() says no): a task
@@ -301,23 +320,25 @@ def just_started(t):
     return fresh[-1] if t.get("state") == "running" and fresh else None
 
 
+@admission.guard('task-start')
 def cmd_start(args):
     with open_store(args) as s:
         t = s.find(args.id)
-        live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k)] or [a for a in [just_started(t)] if a]
+        if admission.prepared_worker(s.key(t), last_agent(t)):
+            raise Fail(admission.EXACT_RESUME)
+        live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))] or [a for a in [just_started(t)] if a]
         if live:
             raise Fail(f"{s.ref(t)} is already running ({live[0]['address']}). Use switch or resume.")
         if t["state"] == "done":
             raise Fail(f"{s.ref(t)} is done. Reopen it first.")
         q = t.get("queue") or {}
-        space = bare(args.space) if args.space else (q.get("space") or t.get("space") or default_space())
-        # Bind a first dispatch before it can queue. The scheduler has no caller, and
-        # must not discover a different owner when it eventually launches the worker.
-        caller = caller_labels()
-        if not t.get("feature") and not t.get("started") and not t.get("agents") and \
-                caller.get("herdr.role") == "feature" and caller.get("herdr.feature") and \
-                space in (caller.get("herdr.coordinator.space"), caller.get("herdr.space")):
-            t["feature"] = caller["herdr.feature"]
+        space = args.space if args.space else (q.get("space") or t.get("space") or default_space())
+        # Bind the first dispatch before queueing; later ticks have no caller.
+        FT.bind(t, space, first=True)
+        if t.get("feature"):
+            parent = task_parent(t, space, explicit=args.parent)
+            t["space"] = space
+        space = bare(space)
         if args.here:
             t["mode"] = "here"
         elif args.worktree and worktrees_on(s, space):
@@ -326,7 +347,7 @@ def cmd_start(args):
         reuse_queue = not args.space or bare(args.space) == q.get("space")
         argv = agent_argv(None, args.argv) if args.argv else worker_argv(s, t, space, args.agent) if args.agent else \
             ((q.get("argv") if reuse_queue else None) or worker_argv(s, t, space))
-        parent = args.parent or q.get("parent")
+        parent = parent if t.get("feature") else args.parent or q.get("parent")
         plan = {"argv": argv, "space": space, "parent": parent,
                 **({"custom": True} if args.argv or (reuse_queue and q.get("custom")) else {})}
         at = scheduled_at(args)
@@ -341,6 +362,8 @@ def cmd_start(args):
             if t["state"] != "queued":
                 t["queued_at"] = now()
             t["state"] = "queued"
+            if t.get("feature"):
+                t["space"] = space
             t.pop("scheduled_for", None)
             t["queue"] = plan
             s.dirty = True
@@ -488,6 +511,9 @@ def review_refusal(s, t, wt):
     block says Review: on. A worktree task's final commit must be one a round was recorded on; a
     task in the folder itself needs a round recorded since it started. Out of rounds, only the
     Assistant adds one (review-more): the task then waits, saying so (review_out)."""
+    from .review_attempts import pending
+    if pending(t):
+        return "An ordinary review helper is unresolved. Reconcile its exact attempt with review-check before ready."
     on, rounds = review_limits(s, t)
     if not on or not t.get("review_gate"):
         return None
@@ -511,9 +537,10 @@ def review_refusal(s, t, wt):
         return (f"All {rounds} review rounds are used and {what} isn't reviewed. A fix made after the last round needs a round "
                 f"of its own: say why in your chat (what the fix changed), set your status line to it, and end your turn: only "
                 f"your Assistant can add a round (herdr-task review-more {ref}).")
+    recorder = ("review-start, review-check and review-finish as in your brief" if t.get("brief_reviewer") else
+                f"`{ht} reviewed {ref} --folder {folder} --report \"<findings, a line>\"`")
     return (f"Review is on and {what} isn't reviewed. Have it reviewed as your brief says, fix what must be fixed, record the "
-            f"round with `{ht} reviewed {ref} --folder {folder} --report \"<findings, a line>\"` (on the commit you'd say "
-            f"ready at), then run ready again. {rounds - rounds_used(t)} of {rounds} rounds left.")
+            f"round with {recorder} (on the commit you'd say ready at), then run ready again. {rounds - rounds_used(t)} of {rounds} rounds left.")
 
 
 def unchanged_folder(s, t):
@@ -549,12 +576,52 @@ def base_merges_only(s, t, wt, reviewed, head):
     return False
 
 
+def review_head(s, t, named=None):
+    """Resolve the commit used by both legacy and managed ordinary review."""
+    wt = t.get("worktree") if t.get("mode") == "worktree" else None
+    where = wt if wt and os.path.isdir(wt) else (s.loc["folder"] if s.loc["kind"] == "repo" else None)
+    if named:
+        ok, head, _ = git(where, "rev-parse", "--verify", "--quiet", f"{named}^{{commit}}") if where else (False, "", "")
+        if not ok or not head:
+            raise Fail(f"--commit {named} isn't a commit here.")
+        if not git(where, "merge-base", "--is-ancestor", head, "HEAD")[0]:
+            raise Fail(f"--commit {named} isn't on this task's branch (HEAD or before it).")
+        return head
+    if wt and os.path.isdir(wt):
+        if git(wt, "status", "--porcelain", "--untracked-files=no")[1]:
+            raise Fail(f"{wt} has uncommitted changes: a review is of a commit. Commit first, then review it "
+                       "(or name the commit it reviewed with --commit).")
+        return git(wt, "rev-parse", "HEAD")[1]
+    if s.loc["kind"] == "repo":
+        return git(s.loc["folder"], "rev-parse", "HEAD")[1] or None
+    return None
+
+
+def record_review(s, t, used, head, report, attempt=None):
+    text = " ".join(str(report or "").split())[:2000]
+    rec = {"round": used + 1, "result": "report", "text": text, "at": now(), "head": head,
+           "by": os.environ.get("HC_TERMINAL_ID")}
+    if attempt:
+        rec["attempt"] = attempt
+    t.setdefault("reviews", []).append(rec)
+    t.pop("review_out", None)
+    s.dirty = True
+
+
 def cmd_reviewed(args):
     """A task's agent records one review round of its current commit (its own review: a helper agent
     it started as its hc child, as its brief says). Uses one of its Review rounds; `ready` then accepts that
     commit. Out of rounds it is refused: only the Assistant adds one (review-more)."""
     with open_store(args) as s:
         t = s.find(args.id)
+        # Old briefs retain their recorder. A fresh ordinary-review brief
+        # must not accidentally take the old untracked record-only path,
+        # even before its first managed claim. Never double-count a receipt.
+        from .review_attempts import claims
+        worker = (t.get("agents") or [{}])[-1]
+        if ((worker.get("brief_reviewer") or {}).get("command")
+                or any(r["binding"]["started"] == t.get("started") or not r.get("closed") for r in claims(t))):
+            raise Fail("This worker uses managed ordinary review. Use review-start, review-check and review-finish, not reviewed.")
         if t["state"] not in ("running", "ready"):
             raise Fail(f"{s.ref(t)} isn't being worked on ({STATUSES.get(t['state'], t['state'])}).")
         on, rounds = review_limits(s, t)
@@ -564,29 +631,8 @@ def cmd_reviewed(args):
         if used >= rounds:
             raise Fail(f"All {rounds} review rounds of {s.ref(t)} are used. Say why in your chat and end your turn: only your "
                        f"Assistant can add a round (herdr-task review-more {s.ref(t)}).")
-        wt = t.get("worktree") if t.get("mode") == "worktree" else None
-        head = None
-        where = wt if wt and os.path.isdir(wt) else (s.loc["folder"] if s.loc["kind"] == "repo" else None)
-        named = getattr(args, "commit", None)
-        if named:
-            # The commit the round reviewed (#797), fixes perhaps committed since: one on this branch.
-            ok, head, _ = git(where, "rev-parse", "--verify", "--quiet", f"{named}^{{commit}}") if where else (False, "", "")
-            if not ok or not head:
-                raise Fail(f"--commit {named} isn't a commit here.")
-            if not git(where, "merge-base", "--is-ancestor", head, "HEAD")[0]:
-                raise Fail(f"--commit {named} isn't on this task's branch (HEAD or before it).")
-        elif wt and os.path.isdir(wt):
-            if git(wt, "status", "--porcelain", "--untracked-files=no")[1]:
-                raise Fail(f"{wt} has uncommitted changes: a review is of a commit. Commit first, then review it "
-                           "(or name the commit it reviewed with --commit).")
-            head = git(wt, "rev-parse", "HEAD")[1]
-        elif s.loc["kind"] == "repo":
-            head = git(s.loc["folder"], "rev-parse", "HEAD")[1] or None
-        text = " ".join(str(args.report or "").split())[:2000]
-        t.setdefault("reviews", []).append({"round": used + 1, "result": "report", "text": text, "at": now(), "head": head,
-                                            "by": os.environ.get("HC_TERMINAL_ID")})
-        t.pop("review_out", None)
-        s.dirty = True
+        head = review_head(s, t, getattr(args, "commit", None))
+        record_review(s, t, used, head, args.report)
         v = view(s, t)
     on_what = f" for commit {head[:7]}" if head else ""
     say(args, {**v, "round": used + 1, "rounds": rounds}, f"{s.ref(t)}: review round {used + 1} of {rounds} recorded{on_what}.")
@@ -617,9 +663,11 @@ def cmd_review_more(args):
         if live:
             ht, folder = own_path(), shlex.quote(s.loc["folder"])
             from .news import send_or_hold
+            recorder = ("review-start, review-check and review-finish as in your brief" if t.get("brief_reviewer") else
+                        f"`{ht} reviewed {s.ref(t)} --folder {folder} --report \"<findings, a line>\"`")
             r = send_or_hold(live[-1]["address"],
                      f"Your Assistant added one review round to {s.ref(t)}: {rounds + 1} in all. Have your final commit reviewed, "
-                     f"record it with `{ht} reviewed {s.ref(t)} --folder {folder} --report \"<findings, a line>\"`, then run ready again.")
+                     f"record it with {recorder}, then run ready again.")
             told = live[-1]["address"] if r else None
         v = view(s, t)
     say(args, {**v, "rounds": rounds + 1, "told": told},
@@ -774,24 +822,39 @@ def finalize(s, t):
                "pass and GitHub says it can merge; a failing check or a conflict comes back to you to fix.")
     policy = merge_policy(s, t)
     if policy in ("auto", "checks"):
-        t["auto_merge"] = policy
-        if t.get("pr"):
-            if policy == "auto":
-                err = merge_now(s, t)
-                return msg + (f" Merging it waits: {err}" if err else " Merged; done.")
-            return msg + " It merges by itself once its checks pass."
         try:
-            sent, started = tell(s, t, local_merge_msg(s, t), None)
-            t["merge_requested"] = now()
-            return msg + " Settings say merge it right away: the next message says how."
-        except Fail as e:
-            t["attention"] = f"Couldn't ask for the merge: {e}"
-    else:
-        t.pop("auto_merge", None)
+            with admission.admitted("ready-auto-merge", "scheduler"):
+                return finalize_auto(s, t, msg, policy)
+        except admission.Refused:
+            return msg + " Automatic merging is deferred during reboot preparation."
+    t.pop("auto_merge", None)
+    return msg + " The person accepts it in the Tasks panel, which merges it."
+
+
+def finalize_auto(s, t, msg, policy):
+    t["auto_merge"] = policy
+    if t.get("pr"):
+        if policy == "auto":
+            err = merge_now(s, t)
+            return msg + (f" Merging it waits: {err}" if err else " Merged; done.")
+        return msg + " It merges by itself once its checks pass."
+    try:
+        sent, started = tell(s, t, local_merge_msg(s, t), None)
+        t["merge_requested"] = now()
+        return msg + " Settings say merge it right away: the next message says how."
+    except Fail as e:
+        t["attention"] = f"Couldn't ask for the merge: {e}"
     return msg + " The person accepts it in the Tasks panel, which merges it."
 
 
 def cmd_review(args):
+    if not args.passed:
+        with admission.admitted('task-review'):
+            return review_command(args)
+    return review_command(args)
+
+
+def review_command(args):
     """A reviewer's verdict: --pass (on to merging) or --changes (back to the worker). Only for
     reviewers herdr-task started before task agents ran their own review: kept so they finish."""
     if bool(args.passed) == bool(args.changes or args.changes_file):
@@ -944,16 +1007,22 @@ def cmd_rm(args):
 
 
 def last_agent(t):
-    return t["agents"][-1] if t["agents"] else None
+    return (t.get("agents") or [None])[-1]
 
 
+@admission.guard('start_again')
 def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None, nudge=None):
     """Starts an agent for the task: the last agent's own session when it's the same kind of agent
     and the session is known; else a fresh one with a handoff. `message` goes after either; `nudge`
     is a resumed session's first message when no `message` is given (a handoff needs none)."""
-    unarchive(s, t)
+    FT.bind(t, space)
     prev = last_agent(t)
-    parent = parent_for(parent or (prev or {}).get("parent"), space, t.get("feature"))
+    if admission.prepared_worker(s.key(t), prev):
+        raise Fail(admission.EXACT_RESUME)
+    hint=parent or (prev or {}).get("parent")
+    parent = task_parent(t,space,hint,explicit=parent) if t.get("feature") or FT.BINDING in t else parent_for(hint,space)
+    space = bare(space)
+    unarchive(s, t)
     # The last agent's argv again, unless the task's agent, model or effort changed since (edit).
     keep = prev and prev.get("argv") and (t.get("pick_at") or 0) <= (prev.get("at") or 0)
     argv = agent_argv(None, argv_json) if argv_json else worker_argv(s, t, space, key) if key else \
@@ -976,18 +1045,25 @@ RESUME_NUDGE = ("Shepherdr resumed your session because your agent had stopped. 
                 "what is already done with `herdr-task show`, then keep going with the task.")
 
 
+@admission.guard('task-resume')
 def cmd_resume(args):
     with open_store(args) as s:
         t = s.find(args.id)
-        live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k)] or [a for a in [just_started(t)] if a]
+        if admission.prepared_worker(s.key(t), last_agent(t)):
+            raise Fail(admission.EXACT_RESUME)
+        live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))] or [a for a in [just_started(t)] if a]
         if live:
             raise Fail(f"{s.ref(t)} still has an agent ({live[0]['address']}). Use switch to replace it.")
         if t["state"] in ("todo", "scheduled", "queued"):
             raise Fail(f"{s.ref(t)} hasn't started. Use start.")
-        space = bare(args.space) if args.space else (t.get("space") or default_space())
+        space = args.space if args.space else (t.get("space") or default_space())
+        FT.bind(t, space)
+        if t.get("feature"):
+            task_parent(t, space, explicit=args.parent)
+        space = bare(space)
         if t["state"] == "done":
             t["state"] = "running"
-        gone = [k["address"] for k in live_agents(s.key(t))]  # its agents' terminals, none running an agent
+        gone = [k["address"] for k in map(detail, live_agents(s.key(t))) if FT.task_worker(k, t, s.key(t))]  # its agents' terminals, none running an agent
         back_to_work(s, t, "resumed")
         a, resumed = start_again(s, t, space, args.agent, args.argv, parent=args.parent, message=RESUME_NUDGE)
         # #1022: the old agent's terminal, its plain shell left (with the status it last reported when
@@ -1015,16 +1091,23 @@ def end_agent(s, t, address):
     run(["hc", "kill", address])
 
 
+@admission.guard('task-switch')
 def cmd_switch(args):
     with open_store(args) as s:
         t = s.find(args.id)
-        live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k)]
+        if admission.prepared_worker(s.key(t), last_agent(t)):
+            raise Fail(admission.EXACT_RESUME)
+        live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))]
         refresh_sessions(s, t, live)
         old = live[-1] if live else None
         labels = (old or {}).get("labels") or {}
         # A given --space wins: the task moves there (#837); else the old agent's own space.
-        space = ((bare(args.space) if args.space else None) or labels.get("herdr.task.space") or labels.get("herdr.space")
+        space = ((args.space if args.space else None) or labels.get("herdr.task.space") or labels.get("herdr.space")
                  or t.get("space") or default_space())
+        FT.bind(t, space)
+        if t.get("feature"):
+            task_parent(t, space, explicit=args.parent)
+        space = bare(space)
         if t["state"] in ("todo", "scheduled", "queued", "done"):
             t["state"] = "running"
             t.setdefault("started", now())
@@ -1058,12 +1141,17 @@ def cmd_switch(args):
 def workers(s, t):
     """The task's agents at work, reviewers left out (hc get's records, oldest first)."""
     return [k for k in map(detail, live_agents(s.key(t)))
-            if agent_running(k) and (k.get("labels") or {}).get("herdr.role") != "reviewer"]
+            if agent_running(k) and FT.task_worker(k, t, s.key(t)) and (k.get("labels") or {}).get("herdr.role") != "reviewer"]
 
 
+@admission.guard('tell')
 def tell(s, t, msg, args):
     """Sends the task's worker a message, or starts one with it when none is left.
     Returns (terminal, started)."""
+    space = getattr(args, "space", None) or t.get("space")
+    FT.bind(t, space)
+    if t.get("feature"):
+        task_parent(t, space)
     unarchive(s, t)
     live = workers(s, t)
     fresh = None if live else just_started(t)
@@ -1076,8 +1164,7 @@ def tell(s, t, msg, args):
         if not send_or_hold(live[-1]["address"], msg):
             raise Fail(f"hc send to {live[-1]['address']} failed")
         return live[-1]["address"], False
-    space = bare(args.space) if getattr(args, "space", None) else (t.get("space") or default_space())
-    a, _ = start_again(s, t, space, getattr(args, "agent", None), getattr(args, "argv", None), message=msg)
+    a, _ = start_again(s, t, space or default_space(), getattr(args, "agent", None), getattr(args, "argv", None), message=msg)
     return a["address"], True
 
 
@@ -1188,6 +1275,7 @@ def own_open_pr(s, t):
     return t["pr"]
 
 
+@admission.guard('task-merge')
 def cmd_merge(args):
     error = None
     with open_store(args) as s:
@@ -1249,6 +1337,7 @@ def ff_merge(s, t):
     return git(main, "fetch", ".", f"{br}:{base}")[0]
 
 
+@admission.guard('task-accept', wait=5)
 def cmd_accept(args):
     """The person's Accept on a Ready task (the one thing they do in the Tasks panel): Done at
     once when there is nothing to merge, else merged first, as the merge settings say how: a pull
@@ -1357,6 +1446,7 @@ def cmd_accept(args):
     say(args, {**v, "accepted": how, "terminal": sent, "new_agent": started}, text)
 
 
+@admission.guard('task-fix')
 def cmd_fix(args):
     with open_store(args) as s:
         t = s.find(args.id)

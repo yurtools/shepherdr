@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
+import {RefreshLane} from '../../core/pane-refresh.js';
 
 const root = new URL('../../', import.meta.url);
 const source = file => readFileSync(new URL(file, root), 'utf8');
@@ -33,7 +34,15 @@ function clock() {
 function method(file,name,next) {
   const text=source(file),start=text.indexOf(`  ${name}(`);
   assert.ok(start>=0,name);
-  return text.slice(start,text.indexOf(next,start));
+  const end=text.indexOf(next,start);
+  assert.ok(end>=0,`missing method boundary for ${file} ${name}`);
+  return text.slice(start,end);
+}
+function tasksWatch() {
+  // Include the actual watch and close, not refresh/source methods that
+  // follow them. Keep the accepted pre-lane boundary for before replays.
+  const file='mods/tasks/main.js', next=source(file).includes('\n  source(machine)')?'\n  source(machine)':'\n  // Every connected';
+  return method(file,'watch',next);
 }
 function makeMethod(text,env) {
   return new Function(...Object.keys(env),`return class {${text}}`)(...Object.values(env)).prototype;
@@ -71,7 +80,7 @@ for(const value of [undefined,false,null,[]]) test(`actual Tasks.watch: quiet fo
   const env={watchFolder:()=>{opens++;return d.promise;},dirs:()=>({tasks:'/fixture/tasks'})};
   // The helper is absent on the before tree; the original loop still runs here.
   try {Object.assign(env,await import(new URL('lib/bounded-wait.js',root)));}catch(e){if(e.code!=='ERR_MODULE_NOT_FOUND')throw e;}
-  const proto=makeMethod(method('mods/tasks/main.js','watch','\n  // Every connected'),env);
+  const proto=makeMethod(tasksWatch(),env);
   const self={load:async()=>{updates++;throw STOP;}};
   c.cx.spawn=fn=>{job=fn(c.cx).catch(e=>{if(e!==STOP)throw e;});};
   proto.watch.call(self,c.cx);await flush();
@@ -172,11 +181,15 @@ if(helper) {
 
   test('actual Tasks.watch rejection retries after five seconds, and close cancels its watch',async()=>{
     const c=clock(),a=deferred(),b=deferred();let opens=0,job,updates=0;
-    const proto=makeMethod(method('mods/tasks/main.js','watch','\n  // Every connected'),{...helper,watchFolder:()=>++opens===1?a.promise:b.promise,dirs:()=>({tasks:'/tasks'})});
-    const self={load:async()=>{updates++;}};c.cx.spawn=fn=>{job=fn(c.cx);};proto.watch.call(self,c.cx);await flush();
+    const proto=makeMethod(tasksWatch(),{...helper,watchFolder:()=>++opens===1?a.promise:b.promise,dirs:()=>({tasks:'/tasks'})});
+    let laneDisposals=0, revoked=0;
+    const self={load:async()=>{updates++;},sources:new Map([['',{lane:{dispose(){laneDisposals++;}}}]]),revokeMenu(){revoked++;}};c.cx.spawn=fn=>{job=fn(c.cx);};proto.watch.call(self,c.cx);await flush();
     a.reject(STOP);await flush();assert.equal(opens,1);assert.equal([...c.timers][0].ms,5000);assert.equal(updates,0);
     await c.tick();assert.equal(opens,2);
     proto.close.call(self);await job;assert.equal(b.cancellations,1);assert.equal(c.timers.size,0);
+    if(source('mods/tasks/main.js').includes('this.sources = new Map()')) {
+      assert.equal(self.closed,true);assert.equal(laneDisposals,1);assert.equal(revoked,1);
+    }
   });
 
   test('actual Inbox: bounded quiet polling, disposal/reopen, old cleanup cannot release the new guard',async()=>{
@@ -196,25 +209,32 @@ if(helper) {
 
   test('actual Chat permission watcher: quiet ticks, local event, remote replacement, close',async()=>{
     const c=clock(),watches=[];let reads=0,remote=0;
-    const proto=makeMethod(method('mods/chat/main.js','async watchAsks','\n  // Another machine'),{...helper,exec:async()=>({}),watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
+    const proto=makeMethod(method('mods/chat/main.js','async watchAsks','\n  async readRemoteAsks'),{...helper,exec:async()=>({}),watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
     const self={addr:'agent',askDir:'/asks',readAsks:async()=>{reads++;},readRemoteAsks:async()=>{remote++;}};
     const job=proto.watchAsks.call(self,c.cx);await flush();for(let i=0;i<3000;i++)await c.tick();
     assert.equal(reads,3001);assert.equal(watches[0].subscriptions,1);assert.equal([...c.timers][0].ms,5000);
     watches[0].resolve([]);await flush();assert.equal(reads,3002);
-    self.machine='remote';await c.tick();assert.equal(watches[1].cancellations,1);assert.equal(remote,1);assert.equal([...c.timers][0].ms,3000);
-    self.machine=null;await c.tick();self.askWait.dispose();await job;assert.equal(watches[2].cancellations,1);
+    watches[1].reject(Error('request watch failed'));await flush();
+    assert.equal([...c.timers][0].ms,5000);const before=reads;
+    await c.tick();assert.equal(reads,before+1);assert.equal(watches[2].subscriptions,1);
+    self.machine='remote';await c.tick();assert.equal(watches[2].cancellations,1);assert.equal(remote,1);assert.equal([...c.timers][0].ms,3000);
+    self.machine=null;await c.tick();self.askWait.dispose();await job;assert.equal(watches[3].cancellations,1);
   });
 
   test('actual Chat transcript follower: quiet ticks, event, folder replacement and close',async()=>{
     const c=clock(),watches=[];let pulls=0;
-    const proto=makeMethod(method('mods/chat/main.js','async follow','\n  // ---- sending'),{...helper,starting:()=>false,openCard:()=>false,watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
-    const self={path:'/a/log',pending:[],phase:'running',status:()=> 'idle',ownTerminal:()=>null,locate:async()=>{},pull:async()=>{pulls++;},lookJobs:async()=>{},flag:async()=>{},alerts(){},drainQueue(){}};
+    const readLatest=method('mods/chat/main.js','readScope','\n  refreshChat');
+    const proto=makeMethod(readLatest+method('mods/chat/main.js','async follow','\n  // ---- sending'),{...helper,RefreshLane,starting:()=>false,openCard:()=>false,watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
+    const self={path:'/a/log',pending:[],phase:'running',status:()=> 'idle',ownTerminal:()=>null,locate:async()=>{},pull:async()=>{pulls++;return true;},conv:{},retryPreparation(){},lookJobs:async()=>{},flag:async()=>{},alerts(){},drainQueue(){}};
+    self.readScope=proto.readScope;self.readLatest=proto.readLatest;
     const job=proto.follow.call(self,c.cx);await flush();for(let i=0;i<3000;i++)await c.tick();
     assert.equal(pulls,3001);assert.equal(watches[0].subscriptions,1);assert.equal([...c.timers][0].ms,4000);
-    watches[0].resolve([]);await flush();assert.equal(pulls,3002);
+    watches[0].resolve(false);await flush();assert.equal(pulls,3002);
     self.path='/b/log';await c.tick();assert.equal(watches[1].cancellations,1);
-    watches[1].resolve([]);await flush();assert.equal(watches[2].subscriptions,1);
-    self.logWait.dispose();await job;assert.equal(watches[2].cancellations,1);
+    watches[2].reject(Error('watch unavailable'));await flush();
+    assert.equal([...c.timers][0].ms,4000);
+    const before=pulls;await c.tick();assert.equal(pulls,before+1);assert.equal(watches[3].subscriptions,1);
+    self.logWait.dispose();await job;assert.equal(watches[3].cancellations,1);
   });
 
   test('actual voice loop preserves second ticks, heartbeat/alive cadence and navigation-time events',async()=>{
@@ -227,17 +247,35 @@ if(helper) {
     self.call=null;self.voiceWait.dispose();await job;assert.equal(watches[1].cancellations,1);assert.equal(c.timers.size,0);
   });
 
-  for(const name of ['artifacts','spaces-chat'])test(`actual ${name} watch: quiet folder, event and disposal`,async()=>{
-    const c=clock(),watches=[];let updates=0,job;
+  for(const name of ['artifacts','spaces-chat'])test(`actual ${name} watch: quiet folder, falsey event and disposal`,async()=>{
+    const c=clock(),watches=[];let updates=0,job,disposals=0;
     const env={...helper,dirs:()=>({artifacts:'/artifacts'}),watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}};
     const proto=makeMethod(method(`mods/${name}/main.js`,'watch',name==='artifacts'?'\n  async load':'\n  // The space\'s own menu'),env);
-    const self=name==='artifacts'?{ctx:{},load:async()=>{updates++;}}:{watching:new Map(),git:{},refreshGit(){updates++;}};
+    const self=name==='artifacts'?{ctx:{},lane:{dispose(){disposals++;}},load:async()=>{updates++;}}:{watching:new Map(),git:{},refreshGit(){updates++;}};
     c.cx.spawn=fn=>{job=fn(c.cx);return job;};
     if(name==='artifacts')proto.watch.call(self,c.cx);else proto.watch.call(self,'/repo',c.cx);
     await flush();for(let i=0;i<3000;i++)await c.tick();assert.equal(watches[0].subscriptions,1);
-    watches[0].resolve([]);await flush();assert.equal(updates,1);
+    watches[0].resolve(false);await flush();assert.equal(updates,1);
     if(name==='artifacts')proto.close.call(self);else {self.watching.get('/repo').dispose();self.watching.delete('/repo');}
     await job;assert.equal(watches[1].cancellations,1);assert.equal(c.timers.size,0);
+    if(name==='artifacts' && source('mods/artifacts/main.js').includes('this.lane = null')) {
+      assert.equal(disposals,1);assert.equal(self.closed,true);
+    }
+  });
+
+  test('actual Artifacts watch: rejected watch backs off five seconds, rereads on reconnect, and closes in backoff',async()=>{
+    const c=clock(),watches=[];let updates=0,job,stale=0,disposed=0;
+    const env={...helper,dirs:()=>({artifacts:'/artifacts'}),watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}};
+    const proto=makeMethod(method('mods/artifacts/main.js','watch','\n  async load'),env);
+    const self={ctx:{},whereKey:'fixture',lane:{unavailable(){stale++;},dispose(){disposed++;}},current:()=>true,
+      changed:()=>()=>{},load:async()=>{updates++;}};
+    c.cx.spawn=fn=>{job=fn(c.cx);return job;};
+    proto.watch.call(self,c.cx);await flush();watches[0].reject(STOP);await flush();
+    assert.equal(stale,1);assert.equal(watches.length,1);assert.equal(updates,0);assert.equal([...c.timers][0].ms,5000);
+    await c.tick();assert.equal(watches.length,2);assert.equal(updates,1);
+    watches[1].resolve(null);await flush();assert.equal(updates,2);assert.equal(watches.length,3);
+    watches[2].reject(STOP);await flush();assert.equal(stale,2);
+    proto.close.call(self);await job;assert.equal(disposed,1);assert.equal(c.timers.size,0);
   });
 
   test('actual Coordinator instructions loop keeps paths, timeout and close behavior',async()=>{

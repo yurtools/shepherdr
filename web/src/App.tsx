@@ -1,3 +1,6 @@
+import { SourceRefresh } from './SourceRefresh.tsx'
+import { agentTabChat, featureChat, parseFeatureRoute } from "@shared/feature-route.ts"
+import { taskRoute } from "./task-route.ts";
 import { artifactKey, findArtifact } from "@core/artifact-owner.js"
 import { attentionCounts } from './attention.ts'
 // The layout: places | coordinator chat | tasks or artifacts on a desktop (sidebars resize, places hides), and an open
@@ -39,6 +42,7 @@ import { ChatColumn, Frame, PanelColumn, PlacesColumn, PlacesToggle } from './Fr
 import { PanelSheet, TabBody, TaskPanel, TaskTabs } from './Panel.tsx'
 import { openAccept, useAccepting, ReviewReady } from './screens/Accept.tsx'
 import * as TK from '@core/tasks.js'
+import { usageText, usageHelp, useUsageExpiry } from './task-usage.ts'
 
 /** a line's first letter a capital, as the window writes every reason (core/tasks.js) */
 const capital = TK.capital as (s: string) => string
@@ -84,6 +88,7 @@ export default function App() {
   const snap = useSnap()
   const device = useUI((u) => u.device)
   const search = useUI((u) => u.search)
+  const taskError = useUI(u => u.taskError)
   const keyboard = useUI((u) => u.keyboard)
   useKeyboard()
   if (!snap) return <Loading />
@@ -101,6 +106,9 @@ export default function App() {
       {registry.topBars.map((Bar, i) => (
         <Bar key={i} />
       ))}
+      {taskError ? <div role="alert" className="flex shrink-0 items-center justify-between gap-3 border-b border-line bg-bubble px-4 py-2 text-need-fg">
+        <span>{taskError}</span><button className="rounded px-2 py-1 text-fg2 hover:bg-hover" onClick={() => setUI({ taskError: null })}>Dismiss</button>
+      </div> : null}
       <div className="relative flex min-h-0 flex-1 flex-col">
         {device === 'phone' ? <PhoneLayout snap={snap} /> : <WideLayout snap={snap} />}
         <PanelSheet />
@@ -324,9 +332,11 @@ function SpaceColumn({ place, pane }: { place: Place; pane?: number }) {
   // ("Shell", "Codex") and folder. Then plugins' marks (placeHeader order ≤ 10); past the gap, right-aligned, its
   // status in words, the Autopilot pill and Chat | Terminal (placeHeader, by order). Never the Assistant's role or
   // agent (SHEP-36): the composer's model menu says which agent.
-  const tab = term?.startsWith('t:') ? place.tabs?.find((t) => t.term === term) : undefined
-  const name = tab ? (tab.prog ?? 'Shell') : place.name
-  const where = tab ? tab.where : placeKind(snap, place)
+  const route=parseFeatureRoute(term);
+  const belongs=route&&`${route.machine}/${route.space}`===place.id;
+  const tab = agentTabChat(term) ? place.tabs?.find((t) => t.term === term)??(belongs?{term,name:'Saved Feature',prog:'Feature Assistant',where:place.name,feature:{stale:true,state:'unavailable',status:'active'},reviewScope:undefined}:undefined) : undefined
+  const name = tab ? (tab.feature ? tab.name : tab.prog ?? 'Shell') : place.name
+  const where = tab ? tab.feature ? [tab.where,place.machine].filter(Boolean).join(' · ') : tab.where : placeKind(snap, place)
   // another agent tab switched to Chat shows its own chat (its terminal otherwise: the terminal plugin's chatBody)
   const tabChat = useUI((u) => (tab && u.tabView?.[tab.term] === 'chat' ? tab.term : null))
   return (
@@ -384,13 +394,14 @@ function unreachable(p: Place, snap: Snapshot) {
 
 // as 3.0's message box: "Message SHEP-7" (an ended agent's box says so itself)
 function agentPlaceholder(t: Task, _finished: boolean | undefined) {
-  return `Message ${t.id}`
+  return `Message ${t.ref ?? t.id.split(":").pop()}`
 }
 
 /** The right-hand column: a place's tasks or its artifacts, and the open task's agent chat pushed over them (pinned,
  *  the task opens in the middle instead and the list stays) */
 function TaskColumn({ snap }: { snap: Snapshot }) {
-  const open = taskOf(snap, useUI((u) => u.task))
+  const selected = useUI(u => u.task)
+  const open = selected && taskRoute(snap, selected).place ? taskOf(snap, selected) : null
   const middle = useStore((s) => taskInMiddle(s.ui, s.snap))
   const task = middle ? null : open
   return (
@@ -481,24 +492,35 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
   const keyboard = useUI((u) => u.keyboard)
   const coordinator = placeOf(snap, task.place).name
   const accepting = useAccepting(task.id) || !!task.accepting
+  const fresh=useStore(s=>s.snapshotFresh)
+  const stale=!fresh||!!task.readError
+  const refresh=stale?<SourceRefresh kind="tasks" machines={[task.reviewMachine??null]} label="Refresh task details"/>:null
   // as 3.0's task header (mods/chat/panel.js barRow): Review (opens the Accept card) once it is Ready ("Accepting…" while
   // its accept runs), sized as the header's other buttons; then its tabs (TaskTabs). No Pin here (SHEP-62): the task row's
   // menu pins it
-  const tools = ['ready', 'deferred'].includes(task.status) && !task.archived ? <HeadButton disabled={accepting} onClick={() => openAccept(task.id)}>{accepting ? 'Accepting…' : 'Review'}</HeadButton> : null
+  const sheet = useUI(u => u.sheet)
+  const review = ['ready', 'deferred'].includes(task.status) && !task.archived ? <HeadButton disabled={accepting || stale} onClick={() => openAccept(task.id)}>{accepting ? 'Accepting…' : 'Review'}</HeadButton> : null
+  const search = g && !gone && (!sheet || pane !== undefined) ? registry.agentHeader.map(({View},i)=><View key={i} chatKey={g.chat}/>) : null
+  const tools = review || search?.length ? <>{review}{search}</> : null
   // its title alone on the first line, so it keeps the room; under it, quieter, its id in the list's monospace, then what
   // its agent is doing (working with no % yet, or a provider retry's line: its row's words, as the window's header says
   // them), else where it merges
-  const ref = task.id.slice(task.id.lastIndexOf(':') + 1)
+  const ref = task.ref ?? task.id.slice(task.id.lastIndexOf(':') + 1)
+  const usage = usageText(task, useUsageExpiry([task]))
+  const usageEl = usage ? <span data-task-usage aria-description={usageHelp(task)} className="block min-w-0 truncate text-fg3 tabular-nums">{usage}</span> : null
   const doing = task.report ? <ReportLine w={task.report} head /> : task.status === 'work' && task.sub ? <span className="truncate">{task.sub}</span> : null
   // its helper agent at work or asking (SHEP-54: its reviewer), named after what it does; its row is over the box
-  const helper = [...(task.subagents ?? [])].reverse().find((s) => s.status !== 'done')
+  const helper = [...(task.subagents ?? [])].reverse().find((s) => s.status === 'working' || s.status === 'needs' || s.status === 'unknown')
   const sub = (
-    <span className="flex min-w-0 items-center gap-1.5">
-      {/* its status leads its quiet line, so Back alone hangs in the gutter and the title starts where the Assistant's does */}
-      {phone ? null : <Dot s={task.status} p={task.report?.progress} className="size-3" />}
-      <span className="shrink-0 text-fg3">{ref}</span>
-      {doing ? <span className="flex min-w-0 items-center gap-1.5"><span aria-hidden className="text-fg3">·</span>{doing}</span> : task.base ? <span className="min-w-0 truncate"><span aria-hidden className="text-fg3">· </span>→ {task.base}</span> : null}
-      {helper ? <span data-task-subagent className="flex min-w-0 shrink-[4] items-center gap-1.5 whitespace-nowrap"><span aria-hidden className="text-fg3">·</span><span className="truncate">{`${helper.title} ${helper.status === 'needs' ? 'needs it' : 'at work'}`}</span></span> : null}
+    <span className="block min-w-0">
+      <span className="flex min-w-0 items-center gap-1.5">
+        {/* its status leads its quiet line, so Back alone hangs in the gutter and the title starts where the Assistant's does */}
+        {phone ? null : <Dot s={task.status} p={task.report?.progress} className="size-3" />}
+        <span className="shrink-0 text-fg3">{ref}</span>
+        {doing ? <span className="flex min-w-0 items-center gap-1.5"><span aria-hidden className="text-fg3">·</span>{doing}</span> : task.base ? <span className="min-w-0 truncate"><span aria-hidden className="text-fg3">· </span>→ {task.base}</span> : null}
+        {helper ? <span data-task-subagent className="flex min-w-0 shrink-[4] items-center gap-1.5 whitespace-nowrap"><span aria-hidden className="text-fg3">·</span><span className="truncate">{`${helper.title} ${helper.status === 'needs' ? 'needs it' : helper.status === 'unknown' ? 'status unavailable' : 'at work'}`}</span></span> : null}
+      </span>
+      {usageEl}
     </span>
   )
   // in focus it sits at the window's edge: no line there
@@ -519,6 +541,7 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
       <section className="flex min-h-0 flex-1 flex-col">
         <TaskTop back={back} task={task} sub={sub} tools={tools} />
         <TaskTabs task={task} />
+        {refresh}
         {/* no bar under a task's chat: the message box keeps clear of the home indicator itself */}
         <div className={clsx('flex min-h-0 flex-1 flex-col', !keyboard && 'pb-[env(safe-area-inset-bottom)]')}>
           <Scroll chat><TabBody task={task} chatKey={g?.chat ?? ''}>{body}</TabBody></Scroll>
@@ -529,13 +552,13 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
     return (
       <section className="flex min-h-0 min-w-0 flex-1 flex-col">
         <Head conversation lead={<><SpacesButtons pane={pane} /><Dot s={task.status} p={task.report?.progress} halo /></>}>
-          <Who name={task.name} kind={task.report ? <span className="flex min-w-0 gap-1">{task.id} ·<ReportLine w={task.report} head /></span> : `${task.id} · ${coordinator}`} />
+          <Who name={task.name} kind={usage ? sub : task.report ? <span className="flex min-w-0 gap-1">{ref} ·<ReportLine w={task.report} head /></span> : `${ref} · ${coordinator}`} />
           <div className="flex shrink-0 items-center gap-1">
             {tools}
             <PaneButtons i={pane} />
           </div>
         </Head>
-        <Scroll chat={!!g && !gone}>{body}</Scroll>
+        {refresh}<Scroll chat={!!g && !gone}>{body}</Scroll>
       </section>
     )
   return (
@@ -558,7 +581,7 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
           <TaskTabs task={task} head />
         </div>
       </Head>
-      <Scroll chat><TabBody task={task} chatKey={g?.chat ?? ''}>{body}</TabBody></Scroll>
+      {refresh}<Scroll chat><TabBody task={task} chatKey={g?.chat ?? ''}>{body}</TabBody></Scroll>
     </section>
   )
 }
@@ -646,7 +669,8 @@ function PaneView({ snap, p, i }: { snap: Snapshot; p: Pane; i: number }) {
   if (p.kind === 'tasks') return <TasksPane place={placeOf(snap, p.id)} i={i} />
   if (p.kind === 'artifact') return <ArtifactPane id={p.id} i={i} />
   const task = taskOf(snap, p.id)
-  return task ? <TaskPage key={task.id} task={task} pane={i} /> : <GonePane i={i} what={`${p.id} is gone.`} />
+  const route = taskRoute(snap, p.id)
+  return task && route.place ? <TaskPage key={task.id} task={task} pane={i} /> : <GonePane i={i} what={route.error ?? `${p.id} is gone.`} />
 }
 
 /** A pane's own buttons, at the end of its header: the only one, and close */
@@ -846,7 +870,8 @@ function WideLayout({ snap }: { snap: Snapshot }) {
 /* ---------- phone: one column, Chat | Tasks ---------- */
 
 function PhoneLayout({ snap }: { snap: Snapshot }) {
-  const task = taskOf(snap, useUI((u) => u.task))
+  const selected = useUI(u => u.task)
+  const task = selected && taskRoute(snap, selected).place ? taskOf(snap, selected) : null
   const settings = useUI((u) => !!u.settings)
   const Settings = registry.views.settings
   // a task's chat, or settings, push over the place
@@ -862,9 +887,9 @@ function PhoneHome({ snap }: { snap: Snapshot }) {
   const tab = useUI((u) => u.tab)
   const keyboard = useUI((u) => u.keyboard)
   // the space's other agent tab picked in ⋯ and shown as its chat
-  const tabChat = useUI((u) => (u.term?.startsWith('t:') && u.tabView?.[u.term] === 'chat' ? u.term : null))
+  const tabChat = useUI((u) => (agentTabChat(u.term) && u.tabView?.[u.term] === 'chat' ? u.term : null))
   const selectedTerm = useUI(u => u.term)
-  const selectedTab = place.tabs?.find(t => t.term === selectedTerm)
+  const selectedTab = place.tabs?.find(t => t.term === selectedTerm)??(featureChat(selectedTerm)?{term:selectedTerm!,name:'Saved Feature',feature:{stale:true},reviewScope:undefined}:undefined)
   const Chat = registry.views.chat
   const Tasks = registry.views.tasks
   const TasksMenu = registry.views.tasksMenu
@@ -874,7 +899,7 @@ function PhoneHome({ snap }: { snap: Snapshot }) {
       <PhoneTop
         left={<MenuButton />}
         // as 3.0's panels: the chat names its space; Tasks and Artifacts are their panels, everything in them
-        name={tab === 'tasks' ? 'Tasks' : tab === 'artifacts' ? 'Artifacts' : place.name}
+        name={tab === 'tasks' ? 'Tasks' : tab === 'artifacts' ? 'Artifacts' : selectedTab?.feature ? selectedTab.name : place.name}
         icon={tab === 'chat' && place.id ? <PlaceIcon level={2} className="text-fg2" /> : undefined}
         kind={tab === 'chat' && place.id ? placeKind(snap, place) : undefined}
         mark={tab === 'chat' && place.id ? <PlaceMarks place={place} /> : undefined}

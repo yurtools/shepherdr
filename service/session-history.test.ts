@@ -4,6 +4,7 @@ import { fakeGpuiBase, fakeGpuiKit } from "./fake-gpui";
 let verified = true;
 let calls: any[] = [], row: any, ps: any[], ts: any[], ss: any[], viewProps: any;
 let listRead: ((args: string[]) => Promise<any>) | null;
+let getRead: (() => Promise<any>) | null;
 const state = new Map<string, any>();
 const storage=new Map<string,string>();
 (globalThis as any).localStorage={getItem:(k:string)=>storage.get(k)??null,setItem:(k:string,v:string)=>storage.set(k,v)};
@@ -18,7 +19,8 @@ mock.module("herdr", () => fakeHerdr({
   hc: async (args: string[]) => { calls.push(["hc", args]); return { code: 0, stdout: "{}", stderr: "" }; },
   exec: async (bin: string, args: string[]) => {
     if (bin === "python3" && args[1] === "list" && listRead) return listRead(args);
-    if (bin === "python3") return { code: 0, stdout: JSON.stringify({ session: row, liveVerified: verified }), stderr: "" };
+    if (bin === "python3" && args[1] === "get" && getRead) return getRead();
+    if (bin === "python3") return { code: 0, stdout: JSON.stringify({ session: row, folder: row.folder, truncated: false, liveVerified: verified }), stderr: "" };
     const name = args[1], data = JSON.parse(args[2]); calls.push([name, data]);
     if (name === "tab.new" || name === "terminal.open") { ps.push({ pane: "old", terminal: "t5", tab: "tab" }); return { code: 0, stdout: JSON.stringify({ tab: "tab", terminal: "t5" }), stderr: "" }; }
     if (name === "pane.split") { ps.push({ pane: "new", tab: "tab", mod: "chat" }); return { code: 0, stdout: '{"pane":"new"}', stderr: "" }; }
@@ -32,9 +34,10 @@ const { default: Sidebar } = await import("../mods/workspace-sessions/sidebar.js
 const H = await import("../mods/tabs-tasks/session-history.js");
 beforeEach(() => {
   ss = [{ id: "space", name: "First space", active: true, folder: "/project", tabs: [{ id: "tab" }] }];
-  viewProps = { overlay: "history-dialog" }; listRead = null;
+  viewProps = { overlay: "history-dialog" }; listRead = null; getRead = null;
   verified = true; calls = []; ps = [{ pane: "target", tab: "tab" }]; ts = []; state.clear();storage.clear();
-  row = { home: "/account-two", session: "00000000-0000-0000-0000-000000000001", key: "key", cwd: "/project", title: "Saved chat", model: "model-one", effort: "high", sandbox: "workspace-write", approval: "on-request" };
+  row = { kind: "codex", path: "/account-two/sessions/rollout.jsonl", account: "Account two", profile: "two",
+    space: "space", folder: "/project", updated: 1, argv: [], home: "/account-two", session: "00000000-0000-0000-0000-000000000001", key: "key", cwd: "/project", title: "Saved chat", model: "model-one", effort: "high", sandbox: "workspace-write", approval: "on-request" };
 });
 test("a resumed folder-history session explicitly uses its own account and saved model/policy", () => {
   const a = H.sessionArgv(row);
@@ -83,7 +86,7 @@ test("resume is blocked when active sessions cannot be checked", async () => {
 
 test("session search holds the keyboard against the chat behind it and releases it on close", () => {
   const dialog: any = new Sessions();
-  const cx: any = { focus_handle: () => ({ focus() {} }), spawn() {}, timer: { every() {}, after(_ms: number, fn: any) { fn(); } } };
+  const cx: any = { notify() {}, focus_handle: () => ({ focus() {} }), spawn() {}, timer: { every() {}, after(_ms: number, fn: any) { fn(); } } };
   dialog.init({}, cx);
   expect(state.get("keyboard.holder").who).toBe("dialog:sessions:history-dialog");
   dialog.close();
@@ -96,10 +99,14 @@ function sidebarContext() {
   const cx: any = { notify() {}, timer: { every() {} }, spawn(fn: any) { pending.push(fn(cx)); } };
   return { cx, flush: () => Promise.all(pending) };
 }
-const listResult = (title: string) => ({ code: 0, stdout: JSON.stringify({ sessions: [{ ...row, title }] }), stderr: "" });
+const listResult = (title: string, args?: string[]) => {
+  const space = args?.[args.indexOf("--space") + 1] ?? ss.find(s => s.active)?.id;
+  const folder = args?.[args.indexOf("--folder") + 1] ?? state.get("workspace.roots")?.[space] ?? ss.find(s => s.active)?.folder;
+  return { code: 0, stdout: JSON.stringify({ sessions: [{ ...row, title, space, folder }], folder, truncated: false, liveVerified: true }), stderr: "" };
+};
 test("sidebar follows the selected space and explicit folder without taking the keyboard", async () => {
   const scopes: string[][] = [];
-  listRead = async args => { scopes.push(args); return listResult(args[args.indexOf("--space") + 1]); };
+  listRead = async args => { scopes.push(args); return listResult(args[args.indexOf("--space") + 1], args); };
   state.set("workspace.roots", { second: "/override" });
   const sidebar: any = new Sidebar(), { cx, flush } = sidebarContext();
   sidebar.init(cx); await flush();
@@ -117,7 +124,7 @@ test("sidebar follows the selected space and explicit folder without taking the 
 });
 test("a late history response cannot replace the newly selected space or a closed sidebar", async () => {
   let resolveOld: any;
-  listRead = args => args.includes("space") ? new Promise(resolve => { resolveOld = resolve; }) : Promise.resolve(listResult("New space"));
+  listRead = args => args.includes("space") ? new Promise(resolve => { resolveOld = resolve; }) : Promise.resolve(listResult("New space", args));
   const sidebar: any = new Sidebar(), { cx, flush } = sidebarContext();
   sidebar.init(cx);
   ss = [{ id: "second", active: true, folder: "/other" }];
@@ -129,4 +136,27 @@ test("a late history response cannot replace the newly selected space or a close
   sidebar.sync(cx, true); sidebar.close();
   resolveOld(listResult("Closed view")); await flush();
   expect(sidebar.rows[0].title).toBe("New space");
+});
+
+test("the posted row's exact account/folder/session decision is independently checked by the owner", async () => {
+  H.requestSession({space:"space",folder:"/project"},row);
+  const req=state.get("sessions.openreq");
+  row={...row,home:"/another-account"};
+  await expect(H.openSavedSession(req)).rejects.toThrow("session changed");
+  expect(calls).toEqual([]);
+  row={...row,home:"/account-two"};
+  H.requestSession({space:"space",folder:"/project"},row);
+  await H.openSavedSession(state.get("sessions.openreq"));
+  expect(calls.find(c=>c[0]==="tab.new")[1].argv).toContain("CODEX_HOME=/account-two");
+});
+test("the queued original scope may change while the owner reads; no launch or navigation then", async () => {
+  H.requestSession({space:"space",folder:"/project"},row);
+  let resolve!: (result:any)=>void;
+  getRead=()=>new Promise(r=>resolve=r);
+  const original={code:0,stdout:JSON.stringify({session:row,folder:row.folder,truncated:false,liveVerified:true})};
+  const pending=H.openSavedSession(state.get("sessions.openreq"));
+  state.set("workspace.roots",{space:"/other"});
+  resolve(original);
+  await expect(pending).rejects.toThrow("original space changed");
+  expect(calls).toEqual([]);
 });

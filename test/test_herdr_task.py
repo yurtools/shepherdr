@@ -1122,7 +1122,7 @@ class BackToWork(unittest.TestCase):
         self.tick.back_pass(self.store, t, report)
         self.assertEqual((t["state"], report["working_again"]), ("running", ["SHEP-7"]))
         self.assertEqual(self.news.news_line(self.store, t, {}, "working-again"),
-                         '<herdr-news task="SHEP-7" event="working-again">SHEP-7 is working again: its agent is at work again (Web client)</herdr-news>')
+                         '<herdr-news task="SHEP-7" event="working-again" folder="/f">SHEP-7 is working again: its agent is at work again (Web client)</herdr-news>')
 
     def test_a_dead_agents_shell_is_no_agent(self):
         """#1022: a Codex worker that died mid-turn left its plain shell, hc still saying "working" (as real hc does
@@ -1177,7 +1177,7 @@ class BackToWork(unittest.TestCase):
         self.tick.back_pass(self.store, t, report)
         self.assertEqual((t["state"], report["working_again"]), ("running", ["SHEP-7"]))
         self.assertEqual(self.news.news_line(self.store, t, {}, "working-again"),
-                         '<herdr-news task="SHEP-7" event="working-again">SHEP-7 is working again: its agent asked something (Web client)</herdr-news>')
+                         '<herdr-news task="SHEP-7" event="working-again" folder="/f">SHEP-7 is working again: its agent asked something (Web client)</herdr-news>')
         # and the words: GitHub's news and the brief tell a woken Ready worker to ask with its question tool
         from herdr_task import ghnews, templates
         with open(os.path.join(ROOT, "templates", "worker.md")) as f:
@@ -2082,7 +2082,7 @@ class WorkersOwnHelpers(OwnBackgroundWork):
         super().setUp()
         self.idle = [dict(self.idle[0], labels={"herdr.task": "x#7"})]
         # idle here (SHEP-53's cases, inherited, hold with it), working in each case below
-        self.reviewer = {"address": "t2", "parent": "t1", "state": "live", "status": "idle", "agent": "codex",
+        self.reviewer = {"address": "t2", "parent": "t1", "state": "live", "status": "idle", "agent": "codex", "foreground": {"name": "codex", "argv": ["codex"]},
                          "labels": {"herdr.task": "x#7", "herdr.role": "reviewer", "herdr.agent": "codex"}, "created_ms": 5}
         self.worker = {"address": "t1", "state": "live", "status": "idle", "labels": {"herdr.task": "x#7"}}
         self.hc = {"ls": [self.worker, self.reviewer], "get": {"t2": self.reviewer}}
@@ -2095,9 +2095,10 @@ class WorkersOwnHelpers(OwnBackgroundWork):
         self.hc["ls"] = [self.worker, dict(self.reviewer, labels={})]
         self.assertEqual([k["address"] for k in self.agents.live_agents("x#7")], ["t1"])
         self.assertEqual([k["address"] for k in self.agents.live_helpers("x#7")], ["t2"])
-        # another machine's: its parent named there
+        # A peer's same task key must not be counted in this owner's list.
         self.hc["ls"] = [dict(self.worker, address="vm/t1"), dict(self.reviewer, address="vm/t2", labels={})]
-        self.assertEqual([k["address"] for k in self.agents.live_helpers("x#7")], ["vm/t2"])
+        self.assertEqual(self.agents.live_helpers("x#7"), [])
+        self.assertEqual(self.agents.live_agents("x#7"), [])
         # one with no parent (an old herdr-task reviewer) stays the task's
         self.hc["ls"] = [self.worker, dict(self.reviewer, parent=None)]
         self.assertEqual([k["address"] for k in self.agents.live_agents("x#7")], ["t1", "t2"])
@@ -2126,8 +2127,7 @@ class WorkersOwnHelpers(OwnBackgroundWork):
             write, loc, prefix = False, {"folder": "/f"}, "X"
             key = lambda self, t: "x#7"
             ref = lambda self, t: "X-7"
-        with self.mock.patch.object(output, "waiting_for", lambda s, t: []), self.mock.patch.object(output, "waiting_ext", lambda t: []), \
-                self.mock.patch.object(output, "detail", lambda k: self.hc["get"].get(k["address"], k)):
+        with self.mock.patch.object(output, "waiting_for", lambda s, t: []), self.mock.patch.object(output, "waiting_ext", lambda t: []):
             v = output.view(S(), self.task, [dict(k, foreground={"name": "claude"}) for k in self.idle])
         self.assertEqual(v["status"], "working")
         self.assertEqual(v["subagents"], [{"address": "t2", "parent": "t1", "role": "reviewer", "agent": "codex", "name": None,
@@ -2148,6 +2148,10 @@ class DoneWorktreesGo(unittest.TestCase):
         import herdr_task.tick as tick
         self.github, self.tick = github, tick
         self.root = tempfile.mkdtemp()
+        from herdr_task import admission
+        from pathlib import Path
+        patch=mock.patch.object(admission,"directory",lambda:Path(self.root)/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.addCleanup(shutil.rmtree, self.root, True)
         self.main, wt = os.path.join(self.root, "repo"), os.path.join(self.root, "wt")
         self.git(self.root, "init", "-q", "-b", "main", self.main)
@@ -2429,6 +2433,10 @@ class MergedOnlyWithOwnWork(unittest.TestCase):
         import herdr_task.tick as tick
         self.commands, self.tick = commands, tick
         self.root = tempfile.mkdtemp()
+        from herdr_task import admission
+        from pathlib import Path
+        patch=mock.patch.object(admission,"directory",lambda:Path(self.root)/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.addCleanup(shutil.rmtree, self.root, True)
         self.main, wt = os.path.join(self.root, "repo"), os.path.join(self.root, "wt")
         self.git(self.root, "init", "-q", "-b", "main", self.main)
@@ -2785,7 +2793,10 @@ class ReviewAsAHelperAgent(unittest.TestCase):
         with open(os.path.join(ROOT, "templates", "worker.md")) as f:
             worker = f.read()
         for words in (templates.WORKER_MD, worker):
-            self.assertIn("--label herdr.role=reviewer", words)
+            self.assertIn("review-start", words)
+            self.assertIn("review-check", words)
+            self.assertIn("review-finish", words)
+            self.assertIn("--label herdr.role=helper", words)
             self.assertIn("herdr.task=$HERDR_BROWSER_TASK", words)
             self.assertIn("codex --no-daemon --sandbox read-only", words)
             self.assertIn("claude --permission-mode plan", words)
@@ -3318,6 +3329,10 @@ class Scheduled(unittest.TestCase):
         self.commands, self.tick, self.store_mod, self.Fail = commands, tick, store, Fail
         self.argparse, self.io, self.redirect = argparse, io, contextlib.redirect_stdout
         self.tmp = tempfile.mkdtemp()
+        from herdr_task import admission
+        from pathlib import Path
+        patch = mock.patch.object(admission,"directory",lambda:Path(self.tmp)/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.folder = os.path.join(self.tmp, "app")
         os.makedirs(self.folder)
@@ -3779,6 +3794,10 @@ class Revive(unittest.TestCase):
         import herdr_task.revive as revive
         self.r, self.mock = revive, mock
         self.dir = tempfile.mkdtemp()
+        from herdr_task import admission
+        from pathlib import Path
+        patch=mock.patch.object(admission,"directory",lambda:Path(self.dir)/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.log = os.path.join(self.dir, "S1.jsonl")
         open(self.log, "w").close()
         self.terms = {}
@@ -5061,6 +5080,10 @@ class TaskFlow(unittest.TestCase):
         import herdr_task.commands as commands
         self.commands, self.mock = commands, mock
         self.root = tempfile.mkdtemp()
+        from herdr_task import admission
+        from pathlib import Path
+        patch=mock.patch.object(admission,"directory",lambda:Path(self.root)/"admission")
+        patch.start();self.addCleanup(patch.stop)
         self.addCleanup(shutil.rmtree, self.root, True)
         self.main, wt = os.path.join(self.root, "repo"), os.path.join(self.root, "wt")
         self.git(self.root, "init", "-q", "-b", "main", self.main)
@@ -5126,6 +5149,8 @@ class TaskFlow(unittest.TestCase):
         self.patch(self.commands, "stop_note", lambda *a, **k: None)
         self.patch(self.commands, "unarchive", lambda *a: None)
         self.patch(self.commands, "parent_for", lambda parent, space, feature=None: parent)
+        from herdr_task import base
+        self.patch(base, "hc_json", lambda *args: {**self.live[0], "state":"live", "labels":{"herdr.role":"worker","herdr.task.space":"sp-a"}} if args[0]=="get" else {"terminals":[]})
         self.patch(self.commands, "run", lambda argv, **k: events.append(("run", argv)))
 
         def launch(s, t, argv, space, message=None, parent=None, resume=None, role=None):

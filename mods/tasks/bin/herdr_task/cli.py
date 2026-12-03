@@ -10,7 +10,7 @@ import sys
 import time
 
 from .space_instructions import cmd_instructions
-from . import link
+from . import link, admission
 from .base import bundle, Fail, guard, run, STORE, sync_held, VERSION
 from .agents import LINE_MAX, SUMMARY_MAX
 from .launch import cmd_allow, name_tabs
@@ -57,6 +57,33 @@ def install_secret(machine):
 def remote_run(machine, argv, timeout=None):
     """herdr-task on another machine (installed there first when it isn't this one): its run,
     output kept. timeout: seconds before herdr-core gives up on it."""
+    managed = (argv[:1] and argv[0] in ("add","start","resume","switch","fix","merge","review","accept","tick")
+               or argv[:2] == ["auto","run-now"] or argv[:2] == ["autopilot","run-now"])
+    if managed:
+        # Do not self-install an old helper or let a delayed action helper
+        # start work after release. Bind the verified owner and its epoch.
+        machines = run(["hc","machine","ls","--json"])
+        try:
+            rows = [m for m in json.loads(machines.stdout)["machines"] if m.get("name")==machine and m.get("state")=="connected"]
+            owner = rows[0]["id"] if len(rows)==1 else None
+            if machines.returncode or not admission.identifier(owner):
+                raise ValueError()
+            info = run(["hc","exec","--on",machine,"--","sh","-c",'exec "$HOME/.local/bin/herdr-task" reboot-admission "$1"',"managed-status",
+                        json.dumps({"version":1,"op":"status","owner":owner})])
+            state=json.loads(info.stdout)
+            if info.returncode or state.get("version")!=1 or state.get("owner")!=owner or type(state.get("epoch")) is not int:
+                raise ValueError()
+            if state.get("hold"):
+                raise Fail(admission.DENIED)
+        except (ValueError,KeyError,TypeError,AttributeError):
+            raise Fail("The linked owner has no verified managed admission protocol. Nothing was started.")
+        if any(a.split("=",1)[0] in ("--admission-owner","--admission-epoch") for a in argv):
+            raise Fail("Remote admission owner and epoch are determined by the verified link.")
+        argv = [*argv, *([] if "--admission-protocol" in argv else ["--admission-protocol","1"]), "--admission-owner", owner, "--admission-epoch", str(state["epoch"])]
+        if argv[0] in link.ACTIONS:
+            return link.action(machine, argv)
+        return run(["hc","exec","--on",machine,*([ "--timeout", str(timeout)] if timeout else []),"--",
+                    "sh","-c",'exec "$HOME/.local/bin/herdr-task" "$@"',"herdr-task",*argv])
     body = bundle()
     digest = hashlib.sha1(body).hexdigest()
     mark = os.path.join(STORE, ".remote", machine)
@@ -150,8 +177,26 @@ def remote(machine, argv):
 
 def main():
     argv = sys.argv[1:]
+    if argv[:1] == ["reboot-ui-state"]:
+        from .reboot_ui import cli
+        return cli(argv[1:])
+    if argv[:1] == ["reboot-control"]:
+        from .reboot_control import cli
+        return cli(argv[1:])
+    if argv[:1] == ["reboot-admission"]:
+        from .admission import cli
+        return cli(argv[1:])
+    if argv[:1] == ["reboot-inventory"]:
+        from .reboot import cli
+        return cli(argv[1:])
     if argv[:1] == ["--on"] and len(argv) > 1:
         try:
+            if argv[2:3] in (["review-start"], ["review-check"], ["review-finish"]):
+                raise Fail("Ordinary review runs only from the exact owner-local worker, without --on.")
+            if argv[2:3] in (["reboot-inventory"], ["reboot-admission"], ["reboot-control"], ["reboot-ui-state"]):
+                raise Fail("Reboot inventory uses the installed owner helper through the existing link, not --on.")
+            if any(a.split("=",1)[0] in ("--feature-owner","--task-key") for a in argv[2:]):
+                raise Fail("Run scoped Feature commands on the verified owner’s installed helper, without --on.")
             return remote(argv[1], argv[2:])
         except Fail as e:
             if "--json" in argv:
@@ -166,6 +211,15 @@ def main():
     p = argparse.ArgumentParser(prog="herdr-task", description="Herdr's tasks: add, start and finish work for a folder.",
                                 epilog="Run on another machine's folder: herdr-task --on <machine> <command> ...")
     sub = p.add_subparsers(dest="cmd")
+    sub.add_parser("reboot-ui-state", help="local Spaces preparation controller state")
+    sub.add_parser("reboot-control", help="owner preparation and confirmed managed terminal stop")
+    sub.add_parser("reboot-admission", help="versioned owner preparation hold and managed admission")
+    sub.add_parser("reboot-inventory", help="observe managed agents on this owner core (no stop controls)")
+
+    def add_admission_flags(c):
+        c.add_argument("--admission-protocol", type=int, choices=[1], help=argparse.SUPPRESS)
+        c.add_argument("--admission-owner", help=argparse.SUPPRESS)
+        c.add_argument("--admission-epoch", type=int, help=argparse.SUPPRESS)
 
     def cmd(name, fn, help, id=True):
         c = sub.add_parser(name, help=help)
@@ -173,6 +227,12 @@ def main():
             c.add_argument("id", help="task id (4, #4 or its key)")
         c.add_argument("--folder", help="the task folder (default: here)")
         c.add_argument("--json", action="store_true")
+        if name in ("add","start","resume","switch","fix","merge","review","accept","tick"):
+            add_admission_flags(c)
+        if name in ("list","show","start","resume","switch","fix","accept","later","edit","done","rm","reopen","unarchive"):
+            c.add_argument("--feature-owner", help=argparse.SUPPRESS)
+            if id:
+                c.add_argument("--task-key", help=argparse.SUPPRESS)
         c.set_defaults(fn=fn)
         return c
 
@@ -255,6 +315,17 @@ def main():
                                       "accepts that commit; uses one of its Review rounds")
     c.add_argument("--report", help="the round's findings in a line (levels, what was fixed)")
     c.add_argument("--commit", help="the commit the round reviewed, when fixes were committed since (default: HEAD)")
+    from . import review_attempts
+    c = cmd("review-start", review_attempts.cmd_start, "claim and start an ordinary interactive reviewer as this worker's child")
+    c.add_argument("--round", type=int, required=True, help="the next review round")
+    c.add_argument("--prompt", required=True, help="the task brief and review instructions")
+    c.add_argument("--retry", help="exact closed, unrecorded attempt ID; never retry an unknown allocation")
+    c = cmd("review-check", review_attempts.cmd_check, "observe and collect the exact ordinary review attempt")
+    c.add_argument("--attempt", help="attempt ID; default: this worker's outstanding attempt")
+    c.add_argument("--wait", type=int, choices=(0, 15, 30, 60), default=0, help="bounded optional wait, in seconds")
+    c = cmd("review-finish", review_attempts.cmd_finish, "record a collected round and retire its exact ordinary reviewer")
+    c.add_argument("--attempt", required=True)
+    c.add_argument("--report", required=True, help="the findings in a line")
     cmd("review-more", cmd_review_more, "the Assistant gives a task one more review round, once all are used (never its own agent)")
     c = cmd("status", cmd_status, "a task's agent says what it's doing now, at the start, each natural step and at least every 5 minutes: status 4 \"Fixing the two failing tests\" --done 40 --left 5m")
     c.add_argument("text", help=f"what it is doing, at most {LINE_MAX} characters (longer is cut at a word)")
@@ -336,6 +407,7 @@ def main():
         c.add_argument("--folder")
         c.add_argument("--json", action="store_true")
         c.set_defaults(fn=cmd_auto)
+        if name == "run-now": add_admission_flags(c)
         if fields:
             c.add_argument("--prompt")
             c.add_argument("--prompt-file")
@@ -379,6 +451,7 @@ def main():
         c.add_argument("--space-folder", help=argparse.SUPPRESS)
         c.add_argument("--json", action="store_true")
         c.set_defaults(fn=cmd_autopilot)
+        if name == "run-now": add_admission_flags(c)
         return c
     ap_cmd("show", "this space's Autopilot (or --everywhere): when it wakes and from what heartbeat, its own or Everywhere's, next and last wake, progress", everywhere=True)
     c = ap.add_parser("list", help="Everywhere's schedule and events, and each space's Autopilot, on this machine and every machine the window lists")
@@ -414,7 +487,7 @@ def main():
     ma = sub.add_parser("machines", help="other machines: keep the task tools in step there (sync), and what each machine reaches (reach)").add_subparsers(dest="machines")
     c = ma.add_parser("sync", help="install or update herdr-task, its helpers and the role templates on every connected machine (current ones are skipped)")
     c.add_argument("machine", nargs="*", help="only these machines (default: every connected one)")
-    c.add_argument("--check", action="store_true", help="only report each machine: current, out of date (and what), or can't reach; exits 1 unless all are current")
+    c.add_argument("--check", action="store_true", help="only report each machine: current, holds the source, out of date, failed, or can't reach; exits 1 unless all are current or hold the source")
     c.add_argument("--force", action="store_true", help="also replace a template someone changed there, or a newer copy")
     c.add_argument("--auto", action="store_true", help=argparse.SUPPRESS)
     c.add_argument("--json", action="store_true")
@@ -484,6 +557,10 @@ def main():
     c = cmd("sandbox", cmd_sandbox, "whether Codex's sandbox (bwrap) can start on this machine, and the fix for it when it can't "
             "(asked once and kept; --check asks again)", id=False)
     c.add_argument("--check", action="store_true", help="ask again now")
+    from .revive import cmd_remote_session
+    c = sub.add_parser("_remote-session")
+    c.add_argument("request")
+    c.set_defaults(fn=cmd_remote_session, json=True)
     c = sub.add_parser("_track")
     c.add_argument("id")
     c.add_argument("address")
@@ -495,7 +572,16 @@ def main():
         p.print_help()
         return 1
     try:
-        rc = args.fn(args)
+        if getattr(args,"task_key",None) and not getattr(args,"feature_owner",None):
+            raise Fail("A scoped task key requires its exact Feature owner.")
+        expected = getattr(args,"admission_epoch",None)
+        if expected is not None or getattr(args,"admission_owner",None) is not None:
+            if getattr(args,"admission_protocol",None) != 1:
+                raise Fail("The owner admission protocol is missing.")
+            with admission.expect(args.admission_owner,expected):
+                rc = args.fn(args)
+        else:
+            rc = args.fn(args)
     except Fail as e:
         return _refused(args, str(e))
     except OSError as e:

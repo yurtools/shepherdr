@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 
 from .base import addon_off, APP_HOME, ASK_HOME, sync_held, bundle, ENTRY, Fail, guard, HOME, hc_json, layout, now, PACKAGE, run, STORE, WHERE
 from .news import news_send, send_or_hold, typing
@@ -38,12 +39,17 @@ from .news import news_send, send_or_hold, typing
 # current is skipped, an older copy never replaces a newer one, and a template someone changed
 # there is kept (--force replaces it). Nothing else there is touched.
 
-ROLES = ("assistant", "worker", "reviewer")
+ROLES = ("assistant", "worker", "reviewer", "feature")
 ARTIFACT_HOME = ".local/share/herdr/artifacts"
 # The installed web app's artifact viewer in one file (bin/shepherdr installs web/dist there), synced beside herdr-artifact
 VIEWER_BUILT = os.path.join(".local", "share", "shepherdr", "web", "dist", "artifact-viewer.html")
 STAMP = ".herdr/tools.json"
 MACHINES = os.path.join(STORE, ".machines.json")
+# hc exec --stdin accepts at most 8 MB. Count the serialized UTF-8 request, not
+# the file's size: base64 alone adds a third. 4 MiB raw chunks also leave room
+# for the transport's own encoding. Use the stricter decimal MB ceiling.
+HC_STDIN_LIMIT = 8_000_000
+SYNC_CHUNK_BYTES = 4 * 1024 * 1024
 SYNC_DEBOUNCE_MS = 30000        # files changed here: wait until they stay put this long
 SYNC_RETRY_MS = 10 * 60000      # a machine whose sync failed: tried again after this
 REACH_EVERY_MS = 5 * 60000      # the scheduler refreshes the reach map this often
@@ -157,32 +163,77 @@ def manifest():
     return {"version": h.hexdigest()[:12], "files": files, "links": links, "touch": touch}
 
 
-# Runs on the other machine (python3, 3.8+), its input on stdin: checks or installs, then prints
-# what it found. Each file: written beside its place, tried (its --version), the old one kept as
-# <file>.bak, then swapped in one step (os.replace).
+# Runs on the other machine (python3, 3.8+), its input on stdin. Stage a copy in
+# a private, per-attempt temporary directory, never at a helper's live path.
+# Only install after all its staged files pass their SHA-256 checks. Each file:
+# written beside its place, tried (its --version), the old one kept as
+# <file>.bak, then swapped in one step (os.replace). A retry checks the actual
+# installed hashes again; it never trusts a previous partial transfer.
 INSTALL = r'''
-import base64, hashlib, json, os, shutil, subprocess, sys, time
+import base64, fcntl, hashlib, json, os, re, shutil, subprocess, sys, tempfile, time
 x = json.loads(sys.stdin.read())
 H = os.path.expanduser("~")
 P = lambda r: os.path.join(H, r)
 ''' + layout.PY + r'''
+def stage_dir():
+    token = x["stage"]
+    if not re.fullmatch(r"[0-9a-f]{32}", token):
+        raise ValueError("invalid sync attempt")
+    return os.path.join(tempfile.gettempdir(), "shepherdr-sync-" + token)
+
+def staged(index):
+    if type(index) is not int or index < 0:
+        raise ValueError("invalid staged file")
+    return os.path.join(stage_dir(), str(index))
+
+if x["op"] in ("prepare", "chunk", "discard"):
+    if x["op"] == "prepare":
+        os.mkdir(stage_dir(), 0o700)
+    elif x["op"] == "chunk":
+        p = staged(x["file"])
+        offset = os.path.getsize(p) if os.path.exists(p) else 0
+        if offset != x["offset"]:
+            raise ValueError("wrong staged file offset")
+        with open(p, "ab") as w:
+            w.write(base64.b64decode(x["data"], validate=True))
+    elif os.path.isdir(stage_dir()):
+        shutil.rmtree(stage_dir())
+    print(json.dumps({"ok": True}))
+    sys.exit(0)
+
 # Shepherdr's own files (the stamp, the secrets' marks) where they are on that machine: its own
 # folders once its data moved there, else ~/.herdr (SHEP: herdr_task/layout.py).
 def sha(p):
     try:
         with open(p, "rb") as f:
-            return hashlib.sha256(f.read()).hexdigest()
+            h = hashlib.sha256()
+            for block in iter(lambda: f.read(1024 * 1024), b""):
+                h.update(block)
+            return h.hexdigest()
     except OSError:
         return None
+# Refuse a missing or corrupt staging file before changing any live helper.
+if x["op"] == "install":
+    for f in x["files"]:
+        if "staged" in f and sha(staged(f["staged"])) != f["sha"]:
+            raise ValueError("staged file hash mismatch: " + f["path"])
+# The machine that holds herdr-task's source is where copies come from: never
+# written to. Serialize the final check/replace/stamp with other sync installs.
+source = os.path.isdir(P(".config/herdr-app/mods/tasks/bin/herdr_task"))
+if x["op"] == "install" and not source:
+    # The helper's self-test can migrate Shepherdr's data and move the
+    # stamp. Lock beside the helpers, whose path stays the same.
+    lockpath = P(".local/bin/.herdr-tools-sync.lock")
+    os.makedirs(os.path.dirname(lockpath), exist_ok=True)
+    lock = open(lockpath, "a")
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    source = os.path.isdir(P(".config/herdr-app/mods/tasks/bin/herdr_task"))
 try:
     with open(SHEP(x["stamp"])) as f:
         stamp = json.load(f)
 except Exception:
     stamp = {}
 rec = stamp.get("files") or {}
-# The machine that holds herdr-task's source (Herdr's own folder, with its links into it) is
-# where copies come from: never written to.
-source = os.path.isdir(P(".config/herdr-app/mods/tasks/bin/herdr_task"))
 out = {"source": source, "files": {}, "links": {}, "stamp": {k: stamp.get(k) for k in ("version", "from", "at")},
        "python": sys.version.split()[0], "os": os.uname().sysname, "home": H}
 for f in x["files"]:
@@ -204,27 +255,31 @@ for f in x["files"]:
         st = "newer there"
     else:
         st = "behind"
-    if x["op"] == "install" and st in ("missing", "behind") and "data" in f:
-        tmp = p + ".herdr-new"
+    if x["op"] == "install" and st in ("missing", "behind") and "staged" in f:
+        tmp = None
         try:
             os.makedirs(os.path.dirname(p), exist_ok=True)
-            with open(tmp, "wb") as w:
-                w.write(base64.b64decode(f["data"]))
+            fd, tmp = tempfile.mkstemp(prefix=".herdr-new-", dir=os.path.dirname(p))
+            os.close(fd)
+            shutil.copyfile(staged(f["staged"]), tmp)
             os.chmod(tmp, f["mode"])
             if f.get("test"):
                 t = subprocess.run([sys.executable, tmp] + f["test"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=60)
                 if t.returncode != 0:
                     raise RuntimeError("its test failed: " + (t.stderr or t.stdout).decode(errors="replace").strip()[-300:])
+            if sha(tmp) != f["sha"]:
+                raise ValueError("copied file hash mismatch")
             if os.path.isfile(p):
                 shutil.copy2(p, p + ".bak")
             os.replace(tmp, p)
             rec[f["path"]] = {"sha": f["sha"], "at": f["at"]}
             st = "installed"
         except Exception as e:
-            try:
-                os.remove(tmp)
-            except OSError:
-                pass
+            if tmp:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
             st = "failed: " + str(e)
     out["files"][f["path"]] = st
 for l in x["links"]:
@@ -234,7 +289,7 @@ for l in x["links"]:
         st = "source here"
     elif st == "behind" and os.path.islink(p) and not os.readlink(p).startswith(P(".local/share/herdr")):
         st = "own copy"
-    if x["op"] == "install" and st != "current" and os.path.isfile(t):
+    if x["op"] == "install" and st in ("missing", "behind") and os.path.isfile(t):
         try:
             if os.path.lexists(p) and not os.path.islink(p):
                 os.replace(p, p + ".bak")
@@ -260,6 +315,15 @@ def main_here():
         return False
     return bool(rec.get("id")) and rec.get("id") == me
 if x["op"] == "install" and not source:
+    # A successful stamp describes the whole manifest, not merely the files
+    # whose copy step was reached. Check the final bytes before recording it.
+    for f in x["files"]:
+        if out["files"][f["path"]] in ("current", "installed") and sha(P(f["path"])) != f["sha"]:
+            out["files"][f["path"]] = "failed: changed during install"
+    for l in x["links"]:
+        p = P(l["path"])
+        if out["links"][l["path"]] in ("current", "installed") and not (os.path.islink(p) and os.readlink(p) == P(l["target"])):
+            out["links"][l["path"]] = "failed: changed during install"
     for t in x["touch"]:
         if t.get("unless_main") and main_here():
             continue
@@ -291,24 +355,41 @@ def connected_machines():
 
 def _remote_python(machine, script, payload, timeout=120):
     guard(["hc"])
+    wire = json.dumps(payload, separators=(",", ":"))
+    size = len(wire.encode("utf-8"))
+    if size > HC_STDIN_LIMIT:
+        raise Fail(f"sync request is {size} bytes; hc stdin limit is {HC_STDIN_LIMIT} bytes")
     try:
         r = subprocess.run(["hc", "exec", "--on", machine, "--stdin", "--timeout", str(timeout), "--", "python3", "-c", script],
-                           input=json.dumps(payload), stdout=subprocess.PIPE, stderr=subprocess.PIPE, universal_newlines=True,
+                           input=wire, stdout=subprocess.PIPE, stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
                            timeout=timeout + 30)
     except subprocess.TimeoutExpired:
-        raise Fail("timed out")
+        raise Fail("hc exec timed out")
+    except OSError as e:
+        raise Fail(f"hc exec could not run: {e}")
     if r.returncode != 0:
         raise Fail((r.stderr or r.stdout).strip()[-300:] or f"hc exec failed ({r.returncode})")
     try:
-        return json.loads(r.stdout.strip().splitlines()[-1])
+        res = json.loads(r.stdout.strip().splitlines()[-1])
+        if isinstance(res, dict):
+            return res
     except (ValueError, IndexError):
-        raise Fail(f"unreadable answer: {r.stdout.strip()[-200:]}")
+        pass
+    raise Fail("unreadable answer from hc exec")
 
 
 OK = ("current", "installed", "own copy")
 
 
-def _verdict(res):
+def _verdict(res, m):
+    for group in ("files", "links"):
+        rows = res.get(group)
+        if not isinstance(rows, dict) or set(rows) != {f["path"] for f in m[group]} or not all(isinstance(v, str) for v in rows.values()):
+            raise Fail(f"incomplete sync answer: {group}")
+    if not isinstance(res.get("stamp"), dict):
+        raise Fail("incomplete sync answer: stamp")
+    if not isinstance(res.get("source"), bool):
+        raise Fail("incomplete sync answer: source")
     if res.get("source"):
         return "source", ["holds herdr-task's source: copies come from there, it's never written to"]
     bad = {p: s for p, s in {**res["files"], **res["links"]}.items() if s not in OK}
@@ -317,25 +398,91 @@ def _verdict(res):
     return ("failed" if any(s.startswith("failed") for s in bad.values()) else "drift"), [f"{os.path.basename(p)}{' (link)' if p in res['links'] else ''}: {s}" for p, s in sorted(bad.items())]
 
 
+def _stage(machine, op, token, **payload):
+    res = _remote_python(machine, INSTALL, {"op": op, "stage": token, **payload})
+    if res.get("ok") is not True:
+        raise Fail(f"unconfirmed sync {op}")
+
+
+def _sync_failure(machine, phase, error, version):
+    # A rejected request, a remote Python failure, or a timeout isn't proof
+    # the machine is offline. Only a fresh link listing can say that here.
+    state, details = "failed", [f"{phase}: {error}"]
+    try:
+        listing = hc_json("machine", "ls")
+        if isinstance(listing, dict) and isinstance(listing.get("machines"), list) and all(isinstance(l, dict) for l in listing["machines"]):
+            link = next((l for l in listing["machines"] if l.get("name") == machine), None)
+            if not link or link.get("state") != "connected":
+                state = "unreachable"
+                details.append(f"herdr-core link {link.get('state') if link else 'no longer listed'}")
+    except (Fail, OSError, subprocess.SubprocessError):
+        pass
+    return {"machine": machine, "state": state, "details": details, "version": version}
+
+
 def sync_machine(machine, m, op="install", force=False):
     """Checks or installs the tools on one machine: {machine, state, details, ...}; state is
     current, drift (some file isn't: details say which and why), failed or unreachable."""
-    me = {"from": core_name(), "version": m["version"], "stamp": STAMP, "force": force, "links": m["links"], "touch": m["touch"]}
     bare = lambda f: {k: v for k, v in f.items() if k != "data"}
+    def hold_result():
+        held = sync_held()
+        if held:
+            return {"machine": machine, "state": "held", "details": [f"{held} (shepherdr doctor lets it go)"], "version": m["version"]}
+    phase = "check"
     try:
+        me = {"from": core_name(), "version": m["version"], "stamp": STAMP, "force": force, "links": m["links"], "touch": m["touch"]}
         res = _remote_python(machine, INSTALL, {**me, "op": "check", "files": [bare(f) for f in m["files"]]}, timeout=60)
-        state, details = _verdict(res)
-        if op == "install" and state not in ("current", "source"):
+        state, details = _verdict(res, m)
+        # If the previous install was interrupted just before writing the
+        # stamp, repair the stamp without retransmitting matching files.
+        if op == "install" and state != "source" and (state != "current" or res["stamp"].get("version") != m["version"]):
             need = {p for p, s in res["files"].items() if s in ("missing", "behind")}
-            send = [{**bare(f), "data": base64.b64encode(f["data"]).decode()} if f["path"] in need else bare(f) for f in m["files"]]
-            res = _remote_python(machine, INSTALL, {**me, "op": "install", "files": send}, timeout=180)
-            state, details = _verdict(res)
+            send = [bare(f) for f in m["files"]]
+            token = None
+            try:
+                if (held := hold_result()):
+                    return held
+                if need:
+                    phase = "prepare transfer"
+                    token = uuid.uuid4().hex
+                    _stage(machine, "prepare", token)
+                    for i, f in enumerate(m["files"]):
+                        if f["path"] not in need:
+                            continue
+                        phase = f"transfer {os.path.basename(f['path'])}"
+                        data = f["data"]
+                        for offset in range(0, max(1, len(data)), SYNC_CHUNK_BYTES):
+                            if (held := hold_result()):
+                                return held
+                            part = data[offset:offset + SYNC_CHUNK_BYTES]
+                            _stage(machine, "chunk", token, file=i, offset=offset, data=base64.b64encode(part).decode("ascii"))
+                        send[i]["staged"] = i
+                if (held := hold_result()):
+                    return held
+                phase = "install"
+                res = _remote_python(machine, INSTALL, {**me, "op": "install", "stage": token, "files": send}, timeout=180)
+                state, details = _verdict(res, m)
+                if state == "current" and res["stamp"].get("version") != m["version"]:
+                    raise Fail("install did not confirm the complete version")
+            finally:
+                if token:
+                    try:
+                        _stage(machine, "discard", token)
+                    except Fail:
+                        # A lost link may leave a private temp directory behind.
+                        # A retry uses a new attempt, never these partial bytes.
+                        pass
+        if op == "install" and state != "source":
+            # The install may have succeeded even if its reply was lost.
+            # Repair local self-copy markers from the verified hashes on a
+            # subsequent no-op sync; a read-only check doesn't change them.
+            phase = "record sync"
             for f in m["files"]:
                 mark = {".local/bin/herdr-task": STORE, f"{ARTIFACT_HOME}/bin/herdr-artifact": WHERE.path("artifacts")}.get(f["path"])
                 if mark and res["files"].get(f["path"]) in ("current", "installed"):
                     _mark(os.path.join(mark, ".remote", machine), hashlib.sha1(f["data"]).hexdigest())
-    except Fail as e:
-        return {"machine": machine, "state": "unreachable", "details": [str(e)], "version": m["version"]}
+    except (Fail, OSError) as e:
+        return _sync_failure(machine, phase, e, m["version"])
     return {"machine": machine, "state": state, "details": details, "version": m["version"], "installed": (res.get("stamp") or {}).get("version"),
             "os": res.get("os"), "python": res.get("python"),
             "changed": sorted(p for p, s in {**res["files"], **res["links"]}.items() if s == "installed")}
@@ -344,6 +491,12 @@ def sync_machine(machine, m, op="install", force=False):
 def _mark(path, digest):
     """herdr-task's and herdr-artifact's own --on keep these: with the right one they don't
     install themselves again."""
+    try:
+        with open(path, "rb") as f:
+            if f.read() == digest.encode("ascii"):
+                return
+    except OSError:
+        pass
     os.makedirs(os.path.dirname(path), exist_ok=True)
     with open(path, "w") as f:
         f.write(digest)
@@ -401,7 +554,7 @@ def sync(names=None, op="install", force=False):
         for r in rows:
             e = d.setdefault("machines", {}).setdefault(r["machine"], {})
             e.update({"state": r["state"], "checked": now(), "details": r["details"]})
-            if r["state"] in ("current", "source"):
+            if r["state"] == "source" or (r["state"] == "current" and r.get("installed") == m["version"]):
                 e["synced"] = m["version"]
             elif e.get("synced") == m["version"]:
                 e.pop("synced")

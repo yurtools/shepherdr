@@ -71,12 +71,12 @@ test('a known image read failure never replaces the draft with image metadata', 
 const Sending = new Function('mentions', 'note', 'toast', `return class { ${method('send')} }`)({ expand: (x: string) => x, expandTasks: (x: string) => x }, () => {}, (n: any) => notes.push(n))
 for (const text of ['', 'Please inspect this']) test(`Send retains the attachment and quote ${text ? 'with' : 'without'} text`, () => {
   const v: any = new Sending(), quote = { text: 'quoted reply' }, files = [file()]; let value = text, sent: any
-  v.kind = 'codex'; v.files = files; v.quote = quote; v.box = { value: () => value, set_value: (s: string) => { value = s } }; v.deliver = (msg: any) => { sent = msg }; v.saveSoon = () => {}
+  v.gatedFeature=()=>false; v.kind = 'codex'; v.files = files; v.quote = quote; v.box = { value: () => value, set_value: (s: string) => { value = s } }; v.deliver = (msg: any) => { sent = msg }; v.saveSoon = () => {}
   v.send({ notify() {}, timer: { after() {} } })
   expect(sent).toMatchObject({ text, files, quote }); expect(sent.files[0]).toBe(files[0]); expect(v.files).toEqual([]); expect(value).toBe('')
 })
 test('Send waits for pending extraction rather than sending text and stranding its picture', () => {
-  const v: any = new Sending(); v.clipboardPaste = {}; v.send({}); expect(notes[0].title).toBe('Paste is still loading')
+  const v: any = new Sending(); v.gatedFeature=()=>false; v.clipboardPaste = {}; v.send({}); expect(notes[0].title).toBe('Paste is still loading')
 })
 
 test('a new chat may paste while the old extraction waits, without cross-attaching either result', async () => {

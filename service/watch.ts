@@ -13,6 +13,8 @@ import { HOME } from "./paths.ts";
 import * as SC from "../core/screens.js";
 import * as CV from "../core/chat-view.js";
 import * as AG from "../core/agents.js";
+import { withOwnerAdmission } from "../core/managed-admission.js";
+import { exec } from "./model.ts";
 import { layoutScript } from "./layout-scripts.ts";
 
 const { ScreenWatch, starting, cliOf, readScreen, screenText, pressKeys, SCREEN } = SC as any;
@@ -73,7 +75,7 @@ export class AgentWatch {
 
   // At its shell after a resume (its CLI no longer runs there), or ended with an error: looked at once.
   private lostCandidate(k: any) {
-    if (!k || this.tried.has(k.address)) return false;
+    if (!k || k.address.includes("/") || k.labels?.["herdr.role"] === "feature" || k.labels?.["herdr.feature.start"] || this.tried.has(k.address)) return false;
     const st = typeof k.status === "string" ? k.status : k.status?.state ?? null;
     return (k.state === "live" && !cliOf(k) && !st) || (k.state !== "live" && k.exit_code != null && k.exit_code !== 0);
   }
@@ -83,6 +85,7 @@ export class AgentWatch {
     this.tried.add(addr);
     let t: any = null;
     try { t = JSON.parse((await this.hc(["get", addr, "--json"])).stdout || "null"); } catch {}
+    if (t?.labels?.["herdr.role"] === "feature" || t?.labels?.["herdr.feature.start"]) return;
     const kind = cliOf({ agent: (t?.argv ?? []).map((a: string) => String(a).split("/").pop()).find((a: string) => /^(claude|codex)$/.test(a)) });
     const fresh = kind ? freshArgv(kind, t?.argv) : null;
     if (!fresh || !t) return;
@@ -94,7 +97,12 @@ export class AgentWatch {
     if (done()) return;
     await Bun.sleep(20_000);
     const now: any = this.hub.terminals.get(addr);
-    if (done() || (now?.state === "live" && cliOf(now))) return;
+    if (done() || now?.labels?.["herdr.role"] === "feature" || now?.labels?.["herdr.feature.start"] || (now?.state === "live" && cliOf(now))) return;
+    // The service snapshot may have lagged while the window was waiting.
+    // Re-read before the generic fallback; no Feature gets FRESH text.
+    let latest: any;
+    try { latest=JSON.parse((await this.hc(["get",addr,"--json"])).stdout); } catch { return; }
+    if(!latest||latest.error||latest.labels?.["herdr.role"]==="feature"||latest.labels?.["herdr.feature.start"]||latest.pid!==t.pid||latest.created_ms!==t.created_ms)return;
     this.note(addr, WORDS.sessionGone);
     try {
       const named = /^([a-z][a-z0-9]*)-(\d+)(?:-|$)/.exec(t.name ?? "");
@@ -104,7 +112,9 @@ export class AgentWatch {
       const msg = lostMessage({ ref, template });
       if (t.state === "live") {
         // hc send pastes the line into the shell and presses Enter
-        const r = await this.hub.send(addr, [...fresh, msg].map(shellWord).join(" "));
+        const send=()=>this.hub.send(addr,[...fresh,msg].map(shellWord).join(" "));
+        const managed=t.labels?.["herdr.task"]||t.labels?.["herdr.role"]==="coordinator"||["assistant","coordinator"].includes(t.template);
+        const r=managed?await withOwnerAdmission({hc:this.hc,invoke:(argv,on)=>exec(this.hub,argv,on,35)},{kind:"lost-session",lane:"recovery",born:t.created_ms??0,terminal:t.address,created:t.created_ms},permit=>permit.effect(send)):await send();
         if (r.code !== 0) throw new Error((r.stderr ?? "").trim() || "It didn't go through.");
       } else {
         // herdr-task would resume the same gone session again: its task starts it anew
@@ -113,7 +123,7 @@ export class AgentWatch {
         const script = layoutScript("restart.sh");
         if (!pane || !script) throw new Error("its chat isn't open in the Herdr window.");
         const p = Bun.spawn(["bash", script, addr, JSON.stringify([...fresh, msg])], { stdout: "pipe", stderr: "pipe", stdin: "ignore",
-          env: { ...process.env, HERDR_RESTART_CHAT: pane, HERDR_RESTART_RESUME: "1" } });
+          env: { ...process.env, HERDR_RESTART_CHAT: pane, HERDR_RESTART_RESUME: "1", HERDR_RESTART_AUTO:"1" } });
         const [out, err] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
         if ((await p.exited) !== 0 || !out.trim()) throw new Error(err.trim() || "The agent didn't restart.");
       }

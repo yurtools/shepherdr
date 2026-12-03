@@ -5,10 +5,14 @@
 // Artifacts tab) into shared "tasks.thread.artifacts" and counts them on its switch. None: a quiet line.
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
-import { theme, shared } from "herdr";
+import { theme, shared, setShared } from "herdr";
+import { activeTaskThread, threadIdentity } from "./task-thread-state.js";
 import { openViewer } from "./artview.js";
 import { titleInTask } from "./core/task-artifacts.js";
-import { TEXT, RADIUS } from "./ui.js";
+import { TEXT, RADIUS, toast } from "./ui.js";
+import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
+import { selectionKey, readTaskRecord, artsContext, readTaskArts } from "./task-detail-read.js";
+import { sameValue } from "./detail-read.js";
 
 const ICON = "mods/artifacts/artifacts.svg";
 
@@ -19,12 +23,19 @@ function ago(ms) {
   return m < 60 ? `${m}m ago` : m < 1440 ? `${Math.floor(m / 60)}h ago` : `${Math.floor(m / 1440)}d ago`;
 }
 
-// The shown task's, once the header has found them (null: not yet).
-function mine() {
-  const a = shared("tasks.thread.artifacts"), w = shared("tasks.thread");
-  return a && w && a.terminal === (w.terminal ?? null) && JSON.stringify(a.key ?? null) === JSON.stringify(w.key ?? null) && (w.terminal || a.ref === w.task) ? a : null;
+// Only the exact task selection and current record source, never another
+// task's shared result. Status is independent of the last verified rows.
+function mine(w = activeTaskThread()) {
+  const a = shared("tasks.thread.artifacts"), where = shared("tasks.thread.where");
+  if (!a || !w || a.identity !== threadIdentity(w) || a.selection !== selectionKey(w)) return null;
+  if (a.list && (where?.selection !== a.selection || where?.reader !== a.reader || !sameValue(where.recordSource, a.taskSource))) return null;
+  return a;
 }
-
+const recordStatus = w => {
+  const status = shared("tasks.thread.recordStatus");
+  return status?.selection === selectionKey(w) ? status : { phase: "pending", hasGood: false };
+};
+const lease = a => a && JSON.stringify([a.selection, a.source, a.inputKey, a.epoch, a.revision, a.generation]);
 export default class TaskArtifacts extends View {
   init(_props, cx) {
     this.opening = null;
@@ -32,18 +43,45 @@ export default class TaskArtifacts extends View {
     cx.timer.every(60000, (cx) => cx.notify());
   }
 
-  open(a, machine, cx) {
-    if (this.opening) return;
-    this.opening = a.id;
+  refresh(w, cx) {
+    if (!w?.key || selectionKey(activeTaskThread()) !== selectionKey(w)) return;
+    setShared("tasks.thread.artifacts.refresh", { selection: selectionKey(w), nonce: `${Date.now()}:${Math.random()}` });
     cx.notify();
-    // over the task's chat when its place is known (as its card there opens), else the whole window
+  }
+
+  open(a, snap, w, record, cx) {
+    const expected = lease(snap), selection = selectionKey(w);
+    const current = () => !this.closed && selectionKey(activeTaskThread()) === selection &&
+      recordStatus(w).phase === "ready" && recordStatus(w).reader === record.reader && recordStatus(w).revision === record.revision && recordStatus(w).epoch === record.epoch && mine(w)?.status?.phase === "ready" && lease(mine(w)) === expected;
+    if (!current() || this.opening?.selection === selection) return;
+    const opening = this.opening = { id: a.id, selection };
+    cx.notify();
     const area = shared("chat.areas")?.thread?.area ?? null;
+    const verify = async () => {
+      if (!current()) return false;
+      const task = await readTaskRecord(w, current);
+      if (!current() || !task.ok || !task.record || !sameValue(task.source, snap.taskSource)) return false;
+      const context = artsContext(w, task.record, task.source);
+      if (context.inputKey !== snap.inputKey) return false;
+      const r = await readTaskArts(context, current);
+      return current() && r.ok && sameValue(r.source, snap.source) && sameValue(r.list.find(row => row.id === a.id), a);
+    };
     cx.spawn(async (cx) => {
-      await openViewer({ id: a.id, title: a.title, version: a.v, latest: a.v, machine }, area);
-      this.opening = null;
-      cx.notify();
+      try {
+        if (!await verify() || !current()) {
+          toast({ title: "Artifact changed", body: "Refresh the artifacts and open it again.", level: "error" }); return;
+        }
+        const indexed = a.record;
+        await openViewer({ id: a.id, title: a.title, version: a.v, latest: a.v, machine: snap.machine }, area, undefined,
+          { current, verify, matches: r => r.id === a.id && r.version === a.v && r.folder === indexed.folder &&
+            (r.created ?? null) === (indexed.created ?? null) && r.title === a.title });
+      } finally {
+        if (this.opening === opening) { this.opening = null; cx.notify(); }
+      }
     });
   }
+
+  close() { this.closed = true; }
 
   note(t, title, text) {
     return v_flex().flex_1().items_center().justify_center().px(24).gap(6)
@@ -52,15 +90,15 @@ export default class TaskArtifacts extends View {
       .when(Boolean(text), (el) => el.child(div().max_w(260).text_center().text_size(TEXT.label).text_color(t.dim).child(text)));
   }
 
-  row(t, a, ref, machine, i) {
-    const busy = this.opening === a.id;
-    return h_flex().id(`task-art-${i}`).w_full().min_w(0).px(10).py(8).gap(10).items_start().rounded(RADIUS.control).cursor_pointer()
-      .hover((s) => s.bg(t.hover))
-      .on_click((_e, cx) => { cx.stop_propagation(); this.open(a, machine, cx); })
+  row(t, a, snap, w, record, ready) {
+    const busy = this.opening?.id === a.id && this.opening.selection === snap.selection;
+    return h_flex().id(`task-art-${a.id}`).w_full().min_w(0).px(10).py(8).gap(10).items_start().rounded(RADIUS.control)
+      .when(ready, el => el.cursor_pointer().hover(s => s.bg(t.hover))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.open(a, snap, w, record, cx); }))
       .child(div().pt(1).flex_none().child(svg(ICON).size(14).text_color(a.proof ? t.accent : t.dim)))
       .child(v_flex().flex_1().min_w(0).gap(2)
         .child(h_flex().min_w(0).gap(8).items_center()
-          .child(div().min_w(0).truncate().text_size(13).text_color(t.foreground).child(titleInTask(a.title, ref, a.proof)))
+          .child(div().min_w(0).truncate().text_size(13).text_color(t.foreground).child(titleInTask(a.title, snap.ref, a.proof)))
           .when(Boolean(a.proof), (el) => el.child(div().flex_none().h(18).px(7).flex().items_center().rounded(9).bg(t.selected)
             .text_size(11).font_medium().text_color(t.muted).child("Proof"))))
         .child(div().min_w(0).truncate().text_size(TEXT.label).text_color(t.dim)
@@ -70,12 +108,25 @@ export default class TaskArtifacts extends View {
   render(_cx) {
     const t = theme();
     const root = v_flex().id("task-artifacts").size_full().min_h(0).overflow_hidden().bg(t.background).text_color(t.foreground).text_size(13);
-    const w = shared("tasks.thread");
+    const w = activeTaskThread();
     if (!w) return root.child(this.note(t, "No task open."));
-    const a = mine();
-    if (!a) return root.child(this.note(t, "Looking for its artifacts…"));
+    const a = mine(w), record = recordStatus(w);
+    const status = a?.status ?? (record.missing
+      ? { phase: "error", error: "The task record no longer exists.", hasGood: false }
+      : record.phase === "ready" ? { phase: "pending", hasGood: false } : record);
+    const ready = status.phase === "ready" && record.phase === "ready";
+    const statuses = [{ key: "artifacts", ...status }];
+    if (a?.list && record.phase !== "ready") statuses.push({ key: "record", label: "Task", ...record });
+    const detail = refreshDetail("task-art-refresh-detail", statuses, t);
+    root.child(h_flex().h(34).flex_none().px(8).items_center().gap(6).border_b(1).border_color(t.border)
+      .child(div().flex_1().text_size(TEXT.label).text_color(t.muted).child("Task artifacts"))
+      .child(refreshButton("task-art-refresh", "Refresh task artifacts", t, (_e, cx) => this.refresh(w, cx), (e, cx) => {
+        if (["enter", "space"].includes(e.keystroke)) { cx.stop_propagation(); this.refresh(w, cx); }
+      })));
+    if (detail) root.child(detail);
+    if (!a?.list) return root;
     if (!a.list.length) return root.child(this.note(t, "No artifacts yet", "Reports and proofs this task's agent makes show here."));
     return root.child(v_flex().id("task-artifacts-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(2)
-      .children(a.list.map((x, i) => this.row(t, x, a.ref, a.machine, i))));
+      .children(a.list.map(x => this.row(t, x, a, w, record, ready))));
   }
 }

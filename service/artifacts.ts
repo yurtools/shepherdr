@@ -11,6 +11,9 @@ import { HOME, where } from "./paths.ts";
 import { SH } from "../core/paths.js";
 import type { Hub } from "./hub.ts";
 import { served } from "./media.ts";
+import { ReadSources } from "./read-sources.ts";
+import { READ_DETAIL, DETAIL_SCRIPT, detailEnvelope, artifactSnapshot } from "../core/detail-snapshot.js";
+import { exec } from "./model.ts";
 
 // Every registry on a machine, each followed by a record separator (mods/jump, mods/chat read them the same way).
 const READ_ARTS = SH + 'cd "$SHEP_ARTIFACTS" 2>/dev/null || exit 0; for f in *.json .*.json; do [ -f "$f" ] && cat "$f" && printf "\\n\\036\\n"; done; true';
@@ -36,18 +39,22 @@ async function run(args: string[]) {
 
 export class Artifacts {
   list: Art[] = [];
-  private here: Art[] = [];
-  private there = new Map<string, Art[]>();
+  private sources: ReadSources<Art[]> | null = null;
+  readStatus() { return this.sources?.status() ?? []; }
   private listeners = new Set<() => void>();
   private timer: ReturnType<typeof setTimeout> | null = null;
 
   /** herdr-core, and the connected other machines (service/model.ts), set by main: other machines' artifacts */
   hub: Hub | null = null;
-  machines: () => string[] = () => [];
+  machines: () => {name:string; state:string; coreId?:string}[] = () => [];
 
   on(fn: () => void) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
 
   start() {
+    if (!this.hub) throw new Error("Artifact reader requires the core.");
+    this.sources = new ReadSources(this.hub, () => this.publish());
+    this.hub.on(e => { if (e.type === "reset") this.sources?.sync(this.machines()); });
+    this.sources.sync(this.machines());
     if (existsSync(STORE)) watch(STORE, () => { this.timer ??= setTimeout(() => { this.timer = null; void this.read(); }, 300); });
     setInterval(() => void this.read(), 15_000);
     setInterval(() => void this.readThere(), 15_000);
@@ -57,19 +64,31 @@ export class Artifacts {
   }
 
   private publish() {
-    const next = [...this.here, ...[...this.there.values()].flat()];
-    if (JSON.stringify(next) === JSON.stringify(this.list)) return;
-    this.list = next;
+    const next = this.sources?.machines().flatMap(m => this.sources?.good(m) ?? []) ?? [];
+    if (JSON.stringify(next) !== JSON.stringify(this.list)) this.list = next;
+    // Read status changes matter even when the good index is equal.
     for (const fn of this.listeners) fn();
   }
 
-  private async read() {
-    const r = await run(["list", "--all", "--json"]).catch(() => null);
-    if (!r || r.code !== 0) return;
-    try {
-      this.here = (JSON.parse(r.out).artifacts ?? []) as Art[];
-      this.publish();
-    } catch {}
+  private async readSource(machine: string | null, manual = false) {
+    if (!this.hub || !this.sources) return;
+    const hub = this.hub;
+    await this.sources.request(machine, async () => {
+      const r = await exec(hub, ["sh", "-c", READ_DETAIL, "index", DETAIL_SCRIPT, "all", "", ""], machine);
+      const parsed: any = detailEnvelope(r);
+      const store = parsed.source ? JSON.stringify(parsed.source) : null;
+      if (!parsed.ok) return {ok:false,error:parsed.error,store};
+      const index: any = artifactSnapshot(parsed.envelope, "all", null);
+      if (!index.ok) return {...index,store};
+      const folders = new Map(parsed.envelope.files.map(([,f]:any[]) => [f.folder,f.name]));
+      const data: Art[] = index.items.map((a:any) => ({...a, ...(machine ? {machine} : {}), folderName:folders.get(a.folder)}));
+      return {ok:true,store,data,contentKey:JSON.stringify(data)};
+    }, manual);
+  }
+  private async read() { this.sources?.sync(this.machines()); await this.readSource(null); }
+  async refreshSources(machines: (string | null)[]) {
+    this.sources?.sync(this.machines());
+    await Promise.all((this.sources?.machines() ?? []).filter(m => machines.includes(m)).map(m => this.readSource(m,true)));
   }
 
   /** A command on another machine through herdr-core; its output as bytes. */
@@ -82,23 +101,8 @@ export class Artifacts {
   /** Every connected other machine's artifacts, each marked with its machine and its folder's name there; one out of
    *  reach keeps what it last listed until it is gone from the machines. */
   private async readThere() {
-    const now = this.machines();
-    for (const m of [...this.there.keys()]) if (!now.includes(m)) this.there.delete(m);
-    await Promise.all(now.map(async (m) => {
-      try {
-        const r = await this.exec(m, ["sh", "-c", READ_ARTS]);
-        if (r.code !== 0) return;
-        const found: Art[] = [];
-        for (const part of r.out.toString("utf8").split("\x1e")) {
-          try {
-            const reg = JSON.parse(part);
-            for (const a of reg.artifacts ?? []) if (a?.id) found.push({ ...a, folder: a.folder ?? reg.folder, folderName: reg.name, machine: m });
-          } catch {}
-        }
-        this.there.set(m, found.sort((a, b) => (b.at ?? 0) - (a.at ?? 0)));
-      } catch {}
-    }));
-    this.publish();
+    this.sources?.sync(this.machines());
+    await Promise.all((this.sources?.machines() ?? []).filter(m => m !== null).map(m => this.readSource(m)));
   }
 
   /** A file of an artifact's version, inside its own folder only (on its machine, when another). */

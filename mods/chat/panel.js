@@ -22,17 +22,20 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { shared, setShared, run, theme, exec, appHome, home, readTextFile, writeTextFile, notify, layout, openOverlay } from "herdr";
+import { shared, setShared, run, theme, exec, appHome, home, readTextFile, writeTextFile, notify, layout, openOverlay, machines, hc, terminals as currentTerminals } from "herdr";
 import { terminals, agents } from "./live.js";
 import { taskDot, ownProgress, estimated } from "./dot.js";
-import { busyAgain, onIt, readyWait } from "./core/tasks.js";
+import { busyAgain, onIt, readyWait, place, usageOf, usageLabel } from "./core/tasks.js";
 import { button, segmented, TEXT, RADIUS, toast, plainError } from "./ui.js";
 import { on as addonOn } from "./addons.js";
-import { artifactCli } from "./artview.js";
-import { GREP, publishedIds, taskArtifacts } from "./core/task-artifacts.js";
-import { SH } from "./core/paths.js";
-import { dirs } from "./dirs.js";
-import { openWorkerView } from './task-view.js';
+import { openWorkerView, showTaskMode, reconcileTaskPanel } from './task-view.js';
+import { activeTaskThread, threadIdentity, updateTaskThread } from './task-thread-state.js';
+import { liveTaskTerminal } from './core/task-owner.js';
+import { taskHelpers } from './core/task-helpers.js';
+import { RefreshLane } from "./core/pane-refresh.js";
+import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
+import { detailLink, observeDetail, sameValue } from "./detail-read.js";
+import { selectionKey, readTaskRecord, artsContext, readTaskArts } from "./task-detail-read.js";
 
 // The task header's shared left edge, and task ids in the Tasks list's monospace (mods/tasks).
 const EDGE = 12, ID_FONT = "JetBrains Mono";
@@ -54,10 +57,10 @@ function find(node, id) {
 }
 
 // The chat shown inside, for its cleanup: a nested view gets no close() of its own.
-export const inner = { chat: null };
+export const inner = { chat: null, task: null };
 
 // Which task a "tasks.thread" names: its agent's terminal, else its key (one never started).
-const wantId = (w) => (w ? w.terminal ?? (w.key ? `${w.key.machine ?? ""}:${w.key.slug}#${w.key.id}` : null) : null);
+const wantId = threadIdentity;
 
 // Whether the shown layout has the drill-in view (else callers go to the agent instead).
 export function hasTaskThread(node) {
@@ -67,20 +70,29 @@ export function hasTaskThread(node) {
 }
 
 export function openTaskThread(terminal, task, title, mode = null) {
-  openWorkerView({ terminal, task: task ?? null, title: title ?? null }, { mode });
+  return openWorkerView({ terminal, task: task ?? null, title: title ?? null, exactWorker: true }, { mode });
 }
 
-export const backToTasks = () => run("layout.select", { stack: STACK, child: LIST });
+export const backToTasks = () => {
+  const want = activeTaskThread();
+  if (want) updateTaskThread(want, { open: false });
+  setShared('tasks.thread.termreq', null);
+  run("layout.select", { stack: STACK, child: LIST });
+};
 
 // Chat / Terminal: which the view shows now (the body stack's child).
 export const terminalShown = () => find(layout(), BODY)?.active === TERM;
 export const showWorkerChat = () => {
-  setShared('tasks.thread.termreq', null);
-  run("layout.select", { stack: BODY, child: CHAT });
+  const want = activeTaskThread();
+  if (want) showTaskMode(want, "chat");
+  else run("layout.select", { stack: BODY, child: CHAT });
 };
 // Asks the header for the worker's terminal (the chat's own "Open terminal", a slash menu): it
 // has the timers the swap waits on. Shared "tasks.thread.termreq" = { terminal, at }.
-export const requestWorkerTerminal = (terminal) => setShared("tasks.thread.termreq", { terminal, at: Date.now() });
+export const requestWorkerTerminal = (terminal) => {
+  const want = activeTaskThread();
+  if (want?.terminal === terminal && !want.historical) showTaskMode(want, "terminal");
+};
 
 // The terminal block shows the worker: an edit of that one block in the layout's file (a mod
 // can't draw a terminal, and a layout block can show any core terminal without giving it a pane;
@@ -116,89 +128,232 @@ export class PanelHost {
     this.rec = null;       // the shown worker's task record (its list file's entry), or null
     this.accepting = false;
     this.ticks = 0;
+    this.recordLane = null;
+    this.artsLane = null;
+    this.selection = null;
+    this.closed = false;
+    this.reader = `${Date.now()}:${Math.random()}`;
   }
 
-  // The worker's task: { machine, slug, id } from its herdr.task label ("<slug>#<id>"), or null.
-  taskOf(addr) {
-    const key = terminals().find((k) => k.address === addr)?.labels?.["herdr.task"];
-    const [slug, id] = String(key ?? "").split("#");
-    return key && slug && id ? { machine: addr.includes("/") ? addr.split("/")[0] : null, slug, id: Number(id) } : null;
+  // Only the header owns the task's read lanes. Selection includes the
+  // open generation, not just a terminal address or a reused task number.
+  selectTask(want) {
+    const selection = selectionKey(want);
+    if (selection === this.selection) return false;
+    this.recordLane?.dispose();
+    this.artsLane?.dispose();
+    this.cur = want;
+    this.selection = selection;
+    this.recordLane = want?.key ? new RefreshLane(selection) : null;
+    this.artsLane = null;
+    this.artsInput = null;
+    this.artsAt = null;
+    this.artsManual = false;
+    this.expectedCreated = null;
+    this.replacedTask = false;
+    this.rec = null;
+    inner.task = null;
+    return true;
   }
 
-  // Reads its task's record again (cheap: one small file; another machine's less often).
-  async loadTask(addr, cx) {
-    const cur = this.cur;
-    // A terminal gone from the core has no labels left: the task's key, as the list sent it.
-    const k = (addr && this.taskOf(addr)) || cur?.key || null;
-    let rec = null;
-    if (k) {
-      const text = k.machine
-        ? (await exec("sh", ["-c", SH + 'cat "$SHEP_TASKS/$1.json"', "sh", k.slug], { on: k.machine }).catch(() => null))?.stdout
-        : await readTextFile(`${dirs().tasks}/${k.slug}.json`).catch(() => null);
-      try {
-        const d = JSON.parse(text || "null");
-        const t = d?.tasks?.find((x) => x.id === k.id);
-        rec = t ? { ...t, folder: d.folder, machine: k.machine, ref: d.prefix ? `${d.prefix}-${t.id}` : String(t.id) } : null;
-      } catch {}
+  taskCurrent(lane, selection) {
+    return !this.closed && this.recordLane === lane && this.selection === selection &&
+      selectionKey(activeTaskThread()) === selection;
+  }
+
+  publishTask(lane, selection, cx, { content, status, authority }) {
+    if (!this.taskCurrent(lane, selection)) return;
+    const data = lane.good?.data;
+    if (content || authority) {
+      this.rec = data?.record ?? null;
+      inner.task = this.rec ? { record: this.rec, terminal: this.cur.terminal ?? null, key: this.cur.key, reader: this.reader } : null;
     }
-    if (this.cur !== cur) return;
-    // Where the task's side views look (taskwhere.js): its worktree, else its list's folder.
-    if (this.head) {
-      const w = rec ? { terminal: addr, ref: rec.ref, folder: rec.worktree || rec.folder || null, machine: rec.machine ?? null,
-        branch: rec.branch ?? null, base: rec.base ?? null, start: rec.start ?? null, pr: rec.pr ?? null } : null;
-      if (JSON.stringify(w) !== JSON.stringify(shared("tasks.thread.where") ?? null)) setShared("tasks.thread.where", w);
+    const r = this.rec;
+    const w = r ? { identity: wantId(this.cur), selection, terminal: this.cur.terminal ?? null, ref: r.ref,
+      folder: r.worktree || r.folder || null, machine: r.machine ?? null, branch: r.branch ?? null,
+      base: r.base ?? null, start: r.start ?? null, pr: r.pr ?? null, recordSource: data.source,
+      created: r.created ?? null, reader: this.reader, recordStatus: lane.status, recordAuthority: [this.reader, lane.epoch, lane.authorityRevision] } : null;
+    if (!sameValue(w, shared("tasks.thread.where") ?? null)) setShared("tasks.thread.where", w);
+    const recordStatus = { selection, reader: this.reader, ...lane.status, revision: lane.authorityRevision, epoch: lane.epoch, missing: !!data && !r };
+    if (!sameValue(recordStatus, shared("tasks.thread.recordStatus") ?? null)) setShared("tasks.thread.recordStatus", recordStatus);
+    // Fence the artifact lane as soon as its owning record changes, including
+    // a failure followed by an equal recovery within one task-read burst.
+    if (this.artsLane) {
+      const context = r && artsContext(this.cur, r, data?.source);
+      if (!context || this.artsInput?.base !== context.base) {
+        this.artsLane.dispose(); this.artsLane = null; this.artsInput = null;
+        this.publishArts(null, selection, cx);
+      } else {
+        const inputsChanged = context.inputKey !== this.artsInput?.inputKey;
+        this.artsInput = context;
+        const reason = lane.error ? "The task record could not be verified." : inputsChanged ? "The task's artifact sources changed." : null;
+        if (reason && (inputsChanged || this.artsLane.error !== reason || this.artsLane.flight?.valid))
+          this.artsLane.unavailable(reason, () => this.publishArts(this.artsLane, selection, cx));
+      }
     }
-    if (JSON.stringify(rec) !== JSON.stringify(this.rec)) { this.rec = rec; cx.notify(); }
-    if (this.head && rec && find(layout(), ARTIFACTS) && addonOn("artifacts")) this.loadArts(rec, addr, cx);
+    if (content || status || authority) cx.notify();
   }
 
-  // Its artifacts (core/task-artifacts.js, as the web's Artifacts tab finds them): its folder's list (herdr-artifact,
-  // on its machine), and what its agents' chat logs say they published (grep there), for shared
-  // "tasks.thread.artifacts" = { terminal, ref, machine, list: [{ id, title, v, at, proof }] }: the header counts
-  // them, mods/task-artifacts lists them. Again every ARTS_EVERY while the task shows; at once for another task.
-  async loadArts(rec, addr, cx) {
-    const cur = this.cur;
-    const key = `${rec.machine ?? ""}|${rec.folder}|${rec.ref}`;
-    if (this.artsBusy || (this.artsKey === key && Date.now() - this.artsAt < ARTS_EVERY)) return;
-    this.artsBusy = true;
-    try {
-      const on = rec.machine ?? null;
-      const out = await artifactCli(on, ["list", "--folder", rec.folder]).catch(() => null);
-      const arts = Array.isArray(out?.artifacts) ? out.artifacts : [];
-      const logs = (Array.isArray(rec.agents) ? rec.agents : []).map((a) => a.log).filter((x) => typeof x === "string");
-      const said = logs.length ? await exec("grep", ["-ohE", GREP, ...logs], on ? { on } : {}).catch(() => null) : null;
-      const ids = taskArtifacts(arts, { ref: rec.ref, folder: rec.folder, machine: null, agents: rec.agents, proof: rec.proof?.id ?? null }, publishedIds(said?.stdout));
-      const list = ids.map((id) => arts.find((a) => a.id === id)).map((a) => ({ id: a.id, title: a.title, v: a.version, at: a.at, proof: a.id === rec.proof?.id }));
-      const v = { terminal: addr ?? null, ref: rec.ref, machine: on, key: cur?.key ?? null, folder: rec.folder, space: rec.space ?? null, list };
-      if (this.cur === cur && this.rec?.ref === rec.ref && this.rec?.folder === rec.folder && (this.rec?.machine ?? null) === on && JSON.stringify(v) !== JSON.stringify(shared("tasks.thread.artifacts") ?? null)) setShared("tasks.thread.artifacts", v);
-      this.artsKey = key;
+  // One scoped list file, plus the optional aggregate usage cache, on the
+  // task's machine. Neither Refresh nor polling calls herdr-task.
+  async loadTask(addr, cx, manual = false, artsManual = false) {
+    if (!this.head || this.closed) return;
+    const changedScope = this.selectTask(activeTaskThread());
+    const lane = this.recordLane, selection = this.selection, cur = this.cur;
+    if (changedScope) cx.notify();
+    if (!lane) return;
+    this.artsManual ||= artsManual;
+    const changed = delta => this.publishTask(lane, selection, cx, delta);
+    await lane.request(async ticket => {
+      const current = () => this.taskCurrent(lane, selection) && lane.current(ticket);
+      const read = await readTaskRecord(cur, current,
+        (link, source) => { if (!this.replacedTask) observeDetail(lane, ticket, selection, changed, link, source); });
+      if (!current() || !read.ok) return read;
+      const r = read.record;
+      if (this.replacedTask || r && this.expectedCreated != null && r.created !== this.expectedCreated) {
+        // The key was reused. Never replace this selected task by another
+        // one; a new deliberate opening establishes a new selection.
+        if (!this.replacedTask) lane.rebase(ticket, JSON.stringify([selection, read.source, "replaced"]), changed);
+        this.replacedTask = true;
+        return { ok: false, error: "This task number now names a different task." };
+      }
+      if (r) this.expectedCreated ??= r.created ?? null;
+      return { ok: true, data: read, contentKey: JSON.stringify([r, read.source]), authorityKey: read.stamp ?? null };
+    }, changed, { manual });
+    if (!this.taskCurrent(lane, selection) || lane.flight) return;
+    // Even an equal task read drives the existing artifact cadence. Only
+    // the leader of the read burst does so, never a joining request.
+    const force = this.artsManual;
+    this.artsManual = false;
+    if (!find(layout(), ARTIFACTS) || !addonOn("artifacts")) return;
+    if (!this.rec || lane.error) {
+      if (lane.good && !this.rec || !lane.good) {
+        this.artsLane?.dispose(); this.artsLane = null; this.artsInput = null;
+        this.publishArts(null, selection, cx);
+      }
+      return;
+    }
+    await this.loadArts(this.rec, cur.terminal, cx, force);
+  }
+
+  publishArts(lane, selection, cx) {
+    if (!this.taskCurrent(this.recordLane, selection) || lane !== this.artsLane) return;
+    const good = lane?.good?.data;
+    const v = lane ? { identity: wantId(this.cur), selection, reader: this.reader, terminal: this.cur.terminal ?? null,
+      ref: this.rec?.ref ?? null, machine: this.rec?.machine ?? null, key: this.cur.key, folder: this.rec?.folder ?? null,
+      space: this.cur.space, list: good?.list ?? null, inputKey: good?.inputKey ?? null,
+      source: good?.source ?? null, taskSource: good?.taskSource ?? null,
+      epoch: lane.epoch, revision: lane.authorityRevision, generation: lane.generation,
+      status: lane.status } : null;
+    if (!sameValue(v, shared("tasks.thread.artifacts") ?? null)) {
+      setShared("tasks.thread.artifacts", v);
+      cx.notify();
+    }
+  }
+
+  // At least fifteen seconds between automatic task-artifact reads, and an
+  // explicit read-only Refresh can join the flight. Input changes fence an
+  // old log/proof result without silently taking it for the new membership.
+  async loadArts(rec, addr, cx, manual = false) {
+    const selection = this.selection, recordLane = this.recordLane;
+    if (!this.head || !recordLane?.good || !this.taskCurrent(recordLane, selection) || recordLane.error || !rec) return;
+    const context = artsContext(this.cur, rec, recordLane.good.data.source);
+    if (!context) return;
+    if (this.artsInput?.base !== context.base) {
+      this.artsLane?.dispose();
+      this.artsLane = new RefreshLane(context.base);
+      // A shared presentation lease, not a content key or a decision token.
+      this.artsLane.generation = `${Date.now()}:${Math.random()}`;
+      this.artsAt = null;
+    }
+    const lane = this.artsLane, previous = this.artsInput;
+    this.artsInput = context;
+    const current = () => this.taskCurrent(recordLane, selection) && this.artsLane === lane &&
+      !recordLane.error && this.artsInput?.base === context.base;
+    const changed = () => { if (current()) this.publishArts(lane, selection, cx); };
+    if (previous?.base !== context.base) changed();
+    if (previous?.base === context.base && previous?.inputKey !== context.inputKey) {
+      // Don't commit a list for inputs changed while it was being read.
+      // Keep the same task's last good rows and retry at the bounded cadence.
+      lane.unavailable("The task's artifact sources changed.", changed);
+    }
+    if (!manual && this.artsAt != null && Date.now() - this.artsAt < ARTS_EVERY) return;
+    await lane.request(async ticket => {
+      const input = this.artsInput;
+      const reading = () => current() && lane.current(ticket) && this.artsInput?.inputKey === input?.inputKey &&
+        artsContext(this.cur, recordLane.good?.data.record, recordLane.good?.data.source)?.inputKey === input?.inputKey;
+      if (!reading()) return { ok: false, error: "The artifact read was replaced." };
       this.artsAt = Date.now();
-    } finally {
-      this.artsBusy = false;
-    }
-    cx.notify();
+      const r = await readTaskArts(input, reading,
+        (link, source) => observeDetail(lane, ticket, input.base, changed, link, source));
+      if (this.artsLane === lane) this.artsAt = Date.now();
+      if (!reading() || !r.ok) return r;
+      const data = { list: r.list, inputKey: input.inputKey, source: r.source, taskSource: input.source };
+      return { ok: true, data, contentKey: JSON.stringify(data) };
+    }, changed, { manual });
+  }
+
+  refreshTask(lane, selection, cx, arts = false) {
+    if (this.taskCurrent(lane, selection)) cx.spawn(async (cx) => this.loadTask(this.cur?.terminal, cx, true, arts));
   }
 
   // Ready and nothing in the way (as the list's Ready group): not asking, no problem, not already merging, not
   // back at work.
   acceptable(st, addr) {
     const r = this.rec;
-    return Boolean(r && r.state === "ready" && !r.attention && st !== "blocked" && !readyWait(r, [addr]))
+    return Boolean(this.recordLane?.authority() && this.recordLane.good?.data.stamp && r && r.state === "ready" && !r.attention && st !== "blocked" && !readyWait(r, this.cur?.historical ? [] : [addr]))
       && !this.again(st, addr);
   }
 
   // Its worker took up work again since it said ready (core/tasks.js busyAgain()): Working, no Accept.
   again(st, addr) {
-    const r = this.rec, k = addr ? terminals().find((x) => x.address === addr) : null;
+    const r = this.rec, k = addr && !this.cur?.historical ? terminals().find((x) => x.address === addr) : null;
     return Boolean(r && k) && busyAgain(r, [{ address: addr, status: st, turn: k.turn, role: k.labels?.["herdr.role"] ?? "worker" }]);
   }
 
   // Accept shows what you approve first: the Accept card (mods/accept-card) runs herdr-task
   // accept from its own Accept; the header reads the task again on its timer.
-  accept(_cx) {
-    const r = this.rec;
-    openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
-      props: { ref: r.ref, folder: r.folder, machine: r.machine ?? null, title: r.title } });
+  accept(cx, lane, selection, token, evidence) {
+    const current = () => this.taskCurrent(lane, selection) && lane?.permits(token) && !!evidence?.stamp;
+    const refuse = () => notify({ title: "Review unavailable", body: "The task changed or could not be verified. Refresh it and try again.", level: "error" });
+    if (!current()) { if (!this.closed) refuse(); return; }
+    const request = this.reviewRequest = (this.reviewRequest ?? 0) + 1;
+    const valid = () => current() && this.reviewRequest === request;
+    const want = this.cur, addr = want.terminal;
+    cx.spawn(async (cx) => {
+      try {
+        const fresh = await readTaskRecord(want, valid);
+        if (!valid() || !fresh.ok || !fresh.record || fresh.stamp !== evidence.stamp ||
+            !sameValue(fresh.source, evidence.source)) return refuse();
+        const r = fresh.record, k = want.key;
+        // Recheck the selected worker directly, not the per-render cache.
+        // Keep the header's existing Ready/blocked/working-again policy.
+        const live = [];
+        if (!want.historical && addr) {
+          const candidate = currentTerminals().find(t => t.address === addr);
+          if (!liveTaskTerminal(candidate, k, r)) return refuse();
+          const response = await hc(["get", addr, "--json"]);
+          if (!valid() || response.code !== 0) return refuse();
+          const actual = JSON.parse(response.stdout);
+          if (actual?.address !== addr || !liveTaskTerminal(actual, k, r)) return refuse();
+          live.push({ address: addr, status: actual.status?.state ?? actual.status,
+            turn: actual.turn, role: actual.labels?.["herdr.role"] ?? "worker" });
+        }
+        const link = await detailLink(k.machine);
+        if (!valid() || !sameValue(link, fresh.source[0]) || r.state !== "ready" || r.attention ||
+            live.some(t => t.status === "blocked") || readyWait(r, want.historical ? [] : [addr]) || busyAgain(r, live))
+          return refuse();
+        // The record or PR pointer could change while a core status query
+        // was outstanding. Recheck its exact evidence before opening.
+        const final = await readTaskRecord(want, valid);
+        if (!valid() || !final.ok || final.stamp !== evidence.stamp || !sameValue(final.source, evidence.source)) return refuse();
+        // The existing card independently acquires its owner-side evidence
+        // and conditional Accept token. Opening it is not accepting or merging.
+        openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
+          props: { ref: r.ref, folder: r.folder, machine: r.machine ?? null, title: r.title, featureOwner:r.featureOwner,
+            key:`${r.slug}#${r.id}`, feature:r.feature,space:r.space } });
+      } catch { if (valid()) refuse(); }
+    });
   }
 
   // Another worker asked for: the old chat is closed and released, a new one made for it.
@@ -210,17 +365,24 @@ export class PanelHost {
       try { await oldChat?.close(cx); } catch {}
       old.release();
     }
+    if (wantId(activeTaskThread()) !== wantId(want)) { this.cur = null; this.swapping = false; cx.notify(); return; }
     this.cur = want;
     this.rec = null;
-    this.loadTask(want?.terminal, cx);
     if (want?.terminal) this.entity = cx.new(this.Chat, { inner: true, thread: true, terminal: want.terminal, task: want.task, title: want.title,
-      log: want.log ?? null, key: want.key ?? null });
+      log: want.log ?? null, key: want.key ?? null, historical: want.historical, feature: want.feature, taskView: want, presentationMount: this.presentationMount });
     this.swapping = false;
     cx.notify();
   }
 
   async close(cx) {
-    if (!this.head) await inner.chat?.close(cx);
+    this.closed = true;
+    if (this.head) {
+      this.recordLane?.dispose(); this.artsLane?.dispose();
+      if (inner.task?.reader === this.reader) inner.task = null;
+      if (shared("tasks.thread.artifacts")?.reader === this.reader) setShared("tasks.thread.artifacts", null);
+      if (shared("tasks.thread.where")?.reader === this.reader) setShared("tasks.thread.where", null);
+      if (shared("tasks.thread.recordStatus")?.reader === this.reader) setShared("tasks.thread.recordStatus", null);
+    } else await inner.chat?.close(cx);
   }
 
   // The task's status dot, by the Tasks list's rules (mods/tasks place()): its record, then its
@@ -228,7 +390,7 @@ export class PanelHost {
   dot(st, addr) {
     const r = this.rec;
     if (!r) return div();
-    const live = terminals().find((x) => x.address === addr)?.state === "live";
+    const live = !this.cur?.historical && liveTaskTerminal(terminals().find((x) => x.address === addr), this.cur?.key ?? {}, r);
     const last = r.agents?.[r.agents.length - 1];
     const starting = !last?.ended && Date.now() - Math.max(0, ...[r.started, last?.at].filter((x) => typeof x === "number")) < 90000;
     // A problem (failing checks) its worker is on (core/tasks.js onIt()): Working; nobody on it: Needs you.
@@ -239,7 +401,7 @@ export class PanelHost {
       : fixing ? "working"
       : r.state === "ready" && !this.again(st, addr) ? (readyWait(r, live ? [addr] : []) ? "working" : "ready")
       : st === "working" || r.retry || starting ? "working" : "needs";
-    return taskDot(s, { pct: ownProgress([addr])?.pct ?? r.progress?.done, halo: true });
+    return taskDot(s, { pct: (!this.cur?.historical ? ownProgress([addr])?.pct : null) ?? r.progress?.done, halo: true });
   }
 
   status(addr) {
@@ -252,13 +414,18 @@ export class PanelHost {
   // Chat → Terminal: the body stack shows the worker's terminal block, pointed at it first, and
   // the keyboard goes to it (typing reaches the worker, as in the main chat's Terminal).
   toTerminal(addr, cx) {
-    if (this.busy) return;
+    const want = activeTaskThread();
+    const selection = selectionKey(want);
+    if (this.busy || !want || want.historical || want.terminal !== addr) return;
+    updateTaskThread(want, { mode: "terminal" });
     this.busy = true;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
         if (find(layout(), TERM)?.content?.terminal !== addr) await pointTerm(addr, cx);
-        if (shared('tasks.thread')?.terminal === addr) {
+        if (selectionKey(activeTaskThread()) === selection && activeTaskThread()?.mode === "terminal") {
+          setShared("tasks.thread.termreq", null);
+          updateTaskThread(want, { mode: 'terminal' });
           run("layout.select", { stack: BODY, child: TERM });
           run("pane.focus", { terminal: addr });
         }
@@ -283,7 +450,7 @@ export class PanelHost {
 
   // The body: the worker's chat (its terminal is the layout's own block beside it).
   renderBody(cx) {
-    const want = shared("tasks.thread") ?? null;
+    const want = activeTaskThread();
     if (wantId(want) !== wantId(this.cur) && !this.swapping) {
       this.swapping = true;
       cx.timer.after(0, (cx) => cx.spawn(async (cx) => this.swap(want, cx)));
@@ -297,7 +464,7 @@ export class PanelHost {
       cx.timer.after(0, (cx) => cx.notify(e));
     }
     const t = theme();
-    return this.entity
+    return this.entity && wantId(want) === wantId(this.cur)
       ? v_flex().id("task-thread").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13).child(this.entity)
       : v_flex().id("task-thread").size_full().items_center().justify_center().px(18).bg(t.background).text_size(TEXT.label).text_color(t.dim)
         .child(want?.note ?? (want ? "Opening…" : "Pick a task to see its chat."));
@@ -330,48 +497,64 @@ export class PanelHost {
   }
 
   renderHead(cx) {
-    const want = shared("tasks.thread") ?? null;
-    if (wantId(want) !== wantId(this.cur)) {
-      this.cur = want;
-      this.rec = null;
-      cx.timer.after(0, (cx) => cx.spawn(async (cx) => this.loadTask(want?.terminal, cx)));
+    const want = activeTaskThread();
+    if (shared("tasks.thread.displayed") !== wantId(want) || (!shared("tasks.thread.bySpace") && shared("tasks.thread")?.key)) cx.timer.after(0, () => reconcileTaskPanel());
+    if (this.selectTask(want) && this.recordLane) {
+      const lane = this.recordLane, selection = this.selection;
+      cx.timer.after(0, (cx) => {
+        if (this.taskCurrent(lane, selection)) cx.spawn(async (cx) => this.loadTask(want?.terminal, cx));
+      });
+    }
+    // The artifact child requests a read through its one header owner. No
+    // child timer or new fallback; consume a scoped request once on invalidation.
+    const requested = shared("tasks.thread.artifacts.refresh");
+    if (requested?.selection === this.selection && requested.nonce !== this.artsRequest && this.recordLane) {
+      this.artsRequest = requested.nonce;
+      const lane = this.recordLane, selection = this.selection;
+      cx.timer.after(0, cx => this.refreshTask(lane, selection, cx, true));
     }
     // The task's record, again every 3 s while a worker shows (12 s on another machine).
     if (!this.polling) {
       this.polling = true;
       cx.timer.every(3000, (cx) => {
-        const addr = this.cur?.terminal, key = this.cur?.key;
+        const active = activeTaskThread();
+        const addr = active?.terminal, key = active?.key;
         const remote = addr ? addr.includes("/") : Boolean(key?.machine);
-        if ((addr || key) && (!remote || ++this.ticks % 4 === 0)) cx.spawn(async (cx) => this.loadTask(addr, cx));
+        const replaced = selectionKey(active) !== this.selection;
+        if (replaced || (addr || key) && (!remote || ++this.ticks % 4 === 0)) cx.spawn(async (cx) => this.loadTask(addr, cx));
         // Its minutes left count down: a redraw every 30 s while it reports some.
-        if (this.rec?.progress && (this.redraws = (this.redraws ?? 0) + 1) % 10 === 0) cx.notify();
+        if ((this.rec?.progress || this.rec?.usage) && (this.redraws = (this.redraws ?? 0) + 1) % 10 === 0) cx.notify();
       });
     }
     const t = theme();
     const addr = want?.terminal ?? null;
-    const k = addr ? terminals().find((x) => x.address === addr) : null;
-    const st = addr ? this.status(addr) : null;
-    const live = k?.state === "live";
+    const k = addr && !want?.historical ? terminals().find((x) => x.address === addr) : null;
+    const st = addr && !want?.historical ? this.status(addr) : null;
+    const live = !want?.historical && Boolean(want?.key && liveTaskTerminal(k, want.key, want));
     const term = terminalShown();
     // The worker ended (or none shows) while its terminal was up: back to its chat, which stays to read.
-    if (term && !live && !this.busy) cx.timer.after(0, () => showWorkerChat());
+    if (term && (!live || find(layout(), TERM)?.content?.terminal !== addr) && !this.busy && !shared("tasks.thread.termreq")) cx.timer.after(0, () => { if (wantId(activeTaskThread()) === wantId(want)) showWorkerChat(); });
     // The chat's own way to the terminal (requestWorkerTerminal()).
     const rq = shared("tasks.thread.termreq");
-    if (!this.busy && rq && rq.at !== this.termReqAt && rq.terminal === addr && live && Date.now() - rq.at < 5000) {
+    if (rq?.identity === wantId(want) && !live) cx.timer.after(0, () => { if (wantId(activeTaskThread()) === wantId(want) && shared("tasks.thread.termreq")?.at === rq.at) showWorkerChat(); });
+    if (!this.busy && rq && rq.at !== this.termReqAt && rq.identity === wantId(want) && rq.terminal === addr && live) {
       this.termReqAt = rq.at;
       cx.timer.after(0, (cx) => this.toTerminal(addr, cx));
     }
     // The second row, one switcher: Chat, Terminal (dim when the worker has ended), then the task's own views.
     const shownNow = this.busy ? TERM : find(layout(), BODY)?.active ?? CHAT;
-    const pick = (child) => () => run("layout.select", { stack: BODY, child });
-    const hasPr = Boolean(this.rec?.pr) || (addr && shared("tasks.thread.pr")?.terminal === addr);
-    // Pull request only once the task has one; shown while it lost it, back to its chat.
-    if (shownNow === PR && !hasPr && this.rec) cx.timer.after(0, () => showWorkerChat());
+    const selection = this.selection, sameSelection = () => selectionKey(activeTaskThread()) === selection;
+    const pick = child => () => { if (sameSelection()) showTaskMode(want, child.slice("tasks-thread-".length)); };
+    const found = shared("tasks.thread.pr"), recordSource = this.recordLane?.good?.data.source;
+    const hasPr = Boolean(this.rec?.pr) || (found?.selection === selection && sameValue(found?.recordSource, recordSource) && found?.branch === this.rec?.branch && Boolean(found.number));
+    // A transient failure doesn't switch the selected PR tab away.
+    if (shownNow === PR && !hasPr && this.recordLane?.phase === "ready" && this.rec)
+      cx.timer.after(0, () => { if (sameSelection()) showWorkerChat(); });
     const segs = [
-      { key: "chat", label: "Chat", on: shownNow === CHAT, fn: () => showWorkerChat() },
-      { key: "term", label: "Terminal", on: shownNow === TERM, dead: !live, fn: (cx) => this.toTerminal(addr, cx) },
+      { key: "chat", label: "Chat", on: shownNow === CHAT, fn: () => { if (sameSelection()) showWorkerChat(); } },
+      { key: "term", label: "Terminal", on: shownNow === TERM, dead: !live, fn: (cx) => { if (sameSelection()) this.toTerminal(addr, cx); } },
       // No Files or Changes (SHEP-143): the space's side panels show those; a task's changes are its pull request's.
-      ...(hasPr ? [{ key: "pr", label: "Pull request", on: shownNow === PR, fn: pick(PR) }] : []),
+      ...(hasPr || shownNow === PR ? [{ key: "pr", label: "Pull request", on: shownNow === PR, fn: pick(PR) }] : []),
       // What its agent made (mods/task-artifacts): always there, counted once it has some.
       ...(find(layout(), ARTIFACTS) && addonOn("artifacts") ? [{ key: "artifacts", label: this.artsLabel(want), on: shownNow === ARTIFACTS, fn: pick(ARTIFACTS) }] : []),
       // The task's own browser, watched live (mods/task-browser), when the layout has it.
@@ -391,7 +574,7 @@ export class PanelHost {
   // "Artifacts", with how many once the shown task has some ("Artifacts 3").
   artsLabel(want) {
     const a = shared("tasks.thread.artifacts");
-    const n = a && a.terminal === (want?.terminal ?? null) && JSON.stringify(a.key ?? null) === JSON.stringify(want?.key ?? null) && (want?.terminal || a.ref === want?.task) ? a.list.length : 0;
+    const n = a && want && a.selection === selectionKey(want) ? a.list?.length ?? 0 : 0;
     return n ? `Artifacts ${n}` : "Artifacts";
   }
 
@@ -399,19 +582,43 @@ export class PanelHost {
   // reaching past it), and on the right the task's base and Accept
   // (no Pin: the task's row menu pins it, SHEP-62).
   barRow(t, st, addr) {
+    const usage = this.taskUsage();
+    const lane = this.recordLane, selection = this.selection, token = lane?.authority(), evidence = lane?.good?.data;
     return h_flex().id("thread-bar").h(24).flex_none().pl(EDGE - 6).pr(EDGE).gap(4).items_center()
       .child(h_flex().id("thread-back").h(24).pl(2).pr(8).gap(2).flex_none().items_center().rounded(RADIUS.control).cursor_pointer()
         .text_size(TEXT.label).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => { cx.stop_propagation(); backToTasks(); })
+        .on_click((_e, cx) => { cx.stop_propagation(); if (selectionKey(activeTaskThread()) === selection) backToTasks(); })
         .child(svg("mods/workspace-chrome/chevron-left.svg").size(14).flex_none())
         .child("Tasks"))
       .child(div().flex_1())
+      .when(Boolean(usage), (el) => el.child(div().id("thread-usage").flex_shrink_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.dim).child(usage)))
       // A task's own base (herdr-task add --base), where it merges into; the folder's default isn't shown.
-      .when(Boolean(this.rec?.base_set && this.rec?.base), (el) => el.child(div().id("thread-base").flex_none().max_w(160).truncate().pr(4)
+      .when(Boolean(this.rec?.base_set && this.rec?.base), (el) => el.child(div().id("thread-base").flex_shrink(1000).min_w(0).max_w(160).truncate().pr(4)
         .text_size(TEXT.label).text_color(t.muted).child(`→ ${this.rec.base}`)))
+      .when(Boolean(lane), el => el.child(refreshButton("thread-refresh", "Refresh task record", t,
+        (_e, cx) => this.refreshTask(lane, selection, cx), (e, cx) => {
+          if (["enter", "space"].includes(e.keystroke)) { cx.stop_propagation(); this.refreshTask(lane, selection, cx); }
+        })))
       // Review: the header's one primary button, opens the Accept card (its Accept merges first when there's something to merge).
       .when(this.acceptable(st, addr), (el) => el.child(button("thread-accept", this.accepting ? "Accepting…" : "Review",
-        { kind: "primary", disabled: this.accepting, onClick: (_e, cx) => this.accept(cx) })));
+        { kind: "primary", disabled: this.accepting, onClick: (_e, cx) => this.accept(cx, lane, selection, token, evidence) })));
+  }
+
+  taskUsage() {
+    const r = this.rec;
+    // Use the list's status rules, not the selected worker alone (another worker/helper may be busy).
+    const ts = r ? terminals().filter(k => liveTaskTerminal(k, { machine: r.machine, slug: r.slug, id: r.id }, r)) : [];
+    const shown = new Map(agents().map((a) => [a.address, a]));
+    const liveInfo = (k) => ({ address: k.address, status: shown.get(k.address)?.status ?? (typeof k.status === "string" ? k.status : null),
+      role: k.labels?.["herdr.role"] ?? "worker", turn: k.turn, since: k.status_ms, created: k.created_ms });
+    const isHelper = (k) => ["reviewer", "helper"].includes(k.labels?.["herdr.role"]) && !!k.parent;
+    const live = ts.filter((k) => !isHelper(k)).map(liveInfo);
+    const machine = r?.machine ?? null;
+    const layout = machines().find(x => (x.name ?? null) === machine)?.layout;
+    const available = machine == null || (layout != null && !["loading", "unavailable"].includes(layout));
+    const helpers = r ? taskHelpers(terminals(), { machine, slug: r.slug, id: r.id }, r, live, { shown, available }) : [];
+    const section = r ? place({ machine: r.machine }, r, { live, helpers }).section : null;
+    return usageLabel(usageOf(r?.usage, section, live));
   }
 
   // The task: its status dot (as its Tasks row, Needs you with its halo) beside the title line,
@@ -420,8 +627,12 @@ export class PanelHost {
   // logo or name: the chat input's model button says which agent it is. Both lines always keep
   // their height, so nothing jumps as reports come and go.
   taskBlock(t, { want, st, addr }) {
-    const report = this.reportLine(st, t);
-    const title = want?.title ?? this.rec?.title ?? "";
+    const lane = this.recordLane;
+    const detail = lane && refreshDetail("thread-refresh-detail", [{ key: "record", ...lane.status }], t);
+    const report = detail ? detail.h(16).max_h(16).mx(0).my(0).p(0).border_color(t.background).bg(t.background)
+      : lane?.good && !this.rec ? div().text_size(TEXT.label).text_color(t.dim).child("Task record no longer exists.")
+      : this.reportLine(st, t);
+    const title = this.rec?.title ?? want?.title ?? "";
     return h_flex().id("thread-task").flex_none().px(EDGE).gap(8).items_start().text_color(t.foreground)
       .child(h_flex().w(16).h(22).flex_none().items_center().justify_center().child(this.dot(st, addr)))
       .child(v_flex().flex_1().min_w(0).gap(2)

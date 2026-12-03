@@ -58,6 +58,12 @@ export const PUSH = `${SH}f="$SHEP_SETTINGS"; mkdir -p "$(dirname "$f")" || exit
 if [ -f "$f" ] && ! grep -q '"pushed_from"' "$f"; then echo own; exit 0; fi
 if [ -f "$f" ] && [ "$(cat "$f")" = "$1" ]; then exit 0; fi
 umask 077; printf '%s\\n' "$1" > "$f.tmp" && mv "$f.tmp" "$f"`;
+// A remote role edit may wait behind other pushes. Check the core again on
+// the receiving machine before its existing protected PUSH, not only when the
+// picker opened. A failure changes no destination file.
+export const ROLE_PUSH = `actual=$(hc server status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["core"]["id"])') || exit 1
+[ "$actual" = "$2" ] || exit 1
+` + PUSH;
 /** What one other machine is sent. */
 export function pushBody(file: any, m: string) {
   const spaces = Object.fromEntries(Object.entries(file.spaces ?? {}).filter(([id]) => id.startsWith(`${m}/`)).map(([id, v]) => [id.split("/").pop(), v]));
@@ -76,15 +82,16 @@ export function readSettings(): any {
 }
 const SAFE = (k: string) => !["__proto__", "constructor", "prototype"].includes(k);
 
-export function writeSettings(next: any) {
+export type RoleTarget = {machine:string;owner:string};
+export function writeSettings(next: any, previous?: any, roleTarget?:RoleTarget) {
   next.version = 1;
   const file = writableSettings();
   writeFileSync(`${file}.web-tmp`, JSON.stringify(next, null, 2) + "\n");
   renameSync(`${file}.web-tmp`, file);
-  for (const fn of written) fn(next);
+  for (const fn of written) fn(next,previous,roleTarget);
 }
-const written = new Set<(file: any) => void>();
-export const onWritten = (fn: (file: any) => void) => written.add(fn);
+const written = new Set<(file: any, previous?:any, roleTarget?:RoleTarget) => void>();
+export const onWritten = (fn: (file: any, previous?:any, roleTarget?:RoleTarget) => void) => written.add(fn);
 
 export class Settings {
   private file: any = {};
@@ -124,7 +131,13 @@ export class Settings {
   instructions(scope:string|null,role:string):string {return spaceInstructions(this.file,scope,role);}
 
   role(scope: string | null, role: string): any {
-    const v = this.pick(scope, role, null).value;
+    let v = this.pick(scope, role, null).value;
+    if(role==='feature') {
+      const base=this.pick(scope,'coordinator',null).value;
+      const pick={...base,...v};
+      if(v&&!Object.hasOwn(v,'profile'))delete pick.profile;
+      v=pick;
+    }
     return v && typeof v === "object" && v.agent ? v : null;
   }
 
@@ -193,19 +206,21 @@ export class Settings {
   private agents(s: Scope | null): SettingSection {
     const scope = s?.id ?? null;
     const worker = this.pick(scope, "worker", null).value?.agent ?? "claude";
-    const menus = this.choices?.menus;
+    const choices=s?.machine?null:this.choices;
+    const menus = choices?.menus;
     const rows: SettingRow[] = ROLES.map((r) => {
       const p = this.pick(scope, r.id, null);
       // as the window's model button: what it runs, "Opus 5.5 · 1M · High"; an unset Reviewer says "Other CLI (Codex)"
       const button = (v: any) => {
-        if (!this.choices) return LOADING_AGENTS;
-        const { sel, unset } = roleSel(r.id, v ?? null, this.choices, worker);
-        return unset && r.id === "reviewer" && sel ? otherCliWords(otherCli(worker)) : sel ? modelLabel(menus, sel) : LOADING_AGENTS;
+        const effective=r.id==='feature'?(v??this.role(scope,'feature')):v;
+        if (!choices&&!effective) return s?.machine?'Choose on this machine':LOADING_AGENTS;
+        const { sel, unset } = roleSel(r.id, effective ?? null, choices, worker);
+        return sel?.profile?`${modelLabel(menus,sel)} · ${sel.profile}`:unset && r.id === "reviewer" && sel ? otherCliWords(otherCli(worker)) : sel ? modelLabel(menus, sel) : LOADING_AGENTS;
       };
-      const { sel, unset } = roleSel(r.id, p.value ?? null, this.choices, worker);
+      const { sel, unset } = roleSel(r.id, r.id==='feature'?this.role(scope,'feature'):p.value ?? null, choices, worker);
       // on Everywhere its row has "Edit instructions" too (the same for every space), and a set Reviewer "Use other CLI"
       return { label: r.title, key: `role.${r.id}`, value: button(p.value), hint: r.about,
-        agent: { role: r.id, pick: p.value ?? null, sel, unset, other: !s && r.id === "reviewer" && !unset },
+        agent: { role: r.id, pick: p.value ?? null, sel, unset:r.id==='feature'?!p.value:unset, other: !s && r.id === "reviewer" && !unset },
         ...(s ? {} : { file: r.file }), ...this.follows(s, p, button, r.id, null) } as SettingRow;
     });
     // Backup: the other CLI takes over a task once when its agent can't go on (on: unset or a CLI; off: "off"); a
@@ -369,7 +384,7 @@ export class Settings {
   /** A row changed on the web, at a level ("all", a space's id, "m:<machine>"): its new words, written as the value
    *  the file keeps. null: back to what it follows. scope: the space's name, machine and repo folder (herdr-task
    *  finds a space's settings by its folder). */
-  set(key: string, word: string | null, level = "all", scope?: Scope | null) {
+  set(key: string, word: string | null, level = "all", scope?: Scope | null, roleTarget?:RoleTarget) {
     // a machine's own row on the Machines page: machine.<field>@<machine>
     const atMachine = /^(machine\.[a-z_]+)@([\w.-]+)$/.exec(key);
     if (atMachine) { key = atMachine[1]; level = `m:${atMachine[2]}`; }
@@ -452,7 +467,8 @@ export class Settings {
         // its permission mode, as the window's Permissions pick (one of the CLI's modes; none: the CLI's own default)
         const PERM: Record<string, string[]> = { claude: ["manual", "auto", "acceptEdits", "plan", "bypassPermissions"], codex: ["read-only", "auto", "full"] };
         if (v.perm != null && !PERM[v.agent].includes(v.perm)) throw new Error("Not one of its permission modes.");
-        v = { agent: v.agent, model: v.model ?? null, effort: v.effort ?? null, fast: !!v.fast, perm: v.perm ?? null };
+        if(v.profile!=null&&(v.agent!=='codex'||typeof v.profile!=='string'||!/^\w[\w-]{0,127}$/.test(v.profile)))throw new Error('Invalid account profile.');
+        v = { agent: v.agent, ...(v.profile?{profile:v.profile}:{}), model: v.model ?? null, effort: v.effort ?? null, fast: !!v.fast, perm: v.perm ?? null };
       }
       put(field, null, v);
     } else if (section === "autopilot" && AP.FIELDS.includes(field)) {
@@ -496,7 +512,7 @@ export class Settings {
       put("backup", "agent", word === null ? null : word === "off" ? "off" : parent === "off" ? (worker === "codex" ? "claude" : "codex") : null);
     } else throw new Error("That setting can't be changed here.");
 
-    writeSettings(next);
+    writeSettings(next,file,roleTarget);
     this.read();
   }
 }

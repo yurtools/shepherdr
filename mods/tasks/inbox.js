@@ -42,7 +42,8 @@ import { notifies, spaceOfTerminal } from "./notify.js";
 import { toast, toastWho as whoOf } from "./ui.js";
 import { exec, appHome, home, focused, shared, setShared, watchFolder, readTextFile, writeTextFile, playSound, settings, run, layout } from "herdr";
 import { terminals, agents, panes, spaces } from "./live.js";
-import { chatPane } from "./core/spaces.js";
+import { taskOwner, addressMachine } from "./core/task-owner.js";
+import { chatPane, runningFeatureAssistant } from "./core/spaces.js";
 
 const CLI = () => `${appHome()}/mods/tasks/bin/herdr-task`;
 export const ASKS = () => `${appHome()}/data/chat-asks`;
@@ -133,7 +134,7 @@ async function readAsks() {
     let req; try { req = JSON.parse(await readTextFile(`${ASKS()}/req/${id}.json`)); } catch {}
     const metadata = await readTextFile(`${ASKS()}/req/${id}.status`).catch(() => null);
     const advice = await readTextFile(`${ASKS()}/req/${id}.advice`).catch(() => null);
-    return { id, terminal: id.split(".")[0], ...(req ? { requestHash: requestHash(req), approval: permissionStatus(req, metadata, advice) } : {}) };
+    return { id, terminal: id.split(".")[0], ...(req ? { requestHash: requestHash(req), approval: permissionStatus(req, metadata, advice, id) } : {}) };
   }));
   // Codex's (it waits on the hook) that came on screen as a terminal goes back to it; Claude's
   // terminal shows its prompt anyway, and releasing it would close its card on the web too.
@@ -264,7 +265,7 @@ async function readTasksNow() {
       if (!kind) continue;
       const last = x.agents?.[x.agents.length - 1];
       tasks.push({ kind, machine, folder: g.folder, name: g.name, ref: x.ref ?? `#${x.id}`, title: x.title, attention: x.attention ?? null, why: x.why ?? null,
-        feature: x.feature ?? null, status: x.status, pr: x.pr ?? null, space: pre(machine, x.space), tab: pre(machine, x.tab), live: (x.live ?? []).map((a) => pre(machine, a.address)),
+        feature: x.feature ?? null, featureOwner: x.featureOwner ?? null, status: x.status, pr: x.pr ?? null, space: pre(machine, x.space), tab: pre(machine, x.tab), live: (x.live ?? []).map((a) => pre(machine, a.address)).filter(a=>a && (machine ? a.startsWith(machine+"/") && a.split("/").length===2 : !a.includes("/"))),
         merging: Boolean(x.merge_requested && x.live?.length), at: x.ready_at ?? last?.ended ?? last?.at ?? x.started ?? x.created ?? 0 });
     }
     const auto = await json(CLI(), [...on, "auto", "list", "--all", "--json"]);
@@ -330,26 +331,77 @@ export function items() {
 
 export const count = () => items().length;
 
+// Task-backed items use the canonical list's machine and recorded owner,
+// never the terminal's selected tab or a same bare ID on another machine.
+// Inbox rows are observations, not live native Feature session authority.
+function taskItem(item) {
+  if(item.folder && item.ref)return item;
+  if(!item.terminal)return null;
+  const found=(shared("inbox.tasks")??[]).filter(t=>t.live?.includes(item.terminal));
+  return found.length===1?found[0]:null;
+}
+function featureItem(item) {
+  const task=taskItem(item);
+  if(task?.feature||task?.featureOwner)return task;
+  const k=item.terminal&&terminals().find(t=>t.address===item.terminal);
+  const l=k?.labels??{};
+  if(l["herdr.task"] && (l["herdr.feature"]||l["herdr.feature.binding"]))return {
+    machine:addressMachine(k.address),space:l["herdr.feature.binding"]?null:l["herdr.task.space"],feature:l["herdr.feature"],
+    // A native label without a canonical row isn't evidence of a verified owner.
+    featureOwner:l["herdr.feature.binding"]?true:null
+  };
+  return null;
+}
+function featureTaskTab(task) {
+  const space=taskOwner(spaces(),task.machine,task.space);
+  if(!space||task.featureOwner||task.machine)return null;
+  // Native linked per-tab badges require current owner/session/view proof;
+  // a synchronous Inbox snapshot cannot supply that. Keep the aggregate
+  // count and exact task drill-in instead of assigning it to a wrong tab.
+  const found=terminals().filter(k=>runningFeatureAssistant(k,{id:task.feature,space:space.id})&&!k.labels?.["herdr.feature.start"]);
+  if(found.length!==1)return null;
+  const address=found[0].address;
+  const pane=chatOf(address)??panes().find(p=>p.terminal===address)?.pane;
+  const tab=panes().find(p=>p.pane===pane)?.tab;
+  return space.tabs?.some(t=>t.id===tab)?tab:null;
+}
+
+// Keep space aggregate badges even when a Feature is paused/unverified and
+// cannot own an individual tab badge. Counts do not authorize any action.
+export function countInSpace(space, entries) {
+  return entries.filter(item=>{
+    const feature=featureItem(item);
+    if(feature)return !!taskOwner([space],feature.machine,feature.space);
+    const tab=tabOf(item);
+    return !!tab&&space.tabs?.some(t=>t.id===tab);
+  }).length;
+}
+export const needsInSpace=space=>countInSpace(space,items());
+export const readyInSpace=space=>countInSpace(space,ready());
+
 // The tab an item is in, for the red counts on tabs and spaces: its agent's (where its chat
 // shows it, else its pane), or its task's. Task agents have no tab (herdr-task runs them with no
 // pane, as hc children of the space's coordinator): theirs is their parent's, else their space's
 // coordinator's (labels herdr.task.space, or a task's space).
 export function tabOf(item, depth = 0) {
+  const feature=featureItem(item);
+  if(feature)return featureTaskTab(feature);
   const up = (address) => (address && depth < 3 ? tabOf({ terminal: address }, depth + 1) : null);
   if (!item.terminal) return item.tab ?? up(coordinatorOf(item.space)?.address);
   const pane = chatOf(item.terminal) ?? panes().find((p) => p.terminal === item.terminal)?.pane;
   const k = terminals().find((x) => x.address === item.terminal);
   const m = String(item.terminal).includes("/") ? item.terminal.split("/")[0] : null;
-  const space = k?.labels?.["herdr.task.space"];
+  const space = k?.labels?.["herdr.task.space"], parent = pre(m,k?.parent);
   return (pane && panes().find((p) => p.pane === pane)?.tab) || k?.labels?.["herdr.tab"]
-    || up(k?.parent) || up(space && coordinatorOf(m ? `${m}/${space}` : space)?.address) || null;
+    || up(parent&&addressMachine(parent)===m?parent:null) || up(space && coordinatorOf(m ? `${m}/${space}` : space)?.address) || null;
 }
 
 // A space's live coordinator ("vm/sp3": on that machine), or null.
 function coordinatorOf(space) {
   if (!space) return null;
   const s = String(space), m = s.includes("/") ? s.split("/")[0] : null, id = m ? s.slice(m.length + 1) : s;
-  return terminals().find((k) => k.state === "live" && (k.labels?.["herdr.role"] === "coordinator" || k.template === "assistant" || k.template === "coordinator")
+  return terminals().find((k) => k.state === "live" && !k.labels?.["herdr.feature"] && !k.labels?.["herdr.task"] &&
+    (k.labels?.["herdr.role"] === "coordinator" || !k.labels?.["herdr.role"] && (k.template === "assistant" || k.template === "coordinator"))
     && (k.address.includes("/") ? k.address.split("/")[0] : null) === m
     && [k.labels?.["herdr.space"], k.labels?.["herdr.coordinator.space"]].includes(id)) ?? null;
 }
@@ -396,6 +448,9 @@ export function showInbox() {
 
 // To an agent: its chat if one shows it, else its pane, else Herdr finds it.
 export function toAgent(address) {
+  if (terminals().find(k => k.address === address)?.labels?.['herdr.task'] && hasNode(layout(), "tasks-thread")) {
+    return openWorkerView({ terminal: address }, { mode: 'chat' });
+  }
   const chat = chatOf(address);
   if (chat) { selectTabOf(chat); run("pane.focus", { pane: chat }); return; }
   // A task worker's thread, open beside its coordinator's chat (mods/chat).
@@ -412,7 +467,7 @@ export function toAgent(address) {
 // then requestWorkerTerminal()). A layout without that view gets Herdr's own peek.
 const hasNode = (n, id) => Boolean(n && typeof n === "object") && (n.id === id || (n.children ?? []).some((c) => hasNode(c, id)));
 export function peekTerminal(terminal, task = null, title = null) {
-  if (!hasNode(layout(), "tasks-thread")) { run("terminal.peek", { terminal }); return; }
+  if (!hasNode(layout(), "tasks-thread") || !terminals().find(k => k.address === terminal)?.labels?.["herdr.task"]) { run("terminal.peek", { terminal }); return; }
   openWorkerView({ terminal, task, title: title ?? agentInfo(terminal)?.title ?? null }, { mode: 'terminal' });
 }
 

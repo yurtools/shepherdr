@@ -261,6 +261,114 @@ counts, not QuickJS render times, real GitHub response times, GPUI pixels
 or production latency. Materialization of inert descriptions, where
 checked, is separately reported.
 
+## Native Sessions, Feature records and machine link status (SHEP-113)
+
+Sessions' sidebar keeps the 2 s scope check and >=30 s history read. The
+dialog still reads on opening and explicit Refresh/preview commands, not
+on a new timer. Each list lane is the local space plus the exact saved
+project folder; the preview lane additionally uses account home, logical
+session and observed log path, and is replaced on selection change. A
+late A → B → A preview cannot overwrite the new A. A dialog Refresh keeps
+the chosen account/session, search, filter and last good preview, and
+reads that preview even if the list is equal. A valid empty list or
+preview is different from an error. The 100-result display limit, stable
+row/scroll IDs and dialog keyboard lease are unchanged.
+
+The existing local history helper emits an explicit folder, scan-limit
+flag and running-session verification for list, get and preview. The
+native reader validates the exit, shape, row scope, unique keys and
+account/session fields. Failed directory traversal, unreadable recognized
+rollouts, malformed saved associations/profile/title metadata, incomplete
+records, an incomplete/changed running-inventory item, or a detected folder/account change during observation are not
+successful empty results. Missing optional indexes/directories and
+unrelated non-session files remain supported. A 5,000-file scan limit
+reached in an account is explicitly incomplete, rather than showing
+whatever arbitrary subset fit as a fresh complete list; the last good
+list stays visible if there is one. The existing bounded head/tail and
+12-message preview are not full transcript reconstruction; intentionally
+omitted record fragments at the window boundaries are not parse errors.
+This remains a bounded observation, not an atomic transaction over all
+concurrently written transcript and index files.
+The collector uses the existing platform-specific running-session
+discovery (core inventory, process log paths where available and saved
+labels); it does not introduce new process detection or recovery policy.
+
+Sidebar Resume and dialog Open/Beside callbacks require current list
+authority and exact scope/selection. The persistent tab owner re-reads
+the requested row, checks its original account/session/path/argv and
+decision context, refuses a changed/expired request, and rechecks the
+original navigation target after awaits. Beside re-verifies before a
+launch after navigation. This is a client dispatch fence, not a new
+atomic owner protocol. The existing Feature and companion lifecycle
+guards remain in place; no read retry can issue a resume.
+
+Feature's existing tab-bar watcher reads the local owner catalog every
+2 s. It now owns a single lane for that catalog, with the validated rows
+published on the existing shared key and separate stable refresh
+status/authority. Older compatible owner rows may omit status or creation
+time; their fields are kept, not synthesized. No checked-time-only shared writes.
+A replaced/closed list owner cannot publish late or retain live authority. The sidebar's
+Refresh requests only a list observation through the existing 150 ms
+owner command tick, not the automatic capture/reconcile/restore routine;
+it joins the owner read with one trailing read. Feature completion still
+uses the original operation after independently reading the exact
+record, while opening a row posts an exact guarded request to the
+existing owner. Live terminal/worker activity is evaluated independently
+on host invalidations (including when the record list is stale). The
+existing local Feature launch, naming, task ownership and linked Feature
+gate are unchanged. Creation Retry is not Refresh. The gated linked
+catalog does not gain new reads or lifecycle behavior.
+
+Spaces' machine-link observation reads the registry and labeled login
+terminal inventory as one validated result (same source: the local
+core's link registry). It retains the last verified registry if either
+read fails and displays a persistent, read-only retry. Equal healthy
+observations do not prepare or notify; the existing 15 s and 3 s
+pending-login status schedules are unchanged. Link identity remains
+name + core ID; incidental transport/terminal counters are not
+presentation data. The existing reconnect/continue operation still
+reads current status independently; a Refresh can never start it. The
+native core event subscriptions, new-space grace, existing Git due
+checks and watch, Autopilot marks, health/limits, and status-bar
+observations remain as before. Git/grouping and Autopilot have no
+separately verified user-facing refresh improvement in this change;
+health/limits polling also serves the Settings and launcher catalog and
+the forced limits path runs sandboxed CLI usage probes. No new health
+or plan action/refresh, no change to settings, login, Feature ownership
+or reboot policy. Further independent work can validate those readers
+without broadening this change.
+
+Replay: `bun test test/native/sessions-refresh.test.ts` (also invoked
+by `service/sessions-refresh.test.ts`). Copy the same test into a clean
+archive of accepted base `f453a90a` for the before-check. The test
+uses the actual controllers with fake GPUI descriptions, 120 records,
+30 ms reads/16 ms proxy frames and 750 ms reads/250 ms proxy frames.
+After initial load, 100 identical session reads at the actual cadence
+change 100 row-array replacements/notifications/frames and 10,000
+session row builders to zero, with the same 100 reads. Feature owner
+records already skipped equal list writes; 100 equal owner reads
+remain at zero changes/frames. With the background history section
+running, the 100 owner + 6 history reads no longer generate 6 frames
+and 720 Feature row builders. Machine link status keeps 200 underlying
+read calls on 100 rounds but eliminates 100 array preparations,
+notifications and frames. New event-to-visible proxy latency stays
+56/1,010 ms for Sessions and Feature records, 86/1,760 ms for the
+two-read machine status. Burst history reads go 3 → 2, Feature reads
+6 → 2; the machine status now makes the required trailing read (2 → 4
+underlying calls), not a dropped request. Background scope checks
+continue in the absent-root model; latest data catch up on reveal.
+Same failures/late interactions/partial reads fail on base and pass
+after. These are injected-clock counts, not production frame/pixel
+measurements.
+
+The inert fixture `test/fixtures/sessions-refresh-native-setup.py`
+assembles the actual Sessions/Feature draw methods with synthetic
+inputs and action routes that throw, plus the same machine status
+and connection-row helpers. Use a new scratch directory then
+`herdr-app check <scratch mod> --print-spec`; no real mod init.
+This checks eager descriptions/materialization, not layout pixels,
+real input or pointer interaction.
+
 ## Next consumers (separate feature tasks)
 
 1. **Files**: add lane for machine + exact project root + generation, with
@@ -282,7 +390,7 @@ checked, is separately reported.
    A manual refresh must not exercise send/restore/follow actions,
    permission/approval decisions, queued sends or session resume.
    Live progress/Ready/inbox and exact receipts remain independent.
-4. **Other read panes** (artifact lists, task detail and PR implemented in SHEP-112): exact owner machine,
+4. **Other read panes** (artifact lists, task detail and PR implemented in SHEP-112; Sessions, Feature records and machine link status in SHEP-113): exact owner machine,
    folder / task / artifact ID and version; keep cache, selected item and
    viewer-local state. Reject partial lists, use same empty/error contract,
    coalesce watch and existing fallback. Do not duplicate the task

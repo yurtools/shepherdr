@@ -137,11 +137,12 @@ core/managed-admission.js: accept-card tasks-menu chat coordinator menu-tasks ne
 core/reboot-control.js: spaces-chat
 core/reboot-ui.js: spaces-chat
 
-core/pane-refresh.js: tasks workspace-files workspace-changes chat artifacts task-pr
-pane-refresh-view.js: tasks workspace-files workspace-changes chat artifacts task-artifacts task-pr
+core/pane-refresh.js: tasks workspace-files workspace-changes chat artifacts task-pr workspace-sessions tabs-tasks workspace-launchers new-menu-tasks spaces-chat
+pane-refresh-view.js: tasks workspace-files workspace-changes chat artifacts task-artifacts task-pr workspace-sessions spaces-chat
 task-snapshot.js: tasks tasks-menu chat task-artifacts task-pr
 core/task-snapshot.js: tasks tasks-menu chat task-artifacts task-pr
 
 core/detail-snapshot.js: artifacts chat task-artifacts task-pr
 detail-read.js: artifacts chat task-artifacts task-pr
 task-detail-read.js: chat task-artifacts task-pr
+feature-list-refresh.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks

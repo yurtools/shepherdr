@@ -10,6 +10,7 @@ import * as agent from './agent.js';
 import { workspaceCall, featureCatalog } from './workspace-store.js';
 import { REMOTE_FEATURES_ENABLED, REMOTE_FEATURES_GATED, RemoteFeatureLaunch, nativeFeatureViews, linkedFeatureScope } from './core/feature-launch.js';
 import { toast } from './ui.js';
+import { FeatureListReader, featureListRequest, featureRowCurrent, verifyFeatureRow } from './feature-list-refresh.js';
 import { linkedFeatureListing, queueNativeFeature, selectionStamp } from './native-feature-routing.js';
 export { REMOTE_FEATURES_ENABLED, REMOTE_FEATURES_GATED, linkedFeatureScope };
 import { startRole, withRoleView } from './role-launch.js';
@@ -63,14 +64,14 @@ function reconcileNames(snapshot, attempted = new Map(), only = null) {
   run('tab.rename',{id,name:rec.name});attempted.set(id,key);
  }
 }
-export function featureRequest(id, space = null) {
+export function featureRequest(id, space = null, expected = null) {
  if (space?.includes('/')) {
   try {const listing=linkedFeatureListing(space),row=listing?.features?.find(r=>r.id===id),pending=shared('workspace.feature.intents')?.[id];
    if(!row?.launch&&pending&&JSON.stringify(pending.scope)===JSON.stringify(listing?.scope))queueNativeFeature(pending);
    else queueNativeFeature({type:'open',scope:listing?.scope,id,request:row?.launch?.request});}
   catch(e){toast({title:String(e.message??e),level:'info'});}return;
  }
- setShared('workspace.feature.request', { id, ...(space?{space}:{}), at: Date.now(), nonce: Math.random() }); }
+ setShared('workspace.feature.request', { id, ...(space?{space}:{}), ...(expected?{expected}:{}), at: Date.now(), nonce: Math.random() }); }
 /** @param {any} space @param {string} context @param {{session:string,message:string|number}|null} source */
 export function startFeature(space = spaces().find(s=>s.active), context = '', source = null) {
  if(!space) return;
@@ -245,6 +246,8 @@ export function watchFeatures(cx,onError) {
  // this window's lifetime should not automatically restart after an explicit stop.
  const restored=new Map(Object.entries(shared('coordinator.slots')??{}).filter(([slot,s])=>s?.feature&&slot===`feature-${s.feature}`&&s.tab&&s.pane).map(([,s])=>[s.feature,s]));
  const attempted=new Map(),captured=new Map();
+ const records=new FeatureListReader();
+ let listSeen=featureListRequest()?.nonce;
  const refresh=async()=>{if(reading)return;reading=true;try{
  if(!busy&&REMOTE_FEATURES_ENABLED&&Date.now()-linkedAt>8000){
   linkedAt=Date.now();const space=spaces().find(s=>s.active&&s.machine);
@@ -255,18 +258,21 @@ export function watchFeatures(cx,onError) {
    }
   }
  }
- const out=await workspaceCall('features'),old=shared('workspace.features')??[];
- if(JSON.stringify(out.features)!==JSON.stringify(old)){
-  setShared('workspace.features',out.features);
- }
- reconcileNames(featureViewState(out.features.filter(r=>!r.creation&&!r.misplaced&&!r.space?.includes('/'))),attempted);loaded=true;
+ const features=await records.read();
+ if(!features)return;
+ reconcileNames(featureViewState(features.filter(r=>!r.creation&&!r.misplaced&&!r.space?.includes('/'))),attempted);loaded=true;
  for(const k of terminals().filter(k=>isFeatureAssistant(k)&&!k.address.includes('/')&&panes().some(p=>p.terminal===k.address))){
   if(captured.has(k.address)&&(!k.foreground?.pid||captured.get(k.address)===k.foreground.pid))continue;
-  const record=out.features.find(r=>r.id===k.labels['herdr.feature']);if(!record)continue;
+  const record=features.find(r=>r.id===k.labels['herdr.feature']);if(!record)continue;
   const pid=await captureFeatureSession(record,k.address);if(pid)captured.set(k.address,pid);
  }
  }finally{reading=false;}};
  const poll=cx=>{
+  const listReq=featureListRequest();
+  if(listReq&&listReq.nonce!==listSeen){
+   listSeen=listReq.nonce;
+   if(Date.now()-listReq.at<=15000)cx.spawn(async()=>{await records.read(listReq.manual===true);});
+  }
   const request=shared('workspace.feature.request');
   if(request&&request.nonce!==seen){seen=request.nonce;if(request.native||Date.now()-request.at<=15000)queued=request;}
   if(!restored.size&&!queued)return;
@@ -305,6 +311,10 @@ export function watchFeatures(cx,onError) {
     if(space.machine||space.id.includes('/'))throw new Error(REMOTE_FEATURES_GATED);
     const folder=await projectFolder(space);
     rec=await workspaceCall('feature-create',{...req.create,folder,settings:pick});
+   }else if(req?.expected){
+    rec=await verifyFeatureRow(req.expected.row,req.expected.authority);
+    if(shared('workspace.feature.request')?.nonce!==req.nonce||Date.now()-req.at>15000||!featureRowCurrent(rec,req.expected.authority)||rec.id!==req.id||rec.space!==req.space)
+     throw new Error('The original Feature request changed.');
    }else rec=await workspaceCall('feature-get',{id:restore?.feature??req.id,...(restore?.space||req?.space?{space:restore?.space??req.space}:{})});
    if(await openFeature(rec,restore,req?.at??null)!==false)restored.delete(rec.id);
    await refresh();
@@ -313,4 +323,5 @@ export function watchFeatures(cx,onError) {
  cx.spawn(async cx=>{try{await refresh();poll(cx);}catch(e){onError(e);}});
  cx.timer.every(2000,cx=>{cx.spawn(async()=>{try{await refresh();}catch{};});});
  cx.timer.every(150,poll);
+ return ()=>records.close();
 }

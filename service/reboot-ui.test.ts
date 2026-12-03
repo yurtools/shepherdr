@@ -147,3 +147,24 @@ test('a deduplicated alias changing owner invalidates scope instead of following
   await go('release',{owner:'core-peer'})
   expect(f.state['core-peer'].hold).toBeNull() // still the original frozen primary
 })
+
+test('web owner helper deadline remains 45 seconds with a five-second RPC margin', async () => {
+  const f = fakeOwners(), calls: { on: string | null, seconds: number, rpcMs: number }[] = []
+  const hub = { call: async (method: string, p: any, timeout?: number) => {
+    if (method === 'machine.exec') calls.push({ on: p.on ?? null, seconds: p.timeout, rpcMs: timeout! })
+    return f.hub.call(method, p, timeout)
+  }} as any
+  const opened = await rebootAction(hub, { op: 'open' })
+  await rebootAction(hub, { op: 'preview', revision: opened.revision, mode: CHECKPOINT, scope: fixtureScope.slice(0, 2) })
+  expect(new Set(calls.map(c => c.on))).toEqual(new Set([null, 'peer']))
+  expect(calls.every(c => c.seconds === 45 && c.rpcMs === 50_000)).toBe(true)
+})
+
+// Isolate native GPUI/herdr mocks from other window mod suites.
+test('actual native reboot dialog and millisecond transport contract', () => {
+  const root = new URL('../', import.meta.url)
+  const fixture = new URL('../test/native/reboot-ui.test.ts', import.meta.url)
+  const result = Bun.spawnSync([process.execPath, 'test', fixture.pathname], { cwd: root.pathname, stdout:'pipe', stderr:'pipe' })
+  if (result.exitCode !== 0) throw Error(new TextDecoder().decode(result.stdout)+new TextDecoder().decode(result.stderr))
+  expect(result.exitCode).toBe(0)
+})

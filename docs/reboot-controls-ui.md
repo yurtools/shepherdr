@@ -100,7 +100,12 @@ See [inventory](reboot-inventory.md), [admission](reboot-admission.md) and
 
 The controller suite uses a fake core and owner replies; the Python journal
 test uses a guarded scratch record. The built web fixture exercises actual
-dialog DOM and requests against those fake owners. Native proof eagerly
-materializes the dialog description using inert synthetic state. None of these
-proves native pixels/pointer interaction, actual core/provider stop or resume,
-a machine reboot, fleet-wide readiness, or absence of the non-atomic race.
+dialog DOM and requests against those fake owners. The native transport
+regression (`bun test test/native/reboot-ui.test.ts`) drives the actual dialog
+and adapter against the same inert owners with the documented millisecond
+`exec` contract, including slow replies, lost receipts and explicit reopen.
+The 45-second helper deadline matches the web service; it is per helper, not
+per dialog action. The native materialization fixture separately checks the
+dialog description with inert synthetic state. None of these proves native
+pixels/pointer interaction, actual core/provider stop or resume, a machine
+reboot, fleet-wide readiness, or absence of the non-atomic race.

@@ -309,8 +309,8 @@ def main():
                                      "person first, then how it was checked; file names only where they help; never one dense "
                                      "paragraph. Folded under Details in the Accept card")
     c.add_argument("--proof", help="its proof artifact's id (herdr-artifact publish prints it); default: its newest artifact titled \"... · Proof\"")
-    c.add_argument("--agents-md", help="\"For AGENTS.md\": one line about setting up or testing this repo that the next agent "
-                                       "would need and AGENTS.md lacks; the Assistant decides whether to add it")
+    c.add_argument("--agents-md", help="optional: one verified, durable lesson, decision or project convention to suggest "
+                                       "retaining through persistent-context in the relevant project scope")
     c = cmd("reviewed", cmd_reviewed, "a task's agent records one review round of its current commit (Review: on): ready then "
                                       "accepts that commit; uses one of its Review rounds")
     c.add_argument("--report", help="the round's findings in a line (levels, what was fixed)")

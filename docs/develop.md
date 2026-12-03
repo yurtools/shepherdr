@@ -57,8 +57,29 @@ submodules, literal paths, discovery limits and nested-repository staging.
 `service/workspace-changes.test.ts` covers routing, persisted selection/drafts,
 late replies, commits, ordering and native virtual-list interaction. Virtual row
 renderers must register no handlers: attach `on_item_click` to the list itself.
-Verify loaded rows in the real window as well as running the native check; the
-check does not exercise deferred row rendering.
+The Changes pane keeps the last complete, verified inventory and selected diff
+in independent read lanes. A failed or bounded/partial read leaves that data
+marked stale (or an explicit error on first load). A successful equal read
+repairs freshness without preparing rows again. Refresh forces discovery; a
+request during a scan queues one trailing scan. The 10 s status and >60 s
+discovery intervals are unchanged. Repository identity includes the canonical
+folder, device/inode and worktree Git directory; the selected diff also binds
+the HEAD revision, path and remote connection identity. Retained commit and
+Enter handlers bind the displayed repository, draft and read authority. The
+existing commit-all operation checks the selected status and any displayed
+diff again before staging, using SHA-256 receipts over complete canonical read
+results to keep the command arguments bounded. The lane uses exact full
+equality keys. This is a refusal fence, not an atomic Git
+transaction or a review of every file byte.
+
+Run `node test/fixtures/changes-refresh-replay.mjs "$PWD" --assert-resilient`
+for the SHEP-107 Changes schedule (synthetic transport/frame proxy). Pass an
+accepted-base archive path instead, without the assertion flag, to reproduce
+the old diff replacement. For an inert native description check, copy
+`mods/workspace-changes` to scratch, rename its main.js to changes.js and
+copy `test/fixtures/changes-refresh-native.js` as main.js before running
+`herdr-app check <scratch> --print-spec`. This check does not exercise
+deferred row rendering, real pointer/keyboard events, scroll or pixels.
 
 ## Task helper activity
 

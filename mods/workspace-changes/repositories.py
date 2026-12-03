@@ -4,6 +4,7 @@ Derived diff/status behavior from Herdr's Changes mod (Apache-2.0; LICENSE-herdr
 The native mod also sends this source to a remote machine's python3 unchanged.
 """
 import json
+import hashlib
 import os
 import subprocess
 import sys
@@ -22,7 +23,8 @@ def git(root, args, write=False):
     import tempfile
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         p = subprocess.run(["git", *([] if write else READ), *args], cwd=root, stdout=out, stderr=err,
-                           stdin=subprocess.DEVNULL, timeout=30 if write else 6)
+                           stdin=subprocess.DEVNULL, timeout=30 if write else 6,
+                           env={**os.environ, "LC_ALL": "C"} if not write else None)
         out.seek(0); err.seek(0)
         data, errors = out.read(MAX_BYTES + 1), err.read(12000)
         if len(data) > MAX_BYTES:
@@ -32,7 +34,9 @@ def git(root, args, write=False):
 
 def required(root, args, write=False):
     code, out, err = git(root, args, write)
-    if code:
+    # A read can exit zero with an incomplete listing (e.g. a directory
+    # could not be opened). Never certify output accompanied by diagnostics.
+    if code or (not write and err):
         raise ValueError(err or out.strip() or "Git command failed")
     return out
 
@@ -54,8 +58,48 @@ def within(path, root):
 
 
 def top(root):
-    code, out, _ = git(root, ["rev-parse", "--show-toplevel"])
-    return os.path.realpath(out.strip()) if code == 0 else None
+    code, out, err = git(root, ["rev-parse", "--show-toplevel"])
+    if code == 0 and out.strip():
+        return os.path.realpath(out.strip())
+    if code == 128 and "not a git repository" in err:
+        return None
+    raise ValueError(err or "Repository root could not be verified")
+
+
+def receipt(data):
+    # Keep the guarded commit request bounded even for a 2 MB diff. The
+    # lane itself uses full equality keys; this is the owner-side receipt
+    # over the complete canonical result, not a timestamp or count.
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=True,
+                                     separators=(",", ":")).encode("ascii")).hexdigest()
+
+
+def identity(path):
+    path = canonical(path)
+    st = os.stat(path)
+    return [path, str(st.st_dev), str(st.st_ino)]
+
+
+def repo_identity(root):
+    gitdir = required(root, ["rev-parse", "--absolute-git-dir"]).rstrip("\n")
+    return [identity(root), identity(gitdir)]
+
+
+def head_state(root):
+    code, branch, err = git(root, ["symbolic-ref", "--quiet", "HEAD"])
+    if code not in (0, 1):
+        raise ValueError(err or "Branch could not be verified")
+    ref = branch.strip()
+    code, head, err = git(root, ["rev-parse", "--verify", "HEAD"])
+    if code:
+        # Only a genuinely unborn symbolic branch is a valid missing HEAD.
+        if not ref or git(root, ["show-ref", "--verify", "--quiet", ref])[0] != 1:
+            raise ValueError(err or "HEAD could not be verified")
+        return ref.removeprefix("refs/heads/"), None
+    head = head.strip()
+    if not head:
+        raise ValueError("Missing HEAD revision")
+    return ref.removeprefix("refs/heads/") if ref else required(root, ["rev-parse", "--short", "HEAD"]).strip(), head
 
 
 def repository(folder, path):
@@ -83,6 +127,8 @@ def discover(folder):
             found = top(path)
             if found == path:
                 roots.add(path)
+            else:
+                warnings.append("A repository could not be verified during discovery")
         try:
             # Do not enumerate millions of entries, follow symlinks or descend into .git.
             children = []
@@ -107,20 +153,25 @@ def nested_paths(root, roots):
 
 
 def status(root, roots):
-    entries = required(root, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]).split("\0")
-    has_head = git(root, ["rev-parse", "--verify", "HEAD"])[0] == 0
-    branch = git(root, ["symbolic-ref", "--quiet", "--short", "HEAD"])[1].strip()
-    if not branch:
-        branch = git(root, ["rev-parse", "--short", "HEAD"])[1].strip() or "Unborn"
+    stamp = repo_identity(root)
+    branch, head = head_state(root)
+    has_head = head is not None
+    raw = required(root, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])
+    if raw and not raw.endswith("\0"):
+        raise ValueError("Incomplete Git status")
+    entries = raw.split("\0")
     stats = {}
     commands = [["diff", "HEAD", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"]] if has_head else [
         ["diff", "--cached", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"],
         ["diff", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"]]
     for args in commands:
-        for entry in required(root, args).split("\0"):
+        raw = required(root, args)
+        if raw and not raw.endswith("\0"):
+            raise ValueError("Incomplete Git statistics")
+        for entry in filter(None, raw.split("\0")):
             parts = entry.split("\t", 2)
-            if len(parts) != 3:
-                continue
+            if len(parts) != 3 or not parts[2] or any(not (v.isdigit() or v == "-") for v in parts[:2]):
+                raise ValueError("Malformed Git statistics")
             a, d, path = parts
             prev = stats.get(path, {"add": 0, "del": 0})
             stats[path] = {"add": prev["add"] + (int(a) if a.isdigit() else 0),
@@ -128,16 +179,23 @@ def status(root, roots):
     nested, files = nested_paths(root, roots), []
     for entry in filter(None, entries):
         xy, path = entry[:2], entry[3:]
+        if not path or entry[2:3] != " " or any(c not in " MTADRCU?!" for c in xy):
+            raise ValueError("Malformed Git status")
         # A nested untracked repo belongs in its own group. Tracked submodule refs remain in the parent.
         if xy == "??" and (path.endswith("/") or any(path.rstrip("/") == p or path.startswith(p + "/") for p in nested)):
             continue
         conflict = "U" in xy or xy in ("AA", "DD")
         kind = "U" if conflict else "D" if "D" in xy else "A" if xy == "??" or "A" in xy else "M"
         files.append({"path": path, "status": kind, "fresh": xy == "??", **stats.get(path, {"add": 0, "del": 0})})
-    return {"root": root, "branch": branch, "hasHead": has_head, "count": len(files), "files": files[:MAX_FILES]}
+    if repo_identity(root) != stamp or head_state(root) != (branch, head):
+        raise ValueError("Repository changed during status read")
+    data = {"root": root, "identity": stamp, "branch": branch, "head": head, "hasHead": has_head,
+            "count": len(files), "files": files[:MAX_FILES]}
+    return {**data, "receipt": receipt(data)}
 
 
 def snapshot(folder, known=None):
+    folder_stamp = identity(folder)
     warnings, discovery_warnings = [], []
     if known is None:
         roots, warnings = discover(folder)
@@ -167,18 +225,31 @@ def snapshot(folder, known=None):
         repo["files"] = repo["files"][:remaining]; remaining -= len(repo["files"])
         repo["name"] = os.path.relpath(root, folder).replace(os.sep, "/")
         repos.append(repo)
-    return {"repos": repos, "roots": roots, "warnings": sorted(set(warnings)), "discoveryWarnings": discovery_warnings}
+    if identity(folder) != folder_stamp:
+        raise ValueError("Space folder changed during status read")
+    return {"repos": repos, "roots": roots, "warnings": sorted(set(warnings)), "discoveryWarnings": discovery_warnings,
+            "folderIdentity": folder_stamp, "partial": bool(warnings or any(r.get("error") for r in repos))}
 
 
 def diff(folder, root, path):
+    folder_stamp = identity(folder)
     root = repository(folder, root)
     if not isinstance(path, str) or not path or "\0" in path or os.path.isabs(path) or ".." in path.split("/"):
         raise ValueError("Invalid repository file")
     # Read only a file actually listed as changed. Never follow an untracked symlink outside the repo.
-    file = next((f for f in status(root, [root])["files"] if f["path"] == path), None)
+    repo = status(root, [root])
+    file = next((f for f in repo["files"] if f["path"] == path), None)
+    partial = False
+    def result(lines):
+        if identity(folder) != folder_stamp or repo_identity(root) != repo["identity"] or head_state(root) != (repo["branch"], repo["head"]):
+            raise ValueError("Repository changed during diff read")
+        data = {"root": root, "path": path, "folderIdentity": folder_stamp, "identity": repo["identity"],
+                "head": repo["head"], "lines": lines, "partial": partial}
+        return {**data, "receipt": receipt(data)}
     if file is None:
-        return {"lines": ["File is no longer changed"]}
-    has_head = git(root, ["rev-parse", "--verify", "HEAD"])[0] == 0
+        partial = repo["count"] > len(repo["files"])
+        return result(["File is no longer changed"])
+    has_head = repo["hasHead"]
     if file["fresh"] or (not has_head and file["status"] == "A"):
         full = os.path.join(root, path)
         if os.path.islink(full):
@@ -187,33 +258,37 @@ def diff(folder, root, path):
             if not within(os.path.realpath(full), root):
                 raise ValueError("Preview is outside the repository")
             if not os.path.isfile(full):
-                return {"lines": ["Directory or submodule · no text diff"]}
+                return result(["Directory or submodule · no text diff"])
             with open(full, "rb") as f:
                 data = f.read(400001)
             if b"\0" in data:
-                return {"lines": ["Binary file · no text diff"]}
+                return result(["Binary file · no text diff"])
             text = data[:400000].decode("utf-8", "replace").rstrip("\n").split("\n")
             lines = ["@@ -0,0 +1,%d @@" % len(text)] + ["+" + s for s in text]
             if len(data) > 400000:
                 lines.append("Preview truncated at 400 KB")
+                partial = True
     else:
         args = ["diff", *(["HEAD"] if has_head else []), "--no-ext-diff", "--no-textconv", "--no-color", "--", ":(literal)" + path]
         out = required(root, args).rstrip("\n").split("\n")
         first = next((i for i, line in enumerate(out) if line.startswith("@@")), None)
         lines = out[first:] if first is not None else ["Binary file or submodule · no text diff"]
     limited = len(lines) > 1500
+    partial = partial or limited or any(len(line) > 4000 for line in lines)
     lines = [line[:4000] + ("… (line truncated)" if len(line) > 4000 else "") for line in lines[:1500]]
     if limited:
         lines.append("Showing the first 1,500 diff lines")
-    return {"lines": lines}
+    return result(lines)
 
 
-def commit(folder, root, message, known):
+def commit(folder, root, message, known, expected=None, requested_folder=None):
     root = repository(folder, root)
     if not isinstance(message, str) or not message.strip() or len(message) > 10000 or "\0" in message:
         raise ValueError("Enter a commit message (up to 10,000 characters)")
     # Rediscover immediately before staging; never embed a newly created nested repository.
-    roots, _ = discover(folder)
+    roots, warnings = discover(folder)
+    if expected is not None and warnings:
+        raise ValueError("Repository discovery is incomplete; refresh before committing")
     roots = sorted(set([root, *roots]))
     nested = nested_paths(root, roots)
     index = required(root, ["ls-files", "--stage", "-z"])
@@ -232,6 +307,15 @@ def commit(folder, root, message, known):
     if any(path == p or path.startswith(p + "/") for path in staged.split("\0") for p in excludes):
         raise ValueError("Nested repository content is already staged in the parent; review its index first")
     paths = [".", *[":(top,exclude,literal)" + p for p in excludes]]
+    # The panel supplies the exact verified folder and selected status. Refuse
+    # a replacement or changed status before any write; never retry a commit.
+    if expected is not None:
+        if expected.get("diff") is not None:
+            preview = diff(folder, root, expected["diff"]["path"])
+            if preview["partial"] or preview["receipt"] != expected["diff"]["receipt"]:
+                raise ValueError("Selected diff changed; refresh before committing")
+        if status(root, roots)["receipt"] != expected.get("repoReceipt") or identity(requested_folder or folder) != expected.get("folderIdentity") or repository(folder, root) != root:
+            raise ValueError("Repository changed; refresh before committing")
     required(root, ["add", "-A", "--", *paths], write=True)
     required(root, ["commit", "-m", message.strip()], write=True)
     return {"committed": root}
@@ -241,12 +325,16 @@ def main(request):
     folder = canonical(request.get("folder"))
     command = request.get("command")
     if command == "snapshot":
-        return snapshot(folder, request.get("known"))
-    if command == "diff":
-        return diff(folder, request.get("root"), request.get("path"))
-    if command == "commit":
-        return commit(folder, request.get("root"), request.get("message"), request.get("known"))
-    raise ValueError("Unknown Changes operation")
+        result = snapshot(folder, request.get("known"))
+    elif command == "diff":
+        result = diff(folder, request.get("root"), request.get("path"))
+    elif command == "commit":
+        return commit(folder, request.get("root"), request.get("message"), request.get("known"), request.get("expected"), request.get("folder"))
+    else:
+        raise ValueError("Unknown Changes operation")
+    if identity(request.get("folder")) != result["folderIdentity"]:
+        raise ValueError("Space folder changed during read")
+    return result
 
 
 if __name__ == "__main__":

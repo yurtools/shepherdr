@@ -86,9 +86,11 @@ const LIMIT = 200;
 // This is a bounded observation grace, not an inferred policy decision.
 const CHECK_GRACE_MS = 300;
 type Receipt = { how: string; at: number };
+const utf8 = new TextDecoder("utf-8", {fatal:true});
+const readText = (path:string) => utf8.decode(readFileSync(path));
 type Sample = { source?: string; rows: Ask[]; answered: Set<string>; receipts: Map<string, Receipt> };
 const optional = (path: string) => {
-  try { if(!statSync(path).isFile())throw Error(UNAVAILABLE); return readFileSync(path, "utf8"); }
+  try { if(!statSync(path).isFile())throw Error(UNAVAILABLE); return readText(path); }
   catch (e: any) { if (e?.code === 'ENOENT') return null; throw e; }
 };
 function localSample(ended: string[]) {
@@ -102,7 +104,7 @@ function localSample(ended: string[]) {
       const id=n.slice(0,-5), base=join(req,id), path=join(req,n);
       const st=statSync(path);
       if (!st.isFile() || answered.has(n) && !statSync(join(ans,n)).isFile()) throw Error(UNAVAILABLE);
-      return [id,readFileSync(path,'utf8'),st.mtimeMs,answered.has(n),optional(base+'.status'),optional(base+'.advice')];
+      return [id,readText(path),st.mtimeMs,answered.has(n),optional(base+'.status'),optional(base+'.advice')];
     });
     const ends = ended.map(id => {
       const path=join(end,id), text=optional(path);
@@ -225,7 +227,10 @@ export class Asks {
 
   of(terminal: string) { return [...this.open.values()].filter(a=>a.terminal===terminal); }
 
-  endsOf(terminal: string) { return this.ends.filter((e) => e.terminal === terminal); }
+  endsOf(terminal: string) {
+    const machine=terminal.includes('/')?terminal.split('/')[0]:null;
+    return this.ends.filter(e=>e.terminal===terminal && (!machine || !e.source || this.owners.get(machine)===e.source));
+  }
 
   private changed() { for(const fn of this.listeners)fn(); }
   private saveEnds() {
@@ -333,7 +338,7 @@ export class Asks {
     if(expectedOwner!==undefined&&expectedOwner!==source)throw Error(UNAVAILABLE);
     const r=await this.hub.call<{code:number;stdout:string}>('machine.exec',{on:machine,argv:['sh','-c',LIST,'inventory',INVENTORY,...ended],timeout:10},15_000);
     if(r?.code!==0||typeof r.stdout!=='string'||source!==await this.ownerOf(machine)||epoch!==this.hub.connectionEpoch||generation!==this.remoteEpoch)throw Error(UNAVAILABLE);
-    const sample=decodeSample(JSON.parse(Buffer.from(r.stdout,'base64').toString('utf8')),ended,machine,source,settle);
+    const sample=decodeSample(JSON.parse(utf8.decode(Buffer.from(r.stdout,'base64'))),ended,machine,source,settle);
     return sample;
   }
   private lane(machine: string) {
@@ -358,7 +363,6 @@ export class Asks {
         // A verified new owner retires the old scope, not its requests.
         // Never turn a source replacement into a closure/history event.
         lane.rebase(ticket,JSON.stringify([machine,source]),()=>{});
-        this.owners.set(machine,source);
       }
       return {ok:true,data:sample,contentKey:sampleKey(sample),authorityKey:JSON.stringify([sample.source,sample.rows,[...sample.answered]])};
     },()=>this.publish(machine,lane));
@@ -394,7 +398,8 @@ export class Asks {
     }
     const sample=lane.good.data as Sample;
     const kept=new Map<string,Ask>();
-    let changed=false,journalChanged=false;
+    let changed=!!machine&&this.owners.get(machine)!==sample.source&&this.ends.some(e=>e.id.startsWith(machine+'/')),journalChanged=false;
+    if(machine&&sample.source)this.owners.set(machine,sample.source);
     const rows=new Map(sample.rows.map(a=>[a.id,a]));
     // A reused ID with a different request hash invalidates late receipt
     // attribution for both generations. Never let the filename alone

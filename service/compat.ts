@@ -484,6 +484,12 @@ export class Compat {
       if (r.worker) chats.set(`${id}/worker`, r.worker);
       else if (r.lastLog) chats.set(`${id}/worker`, `log:${r.machine ?? ""}|${r.lastLog.kind}|${r.lastLog.path}`);
       const artifactLogIds = r.machine ? [] : (r.logs ?? []).flatMap((p:string) => this.taskLogs?.ids(p) ?? []);
+      // The task scheduler's state stays authoritative for task actions.
+      // The permission reader can give its blocked row a more precise
+      // display reason without presenting checking as a manual decision.
+      const workerAsks = r.section === "needs" && r.needs === "asks" && r.worker ? this.asks?.of(r.worker) ?? [] : [];
+      const askSub = workerAsks.some(a=>a.stale) ? "Request not verified"
+        : workerAsks.length && workerAsks.every(a=>a.approval?.state==="checking") ? "Checking permission status…" : r.sub;
       const artifactLogError = !r.machine && this.taskLogs?.error && (r.logs ?? []).map((p:string)=>this.taskLogs!.error!(p)).find(Boolean);
       const t: Task = {
         ...(artifactLogError ? {artifactReadError:artifactLogError} : {}),
@@ -491,7 +497,7 @@ export class Compat {
         state: r.section, on: r.machine ?? host, created: "", ...(r.folder ? { taskFolder: r.folder } : {}),
         // its latest news (ms), as Jump orders tasks newest first
         at: Math.max(0, ...[r.done_at, r.ready_at, r.started].filter((x: unknown): x is number => typeof x === "number")),
-        ...(r.section === "needs" && r.needs === "asks" && r.worker && this.asks?.of(r.worker).some(a=>a.stale) ? { sub: "Request not verified" } : r.sub ? { sub: r.sub } : {}),
+        ...(askSub ? { sub: askSub } : {}),
         ...(r.usage ? { usage: r.usage } : {}),
         // its worker's own helper agents (SHEP-54), named in its detail's header; each one's row is over its chat's box
         ...(r.subagents?.length ? { subagents: r.subagents.map((x: any) => ({ chat: `t:${x.address}`, title: x.title, status: x.status, at: x.at, ...(x.ended ? { ended: x.ended } : {}) })) } : {}),

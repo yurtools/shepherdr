@@ -37,7 +37,7 @@ const put=(id:string, body=req, state:string|null="person", age=180_000)=>{
 };
 const snap=(a:Asks,terminal:string)=>{
   const c=new Compat() as any;c.asks=a;
-  const row={section:"needs",worker:terminal,ref:"FIX-1",machine:"fixture",folder:"/fixture",slug:"fixture",id:1,title:"Inert worker"};
+  const row={section:"needs",needs:"asks",worker:terminal,ref:"FIX-1",machine:"fixture",folder:"/fixture",slug:"fixture",id:1,title:"Inert worker"};
   return c.snapshot({host:"fixture",user:"fixture",machines:[],spaces:[],sections:[],rows:[row]});
 };
 
@@ -49,15 +49,17 @@ test("verified inventory retains original disabled card on missing, corrupt and 
   expect(first.stale).toBeUndefined();
   expect(snap(a,"retain").needs).toHaveLength(1);
   const revision=first.inventoryRevision;
-  for(const fail of ["missing","corrupt","partial"]){
+  for(const fail of ["missing","corrupt","invalid utf8","partial"]){
     if(fail==="missing")renameSync(join(dir,"req"),join(dir,"away"));
     if(fail==="corrupt")writeFileSync(path,"{");
+    if(fail==="invalid utf8"){const bytes=Buffer.from(JSON.stringify(req));bytes[bytes.indexOf("fixture.txt")]=0xff;writeFileSync(path,bytes);}
     if(fail==="partial")mkdirSync(join(dir,"req","other.1700000000.8.json"));
     await read(a);
     const card=a.of("retain")[0];
     expect(card).toMatchObject({id,at:first.at,req,stale:true});
     expect(quickChoices(c.question(card,"fixture"))).toEqual([]);
     expect(snap(a,"retain").needs[0].question.inventoryStale).toBe(true);
+    expect(snap(a,"retain").tasks[0].sub).toBe("Request not verified");
     expect(a.endsOf("retain")).toEqual([]);
     expect(logLines().length).toBe(usage);
     let calls=0;
@@ -66,7 +68,7 @@ test("verified inventory retains original disabled card on missing, corrupt and 
     expect(existsSync(join(dir,"ans",id+".json"))).toBe(false);
     expect((await a.observe(id,requestHash(req))).state).toBe("unknown");
     if(fail==="missing")renameSync(join(dir,"away"),join(dir,"req"));
-    if(fail==="corrupt"){writeFileSync(path,JSON.stringify(req));utimesSync(path,first.at/1000,first.at/1000);}
+    if(fail==="corrupt"||fail==="invalid utf8"){writeFileSync(path,JSON.stringify(req));utimesSync(path,first.at/1000,first.at/1000);}
     if(fail==="partial")rmSync(join(dir,"req","other.1700000000.8.json"),{recursive:true});
     await read(a);
     expect(a.of("retain")[0].stale).toBeUndefined();
@@ -117,6 +119,7 @@ test("new permissions are briefly neutral until verified status, then checking/m
   const id="check.1700000000.12",path=put(id,req,null,0),a=make();
   await read(a);expect(a.of("check")[0].approval).toMatchObject({state:"checking",attention:false});
   expect(snap(a,"check").needs).toEqual([]);
+  expect(snap(a,"check").tasks[0].sub).toBe("Checking permission status…");
   put(id,req,"checking",0);await read(a);
   expect(a.of("check")[0].approval.text).toBe("Checking saved rules…");
   expect(quickChoices(new Compat().question(a.of("check")[0],"chat"))).toEqual([]);
@@ -179,7 +182,8 @@ test("remote framed inventory rejects partial/failed samples, fences delayed rec
   // A connected machine with the same display name is not the owner.
   owner="replacement-machine";
   writeFileSync(join(dir,"end",id),"Answered in the terminal\n");await poll(restarted);
-  expect(restarted.endsOf(remote+"/remote")[0].how).toBe("No longer waiting");
+  expect(restarted.endsOf(remote+"/remote")).toEqual([]);
+  expect(restarted.ends.find(e=>e.id===remote+"/"+id)?.how).toBe("No longer waiting");
   owner="original-machine";await poll(restarted);
   expect(restarted.endsOf(remote+"/remote")).toEqual([{...end,how:"Answered in the terminal"}]);
   expect(calls.every(c=>c==="inventory")).toBe(true);

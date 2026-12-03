@@ -6,15 +6,16 @@ import { join } from 'node:path';
 const [cdp,base,shots,mode]=process.argv.slice(2);
 assert(cdp&&/^http:\/\/127\.0\.0\.1:\d+$/.test(base));
 const browser=await chromium.connectOverCDP(cdp);
-const page=browser.contexts().flatMap(c=>c.pages())[0];
+const page=browser.contexts().flatMap(c=>c.pages()).find(p=>new URL(p.url()).origin===base);
 assert(page,'Open the fixture in the task browser first');
+await page.bringToFront();
 const state=async()=>{
  const r=await page.request.get(base+'/fixture/state');assert(r.ok());return r.json();
 };
 const control=async(kind:string)=>{
  const r=await page.request.post(base+'/fixture/control',{data:{kind}});assert(r.ok());return r.json();
 };
-const visible=async(text:string)=>page.getByText(text,{exact:false}).filter({visible:true}).first().waitFor({state:'visible'});
+const visible=async(text:string)=>page.waitForFunction(text=>document.body.innerText.includes(text),text);
 const buttons=(name:string)=>page.getByRole('button',{name,exact:true}).filter({visible:true});
 const checkButtons=async(disabled:boolean,count=1)=>{
  await page.waitForFunction(({disabled,count})=>{
@@ -54,13 +55,13 @@ try{
  }else{
   verified(await state(),false);
   await control('unavailable');await visible('Decision not verified');await checkButtons(true);
-  await visible('Request not verified');verified(await state(),true);await shot('after-desktop-copy-stale');
+  await visible('Request not verified');verified(await state(),true);console.log('Desktop copied card and Needs you retained');await shot('after-desktop-copy-stale');
   // The Tasks panel's Needs you row is the built-in route to the original worker.
   await page.getByRole('button',{name:/FIX-1 Synthetic worker, Request not verified/}).click();
-  await checkButtons(true,2);await shot('after-desktop-both-stale');
+  await checkButtons(true,2);console.log('Desktop original and copy disabled');await shot('after-desktop-both-stale');
   await page.setViewportSize({width:390,height:844});await checkButtons(true);await shot('after-phone-origin-stale');
   const connected=(await state()).connections;
-  await control('reconnect');await waitConnection(connected);await checkButtons(true);verified(await state(),true);
+  await control('reconnect');await waitConnection(connected);await checkButtons(true);verified(await state(),true);console.log('Phone original stayed disabled over reconnect');
   await control('recover');await checkButtons(false);verified(await state(),false);await shot('after-phone-recovered');
   await control('corrupt');await checkButtons(true);verified(await state(),true);
   await control('restore');await checkButtons(false);verified(await state(),false);
@@ -69,11 +70,12 @@ try{
   // Phone Tasks / Needs route and copied card, both remain observation-only.
   await control('unavailable');await checkButtons(true);
   await page.getByRole('button',{name:'Tasks',exact:true}).filter({visible:true}).click();
+  await page.getByRole('button',{name:/Tasks .*panel scope/}).click();
   await visible('Request not verified');await shot('after-phone-needs-stale');
-  await page.goto(base+'/?place=fixture-space');
+  await page.getByRole('button',{name:'Chat',exact:true}).filter({visible:true}).click();
   await visible('Decision not verified');await checkButtons(true);await shot('after-phone-copy-stale');
   await control('recover');await checkButtons(false);
-  await control('checking');await visible('Checking saved rules');await buttons('Allow once').first().waitFor({state:'detached'});
+  await control('checking');await visible('Checking saved rules');await page.waitForFunction(()=>![...document.querySelectorAll('button')].some(b=>b.textContent?.trim()==='Allow once'&&b.getClientRects().length));
   verified(await state(),false,0);await shot('after-phone-checking');
   await control('unknown');await visible('Approval status unavailable');await checkButtons(false);verified(await state(),false);
   await control('manual');await visible('Waiting for your decision');await checkButtons(false);

@@ -27,6 +27,7 @@ class Clock {
     }
   }
   cx: any = {
+    sleep: (ms = 0) => this.read(Math.max(1, ms), undefined),
     notify: () => this.notify(), stop_propagation() {},
     spawn: (fn: Function) => this.suspended ? undefined : Promise.resolve(fn(this.cx)).catch(e => this.errors.push(e)),
     timer: { every: (ms: number, fn: Function) => this.intervals.push({ ms, fn }) },
@@ -60,13 +61,18 @@ let trees: Map<string, any[]>, faults: Map<string, any>, git: Map<string, any>, 
 let shared: Map<string, any>, storage: Map<string, string>, calls: any[], actions: any[], overlays: any[];
 let watchCount: number, watchPeak: number, watchActive: number, watchResolve: ((v: any) => void) | null, prepares: number, rowBuilds: number, draws: number;
 let activeReads: Map<string, number>, peakReads: number, opened: any[], focus: any;
+let scrollOffset: number, scrollRequests: number[], scrollReleased: boolean;
 
 const source = (path: string, on: string | null = null) => `${on ?? ""}:${path}`;
 const put = (path: string, rows: any[], on: string | null = null) => trees.set(source(path, on), rows);
 const wire = (rows: any[], hint?: string) => rows.map(row => (row.dir ? "d" : "f") + "\0" + row.name + "\0").join("") + (baseline ? "" : (hint ? "git\0" + hint + "\0" : "") + "end\0");
 
 mock.module("gpui-kit", () => fakeGpuiKit());
-mock.module("gpui-base", () => fakeGpuiBase());
+mock.module("gpui-base", () => fakeGpuiBase({ ScrollHandle: { new: () => ({
+  offset: () => ({ x: 0, y: scrollOffset }),
+  scroll_to_item: (i: number) => scrollRequests.push(i),
+  release: () => { scrollReleased = true; },
+}) } }));
 mock.module("herdr", () => fakeHerdr({
   spaces: () => active ? [active] : [], focused: () => focus, panes: () => opened, theme: () => t,
   machines: () => [{ name: null, layout: "ready" }, { name: "remote", layout: machineState }, { name: "other", layout: "ready" }],
@@ -113,7 +119,10 @@ mock.module("herdr", () => fakeHerdr({
     throw Error("Unexpected fixture exec " + bin);
   },
 }));
-const { default: Files } = await import("../../mods/workspace-files/main.js");
+const filesModule = await import("../../mods/workspace-files/main.js");
+const { default: Files } = filesModule;
+const PAGE_ROWS = (filesModule as any).PAGE_ROWS ?? 500;
+const paged = typeof (Files.prototype as any).project === "function";
 const baseline = typeof (Files.prototype as any).scan !== "function";
 const readers: any = baseline ? null : await import("../../mods/workspace-files/tree-read.js");
 
@@ -121,6 +130,7 @@ beforeEach(() => {
   c = new Clock(); wait = 30; linkWait = 1; active = space(); machineState = "ready"; link = "remote-id";
   trees = new Map(); faults = new Map(); git = new Map(); gitHints = new Map(); gitFault = null; shared = new Map(); storage = new Map();
   calls = []; actions = []; overlays = []; watchCount = watchPeak = watchActive = 0; watchResolve = null;
+  scrollOffset = 0; scrollRequests = []; scrollReleased = false;
   prepares = rowBuilds = draws = peakReads = 0; activeReads = new Map();
   opened = [{ pane: "document", tab: "owner-tab", mod: "workspace-document", focused: true }]; focus = { space: "owner", tab: "owner-tab" };
   globalThis.localStorage = { getItem: (k: string) => storage.get(k) ?? null, setItem: (k: string, v: string) => storage.set(k, v) } as Storage;
@@ -182,7 +192,7 @@ for (const lag of [false, true]) test(`500 files, 100 equal automatic reads: ${l
   put("/synthetic", Array.from({ length: 500 }, (_, i) => file("file-" + i + ".txt")));
   await settle(p, 1200);
   const original = p.entries.get(""), originalMap = p.entries;
-  expect(original.length).toBe(500); expect(rowBuilds).toBe(500);
+  expect(original.length).toBe(500); expect(rowBuilds).toBe(PAGE_ROWS);
   calls = []; prepares = rowBuilds = draws = c.notifications = c.frames = 0;
   for (let i = 0; i < 100; i++) c.after(i * 1000, () => refresh(p));
   await c.run(c.t + 101000);
@@ -443,4 +453,265 @@ test.skipIf(baseline)("strict wire validation and actual read-only shell/Git on 
     expect(parseDirectory(listAt(root)).some((row: any) => row.name === ".git")).toBe(false);
     console.log(JSON.stringify({ case: "real scratch wire", explicitEmpty: true, nonrepo: true, rowsWithinLimit: bounded.rows.length, limited: bounded.limited, gitMarks: Object.keys(marks).length, literalNewline: true, danglingLink: true }));
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+// Same source/admission workload on the accepted base and changed tree.
+// The row-count assertion deliberately reproduces the unbounded eager
+// construction on the base. Order is independently computed from lanes.
+const files = (n: number) => Array.from({ length: n }, (_, i) => file("file-" + String(i).padStart(4, "0") + ".txt"));
+function nested(n: number) {
+  if (n <= 500) { put("/synthetic", files(n)); return []; }
+  const folders = Array.from({ length: Math.ceil(n / 501) }, (_, i) => "folder-" + String(i).padStart(2, "0"));
+  put("/synthetic", folders.map(dir));
+  let remaining = n - folders.length;
+  for (const path of folders) {
+    const size = Math.min(500, remaining);
+    put("/synthetic/" + path, files(size)); remaining -= size;
+  }
+  return folders;
+}
+async function loaded(n: number) {
+  wait = 1;
+  const folders = nested(n), p = panel();
+  refresh(p);
+  for (const path of folders) p.folders.add(path);
+  await c.run(c.t + 250);
+  return p;
+}
+function expectedOrder(p: any, prefix = "", depth = 0, out: string[] = []) {
+  if (depth > 40) return out;
+  for (const entry of p.entries.get(prefix) ?? []) {
+    if (out.length >= 5000) break;
+    const path = prefix ? prefix + "/" + entry.name : entry.name;
+    out.push(path);
+    if (entry.dir && p.folders.has(path)) expectedOrder(p, path, depth + 1, out);
+  }
+  return out;
+}
+
+for (const n of [50, 200, 500, 1503, 5000]) test.skipIf(baseline)(`bounded eager row regression: ${n} admitted entries`, async () => {
+  const p = await loaded(n);
+  const expected = expectedOrder(p);
+  expect(expected.length).toBe(n);
+  expect([...p.entries.values()].every((list: any[]) => list.length <= 500)).toBe(true);
+  render(p);
+  const maxRows = keys().length;
+  console.log(JSON.stringify({ case: "bounded eager rows", count: n, eager: maxRows, projection: paged ? p.projection.rows.length : n }));
+  expect(maxRows).toBeLessThanOrEqual(40);
+  const projected = p.projection.rows;
+  expect(projected.map((r: any) => r.path)).toEqual(expected);
+  expect(projected.every((r: any, i: number) => r.index === i && Object.isFrozen(r) && p.projection.byPath.get(r.path) === r)).toBe(true);
+  expect(Object.isFrozen(projected)).toBe(true);
+  const walked: string[] = [];
+  while (true) {
+    render(p); expect(keys().length).toBeLessThanOrEqual(40);
+    walked.push(...keys().map(k => k.slice(5)));
+    if (walked.length === n) break;
+    click("files-next");
+  }
+  expect(walked).toEqual(expected);
+  expect(p.projection.rows).toBe(projected);
+  expect(rowBuilds).toBeLessThanOrEqual((Math.ceil(n / 40) + 3) * 40);
+  p.close(); expect(scrollReleased).toBe(true); noActions();
+});
+
+test.skipIf(!paged)("ordinary callbacks, pager keys, off-page + Pane and Reveal use exact row and selection", async () => {
+  const p = await loaded(1503);
+  render(p);
+  expect(byId("files-next").calls).toContainEqual(["tab_stop", [true]]);
+  expect(byId("files-next").calls).toContainEqual(["accessibility_label", ["Next file page"]]);
+  expect(byId("files-tree").calls).toContainEqual(["track_scroll", [p.scroll]]);
+  const first = p.projection.rows[1].path;
+  const retainedClick = handler(byId("file-" + first), "on_click")!;
+  const retainedMenu = handler(byId("file-" + first), "on_mouse_down")!;
+  const retainedNext = handler(byId("files-next"), "on_click")!;
+  click("files-next", "on_key_down", { key: "pagedown" });
+  expect(p.pageStart).toBe(40); expect(scrollRequests.at(-1)).toBe(0);
+  retainedClick({ modifiers: { shift: true } }, c.cx); retainedMenu({ position: {} }, c.cx); retainedNext({}, c.cx);
+  await c.run(c.t + 2); noActions(); expect(p.pageStart).toBe(40);
+  render(p);
+  const path = p.projection.rows[43].path;
+  click("file-" + path, "on_mouse_down", { position: { x: 17, y: 22 } });
+  await c.run(c.t + 2);
+  expect(overlays[0].at).toEqual({ x: 17, y: 22 });
+  expect(overlays[0].props).toEqual({ file: "/synthetic/" + path, root: "/synthetic", space: "owner", on: null, targets: false });
+  overlays = [];
+  click("file-" + path, "on_click", { modifiers: { shift: true } });
+  await c.run(c.t + 2);
+  expect(actions.find(a => a[0] === "pane.split")[1].props.file).toBe("/synthetic/" + path);
+  expect(p.file).toBe(path); actions = [];
+  render(p); const staleReveal = handler(byId("files-reveal"), "on_click")!;
+  click("files-last", "on_key_down", { key: "end" });
+  expect(p.pageStart).toBe(1480); expect(scrollRequests.at(-1)).toBe(0);
+  render(p);
+  expect(keys().length).toBe(23); expect(words(byId("files-pager"))).toContain("1481–1503 / 1503");
+  click("another-document"); await c.run(c.t + 2);
+  expect(actions.find(a => a[0] === "pane.split")[1].props.file).toBe("/synthetic/" + path); actions = [];
+  render(p); staleReveal({}, c.cx); expect(p.pageStart).toBe(1480);
+  click("files-reveal", "on_key_down", { key: "enter" });
+  expect(p.pageStart).toBe(40); expect(scrollRequests.at(-1)).toBe(3);
+  render(p); expect(byId("file-" + path).calls).toContainEqual(["bg", ["selected"]]);
+  click("files-prev", "on_key_down", { key: "pageup" }); expect(p.pageStart).toBe(0);
+  render(p); click("files-next", "on_key_down", { key: "end" }); expect(p.pageStart).toBe(1480);
+  render(p); click("files-first", "on_key_down", { key: "home" }); expect(p.pageStart).toBe(0);
+  render(p); click("file-" + first); await c.run(c.t + 2);
+  expect(shared.get("workspace.document.open").file).toBe("/synthetic/" + first);
+  expect(actions.some(a => a[0] === "pane.split")).toBe(false);
+  p.close(); expect(scrollReleased).toBe(true);
+});
+
+test.skipIf(!paged)("chunked preparation keeps last complete page, anchors by path, no new authority on old rows", async () => {
+  const p = await loaded(200);
+  render(p); click("files-next"); render(p); click("files-next");
+  scrollOffset = 6 + 28 * 7;
+  const anchor = p.projection.rows[p.pageStart + 7].path;
+  const old = p.projection, prior = p.pageStart;
+  render(p); const oldClick = handler(byId("file-" + anchor), "on_click")!;
+  let chunks = 0, publications = 0;
+  const project = p.project.bind(p), publish = p.publishProjection.bind(p);
+  p.project = function* (...args: any[]) {
+    const gen = project(...args);
+    for (;;) { const step = gen.next(); chunks++; if (step.done) return step.value; yield; }
+  };
+  p.publishProjection = (value: any) => { publications++; publish(value); };
+  put("/synthetic", [file("000-new.txt"), ...files(200)]);
+  watch(["000-new.txt"]); await c.run(c.t + 2);
+  expect(p.context.preparing).toBe(true); expect(p.projection).toBe(old);
+  expect(chunks).toBe(1);
+  const pending = render(p); expect(words(pending)).toContain("Updating file list");
+  expect(words(pending)).not.toContain("No files");
+  oldClick({}, c.cx); click("file-" + anchor); // even a new callback on the retained old page is fenced
+  await c.run(c.t + 40);
+  noActions(); expect(p.context.preparing).toBe(false);
+  expect(chunks).toBeGreaterThan(1); expect(publications).toBe(1);
+  expect(p.pageStart).toBe(prior + 1);
+  expect(p.projection.rows[p.pageStart + 7].path).toBe(anchor);
+  expect(scrollRequests.at(-1)).toBe(7);
+  const next = p.projection; chunks = publications = 0;
+  git.set(source("/synthetic"), " M " + anchor + "\0");
+  await settle(p);
+  expect(p.projection).toBe(next); expect(chunks).toBe(0); expect(publications).toBe(0);
+  expect(words(render(p))).toContain("M");
+  gitFault = ok(" M " + anchor); await settle(p);
+  expect(p.projection).toBe(next); expect(words(render(p))).toContain("M?");
+  gitFault = null; await settle(p); expect(p.projection).toBe(next);
+  expect(words(render(p))).not.toContain("M?");
+  // Removed top-visible item falls back to a surviving neighbour.
+  put("/synthetic", [file("000-new.txt"), ...files(200).filter(r => r.name !== anchor)]);
+  watch([anchor]); await c.run(c.t + 50);
+  expect(p.projection.byPath.has(anchor)).toBe(false);
+  expect(p.projection.rows[p.pageStart + 7].path).toBe(old.rows[prior + 8].path);
+  p.close(); noActions();
+});
+
+test.skipIf(!paged)("superseded expansion projection, off-page folder errors, scope and close during preparation", async () => {
+  const p = await loaded(1503);
+  const rootGood = lane(p).good, old = p.projection, firstFolder = "folder-00";
+  scrollOffset = 6 + 28 * 4;
+  render(p); click("file-" + firstFolder + "/file-0000.txt"); await c.run(c.t + 2); actions = [];
+  // The retained tree stays intact while an external child revision is prepared.
+  put("/synthetic/" + firstFolder, files(499)); watch(["child"]);
+  await c.run(c.t + 5);
+  expect(p.context.preparing).toBe(true); expect(p.projection).toBe(old); expect(lane(p).good).toBe(rootGood);
+  render(p); const retiredChild = handler(byId("file-" + firstFolder + "/file-0000.txt"), "on_click")!;
+  const oldLane = lane(p, firstFolder);
+  click("file-" + firstFolder);
+  retiredChild({}, c.cx); await c.run(c.t + 150);
+  expect(oldLane.disposed).toBe(true); expect(p.projection.byPath.has(firstFolder + "/file-0000.txt")).toBe(false);
+  expect(p.projection.byPath.get(firstFolder).open).toBe(false);
+  expect(p.projection.rows[p.pageStart].path).toBe(firstFolder);
+  expect(p.file).toBe(firstFolder + "/file-0000.txt"); noActions();
+  const snapshot = p.projection;
+  faults.set(source("/synthetic/folder-02"), err); await settle(p);
+  expect(p.projection).toBe(snapshot); expect(words(render(p))).toContain("1 other folder read");
+  click("files-last"); render(p);
+  expect(words(render(p))).toContain("folder-02: Last verified data");
+  faults.clear(); await settle(p); expect(p.projection).toBe(snapshot);
+  expect(words(render(p))).not.toContain("Last verified data");
+  // Known scope change while a large projection is between slices.
+  put("/synthetic/folder-02", files(498)); watch(["external"]); await c.run(c.t + 5);
+  expect(p.context.preparing).toBe(true);
+  const oldContext = p.context;
+  active = space("/other"); put("/other", [file("new.txt")]); render(p);
+  await c.run(c.t + 100);
+  expect(oldContext.scan.disposed).toBe(true); expect(oldContext.projectionRequest).toBeNull();
+  expect(p.projection.rows.map((r: any) => r.path)).toEqual(["new.txt"]); expect(watchActive).toBe(1);
+  // Close while a subsequent projection is pending, not just a reader.
+  put("/other", files(500)); watch(["all"]); await c.run(c.t + 2);
+  expect(p.context.preparing).toBe(true);
+  const notices = c.notifications; p.close(); await c.run(c.t + 100);
+  expect(c.notifications).toBe(notices); expect(watchActive).toBe(0); expect(scrollReleased).toBe(true); noActions();
+});
+
+test.skipIf(!paged)("nested depth bound and 5000 total admission retain original traversal", async () => {
+  wait = 1;
+  const p = panel(); refresh(p);
+  // A legal folder chain whose contents extend beyond the render depth.
+  let prefix = "";
+  for (let i = 0; i < 45; i++) {
+    put("/synthetic" + (prefix ? "/" + prefix : ""), [dir("deep"), file("sibling.txt")]);
+    prefix = prefix ? prefix + "/deep" : "deep";
+    p.folders.add(prefix);
+  }
+  put("/synthetic/" + prefix, [file("hidden-by-depth.txt")]);
+  await c.run(c.t + 250);
+  expect(p.projection.rows.map((r: any) => r.path)).toEqual(expectedOrder(p));
+  expect(Math.max(...p.projection.rows.map((r: any) => r.depth))).toBe(40);
+  expect(p.projection.rows.length).toBe(82);
+  p.close();
+});
+
+test.skipIf(!paged)("page request before layout anchors the requested path; failed projection retries equal data", async () => {
+  const p = await loaded(200);
+  const snapshot = p.projection;
+  scrollOffset = 6 + 28 * 15; // last layout belongs to page zero
+  render(p); c.delay = 100;
+  click("files-next"); // do not render the next page yet
+  const requested = snapshot.rows[40].path;
+  put("/synthetic", [file("000-new.txt"), ...files(200)]);
+  watch(["external"]); await c.run(c.t + 30);
+  expect(p.pageStart).toBe(41);
+  expect(p.projection.rows[p.pageStart].path).toBe(requested);
+  expect(scrollRequests.at(-1)).toBe(0);
+  const complete = p.projection, project = p.project.bind(p);
+  p.project = function* () { yield; throw Error("fixture projection interrupted"); };
+  put("/synthetic", [file("000-newer.txt"), ...files(200)]);
+  watch(["external"]); await c.run(c.t + 30);
+  expect(p.projection).toBe(complete);
+  expect(words(render(p))).toContain("File list could not be prepared");
+  const count = prepares;
+  p.project = project;
+  await settle(p); // equal wire data, retry a failed projection only
+  expect(prepares).toBe(count + 1);
+  expect(p.projection.byPath.has("000-newer.txt")).toBe(true);
+  expect(words(render(p))).not.toContain("File list could not be prepared");
+  p.close(); noActions();
+});
+
+test.skipIf(!paged)("5000 admission under expanded, partially read and per-folder limited inputs", async () => {
+  const p = await loaded(5000);
+  const snapshot = p.projection;
+  // First folder has 501 entries, last expands past the global cap.
+  put("/synthetic/folder-00", files(501));
+  put("/synthetic/folder-09", files(500));
+  await settle(p, 250);
+  expect(p.limited).toBe(true);
+  expect(p.projection.rows.length).toBe(5000);
+  expect(p.entries.get("folder-00").length).toBe(500);
+  expect(p.entries.get("folder-09").length).toBe(490);
+  expect(p.projection.rows.map((r: any) => r.path)).toEqual(expectedOrder(p));
+  expect(p.projection.rows).not.toBe(snapshot.rows);
+  const limited = p.projection, before = prepares;
+  await settle(p, 250);
+  expect(p.projection).toBe(limited); expect(prepares).toBe(before);
+  // A stale child retains its last admitted rows and cannot borrow authority
+  // from a healthy parent while pages show other unaffected rows.
+  faults.set(source("/synthetic/folder-09"), { code: 0, stdout: "f\0partial", stderr: "" });
+  await settle(p, 250); expect(p.projection).toBe(limited);
+  expect(words(render(p))).toContain("other folder read needs attention");
+  click("files-last"); render(p);
+  const path = p.projection.rows.at(-1).path;
+  click("file-" + path); await c.run(c.t + 2); noActions();
+  expect(words(render(p))).toContain("Last verified data");
+  p.close();
 });

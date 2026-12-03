@@ -134,6 +134,39 @@ GitHub runs these and more on every pull request (`.github/workflows/check.yml`)
 needs the window's runtime and runs a mod's `init()` for real (it can reach the live app): only on a person's
 machine, and never for `shepherdr-settings` (its init pushes settings to other machines).
 
+### Native Files row budget
+
+Run the isolated `bun test test/native/files-refresh.test.ts` (or the root
+service suite, which runs its wrapper). For an inert native description check,
+copy `mods/workspace-files` to scratch, rename its `main.js` to `files.js`,
+copy `test/fixtures/files-refresh-native.js` as `main.js`, and run
+`herdr-app check <scratch> --print-spec`. This materializes ready, stale and
+missing descriptions with no real Files init or action.
+
+For the SHEP-128 before/after row budget, archive the accepted SHA into a
+scratch directory, then run:
+
+```bash
+python3 test/fixtures/files-row-benchmark.py <accepted archive> "$PWD" <scratch results.json>
+```
+
+The driver runs sequential hidden checks with fictional rows: flat 50/200/500,
+three folders of 500 files (1,503 rows), and 5,000 admitted nested rows. Each
+folder stays within its 500-entry limit. Twenty fresh check processes per
+condition, stopping after two failed checks per version/condition; failures
+are censored, never treated as a timing. It records cold row-only descriptions
+(the SHEP-125 boundary), then whole Files eager views, with/without a 40-row
+builder warm-up and with/without 20,000 bounded adjacent foreground arithmetic
+iterations. The latter is a modest synthetic busy callback, not sustained
+system load. Median, nearest-rank p95, max, successful sample count, failures
+and actual eager row counts are recorded. The changed fixture also times each
+data-generator step and final publication separately; the sum excludes
+cooperative waits. It does not execute the live scan, timers, scope lookup,
+or pointer/keyboard events. Do not run other heavy work during these checks.
+Keep HOME and HERDR_APP_HOME unchanged for the inert native runtime; do not
+start a normal Herdr window, install the branch or check the real mod init.
+The check cannot establish actual layout/paint latency or scroll/focus pixels.
+
 ### Permission-card interaction checks
 
 Use the inert fixtures, not a live request. The native preparation tests in

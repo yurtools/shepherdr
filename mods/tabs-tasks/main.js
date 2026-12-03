@@ -1,4 +1,4 @@
-import { watchTerminalClipboard } from './workspace-store.js';
+import { watchTerminalClipboard, workspaceCall } from './workspace-store.js';
 import { watchRoleInstructions } from './role-launch.js';
 import { watchBrowserTabs } from "./workspace-browser.js";
 import { View, div, svg, image } from "gpui-kit";
@@ -18,7 +18,8 @@ import { watchViews } from "./usage.js";
 import { tabName } from "./core/menus.js";
 import { inRender, panes } from "./live.js";
 import { dirsReady } from "./dirs.js";
-import { watchCompanions } from "./companions.js";
+import { directionFor } from "./companions.js";
+import { watchNativeSwitches } from "./native-switch-controller.js";
 import { watchFeatures, startFeature, featureViewState } from "./features.js";
 import { featureViews } from "./core/spaces.js";
 import { watchSessionHistory, openHistory } from "./session-history.js";
@@ -41,7 +42,7 @@ export default class Tabs extends View {
     this.closeFeatures = watchFeatures(cx, e => toast({ title: "Feature did not open", body: plainError(e), level: "error" }));
     watchSessionHistory(cx, e => toast({ title: "Session did not open", body: plainError(e), level: "error" }));
     watchArtifactTabNames(cx);
-    watchCompanions(cx, e => toast({ title: "View didn't switch", body: plainError(e), level: "error" }));
+    this.closeSwitches = watchNativeSwitches(cx, e => toast({ title: "View didn't switch", body: plainError(e), level: "error" }), { workspaceCall, directionFor });
     // Agents parked behind a chat whose tab or space closed end, as their pane would have (the
     // Agents list did this; the layout has none now).
     cx.timer.every(5000, () => sweep());
@@ -137,7 +138,7 @@ export default class Tabs extends View {
   }
 
   // One copy of Herdr's live lists for the whole render (live.js): past ~50 ms Herdr stops it.
-  close() { this.inboxWait?.dispose(); this.closeFeatures?.(); }
+  close() { this.inboxWait?.dispose(); this.closeFeatures?.(); this.closeSwitches?.(); }
 
   render(cx) {
     return inRender(() => this.draw(cx));

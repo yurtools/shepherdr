@@ -61,6 +61,8 @@ jobs:
           bun web/build-plugins.ts   # web/generated/ (not in git): the plugin list the app imports
           bunx tsc --noEmit -p .
           bun test service core web
+          # Native mod mocks are process-local; keep this controller replay separate.
+          bun test test/native/native-switch.test.ts
           bun run build
       - name: shell scripts parse
         # every script under plain bash (macOS's bash 3.2 is what people run; #908), and one whose first line says sh

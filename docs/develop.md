@@ -44,6 +44,44 @@ coalescing, presentation and dispatch authority. The accepted native and web
 consumers, targeted Chat/Tasks presentation work, unchanged readers and measured
 limits are documented there.
 
+## Native Chat / Terminal switching
+
+The pane header posts an exact, nonce-bound view intent. The persistent
+`tabs-tasks` controller owns it through source-header disposal. It checks live
+space/tab/pane inventories, terminal lifetime and foreground, known account/session
+metadata and local Feature binding, not the rendered header's cached lists.
+A retained shell is not a running agent. Only one structural admission runs
+at once; repeated presses do not queue another swap.
+
+Herdr App 0.1.20 reports `terminal.keep` and `terminal.park` admission before
+model completion. The controller waits for the exact mounted replacement in the
+original tab (including the relative leaf order after implicit-target keep)
+before relabeling or retiring the source. It checks the label and Feature
+receipts and observes removal, ownership and core keep afterward. An uncertain
+receipt leaves the surviving views in place. Retry from an exact surviving
+view reconciles the original transaction; a lost placement receipt cannot
+authorize a second placement. A controller reload does not replay commands.
+The legacy Feature catalog has no atomic view CAS, and the host has no
+conditional, atomic pane replacement or keep target; the checks are refusal
+fences, not guarantees against a simultaneous external host mutation.
+Account/session metadata may be absent for an ordinary newly started agent;
+the switch never resumes or launches it to infer a session.
+
+Companion Terminal views need Herdr's usual display shell. The controller
+confirms the parked agent projection before retiring its Chat; an already
+mounted owner cannot be projected into another leaf by this host. The primary
+owner remains untouched. Linked/native Feature gates and the existing
+not-yet-started Assistant action remain separate.
+
+Run `bun test test/native/native-switch.test.ts` in its own process for the
+exact header and controller replay with inert host tripwires, including
+delayed placements, stale events, reconnect, rejected receipts and burst
+metrics. Its model clock and Bun timings are not native frame or input latency.
+No provider, live Herdr command, permission or policy helper is used.
+Atomic replacement, pane geometry/zoom, draft persistence at disposal and
+actual paint/input latency require independent P2/host work; this switch does
+not change the reader, retained Task panel or permission presentation.
+
 ## Native multi-repository Changes
 
 `mods/workspace-changes/main.js` owns the panel; `repositories.py` provides bounded

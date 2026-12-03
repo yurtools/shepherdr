@@ -22,14 +22,15 @@ async function fakeHc(args:string[]){
   if(args[0]==='get')return getResults.get(args[1])??ok(core.get(args[1])??ts.find(t=>t.address===args[1])??{state:'done'});
   if(args[0]==='read')return ok(screen);
   if(args[0]==='ls'){const [key,value]=args[args.indexOf('--label')+1]?.split('=')??[];return ok({terminals:[...core.values()].filter(t=>(args.includes('--all')||t.state==='live')&&(!args.includes('--label')||t.labels?.[key]===value))});}
+  if(args[0]==='keep'&&switchFixture)core.get(args[1]).keep=true;
   if(args[0]==='label'){const t=core.get(args[1]);if(t)for(const label of args.slice(2)){const at=label.indexOf('=');t.labels[label.slice(0,at)]=label.slice(at+1);}}
   return ok();
  }
-let admissionActive=false;
+let admissionActive=false, switchFixture=false;
 mock.module('gpui-kit',()=>fakeGpuiKit());mock.module('gpui-base',()=>fakeGpuiBase());
 mock.module('herdr',()=>fakeHerdr({
  appHome:()=>'/app',home:()=>'/person',shared:(k:string)=>state?.get(k),setShared:(k:string,v:any)=>state.set(k,v),
- spaces:()=>ss,panes:()=>ps,terminals:()=>ts,machines:()=>[{name:null,layout:'ready'},{name:'remote',layout:'ready'}],
+ spaces:()=>switchFixture?ss.map(s=>({...s,tabs:s.tabs.map((t:any)=>({...t,panes:ps.filter(p=>p.tab===t.id).length}))})):ss,panes:()=>ps,terminals:()=>ts,machines:()=>[{name:null,layout:'ready'},{name:'remote',layout:'ready'}],
  focused:()=>({...focus}),props:()=>props,layout:()=>tree,theme:()=>new Proxy({},{get:()=> '#444444'}),settings:()=>({zoom:1}),keys:()=>[],window:()=>({platform:'linux'}),
  knownAgents:async()=>[{key:'codex',name:'Codex',installed:true,run:['codex']}],
  readTextFile:async(path:string)=>path.endsWith('/task-fixture.json')?JSON.stringify({folder:'/project',prefix:'T',tasks:[{id:1,title:'One',space:'space',state:'running'},{id:2,title:'Two',space:'space',state:'running'}]}):path.endsWith('workspace-folders.json')?'{}':JSON.stringify(cfg),
@@ -58,7 +59,7 @@ mock.module('herdr',()=>fakeHerdr({
    calls.push(['workspace',args]);
    if(args[1]==='features')return ok({features:featureRows});
    if(args[1]==='feature-get')return ok(featureRows.find(r=>r.id===JSON.parse(args[2]).id));
-   if(args[1]==='feature-update'){const update=JSON.parse(args[2]);featureRows=featureRows.map(r=>r.id===update.id?{...r,...update}:r);}
+   if(args[1]==='feature-update'){const update=JSON.parse(args[2]);featureRows=featureRows.map(r=>r.id===update.id?{...r,...update}:r);if(switchFixture)return ok(featureRows.find(r=>r.id===update.id));}
    return ok();
   }
   if(bin==='git')return ok('/project');
@@ -69,11 +70,14 @@ mock.module('herdr',()=>fakeHerdr({
   if(name==='pane.focus')focus.pane=data.pane;
   if(name==='terminal.keep'){
    if(failKeep)return {code:1,stdout:'{}',stderr:'fixture refusal'};
+   if(switchFixture){ps.push({pane:'role-pane',tab:focus.tab,terminal:data.terminal});focus.pane='role-pane';core.get(data.terminal).keep=true;}
    return ok({tab:'role-tab',pane:'role-pane',terminal:data.terminal});
   }
   if(name==='tab.new'&&data.mod==='chat')return ok({tab:'role-tab',pane:'role-pane'});
   if(name==='space.new')return ok({space:'new-space'});
-  if(name==='pane.split')return ok({pane:'extra-pane'});
+  if(name==='pane.split'){if(switchFixture){ps.push({pane:'extra-pane',tab:focus.tab,mod:data.mod});focus.pane='extra-pane';}return ok({pane:'extra-pane'});}
+  if(switchFixture&&name==='terminal.park'){ps=ps.filter(p=>p.terminal!==data.terminal);core.get(data.terminal).keep=false;}
+  if(switchFixture&&name==='pane.close')ps=ps.filter(p=>p.pane!==data.pane);
   return ok();
  }
 }));
@@ -85,11 +89,13 @@ const F=await import('../../mods/tabs-tasks/features.js');
 const {default:NewMenu}=await import('../../mods/new-menu-tasks/main.js');
 const B=await import('../../mods/pane-chat/companions.js');
 const {default:Pane}=await import('../../mods/pane-chat/main.js');
+const S=await import('../../mods/tabs-tasks/native-switch-controller.js');
+const {workspaceCall}=await import('../../mods/tabs-tasks/workspace-store.js');
 const {openTaskThread}=await import('../../mods/chat/panel.js');
 const spec=()=>({slot:'slot',space:ss[0],folder:'/project',role:'coordinator',template:'assistant',settings:cfg.everywhere.coordinator});
 const launches=()=>calls.filter(c=>c[0]==='hc'&&c[1][0]==='run');
 beforeEach(()=>{
- admissionActive=false;serial=0;state=new Map();ps=[];ts=[];core=new Map();calls=[];files=[];props={};holdRun=null;runRelease=null;sent=true;failKeep=false;runTimeout=false;
+ admissionActive=false;switchFixture=false;serial=0;state=new Map();ps=[];ts=[];core=new Map();calls=[];files=[];props={};holdRun=null;runRelease=null;sent=true;failKeep=false;runTimeout=false;
  getResults=new Map();screen='';lookups=[];featureRows=[];unavailableHomes=new Set();
  ss=[{id:'space',folder:'/project',machine:null,active:true,tabs:[]}];focus={space:'original-space',pane:'original-pane'};
  tree={id:'tasks-thread-body',active:'tasks-thread-chat'};
@@ -389,6 +395,15 @@ test('a stale linked Feature Chat cannot follow or focus a local twin of its bar
  expect(chat.addr).toBe('peer/t1');
 });
 
+function switchOwner(record:any,owner:any,pane:string){
+ switchFixture=true;Object.assign(owner,{created_ms:101,pid:51,keep:true});featureRows=[record];
+ focus={space:'space',tab:'actual-tab',pane};
+ let tick:any,work:Promise<any>[]=[];
+ const cx:any={notify(){},timer:{every(_ms:number,f:any){tick=()=>f(cx);}},sleep:async()=>{},spawn:(fn:any)=>{const job=Promise.resolve(fn(cx));work.push(job);return job;}};
+ S.watchNativeSwitches(cx,(e:any)=>{throw e;},{workspaceCall,tabOrder:async()=>ps.filter(p=>p.tab===focus.tab).map(p=>p.pane)});
+ return {cx,drain:async()=>{tick();await Promise.all(work.splice(0));}};
+}
+
 test('switching a running Feature with a stale saved pane keeps the same owner and saves both views',async()=>{
  const record={id:'feature-one',space:'space',folder:'/project',name:'One',kind:'codex',session:'saved-session',home:'/account-two',terminal:'owner'};
  const owner={address:'owner',state:'live',status:{app:'codex',state:'done'},foreground:{name:'codex',pid:52},labels:{'herdr.role':'feature','herdr.feature':record.id,'herdr.coordinator.space':'space','herdr.chat.slot':'feature-feature-one'}};
@@ -397,19 +412,19 @@ test('switching a running Feature with a stale saved pane keeps the same owner a
  const terminal={pane:'actual-pane',tab:'actual-tab',terminal:'owner',app:'codex'};
  ss[0].tabs=[{id:'actual-tab',name:'One',named:true}];ps=[terminal];
  state.set('workspace.features',[record]);state.set('coordinator.slots',{'feature-feature-one':{feature:record.id,space:'space',pane:'stale-pane',tab:'stale-tab'}});
- const header:any=Object.create(Pane.prototype);const work:Promise<any>[]=[],cx:any={notify(){},spawn:(fn:any)=>{const job=Promise.resolve(fn(cx));work.push(job);return job;}};
- header.toChat(terminal,cx);await Promise.all(work);
+ const header:any=Object.create(Pane.prototype),{cx,drain}=switchOwner(record,owner,'actual-pane');
+ header.toChat(terminal,cx);await drain();
  const split=calls.find(c=>c[0]==='pane.split')?.[1];expect(split).toMatchObject({pane:'actual-pane',mod:'chat'});
- expect(JSON.parse(split.props)).toMatchObject({terminal:'owner',feature:record.id,featureRecord:{session:record.session,home:record.home}});
+ expect(split.props).toMatchObject({terminal:'owner',feature:record.id,featureRecord:{session:record.session,home:record.home}});
  expect(core.get('owner').labels['herdr.chat']).toBe('extra-pane');expect(core.get('worker').labels['herdr.chat']).toBeUndefined();
  expect(state.get('coordinator.slots')['feature-feature-one']).toMatchObject({tab:'actual-tab',pane:'extra-pane'});
- expect(calls.filter(c=>c[0]==='workspace'&&c[1][1]==='feature-update').map(c=>JSON.parse(c[1][2]))).toEqual([{id:record.id,pane:'extra-pane',tab:'actual-tab',view:'chat'}]);
+ expect(calls.filter(c=>c[0]==='workspace'&&c[1][1]==='feature-update').map(c=>JSON.parse(c[1][2]))).toEqual([{id:record.id,space:record.space,pane:'extra-pane',tab:'actual-tab',view:'chat'}]);
  expect(calls).toContainEqual(['terminal.park',{terminal:'owner'}]);
- ps=[{pane:'extra-pane',tab:'actual-tab',mod:'chat'}];header.toTerminal('extra-pane',cx);await Promise.all(work);
+ ps=[{pane:'extra-pane',tab:'actual-tab',mod:'chat'}];header.toTerminal('extra-pane',cx);await drain();
  expect(calls).toContainEqual(['terminal.keep',{terminal:'owner',place:'right'}]);
  expect(core.get('owner').labels['herdr.chat']).toBe('');expect(launches()).toEqual([]);
  expect(state.get('coordinator.slots')['feature-feature-one']).toMatchObject({tab:'actual-tab',pane:'role-pane'});
- expect(calls.filter(c=>c[0]==='workspace'&&c[1][1]==='feature-update').map(c=>JSON.parse(c[1][2])).at(-1)).toEqual({id:record.id,pane:'role-pane',tab:'actual-tab',view:'terminal'});
+ expect(calls.filter(c=>c[0]==='workspace'&&c[1][1]==='feature-update').map(c=>JSON.parse(c[1][2])).at(-1)).toEqual({id:record.id,space:record.space,pane:'role-pane',tab:'actual-tab',view:'terminal'});
 });
 
 // SHEP-42: the actual YUR-011 hc get succeeded with state=live, status.app=codex,
@@ -442,9 +457,9 @@ test('SHEP-42: switched YUR-011 follows the live process even when successful ar
  delete owner.labels['herdr.chat'];owner.keep=true;
  const terminal={pane:'actual-pane',tab:'actual-tab',terminal:owner.address,app:'codex'};
  ps=[terminal];state.set('coordinator.slots',{'feature-feature-one':{feature:record.id,space:record.space,pane:'stale-pane',tab:'stale-tab'}});
- const header:any=Object.create(Pane.prototype),work:Promise<any>[]=[],cx:any={notify(){},spawn:(fn:any)=>{const job=Promise.resolve(fn(cx));work.push(job);return job;}};
- header.toChat(terminal,cx);await Promise.all(work);
- const split=JSON.parse(calls.find(c=>c[0]==='pane.split')[1].props);
+ const header:any=Object.create(Pane.prototype),{cx,drain}=switchOwner(record,owner,'actual-pane');
+ header.toChat(terminal,cx);await drain();
+ const split=calls.find(c=>c[0]==='pane.split')[1].props;
  expect(split).toMatchObject({terminal:owner.address,feature:record.id,featureRecord:{session:record.session,home:record.home}});
  ps=[{pane:'extra-pane',tab:'actual-tab',mod:'chat'}];owner.keep=false;
  await locate();

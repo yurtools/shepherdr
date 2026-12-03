@@ -15,9 +15,9 @@
 
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { props, run, theme, home, exec, hc, notify, nextCommand, shared, setShared, openOverlay, focused } from "herdr";
+import { props, run, theme, home, nextCommand, shared, setShared, openOverlay, focused } from "herdr";
 import { panes, terminals, spaces, inRender } from "./live.js";
-import { spaceName, chatPane, chatLabel, featureViews, isFeatureAssistant } from "./core/spaces.js";
+import { spaceName, chatPane, featureViews, isFeatureAssistant } from "./core/spaces.js";
 import { apSpace, apWatch, apPoll, apGroup, apHeartbeatLink, COMPACT_BELOW } from "./autopilot.js";
 import { button as uiButton, segmented, TEXT, RADIUS, toast, plainError } from "./ui.js";
 import { on as addonOn } from "./addons.js";
@@ -25,14 +25,11 @@ import { on as addonOn } from "./addons.js";
 import { endAgent } from "./core/menus.js";
 import { companionFor, boundAgent, closeCompanion, requestCompanionMode, companionAgent } from "./companions.js";
 import { popupBounds, popupAt } from "./popup.js";
-import { workspaceCall } from "./workspace-store.js";
+import { switchSource, requestNativeSwitch, switchPending } from "./native-switch.js";
 import { nativeFeatureRef, queueNativeFeature } from "./native-feature-routing.js";
-import { remoteMachine, remoteTerminal, reopenRemote, foregroundKind } from "./core/remote-session.js";
+import { remoteMachine } from "./core/remote-session.js";
 
 const CHAT = "chat";
-const LABEL = "herdr.chat";
-// When a toggle last swapped a pane (every copy of this build shares it).
-let lastSwap = 0;
 
 function icon(p, size, color) {
   if (!p?.icon) return null;
@@ -49,12 +46,6 @@ function folder(cwd) {
 const chatty = (p) => Boolean(p?.terminal) && (["claude-code", "codex"].includes(p.app) || ["claude", "codex"].includes(p.program?.key) ||
   (remoteMachine(p.terminal) && terminals().some(k=>k.address===p.terminal&&(k.labels?.["herdr.resume"]||k.labels?.["herdr.chat.origin"]||k.labels?.["herdr.role"]==="coordinator"))));
 
-const chatPanes = () => new Set(panes().filter((p) => p.mod === CHAT).map((p) => p.pane));
-// The chat pane showing a terminal, if one is open.
-function chatOf(terminal) {
-  const c = chatPane(terminals().find((x) => x.address === terminal));
-  return c && chatPanes().has(c) ? c : null;
-}
 // A Coordinator tab's chat with no agent yet (mods/coordinator records it in shared
 // "coordinator.slots"): it has the switch too; Terminal starts its agent first (mods/chat).
 const lazySlot = (pane) => Object.values(shared("coordinator.slots") ?? {}).find((r) => r?.pane === pane) ?? null;
@@ -63,24 +54,8 @@ function featureOf(pane) {
   return featureViews({ features: shared('workspace.features') ?? [], spaces: spaces(), panes: panes(), terminals: terminals(),
     slots: shared('coordinator.slots') ?? {}, companions: shared('workspace.companions') ?? {} }).byPane.get(pane);
 }
-async function bindFeature(record, pane, tab, view) {
-  if (!record || !pane) return;
-  setShared('coordinator.slots', { ...(shared('coordinator.slots') ?? {}),
-    [`feature-${record.id}`]: { feature: record.id, space: record.space, folder: record.folder, pane, tab } });
-  await workspaceCall('feature-update',{id:record.id,pane,tab,view});
-}
-
 // The agent a chat pane shows.
 const agentOf = (chat) => terminals().find((x) => chatPane(x) === chat && x.state === "live")?.address ?? null;
-
-// One app command, waited for (the swap's steps must go in order).
-async function app(name, args) {
-  const r = await exec("herdr-app", ["do", name, ...Object.entries(args).flatMap(([k, v]) => [`--${k}`, typeof v === "string" ? v : JSON.stringify(v)])]);
-  let out = {};
-  try { out = JSON.parse(r.stdout || "{}"); } catch {}
-  if (r.code !== 0 || out.error) throw new Error(out.error || r.stderr.trim() || `${name} failed`);
-  return out;
-}
 
 // A parked agent, shown in a chat pane: what the header shows for it.
 function parked(terminal) {
@@ -96,26 +71,21 @@ export default class Pane extends View {
     // An Assistant's header: its Autopilot, looked at again now and then (the scheduler changes it).
     cx.timer.every(4000, (cx) => apPoll(this, cx));
     this.opening = false;
-    // A copy just started (the swap's new pane) may still be handed the toggle that made it:
-    // it would swap straight back. Toggles go to copies at least 2 s old, one swap per 3 s.
-    this.born = Date.now();
     // "pane-chat.toggle" (a key, or `herdr-app do`): the focused pane switches.
     // The host cancels the pending receive when this copy closes or reloads.
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
         const self = this.me();
-        if (!self?.focused) continue;
-        if (c === "close-view") { if (companionFor(self.pane)) closeCompanion(self.pane); continue; }
+        if (!self || focused()?.pane !== self.pane) continue;
+        if (c === "close-view") { if (companionFor(self.pane) && !switchPending(self.pane)) closeCompanion(self.pane); continue; }
         if (c === "wide" || c === "comfortable") { setShared("chat.width", c); continue; }
         if (c === "beside") { this.openBeside(self.pane); continue; }
         if (c !== "toggle") continue;
-        if (Date.now() - this.born < 2000 || Date.now() - lastSwap < 3000) continue;
-        lastSwap = Date.now();
         const extra = companionFor(self.pane);
-        if (extra) this.extraMode(extra, extra.mode === "terminal" ? "chat" : "terminal", cx);
-        else if (self.mod === CHAT) { if (agentOf(self.pane)) this.toTerminal(self.pane, cx); }
-        else if (chatty(self)) this.toChat(self, cx);
+        if (extra) this.extraMode(extra, extra.mode === "terminal" ? "chat" : "terminal", cx, switchSource(self.pane), true);
+        else if (self.mod === CHAT) { if (agentOf(self.pane)) this.toTerminal(self.pane, cx, switchSource(self.pane), true); }
+        else if (chatty(self)) this.toChat(self, cx, switchSource(self.pane), true);
       }
     });
   }
@@ -124,7 +94,10 @@ export default class Pane extends View {
     return panes().find((p) => p.pane === props()?.pane);
   }
 
-  extraMode(record, mode, _cx) { requestCompanionMode(record, mode); }
+  extraMode(record, mode, _cx, source, key = false) {
+    try { requestCompanionMode(record, mode, source, key); }
+    catch (e) { toast({ title: "View didn't switch", body: plainError(e), level: "info" }); }
+  }
 
   openBeside(pane) {
     openOverlay({ mod: "workspace-agents", kind: "popup", width: 420, height: 360,
@@ -151,91 +124,42 @@ export default class Pane extends View {
       .child(svg(`mods/pane-chat/${icon}.svg`).size(14));
   }
 
-  // Terminal → Chat: the chat takes this agent pane's spot.
-  toChat(p, cx) {
-    const native=nativeFeatureRef(p.pane,p.terminal);
-    if(native){try{queueNativeFeature({...native,type:'swap',mode:'chat'});}catch(e){toast({title:plainError(e),level:'info'});}return;}
-    const open = chatOf(p.terminal);
-    if (open) { run("pane.focus", { pane: open }); return; }
-    if (this.busy) return;
-    this.busy = true;
-    const terminal = p.terminal;
-    if(terminals().some(k=>k.address===terminal&&k.labels?.['herdr.role']==='feature'&&
-        (remoteMachine(terminal)||k.labels?.['herdr.feature.start']))){
-      this.busy=false;toast({title:'Linked Feature Assistants are not enabled yet.',level:'info'});return;
-    }
-    const feature = featureOf(p.pane);
-    cx.spawn(async (cx) => {
-      try {
-        if(remoteMachine(terminal)){
-          const before=await remoteTerminal(hc,terminal);
-          // Do not park a retained shell or an unverified remote process.
-          if(!foregroundKind(before.t))await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},terminal,before.stamp);
-          if(!panes().some(x=>x.pane===p.pane&&x.terminal===terminal))throw new Error("The terminal view changed. Reopen Chat again.");
-        }
-        const out = await app("pane.split", { direction: "right", pane: p.pane, mod: CHAT, props: { terminal,
-          ...(feature ? {role:'feature',template:'feature',slot:`feature-${feature.id}`,feature:feature.id,space:feature.space,folder:feature.folder,settings:feature.settings,featureRecord:feature} : {}) } });
-        if (!out.pane) throw new Error("Herdr didn't open the chat");
-        // The agent knows its chat: if that pane goes with its tab or space, the agents list
-        // ends the agent (parked.js sweep), as closing its own pane would have.
-        await hc(["label", terminal, `${LABEL}=${chatLabel(out.pane)}`]);
-        await bindFeature(feature, out.pane, p.tab, 'chat');
-        run("pane.focus", { pane: out.pane });
-        // Last: parking removes this pane, and this header with it. The chat turns core keep
-        // back on once the park has gone through (mods/chat).
-        await app("terminal.park", { terminal });
-      } catch (e) {
-        toast({ title: "Chat didn't open", body: plainError(e), level: "error" });
-      }
-      this.busy = false;
-      cx.notify();
-    });
+  // Both entry points bind the rendered source, not whichever view happens to
+  // be focused when the persistent controller receives the request.
+  toChat(p, _cx, source = switchSource(p.pane), key = false) {
+    const native = nativeFeatureRef(p.pane, p.terminal);
+    if (native) { try { queueNativeFeature({ ...native, type: 'swap', mode: 'chat' }); }
+      catch (e) { toast({ title: plainError(e), level: 'info' }); } return; }
+    this.switchMode(source, "chat", key);
   }
 
-  // Chat → Terminal: the agent's terminal gets a pane beside the chat, then the chat closes,
-  // so the terminal is back in the same spot.
-  toTerminal(chat, cx) {
-    const terminal = agentOf(chat);
-    const native=nativeFeatureRef(chat,terminal);
-    if(native){try{queueNativeFeature({...native,type:'swap',mode:'terminal'});}catch(e){toast({title:plainError(e),level:'info'});}return;}
-    if(terminals().some(k=>k.address===terminal&&k.labels?.['herdr.role']==='feature'&&
-        (remoteMachine(terminal)||k.labels?.['herdr.feature.start']))){
-      toast({title:'Linked Feature Assistants are not enabled yet.',level:'info'});return;
-    }
-    const live = Boolean(terminal);
-    // Not running, or still in a pane of its own (a chat opened beside it): just close the chat.
-    const own = live && panes().find((x) => x.terminal === terminal);
-    const feature = featureOf(chat), tab = panes().find(p => p.pane === chat)?.tab;
-    if (!live || own) {
-      const zoomed = panes().find((x) => x.pane === chat)?.zoomed;
-      if (own) bindFeature(feature, own.pane, own.tab, 'terminal').catch(e=>toast({title:'Could not remember Feature view',body:plainError(e),level:'error'}));
-      run("pane.close", { pane: chat });
-      if (terminal) hc(["label", terminal, `${LABEL}=`]);
-      if (own) { if (zoomed && own.zoomed) run("pane.zoom", { pane: own.pane }); run("pane.focus", { pane: own.pane }); }
-      return;
-    }
-    if (this.busy) return;
-    this.busy = true;
-    cx.spawn(async (cx) => {
-      try {
-        await app("pane.focus", { pane: chat });
-        const out = await app("terminal.keep", { terminal, place: "right" });
-        await hc(["label", terminal, `${LABEL}=`]);
-        await bindFeature(feature, out.pane, tab, 'terminal');
-        if (out.pane) run("pane.focus", { pane: out.pane });
-        // Last: closing the chat removes this header too.
-        await app("pane.close", { pane: chat });
-      } catch (e) {
-        toast({ title: "Terminal didn't come back", body: plainError(e), level: "error" });
-      }
-      this.busy = false;
-      cx.notify();
-    });
+  toTerminal(chat, _cx, source = switchSource(chat), key = false) {
+    const native = nativeFeatureRef(chat, source?.owner.address ?? agentOf(chat));
+    if (native) { try { queueNativeFeature({ ...native, type: 'swap', mode: 'terminal' }); }
+      catch (e) { toast({ title: plainError(e), level: 'info' }); } return; }
+    this.switchMode(source, "terminal", key);
+  }
+
+  switchMode(source, mode, key) {
+    try {
+      if (!source) throw new Error("That agent view is no longer verified.");
+      requestNativeSwitch(source, mode, { key });
+    } catch (e) { toast({ title: "View didn't switch", body: plainError(e), level: "info" }); }
+  }
+
+  startLazyTerminal(pane, slot) {
+    // Starting a not-yet-started Assistant is a distinct existing action,
+    // never a fallback for a failed same-session switch.
+    const p = switchSource(pane);
+    if (p || switchPending(pane) || !slot || !panes().some(x => x.pane === pane && x.mod === CHAT) ||
+        agentOf(pane) || JSON.stringify(lazySlot(pane)) !== JSON.stringify(slot)) return;
+    setShared("chat.startreq", { pane, at: Date.now() });
   }
 
   // A chat pane's ✕ does what an agent pane's does: ends the agent, and the pane goes. It asks
   // first, in the header itself ("End Claude Code?" End agent / Cancel): this.ending.
   closeChat(chat) {
+    if (switchPending(chat)) return;
     if (companionFor(chat)) { closeCompanion(chat); return; }
     const native=nativeFeatureRef(chat,agentOf(chat));
     if(native){try{queueNativeFeature({...native,type:'close'});}catch(e){toast({title:plainError(e),level:'info'});}return;}
@@ -246,15 +170,16 @@ export default class Pane extends View {
   }
 
   closePane(pane) {
+    if (switchPending(pane)) return;
     const native=nativeFeatureRef(pane);
     if(native){try{queueNativeFeature({...native,type:'close'});}catch(e){toast({title:plainError(e),level:'info'});}return;}
     run('pane.close',{pane});
   }
 
   // Chat | Terminal: the shared switch (ui.js segmented), as the task view's header has it.
-  switcher(t, id, chatMode, onChat, onTerminal) {
+  switcher(t, id, chatMode, onChat, onTerminal, pending = false) {
     return segmented(id, [["chat", "Chat"], ["terminal", "Terminal"]], chatMode ? "chat" : "terminal",
-      (v, _e, cx) => (v === "chat" ? onChat(cx) : onTerminal(cx)));
+      (v, _e, cx) => (v === "chat" ? onChat(cx) : onTerminal(cx)), { disabled: pending });
   }
 
   // One copy of Herdr's live lists for the whole render (live.js): past ~50 ms Herdr stops it.
@@ -273,7 +198,7 @@ export default class Pane extends View {
     const entry = agent ? { terminal: agent } : null;
     // The new header owns the display attachment: closing the replaced pane disposes its
     // caller. Wait until that old pane has gone, then attach only a missing projection.
-    if (extra?.mode === "terminal" && (!extra.changing || Date.now() - extra.changing > 5000) && !panes().some(p => p.pane === extra.pendingPane) && agent && self.focused && !this.projecting && focused()?.shown !== agent) {
+    if (!switchPending(self.pane) && extra?.mode === "terminal" && (!extra.changing || Date.now() - extra.changing > 5000) && !panes().some(p => p.pane === extra.pendingPane) && agent && self.focused && !this.projecting && focused()?.shown !== agent) {
       this.projecting = true;
       cx.timer.after(0, (cx) => {
         if (focused()?.pane === self.pane && focused()?.shown !== agent) {
@@ -302,7 +227,11 @@ export default class Pane extends View {
     const pic = featureId ? svg("mods/coordinator/network.svg").size(14).flex_none().text_color(t.dim) : art !== null ? svg("mods/artifacts/artifacts.svg").size(14).flex_none().text_color(t.dim) : icon(p.program, 14, t.dim);
     const st = p.status;
     const pane = self.pane;
+    // Retained descriptions may outlive the live pane. Capture the exact
+    // rendered identity using the lists already read in this render.
     const canSwitch = extra ? Boolean(agent) : chatMode ? Boolean(entry) || Boolean(lazy) : chatty(self);
+    const source = canSwitch ? switchSource(pane, panes(), terminals(), spaces()) : null;
+    const pending = switchPending(pane);
     // An Assistant (chat or terminal): its Autopilot switch on the right, before the hover buttons (none while the
     // Autopilot add-on is off).
     const apFor = !featureId && addonOn("autopilot") ? apSpace(agent ?? (chatMode ? null : self.terminal), lazy || null) : null;
@@ -334,7 +263,7 @@ export default class Pane extends View {
         .text_color(t.dim).cursor_pointer().hover(s => s.bg(t.hover))
         .on_click((_e, cx) => { cx.stop_propagation(); setShared("chat.width", shared("chat.width") === "comfortable" ? "wide" : "comfortable"); })
         .child(shared("chat.width") === "comfortable" ? "Comfortable" : "Wide")))
-      .when(Boolean(extra), el => el.child(this.button(t, `ph-view-close-${pane}`, "close", null, null, () => closeCompanion(pane))))
+      .when(Boolean(extra), el => el.child(this.button(t, `ph-view-close-${pane}`, "close", null, null, () => { if (!switchPending(pane)) closeCompanion(pane); })))
       // The status in words, right-aligned with the controls: "Working…" with its spinner, "Needs you", nothing at
       // rest (done is the normal state, no mark).
       .when(st === "working", el => el.child(h_flex().flex_none().gap(6).items_center().text_color(t.muted)
@@ -358,8 +287,8 @@ export default class Pane extends View {
         .when(!entry && !extra, el => el.child(this.button(t, `ph-x-${pane}`, "close", null, null, () => this.closePane(pane))))
         .when(Boolean(entry) && !extra, el => el.child(this.button(t, `ph-x-${pane}`, "close", null, null, () => { if(terminals().find(k=>k.address===entry?.terminal||k.address===entry?.address)?.labels?.["herdr.feature"])this.closeChat(pane);else this.ending = true; }))))
       .when(canSwitch, (el) => el.child(this.switcher(t, `ph-mode-${pane}`, chatMode,
-        (cx) => extra ? this.extraMode(extra, "chat", cx) : this.toChat(self, cx),
+        (cx) => extra ? this.extraMode(extra, "chat", cx, source) : this.toChat(self, cx, source),
         // No agent yet: the chat starts it (no first message) and then shows its terminal.
-        (cx) => extra ? this.extraMode(extra, "terminal", cx) : (lazy && !agentOf(pane) ? setShared("chat.startreq", { pane, at: Date.now() }) : this.toTerminal(pane, cx)))));
+        (cx) => extra ? this.extraMode(extra, "terminal", cx, source) : (lazy && !source ? this.startLazyTerminal(pane, lazy) : this.toTerminal(pane, cx, source)), pending)));
   }
 }

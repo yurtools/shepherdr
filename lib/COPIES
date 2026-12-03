@@ -79,6 +79,7 @@ pdf-render.py: workspace-document artifacts
 
 popup.js: chat newspace shepherdr-settings pane-chat
 companions.js: chat pane-chat workspace-agents tabs-tasks workspace-sessions
+native-switch.js: chat pane-chat workspace-agents tabs-tasks workspace-sessions
 
 session-history.js: chat tabs-tasks workspace-sessions
 

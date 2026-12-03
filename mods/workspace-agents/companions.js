@@ -7,6 +7,7 @@ import { startRole } from './role-launch.js';
 import { readShepherdr, shepherdrFor } from './coordinator.js';
 import { nativeFeatureRef, queueNativeFeature, REMOTE_FEATURES_GATED } from "./native-feature-routing.js";
 import { projectFolder } from './project-folder.js';
+import { requestNativeSwitch, switchSource, switchPending } from "./native-switch.js";
 const KEY = "workspace.companions";
 export const companionRecords = () => shared(KEY) ?? {};
 export function companionPane(id) { return companionRecords()[id]?.pane ?? null; }
@@ -30,6 +31,7 @@ export function companionAgent(id, terminal) {
   if (record.mode === "terminal") run("terminal.show", { pane: record.pane, terminal });
 }
 export function closeCompanion(pane) {
+  if (switchPending(pane)) return;
   const native=companionFor(pane);
   if(native?.featureKey){queueNativeFeature({type:'companion-close',scope:native.scope,id:native.featureBinding.id,request:native.featureBinding.request,companion:native.id,pane,tab:native.tab,terminal:native.terminal});return;}
   const records = { ...companionRecords() };
@@ -47,7 +49,7 @@ export function replacementDirection(node, pane) {
   }
   return null;
 }
-async function directionFor(pane) {
+export async function directionFor(pane) {
   try {
     const machine = pane.pane.includes("/") ? pane.pane.split("/")[0] : null;
     const request = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "doc.get", params: { name: "herdr-app" } }) + "\n";
@@ -57,41 +59,6 @@ async function directionFor(pane) {
     return replacementDirection(tab?.root, String(pane.pane).split("/").pop()) ?? "down";
   } catch { return "down"; }
 }
-export async function companionMode(record, mode) {
-  if(record?.featureKey){queueNativeFeature({type:'companion-swap',scope:record.scope,id:record.featureBinding.id,request:record.featureBinding.request,companion:record.id,pane:record.pane,tab:record.tab,terminal:record.terminal,mode});return;}
-  if (!record || (record.changing && Date.now() - record.changing < 5000)) return;
-  const agent = boundAgent(record), old = panes().find(p => p.pane === record.pane);
-  if (!old || (mode === "terminal" && !agent)) return;
-  // A raw terminal must live in a terminal pane: terminal.show on a mod pane is accepted by Herdr,
-  // but the mod keeps drawing. The temporary shell is only a display host, never another agent.
-  if (mode === "terminal" && old.terminal) {
-    if (focused()?.pane !== old.pane || focused()?.shown !== agent.address) run("terminal.show", { pane: old.pane, terminal: agent.address });
-    return;
-  }
-  if (mode === "chat" && old.mod === "chat") {
-    setShared(KEY, { ...companionRecords(), [record.id]: { ...record, mode, changing: null } }); return;
-  }
-  setShared(KEY, { ...companionRecords(), [record.id]: { ...record, changing: Date.now() } });
-  let made = null;
-  try {
-    const direction = await directionFor(old);
-    const out = await app("pane.split", { direction, pane: old.pane,
-      ...(mode === "chat" ? { mod: "chat", props: { companion: record.id, terminal: agent?.address ?? record.terminal } } : {}) });
-    made = out.pane;
-    if (!made) throw new Error("Herdr didn't return the new pane.");
-    setShared(KEY, { ...companionRecords(), [record.id]: { ...record, pane: made, mode, changing: null,
-      pendingPane: old.pane, terminal: agent?.address ?? record.terminal } });
-    await app("pane.focus", { pane: made });
-    // LAST: this disposes the calling header and may abort this async continuation. The new
-    // header attaches the terminal after pendingPane has disappeared; it owns that context.
-    await app("pane.close", { pane: old.pane });
-  } catch (error) {
-    setShared(KEY, { ...companionRecords(), [record.id]: { ...record, changing: null } });
-    if (made) await app("pane.close", { pane: made }).catch(() => {});
-    throw error;
-  }
-}
-
 // Only agents belonging to this space, including task workers labelled for the space.
 // Program labels come from Herdr, so two accounts running the same CLI stay distinguishable.
 export function besideChoices(pane, { includeSelf = false, spaceId = null } = {}) {
@@ -170,24 +137,14 @@ export async function openBeside(pane, choice) {
   return out.pane;
 }
 
-// Pane headers can be recreated when their split is nested. The persistent tab bar owns
-// structural swaps; a header only posts a request and never waits on its own replacement.
-export function requestCompanionMode(record, mode) {
-  setShared("workspace.viewreq", { id: record.id, mode, at: Date.now(), nonce: Math.random() });
-}
-export function watchCompanions(cx, onError) {
-  let seen = shared("workspace.viewreq")?.nonce;
-  cx.timer.every(150, (cx) => {
-    const req = shared("workspace.viewreq");
-    if (!req || req.nonce === seen) return;
-    seen = req.nonce;
-    if (Date.now() - req.at > 10000 || !["chat", "terminal"].includes(req.mode)) return;
-    const record = companionRecords()[req.id];
-    if (!record) return;
-    cx.spawn(async (cx) => {
-      try { await companionMode({ id: req.id, ...record }, req.mode); }
-      catch (e) { onError(e); }
-      cx.notify();
-    });
-  });
+// Both primary and extra views post to the same persistent controller. A
+// retained companion callback must still name the exact displayed record.
+export function requestCompanionMode(record, mode, source = switchSource(record?.pane), key = false) {
+  if (record?.featureKey) {
+    queueNativeFeature({type:'companion-swap',scope:record.scope,id:record.featureBinding.id,request:record.featureBinding.request,companion:record.id,pane:record.pane,tab:record.tab,terminal:record.terminal,mode});
+    return;
+  }
+  if (!source?.extra || source.extra.id !== record?.id || source.extra.mode !== record.mode ||
+      source.extra.terminal !== record.terminal) throw new Error("That companion view changed.");
+  return requestNativeSwitch(source, mode, { key });
 }

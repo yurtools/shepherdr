@@ -33,11 +33,18 @@ export class FeatureListReader {
     const status = { ...this.lane.status, authority: this.owner + ":" + this.lane.authorityRevision };
     if (JSON.stringify(shared(STATUS)) !== JSON.stringify(status)) setShared(STATUS, status);
   }
-  close() { this.lane.dispose(); }
+  owns() { return shared(STATUS)?.authority?.startsWith(this.owner + ":") === true; }
+  close() {
+    const hasGood = !!this.lane.good, owns = this.owns();
+    this.lane.dispose();
+    if (owns) setShared(STATUS, { phase: hasGood ? "stale" : "error", hasGood, manual: false,
+      error: "The Feature record reader is unavailable.", authority: this.owner + ":" + this.lane.authorityRevision });
+  }
   read(manual = false) {
-    if (this.lane.disposed) return Promise.resolve(null);
+    if (this.lane.disposed || !this.owns()) return Promise.resolve(null);
     const lane = this.lane, flight = this.flight;
     const changed = delta => {
+      if (!this.owns()) return;
       if (delta.content && JSON.stringify(shared(RECORDS)) !== JSON.stringify(lane.good?.data ?? []))
         setShared(RECORDS, lane.good?.data ?? []);
       if (delta.status || delta.authority) this.publish();
@@ -48,7 +55,7 @@ export class FeatureListReader {
       let out;
       try { out = await workspaceCall("features"); }
       catch { /* validate below, including a scope change during a failed read */ }
-      if (!lane.current(ticket)) return { ok: false, error: "Feature observation replaced." };
+      if (!lane.current(ticket) || !this.owns()) return { ok: false, error: "Feature observation replaced." };
       if (appHome() !== scope) {
         lane.rebase(ticket, appHome(), changed);
         return { ok: false, error: "The Feature store changed." };
@@ -58,7 +65,7 @@ export class FeatureListReader {
       return { ok: true, data: out.features, contentKey: JSON.stringify(out.features) };
     }, changed, { manual });
     if (flight) return flight; // request() has already latched one trailing read
-    this.flight = task.then(() => !lane.disposed && lane.phase === "ready" ? lane.good?.data : null).finally(() => { this.flight = null; });
+    this.flight = task.then(() => !lane.disposed && this.owns() && lane.phase === "ready" ? lane.good?.data : null).finally(() => { this.flight = null; });
     return this.flight;
   }
 }

@@ -323,3 +323,21 @@ test("manual Feature read joins the active owner flight with one trailing read e
   expect(count).toBe(2);expect(actions).toEqual([]);expect(state.get("workspace.features.refresh")?.phase).toBe("ready");
   close?.();v.close();
 });
+
+test.skipIf(baseline)("a replaced or closed Feature list owner cannot publish late or leave authority live",async()=>{
+  // This additional assertion tests the new observer seam only; the same
+  // baseline replay's preceding cases run without importing the new module.
+  const {FeatureListReader}=await import("../../mods/tabs-tasks/feature-list-refresh.js");
+  const old=new FeatureListReader();lag=750;features=[feature(1)];
+  const late=old.read();
+  lag=30;features=[feature(2)];
+  const replacement=new FeatureListReader();const now=replacement.read();
+  await c.run(100);expect(await now).toEqual(features);
+  const value=state.get("workspace.features"),authority=state.get("workspace.features.refresh").authority;
+  await c.run(800);expect(await late).toBeNull();
+  expect(state.get("workspace.features")).toBe(value);
+  expect(state.get("workspace.features.refresh").authority).toBe(authority);
+  old.close();expect(state.get("workspace.features.refresh").authority).toBe(authority);
+  replacement.close();expect(state.get("workspace.features.refresh")).toMatchObject({phase:"stale",hasGood:true});
+  expect(state.get("workspace.features")).toBe(value);
+});

@@ -306,7 +306,8 @@ Feature's existing tab-bar watcher reads the local owner catalog every
 2 s. It now owns a single lane for that catalog, with the validated rows
 published on the existing shared key and separate stable refresh
 status/authority. Older compatible owner rows may omit status or creation
-time; their fields are kept, not synthesized. No checked-time-only shared writes. The sidebar's
+time; their fields are kept, not synthesized. No checked-time-only shared writes.
+A replaced/closed list owner cannot publish late or retain live authority. The sidebar's
 Refresh requests only a list observation through the existing 150 ms
 owner command tick, not the automatic capture/reconcile/restore routine;
 it joins the owner read with one trailing read. Feature completion still

@@ -8,7 +8,13 @@ import { makeDelimited } from "../test/document-preview-fixtures.ts";
 let execute:(command:string,args:string[],opts:any)=>Promise<any>;
 let root:string, disk:()=>Promise<string|null>, modelPanes:any[], viewProps:any, state:Map<string,any>, actions:any[], writeDisk:(path:string,text:string,expected:string)=>Promise<void>;
 mock.module("herdr",()=>fakeHerdr({appHome:()=>root,theme:()=>new Proxy({},{get:()=>"#111111"}),settings:()=>({}),readTextFile:()=>disk(),exec:(command:string,args:string[],opts:any)=>execute(command,args,opts),writeTextFile:(path:string,text:string,expected:string)=>writeDisk(path,text,expected),panes:()=>modelPanes,props:()=>viewProps,shared:(k:string)=>state.get(k),setShared:(k:string,v:any)=>state.set(k,v),run:(name:string,args:any)=>actions.push([name,args])}));
-mock.module("gpui-kit",()=>fakeGpuiKit());mock.module("gpui-base",()=>fakeGpuiBase({TextView:{markdown:(id:string,text:string)=>element("TextView").id(id).child(text)}}));
+// Retain the real controller's editor callbacks for synthetic change events.
+function editorProbe(options:any) {
+ let text=options.value, change:any;
+ return { options, value:()=>text, on(name:string,fn:any){if(name==='change')change=fn;},
+  edit(next:string,cx:any){text=next;change?.({},cx);}, release(){}, focus(){}, set_selected_range(){} };
+}
+mock.module("gpui-kit",()=>fakeGpuiKit());mock.module("gpui-base",()=>fakeGpuiBase({EditorState:{new:editorProbe},TextView:{markdown:(id:string,text:string)=>element("TextView").id(id).child(text)}}));
 const { default: Document }=await import("../mods/workspace-document/main.js");
 let view:any, pending:Promise<any>[], released:string[], cx:any;
 const key=(name:string)=>`:/project/${name}`;
@@ -20,7 +26,7 @@ beforeEach(async()=>{
  modelPanes=[];viewProps={};state=new Map();actions=[];(globalThis as any).localStorage={getItem:()=>null,setItem(){},removeItem(){}};
  root=await mkdtemp(join(tmpdir(),"shepherdr-document-tabs-"));execute=async()=>{throw Error("unexpected helper execution")};disk=async()=>"saved";writeDisk=async()=>{throw Error("unexpected source write")};released=[];pending=[];built.length=0;
  view=Object.create(Document.prototype);view.docs=new Map();
- cx={notify(){},stop_propagation(){},timer:{after(){}},spawn(fn:any){const p=Promise.resolve(fn(cx));pending.push(p);return p;}};
+ cx={notify(){},sleep:async()=>{},stop_propagation(){},timer:{after(){}},spawn(fn:any){const p=Promise.resolve(fn(cx));pending.push(p);return p;}};
 });
 afterEach(async()=>{await Promise.all(pending);await rm(root,{recursive:true,force:true});});
 test("closing one file preserves other tabs and chooses the next, previous, then empty state",async()=>{
@@ -218,7 +224,7 @@ test('small editable TSV still previews unsaved quoted content and saves the ent
  await enableReader();const path=join(root,'small.tsv'),before='id\tnote\r\n1\t"hello\r\nworld"\r\n';await writeFile(path,before);
  view.open(path,null,cx);await settle();const doc=view.docs.get(`:${path}`);expect(doc.source).toBeNull();expect(doc.text).toBe(before);
  expect(view.csvData(doc).rows[1][1]).toBe('hello\r\nworld');
- doc.text=before.replace('hello','goodbye');expect(view.csvData(doc).rows[1][1]).toBe('goodbye\r\nworld');
+ doc.editor.edit(before.replace('hello','goodbye'),cx);view.mode(doc,true,cx);await settle();expect(view.csvData(doc).rows[1][1]).toBe('goodbye\r\nworld');
  let writes=0;writeDisk=async(p,text,expected)=>{writes++;expect(p).toBe(path);expect(expected).toBe(before);expect(text).toBe(doc.text);await writeFile(p,text);};
  view.save(doc,cx);await settle();expect(writes).toBe(1);expect(await readFile(path,'utf8')).toBe(doc.text);
 });
@@ -406,4 +412,119 @@ test('switching documents pauses a running Find, reselecting resumes only its qu
  view.selectFile(key('b.txt'),cx);release({hits:[{start:0,end:6,page:0}],done:true});await settle();
  expect(a.find.paused).toBe(true);expect(a.find.hits).toEqual([]);expect(b.find).toBeUndefined();
  view.selectFile(key('a.txt'),cx);await settle();expect(a.find.hits).toHaveLength(1);expect(scans).toBe(2);
+});
+
+// Exercise the real preparation controller one foreground wake at a time.
+// No actual UI or timer; the gates make stale completions deterministic.
+function heldPreparation() {
+ const wakes:(()=>void)[]=[];
+ cx.sleep=()=>new Promise<void>(resolve=>wakes.push(resolve));
+ return { wakes, async tick(){const wake=wakes.shift();if(!wake)throw Error('No pending preparation');wake();await Promise.resolve();await Promise.resolve();},
+  async drain(){cx.sleep=async()=>{};for(const wake of wakes.splice(0))wake();await settle();} };
+}
+function shown(text:string) { return built.some(el=>el.calls.some(([name,args]:any)=>name==='child'&&typeof args[0]==='string'&&args[0].includes(text))); }
+
+test('cold editable CSV render is read-only; paging and revisiting never reparse the index',async()=>{
+ const text='header,value\n'+Array.from({length:100},(_,i)=>`${i},fictional`).join('\n');
+ const doc=add('prepared.csv',text,text);doc.kind='csv';doc.preview=false;view.active=key('prepared.csv');view.prepareJumpInputs(doc);
+ const gate=heldPreparation();
+ try {
+  view.mode(doc,true,cx); // real user mode event, before first CPU slice
+  built.length=0;view.render(cx);
+  expect(shown('Preparing table')).toBe(true); // old cold render parses instead
+  expect(view.csvData(doc)).toBeUndefined();expect(gate.wakes.length).toBe(1);
+  for(let i=0;i<10;i++){built.length=0;view.render(cx);expect(view.csvData(doc)).toBeUndefined();}
+  expect(gate.wakes.length).toBe(1);expect(doc.bufferIndex).toBeUndefined();
+  await gate.drain();
+  const index=doc.bufferIndex, first=view.csvData(doc);expect(first.rows[0]).toEqual(['header','value']);
+  const editor=doc.editor, input=doc.rowInput;
+  built.length=0;view.render(cx);const oldNext=byId('csv-next');
+  const pageGate=heldPreparation();
+  try {
+   dispatch(oldNext,'on_click',cx);expect(doc.page).toBe(40);expect(view.csvData(doc)).toBe(first);
+   built.length=0;view.render(cx);expect(shown('Showing the previous preview')).toBe(true);
+   dispatch(oldNext,'on_click',cx);expect(doc.page).toBe(40);
+  } finally {await pageGate.drain();}
+  const second=view.csvData(doc);expect(second.row).toBe(40);expect(second.rows[0][0]).toBe('39');expect(doc.bufferIndex).toBe(index);
+  dispatch(oldNext,'on_click',cx);expect(doc.page).toBe(40); // old description lacks authority
+  built.length=0;view.render(cx);dispatch(byId('csv-first'),'on_click',cx);await settle();
+  expect(view.csvData(doc)).toEqual(first);expect(doc.bufferIndex).toBe(index);
+  view.mode(doc,false,cx);view.mode(doc,true,cx);await settle();expect(doc.bufferIndex).toBe(index);
+  expect(doc.editor).toBe(editor);expect(doc.rowInput).toBe(input);
+  const jobs=pending.length;for(let i=0;i<10;i++){built.length=0;view.render(cx);}expect(pending.length).toBe(jobs);
+ } finally {await gate.drain();}
+});
+
+test('delimiter replacement, malformed input and Find do not turn last-good cells into current authority',async()=>{
+ const text='"name";"value"\n'+Array.from({length:100},(_,i)=>`${i};needle`).join('\n');
+ const doc=add('delimiters.csv',text,text);doc.kind='csv';doc.preview=true;view.active=key('delimiters.csv');view.prepareJumpInputs(doc);
+ view.mode(doc,true,cx);await settle();const good=view.csvData(doc), index=doc.bufferIndex;
+ const gate=heldPreparation();
+ try {
+  view.delimiter(doc,',',cx);expect(view.csvData(doc)).toBe(good);
+  // Switch back before the wrong delimiter can publish. Reuse exact index.
+  view.delimiter(doc,null,cx);expect(doc.bufferIndex).toBe(index);expect(view.csvData(doc)).toBe(good);
+ } finally {await gate.drain();}
+ expect(doc.bufferIndex).toBe(index);expect(view.bufferPresentation(doc).current).toBe(true);
+ view.delimiter(doc,',',cx);await settle();expect(view.bufferPresentation(doc).error).toContain('Unexpected character');
+ expect(view.csvData(doc)).toBe(good);built.length=0;view.render(cx);expect(shown('Showing the previous preview')).toBe(true);
+ const row=doc.page;view.tablePage(doc,80,0,cx);expect(doc.page).toBe(row);
+ await findQuery(doc,'needle');expect(doc.find.error).toContain('Unexpected character');expect(doc.find.hits).toEqual([]);
+ view.delimiter(doc,null,cx);await settle();expect(doc.find.hits.length).toBe(100);expect(doc.bufferIndex).toBe(index);
+ expect(view.csvData(doc).row).toBe(1);expect(view.csvData(doc).col).toBe(1);
+});
+
+test('same-size edit and disk reload cancel old preparation; switching or closing cannot publish it',async()=>{
+ const text='name,value\n'+ 'alpha,needle\n'.repeat(4000);
+ const doc=add('edit.csv',text,text);doc.kind='csv';doc.preview=true;view.active=key('edit.csv');view.prepareJumpInputs(doc);view.editor(doc);
+ view.mode(doc,true,cx);await settle();const good=view.csvData(doc), retained=doc.editor;
+ const other=add('else.txt');const gate=heldPreparation();
+ try {
+  retained.edit(text.replaceAll('alpha','bravo'),cx);expect(doc.text.length).toBe(text.length);expect(view.csvData(doc)).toBe(good);
+  await gate.tick(); // an actual partial scan, not merely a queued start
+  view.selectFile(key('else.txt'),cx);expect(doc.preparingBuffer).toBeNull();expect(view.docs.get(view.active)).toBe(other);
+  view.selectFile(key('edit.csv'),cx);expect(view.csvData(doc)).toBe(good);
+  view.mode(doc,false,cx);expect(doc.preparingBuffer).toBeNull();expect(doc.editor).toBe(retained);
+  view.mode(doc,true,cx);
+ } finally {await gate.drain();}
+ expect(view.csvData(doc).rows[1][0]).toBe('bravo');expect(doc.text).not.toBe(doc.saved);expect(doc.editor).toBe(retained);
+ // Clean file reloads, but an external edit while dirty retains the draft.
+ doc.reader={open:async()=>({text:text.replaceAll('alpha','delta'),version:'disk2'})};
+ view.check(cx);await settle();expect(doc.conflict).toBe(true);expect(view.csvData(doc).rows[1][0]).toBe('bravo');
+ const late=heldPreparation();
+ try {
+  view.reload(doc,cx);await Promise.resolve();await Promise.resolve(); // helper reply applies exact new disk generation
+  // Explicitly wait for the asynchronous load (without draining preparation).
+  for(let i=0;i<20&&doc.loading;i++)await new Promise(resolve=>setTimeout(resolve,1));
+  expect(doc.text).toContain('delta');expect(view.csvData(doc).rows[1][0]).toBe('bravo');
+  retained.edit('obsolete editor',cx);expect(doc.text).toContain('delta');
+  await view.closeFile(key('edit.csv'),cx);expect(doc.closed).toBe(true);
+  const reopened=add('edit.csv','fresh,file\n','fresh,file\n');reopened.kind='csv';reopened.preview=true;view.selectFile(key('edit.csv'),cx);
+ } finally {await late.drain();}
+ expect(view.csvData(doc)?.rows[1]?.[0]).toBe('bravo'); // obsolete work never replaced last good
+ expect(view.csvData(view.docs.get(view.active)).rows[0]).toEqual(['fresh','file']);
+});
+
+test('Highlight is prepared outside render and a replacement keeps the old description until exact publication',async()=>{
+ const src='/* multi\nline */\nconst Value = 42;\n'.repeat(500);
+ const doc=add('prepared.ts',src,src);view.active=key('prepared.ts');view.editor(doc);
+ const gate=heldPreparation();
+ try {
+  built.length=0;view.render(cx);dispatch(byId('code-Highlight'),'on_click',cx);
+  built.length=0;view.render(cx);expect(shown('Preparing highlight')).toBe(true);expect(doc.bufferDisplay).toBeUndefined();
+  await gate.tick();built.length=0;view.render(cx);expect(shown('Preparing highlight')).toBe(true);
+  view.highlightMode(doc,false,cx);expect(doc.preparingBuffer).toBeNull();
+  view.highlightMode(doc,true,cx);
+ } finally {await gate.drain();}
+ const previous=doc.bufferDisplay, editor=doc.editor;expect(previous.data.lines[1][0].kind).toBe('comment');
+ const jobs=pending.length;built.length=0;view.render(cx);built.length=0;view.render(cx);expect(doc.bufferDisplay).toBe(previous);expect(pending.length).toBe(jobs);
+ const late=heldPreparation();
+ try {
+  editor.edit(src.replaceAll('Value','Other'),cx);built.length=0;view.render(cx);
+  expect(shown('Showing the previous preview')).toBe(true);expect(doc.bufferDisplay).toBe(previous);
+  view.highlightMode(doc,false,cx);built.length=0;view.render(cx);expect(shown('Preparing highlight')).toBe(false);
+  view.highlightMode(doc,true,cx);
+ } finally {await late.drain();}
+ expect(doc.bufferDisplay.key.text).toBe(doc.text);expect(doc.bufferDisplay.revision).toBe(previous.revision+1);
+ expect(doc.bufferDisplay.data.lines[2].some((token:any)=>token.text==='Other')).toBe(true);expect(doc.editor).toBe(editor);
 });

@@ -1,12 +1,12 @@
 import { sourceOffset } from './core/chat-links.js';
 import { fileActions, relativeFile } from "./file-reference.js";
 import { highlighted } from "./highlight.js";
-import { HIGHLIGHT_LANGUAGES } from "./core/syntax.js";
+import { HIGHLIGHT_LANGUAGES, highlightSteps } from "./core/syntax.js";
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, Editor, EditorState, TextView, Input, InputState } from "gpui-base";
 import { run, setShared, props, panes, shared, focused, nextCommand, writeTextFile, appHome, theme, settings, exec, spaces, window as win } from "herdr";
 import * as fs from "fs/promises";
-import { PREVIEW, EDIT_LIMIT, TABLE_LIMIT, SOURCE_CHANGED, formatCount, formatFileSize, canEdit, csvPage, markdownExcerpt, language, documentKind, delimiterFor, saveState } from "./core/documents.js";
+import { PREVIEW, EDIT_LIMIT, TABLE_LIMIT, SOURCE_CHANGED, formatCount, formatFileSize, canEdit, csvIndexSteps, csvIndexPageSteps, stepPreview, markdownExcerpt, language, documentKind, saveState } from "./core/documents.js";
 import { PdfPreview, pdfView } from './pdf-view.js';
 import { PreviewReader } from './preview-reader.js';
 import { DocumentFind, findBar, findCell, findMode, findSignature, searchTextView } from './find.js';
@@ -17,6 +17,16 @@ let findKeysBound = false;
 const textKind = doc => ['text', 'markdown', 'csv'].includes(doc.kind);
 const completeBuffer = doc => textKind(doc) && !doc.source && typeof doc.saved === 'string' && typeof doc.text === 'string';
 const pageStart = (value, total, stride) => Math.min(Math.max(0, Math.floor((total - 1) / stride) * stride), Math.max(0, Math.floor(value / stride) * stride));
+// Immutable preparation receipts. Never use a previous page as authority for
+// a new buffer, mode, selection or file generation (even equal-sized edits).
+const bufferKey = doc => {
+  if (!completeBuffer(doc)) return null;
+  const kind = doc.kind === 'csv' && doc.preview ? 'table' : doc.kind === 'text' && doc.highlight ? 'highlight' : null;
+  return kind && { kind, text: doc.text, generation: doc.generation, revision: doc.revision,
+    path: doc.path, on: doc.on, option: kind === 'table' ? doc.delimiter ?? null : language(doc.path) };
+};
+const sameBuffer = (a, b) => Boolean(a && b && a.kind === b.kind && a.text === b.text && a.generation === b.generation && a.revision === b.revision && a.path === b.path && a.on === b.on && a.option === b.option);
+const samePage = (entry, key, row, col) => sameBuffer(entry?.key, key) && entry.row === row && entry.col === col;
 const number = formatCount;
 
 const documentId = doc => hash(`${doc.on ?? ''}:${doc.path}`);
@@ -42,7 +52,7 @@ export default class Document extends View {
         if (!doc) continue;
         if (command === "find") this.openFind(doc, cx);
         if (command === "source" && textKind(doc)) this.mode(doc, false, cx);
-        if (command === "highlight" && doc.kind === "text" && !doc.source) doc.highlight = true;
+        if (command === "highlight" && doc.kind === "text" && !doc.source) this.highlightMode(doc, true, cx);
         if (command === "preview" && ["markdown", "csv"].includes(doc.kind)) this.mode(doc, true, cx);
         if (command === "save") this.save(doc, cx);
         if (command === "close-file") { const key = this.active; cx.spawn(cx => this.closeFile(key, cx)); }
@@ -99,7 +109,7 @@ export default class Document extends View {
   loadText(doc, cx, recover = false) {
     if (doc.closed || doc.closing || doc.loading || doc.saving || doc.tableBusy || doc.sourceBusy) return;
     const generation = doc.generation = (doc.generation ?? 0) + 1;
-    doc.loading = true; doc.revision = (doc.revision ?? 0) + 1; this.refreshFind(doc, cx);
+    doc.loading = true; doc.revision = (doc.revision ?? 0) + 1; this.cancelBuffer(doc); this.refreshFind(doc, cx);
     cx.spawn(async cx => {
       try {
         const out = await this.reader(doc).open();
@@ -132,7 +142,7 @@ export default class Document extends View {
         if (!doc.closed && generation === doc.generation) {
           doc.loading = false;
           if (doc.source && doc.kind === 'csv' && doc.preview && !doc.table && !doc.tableError) this.loadTable(doc, cx);
-          this.refreshFind(doc, cx); cx.notify();
+          this.prepareBuffer(doc, cx); this.refreshFind(doc, cx); cx.notify();
         }
       }
     });
@@ -140,7 +150,11 @@ export default class Document extends View {
   }
   applyDisk(doc, out, cx) {
     doc.error = null; doc.conflict = false; doc.recovered = false; doc.stale = false; doc.staleReason = null;
-    doc.table = null; doc.tableError = null; doc.bufferTable = null; doc.bufferText = null; doc.highlightText = null; doc.highlighted = null;
+    doc.table = null; doc.tableError = null;
+    this.cancelBuffer(doc); doc.revision = (doc.revision ?? 0) + 1;
+    doc.bufferIndex = null; doc.bufferFailure = null;
+    // Read-only disk pages and editable-buffer snapshots never share authority.
+    if (out.source || doc.source) doc.bufferDisplay = null;
     doc.page = 0; doc.col = 0; doc.sourceError = null; doc.notice = null;
     doc.source = out.source ?? null; doc.bufferVersion = out.version;
     this.prepareJumpInputs(doc);
@@ -160,6 +174,7 @@ export default class Document extends View {
       if (doc.highlight === undefined) doc.highlight = doc.kind === 'text' && HIGHLIGHT_LANGUAGES.has(language(doc.path));
       this.editor(doc);
     }
+    this.prepareBuffer(doc, cx);
   }
   sourceEditor(doc) {
     doc.editor?.release();
@@ -210,10 +225,76 @@ export default class Document extends View {
     });
     cx.notify();
   }
+  bufferSelected(doc) { return this.docs.get(this.active) === doc && !doc.closed && !doc.closing && !doc.loading && !doc.stale; }
+  cancelBuffer(doc) { doc.preparingBuffer = null; }
+  bufferIndex(doc) {
+    return sameBuffer(doc.bufferIndex?.key, bufferKey(doc)) ? doc.bufferIndex.data : null;
+  }
+  bufferPresentation(doc) {
+    const key = bufferKey(doc), row = key?.kind === 'table' ? doc.page ?? 0 : 0, col = key?.kind === 'table' ? doc.col ?? 0 : 0;
+    const display = doc.bufferDisplay?.key.kind === key?.kind ? doc.bufferDisplay : null;
+    const current = Boolean(key && samePage(display, key, row, col) && (key.kind !== 'table' || this.bufferIndex(doc)));
+    const error = samePage(doc.bufferFailure, key, row, col) ? doc.bufferFailure.error : null;
+    return { display, current, error, busy: !current && !error };
+  }
+  prepareBuffer(doc, cx) {
+    const key = bufferKey(doc);
+    if (!key || !this.bufferSelected(doc)) { this.cancelBuffer(doc); return; }
+    const row = key.kind === 'table' ? doc.page ?? 0 : 0, col = key.kind === 'table' ? doc.col ?? 0 : 0;
+    if (samePage(doc.preparingBuffer, key, row, col)) return;
+    this.cancelBuffer(doc);
+    if (samePage(doc.bufferFailure, key, row, col) || samePage(doc.bufferDisplay, key, row, col) && (key.kind !== 'table' || this.bufferIndex(doc))) return;
+    const request = doc.preparingBuffer = { key, row, col };
+    doc.bufferFailure = null;
+    const alive = () => this.bufferSelected(doc) && doc.preparingBuffer === request && sameBuffer(key, bufferKey(doc)) &&
+      (key.kind !== 'table' || row === (doc.page ?? 0) && col === (doc.col ?? 0));
+    const cached = key.kind === 'table' ? this.bufferIndex(doc) : null;
+    const path = doc.path;
+    function* prepare() {
+      if (key.kind === 'highlight') return { data: yield* highlightSteps(key.text, key.option) };
+      const index = cached ?? (yield* csvIndexSteps(key.text, key.option, path));
+      const data = yield* csvIndexPageSteps(index, row, col);
+      return { index, data };
+    }
+    cx.spawn(async cx => {
+      // spawn starts inline; a real host sleep, not a resolved Promise, gives
+      // the window a chance to draw the preparing/last-good state first.
+      await cx.sleep(0);
+      if (!alive()) return;
+      const work = prepare();
+      try {
+        while (alive()) {
+          const next = stepPreview(work);
+          if (!next.done) { await cx.sleep(0); continue; }
+          if (!alive()) return;
+          const { index, data } = next.value;
+          if (index && !index.error && !cached) doc.bufferIndex = { key, data: index };
+          if (data.error) doc.bufferFailure = { ...request, error: data.error };
+          else doc.bufferDisplay = { ...request, data, revision: (doc.bufferDisplay?.revision ?? 0) + 1 };
+          break;
+        }
+      } catch (e) {
+        if (alive()) doc.bufferFailure = { ...request, error: String(e.message ?? e) };
+      } finally {
+        if (alive()) {
+          doc.preparingBuffer = null;
+          if (key.kind === 'table' && !cached) this.refreshFind(doc, cx);
+          cx.notify();
+        }
+      }
+    });
+    cx.notify();
+  }
   mode(doc, preview, cx) {
+    if (doc.closed || doc.closing || this.docs.get(this.active) !== doc) return;
     doc.preview = preview; doc.highlight = false;
     if (preview && doc.kind === 'csv' && doc.source && !doc.table && !doc.tableError) this.loadTable(doc, cx);
-    this.refreshFind(doc, cx);
+    this.prepareBuffer(doc, cx); this.refreshFind(doc, cx);
+  }
+  highlightMode(doc, highlight, cx) {
+    if (!this.bufferSelected(doc) || doc.kind !== 'text' || doc.source) return;
+    doc.highlight = highlight;
+    this.prepareBuffer(doc, cx);
   }
   editor(doc) {
     if (doc.closed || !completeBuffer(doc)) return;
@@ -221,9 +302,15 @@ export default class Document extends View {
     doc.editor = EditorState.new({ value: doc.text, language: language(doc.path), readonly: Boolean(doc.on), font_family: settings().font_family, font_size: 12.5,
       syntax: { keyword: t.ansi5, string: t.ansi2, comment: t.dim, function: t.ansi4, type: t.ansi3, number: t.ansi1, constant: t.ansi6 } });
     this.jump(doc);
-    doc.editor.on('change', (_e, cx) => {
-      doc.text = doc.editor.value(); doc.page = doc.col = 0; doc.bufferTable = null; this.refreshFind(doc, cx);
+    const editor = doc.editor;
+    editor.on('change', (_e, cx) => {
+      if (doc.closed || doc.closing || doc.editor !== editor) return;
+      const text = editor.value();
+      if (doc.text === text) return;
+      doc.text = text; doc.page = doc.col = 0;
       const revision = doc.revision = (doc.revision ?? 0) + 1;
+      doc.bufferIndex = null; doc.bufferFailure = null;
+      this.prepareBuffer(doc, cx); this.refreshFind(doc, cx);
       cx.timer.after(400, cx => { if (doc.closed || doc.closing || revision !== doc.revision) return; cx.spawn(async cx => { try { await this.draft(doc); } catch (e) { doc.notice = `Draft could not be saved: ${e}`; } cx.notify(); }); });
       cx.notify();
     });
@@ -235,7 +322,7 @@ export default class Document extends View {
       delete doc.location; return;
     }
     const at=sourceOffset(doc.text,doc.location.line,doc.location.column);
-    doc.highlight=false;doc.preview=false;
+    doc.highlight=false;doc.preview=false;this.cancelBuffer(doc);
     doc.editor.set_selected_range({start:at,end:at});doc.editor.focus();delete doc.location;
   }
   check(cx) {
@@ -309,7 +396,7 @@ export default class Document extends View {
     const doc = this.docs.get(key);
     if (!doc || doc.closing) return;
     if (doc.saving) { doc.notice = 'File is saving. Close it after saving finishes.'; cx.notify(); return; }
-    doc.closing = true; cx.notify();
+    doc.closing = true; this.cancelBuffer(doc); cx.notify();
     let paneToClose = null;
     try {
       if (doc.text !== null) await this.draft(doc);
@@ -330,16 +417,18 @@ export default class Document extends View {
         paneToClose = ownPane;
       }
     } catch (e) { doc.notice = `File could not be closed: draft could not be saved: ${e.message ?? e}`; }
-    finally { doc.closing = false; if (!doc.closed && doc.find?.busy) this.refreshFind(doc,cx); cx.notify(); }
+    finally { doc.closing = false; if (!doc.closed) { this.prepareBuffer(doc,cx); if (doc.find?.busy) this.refreshFind(doc,cx); } cx.notify(); }
     if (paneToClose) run("pane.close", { pane: paneToClose });
   }
   selectFile(key, cx, focus = true) {
     const previous = this.docs.get(this.active);
-    if (this.active !== key && previous?.find?.busy) {
-      previous.find.cancel(); previous.find.paused = true;
+    if (this.active !== key && previous) {
+      this.cancelBuffer(previous);
+      if (previous.find?.busy) { previous.find.cancel(); previous.find.paused = true; }
     }
     this.active = key;
     const doc = this.docs.get(key);
+    if (doc) this.prepareBuffer(doc,cx);
     if (doc?.find?.paused) { doc.find.paused = false; this.refreshFind(doc,cx); }
     if (focus && doc?.find) cx.timer.after(0, () => { if (this.docs.get(this.active) === doc) doc.find?.input.focus(); });
   }
@@ -376,6 +465,12 @@ export default class Document extends View {
     if (query.length > FIND.queryChars) { f.error = `Find supports up to ${FIND.queryChars} characters.`; cx.notify(); return; }
     const serial = f.serial, signature = findSignature(doc);
     f.busy = true; cx.notify();
+    if (findMode(doc) === 'table' && !doc.source && !doc.loading && completeBuffer(doc)) {
+      const index = this.bufferIndex(doc);
+      const error = index?.error ?? this.bufferPresentation(doc).error;
+      if (error) { f.busy = false; f.error = error; cx.notify(); return; }
+      if (!index) { this.prepareBuffer(doc,cx); return; } // resumed when the exact index is published
+    }
     // Coalesce typing; one bounded helper batch can be in flight per document.
     cx.timer.after(120, cx => {
       if (f.closed || f.serial !== serial || doc.find !== f || doc.closed) return;
@@ -385,7 +480,7 @@ export default class Document extends View {
         try {
           await earlier;
           if (f.closed || f.serial !== serial || doc.find !== f || doc.closed) return;
-          const result = await f.scan(query, serial, signature, this.reader(doc));
+          const result = await f.scan(query, serial, signature, this.reader(doc), () => cx.sleep(0));
           if (!result || f.serial !== serial || doc.find !== f || doc.closed) {
             if (!result && f.serial === serial && doc.find === f && !doc.closed && !doc.closing) this.refreshFind(doc,cx);
             return;
@@ -432,7 +527,7 @@ export default class Document extends View {
         if (doc.source) {
           if (doc.tableBusy) { f.revealPending = true; break; }
           if (doc.table && (doc.table.row !== hit.row || doc.table.col !== hit.col)) this.loadTable(doc,cx,hit.row,hit.col,false,accept);
-        } else { doc.page = hit.row; doc.col = hit.col; }
+        } else { doc.page = hit.row; doc.col = hit.col; this.prepareBuffer(doc,cx); }
         break;
       case 'source':
         if (doc.sourceBusy) { f.revealPending = true; break; }
@@ -484,24 +579,25 @@ export default class Document extends View {
   }
   columnName(index) { let s = ''; for (let n = index + 1; n > 0; n = Math.floor((n - 1) / 26)) s = String.fromCharCode(65 + (n - 1) % 26) + s; return s; }
   csvData(doc) {
-    if (doc.source) return doc.table;
-    const delimiter = doc.delimiter ?? delimiterFor(doc.text, doc.path), row = doc.page ?? 0, col = doc.col ?? 0;
-    if (!doc.bufferTable || doc.bufferText !== doc.text || doc.bufferTable.delimiter !== delimiter || doc.bufferTable.row !== row || doc.bufferTable.col !== col) {
-      doc.bufferText = doc.text; doc.bufferTable = csvPage(doc.text, delimiter, row, col);
-    }
-    return doc.bufferTable;
+    return doc.source ? doc.table : this.bufferPresentation(doc).display?.data;
   }
-  tablePage(doc, row, col, cx) {
+  tablePage(doc, row, col, cx, displayed = this.csvData(doc)) {
     const data = this.csvData(doc);
-    if (!data || doc.tableBusy || doc.stale || data.error || doc.tableError) return;
+    if (!this.bufferSelected(doc) || !doc.preview || !data || displayed !== data || doc.tableBusy || data.error || doc.tableError ||
+        !doc.source && !this.bufferPresentation(doc).current) return;
     row = pageStart(row, data.total, PREVIEW.pageRows); col = pageStart(col, data.cols, PREVIEW.pageCols);
     if (doc.source) { if (row !== data.row || col !== data.col) this.loadTable(doc, cx, row, col, false); }
-    else { doc.page = row; doc.col = col; }
+    else { doc.page = row; doc.col = col; this.prepareBuffer(doc, cx); }
   }
   delimiter(doc, value, cx) {
-    if (doc.tableBusy || doc.stale) return;
-    doc.delimiter = value; doc.page = 0; doc.col = 0; doc.bufferTable = null;
+    if (!this.bufferSelected(doc) || !doc.preview || doc.tableBusy) return;
+    if (!doc.source && (doc.delimiter ?? null) === value) {
+      if (!this.bufferPresentation(doc).error) return;
+      doc.bufferFailure = null; // explicit retry, never a render-driven retry loop
+    }
+    doc.delimiter = value; doc.page = 0; doc.col = 0;
     if (doc.source) this.loadTable(doc, cx);
+    else this.prepareBuffer(doc, cx);
     this.refreshFind(doc, cx);
   }
   prepareJumpInputs(doc) {
@@ -544,15 +640,20 @@ export default class Document extends View {
         .when(excerpt.limited || doc.markdownMore && doc.source, el => el.child(div().p(8).text_size(12).text_color(t.blocked).child(`Markdown preview shows at most ${number(PREVIEW.markdownChars)} characters and ${number(PREVIEW.markdownLines)} lines. Choose Source for the rest.`)))
         .child(div().id(`md-${documentId(doc)}`).flex_1().min_h(0).overflow_y_scrollbar().p(18).child(TextView.markdown(`markdown-${documentId(doc)}`, excerpt.text)));
     }
-    const data = this.csvData(doc), error = doc.tableError ?? data?.error;
+    const data = this.csvData(doc), buffer = doc.source ? null : this.bufferPresentation(doc), error = doc.tableError ?? buffer?.error ?? data?.error;
+    const busy = doc.tableBusy || buffer?.busy;
     const row = data?.row ?? 0, col = data?.col ?? 0, cols = data ? Math.min(PREVIEW.pageCols, Math.max(0, data.cols - col)) : 0;
-    const enabled = Boolean(data && !error && !doc.tableBusy && !doc.stale);
-    const go = (r, c, cx) => this.tablePage(doc, r, c, cx);
+    const enabled = Boolean(data && !error && !busy && !doc.stale);
+    const go = (r, c, cx) => this.tablePage(doc, r, c, cx, data);
+    const generation = doc.generation, revision = doc.revision, delimiter = doc.delimiter;
+    const choose = (value,cx) => {
+      if (doc.generation === generation && doc.revision === revision && doc.delimiter === delimiter) this.delimiter(doc,value,cx);
+    };
     return v_flex().flex_1().min_h(0)
       .child(h_flex().min_h(32).flex_none().px(8).gap(5).items_center().flex_wrap()
-        .children([['Auto', null], ['Comma', ','], ['Tab', '\t'], ['Semicolon', ';']].map(([label, value]) => this.button(`delimiter-${label}`, label, (doc.delimiter ?? null) === value, cx => this.delimiter(doc, value, cx), t, !doc.tableBusy && !doc.stale)))
+        .children([['Auto', null], ['Comma', ','], ['Tab', '\t'], ['Semicolon', ';']].map(([label, value]) => this.button(`delimiter-${label}`, label, (doc.delimiter ?? null) === value, cx => choose(value, cx), t, !doc.tableBusy && !doc.stale)))
         .when(Boolean(data), el => el.child(div().text_size(11).text_color(t.dim).child(`Using ${data.delimiter === '\t' ? 'Tab' : data.delimiter === ';' ? 'Semicolon' : 'Comma'}`))))
-      .when(Boolean(data && !error), el => el
+      .when(Boolean(data && (!error || buffer?.display)), el => el
         .child(h_flex().min_h(32).flex_none().px(8).gap(5).items_center().flex_wrap()
           .child(this.button('csv-first', '«', false, cx => go(0, col, cx), t, enabled && row > 0))
           .child(this.button('csv-prev', '←', false, cx => go(row - PREVIEW.pageRows, col, cx), t, enabled && row > 0))
@@ -560,7 +661,7 @@ export default class Document extends View {
           .child(this.button('csv-next', '→', false, cx => go(row + PREVIEW.pageRows, col, cx), t, enabled && row + PREVIEW.pageRows < data.total))
           .child(this.button('csv-last', '»', false, cx => go(data.total - 1, col, cx), t, enabled && row + PREVIEW.pageRows < data.total))
           .child(Input.new(doc.rowInput).w(100).text_size(12))
-          .child(this.button('csv-go', 'Go', false, cx => this.goTo(doc, 'row', cx), t, enabled)))
+          .child(this.button('csv-go', 'Go', false, cx => { if (this.csvData(doc) === data) this.goTo(doc, 'row', cx); }, t, enabled)))
         .child(h_flex().min_h(28).flex_none().px(8).gap(5).items_center().flex_wrap()
           .child(this.button('csv-col-first', '«', false, cx => go(row, 0, cx), t, enabled && col > 0))
           .child(this.button('csv-col-prev', '←', false, cx => go(row, col - PREVIEW.pageCols, cx), t, enabled && col > 0))
@@ -570,13 +671,15 @@ export default class Document extends View {
       .when(Boolean(error), el => el.child(div().p(8).text_size(12).text_color(t.blocked).child(error)))
       .when(Boolean(data?.limited), el => el.child(div().px(8).py(4).text_size(11).text_color(t.blocked).child(TABLE_LIMIT)))
       .when(Boolean(data?.clipped), el => el.child(div().px(8).py(4).text_size(11).text_color(t.dim).child(`Long cells show their first ${PREVIEW.cellChars} characters with …. Source retains the original.`)))
-      .child(doc.tableBusy ? div().p(16).child(doc.table ? 'Loading table page…' : 'Scanning records… You can switch to Source or close this file.') : error ? div().p(12).child('Choose Source to view the original text, or try a different delimiter.') : !data ? div().p(16).child('Loading table…') :
+      .when(Boolean(buffer?.busy), el => el.child(div().p(8).text_color(t.dim).child(data ? 'Preparing table… Showing the previous preview.' : 'Preparing table… You can switch to Source or close this file.')))
+      .when(Boolean(buffer?.error && data), el => el.child(div().p(8).text_color(t.dim).child('Showing the previous preview. Choose Source or try a different delimiter.')))
+      .child(doc.tableBusy ? div().p(16).child(doc.table ? 'Loading table page…' : 'Scanning records… You can switch to Source or close this file.') : error && !buffer?.display ? div().p(12).child('Choose Source to view the original text, or try a different delimiter.') : !data ? div().p(16).child(busy ? '' : 'Loading table…') :
         div().id(`csv-scroll-${documentId(doc)}-${row}-${col}`).flex_1().min_h(0).overflow_x_scrollbar().overflow_y_scrollbar()
           .child(v_flex().min_w(56 + cols * 160)
             .child(h_flex().h(26).flex_none().bg(t.raised).child(div().w(56)).children(Array.from({ length: cols }, (_, j) => div().w(160).px(9).text_size(11).child(this.columnName(col + j)))))
             .children(data.rows.map((cells, i) => h_flex().id(`csv-row-${row + i}`).min_h(30).flex_none().bg(row + i === 0 ? t.raised : t.background).border_b(1).border_color(t.border)
               .child(div().w(56).flex_none().px(6).py(6).text_size(11).text_color(t.dim).child(number(row + i + 1)))
-              .children(Array.from({ length: cols }, (_, j) => findCell(doc,row+i,col+j,undefined,cells[j],t)))))));
+              .children(Array.from({ length: cols }, (_, j) => findCell(doc,row+i,col+j,undefined,cells[j],t,!buffer || buffer.current)))))));
   }
   render(cx) {
     const own = shared("workspace.documents")?.[props()?.slot];
@@ -595,7 +698,7 @@ export default class Document extends View {
         .child(this.button('document-copy-path', 'Copy path', false, cx => { const space=spaces().find(s=>s.active),root=doc.root??shared('workspace.roots')?.[space?.id]??space?.folder; cx.write_to_clipboard(relativeFile(root,doc.path)); }, t))
         .when(doc?.kind !== 'pdf' && Boolean(doc?.source || doc?.error || doc?.office), el => el.child(this.button('document-original', doc.on ? 'Copy remote path' : 'Open original', false, cx => this.original(doc, cx), t)))
         .child(this.button('document-reference', 'Reference in chat', false, () => { const space=spaces().find(s=>s.active); fileActions({ file:doc.path,on:doc.on,root:doc.root??shared('workspace.roots')?.[space?.id]??space?.folder },null,true); }, t))
-        .when(doc?.kind === 'text' && !doc.source && HIGHLIGHT_LANGUAGES.has(language(doc?.path ?? '')), el => el.children(['Edit', 'Highlight'].map((label, i) => this.button(`code-${label}`, label, Boolean(doc.highlight) === Boolean(i), () => { doc.highlight = Boolean(i); }, t))))
+        .when(doc?.kind === 'text' && !doc.source && HIGHLIGHT_LANGUAGES.has(language(doc?.path ?? '')), el => el.children(['Edit', 'Highlight'].map((label, i) => this.button(`code-${label}`, label, Boolean(doc.highlight) === Boolean(i), cx => this.highlightMode(doc, Boolean(i), cx), t))))
         .when(['csv', 'markdown'].includes(doc?.kind), el => el.children(['Source', 'Preview'].map((label, i) => this.button(`mode-${label}`, label, doc.preview === Boolean(i), cx => this.mode(doc, Boolean(i), cx), t))))
         .when(doc && completeBuffer(doc) && !doc.on, el => el.child(this.button('save', doc?.saving ? 'Saving…' : 'Save', false, cx => this.save(doc, cx), t)))))
       .when(Boolean(doc?.find), el => el.child(findBar(doc.find,t,(by,cx)=>this.stepFind(doc,by,cx),cx=>this.closeFind(doc,cx))))
@@ -605,7 +708,7 @@ export default class Document extends View {
       .when(Boolean(doc?.source) && !doc?.stale, el => el.child(div().px(10).py(4).text_size(11).text_color(t.dim).child(`${formatFileSize(doc.sourceSize)} · read only. ${EDIT_LIMIT}`)))
     .when(Boolean(doc?.stale), el => el.child(div().px(10).py(4).text_size(12).text_color(t.blocked).child(doc.staleReason ?? SOURCE_CHANGED)))
     .when(Boolean(doc?.notice) || doc?.recovered || doc?.on, el => el.child(div().px(10).py(4).text_size(11).text_color(t.dim).child(doc?.notice ?? (doc?.recovered ? 'Recovered unsaved draft' : 'Remote file · read only'))))
-      .child(!doc ? div().p(16).child('Open a file from Files') : doc.closing ? div().p(16).child('Closing file…') : doc.pdf ? pdfView(doc.pdf, t, 'pdf', false, doc.find) : doc.loading ? div().p(16).child('Loading…') : doc.error ? div().p(16).child(doc.error) : doc.office ? this.officePreview(doc, t) : doc.preview && (doc.kind === 'csv' || doc.kind === 'markdown') && (doc.source || doc.editor) ? this.preview(doc, t, cx) : doc.source ? this.sourceView(doc, t, cx) : this.hasTextFind(doc) ? searchTextView(doc,t,documentId(doc)) : doc.highlight && doc.text !== null ? highlighted(doc, language(doc.path), t, documentId(doc)) : !doc.editor ? div().p(16).child('Loading…') : Editor.new(doc.editor).flex_1().min_h(0));
+      .child(!doc ? div().p(16).child('Open a file from Files') : doc.closing ? div().p(16).child('Closing file…') : doc.pdf ? pdfView(doc.pdf, t, 'pdf', false, doc.find) : doc.loading ? div().p(16).child('Loading…') : doc.error ? div().p(16).child(doc.error) : doc.office ? this.officePreview(doc, t) : doc.preview && (doc.kind === 'csv' || doc.kind === 'markdown') && (doc.source || doc.editor) ? this.preview(doc, t, cx) : doc.source ? this.sourceView(doc, t, cx) : this.hasTextFind(doc) ? searchTextView(doc,t,documentId(doc)) : doc.highlight && doc.text !== null ? highlighted(this.bufferPresentation(doc), t, documentId(doc)) : !doc.editor ? div().p(16).child('Loading…') : Editor.new(doc.editor).flex_1().min_h(0));
   }
-  async close() { for (const doc of this.docs.values()) { doc.closed = true; if (doc.pdf) doc.pdf.closed = true; } for (const doc of this.docs.values()) { if (doc.text !== null) await this.draft(doc).catch(() => {}); doc.editor?.release(); doc.rowInput?.release(); doc.sourceInput?.release(); doc.find?.release(); await doc.pdf?.dispose(); } }
+  async close() { for (const doc of this.docs.values()) { doc.closed = true; this.cancelBuffer(doc); if (doc.pdf) doc.pdf.closed = true; } for (const doc of this.docs.values()) { if (doc.text !== null) await this.draft(doc).catch(() => {}); doc.editor?.release(); doc.rowInput?.release(); doc.sourceInput?.release(); doc.find?.release(); await doc.pdf?.dispose(); } }
 }

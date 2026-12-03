@@ -1638,8 +1638,8 @@ export function QuestionCard(props: { q: Question; chat: Chat; msg: string; from
   const { q, chat } = props
   const stale = useStore(s => !s.snapshotFresh || (chat.historyKey ? !!s.chats[chat.key]?.readError || !s.chatFresh[chat.key] : false))
   const card = q.parts && q.parts.length > 1 ? <StepsCard {...props} q={{ ...q, parts: q.parts }} /> : <OneQuestionCard key={q.requestHash ?? q.id} {...props} />
-  return <div>{stale && !q.closed && q.sent === undefined && <p role="status" className="py-1 text-xs text-need-fg">Decision not verified. Refresh the conversation.</p>}
-    <fieldset className="min-w-0 border-0 p-0" disabled={stale && !q.closed && q.sent === undefined}>{card}</fieldset></div>
+  return <div className="min-w-0 max-w-full">{stale && !q.closed && q.sent === undefined && <p role="status" className="py-1 text-xs text-need-fg">Decision not verified. Refresh the conversation.</p>}
+    <fieldset className="w-full min-w-0 max-w-full border-0 p-0" disabled={stale && !q.closed && q.sent === undefined}>{card}</fieldset></div>
 }
 
 function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; chat: Chat; msg: string; from: string; source?: CardSource; steady?: boolean }) {

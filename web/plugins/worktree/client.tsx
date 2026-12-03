@@ -474,11 +474,13 @@ function BranchIcon({ className }: { className?: string }) {
 }
 
 /** a secondary button, as the window's: a thin outline, its icon then its words */
-const outline = 'press-dim relative inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[0.8125rem] whitespace-nowrap text-fg2 shadow-[inset_0_0_0_1px_var(--line2)] after:absolute after:-inset-x-0.5 after:-inset-y-2 hover:bg-hover coarse:h-9 phone:h-9 phone:text-[0.875rem]'
+const outline = 'aria-disabled:opacity-45 aria-disabled:cursor-not-allowed disabled:opacity-45 press-dim relative inline-flex h-7 items-center gap-1.5 rounded-full px-2.5 text-[0.8125rem] whitespace-nowrap text-fg2 shadow-[inset_0_0_0_1px_var(--line2)] after:absolute after:-inset-x-0.5 after:-inset-y-2 hover:bg-hover coarse:h-9 phone:h-9 phone:text-[0.875rem]'
 
 /** Pull request, as the window's: GitHub asked on showing, then every 30 s */
 function PrView({ task }: { task: Task }) {
   const p = useAsk<{ pr?: PullRequest; why?: string }>(task, { what: 'pr' }, 30_000)
+  const fresh=useStore(s=>s.snapshotFresh)
+  const linkDisabled=!fresh||!!p.error||p.manual
   const { copied: done, copy } = useCopy()
   const copied = done === 'pr'
   const pr = p.data?.pr
@@ -516,11 +518,11 @@ function PrView({ task }: { task: Task }) {
               </div>
             ) : null}
             <div className="flex flex-wrap gap-1.5 pt-1">
-              <a href={pr.url} onClick={e => { if (!p.current()) e.preventDefault() }} aria-disabled={!!p.error} target="_blank" rel="noreferrer" className={outline}>
+              <a role="link" href={linkDisabled ? undefined : pr.url} onClick={e => { if (!p.current()) e.preventDefault() }} aria-disabled={linkDisabled} target="_blank" rel="noreferrer" className={outline}>
                 <OpenIcon className={ic} />
                 {WORDS.openOnGitHub}
               </a>
-              <button type="button" disabled={!!p.error} onClick={(e) => { if (p.current()) void copy(pr.url, 'pr', e) }} className={outline}>
+              <button type="button" disabled={linkDisabled} onClick={(e) => { if (p.current()) void copy(pr.url, 'pr', e) }} className={outline}>
                 <CopyIcon className={ic} />
                 {copied ? WORDS.copied : WORDS.copyLink}
               </button>
@@ -549,7 +551,7 @@ function PrView({ task }: { task: Task }) {
                   return (
                     <li key={`${c.name}${i}`}>
                       {c.url ? (
-                        <a href={c.url} onClick={e => { if (!p.current()) e.preventDefault() }} aria-disabled={!!p.error} target="_blank" rel="noreferrer" className="press flex min-h-[30px] items-center gap-2 rounded-row px-2 text-[0.8125rem] hover:bg-hover coarse:min-h-11 phone:min-h-11 phone:text-[0.9375rem]">
+                        <a role="link" href={linkDisabled ? undefined : c.url} onClick={e => { if (!p.current()) e.preventDefault() }} aria-disabled={linkDisabled} target="_blank" rel="noreferrer" className="press aria-disabled:opacity-45 flex min-h-[30px] items-center gap-2 rounded-row px-2 text-[0.8125rem] hover:bg-hover coarse:min-h-11 phone:min-h-11 phone:text-[0.9375rem]">
                           {body}
                         </a>
                       ) : (

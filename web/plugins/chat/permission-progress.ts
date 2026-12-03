@@ -2,7 +2,7 @@
 // Reload/reconnect never repeats a request: it resumes a read-only probe.
 import { useEffect, useSyncExternalStore } from 'react'
 import { HttpError } from '@client/uploads.ts'
-import { act } from '@client/kernel.ts'
+import { act, getState } from '@client/kernel.ts'
 import { permissionJournal, permissionKey, permissionPending, permissionBlocked, permissionFeedback } from '@core/permission-presentation.js'
 import type { Action, Question } from '@shared/types.ts'
 
@@ -47,6 +47,11 @@ export function usePermissionProgress(q: Question) {
   },[key,pending])
   const start = async (action: PermissionAction, body: Action) => {
     if (!key) return false
+    const s=getState()
+    const matches=(candidate?:Question)=>candidate?.id===q.id && candidate?.requestHash===q.requestHash &&
+      candidate?.to===q.to && !candidate?.closed && candidate?.sent===undefined
+    if(!s.snapshotFresh || !(s.snap?.needs?.some(n=>matches(n.question)) ||
+        Object.entries(s.chats).some(([chat,c])=>s.chatFresh[chat] && !c.readError && c.messages.some(m=>matches(m.question))))) return false
     const attempt = journal.begin(key,action,q.approval)
     if (!attempt) return false
     try {

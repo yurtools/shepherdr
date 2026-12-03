@@ -770,6 +770,7 @@ function setAll(on: boolean) {
  *  first. A row opens it right here, in place of the list (‹ Artifacts goes back). */
 function ArtifactList(_: { placeId: string }) {
   const snap = useSnap()!
+  const fresh=useStore(s=>s.snapshotFresh)
   const view = useStore((s) => listView(s.ui, snap))
   const place = useUI((u) => u.place)
   const panes = useUI((u) => panesHere(u))
@@ -829,7 +830,7 @@ function ArtifactList(_: { placeId: string }) {
           {list.map((a) => {
             const sel = lastShown[key] === artifactKey(a)
             return (
-              <Row key={a.id} two sel={sel} onActivate={() => { if (currentArtifact(a)) showInPanel(artifactKey(a)) }} className="gap-3! py-2!">
+              <Row key={a.id} two sel={sel} aria-disabled={!fresh || snap.artifactReads?.some(r=>r.machine===(a.machine??null) && (r.error||r.pending)) || undefined} onActivate={() => { if (currentArtifact(a)) showInPanel(artifactKey(a)) }} className="aria-disabled:opacity-60 gap-3! py-2!">
                 <PageIcon className={clsx(ic, 'mt-0.5 shrink-0 self-start', sel || isOpen(a) ? 'text-focus' : 'text-fg3')} />
                 <RowText sub={<>{isOpen(a) ? 'Open · ' : ''}{detailOf(a)}</>}>
                   <span className="block truncate">{a.title}</span>
@@ -857,6 +858,7 @@ function currentArtifact(a: Artifact) {
 
 function TaskArtifacts({ task }: { task: Task; chatKey: string }) {
   const snap = useSnap()!
+  const fresh=useStore(s=>s.snapshotFresh)
   // "2h ago" moves on by the minute
   const [, tick] = useState(0)
   useEffect(() => {
@@ -882,7 +884,7 @@ function TaskArtifacts({ task }: { task: Task; chatKey: string }) {
       {list.map((a) => {
         const proof = a.id === task.proof
         return (
-          <Row key={a.id} two onActivate={() => { if (currentArtifact(a) && !task.readError && !task.artifactReadError && getState().snap?.tasks.find(t=>t.id===task.id)?.artifacts?.includes(a.id)) openArtifact(a.id, undefined, a.machine ?? null) }} data-task-artifact={a.id} className="gap-3! py-2!">
+          <Row key={a.id} two aria-disabled={!fresh || unavailable || undefined} onActivate={() => { if (currentArtifact(a) && !task.readError && !task.artifactReadError && getState().snap?.tasks.find(t=>t.id===task.id)?.artifacts?.includes(a.id)) openArtifact(a.id, undefined, a.machine ?? null) }} data-task-artifact={a.id} className="aria-disabled:opacity-60 gap-3! py-2!">
             <PageIcon className={clsx(ic, 'mt-0.5 shrink-0 self-start', proof ? 'text-focus' : 'text-fg3')} />
             <RowText sub={[`${a.v} ${a.v === 1 ? 'version' : 'versions'}`, a.at ? ago(a.at) : null].filter(Boolean).join(' · ')}>
               <span className="flex min-w-0 items-center gap-2">

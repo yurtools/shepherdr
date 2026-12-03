@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, readdirSync, writeFileSync, rmSync, renameSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readdirSync, writeFileSync, rmSync, renameSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { READ_DETAIL, DETAIL_SCRIPT, detailEnvelope, artifactSnapshot } from "./detail-snapshot.js";
@@ -63,6 +63,16 @@ test("real scoped collector: no writes, canonical worktree and slug collision, m
     const suffix = new Bun.CryptoHasher("sha1").update(two).digest("hex").slice(0, 6);
     writeFileSync(join(dir, "a-b-" + suffix + ".json"), JSON.stringify(list(two, [a(two, "two-1234")])));
     expect(art("folder", two)).toMatchObject({ ok: true, items: [a(two, "two-1234")] });
+    // A verified canonical-folder replacement must retire the old source
+    // even though this particular transaction cannot publish new rows.
+    const alias = join(root, "alias"), fakeBin = join(root, "bin");
+    symlinkSync(one, alias); mkdirSync(fakeBin);
+    writeFileSync(join(fakeBin, "git"),
+      '#!/bin/sh\nif [ "$3" = "$HOME/a b" ]; then ln -sfn "$HOME/a-b" "$HOME/alias"; fi\necho "not a git repository" >&2\nexit 128\n', { mode: 0o755 });
+    const switched = Bun.spawnSync(["sh", "-c", READ_DETAIL, "sh", DETAIL_SCRIPT, "folder", alias, "null"],
+      { env: { ...env, PATH: fakeBin + ":" + env.PATH }, stdout: "pipe", stderr: "pipe" });
+    const changed = detailEnvelope({ code: switched.exitCode, stdout: switched.stdout.toString() }) as any;
+    expect(changed).toMatchObject({ ok: false, error: "Source changed during the read.", source: [expect.any(Array), two] });
     // Task detail only reads the requested list and optional usage, not an unrelated broken list.
     writeFileSync(join(tasks, "fixture.json"), JSON.stringify({ folder: repo, tasks: [] }));
     writeFileSync(join(tasks, "other.json"), "{ broken");

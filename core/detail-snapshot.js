@@ -141,8 +141,10 @@ try:
             said = r.stdout
     layout_check()
     after = identity()
-    if after != store or names() != before or mode == "folder" and canonical(arg) != folder:
-        store = after
+    after_names = names()
+    after_folder = canonical(arg) if mode == "folder" else folder
+    if after != store or after_names != before or after_folder != folder:
+        store, folder = after, after_folder
         emit(False, error="Source changed during the read.")
     else:
         emit(True, files)

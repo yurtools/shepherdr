@@ -255,7 +255,8 @@ task record reads + 16 artifact reads on 120 rows, it eliminates 16
 notifications/frames and 1,920 row builds. PR keeps 4 reads, reduces
 4 → 1 prepares and 4 → 3 proxy frames with unchanged genuine update
 latency. On 100 equal PR reads with 120 checks, it eliminates 100
-prepares/notifications/frames and 12,000 check row builds. These are injected-clock controller/fake-builder
+prepares/notifications/frames and 12,000 check row builds. Here preparation counts committed presentation replacements observed in the
+proxy frames, not every call to a parser or normalizer. These are injected-clock controller/fake-builder
 counts, not QuickJS render times, real GitHub response times, GPUI pixels
 or production latency. Materialization of inert descriptions, where
 checked, is separately reported.

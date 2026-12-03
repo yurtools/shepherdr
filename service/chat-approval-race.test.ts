@@ -69,6 +69,7 @@ test('real scratch request collector distinguishes complete, absent and incomple
   rmSync(join(dir,'req',hook+'.status'),{recursive:true});writeFileSync(join(dir,'ans',hook+'.json'),'');
   writeFileSync(join(dir,'end',hook),'Closed in Terminal');const closed=run();
   expect(JSON.parse(closed.stdout.toString())).toEqual({complete:true,rows:[],ends:[[hook,'Closed in Terminal']]});
+  rmSync(join(dir,'req'),{recursive:true});expect(run().exitCode).not.toBe(0);
  }finally{rmSync(dir,{recursive:true,force:true});}
 });
 test('worker approval reads also ignore a request removed after the inbox listed it',async()=>{

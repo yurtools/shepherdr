@@ -240,6 +240,8 @@ def sample():
     try:
         names = os.listdir(os.path.join(root, "req"))
     except FileNotFoundError:
+        if ended:
+            raise ValueError("Previously observed request directory unavailable")
         names = []
     for name in sorted(names):
         if not name.startswith(terminal + ".") or not name.endswith(".json"):
@@ -925,7 +927,7 @@ export default class Chat extends View {
       ids.add(id);
       let req;
       try{req=JSON.parse(text);}catch{throw new Error(UNREAD_APPROVAL);}
-      if(!req||typeof req!=="object"||Array.isArray(req)||typeof req.tool_name!=="string")throw new Error(UNREAD_APPROVAL);
+      if(!req||typeof req!=="object"||Array.isArray(req)||typeof req.tool_name!=="string"||!req.tool_name.trim())throw new Error(UNREAD_APPROVAL);
       // Optional receipts may genuinely not exist (older hooks), but an
       // existing malformed or request-mismatched receipt is not verified.
       const hash=requestHash(req);
@@ -1530,7 +1532,12 @@ export default class Chat extends View {
     // Only a failed lookup can report a missing terminal. A successful core record contains
     // the original launch prompt in argv (and foreground.argv), not an error diagnostic.
     const failed = r.code !== 0 || Boolean(t?.error);
-    const gone = failed && /not_found|no terminal|not found/i.test(`${t && !t.error ? "" : r.stdout}\n${r.stderr}`);
+    // A transport/host "not found" error is not proof of a missing
+    // terminal. Only the core's terminal-specific structured refusal is.
+    let diagnostic=null;
+    try{diagnostic=JSON.parse(r.stderr||"null");}catch{}
+    const missing=value=>value?.error?.kind==="not_found"&&/^no terminal\b/i.test(value.error.message??"");
+    const gone=failed&&(missing(t)||missing(diagnostic));
     if (readOnly) {
       // Refresh is a read, not the normal lifecycle/recovery pass. Never
       // adopt, restart, keep, relabel, or send to a terminal from this action.
@@ -1547,14 +1554,17 @@ export default class Chat extends View {
       const f=await exec("sh", ["-c", FIND, "chat", kind, String(pid)], {on:this.machine});
       if(!current())return false;
       const path=String(f.stdout??"").trim();
-      if(f.code !== 0 || !path.startsWith("/") || path.includes("\n")){this.logUnverified=true;throw new Error("Cannot read the current session log yet.");}
+      if(f.code !== 0 || !path.startsWith("/") || !path.endsWith(".jsonl") || path.includes("\n")){this.logUnverified=true;throw new Error("Cannot read the current session log yet.");}
       this.t=t;
       this.acceptLog(path,kind,read);
       return true;
     }
-    if (!gone && (failed || !t || t.address !== address || typeof t.state !== "string")) {
+    if (!gone && (failed || !t || t.address !== address || !["live","finished"].includes(t.state))) {
       this.logUnverified=true;
       return false;
+    }
+    if(!gone&&t.state==="live"&&this.path&&(!t.foreground||typeof t.foreground.name!=="string"||!Number.isInteger(t.foreground.pid)||t.foreground.pid<=0)){
+      this.logUnverified=true;return false;
     }
     if(this.machine && !this.thread && foregroundKind(t) && this.t?.address===address && (this.t.created_ms!==t.created_ms||this.t.pid!==t.pid||this.t.labels?.["herdr.role"]!==t.labels?.["herdr.role"]||this.t.labels?.["herdr.coordinator.space"]!==t.labels?.["herdr.coordinator.space"])) {this.remoteUnavailable=true;this.set("unsupported",cx);return;}
     if(this.machine && !this.thread && !foregroundKind(t)){
@@ -1659,7 +1669,7 @@ export default class Chat extends View {
       return false;
     }
     if (!path) { this.logUnverified=true;if (this.phase !== "ready") this.set("none", cx); return false; }
-    if(!path.startsWith("/")||path.includes("\n")){this.logUnverified=true;throw new Error("Cannot locate the current session log.");}
+    if(!path.startsWith("/")||!path.endsWith(".jsonl")||path.includes("\n")){this.logUnverified=true;throw new Error("Cannot locate the current session log.");}
     this.acceptLog(path,kind,read);
     rememberChatSession(this, cx);
     // Record live remote ownership before any later reconnect loses its foreground.

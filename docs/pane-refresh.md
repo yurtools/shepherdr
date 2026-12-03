@@ -442,3 +442,49 @@ claim, or broader web/other-pane migration is made here. SHEP-107's
 120 virtual-list interruption records do not establish the exact reported
 incident. Hidden/unmounted host drawing and separate targeted
 visibility/invalidation work remain subsequent tasks.
+
+## Native approvals manager (SHEP-114)
+
+Rules and history keep their existing on-open/explicit Refresh schedule (no
+list poll). They use the shared lane and status detail. The local store's
+path/device/inode, overlay mode and selected space identify the observation;
+only complete, validated snapshots replace the rows. The new `observe-rules`
+and `observe-history` commands acquire the existing approval writer's lock
+sentinel without taking over someone else's lock, read bounded JSON, and release
+only their own sentinel. A missing store remains missing. The observer never
+prunes, writes policy or history, reconstructs request context, or evaluates a
+permission. Expired rules are omitted as before, with a count, but left on disk.
+Malformed/unreadable records and writer contention are failures, not empty
+history/rules. The legacy `list` and decision helpers are unchanged; their
+maintenance behavior is not a Refresh route.
+
+Row/clear handlers require the list's captured authority and a new exact
+observation before dispatch. Global history clearing also checks the complete
+history inventory's canonical SHA-256 revision, including entries outside the
+space, without returning their contents. A history editor binds its selected
+historic row and original inspected account/folder evidence; the save handler
+re-verifies that evidence and the rendered draft. Entering and leaving the
+editor retires the previous list handlers. An observed overlay replacement also retires a pending first inspection,
+even if the original props return. The live request editor's existing
+setup and preview are not list Refresh: they can maintain policy/context as
+before. Before explicitly saving, a separate pure request observation verifies
+the exact captured request hash, existing context and absence of an answer/end
+receipt. The existing conditional grant and journal operations are unchanged.
+These are dispatch fences, not an atomic new compare-and-swap protocol with the
+policy writer; no Refresh retries a decision or rule mutation.
+
+The grant editor keeps its 3 s presentation reconciliation and both modes keep
+the 1.5 s keyboard lease renewal. Equal/no-pending progress ticks no longer
+unconditionally notify the manager; the existing journal still publishes
+meaningful transitions and its ordered observation watermarks. Host shared
+invalidation and native rendering budgets are unchanged. The actual controller
+replay in `test/native/approval-refresh.test.ts` and guarded Python snapshots in
+`test/test_approval_observe.py` use synthetic evidence only. In the 500-rule
+replay, ten explicitly injected equal reads eliminate ten content replacements,
+ten notifications/frames and 5,000 proxy row builds; four overlapping read
+requests coalesce to two reads. Actual manual Refresh retains its quiet status
+updates. The 30 ms/16 ms and 750 ms/250 ms injected read/frame cases have
+unchanged genuine event-to-visible-description latency (46 ms/1,000 ms).
+These counts are controller/fake-builder evidence, not GPUI pixels or production
+latency. The inert native fixture bypasses the manager's init and stubs every
+approval command; it checks only eager description materialization.

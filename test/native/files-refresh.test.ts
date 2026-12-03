@@ -503,11 +503,10 @@ for (const n of [50, 200, 500, 1503, 5000]) test.skipIf(baseline)(`bounded eager
   expect(projected.every((r: any, i: number) => r.index === i && Object.isFrozen(r) && p.projection.byPath.get(r.path) === r)).toBe(true);
   expect(Object.isFrozen(projected)).toBe(true);
   const walked: string[] = [];
-  while (true) {
+  for (let page = 0; page < Math.ceil(n / 40); page++) {
     render(p); expect(keys().length).toBeLessThanOrEqual(40);
     walked.push(...keys().map(k => k.slice(5)));
-    if (walked.length === n) break;
-    click("files-next");
+    if (page + 1 < Math.ceil(n / 40)) click("files-next");
   }
   expect(walked).toEqual(expected);
   expect(p.projection.rows).toBe(projected);
@@ -737,10 +736,10 @@ test.skipIf(!paged)("nested lower counts retain directory-first depth-first orde
     expect(p.projection.rows.map((r: any) => r.path)).toEqual(expected);
     expect(expected.slice(0, 3)).toEqual(["a", "a/sub", "a/sub/file-0000.txt"]);
     const walked: string[] = [];
-    while (walked.length < n) {
+    for (let page = 0; page < Math.ceil(n / 40); page++) {
       render(p); expect(keys().length).toBeLessThanOrEqual(40);
       walked.push(...keys().map(k => k.slice(5)));
-      if (walked.length < n) click("files-next");
+      if (page + 1 < Math.ceil(n / 40)) click("files-next");
     }
     expect(walked).toEqual(expected);
     p.close(); await c.run(c.t + 2);

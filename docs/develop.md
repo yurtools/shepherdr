@@ -73,6 +73,36 @@ results to keep the command arguments bounded. The lane uses exact full
 equality keys. This is a refusal fence, not an atomic Git
 transaction or a review of every file byte.
 
+Native diff presentation is prepared by `core/changes-diff.js` (copied into
+the mod by `bin/sync-shared`). The old tab expansion's whitespace and UTF-16
+widths are preserved; a no-tab line no longer scans every suffix. Preparation
+runs within the selected diff read transaction, at most 64 rows or 64 KiB
+of input UTF-16 units per step, with a 2 ms cooperative target checked
+between lines (one line is bounded to 4,000 units). The caller yields through
+`await cx.sleep(0)` between steps, not a resolved-promise loop or a worker.
+Equal full line strings reuse the immutable presentation reference as the
+lane-local content key; a changed receipt still revokes old authority. New
+rows, width and receipt are published in the same transaction only after the
+current scope, repository receipt, link, lane epoch and revisions match.
+A newer request coalesces to one trailing read; cancellation/retirement
+prevents a deferred result from publishing. A changed large diff shows
+quiet progress over the last complete same-source rows. No Git command,
+write operation, collector limit or polling interval has changed.
+
+For bounded, fictional preparation timing, extract the accepted base's
+Changes `main.js` with `git show <base>:mods/workspace-changes/main.js`
+into a scratch file, then run
+`node test/fixtures/changes-diff-benchmark.mjs <scratch/main.js> native 20`
+or use `node` instead of `native` for the real timer-loop proxy.
+The native runner uses only inert, sequential scratch `herdr-app check`
+processes without changing HOME or initializing Changes. It compares the
+original actual setter and the current pure slices in the interpreter,
+including cold and warmed operations and finite competing work between
+slices. It stops after three consecutive interrupted trials without a
+success. Its synchronous native checks do not exercise actual continuations,
+layout, paint, scroll, pointer or clipboard events. The Node proxy exercises
+timer continuations with the same inputs, not GPUI.
+
 Run `node test/fixtures/changes-refresh-replay.mjs "$PWD" --assert-resilient`
 for the SHEP-107 Changes schedule (synthetic transport/frame proxy). Pass an
 accepted-base archive path instead, without the assertion flag, to reproduce

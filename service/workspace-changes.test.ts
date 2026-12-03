@@ -118,6 +118,9 @@ test('500 rows and selected diff keep references, draft, selection, native keys 
  const start=h.metrics(); const checked=h.view.context.snapshot.checkedAt;
  for(let i=0;i<100;i++){h.view.refresh(h.cx);await h.settle()}
  expect(h.metrics()).toEqual({...start,reads:start.reads+200});
+ const equal=h.metrics();
+ console.log('500-file equal automatic polls',JSON.stringify({polls:100,reads:equal.reads-start.reads,notifications:equal.notifications-start.notifications,
+  listPrepares:equal.preparations-start.preparations,diffPrepares:equal.diffPreparations-start.diffPreparations}));
  expect(h.view.context.snapshot.checkedAt).toBeGreaterThanOrEqual(checked);
  expect(h.view.context.snapshot.permits(authority)).toBe(true);
  expect(h.view.listRows()).toBe(list);expect(h.view.rows).toBe(diff);expect(h.view.input).toBe(input);
@@ -147,7 +150,7 @@ test('nonzero, malformed, incomplete snapshots retain rows and selected diff; eq
    (p:any)=>response(p.folder,[repo('/projects/a')],{partial:true,warnings:['Refresh time limit reached']}),
    (p:any)=>response(p.folder,[{...repo('/projects/a'),count:3}],{folderIdentity:stamp('/wrong','2')}),
    (p:any)=>response(p.folder,[{...repo('/projects/a'),files:[{path:'same.txt'}]}]),
-   (p:any)=>response(p.folder,[{root:'/projects/a',error:'Git read failed',files:[],count:0}]),
+   (p:any)=>response(p.folder,[{root:'/projects/a',error:'Git read failed',files:[],count:0}],{partial:true}),
  ];
  for(const bad of invalid){
    h.setBackend(bad);h.view.refresh(h.cx);await h.settle();
@@ -325,4 +328,18 @@ test('manual requests during a periodic diff queue one forced snapshot-and-diff 
  pending.resolve(preview({root:'/projects/a',path:'same.txt',folder:'/projects'},['+original']));await h.settle();
  expect(h.calls.length-start).toBe(4);expect(diffs).toBe(2);expect(h.view.manualShown).toBe(false);
  expect(JSON.parse(h.calls[start+2][1][2]).known).toBeUndefined();
+});
+
+test('a validated replacement folder retires old data even on partial read; malformed replacement does not',async()=>{
+ const h=harness();await h.settle();
+ const good=(p:any)=>p.command==='snapshot'?response(p.folder,[repo('/projects/a'),repo('/projects/b')]):preview(p,['+old folder']);
+ h.setBackend(good);h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+ const list=h.view.listRows(),rows=h.view.rows,old=h.view.context.diff;
+ h.setBackend((p:any)=>response(p.folder,[{root:'/projects/a',count:1,files:[]}],{partial:true,folderIdentity:stamp(p.folder,'2')}));
+ h.view.refresh(h.cx);await h.settle();
+ expect(h.view.listRows()).toBe(list);expect(h.view.rows).toBe(rows);
+ h.setBackend((p:any)=>response(p.folder,[],{partial:true,warnings:['Discovery incomplete'],folderIdentity:stamp(p.folder,'2')}));
+ h.view.refresh(h.cx);await h.settle();
+ expect(old.disposed).toBe(true);expect(h.view.rows).toEqual([]);expect(h.view.listRows()).toEqual([]);
+ expect(h.view.context.snapshot.phase).toBe('error');
 });

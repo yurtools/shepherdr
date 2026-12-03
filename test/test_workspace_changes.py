@@ -213,6 +213,18 @@ class WorkspaceChanges(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Malformed Git statistics"):
                 changes.status(str(root), [str(root)])
 
+    def test_zero_exit_with_git_read_diagnostic_is_incomplete(self):
+        root = self.repo("a")
+        actual = changes.git
+        def partial(root, args, write=False):
+            if args[0] == "status":
+                return 0, "", "warning: could not open directory"
+            return actual(root, args, write)
+        with patch.object(changes, "git", side_effect=partial):
+            snap = changes.snapshot(str(root))
+            self.assertTrue(snap["partial"])
+            self.assertIn("could not open directory", snap["repos"][0]["error"])
+
     def test_diff_identity_partial_and_same_stats_changed_preview_refuse_before_write(self):
         root = self.repo("a")
         (root / "same.txt").write_text("alpha\n")

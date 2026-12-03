@@ -42,23 +42,27 @@ const presentation = ({ identity, head, hasHead, ...repo }) => repo;
 
 // The Python collector explicitly distinguishes complete and bounded/failed
 // output. Validate the whole inventory before equality or selection pruning.
-function snapshotEnvelope(data) {
+function snapshotData(data) {
   if (!data || !stamp(data.folderIdentity) || !strings(data.roots) || !data.roots.every(absolute) ||
       !strings(data.warnings) || !strings(data.discoveryWarnings) || !Array.isArray(data.repos) ||
       typeof data.partial !== 'boolean') throw Error('Malformed repository snapshot');
-}
-function snapshotData(data) {
-  snapshotEnvelope(data);
-  if (data.partial || data.warnings.length || data.discoveryWarnings.length || data.repos.some(r => r?.error))
-    throw Error([...new Set([...data.warnings, ...data.discoveryWarnings, ...data.repos.map(r => r?.error).filter(Boolean)])].join(' · ') || 'Incomplete repository snapshot');
   const roots = new Set(data.roots);
-  if (roots.size !== data.roots.length || roots.size !== data.repos.length || roots.size > 50) throw Error('Incomplete repository inventory');
+  if (roots.size !== data.roots.length || data.repos.length > roots.size || roots.size > 50) throw Error('Malformed repository inventory');
   let total = 0;
+  const errors = [...data.warnings, ...data.discoveryWarnings];
   const repos = data.repos.map(r => {
-    if (!r || !roots.delete(r.root) || !repoStamp(r.identity, r.root) || typeof r.name !== 'string' ||
+    if (!r || !roots.delete(r.root)) throw Error('Malformed repository inventory');
+    if (r.error !== undefined) {
+      if (!data.partial || typeof r.error !== 'string' || !r.error || r.count !== 0 ||
+          !Array.isArray(r.files) || r.files.length) throw Error('Malformed repository status error');
+      errors.push(r.error);
+      return { root: r.root, error: r.error };
+    }
+    if (!repoStamp(r.identity, r.root) || typeof r.name !== 'string' ||
         typeof r.branch !== 'string' || !head(r.head) || r.hasHead !== (r.head !== null) ||
-        !count(r.count) || !Array.isArray(r.files) || r.files.length !== r.count)
-      throw Error('Incomplete or malformed repository status');
+        !count(r.count) || !Array.isArray(r.files) || r.files.length > r.count)
+      throw Error('Malformed repository status');
+    if (r.files.length !== r.count) errors.push('Incomplete repository file inventory');
     const paths = new Set();
     const files = r.files.map(f => {
       if (!f || !relative(f.path) || paths.has(f.path) || !['A', 'D', 'M', 'U'].includes(f.status) ||
@@ -70,9 +74,14 @@ function snapshotData(data) {
     total += files.length;
     return { root: r.root, identity: r.identity, name: r.name, branch: r.branch, head: r.head, hasHead: r.hasHead, count: r.count, files };
   });
-  if (total > 1000) throw Error('Incomplete repository file inventory');
-  repos.sort((a, b) => Number(Boolean(b.count)) - Number(Boolean(a.count)) || a.name.localeCompare(b.name) || a.root.localeCompare(b.root));
-  return { repos, roots: [...data.roots].sort(), folderIdentity: data.folderIdentity };
+  if (total > 1000) throw Error('Malformed repository file inventory');
+  if (roots.size) errors.push('Incomplete repository inventory');
+  // A complete envelope must not contradict itself. A valid partial
+  // envelope can establish source identity but cannot establish freshness.
+  if (!data.partial && errors.length) throw Error(errors.join(' · '));
+  repos.sort((a, b) => Number(Boolean(b.count)) - Number(Boolean(a.count)) || (a.name ?? '').localeCompare(b.name ?? '') || a.root.localeCompare(b.root));
+  return { data: { repos, roots: [...data.roots].sort(), folderIdentity: data.folderIdentity },
+    error: data.partial ? [...new Set(errors)].join(' · ') || 'Incomplete repository snapshot' : null };
 }
 
 export default class WorkspaceChanges extends View {
@@ -234,27 +243,19 @@ export default class WorkspaceChanges extends View {
         this.bindSource(context, ticket, after, null, cx);
         return failure('Machine connection changed during refresh');
       }
-      let data;
-      try { data = snapshotData(raw); }
-      catch (e) {
-        // Even an incomplete inventory can reveal a replaced repo. Don't
-        // display the old diff if that exact source has been retired.
-        // Only an explicit, structurally valid partial envelope can establish
-        // a replacement identity; a malformed body cannot retire good data.
-        if (raw?.partial === true) {
-          snapshotEnvelope(raw);
-          this.bindSource(context, ticket, link, raw.folderIdentity, cx);
-          if (this.open) {
-            const repo = raw.repos.find(r => r?.root === this.open.root);
-            if (repoStamp(repo?.identity, repo?.root) && head(repo.head) &&
-                this.context.diff.scope !== this.diffScope(context, repo, this.open.path)) {
-              this.clearDiff(); cx.notify();
-            }
+      const { data, error } = snapshotData(raw);
+      this.bindSource(context, ticket, link, data.folderIdentity, cx);
+      if (error) {
+        // A *validated* partial envelope can reveal a replaced repo, but it
+        // cannot certify any rows. Retire a different identity's diff.
+        if (this.open) {
+          const repo = data.repos.find(r => r.root === this.open.root);
+          if (repo?.identity && this.context.diff.scope !== this.diffScope(context, repo, this.open.path)) {
+            this.clearDiff(); cx.notify();
           }
         }
-        context.force ||= scan; throw e;
+        return failure(error);
       }
-      this.bindSource(context, ticket, link, data.folderIdentity, cx);
       if (scan) context.scanned = Date.now();
       const contentKey = JSON.stringify(data.repos.map(presentation));
       return verified(data, contentKey, JSON.stringify(data));

@@ -360,6 +360,17 @@ has mounted. The override is saved in `data/workspace-folders.json`. Switching
 chat or document focus does not change it. Expanded folders and the selected file
 are remembered per space/root.
 
+Large expanded trees show up to 40 rows at a time, with a range and total above
+the list. Use **« / ‹ / › / »** for the first, previous, next and last pages;
+scroll normally inside each page. With a page control focused, Home, Page Up,
+Page Down and End move between pages, and Enter or Space activates the control.
+**Reveal** brings the selected file back into view when it is in the expanded
+tree, even from another page. Turning pages does not change the selection.
+Folder expansion and verified external changes keep the top visible path where
+possible. Folder read errors follow their rows, with a count of errors on other
+pages; root and Git status stay visible. While a changed tree is prepared, the
+last complete list stays visible and outdated rows cannot open a file.
+
 Click a file to open it in a separate document pane. Further files open as tabs in
 that pane. **+ Pane**, or Shift-click on a file, requests an additional pane.
 Use **×** on a document tab to close just that file. Other tabs and the Files tree

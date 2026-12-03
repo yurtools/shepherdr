@@ -2,7 +2,7 @@
 // mods/workspace-files to scratch, rename main.js to files.js, then use
 // this as main.js. Never call Files.init(), a watch, read or file action.
 import { View } from "gpui-kit";
-import { v_flex } from "gpui-base";
+import { v_flex, ScrollHandle } from "gpui-base";
 import { theme } from "herdr";
 import Files from "./files.js";
 import { RefreshLane } from "./core/pane-refresh.js";
@@ -30,6 +30,16 @@ function fixture(state) {
   Object.assign(host, { root, on: null, context: ctx, entries: new Map(missing ? [] : [["", rootData.rows], ["sub", child.rows]]),
     folders: new Set(missing ? [] : ["sub"]), file: missing ? null : "current.txt", selectionRevision: 0,
     marks: missing ? {} : marks, limited: false, rowClick: noop, rowMenu: noop, anotherDocument: noop, chooseRoot: noop });
+  if (host.project) {
+    ctx.paths = [...ctx.dirs.keys()];
+    ctx.issues = new Set([...ctx.dirs].filter(([, l]) => l.error).map(([path]) => path));
+    host.scroll = ScrollHandle.new();
+    host.resetProjection();
+    const builder = host.project(ctx, false);
+    let step = builder.next();
+    while (!step.done) step = builder.next();
+    host.publishProjection(step.value);
+  }
   return host;
 }
 export default class Fixture extends View {

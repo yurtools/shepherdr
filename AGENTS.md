@@ -187,6 +187,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - For native task timeline proof, copy `mods/chat` into scratch, rename `main.js` to `chat.js`, copy
   `test/fixtures/chat-task-timeline-native.js` as `main.js` and run `herdr-app check --print-spec`; it
   materializes synthetic history/news, not pixels or live events.
+- For editable Document timing proof, copy `mods/workspace-document` to scratch, rename `main.js` to `document.js`,
+  use `test/fixtures/document-preparation-native.js` as `main.js` with a synthetic `config.js`, then
+  `herdr-app check --print-spec` only; never run live Document.init or claim paint proof.
 - For Chat footer proof, copy `mods/chat` into scratch, rename its `main.js` to `chat.js`, copy
   `test/fixtures/chat-footer-native.js` as `main.js`, and run `herdr-app check --print-spec`.
   Count labels and clocks from the materialized description, not as evidence of native pixels or pointer events.

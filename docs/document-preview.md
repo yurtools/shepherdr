@@ -34,6 +34,28 @@ errors and binary source pages have an explicit error rather than replacement
 characters that could accidentally be saved. **Open original** is available for
 local read-only documents and unsupported files.
 
+For an editable CSV/TSV, Preview prepares an in-memory snapshot of the exact
+full buffer (including drafts). It stores flat decoded cells and logical record
+offsets once for the current buffer revision and delimiter. Page navigation
+projects only the requested cells; Find searches the same complete cells. No
+unsaved buffer is sent to a helper process, command argument or new file.
+The read-only indexed disk reader is unchanged.
+
+Editable Table and Highlight preparation run in short cooperative foreground
+JavaScript slices, separated by native host sleeps. This is not an off-thread
+JavaScript worker. Highlight retains the lexical grammar across checkpoints,
+including multiline comments, strings, template markers and incomplete tokens.
+Its snapshot packs text/color pairs to avoid a large retained token-object graph.
+The render callback consumes the prepared page or highlighted lines without a
+parse or a whole-buffer scan. While new data is preparing, the last successfully
+prepared preview remains visible with an explicit notice; table navigation and
+Find marks cannot use an obsolete page. Source/Edit, delimiter changes and tab
+switching remain available. Exact buffer, delimiter/language, document generation,
+mode and selection guard publication. Closing, changing the buffer or switching
+away cancels further slices; a failed preparation retains the previous preview
+with an explanation. The original editor, drafts, guarded Save, and all existing
+file/record/display limits stay separate from the prepared presentation.
+
 ## Find within a document
 
 Focus a native Document tab and press **Ctrl+F** (or **Command+F**), or select

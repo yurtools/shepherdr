@@ -137,7 +137,7 @@ test("live-to-ended task keeps its exact saved transcript after a failed live lo
   f.terminal = null; f.findFail = false;
   await chat.follow(cx);
   console.log("ended transition:", JSON.stringify({ phase: chat.phase, historical: chat.historical, unverified: chat.logUnverified,
-    readPhase: chat.chatRead?.phase, reads: f.reads, items: chat.conv?.items.length ?? 0 }));
+    readPhase: chat.chatRead?.phase, error: chat.chatRead?.error ?? null, reads: f.reads, items: chat.conv?.items.length ?? 0 }));
   expect(chat.historical).toBe(true);
   expect(chat.phase).toBe("ready");
   expect(chat.logWait.disposed).toBe(true);

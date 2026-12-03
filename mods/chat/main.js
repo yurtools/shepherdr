@@ -2950,7 +2950,7 @@ export default class Chat extends View {
       folder: this.featureRecord?.folder ?? shared("workspace.roots")?.[saved.id] ?? saved?.folder ?? props()?.folder,
       machine: this.machine ?? null, name: this.role === "feature" ? this.featureRecord?.name : saved?.name };
     const items = (this.spaceTasks ?? []).map(x => ({ ...x, machine: this.machine ?? null })).filter(x =>
-      ["ready", "deferred"].includes(x.status) && !x.archived && inReviewScope(scope, x));
+      ["ready", "deferred"].includes(x.status) && !x.archived && !x.folderCollision && inReviewScope(scope, x));
     const active = items.filter(x => x.status === "ready").length, later = items.filter(x => x.status === "deferred").length;
     if (!active && !later) return null;
     return h_flex().flex_none().px(18).py(6).gap(10).items_center()

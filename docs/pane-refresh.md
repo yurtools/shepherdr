@@ -844,3 +844,18 @@ not actual native pixels, a production stall duration or proof that the
 original observed single loading frame followed that exact transition.
 No new poll clock, timeout, retry loop, log-sharing mechanism, live
 window action or render budget change is introduced.
+
+For synthetic native description checks, copy each mod to a fresh scratch
+folder; rename its `main.js` to `tasks.js` or `chat.js` respectively. Copy
+`test/fixtures/task-alias-native.js` or `task-chat-loading-native.js` as
+`main.js`. Replace `from "herdr"` in all scratch mod JavaScript imports
+with `from "./inert-herdr.js"` (the imports are in the top-level files).
+Only then copy `test/fixtures/task-pane-inert-herdr.js` as `inert-herdr.js`;
+its only native import is the theme. For Chat, write `fixture-state.js`
+with `export default <JSON>;` using the actual `ended transition:` JSON
+printed by the live-to-ended fixture. Run `herdr-app check <scratch>
+--print-spec` on each scratch folder, never on the real mod's init.
+The web equivalent uses the real Model and Compat with synthetic lists
+and no action endpoint: build the web app and run
+`bun test/fixtures/task-alias-web.ts web/dist 19689` on loopback.
+The web fixture does not exercise the native reader or provider.

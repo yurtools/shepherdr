@@ -279,7 +279,7 @@ flag and running-session verification for list, get and preview. The
 native reader validates the exit, shape, row scope, unique keys and
 account/session fields. Failed directory traversal, unreadable recognized
 rollouts, malformed saved associations/profile/title metadata, incomplete
-records and an inventory/folder/account change during observation are not
+records, an incomplete/changed running-inventory item, or a detected folder/account change during observation are not
 successful empty results. Missing optional indexes/directories and
 unrelated non-session files remain supported. A 5,000-file scan limit
 reached in an account is explicitly incomplete, rather than showing
@@ -287,6 +287,8 @@ whatever arbitrary subset fit as a fresh complete list; the last good
 list stays visible if there is one. The existing bounded head/tail and
 12-message preview are not full transcript reconstruction; intentionally
 omitted record fragments at the window boundaries are not parse errors.
+This remains a bounded observation, not an atomic transaction over all
+concurrently written transcript and index files.
 The collector uses the existing platform-specific running-session
 discovery (core inventory, process log paths where available and saved
 labels); it does not introduce new process detection or recovery policy.
@@ -303,7 +305,8 @@ guards remain in place; no read retry can issue a resume.
 Feature's existing tab-bar watcher reads the local owner catalog every
 2 s. It now owns a single lane for that catalog, with the validated rows
 published on the existing shared key and separate stable refresh
-status/authority. No checked-time-only shared writes. The sidebar's
+status/authority. Older compatible owner rows may omit status or creation
+time; their fields are kept, not synthesized. No checked-time-only shared writes. The sidebar's
 Refresh requests only a list observation through the existing 150 ms
 owner command tick, not the automatic capture/reconcile/restore routine;
 it joins the owner read with one trailing read. Feature completion still

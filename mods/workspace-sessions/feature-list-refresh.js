@@ -10,11 +10,14 @@ const RECORDS = "workspace.features";
 const STATUS = "workspace.features.refresh";
 const REQUEST = "workspace.feature.listreq";
 const text = value => typeof value === "string" && value.length > 0;
+// Legacy rows already supported by featureActivity/openFeature may omit
+// status (active) or a creation timestamp; do not synthesize fields or
+// withhold the owner's existing startup/reconciliation path for them.
 export function validFeatureList(out) {
   const rows = out?.features;
   return Array.isArray(rows) && rows.every(row => row && text(row.id) && text(row.space) &&
-    text(row.name) && (row.status === "active" || row.status === "completed") &&
-    Number.isFinite(row.created) && row.created >= 0 &&
+    text(row.name) && (row.status == null || row.status === "active" || row.status === "completed") &&
+    (row.created == null || Number.isFinite(row.created) && row.created >= 0) &&
     (row.settings == null || typeof row.settings === "object" && !Array.isArray(row.settings)) &&
     (row.argv == null || Array.isArray(row.argv) && row.argv.every(a => typeof a === "string")) &&
     ["folder","session","home","terminal","tab","pane","creation","kind","view"].every(k => row[k] == null || typeof row[k] === "string")) && new Set(rows.map(row => row.id)).size === rows.length;

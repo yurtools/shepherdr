@@ -519,7 +519,7 @@ export default class Tasks extends View {
         if (mine.length) body.push(this.group("you", "For you", mine, t, { open, top: true }));
         // Pinned: the rest of them, in status order; every one shows (Done ones too).
         const pins = pinned.filter((p) => placed.includes(p) && p.section !== "ready" && p.section !== "deferred");
-        if (pins.length) body.push(this.group("pinned", "Pinned", sorted(pins).map((p) => this.row(p, t)), t, { open }));
+        if (pins.length) body.push(this.group("pinned", "Pinned", sorted(pins), t, { open, renderRow: p => this.row(p, t) }));
         // Each space's other work, in status order, under its name: the machine only when two machines have a space
         // of that name.
         const work = rest.filter((p) => p.section !== "ready" && p.section !== "deferred" && p.section !== "done");
@@ -529,21 +529,21 @@ export default class Tasks extends View {
           const twin = work.some(p => (p.list.machine ?? null) !== (list.machine ?? null) && placeName(p.list, p.task) === label);
           body.push(this.spaceGroup({ ...list, owner }, sorted(items).map(p => this.row(p, t, true)), t, twin ? machineName(list.machine) : null));
         }
-        if (tasksOf.deferred.length) body.push(this.group("deferred", "Deferred · still Ready", tasksOf.deferred.map(p => this.row(p, t)), t, { open }));
+        if (tasksOf.deferred.length) body.push(this.group("deferred", "Deferred · still Ready", tasksOf.deferred, t, { open, renderRow: p => this.row(p, t) }));
         // Done: only its count, a quiet line, until opened (then a group that folds it away again).
         const done = tasksOf.done.filter((p) => !isPin(p));
-        if (done.length) body.push(open || this.shut("done:open") ? this.group("done", STATUS.done, done.map((p) => this.row(p, t)), t, { open, done: done.length, onFold: () => this.fold("done:open", false) })
+        if (done.length) body.push(open || this.shut("done:open") ? this.group("done", STATUS.done, done, t, { open, done: done.length, renderRow: p => this.row(p, t), onFold: () => this.fold("done:open", false) })
           : this.doneLine(done, t));
       } else {
         // Pinned first, in status order; every one shows (Done ones too).
-        if (pinned.length) body.push(this.group("pinned", "Pinned", sorted(pinned).map((p) => this.row(p, t)), t, { open }));
+        if (pinned.length) body.push(this.group("pinned", "Pinned", sorted(pinned), t, { open, renderRow: p => this.row(p, t) }));
         const ownNeeds = needList.filter((n) => !n.pin).map((n) => n.row);
         if (ownNeeds.length) body.push(this.group("needs", STATUS.needs, ownNeeds, t, { open }));
         if (by === "status") {
           for (const s of ORDER.slice(1, -1)) {
             const ps = tasksOf[s].filter((p) => !isPin(p));
             // A group shows only when it holds something (To do too).
-            if (ps.length) body.push(this.group(s, STATUS[s], ps.map((p) => this.row(p, t)), t, { open, done: s === "done" ? ps.length : 0 }));
+            if (ps.length) body.push(this.group(s, STATUS[s], ps, t, { open, done: s === "done" ? ps.length : 0, renderRow: p => this.row(p, t) }));
           }
         } else {
           // A space's group: its tasks in status order, the machine quiet after its name when two machines have a
@@ -551,7 +551,7 @@ export default class Tasks extends View {
           for (const { list, owner, items } of ownerGroups(rest)) {
             const ps = sorted(items), name = owner?.name ?? list.name;
             const twin = rest.some(p => (p.list.machine ?? null) !== (list.machine ?? null) && placeName(p.list, p.task) === name);
-            body.push(this.group(`folder:${list.machine ?? ""}:${list.folder}:${owner?.id ?? ""}`, name, ps.map(p => this.row(p, t)), t, { open, note: twin ? machineName(list.machine) : null, done: ps.filter(p => p.section === "done").length }));
+            body.push(this.group(`folder:${list.machine ?? ""}:${list.folder}:${owner?.id ?? ""}`, name, ps, t, { open, note: twin ? machineName(list.machine) : null, done: ps.filter(p => p.section === "done").length, renderRow: p => this.row(p, t) }));
           }
         }
       }
@@ -777,11 +777,13 @@ export default class Tasks extends View {
   // A group: a heading that folds it (a chevron, its label and count; no icon: icons go on rows
   // only), then its rows. Done rows past the newest few wait behind "Show N more".
   // open (searching): every row shows, folded or not, and the heading is just a heading.
+  // Task groups pass records + renderRow: never build discarded row descriptions or
+  // their event handlers for a folded heading or the cut-off Done rows.
   // note: quiet after the label (by space, the machine when two machines have a space of that
   // name). top: For you's heading, a step above the others (its label brighter and larger: the
   // list's first thing to read). onFold: what a click on the heading does instead of folding it
   // (For you's opened Done goes back to its count).
-  group(key, label, rows, t, { done = 0, open = false, note = null, top = false, count = rows.length, onFold = null } = {}) {
+  group(key, label, rows, t, { done = 0, open = false, note = null, top = false, count = rows.length, onFold = null, renderRow = null } = {}) {
     const shut = !open && !onFold && this.shut(key);
     const all = open || this.allDone.has(key);
     const cut = !all && done > DONE_SHOWN ? done - DONE_SHOWN : 0;
@@ -803,7 +805,7 @@ export default class Tasks extends View {
             .when(!top, (el) => el.font_medium().text_color(t.muted)).child(label))
           .when(Boolean(note), (el) => el.child(div().flex_none().text_color(t.dim).child(`· ${note}`)))
           .when(Boolean(count), (el) => el.child(div().flex_none().text_color(t.dim).child(String(count))))))
-      .when(!shut, (el) => el.children(shown)
+      .when(!shut, (el) => el.children(renderRow ? shown.map(renderRow) : shown)
         .when(cut > 0 || (!open && all && done > DONE_SHOWN), (el) => el.child(h_flex().id(`more-${key}`).h(28).pl(32).pr(8).items_center().rounded(RADIUS.card).cursor_pointer()
           .text_size(TEXT.label).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => {

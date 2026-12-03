@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import * as presentation from '../core/permission-presentation.js';
 import * as asks from '../core/asks.js';
 import { historyHost } from './chat-preparation.test';
+import { model } from './fixtures/chat-presentation';
 import { columnEdges, innerOf, PERMISSION_GAP, PERMISSION_HEIGHT } from '../mods/chat/permission-layout.js';
 
 // Use the real card implementations. Only native input/keyboard handles and
@@ -37,8 +38,8 @@ const question = (id: string) => ({ id, at: 1772946000000, words: { kind: 'quest
   { text: 'Second choice', options: [{ name: 'Preview', preview: 'The preview' }], multi: false },
 ] }, req: {} });
 
-function host(sharedRead: (key: string) => any = () => null, zoom = () => 1) {
-  const f = cards(), h = historyHost([{ kind: 'agent', id: 'text', text: 'A stable answer' }], sharedRead, zoom);
+function host(sharedRead: (key: string) => any = () => null, zoom = () => 1, native: Record<string, any> = {}) {
+  const f = cards(), h = historyHost([{ kind: 'agent', id: 'text', text: 'A stable answer' }], sharedRead, zoom, native);
   const own = question('own'), worker = { ...question('worker'), ref: 'TASK-1' }, codex = question('codex');
   // The fixture has already verified its synthetic transcript and own-hook
   // sample. Separate request-transaction tests exercise real lane freshness.
@@ -492,4 +493,25 @@ test('stale frame and press never revive after equal read recovery; a newly draw
   down(h,p,x);h.v.historyRowClick(p,row.id,h.cx,p.sizes);expect(h.f.sent).toHaveLength(1);
   h.v.askRead.phase='stale';h.v.decisionRevision++;
   expect(h.v.permissionPresentation(p,row).s.ctls.every((c:any)=>c.disabled)).toBe(true);
+});
+
+
+test('suspension retires a painted permission context; even identical recovery needs a new press',()=>{
+  const env=model(),h=host(()=>null,()=>1,env.native),ask=permission();h.v.asks=[ask];h.v.wasks=[];h.update();
+  h.v.draw=()=>h.request();h.v.render(h.cx);h.drain();
+  const old=h.v.history.snapshot,row=actionRow(old,ask,'Allow once'),x=slot(h,row,'Allow once').center;
+  const painted=paint(h,old);down(h,old,x,1,h.v.width,painted);
+  // New source-only append creates an in-flight plan. The actual request is
+  // identical and current: suspension itself, not a made-up approval change,
+  // must fence the old pressed frame through reveal.
+  h.v.conv={items:[...h.v.conv.items,{id:'new',kind:'agent',text:'Synthetic reply'}]};h.request();
+  env.hide('off-tab');h.drain();expect(h.v.history.snapshot).toBe(old);
+  expect(h.v.permissionPresentation(old,row).s.ctls[0].disabled).toBe(true);
+  h.v.historyRowClick(old,row.id,h.cx,old.sizes,painted);expect(h.f.sent).toHaveLength(0);
+  env.reveal();h.v.render(h.cx);h.drain();const fresh=h.v.history.snapshot;
+  expect(fresh).not.toBe(old);expect(h.v.permissionContextCurrent(old)).toBe(false);
+  // Delayed down/up from the pre-hide description cannot revive its context.
+  down(h,old,x,1,h.v.width,painted);h.v.historyRowClick(old,row.id,h.cx,old.sizes,painted);expect(h.f.sent).toHaveLength(0);
+  const current=actionRow(fresh,ask,'Allow once');down(h,fresh,slot(h,current,'Allow once').center);
+  h.v.historyRowClick(fresh,current.id,h.cx,fresh.sizes);expect(h.f.sent).toHaveLength(1);
 });

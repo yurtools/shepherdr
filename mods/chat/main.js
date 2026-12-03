@@ -46,8 +46,9 @@ import { measuredHeight, viewportScroll, hoverMessage, measureOrder, pendingMark
 
 import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, Scrollbar, VirtualListScrollHandle, TextView, v_virtual_list, InputState, Input } from "gpui-base";
-import { focused, props, run, theme, home, hc, exec, shared, setShared, watchFolder, window as appWindow, settings, playSound, notify, appHome, readTextFile, writeTextFile, nextCommand, openOverlay, knownAgents, machines, layout } from "herdr";
+import { focused, props, run, theme, home, hc, exec, shared, setShared, watchFolder, window as appWindow, settings, playSound, notify, appHome, readTextFile, writeTextFile, nextCommand, openOverlay, knownAgents, machines, layout, spaces as currentSpaces, panes as currentPanes } from "herdr";
 import { agents, panes, terminals, spaces, inRender } from "./live.js";
+import { bindChatMount, paneMount, layoutMount } from "./presentation.js";
 import { chatPane, chatLabel, runningFeatureAssistant } from "./core/spaces.js";
 import * as fs from "fs/promises";
 import { FIND, LOG, Conversation, records, verifiedRecords, resultText, summary, excerpt, names, pilotLine, discardableTurn } from "./core/chat-log.js";
@@ -398,7 +399,7 @@ export default class Chat extends View {
       return;
     }
     this.inner = _props?.inner === true;
-    if (this.inner) inner.chat = this;
+    if (this.inner) { inner.chat = this; this.presentationMount = _props.presentationMount ?? null; }
     const P = this.inner ? _props : props();
     this.companion = P?.companion ?? null;
     this.nativeFeatureBinding=P?.featureBinding??(this.companion&&companionRecords()[this.companion]?.featureBinding)??null;
@@ -4215,7 +4216,7 @@ export default class Chat extends View {
   }
 
   historyCurrent(plan) {
-    return this.historyVisible(plan)&&this.history.snapshot===plan&&equal(plan.context,this.historyContext());
+    return this.historyVisible(plan)&&this.history.snapshot===plan&&plan.context===this.history.context&&equal(plan.context,this.historyContext());
   }
 
   historyVisible(plan) {
@@ -4375,12 +4376,29 @@ export default class Chat extends View {
     inRender(()=>this.prepareHistory(null,cx));
   }
 
+  // Only consult live host snapshots at an already scheduled presentation
+  // step. Never the render cache (which may survive an interrupted JS call),
+  // focus, a terminal's owner label, or another visibility timer.
+  presentationAbsent() {
+    const mount=this.presentationMount;
+    if(!mount)return false;
+    try {
+      return (mount.kind==="pane" ? paneMount(mount,currentSpaces(),currentPanes()) : layoutMount(mount,layout()))==="absent";
+    } catch { return false; }
+  }
+
   scheduleHistory(cx) {
     const work=this.history;
     if(!work?.busy||this.historyTask)return;
     this.historyTask=cx.timer.after(0,cx=>inRender(()=>{
       this.historyTask=null;
       if(this.history!==work||work.closed)return;
+      if(this.presentationAbsent()){
+        work.suspend();this.preparingHistory=null;this.permissionPress=null;
+        // Leave a dirty description even when no other data changes while
+        // absent: the first mounted draw requests the latest plan exactly once.
+        cx.notify();return;
+      }
       // UI inputs can change between draw and a timer. Invalidate before doing
       // even the first unit of work or exposing any row's controls.
       work.request(this.historyContext(),this.historyStamp(),()=>this.historyPlan(),this.historyIdentity());
@@ -5041,6 +5059,12 @@ export default class Chat extends View {
     // retained-record sweep or child retirement belongs to the render call.
     const work=this.linkMarkdownWork??= {epoch:0,rows:new Map(),pending:new Set(),retired:new Set(),discarded:new Set(),request:0,pass:0,presentation:0};
     if(work.closed)return;
+    // On the first revealed draw history still shows its retained snapshot.
+    // Resume expensive linked-child work only after the latest history commits.
+    if(work.paused&&this.history?.busy){
+      if(work.retired.size||work.discarded.size)this.scheduleLinkedMarkdown(cx);
+      return;
+    }
     const stamp=this.linkedMarkdownStamp(),changed=!work.stamp||stamp.some((v,i)=>v!==work.stamp[i]);
     const revision=this.linkRowsRevision??0;
     if(changed||revision!==work.revision||index.size!==work.index?.size)work.request++;
@@ -5103,6 +5127,15 @@ export default class Chat extends View {
     // Each callback shares one metadata/cleanup budget and one detector budget.
     // Reserve time for each queue so streaming and mass removal cannot starve it.
     let visits=this.drainLinkedMarkdown(work,8),chars=0,collectedRows=0,changed=false,paused=false;
+    const absent=this.presentationAbsent();
+    if(absent||work.paused&&this.history?.busy){
+      // Only cleanup continues while absent or while the revealed history
+      // catches up. Keep handles; reconcile against the latest index.
+      if(absent&&!work.paused){work.paused=true;work.cursor=null;cx.notify();}
+      if(work.retired.size||work.discarded.size)this.scheduleLinkedMarkdown(cx);
+      return;
+    }
+    work.paused=false;
     if(!this.linkedMarkdownCurrent(work)){
       if(!work.closed)cx.notify();
       if(work.retired.size||work.discarded.size)this.scheduleLinkedMarkdown(cx);
@@ -5165,6 +5198,7 @@ export default class Chat extends View {
 
   linkedMarkdownView(row,id,text,format="markdown") {
     const work=this.linkMarkdownWork,entry=work?.rows.get(row.id),kept=entry?.views?.get(id);
+    if(work?.paused&&this.history?.busy)return null;
     return entry?.ready&&kept?.epoch===work.epoch&&kept.token===entry.token&&kept.id===id&&
       kept.text===text&&kept.format===format&&kept.key===(this.pickKey()??this.areaKey())&&this.linkedMarkdownCurrent(work,entry)?kept.view:null;
   }
@@ -6441,6 +6475,16 @@ export default class Chat extends View {
   }
 
   render(cx) {
+    // No slot id in ordinary props. The top-level draw establishes identity
+    // only when the shown host tree has a unique possible Chat root. Once
+    // ambiguous, stay conservative for this copy; never bind to a later pane.
+    if(this.presentationMount===undefined){
+      this.presentationMount=null;
+      if(!this.inner&&!this.host?.head)try{
+        this.presentationMount=bindChatMount(props(),layout(),currentSpaces(),currentPanes(),!!this.host);
+      }catch{}
+      if(this.host)this.host.presentationMount=this.presentationMount;
+    }
     return inRender(() => this.draw(cx));
   }
 

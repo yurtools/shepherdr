@@ -66,6 +66,13 @@ export class Preparation {
 
   get busy() { return !this.closed && !!(this.running || this.pending); }
 
+  // A proven absent root has no use for an intermediate plan. Keep the
+  // committed geometry and scope, retire the unfinished generator and its
+  // permission context. The next actual draw requests the latest source.
+  suspend() {
+    this.running = this.pending = this.source = this.context = null;
+  }
+
   close() {
     this.closed = true;
     this.snapshot = this.running = this.pending = this.source = this.context = this.scope = null;

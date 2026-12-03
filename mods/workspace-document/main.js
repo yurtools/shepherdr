@@ -225,7 +225,7 @@ export default class Document extends View {
     });
     cx.notify();
   }
-  bufferSelected(doc) { return this.docs.get(this.active) === doc && !doc.closed && !doc.closing && !doc.loading && !doc.stale; }
+  bufferSelected(doc) { return this.docs.get(this.active) === doc && !doc.closed && !doc.closing && !doc.loading && !doc.stale && !doc.error; }
   cancelBuffer(doc) { doc.preparingBuffer = null; }
   bufferIndex(doc) {
     return sameBuffer(doc.bufferIndex?.key, bufferKey(doc)) ? doc.bufferIndex.data : null;
@@ -259,10 +259,10 @@ export default class Document extends View {
     cx.spawn(async cx => {
       // spawn starts inline; a real host sleep, not a resolved Promise, gives
       // the window a chance to draw the preparing/last-good state first.
-      await cx.sleep(0);
-      if (!alive()) return;
-      const work = prepare();
       try {
+        await cx.sleep(0);
+        if (!alive()) return;
+        const work = prepare();
         while (alive()) {
           const next = stepPreview(work);
           if (!next.done) { await cx.sleep(0); continue; }

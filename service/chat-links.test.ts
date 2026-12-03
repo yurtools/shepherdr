@@ -53,9 +53,9 @@ test('the message action layer is confined to the band and does not cover clicka
 });
 const document=readFileSync(new URL('../mods/workspace-document/main.js',import.meta.url),'utf8');
 test('source navigation switches from highlighted/preview content to the editor at the requested line',()=>{
- const C=new Function('sourceOffset',`return class { ${method(document,'jump')} }`)(sourceOffset);let selected:any,focused=false;
- const doc:any={text:'first\nsecond\nthird',highlight:true,preview:true,location:{line:2,column:2},editor:{set_selected_range:(r:any)=>{selected=r},focus:()=>{focused=true}}};
- new C().jump(doc);expect(selected).toEqual({start:7,end:7});expect(doc.highlight).toBe(false);expect(doc.preview).toBe(false);expect(focused).toBe(true);expect(doc.location).toBeUndefined();
+ const C=new Function('sourceOffset',`return class { cancelBuffer(doc){doc.preparingBuffer=null;} ${method(document,'jump')} }`)(sourceOffset);let selected:any,focused=false;
+ const doc:any={text:'first\nsecond\nthird',highlight:true,preview:true,preparingBuffer:{pending:true},location:{line:2,column:2},editor:{set_selected_range:(r:any)=>{selected=r},focus:()=>{focused=true}}};
+ new C().jump(doc);expect(selected).toEqual({start:7,end:7});expect(doc.highlight).toBe(false);expect(doc.preview).toBe(false);expect(doc.preparingBuffer).toBeNull();expect(focused).toBe(true);expect(doc.location).toBeUndefined();
 });
 const childSource=readFileSync(new URL('../mods/chat/linked-markdown.js',import.meta.url),'utf8');
 test('the retained Markdown callback routes the clicked href back to its own chat',()=>{

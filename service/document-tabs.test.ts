@@ -528,3 +528,12 @@ test('Highlight is prepared outside render and a replacement keeps the old descr
  expect(doc.bufferDisplay.key.text).toBe(doc.text);expect(doc.bufferDisplay.revision).toBe(previous.revision+1);
  expect(doc.bufferDisplay.data.lines[2].some((token:any)=>token.text==='Other')).toBe(true);expect(doc.editor).toBe(editor);
 });
+
+test('an active preparation wake failure keeps last good data and retires the request',async()=>{
+ const doc=add('wake.csv','first,value\n','first,value\n');doc.kind='csv';doc.preview=true;view.active=key('wake.csv');view.prepareJumpInputs(doc);
+ view.mode(doc,true,cx);await settle();const good=view.csvData(doc);
+ cx.sleep=async()=>{throw Error('fixture wake failed');};
+ doc.text='later,value\n';doc.revision=(doc.revision??0)+1;view.mode(doc,true,cx);await settle();
+ expect(doc.preparingBuffer).toBeNull();expect(view.bufferPresentation(doc).error).toBe('fixture wake failed');expect(view.csvData(doc)).toBe(good);
+ cx.sleep=async()=>{};view.delimiter(doc,null,cx);await settle();expect(view.csvData(doc).rows[0]).toEqual(['later','value']);
+});

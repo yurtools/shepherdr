@@ -207,9 +207,9 @@ BEGIN { pos = base; first = base; msgs = 0 }
     if (match(line, /<tool-use-id>[^<]+/)) u = substr(line, RSTART + 13, RLENGTH - 13)
     if (match(line, /<task-id>[^<]+/)) k = substr(line, RSTART + 9, RLENGTH - 9)
     if (match(line, /<status>[^<]+/)) st = substr(line, RSTART + 8, RLENGTH - 8)
-    print off "\tN\t" u " " k " " st
+    rows++; print off "\tN\t" u " " k " " st
     # and as a place in the queue below
-    if (length(line) <= 262144) print off "\tJ\t" line
+    if (length(line) <= 262144) { rows++; print off "\tJ\t" line }
     next
   }
   if ((claude && index(line, "\"tool_result\"")) || (codex && (index(head, "\"function_call_output\"") || index(head, "\"custom_tool_call_output\"")))) {
@@ -220,9 +220,9 @@ BEGIN { pos = base; first = base; msgs = 0 }
     if (index(line, "Async agent launched") || index(line, "running in background")) ids = ids " ASYNC"
     # A shell or watcher left running in the background (or moved there mid-run): its task id.
     if (match(line, /"(backgroundTaskId|taskId)":"[^"]+"/)) { m = substr(line, RSTART, RLENGTH); sub(/^"[A-Za-z]*":"/, "", m); sub(/"$/, "", m); ids = ids " TASK=" m }
-    print off "\tR\t" ids
+    rows++; print off "\tR\t" ids
     # An answer to a question, or words that declined a request: read whole (answers()).
-    if (claude && length(line) <= 262144 && ((index(line, "\"answers\":{") && index(line, "\"questions\":[")) || index(line, "wrote in the chat instead: "))) print off "\tJ\t" line
+    if (claude && length(line) <= 262144 && ((index(line, "\"answers\":{") && index(line, "\"questions\":[")) || index(line, "wrote in the chat instead: "))) { rows++; print off "\tJ\t" line }
     next
   }
   # The queue of messages typed while Claude Code works: what goes in (the words of the person)
@@ -230,7 +230,7 @@ BEGIN { pos = base; first = base; msgs = 0 }
   if (index(head, "\"type\":\"queue-operation\"")) {
     if (count || length(line) > 262144) next
     gsub(/"data":"[^"]*"/, "\"data\":\"\"", line)
-    print off "\tJ\t" line
+    rows++; print off "\tJ\t" line
     next
   }
   keep = 0
@@ -257,12 +257,12 @@ BEGIN { pos = base; first = base; msgs = 0 }
     # A call too big to send: its name and its small fields (what the working line says).
     n = split("file_path notebook_path description command pattern url query path activeForm", ks, " ")
     for (k = 1; k <= n; k++) if (match(line, "\"" ks[k] "\":\"[^\"]*")) nm = nm "\037" ks[k] "=" substr(line, RSTART + length(ks[k]) + 4, (RLENGTH - length(ks[k]) - 4 > 200) ? 200 : RLENGTH - length(ks[k]) - 4)
-    print off "\tT\t" nm
+    rows++; print off "\tT\t" nm
     next
   }
-  print off "\tJ\t" line
+  rows++; print off "\tJ\t" line
 }
-END { if (pos != limit) exit 1; if (first > pos) first = pos; print "#\t" first "\t" msgs }'
+END { if (pos != limit) exit 1; if (first > pos) first = pos; print "#\t" first "\t" msgs "\t" rows+0 }'
 range() {
   if [ -n "$layout" ]; then
     LC_ALL=C python3 -c "$lineage_code" awk "$layout" "$1" "$2" awk -v base="$1" -v limit="$2" -v skip="$3" -v count="$4" "$X"
@@ -318,7 +318,7 @@ except (ValueError, TypeError, AttributeError):
     n=$((n + m)); a="$first"; b="$first"
     [ "$c" -lt 16000000 ] && c=$((c * 2))
   done
-  echo "P $a $e $history $id"
+  echo "P $a $e $history $id $s"
   if [ "$e" -gt "$a" ]; then range "$a" "$e" 0 0 || exit 1; fi
   ;;
 results)
@@ -336,7 +336,8 @@ esac
 # with the old file's cursor. Growth, including a partial append, is fine.
 info=$(snapshot) || exit 1
 [ "$(printf '%s' "$info" | cut -d ' ' -f1)" = "$id" ] || exit 1
-[ "$(printf '%s' "$info" | cut -d ' ' -f2)" -ge "$physical" ]`;
+[ "$(printf '%s' "$info" | cut -d ' ' -f2)" -ge "$physical" ] || exit 1
+[ "$mode" = results ] || echo "#done"`;
 
 
 const parse = (line) => { try { return JSON.parse(line); } catch { return null; } };
@@ -1232,6 +1233,50 @@ export function records(stdout) {
     out.push({ off: Number(line.slice(0, a)), kind: line.slice(a + 1, b), data: line.slice(b + 1) });
   }
   return { head: head.trim().split(" "), records: out };
+}
+
+// The native read transaction needs evidence of a complete LOG response,
+// not the tolerant projection used for backwards-compatible web history.
+// Byte offsets are from the producer; multiple records at one offset are
+// intentional (tool output or queue notifications + a JSON record).
+export function verifiedRecords(result, page, before = null) {
+  const fail = (message = "Cannot read the recorded conversation. Try again.") => { throw new Error(message); };
+  if (String(result?.stdout).startsWith("lineage")) fail("Retained conversation unavailable.");
+  if (result?.code !== 0 || typeof result.stdout !== "string") fail();
+  const lines = result.stdout.split("\n");
+  if (lines.pop() !== "" || lines.pop() !== "#done") fail();
+  const head = lines.shift()?.split(" ") ?? [];
+  const number = value => /^\d+$/.test(value ?? "") && Number.isSafeInteger(Number(value));
+  if (head.length !== (page ? 6 : 5) || head[0] !== (page ? "P" : "T") ||
+      !/^\d+:\d+$/.test(head[4]) || !head.slice(1,page ? 3 : 4).every(number) ||
+      (page && (!["unknown","legacy","paginated"].includes(head[3]) || !number(head[5])))) fail();
+  const start = Number(head[page ? 1 : 2]), end = Number(head[page ? 2 : 3]), size = Number(head[page ? 5 : 1]);
+  if (start > end || end > size || (page && before !== null && end !== before)) fail();
+  // An unfinished provider record is not evidence that the latest read
+  // succeeded. Do not consume it, nor lose the last verified cursor.
+  if (before === null && end !== size) fail("Recorded conversation is incomplete. Try again.");
+  let count = 0, prev = start;
+  if (end > start) {
+    const footer = lines.pop()?.split("\t") ?? [];
+    if (footer.length !== 4 || footer[0] !== "#" || !footer.slice(1).every(number) ||
+        Number(footer[1]) !== start || Number(footer[3]) !== lines.length) fail();
+    count = lines.length;
+  }
+  if (lines.length !== count) fail();
+  const out = [];
+  for (const line of lines) {
+    const match = /^(\d+)\t([JNRT])\t([\s\S]*)$/.exec(line);
+    if (!match || !number(match[1])) fail();
+    const off = Number(match[1]), kind = match[2], data = match[3];
+    if (off < prev || off >= end) fail();
+    if (kind === "J") {
+      let record;
+      try { record = JSON.parse(data); } catch { fail(); }
+      if (!record || typeof record !== "object" || Array.isArray(record) || typeof record.type !== "string") fail();
+    }
+    out.push({off,kind,data}); prev = off;
+  }
+  return {head,records:out};
 }
 
 // A current Codex turn's exact, sole user prompt. An offset alone is not

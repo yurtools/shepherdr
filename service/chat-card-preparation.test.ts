@@ -40,6 +40,11 @@ const question = (id: string) => ({ id, at: 1772946000000, words: { kind: 'quest
 function host(sharedRead: (key: string) => any = () => null, zoom = () => 1) {
   const f = cards(), h = historyHost([{ kind: 'agent', id: 'text', text: 'A stable answer' }], sharedRead, zoom);
   const own = question('own'), worker = { ...question('worker'), ref: 'TASK-1' }, codex = question('codex');
+  // The fixture has already verified its synthetic transcript and own-hook
+  // sample. Separate request-transaction tests exercise real lane freshness.
+  h.v.chatRead={phase:'ready'};
+  h.v.askRead={phase:'ready',get scope(){return h.v.askScope();}};
+  h.v.verifyAskDecision=async()=>{};
   Object.assign(h.v, { cards: f.owner(), workerCards: f.owner(), codexCards: f.owner(), secretCards: f.secret,
     asks: [own], wasks: [worker], codexCard: () => codex, cli: () => 'Codex', seenAt: () => 1772946000000, afterNews: (_ref: string, at: number) => at });
   delete h.v.timelinePlan;
@@ -166,7 +171,7 @@ function slot(h: any, row: any, label: string) {
 }
 
 function paint(h:any,plan:any) {
-  const painted = new Map();
+  const painted = new Map<any,any>([["authority",h.v.decisionRevision]]);
   for (const row of plan.rows.filter((r:any)=>r.permission)) {
     const presented=h.v.permissionPresentation(plan,row),live=!!h.v.currentPermissionRow(plan,row);
     painted.set(row.id,live);painted.set(row.blk,live);
@@ -182,7 +187,7 @@ function down(h: any, plan: any, x: number, zoom = 1, width = h.v.width, painted
   h.v.notePress(e); // the same down event bubbles to the pane
 }
 
-test('permission first click, without any width measurements, uses the painted slots at each layout and zoom', () => {
+test('permission first click, without any width measurements, uses the painted slots at each layout and zoom', async () => {
   let zoom = 1;
   const h = host(() => null, () => zoom), ask = permission();
   h.v.asks = [ask]; h.v.wasks = [];
@@ -200,6 +205,7 @@ test('permission first click, without any width measurements, uses the painted s
       h.v.scrollTop = 5000;
       down(h,plan,center,z);
       h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);
+      await Promise.all(h.pending);
       expect(h.f.sent).toHaveLength(before+1);
       expect(h.v.cards.keyed).toBe(ask);
       if (label === 'Allow once' || label === 'Deny') {
@@ -471,4 +477,19 @@ for (const role of ['coordinator','feature','worker']) test(`${role}: worker pro
   const next = h.v.history.snapshot;
   expect(next.rows.some((r:any)=>r.s?.text==='Waiting for review')).toBe(true);
   expect(next.index.get(secretRow.id).s.state).toBe(input);
+});
+
+test('stale frame and press never revive after equal read recovery; a newly drawn frame can act',()=>{
+  const h=host(),ask=permission();h.v.asks=[ask];h.v.wasks=[];h.v.decisionRevision=1;h.update();
+  const p=h.v.history.snapshot,row=actionRow(p,ask,'Allow once'),x=slot(h,row,'Allow once').center;
+  const old=paint(h,p);down(h,p,x,1,h.v.width,old);
+  h.v.chatRead.phase='stale';h.v.decisionRevision++;
+  expect(h.v.permissionPresentation(p,row).s.ctls.every((c:any)=>c.disabled)).toBe(true);
+  h.v.chatRead.phase='ready';h.v.decisionRevision++;
+  h.v.historyRowClick(p,row.id,h.cx,p.sizes);expect(h.f.sent).toHaveLength(0);
+  down(h,p,x,1,h.v.width,old);h.v.historyRowClick(p,row.id,h.cx,p.sizes);expect(h.f.sent).toHaveLength(0);
+  expect(h.v.history.snapshot).toBe(p);
+  down(h,p,x);h.v.historyRowClick(p,row.id,h.cx,p.sizes);expect(h.f.sent).toHaveLength(1);
+  h.v.askRead.phase='stale';h.v.decisionRevision++;
+  expect(h.v.permissionPresentation(p,row).s.ctls.every((c:any)=>c.disabled)).toBe(true);
 });

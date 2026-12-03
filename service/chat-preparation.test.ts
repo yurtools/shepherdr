@@ -8,7 +8,8 @@ import * as markdown from '../core/chat-find-markdown.js';
 import * as preparation from '../core/chat-preparation.js';
 import * as geometry from '../core/chat-layout.js';
 import { dayLabel, dayOf } from '../mods/chat/days.js';
-import { Conversation, pilotLine, records } from '../core/chat-log.js';
+import { Conversation, pilotLine, records, verifiedRecords } from '../core/chat-log.js';
+import { requestHash } from '../core/asks.js';
 import { element } from './fake-gpui';
 import * as permissionLayout from '../mods/chat/permission-layout.js';
 import * as permissionInteraction from '../mods/chat/permission-interaction.js';
@@ -23,14 +24,14 @@ function method(name: string) {
 const names = ['rows', 'rowPlan', 'spaced', 'spacedPlan', 'foldOf', 'key', 'guess', 'guessBare', 'projectFind', 'findData', 'findMatches', 'findRow', 'findOccurrence', 'syncFind', 'findStep', 'refreshFindLink',
   'newsLines', 'newsPlan', 'resolveArts', 'resolveArtsPlan', 'timelineCards', 'timelinePlan', 'askTimelineCard',
   'assistant', 'workerTasks', 'follow_bottom', 'measurer', 'refocus', 'pull', 'historyTaskInputs', 'patchTaskNews', 'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory',
-  'permissionContextCurrent', 'permissionBindingCurrent', 'currentPermissionRow', 'permissionPresentation', 'noteHistoryPress', 'historyRowClick', 'historyKeyCurrent', 'notePress',
+  'askScope','decisionsReady','askDecisionCurrent','retryPreparation','permissionContextCurrent', 'permissionBindingCurrent', 'currentPermissionRow', 'permissionPresentation', 'noteHistoryPress', 'historyRowClick', 'historyKeyCurrent', 'notePress',
   'row', 'bar', 'barLayout', 'edges', 'hitBar', 'act'];
 export function historyHost(items: any[], sharedRead: (key: string) => any = () => null, zoom = () => 1) {
   const jobs: any[] = [], stats = { items: 0, keys: 0, guesses: 0, lookups: 0, notifies: 0 };
   const dependencies: any = { ...fences, ...flow, ...view, ...geometry, ...preparation, ...find, ...markdown, ...permissionLayout, ...permissionInteraction, ...taskTimeline, permissionInner: permissionLayout.innerOf, typed: view.literal,
     // Pending/reply rows belong to "now". Keep calendar arithmetic real and the fixture clock fixed.
     Date: class extends Date { static now() { return 1795132800000; } },
-    dayLabel: (at: number) => `Day ${Math.floor(at / 86400000)}`, dayOf: (at: number) => Math.floor(at / 86400000) * 86400000, pilotLine, records,
+    dayLabel: (at: number) => `Day ${Math.floor(at / 86400000)}`, dayOf: (at: number) => Math.floor(at / 86400000) * 86400000, pilotLine, records, verifiedRecords, requestHash,
     askAt: () => 1772946000000, openCard: () => null, assistant: () => false,
     linkCtl: (id: string, label: string, fn: any) => ({id,label,fn}),
     KEY_HOLDER: "keyboard.holder", dialogHolds: () => false, keysElsewhere: () => false, liveHolder: (x: any) => x,
@@ -403,8 +404,8 @@ test('streamed text, pending flags, status and removals update a coherent snapsh
 test('preparation errors retry the same source and reset/close cancel every stale callback', () => {
   const h = historyHost(large()); const original = h.v.rowPlan;
   h.v.rowPlan = function* () { yield; throw Error('deterministic row failure'); };
-  h.request(); h.drain(); expect(h.v.error).toBe('deterministic row failure'); expect(h.v.rows()).toEqual([]);
-  h.v.rowPlan = original; h.request(); h.drain(); expect(h.v.rows().length).toBeGreaterThan(1200);
+  h.request(); h.drain(); expect(h.v.preparationError.error).toBe('deterministic row failure'); expect(h.v.rows()).toEqual([]);
+  h.v.rowPlan = original; h.request(); expect(h.jobs).toHaveLength(0); h.v.retryPreparation(h.cx); h.drain(); expect(h.v.rows().length).toBeGreaterThan(1200);
   h.v.conv = { items: large() }; h.request(); const old = h.jobs[0].fn;
   h.v.clearHistory(); old(h.cx); expect(h.v.rows()).toEqual([]);
   h.request(); h.v.clearHistory(true); h.drain(); expect(h.v.rows()).toEqual([]); expect(h.v.history).toBeNull();
@@ -463,7 +464,7 @@ test('old native event callbacks cannot act before redraw, after supersession, r
   h.request(); h.drain(); const final = h.v.historyEvent(h.v.history.snapshot, () => calls++);
   h.v.clearHistory(true); final(); expect(calls).toBe(1);
   // Test the actual integration uses the guard, rather than only its helper.
-  expect(source).toContain('.on_item_click((key,cx) => this.historyRowClick(prepared,key,cx,sizes))'); expect(source).toContain('.on_item_secondary_click(event(');
+  expect(source).toContain('.on_item_click((key,cx) => this.historyRowClick(prepared,key,cx,sizes,paintedPermissions))'); expect(source).toContain('.on_item_secondary_click(event(');
   expect(source).toContain('if(prepared&&!this.historyCurrent(prepared))return;');
 });
 

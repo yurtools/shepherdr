@@ -1,44 +1,75 @@
 import {expect,test} from 'bun:test';
-import {readFileSync} from 'node:fs';
-import {permissionStatus,requestHash} from '../core/asks.js';
+import {mkdtempSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {permissionStatus,requestHash,words} from '../core/asks.js';
+import {RefreshLane} from '../core/pane-refresh.js';
+import {terminalStamp} from '../core/remote-session.js';
+import {permissionTaskKey} from '../mods/chat/permission-interaction.js';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 const source=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8');
 const constants=source.match(/const UNREAD_APPROVAL = [^\n]+\nconst approvalTitle = [^\n]+/)?.[0]??`const UNREAD_APPROVAL='Approval request details unavailable';const approvalTitle=title=>title;`;
 function method(name:string){const at=source.indexOf(`  ${name}(`),a=at<0?source.indexOf(`  async ${name}(`):at;if(a<0)throw Error('Missing method '+name);return source.slice(a,source.indexOf('\n  }',a)+4);}
-function local(text:string|null,previous:any[]=[]){
- const ended:any[]=[];let alerts=0;
- const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`${constants}; return class {${method('readAsks')}}`)(async()=>({stdout:'t1.123.456.json\n'}),async(path:string)=>path.endsWith('.json')&&path.includes('/req/')?text:null,()=>({kind:'permission',title:'Real command'}),permissionStatus,requestHash);
- const v:any=new C();v.addr='t1';v.askDir='/synthetic';v.asks=previous;v.cards={keep(){}};v.askEnded=(...a:any[])=>ended.push(a);v.askAlert=()=>alerts++;
- return {v,ended,get alerts(){return alerts}};
+const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},id='fixture.123.456';
+const snapshot=(rows:any[]=[],ends:any[]=[])=>({code:0,stdout:JSON.stringify({complete:true,rows,ends})});
+const row=(value:any=req,status:any=null,advice:any=null)=>[id,typeof value==='string'?value:JSON.stringify(value),status&&JSON.stringify(status),advice&&JSON.stringify(advice)];
+function fixture(){
+ let response:any=snapshot([row()]),attempts=0,alerts=0,notifications=0,done:Promise<any>|undefined,deliveries=0;
+ const outcomes:any[]=[], terminal={address:'fixture',state:'live',created_ms:1,pid:2,foreground:{pid:3,name:'claude'},status:{app:'claude'},labels:{}};
+ const dependencies={RefreshLane,words,permissionStatus,requestHash,terminalStamp,permissionTaskKey,ASK_SNAPSHOT:'synthetic only',
+  exec:async()=>typeof response==='function'?response():response,
+  hc:async()=>({code:0,stdout:JSON.stringify(terminal)}),
+  startNativePermission:(_a:any,_m:any,_action:any,_cx:any,run:any)=>{attempts++;done=run().catch(()=>{});return true;},
+  answerAsk:async()=>{deliveries++;throw Error('already claimed');}};
+ const C=new Function(...Object.keys(dependencies),`${constants}; return class {${['readAsks','readRequests','askScope','requestSample','decisionsReady','askDecisionCurrent','verifyAskDecision','startVerifiedPermission','submitPermission'].map(method).join('\n')}}`)(...Object.values(dependencies));
+ const v:any=Object.assign(new C(),{addr:'fixture',readEpoch:1,askDir:'/synthetic',phase:'ready',t:terminal,
+   chatRead:new RefreshLane('log'),asks:[],cards:{keep(){}},askEnded:(a:any,how:string)=>outcomes.push([a.id,how]),askEnds:[],loadAskEnds(){},
+   updateAskEnd(){},askAlert(){alerts++;}});
+ const cx={notify(){notifications++;}};
+ return {v,cx,terminal,outcomes,read:async()=>{await v.chatRead.request(async()=>({ok:true,data:{},contentKey:1}),()=>{});await v.readAsks(cx);},
+   set:(r:any)=>{response=r;},get attempts(){return attempts},get alerts(){return alerts},get notifications(){return notifications},get deliveries(){return deliveries},finished:()=>done};
 }
 test('an approval removed during Auto-review handoff never creates an unreadable request card',async()=>{
- const h=local(null);await h.v.readAsks({notify(){}});expect(h.v.asks).toEqual([]);expect(h.alerts).toBe(0);expect(h.ended).toEqual([]);
+ const h=fixture();h.set(snapshot());await h.read();expect(h.v.asks).toEqual([]);expect(h.alerts).toBe(0);expect(h.outcomes).toEqual([]);
 });
-test('a genuinely malformed approval uses agent-neutral wording',async()=>{
- const h=local('{bad json');await h.v.readAsks({notify(){}});expect(h.v.asks[0].words).toMatchObject({title:'Approval request details unavailable',unread:true});
+test('malformed approval details are neutral, unavailable and cannot erase a verified card',async()=>{
+ const h=fixture();await h.read();const cards=h.v.asks,lease=h.v.askRead.authority();
+ h.set(snapshot([row('{bad json')],[[id,null]]));await h.read();
+ expect(h.v.askRead.phase).toBe('stale');expect(h.v.askRead.error).toBe('Approval request details unavailable');
+ expect(h.v.asks).toBe(cards);expect(h.v.askDecisionCurrent(cards[0],false)).toBe(false);
+ h.set(snapshot([row()],[[id,null]]));await h.read();
+ expect(h.v.askRead.phase).toBe('ready');expect(h.v.asks).toBe(cards);expect(h.v.askRead.permits(lease)).toBe(false);
 });
 test('closing a request during its Advice read cannot leave a live native card',async()=>{
- const req={tool_name:'Bash',tool_input:{command:'git status'}},id='t1.123.456';let closed=false;
- const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:id+'.json\n'}),async(path:string)=>{
-  if(path.endsWith('.advice')){closed=true;return null;}
-  if(path.includes('/ans/'))return closed?'{}':null;
-  if(path.endsWith('.json'))return JSON.stringify(req);
-  return null;
- },()=>({kind:'permission',title:'Run: git status'}),permissionStatus,requestHash);
- const v:any=new C();Object.assign(v,{addr:'t1',askDir:'/fixture',asks:[],cards:{keep(){}},askEnded(){},askAlert(){}});
- await v.readAsks({notify(){}});expect(v.asks).toEqual([]);
+ const h=fixture();await h.read();
+ h.set(snapshot([],[[id,'Sent to Codex Auto-review']]));await h.read();
+ expect(h.v.asks).toEqual([]);expect(h.outcomes).toEqual([[id,'Sent to Codex Auto-review']]);
 });
 test('a late local permission read cannot publish into a replaced conversation on the same terminal',async()=>{
- const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},id='t1.123.456';
- let v:any;
- const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:id+'.json\n'}),async(path:string)=>{
-  if(path.endsWith('.advice')){v.readEpoch++;return null;}
-  return path.includes('/req/')&&path.endsWith('.json')?JSON.stringify(req):null;
- },()=>({kind:'permission',title:'Synthetic file'}),permissionStatus,requestHash);
- v=new C();Object.assign(v,{addr:'t1',readEpoch:1,askDir:'/fixture',asks:[],cards:{keep(){}},askAlert(){},askEnded(){}});
- await v.readAsks({notify(){}});expect(v.asks).toEqual([]);
+ const h=fixture();h.set(()=>{h.v.readEpoch++;return snapshot([row()]);});
+ await h.read();expect(h.v.asks).toEqual([]);
 });
 test('a readable approval retains its actual command title',async()=>{
- const h=local('{"tool_name":"Bash"}');await h.v.readAsks({notify(){}});expect(h.v.asks[0].words.title).toBe('Real command');
+ const h=fixture();h.set(snapshot([row({tool_name:'Bash',tool_input:{command:'git status'}})]));await h.read();
+ expect(h.v.asks[0].words.title).toContain('git status');
+});
+test('real scratch request collector distinguishes complete, absent and incomplete snapshots without decisions',()=>{
+ const sourceScript=source.slice(source.indexOf('const ASK_SNAPSHOT ='),source.indexOf('const REMOTE_LIST ='));
+ const script=new Function(sourceScript+'return ASK_SNAPSHOT;')();
+ const dir=mkdtempSync(join(tmpdir(),'chat-requests-')),hook='fixture.123.'+process.pid;
+ try{
+  for(const name of ['req','ans','end'])mkdirSync(join(dir,name));
+  const run=()=>Bun.spawnSync(['python3','-c',script,dir,'fixture','',hook]);
+  const initial=run();expect(initial.exitCode).toBe(0);expect(JSON.parse(initial.stdout.toString())).toEqual({complete:true,rows:[],ends:[[hook,null]]});
+  writeFileSync(join(dir,'req',hook+'.json'),JSON.stringify(req));
+  writeFileSync(join(dir,'req',hook+'.status'),JSON.stringify({version:1,request_hash:requestHash(req),state:'person'}));
+  const sample=run();expect(sample.exitCode).toBe(0);expect(JSON.parse(sample.stdout.toString()).rows[0][0]).toBe(hook);
+  // A status that cannot be read is not an absent optional receipt.
+  rmSync(join(dir,'req',hook+'.status'));mkdirSync(join(dir,'req',hook+'.status'));
+  expect(run().exitCode).not.toBe(0);
+  rmSync(join(dir,'req',hook+'.status'),{recursive:true});writeFileSync(join(dir,'ans',hook+'.json'),'');
+  writeFileSync(join(dir,'end',hook),'Closed in Terminal');const closed=run();
+  expect(JSON.parse(closed.stdout.toString())).toEqual({complete:true,rows:[],ends:[[hook,'Closed in Terminal']]});
+ }finally{rmSync(dir,{recursive:true,force:true});}
 });
 test('worker approval reads also ignore a request removed after the inbox listed it',async()=>{
  let pending=Promise.resolve();
@@ -53,15 +84,15 @@ test('old persisted fallback titles become neutral without dropping approval out
 });
 
 test('a visible native card refreshes status without re-alerting while the Assistant reviews',async()=>{
- const req={tool_name:'Bash',tool_input:{command:'git status'}},id='t1.123.456';
- let metadata:any={version:1,request_hash:requestHash(req),state:'checking'},exists=true,answered=false,alerts=0,changes=0;
- const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`${constants};return class {${method('readAsks')}}`)(async()=>({stdout:exists?id+'.json\n':''}),async(path:string)=>path.includes('/ans/')?(answered?'{}':null):path.endsWith('.status')?JSON.stringify(metadata):exists?JSON.stringify(req):null,()=>({kind:'permission',title:'Run: git status'}),permissionStatus,requestHash);
- const v:any=new C();v.addr='t1';v.askDir='/fixture';v.asks=[];v.cards={keep(){}};v.askEnded=()=>{};v.askAlert=()=>alerts++;
- const cx={notify(){changes++}};
- await v.readAsks(cx);expect(v.asks[0].approval.state).toBe('checking');expect(alerts).toBe(0);
- metadata={...metadata,state:'assistant',reviewer:'feature'};await v.readAsks(cx);expect(v.asks[0].approval.text).toBe('Waiting for Feature Assistant review');expect(alerts).toBe(0);
- metadata={...metadata,state:'person',reason:'assistant-asked',review_reason:'The destination needs your choice.'};await v.readAsks(cx);expect(v.asks[0].approval.attention).toBe(true);expect(v.asks[0].approval.detail).toContain(metadata.review_reason);expect(alerts).toBe(1);
- answered=true;await v.readAsks(cx);expect(v.asks).toEqual([]);expect(changes).toBe(4);
+ const h=fixture();let metadata:any={version:1,request_hash:requestHash(req),state:'checking'};
+ h.set(snapshot([row(req,metadata)]));await h.read();expect(h.v.asks[0].approval.state).toBe('checking');expect(h.alerts).toBe(0);
+ metadata={...metadata,state:'assistant',reviewer:'feature'};h.set(snapshot([row(req,metadata)],[[id,null]]));await h.read();
+ expect(h.v.asks[0].approval.text).toBe('Waiting for Feature Assistant review');expect(h.alerts).toBe(0);
+ metadata={...metadata,state:'person',reason:'assistant-asked',review_reason:'The destination needs your choice.'};
+ h.set(snapshot([row(req,metadata)],[[id,null]]));await h.read();
+ expect(h.v.asks[0].approval.attention).toBe(true);expect(h.v.asks[0].approval.detail).toContain(metadata.review_reason);expect(h.alerts).toBe(1);
+ const changes=h.notifications;await h.read();expect(h.notifications).toBe(changes);
+ h.set(snapshot([],[[id,null]]));await h.read();expect(h.v.asks).toEqual([]);
 });
 
 test('a worker card in its Feature Assistant chat refreshes from the inbox status',()=>{
@@ -75,19 +106,23 @@ test('a worker card in its Feature Assistant chat refreshes from the inbox statu
 });
 
 test('a late native transport error cannot invent an outcome; the reader reports the handoff',async()=>{
- const outcomes:any[]=[];
- const id='fixture.1.1', req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},hash=requestHash(req);
- const ask={id,req,requestHash:hash,words:{kind:'permission',title:'Read a synthetic file'}};
- const sourceMethods=['submitPermission','readAsks'].map(method).join('\n');
- let done:Promise<any>;
- const C=new Function('answerAsk','requestHash','startNativePermission','exec','readTextFile',`return class {${sourceMethods}}`)(async()=>{throw Error('claimed already')},requestHash,(_ask:any,_machine:any,_action:string,_cx:any,run:any)=>{done=run().catch(()=>{});return true;},async()=>({stdout:''}),async(path:string)=>path.includes('/end/')?'Sent to Codex Auto-review · final result not reported':null);
- const v:any=new C();Object.assign(v,{addr:'fixture',askDir:'/fixture',asks:[ask],cards:{keep(){}},askEnded:(_a:any,how:string)=>outcomes.push(how),askAlert(){}});
- v.submitPermission(ask,'allow','Allowed in the chat',{notify(){}},false);await done!;
- expect(v.asks).toEqual([ask]);expect(outcomes).toEqual([]);
- await v.readAsks({notify(){}});
- expect(outcomes).toEqual(['Sent to Codex Auto-review · final result not reported']);expect(v.asks).toEqual([]);
+ const h=fixture();await h.read();const ask=h.v.asks[0];
+ h.v.submitPermission(ask,'allow','Allowed in the chat',h.cx,false);await h.finished();
+ expect(h.deliveries).toBe(1);expect(h.v.asks).toEqual([ask]);expect(h.outcomes).toEqual([]);
+ h.set(snapshot([],[[id,'Sent to Codex Auto-review · final result not reported']]));await h.read();
+ expect(h.outcomes).toEqual([[id,'Sent to Codex Auto-review · final result not reported']]);expect(h.v.asks).toEqual([]);
 });
-
+test('current render binding is not dispatch authority: exact changed receipt and stale recovery refuse old decisions',async()=>{
+ const h=fixture();await h.read();const ask=h.v.asks[0],revision=h.v.decisionRevision;
+ const altered={version:1,request_hash:requestHash(req),state:'person'};
+ h.set(snapshot([row(req,altered)]));
+ h.v.submitPermission(ask,'allow','Allowed in the chat',h.cx,false);await h.finished();expect(h.deliveries).toBe(0);
+ h.set({code:1,stdout:''});await h.read();
+ expect(h.v.submitPermission(ask,'allow','Allowed in the chat',h.cx,false)).toBe(false);
+ h.set(snapshot([row()],[[id,null]]));await h.read();expect(h.v.asks[0]).toBe(ask);
+ await expect(h.v.verifyAskDecision(ask,false,revision,JSON.stringify(ask.approval),ask.requestHash)).rejects.toThrow('not verified');
+ expect(h.deliveries).toBe(0);
+});
 test('native progress writes before scheduling and uses the still-valid spawned context for completion',async()=>{
  const module=readFileSync(new URL('../lib/permission-progress.js',import.meta.url),'utf8').replace(/^import .*\n/gm,'').replace(/^export /gm,'');
  const p=await import('../core/permission-presentation.js');let sharedState:any,active=true,sends=0,notifies=0;

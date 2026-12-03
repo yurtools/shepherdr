@@ -169,11 +169,11 @@ test('changes with no rendered news difference keep the same transaction and nev
 
 for (const role of ['coordinator','feature','worker']) test(`${role}: log bookkeeping bytes alone do not rebuild displayed history`, async () => {
   const h=fixture(role,true), p=h.plan, conv=h.v.conv, before=h.metrics();
-  h.v.records=[];h.v.readEpoch=1;h.v.end=100;h.step();
+  h.v.records=[];h.v.readEpoch=1;h.v.end=100;h.v.logIdentity="1:2";h.step();
   const stable=h.v.history.snapshot, start=h.metrics();
   // Actual pull() path: the reader advanced through bytes that LOG omitted.
   for(let i=1;i<=3;i++){
-    h.v.log=async()=>({code:0,stdout:`T ${100+i*10} ${h.v.end} ${100+i*10}\n`});
+    h.v.log=async()=>({code:0,stdout:`T ${100+i*10} ${h.v.end} ${100+i*10} 1:2\n#\t${h.v.end}\t0\t0\n#done\n`});
     await h.v.pull(h.cx);expect(h.v.end).toBe(100+i*10);expect(h.v.conv).toBe(conv);
     h.step();
   }
@@ -181,4 +181,28 @@ for (const role of ['coordinator','feature','worker']) test(`${role}: log bookke
   console.log('bookkeeping metrics',JSON.stringify({role, rows:p.rows.length,keys:end.keys-start.keys,guesses:end.guesses-start.guesses,scrolls:end.scrolls-start.scrolls}));
   expect(h.v.history.snapshot===stable).toBe(true);expect(end.keys).toBe(start.keys);expect(end.scrolls).toBe(start.scrolls);
   expect(h.v.measureGen).toBe(before.generation);
+});
+
+
+test('SHEP-107 replay: measured preparation under delayed task scheduling', () => {
+  for(const delayed of [false,true]) {
+    const h=fixture('coordinator',false); const original=h.plan;
+    let clock=0,renderRequests=0,steps=0,commits=0,maxStep=0,totalStep=0;
+    const start=h.metrics(); let last=h.v.history.snapshot;
+    const req=()=>{renderRequests++;h.request()};
+    const advance=()=>{const a=performance.now();h.one();const elapsed=performance.now()-a;maxStep=Math.max(maxStep,elapsed);totalStep+=elapsed;steps++;clock+=delayed?20:1;if(h.v.history.snapshot!==last){commits++;last=h.v.history.snapshot;}};
+    for(let n=0;n<5;n++){clock+=8000;h.v.spaceTasks=[{...h.own,report:{done:n,left:4-n}},h.other];req();while(h.jobs.length)advance();}
+    const quiet=h.metrics();const quietCommits=commits, quietSteps=steps;expect(h.v.history.snapshot).toBe(original);
+    const eventAt=clock; h.v.conv={items:[...messages(),{kind:'agent',id:'new-reply',text:'First synthetic reply',at:at+200000}]};req();
+    // While an actual plan is in flight, deliver a real stream edit, a tool update, and unrelated progress.
+    advance();const streamAt=clock;h.v.conv={items:[...messages(),{kind:'agent',id:'new-reply',text:'Final synthetic reply',at:at+200000},{kind:'tools',id:'new-tool',at:at+201000,steps:[{id:'command',line:'Read synthetic fixture',out:4}]}]};
+    h.v.spaceTasks=[{...h.own,report:{done:99}},h.other];req();
+    let firstLatency=null,finalLatency=null;
+    let guard=20000;
+    while(h.jobs.length&&guard--){advance();const x=h.v.history.snapshot.index.get('new-reply');if(x&&firstLatency===null)firstLatency=clock-eventAt;if(x?.text==='Final synthetic reply'&&finalLatency===null)finalLatency=clock-streamAt;}
+    expect(guard).toBeGreaterThan(0);expect(h.v.history.snapshot.index.get('new-reply').text).toBe('Final synthetic reply');expect(h.v.history.snapshot.index.get('new-tool')).toBeDefined();
+    const oldKey=original.keys[original.positions.get('m1')];expect(h.v.history.snapshot.keys[h.v.history.snapshot.positions.get('m1')]).toBe(oldKey);
+    const end=h.metrics();
+    console.log('audit preparation',JSON.stringify({mode:delayed?'delayed':'idle',renderRequests,quietSteps,quietCommits,quietKeys:quiet.keys-start.keys,quietNotifies:quiet.notifies-start.notifies,steps,commits,newKeys:end.keys-quiet.keys,guesses:end.guesses-quiet.guesses,notifies:end.notifies-start.notifies,firstLatencyMs:firstLatency,finalLatencyMs:finalLatency,simClockMs:clock,stepCpuMs:+totalStep.toFixed(2),maxStepCpuMs:+maxStep.toFixed(2),preservedScroll:end.scrolls===start.scrolls}));
+  }
 });

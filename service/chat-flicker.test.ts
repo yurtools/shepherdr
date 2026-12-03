@@ -16,8 +16,8 @@ export function deferred(h: any, prepared: any) {
   const at = source.indexOf('(range) => {', source.indexOf('v_virtual_list("chat-rows"'));
   const end = source.indexOf('\n        })', at);
   const callback = source.slice(at, end + 10).replace(/\)$/, '');
-  return new Function('prepared', 'rows', 'sizes', 'lit', 'current', 't', 'div',
-    `return (${callback});`).call(h.v, prepared, prepared.rows, prepared.sizes, new Set(), null, {}, () => element());
+  return new Function('prepared', 'rows', 'sizes', 'lit', 'current', 't', 'div', 'paintedPermissions',
+    `return (${callback});`).call(h.v, prepared, prepared.rows, prepared.sizes, new Set(), null, {}, () => element(),new Map([['authority',h.v.decisionRevision]]));
 }
 
 test('task and approval changes retain the displayed timeline while stale actions are refused', () => {
@@ -148,9 +148,9 @@ test('measurement recovery starts a new layout generation, and preparation error
   const stable=h.v.history.snapshot,original=h.v.rowPlan;
   h.v.rowPlan=function*(){yield;throw Error('synthetic preparation failure');};h.v.width--;
   expect(h.request()===stable).toBe(true);h.drain();
-  expect(h.v.error).toBe('synthetic preparation failure');expect(h.v.rows()).toBe(stable.rows);
+  expect(h.v.preparationError.error).toBe('synthetic preparation failure');expect(h.v.rows()).toBe(stable.rows);
   expect(h.v.historyCurrent(stable)).toBe(false);
-  h.v.rowPlan=original;h.request();h.drain();expect(h.v.historyCurrent(h.v.history.snapshot)).toBe(true);
+  h.v.rowPlan=original;h.v.retryPreparation(h.cx);h.drain();expect(h.v.historyCurrent(h.v.history.snapshot)).toBe(true);
 });
 
 test('real task-list readers update composer data without replacing an unchanged role timeline', async () => {

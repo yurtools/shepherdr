@@ -1,3 +1,5 @@
+import { RefreshLane } from "./core/pane-refresh.js";
+import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { BoundedWait, DISPOSED } from "./bounded-wait.js";
 import { Preparation, PreparedHistory, RecentIndex, sortPlan, equal } from "./core/chat-preparation.js";
 import { scopedTaskCommand } from "./task-command.js";
@@ -48,7 +50,7 @@ import { focused, props, run, theme, home, hc, exec, shared, setShared, watchFol
 import { agents, panes, terminals, spaces, inRender } from "./live.js";
 import { chatPane, chatLabel, runningFeatureAssistant } from "./core/spaces.js";
 import * as fs from "fs/promises";
-import { FIND, LOG, Conversation, records, resultText, summary, excerpt, names, pilotLine, discardableTurn } from "./core/chat-log.js";
+import { FIND, LOG, Conversation, records, verifiedRecords, resultText, summary, excerpt, names, pilotLine, discardableTurn } from "./core/chat-log.js";
 import { BgJobs } from "./core/bg-jobs.js";
 import { ChatReader } from "./core/chat-reader.js";
 import { preview } from "./core/recipe.js";
@@ -60,7 +62,7 @@ import { WORDS, clock, bgGroups, subagentsOf, subagentWord, senderName, briefLab
 import { refusal, taskTag, messageBody, replyInstead, steerNow, reactionLine, mentionedIn, sendTyped, SETTLE } from "./core/send.js";
 // hc whose send goes as the person, with no caller: never "Another agent" on another machine (SHEP-3, core/person.js).
 import { asPerson, sendAsPerson } from "./core/person.js";
-import { foregroundKind, remoteChatIo, reopenRemote, terminalStamp, sameSession, remoteFailure, REMOTE_UNREADY } from "./core/remote-session.js";
+import { foregroundKind, remoteChatIo, remoteConnection, reopenRemote, terminalStamp, sameSession, remoteFailure, REMOTE_UNREADY } from "./core/remote-session.js";
 import { AskCards, linkCtl } from "./cards.js";
 import * as strips from "./strips.js";
 import { columnEdges, innerOf as permissionInner, permissionLayout, permissionHeight, permissionHit, COLUMN_PAD } from "./permission-layout.js";
@@ -218,16 +220,60 @@ async function answerAsk(dir, id, text, how, req) {
   if (how) await writeTextFile(`${dir}/end/${id}`, `${how}\n`, null).catch(() => {});
   await writeTextFile(`${dir}/ans/${id}.json`, text, null).catch(() => {});
 }
-// Another machine's asks (SHEP-139), as the service reads and answers them (service/asks.ts):
-// each request there still waiting for this terminal ($1) whose hook lives, one line each ("req",
-// its id, its JSON), then how each id given after it ended ("end", its id, the hook's words).
+// Another machine's requests stay on their owning machine. The same strict
+// read protocol is used locally and remotely; delivery is separate.
 const ASKS_THERE = 'd="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/chat-asks"';
-const REMOTE_LIST = `${ASKS_THERE}; t=$1; shift
-for f in "$d/req/$t".*.json; do [ -f "$f" ] || continue; n=\${f##*/}; n=\${n%.json}; [ -f "$d/ans/$n.json" ] && continue
-  kill -0 "\${n##*.}" 2>/dev/null || continue; printf 'req\\t%s\\t' "$n"; tr '\\n\\t' '  ' < "$f"; echo
-  if [ -f "$d/req/$n.status" ]; then printf 'status\\t%s\\t' "$n"; tr '\\n\\t' '  ' < "$d/req/$n.status"; echo; fi
-  if [ -f "$d/req/$n.advice" ]; then printf 'advice\\t%s\\t' "$n"; tr '\\n\\t' '  ' < "$d/req/$n.advice"; echo; fi; done
-for n in "$@"; do [ -f "$d/end/$n" ] && printf 'end\\t%s\\t%s\\n' "$n" "$(head -n 1 "$d/end/$n")"; done; exit 0`;
+// Read the exact open request, status/advice and end receipt as one
+// observation. A closing/replaced request or inaccessible file invalidates
+// the sampled list, not the previous good cards. No helper/decision/cleanup.
+const ASK_SNAPSHOT = String.raw`
+import json, os, re, sys
+root, terminal, only, *ended = sys.argv[1:]
+def optional(path):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+def sample():
+    rows = []
+    try:
+        names = os.listdir(os.path.join(root, "req"))
+    except FileNotFoundError:
+        names = []
+    for name in sorted(names):
+        if not name.startswith(terminal + ".") or not name.endswith(".json"):
+            continue
+        ident = name[:-5]
+        if not re.fullmatch(r"[\w.-]+", ident) or (only and ident != only):
+            continue
+        pid = int(ident.rsplit(".", 1)[1])
+        if pid <= 0:
+            raise ValueError("Invalid hook identity")
+        try:
+            os.stat(os.path.join(root, "ans", name))
+        except FileNotFoundError:
+            pass
+        else:
+            continue
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            continue
+        base = os.path.join(root, "req", ident)
+        req = optional(base + ".json")
+        if req is None:
+            raise ValueError("Request changed")
+        rows.append([ident, req, optional(base + ".status"), optional(base + ".advice")])
+    receipts = [[ident, optional(os.path.join(root, "end", ident))] for ident in ended
+                if re.fullmatch(r"[\w.-]+", ident)]
+    return [rows, receipts]
+before = sample()
+if before != sample():
+    raise ValueError("Requests changed")
+print(json.dumps({"complete": True, "rows": before[0], "ends": before[1]}))
+`;
+const REMOTE_LIST = `${ASKS_THERE}; script=$1; shift; exec python3 -c "$script" "$d" "$@"`;
 // An answer there: how it went, then the answer ($3) in place at once.
 const REMOTE_ANSWER = `${ASKS_THERE}; mkdir -p "$d/ans" "$d/end"; [ -f "$d/req/$1.json" ] || exit 3
 python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])) == json.loads(sys.argv[2]) else 3)' "$d/req/$1.json" "$4" || exit 3
@@ -506,7 +552,7 @@ export default class Chat extends View {
     this.cards = new AskCards({
       terminal: () => this.addr, machine: () => this.machine,
       presentation: ask => nativePermission(ask,this.machine),
-      startPermission: (ask,action,cx,run) => startNativePermission(ask,this.machine,action,cx,run),
+      startPermission: (ask,action,cx,run) => this.startVerifiedPermission(ask,this.machine,action,cx,run),
       stopAdvice: ask => stopNativeAdvice(ask,this.machine),
       reply: (ask, text, cx) => this.reply(ask, text, cx),
       toTerminal: () => this.toTerminal(),
@@ -516,7 +562,7 @@ export default class Chat extends View {
     // by id, the requests being read, those answered here (until the hook lets them go).
     this.workerCards = new AskCards({
       presentation: ask => nativePermission(ask,null),
-      startPermission: (ask,action,cx,run) => startNativePermission(ask,null,action,cx,run),
+      startPermission: (ask,action,cx,run) => this.startVerifiedPermission(ask,null,action,cx,run,true),
       stopAdvice: ask => stopNativeAdvice(ask,null),
       reply: (ask, text, cx) => this.replyWorker(ask, text, cx),
       toTerminal: (ask) => openTaskThread(ask.terminal, ask.ref, ask.title, "terminal"),
@@ -706,13 +752,21 @@ export default class Chat extends View {
   }
 
   // Forget what was read: another log file, or this one replaced.
-  reset() {
+  reset(read = null) {
     this.finding=false; this.findSelected=null; this.findSnapshot=null; this.findCloseAnchor=null; this.findProjectionCache=null; this.findIdx=0;
     this.findBox?.set_value?.("");this.findJump=false;
     this.clearHistory();
     this.diagramSources = new Set();
     this.clearLinkedMarkdown();
     this.readEpoch=(this.readEpoch??0)+1;
+    // Only the current read may carry its lane across a verified new identity.
+    if (!read?.current()) { this.chatRead?.dispose(); this.chatRead=null; this.logRead=null; }
+    this.askRead?.dispose(); this.askRead=null;
+    if(this.asks){this.asks=[];this.cards?.keep([]);}
+    if(!read)this.readLink=null;
+    this.logPending=false;
+    this.earlierError=null;this.earlierRead=null;
+    this.decisionRevision=(this.decisionRevision??0)+1;
     this.records = [];
     this.rowRevisions = new Map();
     this.start = null;
@@ -729,6 +783,7 @@ export default class Chat extends View {
     this.jobStopping = new Set();
     this.anchor = null;
     this.loadingEarlier = false;
+    read?.rebase();
   }
 
   // Closing (back to the terminal, or the pane goes): its flag goes, and a Codex agent's waiting
@@ -738,6 +793,7 @@ export default class Chat extends View {
     this.askWait?.dispose(); this.logWait?.dispose(); this.voiceWait?.dispose();
     if (this.host) return this.host.close(cx);
     this.clearHistory(true);
+    this.chatRead?.dispose(); this.askRead?.dispose();
     const cleanup = this.clearLinkedMarkdown(true, cx);
     if(this.machine)await this.saveDraft().catch(()=>{});
     this.box.release();
@@ -820,134 +876,124 @@ export default class Chat extends View {
     this.askLoop = true;
     const wait = this.askWait = new BoundedWait();
     try {
-    await exec("sh", ["-c", 'mkdir -p "$1/open" "$1/req" "$1/ans"', "x", this.askDir]).catch(() => {});
-    for (;;) {
-      if (!this.addr) { wait.clear(); await cx.sleep(3000); continue; }
-      if (this.machine) {
-        wait.clear();
-        await this.readRemoteAsks(cx).catch(() => {});
-        await cx.sleep(3000);
-        continue;
+      await exec("sh", ["-c", 'mkdir -p "$1/open" "$1/req" "$1/ans"', "x", this.askDir]).catch(() => {});
+      for (;;) {
+        if (this.historyClosed||wait.disposed)return;
+        if (!this.addr) { wait.clear(); await cx.sleep(3000); continue; }
+        if (this.machine) {
+          wait.clear();
+          await this.readRemoteAsks(cx);
+          await cx.sleep(3000);
+          continue;
+        }
+        await this.readAsks(cx);
+        const failed=Symbol("request watch failed");
+        const wake=await wait.next(cx,this.askDir,()=>{
+          try{return watchFolder(`${this.askDir}/req`);}catch(e){return Promise.reject(e);}
+        },5000,()=>failed);
+        if(wake===DISPOSED)return;
+        if(wake?.value===failed)await cx.sleep(5000);
       }
-      await this.readAsks(cx);
-      // One watch at a time, as for the log.
-      if (await wait.next(cx, this.askDir, () => watchFolder(`${this.askDir}/req`), 5000) === DISPOSED) return;
-    }
-    } finally { wait.dispose(); }
+    } finally { wait.dispose(); this.askLoop=false; }
   }
 
-  // Another machine's agent (SHEP-139): its requests there that still wait (their hook alive),
-  // and how each card shown here ended, in one call (as the service's poll, service/asks.ts).
-  // Ids stay that machine's own (<terminal>.<time>.<pid>); its replies go back the same way.
   async readRemoteAsks(cx) {
-    const machine = this.machine, address = this.addr, local = address.slice(machine.length + 1);
-    const epoch = this.readEpoch;
-    if(this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
-    this.loadAskEnds();
-    const late=this.askEnds.filter(e=>e.how==="No longer waiting"&&Date.now()-(e.endedAt??0)<120000).map(e=>e.id);
-    const r = await exec("hc", ["exec", "--on", machine, "sh", "-c", REMOTE_LIST, "x", local, ...new Set([...this.asks.map(a=>a.id),...late])],{timeout:15000});
-    if(this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
-    if (r.code !== 0 || this.machine !== machine || this.addr !== address || this.readEpoch !== epoch || this.historyClosed) return;
-    const reqs = new Map(), ends = new Map(), statuses = new Map(), advice = new Map();
-    for (const line of String(r.stdout ?? "").split("\n")) {
-      const [kind, id, ...rest] = line.split("\t");
-      if (!id || !/^[\w.-]+$/.test(id)) continue;
-      if (kind === "req") reqs.set(id, rest.join("\t"));
-      else if (kind === "status") statuses.set(id, rest.join("\t"));
-      else if (kind === "advice") advice.set(id, rest.join("\t"));
-      else if (kind === "end" && rest.join("\t").trim()) ends.set(id, rest.join("\t").trim());
-    }
-    for(const id of late)if(ends.has(id))this.updateAskEnd(id,ends.get(id),cx);
-    const kept = [];
-    for (const a of this.asks.filter((a) => !reqs.has(a.id))) this.askEnded(a, ends.get(a.id) || "No longer waiting");
-    let added = false;
-    for (const [id, text] of reqs) {
-      if (!text.trim()) continue;
-      let req = null;
-      try { req = JSON.parse(text); } catch {}
-      const w = req ? words(req) : { kind: "permission", title: UNREAD_APPROVAL, detail: "", unread: true };
-      const approval = permissionStatus(req, statuses.get(id), advice.get(id), id), old = this.asks.find(a => a.id === id);
-      kept.push({ id, req, words: w, approval, machine, sourceAddress: address, sourceEpoch: epoch,
-        ...(w.kind === "permission" ? { requestHash: requestHash(req) } : {}) });
-      if ((!old || old.approval?.attention === false) && approval?.attention !== false) added = true;
-    }
-    if (JSON.stringify(kept) !== JSON.stringify(this.asks)) {
-      this.asks = kept;
-      this.cards.refreshPermissionFocus?.(kept);
-      this.cards.keep(kept.map((a) => a.id));
-      if (added) this.askAlert();
-      cx.notify();
-    }
+    return this.readRequests(cx);
   }
 
   async readAsks(cx) {
-    const address = this.addr, epoch = this.readEpoch;
-    const current = () => this.addr === address && this.readEpoch === epoch && !this.machine && !this.historyClosed;
-    // Each request is named <terminal>.<time>.<hook pid>: one whose hook was killed (Claude or
-    // Codex stopped it) is gone, so drop its file.
-    const r = await exec("sh", ["-c", '[ -d "$1/req" ] || exit 0; cd "$1/req" 2>/dev/null || exit 4; for f in "$2".*.json; do [ -f "$f" ] || continue; [ -f "../ans/$f" ] && continue; p=${f%.json}; p=${p##*.}; if kill -0 "$p" 2>/dev/null; then echo "$f"; else rm -f "$f" "${f%.json}.status" "${f%.json}.context"; fi; done; true', "x", this.askDir, this.addr]);
-    if (r.code != null && r.code !== 0) return;
-    const ids = r.stdout.split("\n").filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5));
-    if (!current()) return;
-    const kept = [];
-    // Gone without an answer from here: the hook says how (data/chat-asks/end/<id>: answered
-    // or declined in the terminal, the agent stopped), else Claude stopped waiting on it.
-    for (const a of this.asks.filter((a) => !ids.includes(a.id))) {
-      const how = (await readTextFile(`${this.askDir}/end/${a.id}`).catch(() => null))?.trim();
-      if (!current()) return;
-      this.askEnded(a, how || "No longer waiting");
-    }
-    let added = false;
-    for (const id of ids) {
-      const text = await readTextFile(`${this.askDir}/req/${id}.json`).catch(() => null);
-      // Auto-review can hand off and remove the request after it was listed.
-      // A missing request is already closed, not an unreadable new approval.
-      if (text === null) {
-        const old=this.asks.find(a=>a.id===id);
-        if(old&&current()){const how=(await readTextFile(`${this.askDir}/end/${id}`).catch(()=>null))?.trim();if(current())this.askEnded(old,how||"No longer waiting");}
-        continue;
-      }
-      let req = null;
-      try { req = JSON.parse(text ?? ""); } catch {}
-      // Unreadable here: it can only be allowed in the terminal.
-      const w = req ? words(req) : { kind: "permission", title: UNREAD_APPROVAL, detail: "", unread: true };
-      const metadata = await readTextFile(`${this.askDir}/req/${id}.status`).catch(() => null);
-      const advice = await readTextFile(`${this.askDir}/req/${id}.advice`).catch(() => null);
-      // Recheck after the async reads: a handoff/answer may have closed it in between.
-      const answered=await readTextFile(`${this.askDir}/ans/${id}.json`).catch(()=>null)!==null;
-      const fresh=await readTextFile(`${this.askDir}/req/${id}.json`).catch(()=>null);
-      if(answered || fresh!==text){
-        const old=this.asks.find(a=>a.id===id);
-        if(old&&(answered||fresh===null)&&current()){
-          const how=(await readTextFile(`${this.askDir}/end/${id}`).catch(()=>null))?.trim();
-          if(current())this.askEnded(old,how||"No longer waiting");
-        }
-        continue;
-      }
-      const approval = permissionStatus(req, metadata, advice, id), old = this.asks.find(a => a.id === id);
-      kept.push({ id, req, words: w, approval, sourceAddress: address, sourceEpoch: epoch,
-        ...(w.kind === "permission" ? { requestHash: requestHash(req) } : {}) });
-      if ((!old || old.approval?.attention === false) && approval?.attention !== false) added = true;
-    }
-    if (!current()) return;
-    if (JSON.stringify(kept) !== JSON.stringify(this.asks)) {
-      this.asks = kept;
-      this.cards.refreshPermissionFocus?.(kept);
-      this.cards.keep(kept.map((a) => a.id));
-      if (added) this.askAlert();
-      cx.notify();
-    }
-    await this.refreshAskEnds?.(cx,current);
+    return this.readRequests(cx);
   }
 
-  async refreshAskEnds(cx,current) {
-    this.loadAskEnds();
-    const recent=this.askEnds.filter(e=>e.how==="No longer waiting"&&Date.now()-(e.endedAt??0)<120000);
-    for(const e of recent){
-      const how=(await readTextFile(`${this.askDir}/end/${e.id}`).catch(()=>null))?.trim();
-      if(!current())return;
-      if(how)this.updateAskEnd(e.id,how,cx);
+  async requestSample(address,machine,only="",ended=[]) {
+    const local=machine?address.slice(machine.length+1):address;
+    const args=[local,only,...ended];
+    const r=machine
+      ? await exec("hc",["exec","--on",machine,"sh","-c",REMOTE_LIST,"x",ASK_SNAPSHOT,...args],{timeout:15000})
+      : await exec("python3",["-c",ASK_SNAPSHOT,this.askDir,...args],{timeout:15000});
+    const fail=()=>{throw new Error("Cannot verify current requests. Try again.");};
+    if(r?.code!==0)fail();
+    let data;
+    try{data=JSON.parse(r.stdout);}catch{fail();}
+    if(data?.complete!==true||!Array.isArray(data.rows)||!Array.isArray(data.ends))fail();
+    const ids=new Set(), rows=[];
+    for(const row of data.rows){
+      if(!Array.isArray(row)||row.length!==4)fail();
+      const [id,text,status,advice]=row;
+      if(typeof id!=="string"||!id.startsWith(local+".")||!/^[\w.-]+$/.test(id)||ids.has(id)||only&&id!==only||
+          typeof text!=="string"||[status,advice].some(x=>x!==null&&typeof x!=="string"))fail();
+      ids.add(id);
+      let req;
+      try{req=JSON.parse(text);}catch{throw new Error(UNREAD_APPROVAL);}
+      if(!req||typeof req!=="object"||Array.isArray(req)||typeof req.tool_name!=="string")throw new Error(UNREAD_APPROVAL);
+      // Optional receipts may genuinely not exist (older hooks), but an
+      // existing malformed or request-mismatched receipt is not verified.
+      const hash=requestHash(req);
+      for(const receipt of [status,advice]){
+        if(receipt===null)continue;
+        let value;
+        try{value=JSON.parse(receipt);}catch{fail();}
+        if(!value||typeof value!=="object"||value.version!==1||value.request_hash!==hash)fail();
+      }
+      rows.push({id,req,words:words(req),approval:permissionStatus(req,status,advice,id),requestHash:hash,
+        receipt:JSON.stringify([status,advice]),...(machine?{machine}:{}),sourceAddress:address});
     }
+    const ends=new Map();
+    for(const row of data.ends){
+      if(!Array.isArray(row)||row.length!==2||!ended.includes(row[0])||ends.has(row[0])||row[1]!==null&&typeof row[1]!=="string")fail();
+      ends.set(row[0],row[1]?.trim()||null);
+    }
+    if(ends.size!==new Set(ended).size)fail();
+    return {rows,ends};
+  }
+
+  askScope() {
+    return JSON.stringify([this.addr,this.machine,this.readEpoch]);
+  }
+
+  async readRequests(cx,manual=false) {
+    const address=this.addr,machine=this.machine,epoch=this.readEpoch,scope=this.askScope();
+    if(!address||this.historyClosed)return;
+    let lane=this.askRead;
+    if(!lane||lane.scope!==scope){
+      lane?.dispose();lane=this.askRead=new RefreshLane(scope);
+    }
+    const current=()=>this.askRead===lane&&!this.historyClosed&&scope===this.askScope();
+    await lane.request(async ticket=>{
+      if(machine&&this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
+      if(!current()||!lane.current(ticket))return {ok:false,error:"Conversation changed."};
+      this.loadAskEnds();
+      const previous=this.asks.filter(a=>a.sourceAddress===address&&a.sourceEpoch===epoch);
+      const late=this.askEnds.filter(e=>e.how==="No longer waiting"&&Date.now()-(e.endedAt??0)<120000).map(e=>e.id);
+      const link=machine?await remoteConnection(hc,address):null;
+      if(!current()||!lane.current(ticket)||link&&this.readLink&&JSON.stringify(link)!==JSON.stringify(this.readLink))return {ok:false,error:"Remote request source changed."};
+      const {rows,ends}=await this.requestSample(address,machine,"",[...new Set([...previous.map(a=>a.id),...late])]);
+      if(machine&&this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
+      if(link&&JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,address)))throw new Error("Remote request source changed.");
+      if(!current()||!lane.current(ticket))return {ok:false,error:"Conversation changed."};
+      lane.link=link;
+      const kept=rows.map(a=>({...a,sourceEpoch:epoch}));
+      const key=JSON.stringify(kept);
+      // End receipts and card publication only follow a complete verified
+      // sample. An equal recovery keeps all existing card/focus objects.
+      for(const a of previous)if(!kept.some(b=>b.id===a.id))this.askEnded(a,ends.get(a.id)||"No longer waiting");
+      for(const id of late)if(ends.get(id))this.updateAskEnd(id,ends.get(id),cx);
+      if(key!==JSON.stringify(this.asks)){
+        const added=kept.some(a=>{
+          const old=previous.find(b=>b.id===a.id);
+          return (!old||old.approval?.attention===false)&&a.approval?.attention!==false;
+        });
+        this.asks=kept;
+        this.cards.refreshPermissionFocus?.(kept);
+        this.cards.keep(kept.map(a=>a.id));
+        if(added)this.askAlert();
+      }
+      return {ok:true,data:this.asks,contentKey:key};
+    },({content,status,authority})=>{
+      if(!current())return;
+      if(authority||status)this.decisionRevision=(this.decisionRevision??0)+1;
+      if(content||status)cx.notify();
+    },{manual});
   }
 
   updateAskEnd(id,how,cx){
@@ -988,6 +1034,66 @@ export default class Chat extends View {
     try { this.askEnds = (JSON.parse(localStorage.getItem(`askends:${this.addr}`) ?? "[]") ?? []).map(e => ({...e, title: approvalTitle(e.title)})); } catch { this.askEnds = []; }
   }
 
+  decisionsReady() {
+    return !this.historyClosed&&this.phase==="ready"&&!this.preparationError&&
+      (this.chatRead?.phase==="ready"||this.logPending&&!this.path&&!this.chatRead?.good)&&!this.remoteUnavailable;
+  }
+
+  askDecisionCurrent(ask,worker) {
+    if(!this.decisionsReady()||!ask?.req)return false;
+    if(worker){
+      const task=this.workerTasks().get(ask.terminal);
+      const listed=(shared("inbox.asks")??[]).find(a=>a.id===ask.id&&a.terminal===ask.terminal);
+      return !this.machine&&!ask.machine&&this.shownAsks.get(ask.id)===ask&&this.wasks?.includes(ask)&&
+        !this.answeredAsks.has(ask.id)&&task?.ref===ask.ref&&!!listed&&listed.requestHash===ask.requestHash&&
+        JSON.stringify(listed.approval)===JSON.stringify(ask.approval);
+    }
+    return this.askRead?.phase==="ready"&&this.askRead.scope===this.askScope()&&this.asks.includes(ask)&&
+      ask.sourceAddress===this.addr&&ask.sourceEpoch===this.readEpoch&&(ask.machine??null)===(this.machine??null);
+  }
+
+  async verifyAskDecision(ask,worker,revision,approval,hash) {
+    const pendingLog=this.logPending&&!this.path&&!this.chatRead?.good,logLease=this.chatRead?.authority(),askLease=worker?null:this.askRead?.authority();
+    const expected=worker?permissionTaskKey(this.workerTasks().get(ask.terminal)):JSON.stringify(terminalStamp(this.t));
+    const current=()=>revision===this.decisionRevision&&(this.chatRead?.permits(logLease)||pendingLog&&this.logPending&&!this.path&&!this.chatRead?.good)&&
+      (worker||this.askRead?.permits(askLease))&&this.askDecisionCurrent(ask,worker)&&requestHash(ask.req)===hash&&
+      JSON.stringify(ask.approval)===approval&&expected===(worker?permissionTaskKey(this.workerTasks().get(ask.terminal)):JSON.stringify(terminalStamp(this.t)));
+    const refused=()=>{throw new Error("The request changed or is not verified. Refresh before deciding.");};
+    if(!current())refused();
+    const address=worker?ask.terminal:this.addr,machine=ask.machine??this.machine;
+    if(machine&&this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
+    if(!current())refused();
+    const link=machine?await remoteConnection(hc,address):null;
+    if(machine&&(!this.readLink||JSON.stringify(link)!==JSON.stringify(this.readLink)||JSON.stringify(link)!==JSON.stringify(this.askRead?.link)))refused();
+    const result=await hc(["get",address,"--json"]);
+    let terminal;
+    try{terminal=JSON.parse(result.stdout);}catch{refused();}
+    if(result.code!==0||terminal?.address!==address||terminal.state!=="live"||!terminal.foreground?.pid||!current())refused();
+    if(worker){
+      const task=this.workerTasks().get(address);
+      if(!task?.key||!liveTaskTerminal(terminal,{machine:null,slug:task.key.split("#")[0],id:task.id},task))refused();
+    }else if(!this.t||JSON.stringify(terminalStamp(terminal))!==JSON.stringify(terminalStamp(this.t)))refused();
+    const {rows}=await this.requestSample(address,machine,ask.id);
+    if(machine&&JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,address)))refused();
+    if(machine&&this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
+    const latest=await hc(["get",address,"--json"]);
+    let live;
+    try{live=JSON.parse(latest.stdout);}catch{refused();}
+    if(latest.code!==0||live?.state!=="live"||JSON.stringify(terminalStamp(live))!==JSON.stringify(terminalStamp(terminal)))refused();
+    const sample=rows[0];
+    if(!current()||rows.length!==1||sample.requestHash!==hash||JSON.stringify(sample.approval)!==approval||
+        (!worker&&sample.receipt!==ask.receipt))refused();
+  }
+
+  startVerifiedPermission(ask,machine,action,cx,run,worker=false) {
+    if(!this.askDecisionCurrent(ask,worker))return false;
+    const revision=this.decisionRevision,approval=JSON.stringify(ask.approval),hash=requestHash(ask.req);
+    return startNativePermission(ask,machine,action,cx,async()=>{
+      await this.verifyAskDecision(ask,worker,revision,approval,hash);
+      return run();
+    });
+  }
+
   // The card's answer goes to the waiting hook; it prints it as Claude's decision.
   reply(ask, text, cx) {
     const where = howAnswered(ask, text, this.thread || this.t?.labels?.["herdr.task"] ? "in the task's chat" : "in its chat");
@@ -1009,12 +1115,12 @@ export default class Chat extends View {
   submitPermission(ask,text,how,cx,worker) {
     const action = !text ? 'terminal' : how?.startsWith('Dismissed') ? 'dismiss' : how?.startsWith('Allowed') ? 'allow' : 'deny';
     const address = this.addr, epoch = this.readEpoch, machine = ask.machine ?? this.machine;
-    const hash = ask.requestHash ?? requestHash(ask.req);
-    return startNativePermission(ask,machine,action,cx,async () => {
+    const hash = ask.requestHash ?? requestHash(ask.req), revision=this.decisionRevision;
+    return this.startVerifiedPermission(ask,machine,action,cx,async () => {
       if (machine) {
         if(this.taskView?.featureOwner){
           await checkedTaskCore(machine,this.taskView.featureOwner);
-          if(this.addr!==address||this.readEpoch!==epoch||this.historyClosed)throw new Error("The worker conversation changed. Refresh the original request.");
+          if(this.addr!==address||this.readEpoch!==epoch||this.historyClosed||revision!==this.decisionRevision||!this.askDecisionCurrent(ask,worker))throw new Error("The worker conversation changed. Refresh the original request.");
         }
         await answerRemote(machine,ask.id,text,how,ask.req);
       }
@@ -1024,7 +1130,7 @@ export default class Chat extends View {
         if (worker) this.workerCards.host.toTerminal(ask); else this.toTerminal();
       }
       return 'delivered';
-    });
+    },worker);
   }
 
   // ---- a task worker's asks (an Assistant's chat) ---------------------------------------------
@@ -1395,16 +1501,16 @@ export default class Chat extends View {
 
   // The agent's process and its log, again every few seconds: a /clear, a resume or a new
   // agent started in the same terminal writes another file.
-  async locate(cx, readOnly = false) {
+  async locate(cx, readOnly = false, read = null) {
     if (this.swapping || this.historyClosed || (readOnly&&this.remoteReopening)) {
       if (readOnly) throw new Error("Conversation is changing. Try again.");
       return false;
     }
-    if(this.gatedFeature()&&!this.historical)return this.locateNativeFeature(cx,readOnly);
+    if(this.gatedFeature()&&!this.historical)return this.locateNativeFeature(cx,readOnly,read);
     // A recorded history is not a live address, even if core has reused its name.
     if (this.historical) {
       const log = this.endedLog;
-      if (!this.path && log?.path && KINDS[log.kind]) { this.path = log.path; this.kind = KINDS[log.kind]; this.reset(); this.pinned = true; }
+      if (!this.path && log?.path && KINDS[log.kind]) { this.path = log.path; this.kind = KINDS[log.kind]; this.reset(read); this.pinned = true; }
       else if (!this.path) this.set("ended", cx);
       return;
     }
@@ -1416,6 +1522,7 @@ export default class Chat extends View {
     if(this.taskView?.featureOwner)try{await checkedTaskCore(this.taskKey.machine,this.taskView.featureOwner);}
     catch(e){if(!current())return false;if(readOnly)throw e;this.remoteUnavailable=true;this.set("unsupported",cx);return false;}
     if(!current())return false;
+    this.logPending=false;
     let t = null;
     try { t = JSON.parse(r.stdout || "null"); } catch {}
     // Gone for good (removed after a restart from here), or unreachable for now (another
@@ -1439,13 +1546,16 @@ export default class Chat extends View {
       if (!kind||!Number.isInteger(pid)||pid<=0) throw new Error("No recorded agent conversation is available yet.");
       const f=await exec("sh", ["-c", FIND, "chat", kind, String(pid)], {on:this.machine});
       if(!current())return false;
-      const path=String(f.stdout??"").trim().split("\n").pop();
-      if(f.code || !path || path==="pending"){this.logUnverified=true;throw new Error("Cannot read the current session log yet.");}
+      const path=String(f.stdout??"").trim();
+      if(f.code !== 0 || !path.startsWith("/") || path.includes("\n")){this.logUnverified=true;throw new Error("Cannot read the current session log yet.");}
       this.t=t;
-      this.acceptLog(path,kind);
+      this.acceptLog(path,kind,read);
       return true;
     }
-    if (!gone && (failed || !t)) { if(this.machine){this.remoteUnavailable=true;this.set("unsupported",cx);for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});this.saveSoon(cx);} return; }
+    if (!gone && (failed || !t || t.address !== address || typeof t.state !== "string")) {
+      this.logUnverified=true;
+      return false;
+    }
     if(this.machine && !this.thread && foregroundKind(t) && this.t?.address===address && (this.t.created_ms!==t.created_ms||this.t.pid!==t.pid||this.t.labels?.["herdr.role"]!==t.labels?.["herdr.role"]||this.t.labels?.["herdr.coordinator.space"]!==t.labels?.["herdr.coordinator.space"])) {this.remoteUnavailable=true;this.set("unsupported",cx);return;}
     if(this.machine && !this.thread && !foregroundKind(t)){
       this.remoteUnavailable=true;this.set("unsupported",cx);for(const m of this.queue.splice(0))this.pending.push({id:`pending-${m.id}`,text:m.text,at:Date.now(),msg:m,failed:REMOTE_UNREADY,notAttempted:true});this.saveSoon(cx);return;
@@ -1468,7 +1578,7 @@ export default class Chat extends View {
       this.historical = true;
       this.ended = true;
       this.askWait?.dispose();
-      if (!this.path && this.endedLog?.path && KINDS[this.endedLog.kind]) { this.path = this.endedLog.path; this.kind = KINDS[this.endedLog.kind]; this.reset(); this.pinned = true; }
+      if (!this.path && this.endedLog?.path && KINDS[this.endedLog.kind]) { this.path = this.endedLog.path; this.kind = KINDS[this.endedLog.kind]; this.reset(read); this.pinned = true; }
       else if (!this.path) this.set("ended", cx);
       cx.notify();
       return;
@@ -1484,7 +1594,7 @@ export default class Chat extends View {
         // Read once from its own log, when the list gave one (read-only, with Resume).
         const log = this.endedLog;
         this.endedLog = null;
-        if (!this.path && log?.path && KINDS[log.kind]) { this.path = log.path; this.kind = KINDS[log.kind]; this.reset(); this.pinned = true; }
+        if (!this.path && log?.path && KINDS[log.kind]) { this.path = log.path; this.kind = KINDS[log.kind]; this.reset(read); this.pinned = true; }
         else if (!this.conv && !this.path) this.set("ended", cx);
         if (!this.ended) { this.ended = true; this.historical = true; this.askWait?.dispose(); cx.notify(); }
         return;
@@ -1502,6 +1612,7 @@ export default class Chat extends View {
     const pane = this.lastPane ?? (this.slot && this.slotRec()?.pane) ?? null;
     if (!this.thread && !this.inner && !this.companion && !this.swapping && !t.labels?.["herdr.chat"] && pane && !panes().some((p) => p.terminal === this.addr)
       && panes().some((p) => p.pane === pane && p.mod === "chat")) await hc(["label", this.addr, `herdr.chat=${chatLabel(pane)}`]);
+    if(!current())return false;
     const kind = this.machine ? foregroundKind(t) : KINDS[t.status?.app] ?? KINDS[t.foreground?.name];
     // Back at its shell because the session it resumed is gone: a new agent starts there.
     if (!kind) { if (!(await this.checkLost(this.addr, cx, t))) this.set("unsupported", cx); return false; }
@@ -1513,7 +1624,7 @@ export default class Chat extends View {
       this.argv = [...agent.launchPrefix(kind, t.argv ?? raw, this.dflt.home), ...raw.slice(at + 1)];
     }
     const pid = t.foreground?.pid;
-    if (!pid) { if (this.phase !== "ready") this.set("none", cx); return; }
+    if (!Number.isInteger(pid)||pid<=0) { this.logUnverified=true; if (this.phase !== "ready") this.set("none", cx); return false; }
     // What the agent's own settings say (model, effort, speed), once per process.
     if (this.dfltFor !== `${kind}|${pid}`) {
       this.dfltFor = `${kind}|${pid}`;
@@ -1536,19 +1647,20 @@ export default class Chat extends View {
     const findEpoch=this.readEpoch;
     const f = await exec("sh", ["-c", FIND, "chat", kind, String(pid)], { on: this.machine });
     if(address!==this.addr||findEpoch!==this.readEpoch||this.historyClosed||this.swapping)return false;
-    if(f.code){this.logUnverified=true;throw new Error("Cannot locate the current session log.");}
-    let path = String(f.stdout??"").trim().split("\n").pop() ?? "";
+    if(f.code !== 0){this.logUnverified=true;throw new Error("Cannot locate the current session log.");}
+    let path = String(f.stdout??"").trim();
     // Not in its session yet (no report, no turn): perhaps on its own start screen, which
     // shows as a card under an empty chat.
     if (!path && starting(t)) path = "pending";
     if (path === "pending") {
       // A Claude Code that hasn't written its first line yet has no file: an empty chat.
       if (this.phase === "finding") { this.kind = kind; this.conv = new Conversation(kind); this.start = 0; this.set("ready", cx); }
-      this.logUnverified=true;
+      this.logUnverified=true;this.logPending=!this.path;
       return false;
     }
     if (!path) { this.logUnverified=true;if (this.phase !== "ready") this.set("none", cx); return false; }
-    this.acceptLog(path,kind);
+    if(!path.startsWith("/")||path.includes("\n")){this.logUnverified=true;throw new Error("Cannot locate the current session log.");}
+    this.acceptLog(path,kind,read);
     rememberChatSession(this, cx);
     // Record live remote ownership before any later reconnect loses its foreground.
     if(this.machine && !this.historical && !this.companion && this.path && this.remoteSaved !== `${address}|${pid}|${this.path}` && !this.remoteSaving && Date.now()-(this.remoteAttempt??0)>15000){
@@ -1557,12 +1669,12 @@ export default class Chat extends View {
     }
   }
 
-  acceptLog(path, kind) {
+  acceptLog(path, kind, read = null) {
     this.logUnverified=false;
     if (path !== this.path || kind !== this.kind) {
       this.path = path;
       this.kind = kind;
-      this.reset();
+      this.reset(read);
       this.pinned = true;
     }
   }
@@ -1590,7 +1702,7 @@ export default class Chat extends View {
     if(this.addr!==addr)throw new Error(REMOTE_UNREADY);
     return result;
   }
-  async locateNativeFeature(cx,readOnly=false) {
+  async locateNativeFeature(cx,readOnly=false,read=null) {
     const address=this.addr,epoch=this.readEpoch,current=()=>this.addr===address&&this.readEpoch===epoch&&!this.historyClosed&&!this.swapping;
     try {
       if(readOnly&&(this.remoteUnavailable||!this.featureRecord?.sessionOwner||!this.t))throw new Error('Remote Feature conversation needs reopening.');
@@ -1602,7 +1714,7 @@ export default class Chat extends View {
         // SHEP-92 Refresh is read-only: verify an existing exact proof, don't
         // capture/rebind/recover a replacement owner or consume pending text.
         if(JSON.stringify(terminalStamp(this.t))!==JSON.stringify(live.stamp)||JSON.stringify(this.featureRecord.sessionOwner)!==JSON.stringify(record.sessionOwner)||this.featureRecord.session!==record.session)throw new Error('Remote Feature conversation needs reopening.');
-        this.t=t;this.acceptLog(record.log,record.kind);return true;
+        this.t=t;this.acceptLog(record.log,record.kind,read);return true;
       }
       const changed=this.t?.pid!==t.pid||this.t?.foreground?.pid!==t.foreground?.pid||this.path!==record.log;
       if(changed||this.remoteUnavailable) {
@@ -1613,7 +1725,7 @@ export default class Chat extends View {
       this.argv=record.argv;this.dflt={home:record.home,model:record.settings?.model,effort:record.settings?.effort};
       this.dfltFor=`${record.kind}|${t.foreground.pid}`;
       this.logUnverified=false;
-      if(changed||this.phase==='unsupported'){this.kind=record.kind;this.path=record.log;this.reset();this.pinned=true;this.set('finding',cx);}
+      if(changed||this.phase==='unsupported'){this.kind=record.kind;this.path=record.log;this.reset(read);this.pinned=true;this.set('finding',cx);}
       return true;
     }catch(e){
       if(!current())return false;
@@ -1627,8 +1739,6 @@ export default class Chat extends View {
 
   // Shows another terminal from now on (the agent was restarted).
   follow_to(addr) {
-    this.refreshRequest=null;
-    this.refreshStatus=null;
     this.addr = addr;
     if (this.companion) companionAgent(this.companion, addr);
     this.flag();
@@ -1701,44 +1811,45 @@ export default class Chat extends View {
   }
 
   // The newest page first; after that, what the log gained since.
-  async pull(cx, manual = false, replace = false) {
+  async pull(cx, manual = false, replace = false, read = null) {
+    if (this.logUnverified) throw new Error("Cannot verify the current session log.");
     if (!this.path) {
       if(manual)throw new Error("No recorded session log is available yet.");
       return false;
     }
     const path = this.path, epoch=this.readEpoch, previous=this.records, end=this.end;
-    const current=()=>path===this.path&&epoch===this.readEpoch&&previous===this.records&&end===this.end&&!this.historyClosed;
+    const current=()=>path===this.path&&epoch===this.readEpoch&&previous===this.records&&end===this.end&&!this.historyClosed&&(!read||read.current());
     const fail=()=>{throw new Error("Cannot read the recorded conversation. Try again.");};
     const page=this.start===null||replace;
     const r=await this.log(page?["page",path,"999999999999999",String(PAGE)]:["tail",path,String(end)]);
     if(!current())return false;
-    if (String(r.stdout).startsWith("lineage")) {
-      if(manual)throw new Error("Retained conversation unavailable.");
-      this.reset();this.set("history-unavailable",cx);return false;
-    }
-    if(r.code||String(r.stdout).startsWith("missing"))return fail();
-    const {head,records:recs}=records(r.stdout);
-    const offsets=head.slice(1,page?3:4).map(Number);
-    if(offsets.length!==(page?2:3)||offsets.some(n=>!Number.isSafeInteger(n)||n<0))return fail();
+    await read?.verify?.();
+    if(!current())return false;
+    const {head,records:recs}=verifiedRecords(r,page);
+    const notify = () => { if(!read)cx.notify(); };
     if(page){
-      if(head[0]!=="P"||offsets[0]>offsets[1])return fail();
-      const next=await this.rebuild(recs,cx);
+      const next=await this.rebuild(recs,cx).catch(e=>{throw new Error("Prepare recorded messages: "+String(e?.message??e));});
       if(!next||!current())return false;
-      if(replace){this.reset();this.pinned=true;}
+      if(replace&&this.logIdentity!==head[4])return fail();
       this.commitConversation(next,{start:Number(head[1]),end:Number(head[2]),records:recs,historyMode:head[3]??null,logIdentity:head[4]??null});
       this.stick=true;
       this.phase="ready";
-      cx.notify();return true;
+      read?.rebase();notify();return true;
     }
-    if(head[0]!=="T"||offsets[1]>offsets[2]||offsets[2]>offsets[0])return fail();
     // A short file or another inode at the same path is a replacement, not
-    // an append. Keep the visible snapshot until its new page is verified.
-    if(Number(head[2])<end||(this.logIdentity&&head[4]&&head[4]!==this.logIdentity))return this.pull(cx,manual,true);
-    if(!recs.length){this.end=Number(head[3]);if(this.phase!=="ready"){this.phase="ready";cx.notify();}return true;}
+    // an append. A verified new physical identity retires the old epoch,
+    // even if the replacement page subsequently fails.
+    if(Number(head[2])<end||(this.logIdentity&&head[4]!==this.logIdentity)){
+      this.reset(read);this.pinned=true;this.logIdentity=head[4];read?.rebase();
+      this.set("finding",cx);
+      return this.pull(cx,manual,true,read);
+    }
+    if(Number(head[2])!==end||!this.logIdentity)return fail();
+    if(!recs.length){this.end=Number(head[3]);if(this.phase!=="ready"){this.phase="ready";notify();}return true;}
     let all=await this.historyRecords(previous,recs,cx),start=this.start;
     if(!all||!current())return false;
     if(all.length>(this.finding?FIND_LIMITS.pageRecords:KEEP)&&!this.loadingEarlier){all=all.slice(-Math.floor((this.finding?FIND_LIMITS.pageRecords:KEEP)*0.75));start=all[0].off;}
-    const next=await this.rebuild(all,cx);
+    const next=await this.rebuild(all,cx).catch(e=>{throw new Error("Prepare recorded messages: "+String(e?.message??e));});
     if(!next||!current())return false;
     this.commitConversation(next,{records:all,start,end:Number(head[3])});
     this.phase="ready";
@@ -1749,36 +1860,85 @@ export default class Chat extends View {
       if (!mine.size) this.myReacts.delete(id);
     }
     this.stick = true;
-    if (this.call) this.callRecent();
-    cx.notify();return true;
+    if (this.call&&!read?.readOnly) this.callRecent();
+    notify();return true;
   }
 
-  // One read lane for follow and Refresh. A click behind an automatic read
-  // queues one forced identity lookup, rather than joining an already sampled
-  // cursor. Later clicks share that request.
-  readLatest(cx, locateDue, request = null) {
-    if(!request&&this.logRead)return this.logRead;
-    const before=this.logRead??this.earlierRead, address=this.addr, epoch=this.readEpoch;
-    const work=(async()=>{
-      if(before)try{await before;}catch{}
-      if(this.historyClosed||address!==this.addr||(request&&epoch!==this.readEpoch))return false;
-      if(locateDue){
-        const located=await this.locate(cx,!!request);
-        if(located===false||this.historyClosed||address!==this.addr)return false;
+  readScope() {
+    return JSON.stringify([this.addr,this.machine,this.kind,this.path,this.logIdentity,this.readEpoch,this.readLink]);
+  }
+
+  // A lane per exact conversation. An overlapping request latches one trailing
+  // sample; its locate/manual intent is consumed by that sample, not the first.
+  // The automatic follower still waits for the whole transaction before its
+  // separate lifecycle work. Manual Refresh never invokes that follower.
+  readLatest(cx, locateDue, manual = false) {
+    if(this.historyClosed)return Promise.resolve(false);
+    let lane=this.chatRead;
+    const scope=this.readScope();
+    if(!lane||lane.scope!==scope){
+      lane?.dispose();
+      lane=this.chatRead=new RefreshLane(scope);
+      this.logRead=null;
+    }
+    lane.locateDue ||= locateDue || manual;
+    lane.readOnly ||= manual;
+    const changed=({content,status,authority})=>{
+      if(this.chatRead!==lane||this.historyClosed)return;
+      if(authority||status)this.decisionRevision=(this.decisionRevision??0)+1;
+      if(content||status)cx.notify();
+    };
+    const read=async ticket=>{
+      const address=this.addr, epoch=this.readEpoch;
+      const locate=lane.locateDue, readOnly=lane.readOnly;
+      lane.locateDue=lane.readOnly=false;
+      const transaction={
+        readOnly,
+        current:()=>this.chatRead===lane&&lane.current(ticket)&&!this.historyClosed&&this.addr===address,
+        rebase:()=>lane.rebase(ticket,this.readScope(),changed),
+      };
+      if(this.earlierRead)await this.earlierRead;
+      if(!transaction.current()||epoch!==this.readEpoch)return {ok:false,error:"Conversation changed. Try again."};
+      try{
+        if(this.machine){
+          if(this.remoteUnavailable&&readOnly&&!this.historical)throw new Error("Remote conversation needs reopening.");
+          const link=await remoteConnection(hc,address);
+          if(!transaction.current()||epoch!==this.readEpoch)return {ok:false,error:"Conversation changed."};
+          if(this.readLink&&JSON.stringify(this.readLink)!==JSON.stringify(link)){
+            // This is not the source of the last verified conversation. An
+            // explicit reopen is required; don't sample the replacement link.
+            this.remoteUnavailable=true;
+            this.reset();this.set("unsupported",cx);
+            this.chatRead=new RefreshLane(this.readScope());
+            this.chatRead.unavailable("Remote conversation needs reopening.",()=>cx.notify());
+            return {ok:false,error:"Remote conversation needs reopening."};
+          }
+          if(!this.readLink){this.readLink=link;transaction.rebase();}
+          transaction.verify=async()=>{
+            if(JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,address)))
+              throw new Error("Remote link changed during the read.");
+          };
+        }
+        if(locate||this.logUnverified){
+          this.logPending=false;
+          const located=await this.locate(cx,readOnly,transaction);
+          if(!transaction.current())return {ok:false,error:"Conversation changed. Try again."};
+          if(located===false && this.phase!=="ended")throw new Error(this.remoteUnavailable?"Remote conversation needs reopening.":"Cannot verify the current session log.");
+        }
+        if(this.swapping||this.phase==="ended"||this.phase==="unsupported")
+          return {ok:false,error:"Conversation is not ready to read."};
+        if(!await this.pull(cx,true,false,transaction)||!transaction.current())
+          return {ok:false,error:"Conversation changed. Try again."};
+        transaction.rebase();
+        this.retryPreparation(cx);
+        return {ok:true,data:this.conv,contentKey:this.conv,authorityKey:lane.scope};
+      }catch(e){
+        return {ok:false,error:String(e?.message??e)};
       }
-      if(request)request.epoch=this.readEpoch;
-      if(this.swapping||this.phase==="ended"||((this.role==="feature"||this.machine)&&this.phase==="unsupported")){
-        if(request)throw new Error("Conversation is not ready to read.");
-        return false;
-      }
-      const readEpoch=this.readEpoch;
-      let ok=await this.pull(cx,!!request);
-      // Earlier history can have committed while the new tail was being built.
-      // Retry against that cursor, never against a different conversation.
-      if(request&&!ok&&address===this.addr&&readEpoch===this.readEpoch&&!this.historyClosed)ok=await this.pull(cx,true);
-      if(request&&ok)request.epoch=this.readEpoch;
-      return ok;
-    })();
+    };
+    const pending=lane.flight;
+    const work=lane.request(read,changed,{manual});
+    if(pending)return this.logRead??work;
     this.logRead=work;
     const clear=()=>{if(this.logRead===work)this.logRead=null;};
     work.then(clear,clear);
@@ -1786,28 +1946,30 @@ export default class Chat extends View {
   }
 
   refreshChat(cx) {
-    if(this.refreshRequest||!this.addr||this.historyClosed)return;
-    const request=this.refreshRequest={address:this.addr,epoch:this.readEpoch};
-    this.refreshStatus="Refreshing…";cx.notify();
-    cx.spawn(async(cx)=>{
-      let status;
-      try{
-        const ok=await this.readLatest(cx,true,request);
-        status=ok?"Recorded messages checked":"Conversation changed. Try again.";
-      }catch(e){status=String(e?.message??"Could not refresh. Try again.");}
-      if(this.refreshRequest!==request)return;
-      this.refreshRequest=null;
-      if(!this.historyClosed&&this.addr===request.address){
-        this.refreshStatus=request.epoch===this.readEpoch?status:null;
-        cx.notify();
-      }
+    if(!this.addr||this.historyClosed||this.chatRead?.manual)return;
+    const address=this.addr,epoch=this.readEpoch;
+    cx.spawn(async cx=>{
+      await this.readLatest(cx,true,true);
+      if(this.historyClosed||this.addr!==address||this.readEpoch!==epoch)return;
+      if(this.chatRead?.phase==="ready"&&this.earlierError)this.loadEarlier(cx);
+      if(this.askRead?.error)await this.readRequests(cx,true);
     });
   }
 
   refreshBar(t) {
-    return h_flex().w_full().h(34).flex_none().px(10).gap(8).items_center()
-      .child(div().flex_1().min_w(0).text_size(12).text_color(t.muted).truncate().child(this.refreshStatus??""))
-      .child(button("chat-refresh","Refresh",{size:"xs",disabled:!!this.refreshRequest,onClick:(_e,cx)=>this.refreshChat(cx)}));
+    const scope=this.readScope();
+    const click=(_e,cx)=>{cx.stop_propagation();if(!this.historyClosed&&scope===this.readScope())this.refreshChat(cx);};
+    const statuses=[
+      {key:"log",label:this.chatRead?.error&&!this.logPending?"Recorded messages — decisions unavailable":"Recorded messages",...(this.chatRead?.status??{phase:"pending"})},
+      ...(this.preparationError?[{key:"prepare",label:"Prepare conversation — decisions unavailable",phase:"stale",hasGood:!!this.history?.snapshot,error:this.preparationError.error}]:[]),
+      ...(this.earlierError?[{key:"earlier",label:"Earlier messages",phase:"stale",hasGood:!!this.conv,error:this.earlierError}]:[]),
+      ...(this.askRead?.error?[{key:"asks",label:"Requests — decisions unavailable",...this.askRead.status}]:[]),
+    ];
+    const detail=refreshDetail("chat-refresh-status",statuses,t);
+    return v_flex().flex_none()
+      .child(h_flex().w_full().h(34).flex_none().px(10).items_center().child(div().flex_1())
+        .child(refreshButton("chat-refresh","Refresh recorded conversation",t,click,(e,cx)=>{if(["enter","space"," "].includes(e.key))click(e,cx);})))
+      .when(!!detail,el=>el.child(detail));
   }
 
   // The page before what is shown, when the person reaches the top. The row that was first
@@ -1823,10 +1985,15 @@ export default class Chat extends View {
     cx.notify();
     cx.spawn(async (cx) => {
       try {
+        const link=this.readLink;
+        if(this.machine&&(!link||JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,this.addr))))throw new Error("Remote link changed.");
+        if(path!==this.path||epoch!==this.readEpoch||this.historyClosed)return;
         const r = await this.log(["page", path, String(before), String(this.finding?Math.min(PAGE,FIND_LIMITS.pageRecords-this.records.length):PAGE)]);
-        if (r.code) return;
-        const { head, records: recs } = records(r.stdout);
-        if (path !== this.path || this.start !== before || head[0] !== "P" || (this.logIdentity&&head[4]&&head[4]!==this.logIdentity)) return;
+        if (path!==this.path||epoch!==this.readEpoch||this.historyClosed)return;
+        if(this.machine&&JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,this.addr)))throw new Error("Remote link changed.");
+        if (path!==this.path||epoch!==this.readEpoch||this.historyClosed)return;
+        const {head,records:recs}=verifiedRecords(r,true,before);
+        if(this.start!==before||head[4]!==this.logIdentity)throw new Error("Earlier history changed. Refresh recorded messages.");
         const all=await this.historyRecords(recs,previous,cx);
         if(!all||epoch!==this.readEpoch||this.historyClosed)return;
         const next=await this.rebuild(all,cx);
@@ -1835,8 +2002,9 @@ export default class Chat extends View {
         this.anchor = first ? { id: first, until: Date.now() + 3000 } : null;
         this.reanchor = true;
         if(this.finding&&!this.findSelected)this.findJump=true;
+        this.earlierError=null;
       } catch (e) {
-        this.error = String(e?.message ?? e);
+        if(epoch===this.readEpoch&&!this.historyClosed)this.earlierError=String(e?.message??e);
       } finally {
         if(this.earlierRead===earlier)this.earlierRead=null;
         finish();
@@ -1907,6 +2075,7 @@ export default class Chat extends View {
           return;
         }
         if (this.historical) return;
+        const verified=()=>!this.historyClosed&&!this.askRead?.error&&(this.chatRead?.phase==="ready"||this.logPending&&!this.path);
         await this.lookJobs(cx);
         await this.flag();
         // Its own start screen, while it has no session (or a card is still open).
@@ -1914,14 +2083,14 @@ export default class Chat extends View {
         if (k && (starting(k) || openCard(this.addr))) { await this.screens.tick(this.addr, k); cx.notify(); }
         // The first message hc couldn't hand over (startAgent): once the agent is idle with no screen to answer.
         if (this.firstSend && k?.turn > 0) this.firstSend = null;
-        if (this.firstSend && k?.status?.state === "idle" && !openCard(this.addr)) {
+        if (verified() && this.firstSend && k?.status?.state === "idle" && !openCard(this.addr)) {
           const text = this.firstSend;
           this.firstSend = null;
           const sent = await this.sendIo(cx).hc(["send", this.addr, text]).catch(() => null);
           if (sent?.code !== 0) { if(this.machine){this.note={id:"remote-first",text:REMOTE_UNREADY};if(!this.box.value().trim())this.box.set_value(text);this.saveSoon(cx);}else this.firstSend = text; }
         }
         this.alerts(cx);
-        this.drainQueue(cx);
+        if(verified())this.drainQueue(cx);
         // Dragged to the top with the scrollbar: no wheel said so.
         if (this.start && (this.range?.start ?? 9) <= 1) this.loadEarlier(cx);
         if (this.error) { this.error = null; cx.notify(); }
@@ -2037,6 +2206,7 @@ export default class Chat extends View {
     // CLI would (cards.js replyWith); the card's buttons still work too.
     if (this.asks.length && msg.text && !msg.files?.length) {
       const ask = this.asks[0];
+      if(!this.askDecisionCurrent(ask,false)){this.box.set_value(msg.text);this.box.focus();this.saveSoon(cx);cx.notify();return;}
       if(this.machine&&ask.item){this.pending.push({id:`pending-${msg.id}`,text:msg.text,at:Date.now(),msg,failed:"Use Terminal to answer this remote question safely. Your text is kept.",notAttempted:true});this.saveSoon(cx);cx.notify();return;}
       if (ask.words.kind === 'permission' && permissionBlocked(nativePermission(ask,this.machine),'deny')) {
         this.box.set_value(msg.text); this.box.focus(); this.saveSoon(cx); cx.notify(); return;
@@ -3005,7 +3175,6 @@ export default class Chat extends View {
   startFresh() {
     if(this.gatedFeature())return;
     this.endedAssistant = false;
-    this.refreshRequest=null;this.refreshStatus=null;
     this.addr = null; this.path = null; this.reset(); this.phase = "fresh";
   }
 
@@ -4049,13 +4218,13 @@ export default class Chat extends View {
   // lines), but never a context invalidation, even if the values later return
   // to their old values. Preparation retains its context array in that epoch.
   permissionContextCurrent(plan) {
-    return this.phase === "ready" && this.historyVisible(plan) &&
+    return this.decisionsReady() && this.historyVisible(plan) &&
       plan.context === this.history.context && this.history.snapshot?.context === plan.context &&
       equal(plan.context, this.historyContext());
   }
 
   permissionBindingCurrent(binding) {
-    if (!binding) return false;
+    if (!binding||!this.askDecisionCurrent(binding.ask,binding.owner===this.workerCards)) return false;
     const {ask, owner, id} = binding;
     if (owner === this.cards) {
       return ask.sourceAddress === this.addr && (ask.machine ?? null) === (this.machine ?? null)
@@ -4105,21 +4274,25 @@ export default class Chat extends View {
       if (this.rawPaneSize) this.rawPaneSize = {...this.rawPaneSize, width: e.bounds.width};
       cx?.notify(); return;
     }
-    if (this.paneMeasured && this.permissionContextCurrent(plan) && Number.isFinite(width) && Number.isFinite(x) &&
+    if (paintedPermissions?.get("authority")===this.decisionRevision && this.paneMeasured && this.permissionContextCurrent(plan) && Number.isFinite(width) && Number.isFinite(x) &&
         Math.abs(width - this.width) <= 1 && x >= 0 && x < width) {
       // A transition can finish between a disabled paint and the click.
       // Capture the enabled rows of the *pressed* frame, not merely the
       // request state at delivery time. Scrolling uses the same list key.
       const enabled = new Set([...(paintedPermissions??[])].filter(([,live])=>live===true).map(([key])=>key));
       const actions = new Map([...(paintedPermissions??[])].filter(([,v])=>Array.isArray(v)));
-      this.permissionPress = {plan, width, x, column: this.column(), zoom: zoomOf(), position: e.position, enabled, actions, fresh: true};
+      this.permissionPress = {plan, revision:this.decisionRevision, width, x, column: this.column(), zoom: zoomOf(), position: e.position, enabled, actions, fresh: true};
     }
   }
 
-  historyRowClick(plan, key, cx, sizes) {
+  historyRowClick(plan, key, cx, sizes, paintedPermissions) {
     const press = this.permissionPress; this.permissionPress = null;
     const row = plan?.index.get(key);
     if (!row?.permission) {
+      if((row?.kind==="queued"||row?.kind==="pending"&&row.failed)&&
+          (!this.decisionsReady()||paintedPermissions?.get("authority")!==this.decisionRevision))return;
+      if(row?.kind==="cardstrip"&&row.ask&&(!this.decisionsReady()||paintedPermissions?.get("authority")!==this.decisionRevision||
+          row.owner===this.cards&&!this.askDecisionCurrent(row.ask,false)))return;
       // News-only refreshes leave the rest of the committed layout interactive,
       // but an old Review/Needs-you action must not act on a new task state.
       if (this.historyCurrent(plan) && (row?.kind !== "tasknews" || plan.source?.[0] === this.historyTaskInputs().news)) this.clickRow(key, plan.rows, cx, sizes);
@@ -4129,7 +4302,7 @@ export default class Chat extends View {
     // Coordinates come from that same list's parent, not a previous pane click.
     const pressed = press?.plan.index.get(key);
     const current = this.currentPermissionRow(plan, row);
-    if (!press?.enabled.has(key) || this.pressMoved || press.zoom !== zoomOf() || press.column !== this.column() ||
+    if (!press?.enabled.has(key) || press.revision!==this.decisionRevision || this.pressMoved || press.zoom !== zoomOf() || press.column !== this.column() ||
         Math.abs(press.width - this.width) > 1 || !current ||
         this.currentPermissionRow(press.plan, pressed) !== current) {
       cx.notify(); return;
@@ -4140,13 +4313,23 @@ export default class Chat extends View {
     const painted = press.actions?.get(`${key}:actions`);
     if (control && (painted && !painted.includes(control.id) || !exactPayload(current.permission))) { cx.notify(); return; }
     current.owner.pressed(current.ask, this.history.snapshot);
-    control?.fn(cx);
+    if(control?.fn&&(/ask-rule-|ask-stop-advice-/.test(control.id))){
+      const ask=current.ask,worker=current.owner===this.workerCards,revision=this.decisionRevision;
+      const approval=JSON.stringify(ask.approval),hash=requestHash(ask.req);
+      cx.spawn(async cx=>{
+        try{
+          await this.verifyAskDecision(ask,worker,revision,approval,hash);
+          if(revision===this.decisionRevision&&this.currentPermissionRow(plan,row)===current)control.fn(cx);
+        }catch{toast({title:"Request no longer verified",body:"Refresh before deciding.",level:"info"});}
+        cx.notify();
+      });
+    }else control?.fn(cx);
     cx.notify();
   }
 
   historyKeyCurrent(plan, ask, owner, paintedPermissions) {
-    if (!this.historyCurrent(plan)) return false;
-    if (ask.words?.kind !== "permission") return true;
+    if (!this.historyCurrent(plan)||paintedPermissions?.get("authority")!==this.decisionRevision||!this.decisionsReady()) return false;
+    if (ask.words?.kind !== "permission") return owner!==this.cards||this.askDecisionCurrent(ask,false);
     if (owner.keyedFrame?.owner !== plan.owner || owner.keyedFrame?.scope !== plan.scope) return false;
     const row = plan?.index.get(`cs:card:${ask.id}:head`);
     const current = this.currentPermissionRow(plan, row);
@@ -4159,16 +4342,25 @@ export default class Chat extends View {
   clearHistory(closed=false) {
     this.permissionPress=null;
     this.historyTask?.cancel();this.historyTask=null;
-    this.history?.close();this.history=null;this.preparingHistory=null;
+    this.history?.close();this.history=null;this.preparingHistory=null;this.preparationError=null;
     if(closed){this.historyClosed=true;this.findProjectionCache=null;this.findSnapshot=null;}
   }
 
   prepareHistory(t,cx) {
     if(this.historyClosed)return null;
     const work=this.history??=new Preparation();
-    work.request(this.historyContext(),this.historyStamp(),()=>this.historyPlan(),this.historyIdentity());
+    const context=this.historyContext(), source=this.historyStamp(), failure=this.preparationError;
+    if(failure?.work===work&&!failure.retry&&equal(context,failure.context)&&equal(source,failure.source))return work.snapshot;
+    if(failure)failure.retry=false;
+    work.request(context,source,()=>this.historyPlan(),this.historyIdentity());
     this.scheduleHistory(cx);
     return work.snapshot;
+  }
+
+  retryPreparation(cx) {
+    if(!this.preparationError||this.historyClosed)return;
+    this.preparationError.retry=true;
+    inRender(()=>this.prepareHistory(null,cx));
   }
 
   scheduleHistory(cx) {
@@ -4180,10 +4372,18 @@ export default class Chat extends View {
       // UI inputs can change between draw and a timer. Invalidate before doing
       // even the first unit of work or exposing any row's controls.
       work.request(this.historyContext(),this.historyStamp(),()=>this.historyPlan(),this.historyIdentity());
+      const attempted=work.running??work.pending;
       const result=work.step(32);
       if(!equal(work.context,this.historyContext())){work.request(this.historyContext(),this.historyStamp(),()=>this.historyPlan(),this.historyIdentity());cx.notify();}
-      if(result.error){this.preparingHistory=null;this.error=String(result.error.message??result.error);cx.notify();return;}
+      if(result.error){
+        this.preparingHistory=null;
+        const error=String(result.error.message??result.error), previous=this.preparationError;
+        this.preparationError={work,context:attempted?.context,source:attempted?.source,error};
+        if(!previous||previous.error!==error){this.decisionRevision=(this.decisionRevision??0)+1;cx.notify();}
+        return;
+      }
       if(result.changed&&work.snapshot){
+        if(this.preparationError){this.preparationError=null;this.decisionRevision=(this.decisionRevision??0)+1;}
         this.rowRevisions=work.snapshot.revisions;
         this.linkRowsRevision=work.snapshot.linkRevision;
         this.taskOrder=work.snapshot.taskOrder;this.needsAt=work.snapshot.needsAt;
@@ -6408,11 +6608,12 @@ export default class Chat extends View {
     if (this.phase === "ended" && !this.swapping) return root.child(this.notice(t, WORDS.agentEnded, null, [
       this.button("chat-close", "Close chat", null, "secondary", t, () => this.closeSelf())]));
     const open = this.button("chat-open-terminal", WORDS.openTerminal,"mods/workspace-chrome/terminal.svg", "primary", t, () => this.toTerminal());
-    if(this.machine&&this.phase==="unsupported"&&!this.historical)return root.child(this.notice(t,"Remote conversation is not ready",this.remoteError??"The agent is not verified. Your draft is kept; reopening never sends it.",[
+    if(this.machine&&this.phase==="unsupported"&&!this.historical&&this.conv)root.child(h_flex().px(10).child(this.button("chat-reopen-remote",this.remoteReopening?"Reopening…":"Reopen conversation",null,"primary",t,cx=>this.reopenRemoteChat(cx))));
+    if(this.machine&&this.phase==="unsupported"&&!this.historical&&!this.conv)return root.child(this.notice(t,"Remote conversation is not ready",this.remoteError??"The agent is not verified. Your draft is kept; reopening never sends it.",[
       this.button("chat-reopen-remote",this.remoteReopening?"Reopening…":"Reopen conversation",null,"primary",t,cx=>this.reopenRemoteChat(cx)),open])).child(this.composer(t,this.status(),cx));
-    if (this.phase === "unsupported"&&this.role==='feature') return root.child(this.notice(t,this.resumeMissing?'Couldn’t resume this conversation':'Feature Assistant is stopped',this.resumeMissing?'The saved session was not found. No new conversation was started.':'Resume its saved conversation with its original account.',[
+    if (this.phase === "unsupported"&&this.role==='feature'&&!this.conv) return root.child(this.notice(t,this.resumeMissing?'Couldn’t resume this conversation':'Feature Assistant is stopped',this.resumeMissing?'The saved session was not found. No new conversation was started.':'Resume its saved conversation with its original account.',[
       this.button('chat-resume-feature','Resume Feature Assistant',null,'primary',t,()=>featureRequest(this.feature))]));
-    if (this.phase === "unsupported") return root.child(this.notice(t, this.resumeMissing ? "Couldn’t resume this conversation" : WORDS.unsupported,
+    if (this.phase === "unsupported"&&!this.conv) return root.child(this.notice(t, this.resumeMissing ? "Couldn’t resume this conversation" : WORDS.unsupported,
       this.resumeMissing ? "Codex couldn’t find the saved session in its original account. Open Terminal to inspect the error." : WORDS.unsupportedBody, [open]));
     if (this.phase === "none") return root.child(this.notice(t, WORDS.notFound, WORDS.notFoundBody, [open]));
     if (this.phase === "history-unavailable") return root.child(this.notice(t, "Retained conversation unavailable",
@@ -6440,7 +6641,7 @@ export default class Chat extends View {
     if(!prepared)return root.when(this.finding,el=>el.child(this.findBar(t,[])))
       .child(this.notice(t, WORDS.opening, this.error??null)).child(this.composer(t,st));
     const {rows,keys,sizes,index:rowIndex}=prepared;
-    const paintedPermissions = new Map();
+    const paintedPermissions = new Map([["authority",this.decisionRevision]]);
     const event=fn=>this.historyEvent(prepared,fn);
     // Scrolling/hover remain available while replacement rows are prepared.
     // Actions and measurements still require the exact current presentation.
@@ -6519,7 +6720,7 @@ export default class Chat extends View {
           // A deferred frame owes the host one element per requested row even
           // after a newer snapshot commits. Painting is not an approval action.
           if(!this.historyVisible(prepared))return [];
-          const permissionCurrent = this.permissionContextCurrent(prepared);
+          const permissionCurrent = paintedPermissions.get("authority")===this.decisionRevision&&this.permissionContextCurrent(prepared);
           if(this.historyCurrent(prepared)){
             this.range = range;
             if (rows.length && !(range.end > range.start)) this.blank = true;
@@ -6551,7 +6752,7 @@ export default class Chat extends View {
         })
           .track_scroll(this.scroll).size_full()
           .on_item_secondary_click(event((key,e,cx)=>{const row=rowIndex.get(key);this.clipboardMenu("reply",e,cx,this.clipboardText(row));}))
-          .on_item_click((key,cx) => this.historyRowClick(prepared,key,cx,sizes)))
+          .on_item_click((key,cx) => this.historyRowClick(prepared,key,cx,sizes,paintedPermissions)))
         .child(Scrollbar.vertical("chat-rows").absolute().inset_0())
         .child(this.measurer(rows, keys, t))
         // Cards' controls measured (strips.js hit()), and where question cards' keys come in.

@@ -60,7 +60,7 @@ export const sendsOnTap = (q: Question) => q.kind !== 'Plan' && !q.multi && q.no
  *  for good, never a terminal menu (its first choices all say yes, and an old alert's button would press keys in whatever menu is up then);
  *  two at most */
 export function quickChoices(q: Question): { label: string; choice: number }[] {
-  if (q.multi || q.id.startsWith('menu:')) return []
+  if (q.inventoryStale || q.approval?.state === 'checking' || q.multi || q.id.startsWith('menu:')) return []
   return q.choices
     .map((c, i) => ({ label: short(q, i), choice: i }))
     .filter((c) => c.choice !== q.noteRequiredFor && c.choice !== q.always)

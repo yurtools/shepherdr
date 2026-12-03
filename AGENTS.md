@@ -172,6 +172,8 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - For safe native permission strip checks, use `test/fixtures/chat-permission-native.js` in a scratch mod
   with its mod-local imports and `core/asks.js`. It materializes inert callbacks without loading Chat
   or a policy helper; it does not exercise actual pointer events.
+- Native `herdr.exec` uses milliseconds (installed `herdr.d.ts`); `service/model.ts` takes helper seconds and
+  converts its RPC margin to milliseconds. Run `bun test test/native/reboot-ui.test.ts` for inert native reboot transport proof.
 - Reboot controls proof: use `test/fixtures/reboot-ui-web.ts` against built `web/dist` with fake owners; for native
   proof copy spaces-chat into scratch, use `reboot-ui-native.js` as main.js and generate `fixture-view.js` with
   `reboot-ui-native-view.ts` before `herdr-app check --print-spec` (inert materialization, not live stopping or pixels).

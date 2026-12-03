@@ -438,6 +438,10 @@ export interface Question {
   approval?: { state: string; text: string; detail?: string; attention: boolean; advice?: { state: string; text: string; detail?: string; note: string; owner?: string; ownerType?: string; requestHash: string; source?: 'worker' | 'independent'; attempt?: string } }
   requestHash?: string
   permissionLocal?: boolean
+  /** Last verified hook row retained after an unavailable or incomplete inventory. */
+  inventoryStale?: boolean
+  /** Changes on verified recovery; retained controls cannot borrow a newer read. */
+  inventoryRevision?: string
   steps?: string[]
   /** several questions on one card (3.0's): a step for each, then one to check the answers and Submit */
   parts?: { title: string; header?: string; multi?: boolean; choices: Choice[] }[]

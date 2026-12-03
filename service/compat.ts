@@ -351,15 +351,15 @@ export class Compat {
 
   /** A hook ask as 2.1's question card (core/asks.js words: a permission, a plan, or a question). */
   question(a: any, key: string): Question {
-    const w = a.words;
+    const w = a.words, freshness = { ...(a.stale ? { inventoryStale: true } : {}), ...(a.inventoryRevision ? { inventoryRevision: a.inventoryRevision } : {}) };
     if (w.kind === "questions") {
       const q = w.questions[0];
       const choices = (x: any) => x.options.map((o: any) => ({ label: o.name, ...(o.description ? { description: o.description } : {}), ...(o.recommended ? { recommended: true } : {}), ...(o.preview ? { preview: o.preview } : {}) }));
       // several questions: one card with a step for each, then one to check the answers (3.0's card)
       if (w.questions.length > 1)
-        return { id: a.id, title: `${w.questions.length} questions`, kind: "Question", to: key, choices: [], other: true,
+        return { ...freshness, id: a.id, title: `${w.questions.length} questions`, kind: "Question", to: key, choices: [], other: true,
           parts: w.questions.map((x: any) => ({ title: x.text, header: x.header || undefined, multi: x.multi, choices: choices(x) })) };
-      return { id: a.id, title: q.text, kind: "Question", to: key, multi: q.multi, other: true, choices: choices(q) };
+      return { ...freshness, id: a.id, title: q.text, kind: "Question", to: key, multi: q.multi, other: true, choices: choices(q) };
     }
     // the request word for word in a code block whose fence no run of backticks in it can close; one too long to show
     // whole says so (and can't be allowed from here: service/asks.ts)
@@ -368,8 +368,8 @@ export class Compat {
     const cut = "\n\nSome of it is too long for the chat; the terminal shows it all.";
     const detail = w.detail ? `${fence}text\n${w.detail}\n${fence}${w.cut ? cut : ""}` : undefined;
     return w.kind === "plan"
-      ? { id: a.id, title: w.title, kind: "Plan", to: key, plan: `${w.detail ?? ""}${w.cut ? cut : ""}`, choices: [{ label: "Approve" }, { label: "Keep planning" }], noteRequiredFor: 1 }
-      : { id: a.id, title: w.title, kind: "Question", to: key, approval: a.approval ?? permissionStatus(a.req, undefined), requestHash: requestHash(a.req), permissionLocal: !a.machine, ...(detail ? { plan: detail } : {}), choices: [{ label: "Allow" }, { label: "Deny" }] };
+      ? { ...freshness, id: a.id, title: w.title, kind: "Plan", to: key, plan: `${w.detail ?? ""}${w.cut ? cut : ""}`, choices: [{ label: "Approve" }, { label: "Keep planning" }], noteRequiredFor: 1 }
+      : { ...freshness, id: a.id, title: w.title, kind: "Question", to: key, approval: a.approval ?? permissionStatus(a.req, undefined), requestHash: requestHash(a.req), permissionLocal: !a.machine, ...(detail ? { plan: detail } : {}), choices: [{ label: "Allow" }, { label: "Deny" }] };
   }
   last: Snapshot | null = null;
   /** chat key -> the files its messages show (a chat's images): the only ones /api/file serves for it */
@@ -484,6 +484,12 @@ export class Compat {
       if (r.worker) chats.set(`${id}/worker`, r.worker);
       else if (r.lastLog) chats.set(`${id}/worker`, `log:${r.machine ?? ""}|${r.lastLog.kind}|${r.lastLog.path}`);
       const artifactLogIds = r.machine ? [] : (r.logs ?? []).flatMap((p:string) => this.taskLogs?.ids(p) ?? []);
+      // The task scheduler's state stays authoritative for task actions.
+      // The permission reader can give its blocked row a more precise
+      // display reason without presenting checking as a manual decision.
+      const workerAsks = r.section === "needs" && r.needs === "asks" && r.worker ? this.asks?.of(r.worker) ?? [] : [];
+      const askSub = workerAsks.some(a=>a.stale) ? "Request not verified"
+        : workerAsks.length && workerAsks.every(a=>a.approval?.state==="checking") ? "Checking permission status…" : r.sub;
       const artifactLogError = !r.machine && this.taskLogs?.error && (r.logs ?? []).map((p:string)=>this.taskLogs!.error!(p)).find(Boolean);
       const t: Task = {
         ...(artifactLogError ? {artifactReadError:artifactLogError} : {}),
@@ -491,7 +497,7 @@ export class Compat {
         state: r.section, on: r.machine ?? host, created: "", ...(r.folder ? { taskFolder: r.folder } : {}),
         // its latest news (ms), as Jump orders tasks newest first
         at: Math.max(0, ...[r.done_at, r.ready_at, r.started].filter((x: unknown): x is number => typeof x === "number")),
-        ...(r.sub ? { sub: r.sub } : {}),
+        ...(askSub ? { sub: askSub } : {}),
         ...(r.usage ? { usage: r.usage } : {}),
         // its worker's own helper agents (SHEP-54), named in its detail's header; each one's row is over its chat's box
         ...(r.subagents?.length ? { subagents: r.subagents.map((x: any) => ({ chat: `t:${x.address}`, title: x.title, status: x.status, at: x.at, ...(x.ended ? { ended: x.ended } : {}) })) } : {}),
@@ -543,7 +549,7 @@ export class Compat {
     for (const a of this.asks?.open.values() ?? []) {
       const key = keyOf.get(a.terminal);
       if (!key) continue;
-      if (a.approval?.attention === false) { processing.add(key); continue; }
+      if (!a.stale && a.approval?.attention === false) { processing.add(key); continue; }
       const task = key.endsWith("/worker") ? key.slice(0, -7) : undefined;
       const place = task ? tasks.find((x) => x.id === task)?.place ?? "" : places.find((p) => p.chat === key)?.id ?? "";
       needs.push({ id: a.id, chat: key, place, ...(task ? { task } : {}), at: a.at, question: this.question(a, key) });
@@ -806,7 +812,7 @@ export class Compat {
     // its "Asked you" box, from the log
     const watch = (this as any).watch;
     const quiet = (id: string, at: number, text: string): Message => ({ id, who: "agent", at, ended: text });
-    if (addr) for (const e of (this.asks as any)?.endsOf?.(addr) ?? []) if (e.kind !== "questions") messages.push(quiet(`ae:${e.id}`, e.at, `${e.title} · ${e.how}`));
+    if (addr) for (const e of (this.asks as any)?.endsOf?.(addr) ?? []) if (e.kind !== "questions") messages.push(quiet(`ae:${e.id}${e.requestHash ? ":"+e.requestHash : ""}`, e.at, `${e.title} · ${e.how === "No longer waiting" ? "No longer waiting · outcome not reported" : e.how}`));
     // its start screens (core/screens.js): an open one as its card, the rest a line saying how they went
     const screens = (who: string, ref: string | null, by?: { ref: string; title: string; chat: string }) => {
       for (const c of watch?.cardsOf?.(who) ?? []) {
@@ -826,7 +832,7 @@ export class Compat {
       const a = (this.asks?.of(r.worker) ?? []).sort((p: any, q: any) => p.at - q.at)[0];
       if (a) messages.push({ id: `ask:${a.id}`, who: "agent", at: a.at, question: { ...this.question(a, key), by } as any });
       else for (const s of secrets.filter((x) => x.address === r.worker)) messages.push({ id: `secret:${s.address}:${s.name}`, who: "agent", at: s.at, secret: { ...this.secretAsk(s), by } } as Message);
-      for (const e of (this.asks as any)?.endsOf?.(r.worker) ?? []) messages.push(quiet(`ae:${e.id}`, e.at, `${r.ref} · ${e.title} · ${e.how}`));
+      for (const e of (this.asks as any)?.endsOf?.(r.worker) ?? []) messages.push(quiet(`ae:${e.id}${e.requestHash ? ":"+e.requestHash : ""}`, e.at, `${r.ref} · ${e.title} · ${e.how === "No longer waiting" ? "No longer waiting · outcome not reported" : e.how}`));
       screens(r.worker, r.ref, by);
     }
     // the CLI's own subagents still at work, then its background shells and watchers, above the box (3.0: the helpers

@@ -34,20 +34,20 @@ const source=get('mods/chat/main.js'), migrated=source.includes('  readScope()')
 const date=1772946000000;
 const encode=(i)=>JSON.stringify({type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text:'Reply '+i}]},timestamp:new Date(date+i*1000).toISOString()});
 function fixture(h,file,wait) {
- const cx=h.cx();let reads=0,broken=false,watch,count=0,opens=0,active=0,peak=0;
+ const cx=h.cx();let reads=0,checks=0,broken=false,watch,count=0,opens=0,active=0,peak=0;
  const append=()=>fs.appendFileSync(file,encode(++count)+'\n');
- const Chat=cls(source,{...B,...CLog,...refresh,ownWords:CV.ownWords,PAGE:200,KEEP:2000,
+ const Chat=cls(source,{...B,...CLog,...refresh,ownWords:CV.ownWords,PAGE:200,KEEP:2000,FIND_LIMITS:{pageRecords:10000},
   norm:s=>String(s??'').trim(),same:(a,b)=>a===b,starting:()=>false,openCard:()=>false,
   Date:class extends Date{static now(){return 100000+h.t}},
   watchFolder:()=>{opens++;active++;peak=Math.max(peak,active);let live=true;const p=new Promise(r=>watch=x=>{if(live){live=false;active--;r(x)}});p.cancel=()=>watch?.([]);return p}},
   ['follow',...(migrated?['readScope']:[]),'readLatest','pull','rebuild','commitConversation','historyRecords','settlePending','refreshChat']);
  const draft={text:'Unsent synthetic draft'},selection={id:'message'};
  const ch=Object.assign(new Chat,{path:file,kind:'codex',addr:'synthetic',readEpoch:0,start:null,end:0,records:[],pending:[],replied:[],myReacts:new Map(),phase:'finding',own:new Set(),
-   log:args=>{reads++;if(broken)return h.read(wait,{code:1,stdout:''});const p=spawnSync('sh',['-c',CLog.LOG,'log',...args],{encoding:'utf8',timeout:5000});return h.read(wait,{code:p.status,stdout:p.stdout});},
+   log:args=>{const check=args[0]==="receipt"&&JSON.parse(args[2]).op==="check";if(check)checks++;else reads++;if(broken)return h.read(wait,{code:1,stdout:''});const p=spawnSync('sh',['-c',CLog.LOG,'log',...args],{encoding:'utf8',timeout:5000});return h.read(wait,{code:p.status,stdout:p.stdout});},
    locate:async()=>true,retryPreparation(){},lookJobs:async()=>{},flag:async()=>{},status:()=>null,ownTerminal:()=>null,alerts:()=>{},drainQueue(){},
    range:{start:9},pinned:false,scrollTop:42,draft,findSelected:selection});
  return {ch,cx,append,trigger:()=>watch?.([]),fail:()=>{broken=true},recover:()=>{broken=false},
-   metrics:()=>({reads,watchOpens:opens,peakWatches:peak,activeWatches:active}),state:()=>[h.t,ch.conv?.items.length??0,!!(migrated?ch.chatRead?.error:ch.error),migrated?ch.chatRead?.phase??null:ch.refreshStatus??null],
+   metrics:()=>({reads,checks,watchOpens:opens,peakWatches:peak,activeWatches:active}),state:()=>[h.t,ch.conv?.items.length??0,!!(migrated?ch.chatRead?.error:ch.error),migrated?ch.chatRead?.phase??null:ch.refreshStatus??null],
    retained:()=>ch.draft===draft&&ch.findSelected===selection&&!ch.pinned&&ch.scrollTop===42};
 }
 const tmp=fs.mkdtempSync(join(tmpdir(),'chat-replay-'));
@@ -75,7 +75,7 @@ try{
  const h=new Clock(),file=join(tmp,'malformed.jsonl');fs.writeFileSync(file,encode(1)+'\n');
  const f=fixture(h,file,30),{ch,cx}=f;
  const actual=ch.log;
- let outcome=ch.pull(cx,true);await h.run(50);assert.equal(await outcome,true);
+ let outcome=ch.pull(cx,true);await h.run(100);assert.equal(await outcome,true);
  const first=ch.conv,end=ch.end;
  ch.log=async()=>({code:0,stdout:`T ${end+50} ${end} ${end+50} ${ch.logIdentity}\n`});
  let rejected=false;try{await ch.pull(cx,true)}catch{rejected=true}

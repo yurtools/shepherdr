@@ -53,7 +53,7 @@ import { agents, panes, terminals, spaces, inRender } from "./live.js";
 import { bindChatMount, paneMayBeAbsent, paneMount, layoutMount } from "./presentation.js";
 import { chatPane, chatLabel, runningFeatureAssistant } from "./core/spaces.js";
 import * as fs from "fs/promises";
-import { FIND, LOG, Conversation, records, verifiedRecords, resultText, summary, excerpt, names, pilotLine, discardableTurn } from "./core/chat-log.js";
+import { FIND, LOG, Conversation, records, verifiedRecords, foundLog, logOwner, sameLogThread, recordedSample, recordedCheck, resultText, summary, excerpt, names, pilotLine, discardableTurn } from "./core/chat-log.js";
 import { BgJobs } from "./core/bg-jobs.js";
 import { ChatReader } from "./core/chat-reader.js";
 import { preview } from "./core/recipe.js";
@@ -773,21 +773,27 @@ export default class Chat extends View {
   }
 
   // Forget what was read: another log file, or this one replaced.
-  reset(read = null) {
+  reset(read = null, retain = false) {
+    if (!retain) {
     this.finding=false; this.findSelected=null; this.findSnapshot=null; this.findCloseAnchor=null; this.findProjectionCache=null; this.findIdx=0;
     this.findBox?.set_value?.("");this.findJump=false;
     this.clearHistory();
     this.diagramSources = new Set();
     this.clearLinkedMarkdown();
+    }
     this.readEpoch=(this.readEpoch??0)+1;
     // Only the current read may carry its lane across a verified new identity.
-    if (!read?.current()) { this.chatRead?.dispose(); this.chatRead=null; this.logRead=null; }
+    if (!read?.current()) { this.chatRead?.dispose(); this.chatRead=null; this.logRead=null; this.refreshQueued=null; }
     this.askRead?.dispose(); this.askRead=null;
     if(this.asks){this.asks=[];this.cards?.keep([]);}
     if(!read)this.readLink=null;
     this.logPending=false;
     this.earlierError=null;this.earlierRead=null;
     this.decisionRevision=(this.decisionRevision??0)+1;
+    this.sourceReceipt=null;this.logOwnerStamp=null;this.reconcileNeeded=false;
+    this.resultEpoch=(this.resultEpoch??0)+1;
+    if (!retain) {
+    this.byteReceipt=null;this.replacement=false;this.retainStart=null;this.keepHistory=false;this.timelineIdentity=null;this.recordVersions=null;
     this.records = [];
     this.rowRevisions = new Map();
     this.start = null;
@@ -796,13 +802,14 @@ export default class Chat extends View {
     this.historyMode = null;
     this.logIdentity = null;
     this.results?.clear();this.opened?.clear();
+    }
     // What the agent left running in the background (core/bg-jobs.js), the row opened, and the
     // last lines each printed (job id -> text, while open), the ones being stopped.
     this.bgJobs = new BgJobs();
     this.jobOpen = null;
     this.jobOut = new Map();
     this.jobStopping = new Set();
-    this.anchor = null;
+    if(!retain)this.anchor = null;
     this.loadingEarlier = false;
     read?.rebase();
   }
@@ -1625,12 +1632,13 @@ export default class Chat extends View {
       const kind=this.machine?foregroundKind(t):KINDS[t.status?.app]??KINDS[t.foreground?.name];
       const pid=t.foreground?.pid;
       if (!kind||!Number.isInteger(pid)||pid<=0) throw new Error("No recorded agent conversation is available yet.");
-      const f=await exec("sh", ["-c", FIND, "chat", kind, String(pid)], {on:this.machine});
+      const f=await exec("sh", ["-c", FIND, "chat", kind, String(pid), "receipt"], {on:this.machine});
       if(!current())return false;
-      const path=String(f.stdout??"").trim();
-      if(f.code !== 0 || !path.startsWith("/") || !path.endsWith(".jsonl") || path.includes("\n")){this.logUnverified=true;throw new Error("Cannot read the current session log yet.");}
+      let source;
+      try { source=foundLog(f); } catch(e) { this.logUnverified=true;throw e; }
+      if(source[0]!==pid||source[2]!==kind){this.logUnverified=true;throw new Error("Cannot verify the current session log.");}
       this.t=t;
-      this.acceptLog(path,kind,read);
+      this.acceptLog(source[5],kind,read,source,logOwner(t));
       return true;
     }
     if (!gone && (failed || !t || t.address !== address || !["live","finished"].includes(t.state))) {
@@ -1717,10 +1725,13 @@ export default class Chat extends View {
       if (this.assistant()) cx.spawn(async (cx) => { await this.loadSpaceTasks(); cx.notify(); });
     }
     const findEpoch=this.readEpoch;
-    const f = await exec("sh", ["-c", FIND, "chat", kind, String(pid)], { on: this.machine });
+    const f = await exec("sh", ["-c", FIND, "chat", kind, String(pid), "receipt"], { on: this.machine });
     if(address!==this.addr||findEpoch!==this.readEpoch||this.historyClosed||this.swapping)return false;
     if(f.code !== 0){this.logUnverified=true;throw new Error("Cannot locate the current session log.");}
-    let path = String(f.stdout??"").trim();
+    let path = String(f.stdout??"").trim(),source;
+    if(path==='"pending"')path="pending";
+    else if(path!=="null")try{source=foundLog(f);path=source[5];}catch(e){this.logUnverified=true;throw e;}
+    else path="";
     // Not in its session yet (no report, no turn): perhaps on its own start screen, which
     // shows as a card under an empty chat.
     if (!path && starting(t)) path = "pending";
@@ -1732,7 +1743,8 @@ export default class Chat extends View {
     }
     if (!path) { this.logUnverified=true;if (this.phase !== "ready") this.set("none", cx); return false; }
     if(!path.startsWith("/")||!path.endsWith(".jsonl")||path.includes("\n")){this.logUnverified=true;throw new Error("Cannot locate the current session log.");}
-    this.acceptLog(path,kind,read);
+    if(!source||source[0]!==pid||source[2]!==kind){this.logUnverified=true;throw new Error("Cannot verify the current session log.");}
+    this.acceptLog(path,kind,read,source,logOwner(t));
     rememberChatSession(this, cx);
     // Record live remote ownership before any later reconnect loses its foreground.
     if(this.machine && !this.historical && !this.companion && this.path && this.remoteSaved !== `${address}|${pid}|${this.path}` && !this.remoteSaving && Date.now()-(this.remoteAttempt??0)>15000){
@@ -1759,18 +1771,26 @@ export default class Chat extends View {
     const log = this.endedLog;
     if (!this.path && log?.path && KINDS[log.kind]) this.acceptLog(log.path, KINDS[log.kind], read);
     if (!this.path) { this.set("ended", cx); return; }
+    this.sourceReceipt=null;this.logOwnerStamp=null;
     this.logUnverified = false; // discovery is settled, NOT a successful LOG read
     if (["ended", "unsupported", "none"].includes(this.phase)) this.set(this.conv ? "ready" : "finding", cx);
   }
 
-  acceptLog(path, kind, read = null) {
+  acceptLog(path, kind, read = null, source = null, owner = null) {
     this.logUnverified=false;
-    if (path !== this.path || kind !== this.kind) {
+    const previous=this.sourceReceipt, changed=previous&&source&&
+      (JSON.stringify(previous)!==JSON.stringify(source)||this.logOwnerStamp!==owner);
+    if (path !== this.path || kind !== this.kind || changed) {
+      const retain=changed&&kind===this.kind&&this.logOwnerStamp===owner&&sameLogThread(previous,source)&&!!this.conv;
       this.path = path;
       this.kind = kind;
-      this.reset(read);
-      this.pinned = true;
+      this.reset(read,retain);
+      if(retain){this.replacement=true;this.retainStart=this.start;}
+      else this.pinned = true;
     }
+    this.sourceReceipt=source;this.logOwnerStamp=owner;
+    if(source)this.timelineIdentity=JSON.stringify([owner,...source.slice(0,5),...source.slice(7)]);
+    read?.rebase();
   }
 
   // Stage-2 native props retain the bare owner binding. A remote slot or
@@ -1911,55 +1931,93 @@ export default class Chat extends View {
       if(manual)throw new Error("No recorded session log is available yet.");
       return false;
     }
-    const path = this.path, epoch=this.readEpoch, previous=this.records, end=this.end;
-    const current=()=>path===this.path&&epoch===this.readEpoch&&previous===this.records&&end===this.end&&!this.historyClosed&&(!read||read.current());
-    const fail=()=>{throw new Error("Cannot read the recorded conversation. Try again.");};
-    const page=this.start===null||replace;
-    const r=await this.log(page?["page",path,"999999999999999",String(PAGE)]:["tail",path,String(end)]);
-    if(!current())return false;
-    await read?.verify?.();
-    if(!current())return false;
-    const {head,records:recs}=verifiedRecords(r,page);
-    const notify = () => { if(!read)cx.notify(); };
-    if(page){
-      const next=await this.rebuild(recs,cx).catch(e=>{throw new Error("Prepare recorded messages: "+String(e?.message??e));});
-      if(!next||!current())return false;
-      if(replace&&this.logIdentity!==head[4])return fail();
-      this.commitConversation(next,{start:Number(head[1]),end:Number(head[2]),records:recs,historyMode:head[3]??null,logIdentity:head[4]??null});
-      this.stick=true;
+    const path=this.path,epoch=this.readEpoch,previous=this.records,end=this.end,source=this.sourceReceipt,receipt=this.byteReceipt;
+    const current=()=>path===this.path&&epoch===this.readEpoch&&previous===this.records&&end===this.end&&
+      source===this.sourceReceipt&&receipt===this.byteReceipt&&!this.historyClosed&&(!read||read.current());
+    const forced=read?read.readOnly:manual;
+    let sample;
+    try {
+      read?.sample?.();
+      sample=await recordedSample(args=>this.log(args),this,{manual:forced,replace:replace||this.replacement,
+        want:PAGE,keep:this.finding||this.keepHistory?FIND_LIMITS.pageRecords:KEEP});
+      if(!current())return false;
+      if(sample.retire){
+        // A changed physical identity is never an append. A live writer
+        // whose receipt changed must be rediscovered at the existing cadence.
+        if(source&&sample.retire!==source[6]){
+          this.logUnverified=true;throw Error("Cannot verify the current session log.");
+        }
+        const owner=this.logOwnerStamp,retain=!!this.conv&&(!!source||sample.retire===this.logIdentity);
+        this.reset(read,retain);
+        this.sourceReceipt=source;this.logOwnerStamp=owner;this.logIdentity=sample.retire;
+        if(retain){this.replacement=true;this.retainStart=this.start;}else this.pinned=true;
+        read?.rebase();
+        this.set("finding",cx);
+        return this.pull(cx,manual,true,read);
+      }
+      const next=sample.changed?await this.rebuild(sample.records,cx):null;
+      if(sample.changed&&!next||!current())return false;
+      // Forced reconciliation (and an automatically detected rewrite) checks
+      // the sampled retained bytes again at the publication boundary.
+      if(forced||this.reconcileNeeded||sample.rewritten||this.replacement){
+        await recordedCheck(args=>this.log(args),this,sample);
+        if(!current())return false;
+      }
+      await read?.verify?.();
+      if(!current())return false;
+      if(replace&&!this.replacement&&this.logIdentity&&this.logIdentity!==sample.logIdentity)throw Error("Recording changed during the read.");
+      const replacing=this.replacement||sample.rewritten;
+      if(replacing){
+        // Cached output text is not in the projected record. Any changed
+        // suffix can alter it even if the displayed row itself is equal.
+        this.resultEpoch=(this.resultEpoch??0)+1;
+        const from=this.replacement?0:sample.from;
+        for(const item of this.conv?.items??[])if(item.kind==="tools")
+          for(const step of item.steps??[])if(step.out>=from||this.results?.get(step.id)===null)this.results?.delete(step.id);
+        this.historyRevision=(this.historyRevision??0)+1;
+        // Offset-keyed optimistic ownership must not attach to another
+        // provider record at that position. Keep verified prefix only.
+        const prior=new Set(previous),versions=new Map(),intact=new Set();
+        for(const record of sample.records){
+          if(!prior.has(record))versions.set(record.off,this.historyRevision);
+          else if(!versions.has(record.off))versions.set(record.off,this.recordVersions?.get(record.off)??0);
+          if(record.kind==="J"&&prior.has(record))intact.add(record.off);
+        }
+        this.recordVersions=versions;
+        // Keep existing row ids and tool offsets. An old display key or
+        // optimistic reaction cannot nominate different bytes at that id.
+        const intactId=id=>{const match=/^(?:u[a]?|a|e|q|t|s|art)(\d+)(?:$|:)/.exec(String(id));return !match||intact.has(Number(match[1]));};
+        if(next)for(const id of next.own)if(!intactId(id))next.own.delete(id);
+        for(const id of this.myReacts.keys())if(!intactId(id))this.myReacts.delete(id);
+        for(const id of this.opened??[])if(!intactId(id))this.opened.delete(id);
+        for(const id of this.unfolded??[])if(!intactId(id))this.unfolded.delete(id);
+      }
+      const state={records:sample.records,start:sample.start,end:sample.end,byteReceipt:sample.byteReceipt,
+        logIdentity:sample.logIdentity,historyMode:sample.historyMode,reconcileNeeded:false,replacement:false,retainStart:null};
+      if(next)this.commitConversation(next,state);else Object.assign(this,state);
+      const changed=this.phase!=="ready"||sample.changed||replacing;
       this.phase="ready";
-      read?.rebase();notify();return true;
+      // Your reactions just sent stay shown as sent until the log says the same.
+      if(next)for (const [id, mine] of this.myReacts) {
+        const logged = this.conv.reactions.get(id) ?? [];
+        for (const [emoji, on] of mine) if (logged.some((r) => r.by === "you" && r.emoji === emoji) === on) mine.delete(emoji);
+        if (!mine.size) this.myReacts.delete(id);
+      }
+      if(next){this.stick=true;if (this.call&&!read?.readOnly) this.callRecent();}
+      read?.rebase();
+      if(changed&&!read)cx.notify();
+      return true;
+    } catch(e) {
+      if(current()){
+        this.reconcileNeeded=true;
+        if(source&&String(e?.message??e).includes("session log"))this.logUnverified=true;
+      }
+      throw e;
     }
-    // A short file or another inode at the same path is a replacement, not
-    // an append. A verified new physical identity retires the old epoch,
-    // even if the replacement page subsequently fails.
-    if(Number(head[2])<end||(this.logIdentity&&head[4]!==this.logIdentity)){
-      this.reset(read);this.pinned=true;this.logIdentity=head[4];read?.rebase();
-      this.set("finding",cx);
-      return this.pull(cx,manual,true,read);
-    }
-    if(Number(head[2])!==end||!this.logIdentity)return fail();
-    if(!recs.length){this.end=Number(head[3]);if(this.phase!=="ready"){this.phase="ready";notify();}return true;}
-    let all=await this.historyRecords(previous,recs,cx),start=this.start;
-    if(!all||!current())return false;
-    if(all.length>(this.finding?FIND_LIMITS.pageRecords:KEEP)&&!this.loadingEarlier){all=all.slice(-Math.floor((this.finding?FIND_LIMITS.pageRecords:KEEP)*0.75));start=all[0].off;}
-    const next=await this.rebuild(all,cx).catch(e=>{throw new Error("Prepare recorded messages: "+String(e?.message??e));});
-    if(!next||!current())return false;
-    this.commitConversation(next,{records:all,start,end:Number(head[3])});
-    this.phase="ready";
-    // Your reactions just sent stay shown as sent until the log says the same.
-    for (const [id, mine] of this.myReacts) {
-      const logged = this.conv.reactions.get(id) ?? [];
-      for (const [emoji, on] of mine) if (logged.some((r) => r.by === "you" && r.emoji === emoji) === on) mine.delete(emoji);
-      if (!mine.size) this.myReacts.delete(id);
-    }
-    this.stick = true;
-    if (this.call&&!read?.readOnly) this.callRecent();
-    notify();return true;
   }
 
   readScope() {
-    return JSON.stringify([this.addr,this.machine,this.kind,this.path,this.logIdentity,this.readEpoch,this.readLink]);
+    return JSON.stringify([this.addr,this.machine,this.kind,this.path,this.logIdentity,this.sourceReceipt,this.logOwnerStamp,this.readEpoch,this.readLink]);
   }
 
   // A lane per exact conversation. An overlapping request latches one trailing
@@ -1986,13 +2044,16 @@ export default class Chat extends View {
       const address=this.addr, epoch=this.readEpoch;
       const locate=lane.locateDue, readOnly=lane.readOnly;
       lane.locateDue=lane.readOnly=false;
+      lane.sampled=false;
       const transaction={
         readOnly,
+        sample:()=>{lane.sampled=true;},
         current:()=>this.chatRead===lane&&lane.current(ticket)&&!this.historyClosed&&this.addr===address,
         rebase:()=>lane.rebase(ticket,this.readScope(),changed),
       };
       if(this.earlierRead)await this.earlierRead;
       if(!transaction.current()||epoch!==this.readEpoch)return {ok:false,error:"Conversation changed. Try again."};
+      if(readOnly)this.reconcileNeeded=true;
       try{
         if(this.machine){
           if(this.remoteUnavailable&&readOnly&&!this.historical)throw new Error("Remote conversation needs reopening.");
@@ -2021,6 +2082,18 @@ export default class Chat extends View {
         }
         if(this.swapping||this.phase==="ended"||this.phase==="unsupported")
           return {ok:false,error:"Conversation is not ready to read."};
+        if(readOnly&&this.sourceReceipt&&!this.historical){
+          const verify=transaction.verify, stamp=terminalStamp(this.t);
+          transaction.verify=async()=>{
+            await verify?.();
+            const result=await hc(["get",address,"--json"]);
+            const actual=JSON.parse(result.stdout||"null");
+            if(result.code!==0||actual?.state!=="live"||JSON.stringify(terminalStamp(actual))!==JSON.stringify(stamp))
+              throw Error("Current agent changed during the read. Try again.");
+            if(this.machine)await verify?.();
+          };
+        }
+
         if(!await this.pull(cx,true,false,transaction)||!transaction.current())
           return {ok:false,error:"Conversation changed. Try again."};
         transaction.rebase();
@@ -2040,7 +2113,10 @@ export default class Chat extends View {
   }
 
   refreshChat(cx) {
-    if(!this.addr||this.historyClosed||this.chatRead?.manual)return;
+    if(!this.addr||this.historyClosed)return;
+    if(this.chatRead?.manual){if(this.chatRead.sampled)this.readLatest(cx,true,true);return;}
+    if(this.refreshQueued)return;
+    const queued=this.refreshQueued={};
     const address=this.addr,epoch=this.readEpoch;
     if(!this.historical&&!this.machine&&this.assistant())setShared(INBOX_REFRESH,{at:Date.now()});
     cx.spawn(async cx=>{
@@ -2048,7 +2124,7 @@ export default class Chat extends View {
       // approval inventory refresh, and neither path runs maintenance.
       const requests=!this.historical&&!this.machine?this.readRequests(cx,true):null;
       try{
-        await this.readLatest(cx,true,true);
+        try{await this.readLatest(cx,true,true);}finally{if(this.refreshQueued===queued)this.refreshQueued=null;}
         if(this.historyClosed||this.addr!==address||this.readEpoch!==epoch)return;
         if(this.chatRead?.phase==="ready"&&this.earlierError)this.loadEarlier(cx);
         if(this.machine&&!this.historical&&this.askRead?.error)await this.readRequests(cx,true);
@@ -2077,7 +2153,7 @@ export default class Chat extends View {
   // The page before what is shown, when the person reaches the top. The row that was first
   // stays where it was: the list is scrolled back to it once the new rows are in.
   loadEarlier(cx) {
-    if (this.logRead || this.loadingEarlier || !this.start || !this.path || this.finding&&this.records.length>=FIND_LIMITS.pageRecords) return;
+    if (this.logRead || this.loadingEarlier || !this.start || !this.path || this.records.length>=FIND_LIMITS.pageRecords) return;
     this.loadingEarlier = true;
     let finish;
     const earlier=this.earlierRead=new Promise(resolve=>{finish=resolve;});
@@ -2090,17 +2166,14 @@ export default class Chat extends View {
         const link=this.readLink;
         if(this.machine&&(!link||JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,this.addr))))throw new Error("Remote link changed.");
         if(path!==this.path||epoch!==this.readEpoch||this.historyClosed)return;
-        const r = await this.log(["page", path, String(before), String(this.finding?Math.min(PAGE,FIND_LIMITS.pageRecords-this.records.length):PAGE)]);
+        const sample=await recordedSample(args=>this.log(args),this,{earlier:true,want:Math.min(PAGE,FIND_LIMITS.pageRecords-this.records.length)});
         if (path!==this.path||epoch!==this.readEpoch||this.historyClosed)return;
-        if(this.machine&&JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,this.addr)))throw new Error("Remote link changed.");
-        if (path!==this.path||epoch!==this.readEpoch||this.historyClosed)return;
-        const {head,records:recs}=verifiedRecords(r,true,before);
-        if(this.start!==before||head[4]!==this.logIdentity)throw new Error("Earlier history changed. Refresh recorded messages.");
-        const all=await this.historyRecords(recs,previous,cx);
-        if(!all||epoch!==this.readEpoch||this.historyClosed)return;
-        const next=await this.rebuild(all,cx);
+        const next=await this.rebuild(sample.records,cx);
         if(!next||path!==this.path||before!==this.start||epoch!==this.readEpoch||previous!==this.records||end!==this.end||this.historyClosed)return;
-        this.commitConversation(next,{start:Number(head[1]),records:all});
+        await recordedCheck(args=>this.log(args),this,sample,true);
+        if(this.machine&&JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,this.addr)))throw new Error("Remote link changed.");
+        if(path!==this.path||before!==this.start||epoch!==this.readEpoch||previous!==this.records||end!==this.end||this.historyClosed)return;
+        this.commitConversation(next,{start:sample.start,records:sample.records,byteReceipt:sample.byteReceipt,keepHistory:true});
         this.anchor = first ? { id: first, until: Date.now() + 3000 } : null;
         this.reanchor = true;
         if(this.finding&&!this.findSelected)this.findJump=true;
@@ -2123,11 +2196,11 @@ export default class Chat extends View {
     for (const s of want) this.results.set(s.id, null);
     for (const k of this.results.keys()) { if (this.results.size <= KEEP) break; this.results.delete(k); }
     const offs = [...new Set(want.map((s) => s.out))].slice(0, 40);
-    const path = this.path,epoch=this.readEpoch;
+    const path = this.path,epoch=this.readEpoch,resultEpoch=this.resultEpoch;
     cx.spawn(async (cx) => {
       try {
         const r = await this.log(["results", path, ...offs.map(String)]);
-        if (r.code || path !== this.path || epoch!==this.readEpoch || this.historyClosed) return;
+        if (r.code || path !== this.path || epoch!==this.readEpoch || resultEpoch!==this.resultEpoch || this.historyClosed) return;
         for (const part of r.stdout.split("\x1e").slice(1)) {
           const nl = part.indexOf("\n");
           const off = Number(part.slice(0, nl));
@@ -4276,7 +4349,7 @@ export default class Chat extends View {
   // A layout/status refresh belongs to the same timeline. Only an actual
   // conversation/route change may replace it with the Opening notice.
   historyIdentity() {
-    return [this.addr,this.path,this.kind,this.role,this.feature,this.pickKey()??this.areaKey(),
+    return [this.addr,this.timelineIdentity??this.path,this.kind,this.role,this.feature,this.pickKey()??this.areaKey(),
       this.machine,this.taskRef,
       this.t?.labels?.["herdr.task"],this.t?.labels?.["herdr.role"],this.t?.labels?.["herdr.space"],this.t?.labels?.["herdr.coordinator.space"]];
   }
@@ -4993,7 +5066,9 @@ export default class Chat extends View {
   key(x) {
     this.rowRevisions ??= new Map();
     const content=x.findHtml?.html??x.text??x.code??'', previous=this.rowRevisions.get(x.id);
-    if(!previous||previous.content!==content)this.rowRevisions.set(x.id,{content,revision:(previous?.revision??-1)+1,contentRevision:(previous?.contentRevision??-1)+1});
+    const offset=/^(?:u[a]?|a|e|q|t|s|art)(\d+)(?:$|:)/.exec(x.blk??x.id);
+    const recorded=offset?this.recordVersions?.get(Number(offset[1]))??0:0;
+    if(!previous||previous.content!==content||(previous.recorded??0)!==recorded)this.rowRevisions.set(x.id,{content,recorded,revision:(previous?.revision??-1)+1,contentRevision:(previous?.contentRevision??-1)+1});
     const revision=this.rowRevisions.get(x.id).revision;
     const q = this.findQuery();
     const found = q && x.find?.hits.length ? `|f:${q}` : "";

@@ -2,7 +2,7 @@
 // with its actual init, but only the transcript/controller work is driven.
 // No live host, task helper, provider, permission, or agent action.
 import { afterEach, expect, mock, test } from "bun:test";
-import { appendFileSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeHerdr } from "../../service/fake-herdr";
@@ -19,7 +19,7 @@ const record = (id: number, path: string, historical = false) => ({
   space: "fixture-space", feature: "fixture-feature", session: "synthetic-session-" + id,
   historical, log: path ? { path, kind: "codex" } : null, mode: "chat", open: true, at: id,
 });
-const freshTerminal = (want: any) => ({ address: want.terminal, state: "live", keep: false, cwd: "/fixture", foreground: { pid: 123, name: "codex", cwd: "/fixture", argv: ["codex"] },
+const freshTerminal = (want: any) => ({ address: want.terminal, state: "live", keep: false, cwd: "/fixture", foreground: { pid: process.pid, name: "codex", cwd: "/fixture", argv: ["codex"] },
   status: { state: "idle", app: "codex" }, labels: { "herdr.task": `fixture#${want.key.id}`, "herdr.task.space": want.space, "herdr.feature": want.feature, "herdr.role": "worker" } });
 let fixture: any = null;
 const values = new Map<string, any>();
@@ -40,16 +40,19 @@ mock.module("herdr", () => fakeHerdr({
   },
   exec: async (_cmd: string, args: string[]) => {
     if (args[1] === FIND) {
-      expect(args.slice(2)).toEqual(["chat", "codex", "123"]); fixture.finds++;
-      return fixture.findFail ? empty : { code: 0, stdout: fixture.path + "\n" };
+      expect(args.slice(2)).toEqual(["chat", "codex", String(process.pid), "receipt"]); fixture.finds++;
+      if(fixture.findFail)return empty;
+      const r=Bun.spawnSync(["sh",...args],{env:{PATH:process.env.PATH!,HOME:fixture.dir}});
+      return {code:r.exitCode,stdout:r.stdout.toString()};
     }
     if (args[1] === LOG) {
-      expect(args[3]).toMatch(/^(page|tail)$/);
+      expect(args[3]).toBe("receipt");
       expect(fixture.paths ?? [fixture.path]).toContain(args[4]);
-      fixture.reads++;
-      const r = Bun.spawnSync(["sh", ...args]);
+      const check=JSON.parse(args[5]).op==="check";
+      if(check)fixture.checks++;else fixture.reads++;
+      const r = Bun.spawnSync(["sh", ...args],{env:{PATH:process.env.PATH!,HOME:fixture.dir}});
       const result = fixture.readFail ? empty : fixture.readMalformed ? { code: 0, stdout: "malformed LOG response" } : { code: r.exitCode, stdout: r.stdout.toString() };
-      if (fixture.delayRead) await fixture.delayRead();
+      if (fixture.delayRead&&!check) await fixture.delayRead();
       return result;
     }
     // Only import-time dirs probe; never execute it, nor any other host command.
@@ -119,18 +122,21 @@ async function open(want: any, existingBody?: any) {
   return { ...h, body, chat, visibleRows: () => prepare(chat, h)?.filter((r: any) => r.kind === "agent").map((r: any) => r.text) };
 }
 function setup() {
-  const dir = mkdtempSync(join(tmpdir(), "task-chat-load-")), path = join(dir, "fixture.jsonl");
-  writeFileSync(path, message("Synthetic worker reply"));
+  const dir = mkdtempSync(join(tmpdir(), "task-chat-load-")), root=join(dir,"account","sessions"), sid="00000000-0000-0000-0000-000000000001";
+  mkdirSync(root,{recursive:true});
+  const path=join(root,"rollout-2026-01-01-"+sid+".jsonl");
+  writeFileSync(path,JSON.stringify({type:"session_meta",payload:{source:"cli",id:sid,history_mode:"legacy"}})+"\n"+message("Synthetic worker reply"));
+  const fd=openSync(path,"a");
   const layout = tree();
   node(layout, "panel-body").active = "tasks"; node(layout, "tasks").active = "tasks-thread";
   node(layout, "tasks-thread-body").active = "tasks-thread-chat"; node(layout, "panel").hidden = false;
   values.clear(); values.set("chat.threads.v", 1); values.set("addons", {});
-  fixture = { dir, path, tree: layout, terminal: null, reads: 0, finds: 0, lookups: 0,
+  fixture = { dir, path, fd, tree: layout, terminal: null, reads: 0, checks:0, finds: 0, lookups: 0,
     spaces: [{ id: "fixture-space", machine: null, active: true, tabs: [{ id: "feature-tab", active: true, zoomed: false, panes: 1 }] }],
     panes: [{ pane: "feature-pane", tab: "feature-tab", mod: "chat", terminal: null, zoomed: false, focused: true }] };
   return fixture;
 }
-afterEach(() => { if (fixture) rmSync(fixture.dir, { recursive: true, force: true }); fixture = null; inner.chat = null; values.clear(); });
+afterEach(() => { if (fixture) {closeSync(fixture.fd);rmSync(fixture.dir, { recursive: true, force: true });} fixture = null; inner.chat = null; values.clear(); });
 
 test("live-to-ended task keeps its exact saved transcript after a failed live locate", async () => {
   const f = setup(), { chat, cx, visibleRows } = await open(record(1, f.path));
@@ -192,7 +198,7 @@ test("the visible unfocused nested Chat reads, publishes and refreshes only its 
   const click = handler(refresh, "on_click")!;
   click({}, cx);
   await spawned.at(-1)(cx);
-  expect([f.reads, f.finds, f.lookups]).toEqual(before.map(n => n + 1));
+  expect([f.reads, f.finds, f.lookups]).toEqual([before[0]+1,before[1]+1,before[2]+2]);
   expect(chat.conv).toBe(conv); expect(chat.history.snapshot).toBe(snapshot);
   expect(chat.pinned).toBe(false); expect(chat.scrollTop).toBe(42);
   expect(chat.draft).toBe(draft); expect(chat.findSelected).toBe(selection);
@@ -283,13 +289,13 @@ test("a proven hidden task body suspends unfinished preparation, and reveal uses
   stack.active = "tasks-thread-pr";
   expect(layoutMount(chat.presentationMount, f.tree)).toBe("absent");
   drain(); expect(chat.history.snapshot).toBeNull(); expect(chat.history.busy).toBe(false);
-  appendFileSync(f.path, message("New recorded reply"));
+  writeFileSync(f.path,readFileSync(f.path,"utf8").replace("Synthetic worker reply","Synthetic better reply"));
   await chat.readLatest(cx, true, true);
   const reads = f.reads;
   stack.active = "tasks-thread-chat";
   expect(layoutMount(chat.presentationMount, f.tree)).toBe("shown");
   expect(body.renderBody(cx).kids[0]).toBe(body.entity);
-  expect(visibleRows()).toEqual(["Synthetic worker reply", "New recorded reply"]);
+  expect(visibleRows()).toEqual(["Synthetic better reply"]);
   expect(f.reads).toBe(reads);
   // Inconsistent/replaced slot is unknown rather than absent.
   node(f.tree, "tasks-thread-chat").content.props = { panel: true, head: true };

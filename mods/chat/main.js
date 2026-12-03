@@ -1076,12 +1076,12 @@ export default class Chat extends View {
       if(!task?.key||!liveTaskTerminal(terminal,{machine:null,slug:task.key.split("#")[0],id:task.id},task))refused();
     }else if(!this.t||JSON.stringify(terminalStamp(terminal))!==JSON.stringify(terminalStamp(this.t)))refused();
     const {rows}=await this.requestSample(address,machine,ask.id);
-    if(machine&&JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,address)))refused();
     if(machine&&this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
     const latest=await hc(["get",address,"--json"]);
     let live;
     try{live=JSON.parse(latest.stdout);}catch{refused();}
     if(latest.code!==0||live?.state!=="live"||JSON.stringify(terminalStamp(live))!==JSON.stringify(terminalStamp(terminal)))refused();
+    if(machine&&JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,address)))refused();
     const sample=rows[0];
     if(!current()||rows.length!==1||sample.requestHash!==hash||JSON.stringify(sample.approval)!==approval||
         (!worker&&sample.receipt!==ask.receipt))refused();
@@ -1092,6 +1092,8 @@ export default class Chat extends View {
     const revision=this.decisionRevision,approval=JSON.stringify(ask.approval),hash=requestHash(ask.req);
     return startNativePermission(ask,machine,action,cx,async()=>{
       await this.verifyAskDecision(ask,worker,revision,approval,hash);
+      if(revision!==this.decisionRevision||!this.askDecisionCurrent(ask,worker)||requestHash(ask.req)!==hash||JSON.stringify(ask.approval)!==approval)
+        throw new Error("The request changed before dispatch.");
       return run();
     });
   }
@@ -4329,7 +4331,7 @@ export default class Chat extends View {
       cx.spawn(async cx=>{
         try{
           await this.verifyAskDecision(ask,worker,revision,approval,hash);
-          if(revision===this.decisionRevision&&this.currentPermissionRow(plan,row)===current)control.fn(cx);
+          if(revision===this.decisionRevision&&this.currentPermissionRow(plan,row)===current&&exactPayload(current.permission))control.fn(cx);
         }catch{toast({title:"Request no longer verified",body:"Refresh before deciding.",level:"info"});}
         cx.notify();
       });

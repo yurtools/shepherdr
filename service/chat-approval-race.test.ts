@@ -13,11 +13,11 @@ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},id='fixture.
 const snapshot=(rows:any[]=[],ends:any[]=[])=>({code:0,stdout:JSON.stringify({complete:true,rows,ends})});
 const row=(value:any=req,status:any=null,advice:any=null)=>[id,typeof value==='string'?value:JSON.stringify(value),status&&JSON.stringify(status),advice&&JSON.stringify(advice)];
 function fixture(){
- let response:any=snapshot([row()]),attempts=0,alerts=0,notifications=0,done:Promise<any>|undefined,deliveries=0;
+ let response:any=snapshot([row()]),attempts=0,alerts=0,notifications=0,done:Promise<any>|undefined,deliveries=0,lookups=0,linkId='owner',switchOnLookup=0;
  const outcomes:any[]=[], terminal={address:'fixture',state:'live',created_ms:1,pid:2,foreground:{pid:3,name:'claude'},status:{app:'claude'},labels:{}};
- const dependencies={RefreshLane,words,permissionStatus,requestHash,terminalStamp,permissionTaskKey,ASK_SNAPSHOT:'synthetic only',
+ const dependencies={RefreshLane,words,permissionStatus,requestHash,terminalStamp,permissionTaskKey,ASK_SNAPSHOT:'synthetic only',REMOTE_LIST:'synthetic only',remoteConnection:async()=>({machine:'peer',id:linkId,session:'fixture'}),
   exec:async()=>typeof response==='function'?response():response,
-  hc:async()=>({code:0,stdout:JSON.stringify(terminal)}),
+  hc:async()=>{if(++lookups===switchOnLookup)linkId='replacement';return{code:0,stdout:JSON.stringify(terminal)}},
   startNativePermission:(_a:any,_m:any,_action:any,_cx:any,run:any)=>{attempts++;done=run().catch(()=>{});return true;},
   answerAsk:async()=>{deliveries++;throw Error('already claimed');}};
  const C=new Function(...Object.keys(dependencies),`${constants}; return class {${['readAsks','readRequests','askScope','requestSample','decisionsReady','askDecisionCurrent','verifyAskDecision','startVerifiedPermission','submitPermission'].map(method).join('\n')}}`)(...Object.values(dependencies));
@@ -26,7 +26,7 @@ function fixture(){
    updateAskEnd(){},askAlert(){alerts++;}});
  const cx={notify(){notifications++;}};
  return {v,cx,terminal,outcomes,read:async()=>{await v.chatRead.request(async()=>({ok:true,data:{},contentKey:1}),()=>{});await v.readAsks(cx);},
-   set:(r:any)=>{response=r;},get attempts(){return attempts},get alerts(){return alerts},get notifications(){return notifications},get deliveries(){return deliveries},finished:()=>done};
+   set:(r:any)=>{response=r;},switchAt:(n:number)=>{switchOnLookup=n;},get attempts(){return attempts},get alerts(){return alerts},get notifications(){return notifications},get deliveries(){return deliveries},finished:()=>done};
 }
 test('an approval removed during Auto-review handoff never creates an unreadable request card',async()=>{
  const h=fixture();h.set(snapshot());await h.read();expect(h.v.asks).toEqual([]);expect(h.alerts).toBe(0);expect(h.outcomes).toEqual([]);
@@ -136,4 +136,13 @@ test('native progress writes before scheduling and uses the still-valid spawned 
  expect(adapter.startNativePermission({...ask},null,'allow',cx,()=>{throw Error('duplicate');})).toBe(false);
  active=false;await Promise.all(jobs);expect(sends).toBe(1);expect(notifies).toBe(2);
  expect(adapter.nativePermission(ask,null).decision.phase).toBe('delivered');
+});
+
+test('remote permission observation cannot authorize dispatch across a relink during the final owner check',async()=>{
+ const h=fixture();Object.assign(h.v,{machine:'peer',addr:'peer/fixture',readLink:{machine:'peer',id:'owner',session:'fixture'}});
+ h.terminal.address='peer/fixture';await h.read();const ask=h.v.asks[0];
+ const revision=h.v.decisionRevision;
+ h.switchAt(2); // after exact hook and receipt sample, final owner lookup
+ await expect(h.v.verifyAskDecision(ask,false,revision,JSON.stringify(ask.approval),ask.requestHash)).rejects.toThrow('not verified');
+ expect(h.deliveries).toBe(0);expect(h.attempts).toBe(0);
 });

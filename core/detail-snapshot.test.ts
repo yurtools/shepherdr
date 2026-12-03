@@ -70,7 +70,7 @@ test("real scoped collector: no writes, canonical worktree and slug collision, m
     writeFileSync(join(fakeBin, "git"),
       '#!/bin/sh\nif [ "$3" = "$HOME/a b" ]; then ln -sfn "$HOME/a-b" "$HOME/alias"; fi\necho "not a git repository" >&2\nexit 128\n', { mode: 0o755 });
     const switched = Bun.spawnSync(["sh", "-c", READ_DETAIL, "sh", DETAIL_SCRIPT, "folder", alias, "null"],
-      { env: { ...env, PATH: fakeBin + ":" + env.PATH }, stdout: "pipe", stderr: "pipe" });
+      { env: { ...env, PATH: fakeBin + ":" + (process.env.PATH ?? "") }, stdout: "pipe", stderr: "pipe" });
     const changed = detailEnvelope({ code: switched.exitCode, stdout: switched.stdout.toString() }) as any;
     expect(changed).toMatchObject({ ok: false, error: "Source changed during the read.", source: [expect.any(Array), two] });
     // Task detail only reads the requested list and optional usage, not an unrelated broken list.

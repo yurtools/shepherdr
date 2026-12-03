@@ -310,6 +310,7 @@ export interface Task {
   worktreeScope?: string
   readError?: string
   readRevision?: string
+  actionError?: string
   artifactReadError?: string
   taskKey?: string
   ref?: string

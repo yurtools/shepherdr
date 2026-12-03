@@ -3074,13 +3074,13 @@ function Ended({ chatKey }: { chatKey: string }) {
   const [error, setError] = useState('')
   const resume = async () => {
     setBusy(true); setError('')
-    try { if(!task||!currentTask(task))throw new Error('Task data changed. Refresh first.'); await act({ type: 'task-resume', chat: chatKey,readRevision:task.readRevision } as never) } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+    try { if(!task||!currentTask(task))throw new Error(task?.actionError ?? 'Task data changed. Refresh first.'); await act({ type: 'task-resume', chat: chatKey,readRevision:task.readRevision } as never) } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
   }
   return (
     <div className="mx-auto flex w-full max-w-read items-center gap-3 px-5 pt-2 pb-[max(env(safe-area-inset-bottom),--spacing(3))] text-[0.8125rem] text-fg2 phone:text-[0.9375rem]">
       <span aria-hidden="true" className="size-1.5 shrink-0 rounded-full bg-fg3" />
-      <p className="min-w-0 flex-1 text-pretty">{error || WORDS.ended}</p>
-      <Primary soft disabled={busy} onClick={() => void resume()}>{busy ? WORDS.resuming : 'Resume'}</Primary>
+      <p className="min-w-0 flex-1 text-pretty">{error || task?.actionError || WORDS.ended}</p>
+      <Primary soft disabled={busy || !!task?.actionError} onClick={() => void resume()}>{busy ? WORDS.resuming : 'Resume'}</Primary>
     </div>
   )
 }

@@ -15,7 +15,6 @@ import { kindOf } from "../core/chat-reader.js";
 import { remoteChatIo, remoteConnection, remoteTerminal, reopenRemote, expectedStamp, foregroundKind, sameSession, remoteFailure, REMOTE_UNREADY } from "../core/remote-session.js";
 import { discardableTurn, FIND, LOG, records } from "../core/chat-log.js";
 import { WORDS } from "../core/chat-view.js";
-import { settle } from "../core/pending.js";
 import * as AGa from "../core/agents.js";
 import { answerCodex } from "./codex-ask.ts";
 const { sessionOf, forkArgv, liveTaskAgent, FORK_LIVE } = AGa as any;
@@ -204,14 +203,19 @@ async function addedMachines() {
   const r = await hc(["machine", "ls", "--json"]).catch(() => null);
   try { return r?.code === 0 ? (JSON.parse(r.stdout).machines ?? []).filter((m: any) => !m.temporary) : []; } catch { return []; }
 }
-// still running there after a slow or dropped link: its real result, followed (core/pending.js, SHEP-227)
-const task = async (args: string[], folder: string, machine: string | null) =>
-  settle((a: string[]) => run(["herdr-task", ...a]), await run(["herdr-task", ...(machine ? ["--on", machine] : []), ...args, "--folder", folder, "--json"]));
-
 async function scopedTaskCall(hub: Hub, compat: Compat, args: string[], folder: string, machine: string | null, ref: string, expected: any, expectedKey?:string) {
   const t = compat.taskByScope?.(machine, folder, ref);
-  if (!t?.featureOwner && !expected) return task(args, folder, machine);
-  if (!t?.featureOwner || !expected || !sameFeatureBinding(t.featureOwner,expected)||expectedKey!==t.key)
+  if (!t) throw new Error("The exact task list is unavailable or ambiguous.");
+  if (t.actionError) throw new Error(t.actionError);
+  if (!t.featureOwner && !expected) {
+    if (!t.key || expectedKey && expectedKey !== t.key) throw new Error("The exact task list changed. Refresh before trying again.");
+    const scoped = [...args, "--task-key", t.key, "--folder", folder, "--json"];
+    // Never send a folder-only mutation to another list. Old owner helpers
+    // refuse the exact-key command; there is no unscoped fallback.
+    if (machine) return exec(hub, ["sh","-c",'exec "$HOME/.local/bin/herdr-task" "$@"',"task",...scoped],machine,120);
+    return run(["herdr-task",...scoped]);
+  }
+  if (!t.featureOwner || !expected || !sameFeatureBinding(t.featureOwner,expected)||expectedKey!==t.key)
     throw new Error("Use the verified Feature task route. The task owner could not be confirmed.");
   const scope = ["--feature-owner", JSON.stringify(t.featureOwner), "--task-key", t.key, ...(["start","resume","switch","fix","accept"].includes(args[0])?["--admission-protocol","1"]:[])];
   if (machine) {
@@ -291,6 +295,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     const id = typeof b.task === 'string' ? b.task : typeof b.chat === 'string' && /\/(worker|Agent)$/.test(b.chat) ? b.chat.replace(/\/(worker|Agent)$/,'') : null;
     if (id) {
       const row = compat.taskRow(id);
+      if (row?.folderCollision) throw new Error("Multiple task lists use this folder. Task actions are unavailable.");
       if (!row || b.readRevision !== undefined && b.readRevision !== row.readRevision || !await compat.verifyTaskRead(row) ||
           compat.taskRow(id)?.readRevision !== row.readRevision) throw new Error("Task data changed or is stale. Refresh before trying again.");
     }
@@ -820,12 +825,16 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     // a task's row menu: its chat key is "<task>/worker" (or 2.1's "/Agent")
     const t = compat.taskOf(b.chat.split("/")[0]);
     if (!t) throw new Error("That task isn't here any more.");
-    b = { ...b, ref: t.ref, folder: t.folder, machine: t.machine };
+    if (t.actionError) throw new Error(t.actionError);
+    if (b.taskKey && b.taskKey !== t.key) throw new Error("The exact task list changed.");
+    b = { ...b, ref: t.ref, folder: t.folder, machine: t.machine, taskKey: t.featureOwner ? b.taskKey : t.key };
   }
   else if ((b?.type === "evidence" || b?.type === "accept" || b?.type === "later") && typeof b.task === "string") {
     const t = compat.taskOf(b.task);
     if (!t) throw new Error("That task isn't here any more.");
-    b = { ...b, ref: t.ref, folder: t.folder, machine: t.machine };
+    if (t.actionError) throw new Error(t.actionError);
+    if (b.taskKey && b.taskKey !== t.key) throw new Error("The exact task list changed.");
+    b = { ...b, ref: t.ref, folder: t.folder, machine: t.machine, taskKey: t.featureOwner ? b.taskKey : t.key };
   }
   else if (b?.type === "read" && b.chats && typeof b.chats === "object") {
     for (const key of Object.keys(b.chats).slice(0, 20)) { const a = compat.addrOf(key); if (a) await act(hub, { type: "read", addr: a }, compat); }

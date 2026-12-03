@@ -15,7 +15,7 @@ import { liveTaskTerminal, taskOwner } from "../core/task-owner.js";
 import { taskHelpers, taskHelperMatches } from "../core/task-helpers.js";
 import { isHelper, subagentsOf } from "../core/chat-view.js";
 // The core is plain JavaScript; its defaults read as narrow types to TypeScript.
-const { place, refOf, taskKey, autoPrefix, reportOf, secondLine, leftOf, queueReason, usageOf, USAGE_FILE } = T as any;
+const { place, refOf, taskKey, taskPinKey, autoPrefix, reportOf, secondLine, leftOf, queueReason, usageOf, USAGE_FILE } = T as any;
 import * as S from "../core/spaces.js";
 const { spacesFromDoc, sidebarOf, assistantOf, isUnread, inOrder, byMachineOrder, machineOrderOf } = S as any;
 import * as N from "../core/notify.js";
@@ -272,11 +272,11 @@ export class Model {
    * selected list, independently of the background snapshot, before the
    * existing task command/owner verification. */
   async verifyTaskRead(row: any) {
-    if (!row || row.readError || !row.readRevision || this.taskRevisions.get(row.key)?.token !== row.readRevision) return false;
+    if (!row || row.folderCollision || row.readError || !row.readRevision || this.taskRevisions.get(row.key)?.token !== row.readRevision) return false;
     return this.taskSources.verify(row.machine ?? null, async (data,scope) => {
       const before = data.lists.find((l:any) => l.slug===row.slug && l.folder===row.folder);
       const task = before?.tasks.find((t:any) => t.id===row.id);
-      if (!task || !Number.isFinite(task.created) || task.created <= 0 || this.taskRevisions.get(row.key)?.stamp !== this.taskStamp(scope,before,task)) return false;
+      if (before?.folderCollision || !task || !Number.isFinite(task.created) || task.created <= 0 || this.taskRevisions.get(row.key)?.stamp !== this.taskStamp(scope,before,task)) return false;
       const r = await exec(this.hub, ["sh","-c",READ_DETAIL,"task",DETAIL_SCRIPT,"task",row.slug,""],row.machine ?? null);
       const envelope:any = detailEnvelope(r);
       if (!envelope.ok || JSON.stringify(envelope.envelope.store) !== data.snapshot.store) return false;
@@ -351,12 +351,13 @@ export class Model {
         // needs the person
         said: w?.text ? { text: w.text, done: w.done ?? null, left: w.left ?? null, paused: !!w.paused } : null,
         machine: list.machine, folder: list.folder, slug: list.slug, id: task.id, list: list.name, created: task.created ?? null,
+        folderCollision: !!list.folderCollision, pinKey: taskPinKey(list, task, pins),
         sourceScope: this.taskSources.scope(list.machine), readError: readStatuses.get(list.machine)?.error,
         readRevision: this.taskRevision(list, task, readStatuses.get(list.machine)?.error),
         // the space whose Assistant started it (herdr-task keeps it): the window counts and lists it there
         feature: task.feature ?? null, featureOwner: task.featureOwner ?? null,
         space: task.space ? (list.machine && !task.space.includes("/") ? `${list.machine}/${task.space}` : task.space) : null,
-        worker, archived: !!task.archived, pinned: pins.has(taskKey(list, task)),
+        worker, archived: !!task.archived, pinned: pins.has(taskPinKey(list, task, pins)),
         scheduled_for: task.state === "scheduled" ? task.scheduled_for ?? null : null,
         started: task.started ?? null, ready_at: task.ready_at ?? null, done_at: task.done_at ?? null,
         summary: task.summary ?? null, details: task.details ?? null, pr: task.pr ?? null, prompt: String(task.prompt ?? "").slice(0, 500), why: p.why ?? null,
@@ -410,7 +411,7 @@ export class Model {
     void this.readGit(spaces);
     this.live.put("spaces", { spaces, sections: bar.sections });
     // each list's automations (herdr-task auto), with the folder and machine they belong to, for 3.0's Automations group
-    const automations = lists.flatMap((l: any) => (Array.isArray(l.automations) ? l.automations : []).map((a: any) => ({ ...a, folder: l.folder, machine: l.machine ?? null, list: l.name })));
+    const automations = lists.flatMap((l: any) => (Array.isArray(l.automations) ? l.automations : []).map((a: any) => ({ ...a, folder: l.folder, slug:l.slug, machine: l.machine ?? null, list: l.name })));
     this.onBuild?.({ spaces, sections: bar.sections, rows, machines: this.machines, known: this.known, automations });
   }
 }

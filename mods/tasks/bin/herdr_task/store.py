@@ -164,10 +164,11 @@ class Store:
     write: True (refused where nothing can be written), False (read only), or "try" (a read that
     saves what it learns when it can: show, list)."""
 
-    def __init__(self, loc, write=True, expected=None, lock_timeout=None):
+    def __init__(self, loc, write=True, expected=None, lock_timeout=None, list_path=None):
         self.expected = expected
         self.loc, self.write, self.best_effort = loc, bool(write), write == "try"
-        self.slug, self.path = store_path(loc["folder"])
+        self.slug, self.path = store_path(loc["folder"]) if list_path is None else (os.path.basename(list_path)[:-5], list_path)
+        self.list_path = list_path
         self.dirty = self.read_only = False
         self.lock_timeout = lock_timeout
 
@@ -206,18 +207,38 @@ class Store:
         except ValueError:
             raise Fail(f"{self.path} isn't valid JSON. Fix it first.")
         d = self.data
+        if self.list_path is not None:
+            # An all-list observation may have two legitimate files at the
+            # same folder. Their actual filenames, not store_path(folder),
+            # identify them. Never normalize/write through this read route.
+            if self.write or not is_task_list(d) or d["folder"] != self.loc["folder"] or d.get("slug") not in (None, self.slug):
+                if self.lock:
+                    self.lock.close()
+                raise Fail("The task list changed during the read.")
         if self.expected:
             scope, key, ref = self.expected
             try:
                 t = self.find(ref)
-                if (d.get("folder") != self.loc["folder"] or self.key(t) != key
-                        or t.get("space") != scope["space"] or t.get("feature") != scope["feature"]
+                if (d.get("folder") != self.loc["folder"] or d.get("slug") not in (None, self.slug)
+                        or self.key(t) != key):
+                    raise Fail("The exact task no longer matches this list.")
+                if scope is not None and (t.get("space") != scope["space"] or t.get("feature") != scope["feature"]
                         or t.get("featureOwner") != scope):
                     raise Fail("The exact Feature task no longer matches this list.")
-            except (Fail, KeyError, ValueError, TypeError):
+                if scope is None and t.get("featureOwner"):
+                    raise Fail("Use the verified Feature task route.")
+                # Folder-based execution is not an alias selector. A keyed
+                # UI action must refuse ambiguous stores even if the list
+                # snapshot or its retained card was taken before the alias.
+                matching = [p for p in store_files() if is_task_list(row := read_list(p)) and row["folder"] == self.loc["folder"]]
+                if len(matching) != 1 or matching[0] != self.path:
+                    raise Fail("Multiple task lists use this folder, or its list changed. Task actions are unavailable.")
+            except (Fail, KeyError, ValueError, TypeError, AttributeError) as e:
                 if self.lock:
                     self.lock.close()
-                raise Fail("The exact Feature task no longer matches this list.")
+                if isinstance(e, Fail):
+                    raise
+                raise Fail("The exact task no longer matches this list.") from None
         d.setdefault("version", 1)
         if self.write and d.get("folder") not in (None, self.loc["folder"]) and os.path.exists(self.path):
             self.dirty = True   # its repo moved (moved_list): kept under its new folder from now on
@@ -396,13 +417,15 @@ def open_store(args, write=True, lock_timeout=None):
         if m:
             folder = prefixes_in_use().get(m.group(1).upper())
     expected = getattr(args,"feature_owner",None)
-    if expected is not None:
-        from . import feature_tasks as FT
-        scope = FT.verify_binding(expected)
-        key = getattr(args,"task_key",None)
+    key = getattr(args,"task_key",None)
+    if expected is not None or key:
+        scope = None
+        if expected is not None:
+            from . import feature_tasks as FT
+            scope = FT.verify_binding(expected)
         loc = locate(folder) if folder else None
         if not loc or loc["folder"] != folder or not key or not ref:
-            raise Fail("Scoped Feature tasks require the exact canonical folder and task key.")
+            raise Fail("Scoped tasks require the exact canonical folder and task key.")
         return Store(loc,write,expected=(scope,key,ref),lock_timeout=lock_timeout)
     return Store(locate(folder), write, lock_timeout=lock_timeout)
 

@@ -129,9 +129,9 @@ function TaskRow({ t, ix, where, now }: { t: Task; ix: number; where?: string[];
   // filled look; "Accepting…" while its accept runs
   const accept =
     ['ready', 'deferred'].includes(t.status) && !t.archived ? (
-      <button type="button" disabled={busy || !fresh || !!t.readError} onClick={() => { if (currentTask(t)) openAccept(t.id) }}
+      <button type="button" disabled={busy || !fresh || !!t.readError || !!t.actionError} onClick={() => { if (currentTask(t)) openAccept(t.id) }}
         className="press-dim pointer-events-auto relative z-1 h-6 shrink-0 rounded-full bg-bubble px-2.5 text-[0.75rem] font-medium whitespace-nowrap text-fg after:absolute after:-inset-x-1 after:-inset-y-2.5 enabled:hover:bg-sel disabled:opacity-60 phone:px-3 phone:text-[0.8125rem]">
-        {busy ? 'Accepting…' : 'Review'}
+        {busy ? 'Accepting…' : t.actionError ? 'List ambiguous' : 'Review'}
       </button>
     ) : null
   return (
@@ -150,7 +150,7 @@ function TaskRow({ t, ix, where, now }: { t: Task; ix: number; where?: string[];
       left={t.archived ? undefined : t.status === 'work' ? t.left : t.status === 'scheduled' && t.startsAt ? (TK.untilShort as (ms: number) => string)(t.startsAt) : undefined}
       leftQuiet={t.status === 'scheduled'}
       dim={t.status === 'done'}
-      where={[...(where??[]),...(t.readError?['Last verified']:[])].join(' · ') || undefined}
+      where={[...(where??[]),...(t.readError?['Last verified']:[]),...(t.actionError?['Multiple task lists']:[])].join(' · ') || undefined}
       action={accept}
       // with ⌘ (Ctrl off a Mac), beside the focused pane in split view
       onOpen={(e) => !menu.held() && (splitClick(e) ? openSplit({ kind: 'task', id: t.id }) : openTask(t.id))}
@@ -237,13 +237,13 @@ const OTHER = MN.SCHEDULE_OTHER as { placeholder: string; label: string; button:
 function TaskActions({ task: t, close }: { task: Task; close: () => void }) {
   const openedRevision=useRef(t.readRevision)
   const fresh=useStore(s=>s.snapshotFresh)
-  const stale=!fresh||!!t.readError||openedRevision.current!==t.readRevision
+  const stale=!fresh||!!t.readError||!!t.actionError||openedRevision.current!==t.readRevision
   const [typing, setTyping] = useState(false)
   const [text, setText] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const go = async (when: Parameters<typeof scheduleTask>[1]) => {
-    if (stale || !currentTask(t)) { setError('Task data changed or is stale. Refresh before trying again.'); return }
+    if (stale || !currentTask(t)) { setError(t.actionError ?? 'Task data changed or is stale. Refresh before trying again.'); return }
     setBusy(true)
     setError(null)
     const r = await scheduleTask(t, when).catch((e: Error) => ({ ok: false, error: e.message }))

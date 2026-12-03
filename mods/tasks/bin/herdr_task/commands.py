@@ -55,14 +55,26 @@ def cmd_list(args):
     if scope and not getattr(args,"read_only",False):
         raise Fail("Scoped Feature listing is read-only.")
     if args.all:
-        folders = [d["folder"] for d in map(read_list, store_files()) if is_task_list(d)]
+        rows = [(d["folder"], path) for path in store_files() if is_task_list(d := read_list(path))]
+        counts = {}
+        for folder, _ in rows:
+            counts[folder] = counts.get(folder, 0) + 1
     else:
-        folders = [locate(args.folder)["folder"]]
+        rows = [(locate(args.folder)["folder"], None)]
+        counts = {}
     groups = []
-    for folder in folders:
+    for folder, path in rows:
         if not os.path.isdir(folder):
             continue
-        with Store(locate(folder), write=False if getattr(args, "read_only", False) else "try") as s:
+        # A moved-folder alias is a real list, not a second request for
+        # store_path(folder). Keep all such lists read-only, including when
+        # the inbox uses the ordinary all-list command.
+        collision = counts.get(folder, 0) > 1
+        loc = locate(folder)
+        read_only = getattr(args, "read_only", False)
+        exact = path is not None and (collision or read_only and loc["folder"] == folder)
+        with Store(loc, write=False if exact or read_only else "try",
+                   list_path=path if exact else None) as s:
             out = []
             archived = sum(1 for t in s.data["tasks"] if t.get("archived"))
             for t in s.data["tasks"]:
@@ -73,7 +85,7 @@ def cmd_list(args):
                 mine = live_agents(s.key(t)) if t["state"] in ("running", "ready") else []
                 if t.get("feature"):
                     mine = [k for k in map(detail,mine) if FT.task_worker(k,t,s.key(t))]
-                if mine and not getattr(args, "read_only", False):
+                if mine and not exact and not read_only:
                     refresh_sessions(s, t, mine)
                 v = view(s, t, [detail(k) for k in mine] if mine else [])
                 if t["state"] == "queued":
@@ -82,6 +94,7 @@ def cmd_list(args):
             if args.archived:
                 out.sort(key=lambda v: -(v.get("archived") or 0))
             groups.append({"folder": s.loc["folder"], "name": s.loc["name"], "kind": s.loc["kind"], "tasks": out,
+                           **({"folderCollision": True} if collision else {}),
                            **({} if args.archived else {"archived": archived})})
     if args.json:
         print(json.dumps(groups if args.all else groups[0]))

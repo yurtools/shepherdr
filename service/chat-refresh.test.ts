@@ -23,7 +23,7 @@ const log = (args: string[]) => {
 function host(path: string, watchFolder: () => Promise<unknown>, io?: {hc:Function;exec:Function;remoteConnection?:Function}) {
   const C = new Function('BoundedWait','DISPOSED','Conversation','records','verifiedRecords','RefreshLane','BgJobs','remoteConnection','ownWords','watchFolder','starting','openCard','hc','exec','FIND','foregroundKind','terminalStamp','runningFeatureAssistant','liveTaskTerminal',`
     const PAGE=200,KEEP=2000,KINDS={claude:'claude','claude-code':'claude',codex:'codex'},norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),same=(a,b)=>norm(a)===norm(b);
-    return class {${[...(io?['locate','acceptLog','refreshChat']:[]),'follow','readScope','readLatest','reset','set','pull','rebuild','commitConversation','historyRecords','settlePending'].filter(n=>source.includes(' '+n+'(')).map(method).join('\n')}}
+    return class {${[...(io?['locate','locateRecordedTask','acceptLog','refreshChat']:[]),'follow','readScope','readLatest','reset','set','pull','rebuild','commitConversation','historyRecords','settlePending'].filter(n=>source.includes(' '+n+'(')).map(method).join('\n')}}
   `)(BoundedWait,DISPOSED,Conversation,records,verifiedRecords,RefreshLane,BgJobs,io?.remoteConnection,ownWords,watchFolder,()=>false,()=>false,io?.hc,io?.exec,FIND,foregroundKind,terminalStamp,()=>true,()=>true);
   const v: any = new C();
   Object.assign(v,{path,kind:'codex',addr:'fixture',readEpoch:0,start:null,end:0,records:[],pending:[],replied:[],myReacts:new Map(),phase:'finding',
@@ -304,4 +304,35 @@ test('remote reads fence a late linked-machine replacement and refuse to sample 
   expect(reads).toBe(before);expect(v.conv).toBeNull();expect(v.remoteUnavailable).toBe(true);expect(v.chatRead.phase).toBe('error');
   expect(checks).toBe(5);
  }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+
+// A Ready worker can disappear between a failed live FIND and the next
+// existing follower pass. The recorded path came from that exact task view;
+// the live discovery error must not poison its verified, one-shot history.
+test('ended task reads its recorded log even after live session lookup failed', async () => {
+  const dir=mkdtempSync(join(tmpdir(),'chat-ended-worker-')),path=join(dir,'fixture.jsonl');
+  try {
+    writeFileSync(path,line('Saved worker reply'));
+    let gone=false,lookups=0,finds=0,reads=0;
+    const {v,cx}=host(path,()=>{throw Error('recorded history must not open a watch');},{
+      hc:async(args:string[])=>{
+        expect(args).toEqual(['get','fixture','--json']);lookups++;
+        return gone?{code:1,stdout:'',stderr:JSON.stringify({error:{kind:'not_found',message:'no terminal'}})}:
+          {code:0,stdout:JSON.stringify({address:'fixture',state:'live',foreground:{pid:123,name:'codex'},status:{app:'codex'},labels:{}})};
+      },
+      exec:async(cmd:string,args:string[])=>{
+        expect([cmd,...args]).toEqual(['sh','-c',FIND,'chat','codex','123']);finds++;return {code:1,stdout:''};
+      }
+    });
+    Object.assign(v,{path:null,thread:true,taskView:{},taskKey:{},endedLog:{path,kind:'codex'},
+      dfltFor:'codex|123',gatedFeature:()=>false,loadFirst(){},log:async(args:string[])=>{reads++;return log(args)}});
+    await v.readLatest(cx,true);
+    expect(v.chatRead.phase).toBe('error');expect(v.logUnverified).toBe(true);
+    gone=true;
+    await v.follow(cx);
+    expect(v.historical).toBe(true);expect(v.logWait.disposed).toBe(true);
+    expect(v.chatRead.phase).toBe('ready');expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Saved worker reply']);
+    expect({lookups,finds,reads}).toEqual({lookups:2,finds:1,reads:1});
+  }finally{rmSync(dir,{recursive:true,force:true});}
 });

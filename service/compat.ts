@@ -61,7 +61,7 @@ function headerPilot(a: any) {
 
 
 export const placeKey = (spaceId: string) => `p:${spaceId.replace("/", ":")}`;
-export const taskId = (r: Row) => `${r.machine ? `${r.machine}:` : ""}${r.duplicate ? `${encodeURIComponent(r.folder)}:` : ""}${r.ref}`;
+export const taskId = (r: Row) => `${r.machine ? `${r.machine}:` : ""}${r.folderCollision ? `${encodeURIComponent(r.folder)}:${encodeURIComponent(r.slug)}:` : r.duplicate ? `${encodeURIComponent(r.folder)}:` : ""}${r.ref}`;
 
 /** Only fields read by newsTimeline and the copied worker cards. Progress,
  *  terminal status, usage and estimates are not historical task news. */
@@ -132,7 +132,7 @@ export function automationsBySpace(list: any[], spaces: Space[], spaceName: (s: 
     (out[s?.id ?? `${a.machine ?? ""}:${a.folder}`] ??= []).push({ name: a.title ?? a.id, when: a.last_error ? "Didn't start" : a.paused ? "Paused" : a.when ?? "", what: a.title ?? "", on: !a.paused, next,
       ...(a.last_error ? { error: String(a.last_error.message ?? ""), failed: a.last_error.kind === "fire" ? "fire" : "start" } : {}),
       ...(!a.last_error && !a.paused && a.next_run ? { nextAt: a.next_run } : {}),
-      ...(ref ? { task: a.machine ? `${a.machine}:${ref}` : ref } : {}),
+      ...(a.taskRoute !== undefined ? (a.taskRoute ? {task:a.taskRoute} : {}) : ref ? { task: a.machine ? `${a.machine}:${ref}` : ref } : {}),
       listName: s ? spaceName(s) : a.list ?? a.folder, machine: a.machine ?? null,
       // --from (SHEP-14): the folder whose task events set it off, by its space's name there (else its last part),
       // and its machine (none: the automation's own)
@@ -216,7 +216,7 @@ export class Compat {
   /** task id -> where herdr-task finds it */
   private worktreeScopes = new Map<string, string>();
   worktreeScope(id: string) { return this.worktreeScopes.get(id); }
-  private tasks = new Map<string, { ref: string; folder: string; machine: string | null; key: string; pin: string; where: Where; featureOwner?: any }>();
+  private tasks = new Map<string, { ref: string; folder: string; machine: string | null; key: string; pin: string; actionError?: string; where: Where; featureOwner?: any }>();
 
   verifyTaskRead: ((row:any)=>Promise<boolean>) | null = null;
   taskOf(id: string) { return this.tasks.get(id) ?? null; }
@@ -460,10 +460,19 @@ export class Compat {
     // every agent's own helper agents (SHEP-54): their chats open by t:<address>, as a tab's
     for (const k of (this as any).terminalsAll?.() ?? []) if (isHelper(k)) chats.set(`t:${k.address}`, k.address);
     // Qualify colliding refs by folder, and refuse the ambiguous legacy identity.
-    const refs = new Map<string, number>();
-    for (const r of rows) { const key = `${r.machine ?? ""}:${r.ref}`; refs.set(key, (refs.get(key) ?? 0) + 1); }
-    for (const r of rows) r.duplicate = (refs.get(`${r.machine ?? ""}:${r.ref}`) ?? 0) > 1;
-    this.tasks = new Map(rows.map((r) => [taskId(r), { ref: r.ref, folder: r.folder, machine: r.machine ?? null, key: `${r.slug}#${r.id}`, pin: r.key, featureOwner:r.featureOwner??undefined,
+    const refs = new Map<string, number>(), folders = new Map<string, Set<string>>();
+    for (const r of rows) {
+      const key = `${r.machine ?? ""}:${r.ref}`, folder = JSON.stringify([r.machine ?? null, r.folder]);
+      refs.set(key, (refs.get(key) ?? 0) + 1);
+      if (!folders.has(folder)) folders.set(folder, new Set());
+      folders.get(folder)!.add(r.slug);
+    }
+    for (const r of rows) {
+      r.duplicate = (refs.get(`${r.machine ?? ""}:${r.ref}`) ?? 0) > 1;
+      r.folderCollision = !!r.folderCollision || folders.get(JSON.stringify([r.machine ?? null, r.folder]))!.size > 1;
+    }
+    this.tasks = new Map(rows.map((r) => [taskId(r), { ref: r.ref, folder: r.folder, machine: r.machine ?? null, key: `${r.slug}#${r.id}`, pin: r.pinKey ?? r.key,
+      actionError: r.folderCollision ? "Multiple task lists use this folder. Task actions are unavailable." : undefined, featureOwner:r.featureOwner??undefined,
       where: { folder: r.worktree, machine: r.machine ?? null, base: r.base, start: r.start, branch: r.branch, pr: r.pr } }]));
     // one older than 10 minutes was left by a quit (as the window reads it)
     const acc = this.shared?.value("tasks.accepting") ?? {};
@@ -478,7 +487,7 @@ export class Compat {
       const artifactLogError = !r.machine && this.taskLogs?.error && (r.logs ?? []).map((p:string)=>this.taskLogs!.error!(p)).find(Boolean);
       const t: Task = {
         ...(artifactLogError ? {artifactReadError:artifactLogError} : {}),
-        id, worktreeScope: scope, ...(r.readError ? {readError:r.readError} : {}), ...(r.readRevision ? {readRevision:r.readRevision} : {}), ref: r.ref, taskKey:`${r.slug}#${r.id}`, feature: r.feature ?? undefined, featureOwner: r.featureOwner ?? undefined, reviewMachine: r.machine ?? null, reviewSpace: placeOf(r) || r.space || undefined, name: r.title, status: SECTION[r.section] ?? "todo", place: placeOf(r), listName: placeName(r), age: r.started ? ago(r.started, false) : "",
+        id, worktreeScope: scope, ...(r.folderCollision ? {actionError:"Multiple task lists use this folder. Task actions are unavailable."} : {}), ...(r.readError ? {readError:r.readError} : {}), ...(r.readRevision ? {readRevision:r.readRevision} : {}), ref: r.ref, taskKey:`${r.slug}#${r.id}`, feature: r.feature ?? undefined, featureOwner: r.featureOwner ?? undefined, reviewMachine: r.machine ?? null, reviewSpace: placeOf(r) || r.space || undefined, name: r.title, status: SECTION[r.section] ?? "todo", place: placeOf(r), listName: placeName(r), age: r.started ? ago(r.started, false) : "",
         state: r.section, on: r.machine ?? host, created: "", ...(r.folder ? { taskFolder: r.folder } : {}),
         // its latest news (ms), as Jump orders tasks newest first
         at: Math.max(0, ...[r.done_at, r.ready_at, r.started].filter((x: unknown): x is number => typeof x === "number")),
@@ -497,7 +506,7 @@ export class Compat {
         ...(r.pr ? { pr: { number: r.pr.number, url: r.pr.url } } : {}),
         ...(r.branch ? { branch: r.branch } : {}), ...(r.base ? { base: r.base } : {}),
         // its Artifacts tab (SHEP-60): its proof first, then newest first; its chat logs as the fallback (this machine's)
-        ...((arts) => (arts.length ? { artifacts: arts } : {}))(taskArtifacts(this.rawArts, { ref: r.ref, folder: r.folder, machine: r.machine ?? null, agents: r.agents, proof: r.proof },
+        ...((arts) => (arts.length ? { artifacts: arts } : {}))(taskArtifacts(this.rawArts, { ref: r.ref, folder: r.folder, key: `${r.slug}#${r.id}`, folderCollision:r.folderCollision, machine: r.machine ?? null, agents: r.agents, proof: r.proof },
           artifactLogIds)),
         ...(r.proof ? { proof: r.proof } : {}),
         // the task's browser (agent-browser), relayed for this machine's tasks
@@ -583,7 +592,11 @@ export class Compat {
 
     this.chats = chats;
     this.last = {
-      terminalTransport: "core", taskReads: input.taskReads, spaceReads:input.spaceReads, artifactReads: input.artifactReads, name: "Shepherdr", host, user: input.user, places, machines, tasks, automations: automationsBySpace(input.automations ?? [], spaces, (s) => places.find((p) => p.id === s.id)?.name ?? s.name), asks: {}, needs, settings: [...(input.settings ?? []), ...notify],
+      terminalTransport: "core", taskReads: input.taskReads, spaceReads:input.spaceReads, artifactReads: input.artifactReads, name: "Shepherdr", host, user: input.user, places, machines, tasks, automations: automationsBySpace((input.automations ?? []).map(a => {
+        if (!a.slug) return a;
+        const hits = rows.filter(r => (r.machine ?? null) === (a.machine ?? null) && r.folder === a.folder && r.slug === a.slug && r.ref === a.last_task);
+        return {...a, taskRoute: hits.length === 1 ? taskId(hits[0]) : null};
+      }), spaces, (s) => places.find((p) => p.id === s.id)?.name ?? s.name), asks: {}, needs, settings: [...(input.settings ?? []), ...notify],
       artifacts: (input.artifacts ?? []).map((a) => artifactOf(a, spaces, (addr) => { const k = kindOfTerm((this as any).terminalsOf?.(addr)); return k ? CLI_NAMES[k] ?? k : null; }, rows)),
       sections, last, read, off: input.offPlugins ?? [],
       // the Window page's look switches (shared keys the window reads too): the web follows the same ones

@@ -46,6 +46,7 @@ export const openAccept = (task: string) => {
   const { snap } = getState()
   if (!snap) return
   const row = taskOf(snap,task)
+  if (row?.actionError) return setUI({taskError:row.actionError})
   if (!row || !currentTask(row)) return setUI({taskError:"Task data is stale. Refresh before reviewing."})
   const route = taskRoute(snap, task)
   if (!route.place) return setUI({ taskError: route.error })
@@ -302,7 +303,7 @@ const reviewTask = (t: Task) => ({ ...t, ref: t.ref ?? t.id.slice(t.id.lastIndex
 export function ReviewReady({ place, scope = place.reviewScope }: { place: Place; scope?: Scope }) {
   const tasks = useStore(s => s.snap?.tasks ?? [])
   if (!scope) return null
-  const own = tasks.filter(t => !t.archived && inReviewScope(scope, reviewTask(t)))
+  const own = tasks.filter(t => !t.archived && !t.actionError && inReviewScope(scope, reviewTask(t)))
   const active = own.filter(t => t.status === 'ready').length, later = own.filter(t => t.status === 'deferred').length
   if (!active && !later) return null
   return <HeadButton onClick={() => openReview(scope)} aria-label={scope.kind === 'feature' ? `Review ready (${active}), this feature only, Deferred ${later}` : `Review ready (${active}), covers this whole space, Deferred ${later}`}>Review ready ({active}){later ? ` · Deferred ${later}` : ''}</HeadButton>
@@ -317,7 +318,7 @@ function BatchReview() {
     if (!scope || locked.current) return
     const gen = ++generation.current
     setLoading(true); setResults([]); select(new Set()); setItems([])
-    const candidates = (getState().snap?.tasks ?? []).filter(t => !t.archived && ['ready', 'deferred'].includes(t.status) && inReviewScope(scope, reviewTask(t)))
+    const candidates = (getState().snap?.tasks ?? []).filter(t => !t.archived && !t.actionError && ['ready', 'deferred'].includes(t.status) && inReviewScope(scope, reviewTask(t)))
     const read = await Promise.all(candidates.map(async t => {
       try { const shown = await act({ type: 'evidence', task: t.id, featureOwner:t.featureOwner,taskKey:t.taskKey,readRevision:t.readRevision } as never) as Shown; return { ...reviewTask(t), ...shown, webId: t.id, readRevision:t.readRevision, deferred: shown.status === 'deferred' } }
       catch (e) { return { ...reviewTask(t), webId: t.id, deferred: t.status === 'deferred', error: String((e as Error)?.message ?? e) } }

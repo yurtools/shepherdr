@@ -328,7 +328,7 @@ test.skipIf(baseline)("retained Review, row-menu lease, stale pin timer and actu
   props = { ...overlays.at(-1).props, overlay: "current" };
   const fresh = new TasksMenu(); fresh.init(props, c.cx); fresh.choose(0); fresh.choose(0);
   await c.run(c.t + 100); expect(commands).toHaveLength(1);
-  expect(commands[0].args).toEqual(["edit", "FIX-2", "--in", "1h", "--json", "--folder", "/synthetic"]);
+  expect(commands[0].args).toEqual(["edit", "FIX-2", "--in", "1h", "--task-key", "fixture#2", "--folder", "/synthetic", "--json"]);
   // A current verified Review only opens the evidence dialog, never Accept.
   render(p); click("accept-:/synthetic:FIX-1"); await c.run(c.t + 100);
   expect(overlays.filter(o => o.mod === "accept-card")).toHaveLength(1);
@@ -405,4 +405,40 @@ for (const lag of [false, true]) test(`folded Tasks and cut-off Done: no discard
   expect(commands).toEqual([]); expect(overlays).toEqual([]); expect(c.intervals.map(x => x.ms)).toEqual([10000, 10000, 60000]);
   console.log(JSON.stringify({ case: "folded task builders", mode: lag ? "delayed" : "idle", initial, first, builtFoldedRow, readyLatencyMs, unfolded, expanded, ...stats() }));
   expect(builtFoldedRow).toBe(false); expect(first).toBe(5); expect(readyLatencyMs).toBe(wait + c.delay); expect(unfolded).toBe(65);
+});
+
+test("same-folder moved-list aliases stay visible, open by slug, and refuse stale or ambiguous decisions", async () => {
+  const p = panel();
+  put([task(1, "ready", { title: "Current list task" })]);
+  await once(p); render(p);
+  const oldReview = handler(byId("accept-:/synthetic:FIX-1"), "on_click")!;
+  shared.set("tasks.pinned", [":/synthetic#1"]);
+  files.set("", [
+    ["fixture.json", list([task(1, "ready", { title: "Current list task", agents: [{ address:"first-worker", log:"/fixture/first.jsonl", agent:"codex" }] })])],
+    ["moved.json", {...list([task(1, "ready", { title:"Moved list task", agents:[{ address:"second-worker", log:"/fixture/second.jsonl", agent:"codex" }] })], "moved"), prefix:"OLD"}],
+    ["unrelated.json", {...list([task(1, "ready", { title:"Unrelated task" })], "unrelated", "/elsewhere"),prefix:"ELSE"}],
+  ]);
+  // Store changed before the next list notification. A retained Review
+  // independently reads the full envelope and must not open a dialog.
+  oldReview({}, c.cx); await c.run(c.t + 100);
+  expect(overlays.filter(o=>o.mod==="accept-card")).toEqual([]);
+  await once(p); render(p);
+  expect(p.sources.get("").lane.phase).toBe("ready");
+  expect(p.lists.map((l:any)=>[l.slug,l.tasks[0].id,!!l.folderCollision]))
+    .toEqual([["fixture",1,true],["moved",1,true],["unrelated",1,false]]);
+  expect(byId("task-:/synthetic#1@fixture")).toBeDefined();
+  expect(byId("task-:/synthetic#1@moved")).toBeDefined();
+  expect(byId("task-:/elsewhere#1")).toBeDefined();
+  expect(handler(byId("accept-:/synthetic:FIX-1@fixture"),"on_click")).toBeUndefined();
+  expect(handler(byId("accept-:/synthetic:OLD-1@moved"),"on_click")).toBeUndefined();
+  expect(handler(byId("accept-:/elsewhere:ELSE-1"),"on_click")).toBeDefined();
+  expect(shared.get("tasks.pinned")).toEqual([":/synthetic#1"]); // don't attach or prune an ambiguous old pin
+  click("task-:/synthetic#1@fixture"); await c.run(c.t + 100);
+  expect(shared.get("tasks.thread")).toMatchObject({key:{slug:"fixture",id:1},task:"FIX-1",log:{path:"/fixture/first.jsonl"},folderCollision:true});
+  click("task-:/synthetic#1@moved"); await c.run(c.t + 100);
+  expect(shared.get("tasks.thread")).toMatchObject({key:{slug:"moved",id:1},task:"OLD-1",log:{path:"/fixture/second.jsonl"},folderCollision:true});
+  expect(commands.filter(x=>x.bin)).toEqual([]);
+  // Genuine malformed row in one list still fails the complete snapshot.
+  files.get("")![1][1].tasks.push(task(1)); await once(p);
+  expect(p.sources.get("").lane.phase).toBe("stale"); expect(p.lists).toHaveLength(3);
 });

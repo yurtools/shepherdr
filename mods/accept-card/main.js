@@ -30,8 +30,9 @@ const CLI = () => `${appHome()}/mods/tasks/bin/herdr-task`;
 const MONO = "JetBrains Mono";
 
 async function task(p, args) {
+  if (args[0] !== "list" && !p.key) throw new Error("The exact task list is unavailable. Open the task from its list.");
   // still running there after a slow or dropped link: its real result, followed (core/pending.js)
-  const r = p.featureOwner ? await scopedTaskCommand(p,args) : await exec(CLI(), [...(p.machine ? ["--on", p.machine] : []), ...args, "--folder", p.folder, "--json"])
+  const r = p.featureOwner || p.key ? await scopedTaskCommand(p,args) : await exec(CLI(), [...(p.machine ? ["--on", p.machine] : []), ...args, "--folder", p.folder, "--json"])
     .then((r) => settle((a) => exec(CLI(), a), r))
     .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
   let out = null;
@@ -148,6 +149,7 @@ export default class AcceptCard extends View {
     cx.spawn(async (cx) => {
       try {
         const x = await task(p, ["show", p.ref, "--evidence"]);
+        if (p.key && x.key !== p.key) throw new Error("The task list changed. Refresh Review.");
         if (p.featureOwner && (!sameFeatureBinding(p.featureOwner,x.featureOwner) || x.folder!==p.folder || x.feature!==p.feature)) throw new Error("The task's recorded owner changed. Refresh Review.");
         this.t=x;
       }
@@ -214,12 +216,14 @@ export default class AcceptCard extends View {
       let candidates;
       try {
         const groups = await task({ machine: this.scope.machine, folder: this.scope.folder, featureOwner:this.scope.featureOwner }, ["list", "--all", "--read-only"]);
-        candidates = groups.flatMap(g => (g.tasks ?? []).map(x => ({ ...x, folder: g.folder, machine: this.scope.machine })))
+        candidates = groups.flatMap(g => (g.tasks ?? []).map(x => ({ ...x, folder: g.folder, machine: this.scope.machine, folderCollision: g.folderCollision })))
           .filter(x => !x.archived && ["ready", "deferred"].includes(x.status) && inReviewScope(this.scope, x));
       } catch (e) { this.error = String(e?.message ?? e); this.loading = false; cx.notify(); return; }
       this.items = await Promise.all(candidates.map(async p => {
         try {
+          if (p.folderCollision) throw new Error("Multiple task lists use this folder. Task actions are unavailable.");
           const x = await task(p, ["show", p.ref, "--evidence"]);
+          if (p.key && x.key !== p.key) throw new Error("The task list changed. Refresh Review.");
           const fresh = {...p,...x,machine:p.machine};
           if (!inReviewScope(this.scope,fresh) || !sameFeatureBinding(p.featureOwner,fresh.featureOwner) || p.folder!==fresh.folder) throw new Error("The task's recorded owner changed. Refresh Review.");
           return { ...fresh, deferred: x.status === "deferred" };

@@ -499,7 +499,7 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
   // its accept runs), sized as the header's other buttons; then its tabs (TaskTabs). No Pin here (SHEP-62): the task row's
   // menu pins it
   const sheet = useUI(u => u.sheet)
-  const review = ['ready', 'deferred'].includes(task.status) && !task.archived ? <HeadButton disabled={accepting || stale} onClick={() => openAccept(task.id)}>{accepting ? 'Accepting…' : 'Review'}</HeadButton> : null
+  const review = ['ready', 'deferred'].includes(task.status) && !task.archived ? <HeadButton disabled={accepting || stale || !!task.actionError} onClick={() => openAccept(task.id)}>{task.actionError ? 'List ambiguous' : accepting ? 'Accepting…' : 'Review'}</HeadButton> : null
   const search = g && !gone && (!sheet || pane !== undefined) ? registry.agentHeader.map(({View},i)=><View key={i} chatKey={g.chat}/>) : null
   const tools = review || search?.length ? <>{review}{search}</> : null
   // its title alone on the first line, so it keeps the room; under it, quieter, its id in the list's monospace, then what

@@ -58,3 +58,12 @@ test("its title without the task's id in front", () => {
   expect(titleInTask("SHOP-4: Checkout · Proof", "SHOP-4", true)).toBe("Checkout");
   expect(titleInTask("SHOP-4: Checkout · Proof", "SHOP-4")).toBe("Checkout · Proof");
 });
+
+test("same-folder aliases use explicit list keys, not identical display refs",()=>{
+  const sample={...task, key:"first#1",folderCollision:true};
+  const rows=[{id:"own-0001",task:task.ref,folder:task.folder,taskKey:"first#1"},
+    {id:"other-0002",task:task.ref,folder:task.folder,taskKey:"second#1"},
+    {id:"legacy-0003",task:task.ref,folder:task.folder}];
+  expect(taskArtifacts(rows,sample)).toEqual(["own-0001"]);
+  expect(taskArtifacts(rows,sample,["legacy-0003"])).toEqual(["own-0001","legacy-0003"]);
+});

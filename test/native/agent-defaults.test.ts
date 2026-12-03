@@ -506,7 +506,11 @@ test('SHEP-42: unreachable or malformed lookups do not mark the Feature stopped'
  const {owner,chat,locate,noReplacement}=featureLocator();
  chat.phase='ready';chat.path=savedLog;
  for(const result of [{code:1,stdout:'',stderr:'connection timed out'},{code:0,stdout:'',stderr:''},
-  {code:1,stdout:JSON.stringify(owner),stderr:'connection interrupted'}]){
+  {code:1,stdout:JSON.stringify(owner),stderr:'connection interrupted'},
+  {code:1,stdout:'',stderr:'Host not found'},
+  {code:1,stdout:JSON.stringify({error:{kind:'not_found',message:'No machine available'}}),stderr:''},
+  {code:0,stdout:JSON.stringify({...owner,state:'unknown'}),stderr:''},
+  {code:0,stdout:JSON.stringify({...owner,foreground:null}),stderr:''}]){
   getResults.set(owner.address,result);await locate();
   expect(chat.phase).toBe('ready');expect(chat.path).toBe(savedLog);
  }

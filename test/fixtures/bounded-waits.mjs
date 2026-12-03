@@ -2,6 +2,7 @@
 import assert from 'node:assert/strict';
 import {readFileSync} from 'node:fs';
 import {test} from 'node:test';
+import {RefreshLane} from '../../core/pane-refresh.js';
 
 const root = new URL('../../', import.meta.url);
 const source = file => readFileSync(new URL(file, root), 'utf8');
@@ -208,21 +209,24 @@ if(helper) {
 
   test('actual Chat permission watcher: quiet ticks, local event, remote replacement, close',async()=>{
     const c=clock(),watches=[];let reads=0,remote=0;
-    const proto=makeMethod(method('mods/chat/main.js','async watchAsks','\n  // Another machine'),{...helper,exec:async()=>({}),watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
+    const proto=makeMethod(method('mods/chat/main.js','async watchAsks','\n  async readRemoteAsks'),{...helper,exec:async()=>({}),watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
     const self={addr:'agent',askDir:'/asks',readAsks:async()=>{reads++;},readRemoteAsks:async()=>{remote++;}};
     const job=proto.watchAsks.call(self,c.cx);await flush();for(let i=0;i<3000;i++)await c.tick();
     assert.equal(reads,3001);assert.equal(watches[0].subscriptions,1);assert.equal([...c.timers][0].ms,5000);
     watches[0].resolve([]);await flush();assert.equal(reads,3002);
-    self.machine='remote';await c.tick();assert.equal(watches[1].cancellations,1);assert.equal(remote,1);assert.equal([...c.timers][0].ms,3000);
-    self.machine=null;await c.tick();self.askWait.dispose();await job;assert.equal(watches[2].cancellations,1);
+    watches[1].reject(Error('request watch failed'));await flush();
+    assert.equal([...c.timers][0].ms,5000);const before=reads;
+    await c.tick();assert.equal(reads,before+1);assert.equal(watches[2].subscriptions,1);
+    self.machine='remote';await c.tick();assert.equal(watches[2].cancellations,1);assert.equal(remote,1);assert.equal([...c.timers][0].ms,3000);
+    self.machine=null;await c.tick();self.askWait.dispose();await job;assert.equal(watches[3].cancellations,1);
   });
 
   test('actual Chat transcript follower: quiet ticks, event, folder replacement and close',async()=>{
     const c=clock(),watches=[];let pulls=0;
-    const readLatest=method('mods/chat/main.js','readLatest','\n  refreshChat');
-    const proto=makeMethod(readLatest+method('mods/chat/main.js','async follow','\n  // ---- sending'),{...helper,starting:()=>false,openCard:()=>false,watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
-    const self={path:'/a/log',pending:[],phase:'running',status:()=> 'idle',ownTerminal:()=>null,locate:async()=>{},pull:async()=>{pulls++;},lookJobs:async()=>{},flag:async()=>{},alerts(){},drainQueue(){}};
-    self.readLatest=proto.readLatest;
+    const readLatest=method('mods/chat/main.js','readScope','\n  refreshChat');
+    const proto=makeMethod(readLatest+method('mods/chat/main.js','async follow','\n  // ---- sending'),{...helper,RefreshLane,starting:()=>false,openCard:()=>false,watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
+    const self={path:'/a/log',pending:[],phase:'running',status:()=> 'idle',ownTerminal:()=>null,locate:async()=>{},pull:async()=>{pulls++;return true;},conv:{},retryPreparation(){},lookJobs:async()=>{},flag:async()=>{},alerts(){},drainQueue(){}};
+    self.readScope=proto.readScope;self.readLatest=proto.readLatest;
     const job=proto.follow.call(self,c.cx);await flush();for(let i=0;i<3000;i++)await c.tick();
     assert.equal(pulls,3001);assert.equal(watches[0].subscriptions,1);assert.equal([...c.timers][0].ms,4000);
     watches[0].resolve(false);await flush();assert.equal(pulls,3002);

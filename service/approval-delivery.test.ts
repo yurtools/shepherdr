@@ -1,22 +1,35 @@
 import {expect,test} from 'bun:test';
-import {mkdtempSync,readFileSync,writeFileSync,existsSync,rmSync} from 'node:fs';
+import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,existsSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {permissionStatus,requestHash,words} from '../core/asks.js';
+import {RefreshLane} from '../core/pane-refresh.js';
 import {Compat} from './compat.ts';
 import {Asks} from './asks.ts';
 
 test('real helper hand-back race and Advice persistence reach native and web conversions unchanged',async()=>{
  const folder=mkdtempSync(join(tmpdir(),'approval-delivery-'));
- const run=Bun.spawnSync(['python3','test/fixtures/approval-delivery.py',folder]);
+ const home=join(folder,'home');mkdirSync(home);
+ // Give ONLY the mocked helper subprocess a disposable home and paths.
+ // Never point the fixture's Python policy adapters at the real settings.
+ const run=Bun.spawnSync(['python3','test/fixtures/approval-delivery.py',folder],{
+  env:{...process.env,HOME:home,SHEPHERDR_HOME:join(home,'shepherdr'),SHEPHERDR_DATA:join(home,'data'),
+   HERDR_TASK_SETTINGS:join(home,'settings.json'),HERDR_APP_HOME:join(home,'app')}});
+
  expect(run.exitCode).toBe(0);
  const f=JSON.parse(run.stdout.toString()),before=process.env.HERDR_APP_HOME;
  process.env.HERDR_APP_HOME=f.app;
  try{
   const source=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8');
-  const at=source.indexOf('  async readAsks('),method=source.slice(at,source.indexOf('\n  }',at)+4);
-  const C=new Function('exec','readTextFile','words','permissionStatus','requestHash',`return class {${method}}`)(async()=>({stdout:f.id+'.json\n'}),async(p:string)=>{try{return readFileSync(p,'utf8')}catch{return null}},words,permissionStatus,requestHash);
-  const native:any=new C();Object.assign(native,{addr:'fixture-worker',askDir:join(f.app,'data/chat-asks'),asks:[],cards:{keep(){}},askAlert(){},askEnded(){}});
+  const method=(name:string)=>{const a=source.search(new RegExp('^  (?:async )?'+name+'\\(', 'm'));return source.slice(a,source.indexOf('\n  }',a)+4);};
+  const read=(path:string)=>{try{return readFileSync(path,'utf8')}catch{return null}};
+  // The helper fixture used an inert, synthetic hook PID. Stub only the
+  // transport/liveness check; feed its real persisted receipts to Chat's
+  // strict request adapter and lane.
+  const exec=async()=>({code:0,stdout:JSON.stringify({complete:true,rows:[[f.id,read(f.path),read(f.path.replace('.json','.status')),read(f.path.replace('.json','.advice'))]],ends:(native.asks.length?[[f.id,null]]:[])})});
+  const C=new Function('exec','words','permissionStatus','requestHash','RefreshLane','ASK_SNAPSHOT','UNREAD_APPROVAL',
+    `return class {${['readAsks','readRequests','requestSample','askScope'].map(method).join('\n')}}`)(exec,words,permissionStatus,requestHash,RefreshLane,'inert','Approval request details unavailable');
+  const native:any=new C();Object.assign(native,{addr:'fixture-worker',askDir:join(f.app,'data/chat-asks'),asks:[],askEnds:[],loadAskEnds(){},cards:{keep(){}},askAlert(){},askEnded(){}});
   // The owning Feature Assistant sees a worker card through the shared inbox,
   // rather than through its own terminal's local request reader.
   const inboxSource=readFileSync(new URL('../lib/inbox.js',import.meta.url),'utf8');
@@ -50,7 +63,8 @@ test('real helper hand-back race and Advice persistence reach native and web con
   native.asks=[];expect((await check()).approval).toEqual(ready.approval);
   // Reused ID with different content cannot inherit either explanation.
   writeFileSync(f.path,JSON.stringify({...f.request,session_id:'replacement',tool_input:{command:'git push'}}));
-  await native.readAsks({notify(){}});expect(native.asks[0].approval.state).toBe('unknown');expect(native.asks[0].approval.advice).toBeUndefined();
+  await native.readAsks({notify(){}});expect(native.askRead.phase).toBe('stale');expect(native.askRead.authority()).toBeNull();
+  expect(native.asks[0].requestHash).toBe(f.requestHash);
   expect(f.pending&&f.reviewUnchanged).toBe(true);expect(requestHash(f.request)).toBe(f.requestHash);
  }finally{if(before===undefined)delete process.env.HERDR_APP_HOME;else process.env.HERDR_APP_HOME=before;rmSync(folder,{recursive:true,force:true});}
 });

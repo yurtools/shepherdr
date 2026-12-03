@@ -430,7 +430,11 @@ if(process.env.SHEP_RECONCILE_BENCH==="1")test("matched recorded read and row-pl
       h.cx.notify=()=>{notify();const now=h.chat.history?.snapshot;if(now&&now!==last){last=now;f.events.push({op:"plan",at:performance.now()});}};
     };
     await setupView(warm);
-    await warm.chat.readLatest(warm.cx,true);prepare(warm.chat,warm);
+    await warm.chat.readLatest(warm.cx,true);
+    // Initial discovery resets view-local flags. Establish the retained
+    // large-history scenario after that reset, before the first append.
+    warm.chat.finding=true;warm.chat.findQuery=()=>"";warm.chat.keepHistory=true;
+    prepare(warm.chat,warm);
     const step=async(h:any,op:string,manual:boolean,committed:number,expected:string,locate=false)=>{
       const read=f.reads,check=f.checks,get=f.lookups,find=f.finds,notify=h.notifications.count;
       const before=h.chat.history?.snapshot,oldConv=h.chat.conv,start=performance.now(),eventStart=f.events.length;

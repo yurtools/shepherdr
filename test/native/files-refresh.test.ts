@@ -715,3 +715,58 @@ test.skipIf(!paged)("5000 admission under expanded, partially read and per-folde
   expect(words(render(p))).toContain("Last verified data");
   p.close();
 });
+
+test.skipIf(!paged)("nested lower counts retain directory-first depth-first order and all rows are reachable", async () => {
+  for (const n of [50, 200, 500, 1500]) {
+    const folders = n > 500 ? ["a", "b", "c"] : ["a", "b"];
+    const paths = [...folders, "a/sub"];
+    // Include a legal second-level child, and deliberately unsorted
+    // listings; the reader's existing directory-first ordering owns this.
+    put("/synthetic", [...folders].reverse().map(dir));
+    let remaining = n - paths.length;
+    for (const path of paths) {
+      const size = Math.min(path === "a" ? 499 : 500, Math.ceil(remaining / (paths.length - paths.indexOf(path))));
+      put("/synthetic/" + path, [...files(size).reverse(), ...(path === "a" ? [dir("sub")] : [])]);
+      remaining -= size;
+    }
+    const p = panel(); wait = 1; refresh(p);
+    for (const path of paths) p.folders.add(path);
+    await c.run(c.t + 250);
+    const expected = expectedOrder(p);
+    expect(expected.length).toBe(n);
+    expect(p.projection.rows.map((r: any) => r.path)).toEqual(expected);
+    expect(expected.slice(0, 3)).toEqual(["a", "a/sub", "a/sub/file-0000.txt"]);
+    const walked: string[] = [];
+    while (walked.length < n) {
+      render(p); expect(keys().length).toBeLessThanOrEqual(40);
+      walked.push(...keys().map(k => k.slice(5)));
+      if (walked.length < n) click("files-next");
+    }
+    expect(walked).toEqual(expected);
+    p.close(); await c.run(c.t + 2);
+    // Each iteration starts a separate saved root/selection state.
+    storage.clear(); noActions(); expect(watchActive).toBe(0);
+  }
+});
+
+test.skipIf(!paged)("remote link replacement during chunked preparation retires the old projection and row authority", async () => {
+  active = space("/synthetic", "remote"); wait = 1;
+  put("/synthetic", [dir("a"), dir("b")], "remote");
+  put("/synthetic/a", files(500), "remote"); put("/synthetic/b", files(500), "remote");
+  const p = panel(); refresh(p); p.folders.add("a"); p.folders.add("b");
+  await c.run(c.t + 100);
+  const old = p.context, projection = p.projection;
+  put("/synthetic/b", files(499), "remote");
+  refresh(p); await c.run(c.t + 6); // 2 link observations, 3 dirs, Git top
+  expect(old.preparing).toBe(true); expect(p.projection).toBe(projection);
+  render(p); const menu = handler(byId("file-a/file-0000.txt"), "on_mouse_down")!;
+  // The unaffected row is still on the retained page, but its live machine
+  // connection is replaced before a new action can be dispatched.
+  link = "replacement-link"; put("/synthetic", [file("replacement.txt")], "remote");
+  menu({ position: { x: 3, y: 7 } }, c.cx);
+  await c.run(c.t + 100);
+  expect(old.scan.disposed).toBe(true); expect(old.projectionRequest).toBeNull();
+  expect(p.projection.rows.map((r: any) => r.path)).toEqual(["replacement.txt"]);
+  expect(p.context.link).not.toBe(old.link); expect(watchActive).toBe(0); noActions();
+  p.close();
+});

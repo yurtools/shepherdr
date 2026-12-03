@@ -4399,6 +4399,9 @@ export default class Chat extends View {
       if(this.history!==work||work.closed)return;
       if(this.presentationAbsent()){
         work.suspend();this.preparingHistory=null;this.permissionPress=null;
+        // A retry that was already queued is still due on reveal. Do not
+        // turn it back into an unchanged, non-retriable preparation error.
+        if(this.preparationError?.work===work)this.preparationError.retry=true;
         // Leave a dirty description even when no other data changes while
         // absent: the first mounted draw requests the latest plan exactly once.
         cx.notify();return;

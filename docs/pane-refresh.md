@@ -619,7 +619,8 @@ PR shown predicate is unchanged.
   trailing plans, preserves the committed snapshot, scope, geometry, keys and
   viewport, retires the previous action context and requests one dirty redraw.
   No new presentation job is chained while absent. The actual revealed draw
-  requests the latest accumulated source; it does not repeat a background read.
+  requests the latest accumulated source (including an already queued explicit
+  preparation retry); it does not repeat a background read.
   Context identity and the existing exact request/task/receipt guards still
   fence old presses, including an unchanged permission after suspension.
 - Linked Markdown planning stops reconciliation, scanning and child creation

@@ -276,3 +276,18 @@ for (const delay of [1,20]) for (const variant of ['off-tab','off-space','zoomed
     if(definite&&variant!=='layout-hidden')expect(env.visibilityReads().panes).toBe(1); // only the exclusion boundary
   });
 }
+
+
+test('a queued preparation retry survives exclusion; an unchanged failure does not spin',()=>{
+  const env=model(),h=historyHost(messages(),()=>null,()=>1,env.native);
+  h.v.draw=()=>h.request();h.v.render(h.cx);h.drain();const old=h.v.history.snapshot,original=h.v.rowPlan;
+  h.v.rowPlan=function*(){yield;throw Error('synthetic preparation failure');};
+  h.v.conv={items:[...messages(),{kind:'agent',id:'latest',text:'New reply'}]};h.request();h.drain();
+  expect(h.v.preparationError.error).toBe('synthetic preparation failure');expect(h.v.history.snapshot).toBe(old);
+  h.request();expect(h.jobs).toHaveLength(0); // same failure is not a retry loop
+  h.v.rowPlan=original;h.v.retryPreparation(h.cx);expect(h.jobs.length).toBeGreaterThan(0);
+  env.hide('off-tab');h.drain();expect(h.v.history.snapshot).toBe(old);expect(h.v.preparationError.error).toBe('synthetic preparation failure');
+  env.reveal();h.v.render(h.cx);h.drain();expect(h.v.preparationError).toBeNull();
+  expect(h.v.history.snapshot.index.get('latest').text).toBe('New reply');
+  const plan=h.v.history.snapshot;h.v.render(h.cx);expect(h.jobs).toHaveLength(0);expect(h.v.history.snapshot).toBe(plan);
+});

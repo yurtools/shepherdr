@@ -141,7 +141,6 @@ live.compat = compat;
 compat.reader = (a) => live.chats?.reader(a) ?? null;
 // the chat scrolled to its top: the page before (as the window's loadEarlier)
 (compat as any).earlier = (a: string) => live.chats?.earlier(a);
-compat.refreshChat = (a, historyKey) => live.chats!.refresh(a, historyKey);
 const push = new Push(() => (me ? webOrigin(me.dns, hp) : "https://herdr.dev"));
 // only the machine that serves the web app sends push alerts (its pages subscribed there): never two of one alert
 const pushSend = push.send.bind(push);
@@ -300,6 +299,11 @@ asks.on(() => { model.rebuild(); live.chats?.refreshAll(); });
 asks.start();
 // another machine's agents a page shows (the web served from a machine other than theirs): their asks too
 asks.remote(hub, () => live.watched());
+// Chat's history and request inventories are independent read lanes.
+// Refresh observes both without invoking delivery or retrying an action.
+compat.refreshChat = async (addr, historyKey) => {
+  await Promise.all([live.chats!.refresh(addr,historyKey),asks.refreshFor([addr,...compat.workersOf(addr).map(w=>w.addr)])]);
+};
 // start screens and lost sessions of the agents whose chats pages have open, and of an open Assistant chat's workers
 // (service/watch.ts, as the window's chat watches them)
 const watch = new AgentWatch(hub, hcRun, {

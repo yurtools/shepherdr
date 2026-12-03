@@ -43,7 +43,9 @@ test('real helper hand-back race and Advice persistence reach native and web con
   const check=async()=>{
    await native.readAsks({notify(){}});
    await inbox();const forwarded=worker.workerAsks({})[0];
-   const service=new Asks();(service as any).read();
+   // The real hook creates all three directories before publishing req/.
+   for(const name of ["ans","end"])mkdirSync(join(f.app,"data/chat-asks",name),{recursive:true});
+   const service=new Asks();await (service as any).read();
    const web:any=new Compat().question(service.of('fixture-worker')[0],'fixture-chat');
    expect(web.approval).toEqual(native.asks[0].approval);
    expect(forwarded.approval).toEqual(web.approval);

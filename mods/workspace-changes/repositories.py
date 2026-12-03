@@ -24,7 +24,7 @@ def git(root, args, write=False):
     with tempfile.TemporaryFile() as out, tempfile.TemporaryFile() as err:
         p = subprocess.run(["git", *([] if write else READ), *args], cwd=root, stdout=out, stderr=err,
                            stdin=subprocess.DEVNULL, timeout=30 if write else 6,
-                           env={**os.environ, "LC_ALL": "C"})
+                           env={**os.environ, "LC_ALL": "C"} if not write else None)
         out.seek(0); err.seek(0)
         data, errors = out.read(MAX_BYTES + 1), err.read(12000)
         if len(data) > MAX_BYTES:

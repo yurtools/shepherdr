@@ -33,7 +33,9 @@ def git(root, args, write=False):
 
 def required(root, args, write=False):
     code, out, err = git(root, args, write)
-    if code:
+    # A read can exit zero with an incomplete listing (e.g. a directory
+    # could not be opened). Never certify output accompanied by diagnostics.
+    if code or (not write and err):
         raise ValueError(err or out.strip() or "Git command failed")
     return out
 
@@ -159,7 +161,7 @@ def status(root, roots):
             raise ValueError("Incomplete Git statistics")
         for entry in filter(None, raw.split("\0")):
             parts = entry.split("\t", 2)
-            if len(parts) != 3 or any(not (v.isdigit() or v == "-") for v in parts[:2]):
+            if len(parts) != 3 or not parts[2] or any(not (v.isdigit() or v == "-") for v in parts[:2]):
                 raise ValueError("Malformed Git statistics")
             a, d, path = parts
             prev = stats.get(path, {"add": 0, "del": 0})
@@ -273,7 +275,9 @@ def commit(folder, root, message, known, expected=None, requested_folder=None):
     if not isinstance(message, str) or not message.strip() or len(message) > 10000 or "\0" in message:
         raise ValueError("Enter a commit message (up to 10,000 characters)")
     # Rediscover immediately before staging; never embed a newly created nested repository.
-    roots, _ = discover(folder)
+    roots, warnings = discover(folder)
+    if expected is not None and warnings:
+        raise ValueError("Repository discovery is incomplete; refresh before committing")
     roots = sorted(set([root, *roots]))
     nested = nested_paths(root, roots)
     index = required(root, ["ls-files", "--stage", "-z"])

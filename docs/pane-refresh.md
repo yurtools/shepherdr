@@ -2,7 +2,7 @@
 
 The first consumer is the native Tasks list (SHEP-108). This is a data-read
 and invalidation contract, not a replacement for Herdr's render-error strip.
-Other panes have not been migrated. See the SHEP-107 audit for their existing
+Native Files and Changes also use this contract. See the SHEP-107 audit for other panes' existing
 scheduling and host visibility boundaries.
 
 ## Shared modules and installation
@@ -196,12 +196,10 @@ interval between verification and command entry.
    Keep expansion, selected path, scroll and open-document/draft state;
    re-verify context before file actions. Keep existing watch and 10 s
    fallback. Add scoped Refresh, not Folder… or file operations.
-2. **Changes**: lane(s) for space root, discovered repository / worktree,
-   selected path and diff, with request epoch. Preserve previous diff on
-   error instead of replacing text; keep drafts per repository, collapse,
-   selection/filter, scroll and stable virtual keys. Existing Refresh
-   performs read-only discovery/status/diff; no commit retry. Re-verify
-   exact repo/file/state and commit authority separately.
+2. **Changes** (SHEP-110, implemented): separate snapshot and selected-diff
+   lanes under the existing scan schedule, with identity/partial validation
+   and independent commit fences. See [Native multi-repository Changes](develop.md#native-multi-repository-changes)
+   for the replay and native fixture.
 3. **Chat**: retain SHEP-84/85 stable logical row keys, measured height /
    scroll state, planner slices, content-only plan commits; keep SHEP-92
    exact local/remote log discovery and manual read-only locate/page/tail

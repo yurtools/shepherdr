@@ -42,10 +42,13 @@ const presentation = ({ identity, head, hasHead, ...repo }) => repo;
 
 // The Python collector explicitly distinguishes complete and bounded/failed
 // output. Validate the whole inventory before equality or selection pruning.
-function snapshotData(data) {
+function snapshotEnvelope(data) {
   if (!data || !stamp(data.folderIdentity) || !strings(data.roots) || !data.roots.every(absolute) ||
       !strings(data.warnings) || !strings(data.discoveryWarnings) || !Array.isArray(data.repos) ||
       typeof data.partial !== 'boolean') throw Error('Malformed repository snapshot');
+}
+function snapshotData(data) {
+  snapshotEnvelope(data);
   if (data.partial || data.warnings.length || data.discoveryWarnings.length || data.repos.some(r => r?.error))
     throw Error([...new Set([...data.warnings, ...data.discoveryWarnings, ...data.repos.map(r => r?.error).filter(Boolean)])].join(' · ') || 'Incomplete repository snapshot');
   const roots = new Set(data.roots);
@@ -231,21 +234,27 @@ export default class WorkspaceChanges extends View {
         this.bindSource(context, ticket, after, null, cx);
         return failure('Machine connection changed during refresh');
       }
-      if (stamp(raw?.folderIdentity)) this.bindSource(context, ticket, link, raw.folderIdentity, cx);
       let data;
       try { data = snapshotData(raw); }
       catch (e) {
         // Even an incomplete inventory can reveal a replaced repo. Don't
         // display the old diff if that exact source has been retired.
-        if (this.open && Array.isArray(raw?.repos)) {
-          const repo = raw.repos.find(r => r?.root === this.open.root);
-          if (repoStamp(repo?.identity, repo?.root) && head(repo.head) &&
-              this.context.diff.scope !== this.diffScope(context, repo, this.open.path)) {
-            this.clearDiff(); cx.notify();
+        // Only an explicit, structurally valid partial envelope can establish
+        // a replacement identity; a malformed body cannot retire good data.
+        if (raw?.partial === true) {
+          snapshotEnvelope(raw);
+          this.bindSource(context, ticket, link, raw.folderIdentity, cx);
+          if (this.open) {
+            const repo = raw.repos.find(r => r?.root === this.open.root);
+            if (repoStamp(repo?.identity, repo?.root) && head(repo.head) &&
+                this.context.diff.scope !== this.diffScope(context, repo, this.open.path)) {
+              this.clearDiff(); cx.notify();
+            }
           }
         }
         context.force ||= scan; throw e;
       }
+      this.bindSource(context, ticket, link, data.folderIdentity, cx);
       if (scan) context.scanned = Date.now();
       const contentKey = JSON.stringify(data.repos.map(presentation));
       return verified(data, contentKey, JSON.stringify(data));
@@ -286,11 +295,12 @@ export default class WorkspaceChanges extends View {
       if (!active()) return failure('Selection changed');
       const after = await this.readLink(context);
       if (!active()) return failure('Selection changed');
-      if (!same(link, after) || (stamp(data?.folderIdentity) && !same(data.folderIdentity, context.folderIdentity))) {
-        this.sourceChanged(context, cx); return failure('Diff source changed');
-      }
+      if (!same(link, after)) { this.sourceChanged(context, cx); return failure('Machine connection changed'); }
       if (data?.root !== file.root || data?.path !== file.path || !stamp(data.folderIdentity) || !repoStamp(data.identity, file.root) || !head(data.head) ||
           typeof data.partial !== 'boolean' || !strings(data.lines)) return failure('Malformed diff');
+      if (!same(data.folderIdentity, context.folderIdentity)) {
+        this.sourceChanged(context, cx); return failure('Diff source changed');
+      }
       if (lane.scope !== this.diffScope(context, data, file.path)) {
         // A different worktree/HEAD has been observed. Keep the old list
         // explicitly stale, but never show the other source's diff.
@@ -355,9 +365,10 @@ export default class WorkspaceChanges extends View {
         if (folder !== context.folder || !this.permitsCommit(guard)) throw Error('Space or repository changed; refresh before committing');
         const link = await this.readLink(context);
         if (!same(link, context.link) || !this.permitsCommit(guard)) throw Error('Machine or repository changed; refresh before committing');
-        await this.backend(context, 'commit', { root, message, known: this.roots,
+        const receipt = await this.backend(context, 'commit', { root, message, known: this.roots,
           expected: { folderIdentity: context.folderIdentity, repo: repoState(repo),
             ...(guard.diff ? { diff: { path: guard.file.path, lines: guard.diff.good.data } } : {}) } });
+        if (receipt.committed !== root) throw Error('Commit result could not be verified; draft retained');
         if (this.valid(context)) {
           // A newer draft typed while a commit runs must survive completion.
           if ((this.drafts[root] || '').trim() === message) { delete this.drafts[root]; if (this.filter === root) this.input.set_value(''); }

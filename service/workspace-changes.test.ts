@@ -145,7 +145,7 @@ test('nonzero, malformed, incomplete snapshots retain rows and selected diff; eq
    (p:any)=>wire({repos:[],roots:[]}),
    (p:any)=>response(p.folder,[repo('/projects/a')],{roots:['/projects/a','/projects/b']}),
    (p:any)=>response(p.folder,[repo('/projects/a')],{partial:true,warnings:['Refresh time limit reached']}),
-   (p:any)=>response(p.folder,[{...repo('/projects/a'),count:3}]),
+   (p:any)=>response(p.folder,[{...repo('/projects/a'),count:3}],{folderIdentity:stamp('/wrong','2')}),
    (p:any)=>response(p.folder,[{...repo('/projects/a'),files:[{path:'same.txt'}]}]),
    (p:any)=>response(p.folder,[{root:'/projects/a',error:'Git read failed',files:[],count:0}]),
  ];
@@ -167,7 +167,7 @@ test('diff errors do not replace text, repeated failure is quiet, equal recovery
  const rows=h.view.rows,checked=h.view.context.diff.checkedAt,guard=h.view.commitGuard(),start=h.metrics();
  for(const bad of [
   (p:any)=>wire(preview(p,['+untrusted']),7), (p:any)=>({lines:['+missing identity']}),
-  (p:any)=>preview(p,['+partial'],{partial:true}), (p:any)=>preview(p,[null]),
+  (p:any)=>preview(p,['+partial'],{partial:true}), (p:any)=>preview(p,[null],{folderIdentity:stamp('/wrong','2')}),
   (p:any)=>preview(p,['+wrong'],{root:'/projects/b'}), (p:any)=>{throw Error('offline')}
  ]){
   h.setBackend((p:any)=>p.command==='snapshot'?good(p):bad(p));h.view.refresh(h.cx);await h.settle();

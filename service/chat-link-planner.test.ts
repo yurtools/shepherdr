@@ -332,12 +332,17 @@ test('proven absent Chat defers linked Markdown preparation; cleanup and latest 
  const intermediate=[fixed,md('edited','[intermediate](/repo/intermediate.md)'),...Array.from({length:120},(_,i)=>md(`m${i}`,`[file](/repo/intermediate-${i}.md)`))];
  h.v.conv={items:intermediate};h.prepare(intermediate);h.one();
  const start={...h.stats};env.hide('off-tab');
- // The real scanner sees a new source while absent, but no new row/link work
- // starts; the previous retained callback is not supplied for the new text.
- const latest=[fixed,md('edited','[latest](/repo/latest.md)'),...intermediate.slice(2).map((x:any)=>({...x,text:'[latest file](/repo/latest.md)'}))];
- h.v.conv={items:latest};h.drain();
+ // Even without another source change, the queued scanner must not finish
+ // obsolete presentation offscreen. On the old controller it builds all of
+ // these linked children while the root is absent.
+ h.drain();
+ console.log('linked offscreen work',JSON.stringify({scans:h.stats.scans-start.scans,collects:h.stats.collects-start.collects,
+   reconciled:h.stats.reconciled-start.reconciled,notifies:h.stats.notifies-start.notifies}));
  expect(h.stats.scans).toBe(start.scans);expect(h.stats.collects).toBe(start.collects);expect(h.stats.reconciled).toBe(start.reconciled);
- expect(h.jobs).toHaveLength(0);expect(h.stats.notifies-start.notifies).toBe(1);expect(h.lookup(intermediate[1])).toBeNull();
+ expect(h.jobs).toHaveLength(0);expect(h.stats.notifies-start.notifies).toBe(1);
+ // A genuine newer source while absent still supersedes the old children.
+ const latest=[fixed,md('edited','[latest](/repo/latest.md)'),...intermediate.slice(2).map((x:any)=>({...x,text:'[latest file](/repo/latest.md)'}))];
+ h.v.conv={items:latest};expect(h.lookup(intermediate[1])).toBeNull();
  const paused={...h.stats};env.reveal();h.v.history={busy:true};h.prepare(intermediate);h.drain();expect(h.stats).toEqual(paused);
  h.v.history.busy=false;h.prepare(latest);h.drain();
  expect(h.lookup(fixed)).toBe(retained);expect(h.lookup(latest[1]).props.text).toBe(latest[1].text);

@@ -1,5 +1,5 @@
 import { readFileSync } from 'node:fs';
-import { bindChatMount, paneMount, layoutMount } from '../../mods/chat/presentation.js';
+import { bindChatMount, paneMayBeAbsent, paneMount, layoutMount } from '../../mods/chat/presentation.js';
 
 // Host-shaped inventory, not terminal labels or focus; pane props are opaque.
 // This builder is also consumed by the actual planner replay below.
@@ -19,7 +19,7 @@ export function model() {
   const spaces = [first, second];
   let reads = { spaces: 0, panes: 0, layout: 0 };
   const props = { terminal: 'synthetic' };
-  const native = { bindChatMount, paneMount, layoutMount, props: () => props,
+  const native = { bindChatMount, paneMayBeAbsent, paneMount, layoutMount, props: () => props,
     currentSpaces: () => { reads.spaces++; return spaces; }, currentPanes: () => { reads.panes++; return panes; }, layout: () => { reads.layout++; return tree; } };
   const mount = () => bindChatMount(props, tree, spaces, panes);
   const hide = (kind: string) => {

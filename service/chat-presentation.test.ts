@@ -1,13 +1,14 @@
 import { expect, test } from 'bun:test';
-import { bindChatMount, paneMount, layoutMount } from '../mods/chat/presentation.js';
+import { bindChatMount, paneMayBeAbsent, paneMount, layoutMount } from '../mods/chat/presentation.js';
 import { model, node } from './fixtures/chat-presentation';
 
 test('only the sole possible drawn Chat root binds; tab, space and zoom exclusion use the exact pane', () => {
   const h = model();
-  const mount = h.mount(); expect(mount).toEqual({ kind: 'pane', pane: h.target.pane });
+  const mount = h.mount(); expect(mount).toEqual({ kind: 'pane', pane: h.target.pane, tab: h.tab.id });
   expect(paneMount(mount, h.spaces, h.panes)).toBe('shown');
+  expect(paneMayBeAbsent(mount, h.spaces)).toBe(false);
   for (const kind of ['off-tab', 'off-space', 'zoomed-away']) {
-    h.hide(kind); expect(paneMount(mount, h.spaces, h.panes)).toBe('absent');
+    h.hide(kind); expect(paneMayBeAbsent(mount, h.spaces)).toBe(true); expect(paneMount(mount, h.spaces, h.panes)).toBe('absent');
     h.reveal(); expect(paneMount(mount, h.spaces, h.panes)).toBe('shown');
   }
   // Split companions and unfocused panes remain eligible, including when the

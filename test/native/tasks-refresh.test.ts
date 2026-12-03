@@ -388,8 +388,10 @@ for (const lag of [false, true]) test(`folded Tasks and cut-off Done: no discard
   const p = panel(); const records = Array.from({ length: 120 }, (_, i) => task(i + 1, i < 60 ? "todo" : "done", { done_at: wall - i * 1000 }));
   p.shutKeys.add("todo"); put(records); await once(p);
   const first = rows, initial = stats(), focus = p.listFocus, query = p.query;
-  expect(words(render(p))).toContain("Show 55 more"); expect(words(render(p))).toContain("To do 60");
-  expect(byId("task-:/synthetic#1")).toBeUndefined();
+  const described = words(render(p));
+  expect(described).toContain("Show 55 more"); expect(described).toContain("To do 60");
+  expect(described).not.toContain("Fixture task 1 ");
+  const builtFoldedRow = !!byId("task-:/synthetic#1"); // old code built this even though not a child
   const beforeEqual = stats(); await once(p); expect(stats().rowBuilds).toBe(beforeEqual.rowBuilds);
   const onframe = c.onframe; let visible: number | null = null;
   c.onframe = () => { onframe(); if (byId("accept-:/synthetic:FIX-1")) visible = c.t; };
@@ -401,6 +403,6 @@ for (const lag of [false, true]) test(`folded Tasks and cut-off Done: no discard
   const beforeMore = rows; click("more-done"); await c.run(c.t + c.delay + 1); const expanded = rows - beforeMore;
   expect(expanded).toBe(120); expect(p.listFocus).toBe(focus); expect(p.query).toBe(query); expect(query.focuses).toBe(0);
   expect(commands).toEqual([]); expect(overlays).toEqual([]); expect(c.intervals.map(x => x.ms)).toEqual([10000, 10000, 60000]);
-  console.log(JSON.stringify({ case: "folded task builders", mode: lag ? "delayed" : "idle", initial, first, readyLatencyMs, unfolded, expanded, ...stats() }));
-  expect(first).toBe(5); expect(readyLatencyMs).toBe(wait + c.delay); expect(unfolded).toBe(65);
+  console.log(JSON.stringify({ case: "folded task builders", mode: lag ? "delayed" : "idle", initial, first, builtFoldedRow, readyLatencyMs, unfolded, expanded, ...stats() }));
+  expect(builtFoldedRow).toBe(false); expect(first).toBe(5); expect(readyLatencyMs).toBe(wait + c.delay); expect(unfolded).toBe(65);
 });

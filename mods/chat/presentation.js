@@ -94,7 +94,19 @@ export function bindChatMount(props, tree, spaces, panes, panel = false) {
   if (props.panel === true || !l.context || chromeRivals.length) return null;
   const pane = unique(rivals);
   if (!chat(pane) || panes.filter(p => p?.pane === pane.pane).length !== 1) return null;
-  return { kind: "pane", pane: pane.pane };
+  return { kind: "pane", pane: pane.pane, tab: active.tab.id };
+}
+
+// Visible work should not deserialize both large host lists for every
+// preparation slice. While the original tab is active and unzoomed it is
+// possibly mounted; that is sufficient to keep working. The tab hint is
+// NEVER evidence of absence (the pane might have moved). Check the exact
+// current pane only when the tab/space/zoom could exclude it.
+export function paneMayBeAbsent(mount, spaces) {
+  const model = owners(spaces);
+  if (mount?.kind !== "pane" || !model) return false;
+  const hint = model.tabs.find(o => o.tab.id === mount.tab);
+  return !hint || !hint.space.active || !hint.tab.active || hint.tab.zoomed === true;
 }
 
 // A binding belongs to this copy for its entire lifetime. A changed or missing

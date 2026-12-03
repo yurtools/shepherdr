@@ -40,8 +40,9 @@ the review commands, exact ownership checks, guarded fixtures and core limitatio
 ## Read-only pane refresh
 
 See [the shared refresh contract](pane-refresh.md) for scope, validation,
-coalescing, presentation and dispatch authority. Native Tasks is the first
-consumer; other panes keep their existing readers until migrated.
+coalescing, presentation and dispatch authority. The accepted native and web
+consumers, targeted Chat/Tasks presentation work, unchanged readers and measured
+limits are documented there.
 
 ## Native multi-repository Changes
 

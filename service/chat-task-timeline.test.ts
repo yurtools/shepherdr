@@ -272,5 +272,7 @@ for (const delay of [1,20]) for (const variant of ['off-tab','off-space','zoomed
     else if(absent){expect(hiddenUnits).toBeGreaterThan(0);expect(hiddenCommits).toBe(2);expect(commits-beforeCommits).toBe(1);}
     else {expect(beforeReveal).toBe('Latest update hidden or visible');expect(now-reveal).toBe(0);expect(latestAt).not.toBeNull();}
     if(variant.startsWith('ambiguous'))expect(h.v.presentationMount).toBeNull();
+    if(!absent)expect(env.visibilityReads().panes).toBe(0); // no redundant full pane samples for an active unzoomed tab
+    if(definite&&variant!=='layout-hidden')expect(env.visibilityReads().panes).toBe(1); // only the exclusion boundary
   });
 }

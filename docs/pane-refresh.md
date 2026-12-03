@@ -440,8 +440,8 @@ not a read interval or native paint SLA. No host warning suppression,
 budget change, runtime patch, hidden/unfocused policy, native performance
 claim, or broader web/other-pane migration is made here. SHEP-107's
 120 virtual-list interruption records do not establish the exact reported
-incident. Hidden/unmounted host drawing and separate targeted
-visibility/invalidation work remain subsequent tasks.
+incident. See [SHEP-116](#targeted-presentation-and-cumulative-replay-shep-116) for the
+subsequent targeted visibility/invalidation work and its exact limits.
 
 ## Native approvals manager (SHEP-114)
 
@@ -553,3 +553,230 @@ not GPU/QuickJS frames. The inert browser fixture
 built app and synthetic reads/pushes; its control API changes fixture
 conditions and its action endpoint refuses mutations. No live service or
 native window is involved.
+
+## Targeted presentation and cumulative replay (SHEP-116)
+
+This stage changes **presentation, not data collection**. It uses the accepted
+SHEP-108 lane API unchanged, including the independent content / status /
+authority revisions and the manual Refresh contract. It does not add a watch,
+poll, timeout, live action, host patch, render budget or layout/props/key change.
+
+### What the host can establish
+
+SHEP-107 v2 (`audit-native-pane-render-472e`) is the source and schedule baseline.
+The audited host is Herdr App 0.1.16, source tree
+`034f8b85f7e6bb71f8ff55cb4a80c548b2578c0f`. The relevant pinned source blobs were
+rechecked for this stage. `src/window.rs:1228–1358,1458–1550` distinguishes the
+visible slots from the owned copies. Owned hidden copies stay alive; only the
+shown pane/tree is drawn (`window.rs:4314–4470`, `model.rs:149–152`,
+`layout.rs:571–581,644–675`). `active_child` falls back to the first non-hidden
+child when the selected child is absent or hidden. Overlays and clipped peek
+floats are still drawn; focus is keyboard ownership, not visibility.
+
+The host knows its private copy/slot ID, but `herdr.props()` returns the given
+instance props, not the slot (`mods.rs:981,1196,1283–1305`; `window.rs:1758–1773`).
+An overlay, float and pane header have injected `overlay`, `float` and `pane`
+props respectively (`window.rs:3747,4835,5000–5015`). Ordinary pane props are
+opaque in the public pane inventory. `spaces()` publishes active space/tab,
+pane count and zoom state; `panes()` publishes the exact pane ID, current tab,
+mod name and zoom marker (`window.rs:1819–1896`, `model.rs:667–705`).
+
+`mods/chat/presentation.js` binds **once at the actual top-level draw**, and
+only when the published tree leaves one possible location. The host's
+`ScriptView::render` is what rebuilds the dirty description; refreshing an
+absent root marks it dirty, not eagerly rendered (`gpui-kit` shell
+`view.rs:159–162,231–264,288–310`). This is an identity proof by elimination,
+not a last-render recency test. A pane candidate must be the sole possible
+shown model mod pane and be Chat; other mod panes have opaque props too
+(including clones). A shown chrome block or stack header with matching actual
+props makes this ambiguous. The bundled task-thread body can bind its exact
+layout slot when it is the sole possible root, and passes that binding only to
+its nested Chat. Duplicate nodes, inconsistent inventory, nonmatching props,
+unidentified copies and overlays/floats remain unknown. Two already-open
+companion Chats need not have been identifiable at first draw; unknown means
+continue as before. No binding is inferred from `myPane()`, an agent's label,
+focus, width or window activation, nor is a previously unbound copy rebound to
+some later pane. No new identity is persisted and there is no localStorage
+namespace change.
+
+A bound pane's original-tab hint may only **keep** presentation active: an
+active unzoomed original tab might still contain this copy, so avoid fetching
+another entire pane list for every normal visible step. To stop, re-read the
+live pane inventory and verify its exact current tab/space and consistent zoom
+and active metadata; a moved pane in the new active tab is not hidden. A
+removed/inconsistent pane is unknown, not absent. For a bound thread body,
+check its exact block and ancestry in `layout()`. If an original-tab hint
+conceals a later move out of that tab, optimization may be missed; it never
+asserts absence from the old tab alone. Chrome context hiding an active tab,
+ambiguous splits, custom placement, modal coverage, clipped peeks, and OS
+visibility without an exact structural exclusion are not gated. The existing
+PR shown predicate is unchanged.
+
+### Presentation boundary
+
+- Chat's existing cooperative history callback tests this boundary **before**
+  the next bounded unit. On proven absence it drops only the unfinished and
+  trailing plans, preserves the committed snapshot, scope, geometry, keys and
+  viewport, retires the previous action context and requests one dirty redraw.
+  No new presentation job is chained while absent. The actual revealed draw
+  requests the latest accumulated source; it does not repeat a background read.
+  Context identity and the existing exact request/task/receipt guards still
+  fence old presses, including an unchanged permission after suspension.
+- Linked Markdown planning stops reconciliation, scanning and child creation
+  at the same boundary. Already retired/discarded handles still have bounded
+  cleanup; current handles are retained. The first revealed draw waits for
+  latest history preparation before resuming expensive linked-child work;
+  changed rows cannot borrow the obsolete retained view. Existing source link
+  navigation and decision protocols are unchanged.
+- Tasks still projects the complete current task/inbox/usage state (including
+  counts, pin pruning and authority). Its ordinary grouped rows are now built
+  inside the shown group's builder only: a folded group allocates no task rows,
+  and older Done rows behind Show more allocate no row descriptions or callbacks.
+  Searching, unfolded groups, selected filters, grouping, order, counts, keys,
+  focus and row dispatch verification are unchanged. Mixed inbox/automations
+  groups and ungrouped rows retain their previous builders. Files already prepares
+  its directory map only on validated content/limit changes and builds rows only
+  during draw; no further hidden Files projection change was justified.
+
+The log/watch/fallback, approval/request freshness, worker activity, task
+notifications, relative clocks, draft and focus/lease renewal schedules remain
+independent. No companion log read sharing (no demonstrated exact shared
+machine/log/epoch plus independent ownership in this stage). `lib/live.js` is
+still the existing per-render cache; the visibility fence uses fresh host reads
+rather than its interrupted-frame fallback. No global `setShared` throttling
+or keyboard-lease change: the approval idle fixture still records five lease
+shared writes and five proxy frames on its existing injected schedule in both
+revisions (2,500 fake row builders). That fanout is real modeled work but not
+safe to remove merely because the rules list did not change.
+
+### Matched result, not native latency
+
+Replayed SHEP-107's actual synthetic controller scripts with both its saved
+installed-at-audit native source and accepted baseline `c387b311`; results were
+identical for the four original schedules. Final replays use the current
+controllers (not the installed service or a live window). Idle/delayed IO is
+30/750 ms, proxy frame delay 16/250 ms. `P` counts the particular controller's
+preparation or replacement calls; `N` is notify requests and `F` coalesced
+proxy frames, not actual GPUI frame count. Counts below are per injected schedule.
+
+| Case | Reads before → final | P / N / F before → final | New event → proxy state (idle / delayed ms) |
+| --- | --- | --- | --- |
+| Tasks Ready, 10 s | 8 → 8 | 3/8/8 → 2/5/5 | 66/1740 → 66/1740 |
+| Files creation during scan, 10 s | 6 → 7 | 5/6/6 → 2/4/4 | 4537/5491 → 68/1742 |
+| Selected Changes diff, 11 s | 5 list + 5 diff unchanged | list work 12/11 → 2/2, diff work 7 → 3, N 16 → 8, F 12/11 → 7/7 | 76/1750 unchanged |
+| Chat watch + manual + missed watch, 12 s | 7/6 unchanged | N 8 → 6, F 6 unchanged | watch/manual 46/1000; fallback 576/2250 unchanged |
+
+The Files trailing scan repairs the previously dropped event, not a new timer.
+The nonzero Tasks output and truncated Chat envelope are rejected, the Changes
+error no longer overwrites the diff, and Chat equal recovery clears stale at the
+recovered frame. The separate Chat follow replay (off-tab 2.2–6 s) retains six
+reads and five watch opens (peak one), five data notifies in each final case;
+visible versus hidden proxy frames are 5 versus 4. Reveal first displays the
+third reply at 16/250 ms, no reveal poll. The original audit's same hidden
+replay had six notify requests (one extra) in both mount cases.
+
+The new matched 519-row preparation test compares accepted pre-stage
+`7e81007e` to this stage, using actual cooperative units with a deterministic
+32-visit budget and 1/20 ms injected step delay. The old plan continued two
+intermediate commits absent; the new plan commits none while absent and only
+the newest once after reveal. Four progress-only events do no preparation.
+
+| Mode | Actual plan units | Hidden units / commits | Prep notifies (hidden) | Latest reveal or visible event (ms) |
+| --- | ---: | ---: | ---: | ---: |
+| Proven off-tab, off-space, zoomed-away or task body hidden | 228 → 77 | 151/2 → 0/0 | 2 → 1 | 76/1520 after reveal, unchanged |
+| Visible-unfocused, covered, split companion | 228 → 228 | 0/0 | 0 | 76/1520, unchanged |
+| Unidentified copy (modeled absent) | 228 → 228 | 151/2 | 2 | 76/1520, unchanged |
+
+The modeled independent data notifications remain six, with two root draw
+requests in absent cases and eight mounted. No extra data read or timer is
+introduced. A bound inactive pane adds only one exact pane inventory read at
+the exclusion boundary (78 scope samples in the replay); a known active
+unzoomed pane adds scope samples but no extra pane-list read per unit. A bound
+layout copy checks layout instead; an unknown copy adds no samples. These are
+bridge call counts, **not** measured bridge serialization times. The linked
+Markdown replay of 122 rows cuts hidden detection/child collection from 120/120
+to 0/0 (238 → 0 reconciled visits, 120 → 1 dirty notifies). The latest 121 changed
+children are created on reveal, and the unchanged link is retained; obsolete
+children release once. Exact same-request old permission presses and stale task
+Review presses are refused in the inert controllers.
+
+For the 120-task folded/capped fixture, initial actual JS row-builder calls
+120 → 5. With the same three reads, two preparations, four notifications,
+four proxy frames and five explicit draws, total row builds 600 → 201.
+Unfold shows 65 current rows, Show more expands to all 120; the Ready event
+arrives in 46/1000 ms in both revisions. The inert native group fixture
+materializes only five children, a correct count and Show more, with a
+tripwire if a folded row is built.
+
+Cumulative equal-read checks were rerun against the original audit snapshot
+(Tasks/Files) or each accepted preceding stage's source. Final healthy repeats
+keep these read counts; `P/N/F` and fake row builders exclude the first load.
+
+| Case | Read count | P/N/F before → final | Fake row builders before → final |
+| --- | ---: | --- | ---: |
+| Tasks, 120 rows | 100 | 0/100/100 → 0/0/0 | 12000 → 0 |
+| Files, 500 rows | 100 | 100/100/100 → 0/0/0 | 50000 → 0 |
+| Artifact list, 120 rows | 100 | already 0/0/0 | 0 → 0 |
+| Task header + artifacts | 100 + 16 | 0/16/16 → 0/0/0 | 1920 → 0 |
+| PR, 120 checks | 100 | 100/100/100 → 0/0/0 | 12000 → 0 |
+| Sessions (100 displayed of 120) | 100 | 100/100/100 → 0/0/0 | 10000 → 0 |
+| Features including history cadence | 100 + 6 | 0/6/6 → 0/0/0 | 720 → 0 |
+| Machine link observations | 200 | 100/100/100 → 0/0/0 | n/a |
+| Approval rules, 500 rows | 10 | 10/10/10 → 0/0/0 | 5000 → 0 |
+| Web Files read adapter, 500 rows | 100 | 100/200/200 → 0/0/0 | 50000 → 0 |
+
+The overlap/correctness tradeoffs are not hidden: Artifacts' serialized burst
+reads 9 → 8 and now clears stale, with proxy event latency 46 → 66 ms idle and
+1000 → 1740 ms delayed. Detail reads 15+2 on 45 s cadence; two rather than four
+preparations, four rather than five frames, unchanged event latency. Sessions,
+Features, machine and PR genuine events keep their prior proxy latency; machine
+status performs its required trailing two-call observation rather than dropping
+it. Approval overlap 4 → 2 reads. Web overlap 6 → 4 reads, peak four → one;
+delayed newest-response latency 760 → 1480 ms for the required trailing sample,
+not simultaneous conflicting reads. None of these accepted read changes is a
+new hidden-stage throttle.
+
+### Reproduction and limits
+
+Run the actual controllers with the preloaded guarded Bun tests:
+
+```sh
+bun test service/chat-presentation.test.ts service/chat-task-timeline.test.ts \
+  service/chat-link-planner.test.ts service/chat-card-preparation.test.ts
+bun test test/native/tasks-refresh.test.ts
+bun test test/native/files-refresh.test.ts
+bun test test/native/detail-refresh.test.ts
+bun test test/native/sessions-refresh.test.ts
+bun test test/native/approval-refresh.test.ts
+node test/fixtures/chat-refresh-replay.mjs "$PWD" --expect-resilience
+node test/fixtures/changes-refresh-replay.mjs "$PWD" --assert-resilient
+```
+
+The before-stage archive of `7e81007e` can run the same new tests: copy their
+fixture source (`service/fixtures/chat-presentation.ts`, the pure
+`mods/chat/presentation.js` test oracle and modified test files), leaving the
+archived Chat/Tasks controller source and `Preparation` unchanged. The hidden
+replay and folded-builder assertions fail there. For cumulative before checks
+use SHEP-107 v2's original controller scripts on `c387b311` and its saved
+installed-source snapshot, and the existing per-stage fixtures in the archives
+noted above (`a81772e6` detail, `f453a90a` sessions, `412bbdb9` approvals,
+`fb15348a` web adapter). Test fixtures give synthetic IO/events; no live helpers.
+For the new native group fixture copy `mods/tasks` to scratch, rename its
+main.js to tasks.js and use `test/fixtures/task-presentation-native.js` as
+main.js. Stub the scratch `dirs.js` path resolver so even the import-time layout
+marker probe does not run, then `herdr-app check <scratch> --print-spec`. The
+existing inert Chat refresh and permission fixtures can be checked the same
+way. These checks materialize eager descriptions, not actual GPUI layout,
+pixels, deferred rows, gestures or native p95 timings.
+
+The host's JS Render/Layout interruption limit remains **50 ms** in
+`vendor/gpui-kit/crates/shell/src/engine/quickjs/sandbox.rs:421–519` (scoped
+wall time; Event/Task 500 ms). Async reads, native materialization and physical
+paint are separate. A failed render retains the last successful description
+and handlers (`view.rs:231–264`; QuickJS `mod.rs:3164–3238`); the host warning
+strip in `runtime.rs:514–574` remains visible and unchanged. Neither a smaller
+builder count nor a fake-frame latency comparison demonstrates a reduction in
+actual interruptions, production native frame latency, per-copy mounted API
+coverage, or resolution of the original reported banner. No runtime build,
+install, second live window, real decision, live stress, approval or commit
+operation is part of this verification.

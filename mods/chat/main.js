@@ -48,7 +48,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { v_flex, h_flex, TextareaState, Textarea, Scrollbar, VirtualListScrollHandle, TextView, v_virtual_list, InputState, Input } from "gpui-base";
 import { focused, props, run, theme, home, hc, exec, shared, setShared, watchFolder, window as appWindow, settings, playSound, notify, appHome, readTextFile, writeTextFile, nextCommand, openOverlay, knownAgents, machines, layout, spaces as currentSpaces, panes as currentPanes } from "herdr";
 import { agents, panes, terminals, spaces, inRender } from "./live.js";
-import { bindChatMount, paneMount, layoutMount } from "./presentation.js";
+import { bindChatMount, paneMayBeAbsent, paneMount, layoutMount } from "./presentation.js";
 import { chatPane, chatLabel, runningFeatureAssistant } from "./core/spaces.js";
 import * as fs from "fs/promises";
 import { FIND, LOG, Conversation, records, verifiedRecords, resultText, summary, excerpt, names, pilotLine, discardableTurn } from "./core/chat-log.js";
@@ -4383,7 +4383,11 @@ export default class Chat extends View {
     const mount=this.presentationMount;
     if(!mount)return false;
     try {
-      return (mount.kind==="pane" ? paneMount(mount,currentSpaces(),currentPanes()) : layoutMount(mount,layout()))==="absent";
+      if(mount.kind==="pane"){
+        const ss=currentSpaces();
+        return paneMayBeAbsent(mount,ss)&&paneMount(mount,ss,currentPanes())==="absent";
+      }
+      return layoutMount(mount,layout())==="absent";
     } catch { return false; }
   }
 

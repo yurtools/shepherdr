@@ -369,7 +369,7 @@ export class PanelHost {
     this.cur = want;
     this.rec = null;
     if (want?.terminal) this.entity = cx.new(this.Chat, { inner: true, thread: true, terminal: want.terminal, task: want.task, title: want.title,
-      log: want.log ?? null, key: want.key ?? null, historical: want.historical, feature: want.feature, taskView: want });
+      log: want.log ?? null, key: want.key ?? null, historical: want.historical, feature: want.feature, taskView: want, presentationMount: this.presentationMount });
     this.swapping = false;
     cx.notify();
   }

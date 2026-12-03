@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { historyHost } from './chat-preparation.test';
 import { deferred } from './chat-flicker.test';
 import { element } from './fake-gpui';
+import { model, node } from '../test/fixtures/chat-presentation';
 
 const at = 1772946000000;
 const messages = () => Array.from({ length: 160 }, (_, i) => ({
@@ -13,8 +14,8 @@ const task = (ref: string, space: string, feature: string | null, id: number) =>
   status: 'working', state: 'running', why: '', report: { text: 'Checking', left: 15, done: 20 },
   live: [{ address: `worker-${id}`, status: 'working', role: 'worker' }], subagents: [],
 });
-function fixture(role: string, pinned: boolean) {
-  const h = historyHost(messages());
+function fixture(role: string, pinned: boolean, native: Record<string, any> = {}) {
+  const h = historyHost(messages(), () => null, () => 1, native);
   delete h.v.newsPlan; delete h.v.workerTasks;
   const feature = role === 'feature' ? 'feature-a' : null;
   const own = task('TEST-1', 'space-a', feature, 1);
@@ -205,4 +206,88 @@ test('SHEP-107 replay: measured preparation under delayed task scheduling', () =
     const end=h.metrics();
     console.log('audit preparation',JSON.stringify({mode:delayed?'delayed':'idle',renderRequests,quietSteps,quietCommits,quietKeys:quiet.keys-start.keys,quietNotifies:quiet.notifies-start.notifies,steps,commits,newKeys:end.keys-quiet.keys,guesses:end.guesses-quiet.guesses,notifies:end.notifies-start.notifies,firstLatencyMs:firstLatency,finalLatencyMs:finalLatency,simClockMs:clock,stepCpuMs:+totalStep.toFixed(2),maxStepCpuMs:+maxStep.toFixed(2),preservedScroll:end.scrolls===start.scrolls}));
   }
+});
+
+// SHEP-107 v2 visibility schedule: same 519-row Assistant, first plan unit,
+// state switch, four quiet progress events, latest event, reveal. The 1/20ms
+// unit costs are injected (not JS/GPUI wall time); freeze Preparation.step's
+// clock to compare the exact 32-visit units across runs, not CPU contention.
+for (const delay of [1,20]) for (const variant of ['off-tab','off-space','zoomed-away','layout-hidden','visible-unfocused','covered','split-companion','ambiguous-copy','ambiguous-hidden']) {
+  test(`hidden preparation replay: ${variant}, ${delay}ms units`,()=>{
+    const env=model();
+    if(variant.startsWith('ambiguous'))Object.assign(env.other,{mod:'chat'});
+    if(variant==='layout-hidden'){
+      Object.assign(env.target,{mod:undefined,terminal:'inert-terminal'});
+      node(env.tree,'panel-body').active='tasks';node(env.tree,'tasks').active='tasks-thread';node(env.tree,'tasks-thread-body').active='tasks-thread-chat';
+    }
+    const h=fixture('coordinator',false,env.native), ready={...h.own,status:'ready',ready_at:at+3000,summary:'Synthetic ready'};
+    h.v.draw=()=>h.request();
+    if(variant==='layout-hidden'){
+      // Actual top-level render binds the PanelHost, then the nested Chat
+      // receives that identity (PanelHost.swap is separately exercised).
+      const root=historyHost([],()=>null,()=>1,{...env.native,props:()=>({panel:true})});
+      root.v.host={head:false};root.v.draw=()=>null;root.v.render(root.cx);
+      h.v.inner=true;h.v.presentationMount=root.v.host.presentationMount??null;
+    }
+    h.v.render(h.cx);h.drain();
+    if(variant==='split-companion')Object.assign(env.other,{mod:'chat'}); // added after exact bind
+    h.v.spaceTasks=[ready,h.other];h.step();
+    const old=h.v.history.snapshot,row=old.rows.find((r:any)=>r.kind==='tasknews'&&r.accept), start=h.metrics();
+    const range={...h.v.range},top=h.v.scrollTop,scroll=h.v.scroll, draft={value:'Unsent draft',selection:[2,5]};h.v.draft=draft;
+    const before=h.v.history.step.bind(h.v.history);let units=0;
+    h.v.history.step=(limit:number)=>{units++;return before(limit,()=>0);};
+    env.clearReads();
+    let now=0,renderRequests=0,scheduled=0,visible=true,presentationNotifies=0,reviewClicks=0,hiddenCommits=0,commits=0,latestAt:number|null=null;
+    const absent=['off-tab','off-space','zoomed-away','layout-hidden','ambiguous-hidden'].includes(variant), definite=absent&&variant!=='ambiguous-hidden';
+    const request=()=>{if(visible){renderRequests++;h.v.render(h.cx)}};
+    const advance=()=>{const p=h.v.history.snapshot;h.one();now+=delay;scheduled++;
+      if(h.v.history.snapshot!==p){commits++;if(!visible)hiddenCommits++;}
+      if(visible&&latestAt===null&&h.v.history.snapshot?.index.get('reply')?.text==='Latest update hidden or visible')latestAt=now;
+    };
+    const drain=()=>{let left=10000;while(h.jobs.length&&left--)advance();expect(left).toBeGreaterThan(0);};
+    h.v.clickRow=()=>reviewClicks++;
+    h.v.conv={items:[...messages(),{id:'reply',kind:'agent',at:at+200000,text:'First update'}]};request();advance();
+    visible=!absent;env.hide(variant==='ambiguous-hidden'?'off-tab':variant);if(variant==='layout-hidden')node(env.tree,'tasks-thread-body').active='tasks-thread-pr';
+    h.v.spaceTasks=[{...ready,status:'deferred'},h.other];
+    h.v.conv={items:[...messages(),{id:'reply',kind:'agent',at:at+200000,text:'Second update'}]};
+    h.v.historyRowClick(old,row.id,h.cx,old.sizes);expect(reviewClicks).toBe(0);
+    const beforeHideUnits=units, beforeHideNotifies=h.metrics().notifies;
+    presentationNotifies++;request();drain();
+    const hiddenUnits=units-beforeHideUnits, hiddenPrepNotifies=h.metrics().notifies-beforeHideNotifies;
+    const quietBefore=units;
+    for(let i=0;i<4;i++){now+=1000;h.v.spaceTasks=[{...ready,status:'deferred',report:{done:i}},h.other];presentationNotifies++;request();drain();}
+    const quietUnits=units-quietBefore,eventAt=now;
+    h.v.conv={items:[...messages(),{id:'reply',kind:'agent',at:at+200000,text:'Latest update hidden or visible'}]};presentationNotifies++;request();drain();
+    const beforeReveal=h.v.history.snapshot.index.get('reply')?.text??null, beforeCommits=commits;
+    now+=1000;const reveal=now;visible=true;env.reveal();if(variant==='layout-hidden')node(env.tree,'tasks-thread-body').active='tasks-thread-chat';request();drain();const p=h.v.history.snapshot;
+    const report={variant,stepMs:delay,modelDurationMs:now,renderRequests,scheduled,units,hiddenUnits:absent?hiddenUnits:0,hiddenCommits,hiddenPrepNotifies:absent?hiddenPrepNotifies:0,
+      prepNotifies:h.metrics().notifies-start.notifies,independentDataNotifies:presentationNotifies,quietUnits,beforeReveal,
+      visibleEventLatencyMs:absent?null:(latestAt??now)-eventAt,catchUpAfterRevealMs:now-reveal,revealCommits:commits-beforeCommits,staleReviewCalls:reviewClicks,
+      visibilityReads:env.visibilityReads(),preservedViewport:h.v.scroll===scroll&&h.v.scrollTop===top,retainedDraft:h.v.draft===draft};
+    console.log('visibility replay',JSON.stringify(report));
+    expect(p.index.get('reply').text).toBe('Latest update hidden or visible');expect(p.index.get(row.id).accept).toBe(false);
+    expect(h.v.range).toEqual(range);expect(h.v.scrollTop).toBe(top);expect(h.v.scroll).toBe(scroll);expect(h.v.draft).toBe(draft);
+    expect(p.keys[p.positions.get('m1')]).toBe(old.keys[old.positions.get('m1')]);expect(quietUnits).toBe(0);
+    if(definite){expect(hiddenUnits).toBe(0);expect(hiddenCommits).toBe(0);expect(hiddenPrepNotifies).toBe(1);expect(beforeReveal).toBeNull();expect(commits-beforeCommits).toBe(1);}
+    else if(absent){expect(hiddenUnits).toBeGreaterThan(0);expect(hiddenCommits).toBe(2);expect(commits-beforeCommits).toBe(1);}
+    else {expect(beforeReveal).toBe('Latest update hidden or visible');expect(now-reveal).toBe(0);expect(latestAt).not.toBeNull();}
+    if(variant.startsWith('ambiguous'))expect(h.v.presentationMount).toBeNull();
+    if(!absent)expect(env.visibilityReads().panes).toBe(0); // no redundant full pane samples for an active unzoomed tab
+    if(definite&&variant!=='layout-hidden')expect(env.visibilityReads().panes).toBe(1); // only the exclusion boundary
+  });
+}
+
+
+test('a queued preparation retry survives exclusion; an unchanged failure does not spin',()=>{
+  const env=model(),h=historyHost(messages(),()=>null,()=>1,env.native);
+  h.v.draw=()=>h.request();h.v.render(h.cx);h.drain();const old=h.v.history.snapshot,original=h.v.rowPlan;
+  h.v.rowPlan=function*(){yield;throw Error('synthetic preparation failure');};
+  h.v.conv={items:[...messages(),{kind:'agent',id:'latest',text:'New reply'}]};h.request();h.drain();
+  expect(h.v.preparationError.error).toBe('synthetic preparation failure');expect(h.v.history.snapshot).toBe(old);
+  h.request();expect(h.jobs).toHaveLength(0); // same failure is not a retry loop
+  h.v.rowPlan=original;h.v.retryPreparation(h.cx);expect(h.jobs.length).toBeGreaterThan(0);
+  env.hide('off-tab');h.drain();expect(h.v.history.snapshot).toBe(old);expect(h.v.preparationError.error).toBe('synthetic preparation failure');
+  env.reveal();h.v.render(h.cx);h.drain();expect(h.v.preparationError).toBeNull();
+  expect(h.v.history.snapshot.index.get('latest').text).toBe('New reply');
+  const plan=h.v.history.snapshot;h.v.render(h.cx);expect(h.jobs).toHaveLength(0);expect(h.v.history.snapshot).toBe(plan);
 });

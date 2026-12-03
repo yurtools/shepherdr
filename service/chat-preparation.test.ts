@@ -23,10 +23,10 @@ function method(name: string) {
 }
 const names = ['rows', 'rowPlan', 'spaced', 'spacedPlan', 'foldOf', 'key', 'guess', 'guessBare', 'projectFind', 'findData', 'findMatches', 'findRow', 'findOccurrence', 'syncFind', 'findStep', 'refreshFindLink',
   'newsLines', 'newsPlan', 'resolveArts', 'resolveArtsPlan', 'timelineCards', 'timelinePlan', 'askTimelineCard',
-  'assistant', 'workerTasks', 'follow_bottom', 'measurer', 'refocus', 'pull', 'historyTaskInputs', 'patchTaskNews', 'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory',
+  'assistant', 'workerTasks', 'follow_bottom', 'measurer', 'refocus', 'pull', 'historyTaskInputs', 'patchTaskNews', 'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory', 'presentationAbsent', 'render',
   'askScope','decisionsReady','askDecisionCurrent','retryPreparation','permissionContextCurrent', 'permissionBindingCurrent', 'currentPermissionRow', 'permissionPresentation', 'noteHistoryPress', 'historyRowClick', 'historyKeyCurrent', 'notePress',
   'row', 'bar', 'barLayout', 'edges', 'hitBar', 'act'];
-export function historyHost(items: any[], sharedRead: (key: string) => any = () => null, zoom = () => 1) {
+export function historyHost(items: any[], sharedRead: (key: string) => any = () => null, zoom = () => 1, native: Record<string, any> = {}) {
   const jobs: any[] = [], stats = { items: 0, keys: 0, guesses: 0, lookups: 0, notifies: 0 };
   const dependencies: any = { ...fences, ...flow, ...view, ...geometry, ...preparation, ...find, ...markdown, ...permissionLayout, ...permissionInteraction, ...taskTimeline, permissionInner: permissionLayout.innerOf, typed: view.literal,
     // Pending/reply rows belong to "now". Keep calendar arithmetic real and the fixture clock fixed.
@@ -36,7 +36,7 @@ export function historyHost(items: any[], sharedRead: (key: string) => any = () 
     linkCtl: (id: string, label: string, fn: any) => ({id,label,fn}),
     KEY_HOLDER: "keyboard.holder", dialogHolds: () => false, keysElsewhere: () => false, liveHolder: (x: any) => x,
     inRender: (fn: any) => fn(), home: () => '/test-home', cardsOf: () => [], shared: sharedRead, zoomOf: zoom, unzoom: (n: any) => n == null ? n : n / zoom(), strips: { sig: () => '' },
-    div: () => element('div'), h_flex: () => element('h_flex'), v_flex: () => element('v_flex'), svg: (path: string) => element(path), addonOn: () => true };
+    div: () => element('div'), h_flex: () => element('h_flex'), v_flex: () => element('v_flex'), svg: (path: string) => element(path), addonOn: () => true, ...native };
   const C = new Function(...Object.keys(dependencies), `
     const ACT=22,ACT_GAP=2,BAND_IN=4,ACT_ROW=26,GAP=16,QUIET_IN={top:5,bottom:6},FOLD=20,FOLD_TALL=28,LINE_H=21,PEEK_W=420;
     ${source.slice(source.indexOf('const ICONS ='), source.indexOf('// A task\'s id as shown'))}

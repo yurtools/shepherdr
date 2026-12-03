@@ -506,3 +506,17 @@ for (const delayed of [false, true]) test(`100 equal PR reads / 120 check rows: 
   expect(reads).toHaveLength(100); expect(prepares).toBe(0); expect(c.notifications).toBe(0);
   expect(c.frames).toBe(0); expect(rows).toBe(0); expect(prData(v)).toBe(original); safe();
 });
+
+test.skipIf(baseline)("task body passes its exact retained root mount to a new nested Chat, not the worker's terminal pane", async () => {
+  const body: any = new PanelHost(null, false), created: any[] = [];
+  const mount = { kind: "layout", slot: "tasks-thread-chat" };
+  body.presentationMount = mount;
+  const w = { ...want(), terminal: "synthetic-worker" }; select(w);
+  await body.swap(w, { ...c.cx, new: (_Chat: any, props: any) => { created.push(props); return { release() {} }; } });
+  expect(created).toHaveLength(1); expect(created[0].presentationMount).toBe(mount);
+  expect(created[0]).toMatchObject({ inner: true, thread: true, terminal: w.terminal });
+  const other = { ...want(null, wall + 1, 2), terminal: "other-worker" }; select(other);
+  // A replaced selection cannot instantiate another Chat with the old worker.
+  await body.swap(w, { ...c.cx, new: () => { throw Error("obsolete body was instantiated"); } });
+  expect(created).toHaveLength(1);expect(actions).toEqual([]);
+});

@@ -13,7 +13,7 @@ export function permissionBinding(ask, owner, terminal, machine, task = null) {
     ask, owner, terminal, machine: machine ?? null, id: ask.id, req: ask.req,
     hash: ask.requestHash ?? requestHash(ask.req ?? null),
     status: status(ask.approval), revision: owner.revision,
-    ref: ask.ref, sourceAddress: ask.sourceAddress, sourceEpoch: ask.sourceEpoch, task: permissionTaskKey(task),
+    ref: ask.ref, inboxRevision:ask.inboxRevision, inboxIdentity:ask.inboxIdentity, sourceAddress: ask.sourceAddress, sourceEpoch: ask.sourceEpoch, task: permissionTaskKey(task),
   };
 }
 
@@ -24,7 +24,7 @@ export function matchesPermission(binding, ask, owner, terminal, machine) {
     && binding.id === ask.id && binding.req === ask.req && ask.words?.kind === "permission"
     && binding.hash === (ask.requestHash ?? binding.hash)
     && binding.terminal === terminal && binding.machine === (machine ?? null)
-    && binding.ref === ask.ref && binding.sourceAddress === ask.sourceAddress && binding.sourceEpoch === ask.sourceEpoch
+    && binding.ref === ask.ref && binding.inboxRevision===ask.inboxRevision && binding.inboxIdentity===ask.inboxIdentity && binding.sourceAddress === ask.sourceAddress && binding.sourceEpoch === ask.sourceEpoch
     && binding.status === status(ask.approval) && binding.revision === owner.revision;
 }
 
@@ -38,8 +38,9 @@ export function matchesInbox(binding, listed) {
 // readers replace payload objects, but this also fails closed on mutation.
 export const exactPayload = binding => requestHash(binding.ask.req ?? null) === binding.hash;
 
-export function unavailablePermissionStrip(s) {
-  if (s.kind === "head") return {...s, updating: true};
+export function unavailablePermissionStrip(s, stale=false) {
+  if (s.kind === "head") return {...s, updating: true, ...(stale?{unavailable:true}:{})};
+  if (s.kind === "status" && stale) return {...s,text:"Request unavailable · refresh",attention:false};
   if (s.kind === "permission-controls") return {...s, ctls: s.ctls.map(c => ({...c, disabled: true, fn: null}))};
   return s;
 }

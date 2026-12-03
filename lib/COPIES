@@ -4,6 +4,7 @@
 # load the same file from core/.
 coordinator.js: coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks chat workspace-sessions workspace-launchers pane-chat workspace-agents
 inbox.js: spaces-chat tabs-tasks tasks workspace-status-chat
+native-requests.js: chat spaces-chat tabs-tasks tasks workspace-status-chat
 core/voice.js: chat
 core/screen.js: chat
 core/accept.js: accept-card
@@ -139,7 +140,7 @@ core/reboot-control.js: spaces-chat
 core/reboot-ui.js: spaces-chat
 
 core/changes-diff.js: workspace-changes
-core/pane-refresh.js: tasks workspace-files workspace-changes chat artifacts task-pr workspace-sessions tabs-tasks workspace-launchers new-menu-tasks spaces-chat workspace-approvals
+core/pane-refresh.js: workspace-status-chat tasks workspace-files workspace-changes chat artifacts task-pr workspace-sessions tabs-tasks workspace-launchers new-menu-tasks spaces-chat workspace-approvals
 pane-refresh-view.js: tasks workspace-files workspace-changes chat artifacts task-artifacts task-pr workspace-sessions spaces-chat workspace-approvals
 task-snapshot.js: tasks tasks-menu chat task-artifacts task-pr
 core/task-snapshot.js: tasks tasks-menu chat task-artifacts task-pr

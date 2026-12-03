@@ -77,7 +77,7 @@ function body(t, s, pre) {
         .child(h_flex().flex_1().min_w(0).gap(8).items_center()
           .when(!s.neutral, el => el.child(div().size(8).flex_none().rounded(4).bg(s.dot ?? red())))
           .child(div().min_w(0).truncate().text_size(TEXT.label).font_medium().text_color(s.neutral || s.dot ? t.muted : red()).child(s.who)))
-        .when(Boolean(s.updating), el=>el.child(div().flex_none().text_size(TEXT.label).text_color(t.dim).child("Updating controls…")))
+        .when(Boolean(s.updating), el=>el.child(div().flex_none().text_size(TEXT.label).text_color(t.dim).child(s.unavailable?"Request unavailable":"Updating controls…")))
         .when((s.links ?? []).length > 0, (el) => el.child(h_flex().flex_none().gap(LINK_GAP).items_center().children(s.links.map((c) => ctlEl(t, c, pre)))));
     case "title":
       return div().min_w(0).text_size(TEXT.body).font_medium().text_color(t.foreground).child(s.text);

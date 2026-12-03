@@ -1,5 +1,6 @@
 import { requestPaneSwitch } from "./native-switch.js";
 import { RefreshLane } from "./core/pane-refresh.js";
+import { INBOX_REFRESH, TERMINAL_END, UNKNOWN_END, END_WINDOW, pendingEnd, requestPollMs, inboxSnapshot, requestOwner, taskMatchesRequest, copiedTaskBinding, requestIdentity, receiptKey, displayApproval, approvalChecking } from "./native-requests.js";
 import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { BoundedWait, DISPOSED } from "./bounded-wait.js";
 import { Preparation, PreparedHistory, RecentIndex, sortPlan, equal } from "./core/chat-preparation.js";
@@ -625,14 +626,31 @@ export default class Chat extends View {
       this.forgetHidden();
       if (this.call) return;
       ticks++;
-      // Compare only the cards in this chat. Copied views paint the same
-      // progress even when a different pane started the operation.
-      const permissionCards = [...this.asks, ...(this.wasks ?? [])].filter(a => a.words?.kind === 'permission' && a.req);
-      const progress = JSON.stringify(permissionCards.map(a => nativePermission(a, a.terminal ? null : this.machine)));
-      if (progress !== this.permissionProgressStamp) { this.permissionProgressStamp = progress; cx.notify(); }
-      if (ticks % 3 === 0) for (const a of permissionCards) pollNativePermission(a,a.terminal ? null : this.machine,this.askDir,cx);
+      if(this.machine){
+        const progress=JSON.stringify(this.asks.filter(a=>a.words?.kind==='permission'&&a.req).map(a=>nativePermission(a,this.machine)));
+        if(progress!==this.permissionProgressStamp){this.permissionProgressStamp=progress;cx.notify();}
+      }
+      if (ticks % 3 === 0) for (const a of [...this.asks, ...(this.wasks ?? [])])
+        if(a.words?.kind==='permission'&&a.req)pollNativePermission(a,a.terminal?null:this.machine,this.askDir,cx);
       const rows = [...this.helpers(), ...this.jobs()];
       if (this.status() === "working" || rows.some((r) => Date.now() - (r.at ?? 0) < 61000) || (rows.length && ticks % 30 === 0)) cx.notify();
+    });
+    // Fast, cheap journal/receipt observation; no transcript, policy or
+    // terminal RPCs on this presentation clock. Remote routes keep their poll.
+    let receiptSeen=shared(INBOX_REFRESH);
+    cx.timer.every(250, cx=>{
+      if(this.machine||this.historyClosed||this.historical)return;
+      const cards=[...this.asks,...(this.wasks??[])].filter(a=>a.words?.kind==='permission'&&a.req);
+      if(cards.length||this.permissionProgressStamp!==null){
+        const progress=cards.length?JSON.stringify(cards.map(a=>nativePermission(a,a.terminal?null:this.machine))):null;
+        if(progress!==this.permissionProgressStamp){this.permissionProgressStamp=progress;cx.notify();}
+      }
+      if(!this.asks.length)return;
+      const receipt=shared(INBOX_REFRESH);
+      if(JSON.stringify(receipt)!==JSON.stringify(receiptSeen)){
+        receiptSeen=receipt;
+        if(receipt?.id&&(!receipt.origin||receipt.origin!==this.myPane())&&this.asks.some(a=>a.id===receipt.id))cx.spawn(async cx=>{await this.readRequests(cx);});
+      }
     });
     // An Assistant's chat keeps its tasks current for their news lines (newsLines()): herdr-task's own
     // statuses, the same as the Tasks panel's and the news it sends.
@@ -889,11 +907,12 @@ export default class Chat extends View {
           await cx.sleep(3000);
           continue;
         }
-        await this.readAsks(cx);
         const failed=Symbol("request watch failed");
-        const wake=await wait.next(cx,this.askDir,()=>{
-          try{return watchFolder(`${this.askDir}/req`);}catch(e){return Promise.reject(e);}
-        },5000,()=>failed);
+        const open=()=>{try{return watchFolder(`${this.askDir}/req`);}catch(e){return Promise.reject(e);}};
+        wait.prepare(this.askDir,open);
+        await this.readAsks(cx);
+        const interval=requestPollMs(this.asks??[],(this.askEnds??[]).filter(e=>!e.worker),5000);
+        const wake=await wait.next(cx,this.askDir,open,interval,()=>failed);
         if(wake===DISPOSED)return;
         if(wake?.value===failed)await cx.sleep(5000);
       }
@@ -967,7 +986,8 @@ export default class Chat extends View {
       if(!current()||!lane.current(ticket))return {ok:false,error:"Conversation changed."};
       this.loadAskEnds();
       const previous=this.asks.filter(a=>a.sourceAddress===address&&a.sourceEpoch===epoch);
-      const late=this.askEnds.filter(e=>e.how==="No longer waiting"&&Date.now()-(e.endedAt??0)<120000).map(e=>e.id);
+      const localAddress=machine?address.slice(machine.length+1):address;
+      const late=this.askEnds.filter(e=>!e.worker&&e.id.startsWith(localAddress+".")&&["No longer waiting",UNKNOWN_END].includes(e.how)&&Date.now()-(e.endedAt??0)<END_WINDOW).map(e=>e.id);
       const link=machine?await remoteConnection(hc,address):null;
       if(!current()||!lane.current(ticket)||link&&this.readLink&&JSON.stringify(link)!==JSON.stringify(this.readLink))return {ok:false,error:"Remote request source changed."};
       const {rows,ends}=await this.requestSample(address,machine,"",[...new Set([...previous.map(a=>a.id),...late])]);
@@ -975,11 +995,17 @@ export default class Chat extends View {
       if(link&&JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,address)))throw new Error("Remote request source changed.");
       if(!current()||!lane.current(ticket))return {ok:false,error:"Conversation changed."};
       lane.link=link;
-      const kept=rows.map(a=>({...a,sourceEpoch:epoch}));
+      const now=Date.now();
+      const kept=rows.map(a=>{
+        if(machine)return {...a,sourceEpoch:epoch}; // linked route unchanged
+        const firstSeen=previous.find(b=>b.id===a.id&&b.requestHash===a.requestHash)?.firstSeen??now;
+        const [status]=JSON.parse(a.receipt);
+        return {...a,sourceEpoch:epoch,firstSeen,approval:displayApproval(a.approval,status,a.id,firstSeen,now)};
+      });
       const key=JSON.stringify(kept);
       // End receipts and card publication only follow a complete verified
       // sample. An equal recovery keeps all existing card/focus objects.
-      for(const a of previous)if(!kept.some(b=>b.id===a.id))this.askEnded(a,ends.get(a.id)||"No longer waiting");
+      for(const a of previous)if(!kept.some(b=>b.id===a.id))this.askEnded(a,ends.get(a.id)||(machine?"No longer waiting":UNKNOWN_END));
       for(const id of late)if(ends.get(id))this.updateAskEnd(id,ends.get(id),cx);
       if(key!==JSON.stringify(this.asks)){
         const added=kept.some(a=>{
@@ -1001,8 +1027,8 @@ export default class Chat extends View {
 
   updateAskEnd(id,how,cx){
     this.loadAskEnds();
-    if(!this.askEnds.some(e=>e.id===id&&e.how==="No longer waiting"))return;
-    this.askEnds=this.askEnds.map(e=>e.id===id&&e.how==="No longer waiting"?{...e,how}:e);
+    if(!this.askEnds.some(e=>e.id===id&&!e.worker&&["No longer waiting",UNKNOWN_END].includes(e.how)))return;
+    this.askEnds=this.askEnds.map(e=>e.id===id&&!e.worker&&["No longer waiting",UNKNOWN_END].includes(e.how)?{...e,how}:e);
     try{localStorage.setItem(`askends:${this.addr}`,JSON.stringify(this.askEnds));}catch{}
     cx.notify();
   }
@@ -1043,24 +1069,27 @@ export default class Chat extends View {
   }
 
   askDecisionCurrent(ask,worker) {
-    if(!this.decisionsReady()||!ask?.req)return false;
+    if(!this.decisionsReady()||!ask?.req||(!this.machine&&approvalChecking(ask.approval)))return false;
     if(worker){
-      const task=this.workerTasks().get(ask.terminal);
-      const listed=(shared("inbox.asks")??[]).find(a=>a.id===ask.id&&a.terminal===ask.terminal);
+      const task=this.workerTasks().get(ask.terminal), state=inboxSnapshot(shared);
+      const listed=state.rows.find(a=>a.id===ask.id&&a.terminal===ask.terminal);
       return !this.machine&&!ask.machine&&this.shownAsks.get(ask.id)===ask&&this.wasks?.includes(ask)&&
-        !this.answeredAsks.has(ask.id)&&task?.ref===ask.ref&&!!listed&&listed.requestHash===ask.requestHash&&
+        !this.answeredAsks.has(ask.id)&&task?.ref===ask.ref&&ask.copiedScope===this.copiedAskScope()&&
+        state.phase==="ready"&&ask.inboxRevision===state.revision&&!!listed&&!listed.hidden&&!listed.unverified&&
+        requestIdentity(listed)===ask.inboxIdentity&&ask.taskBinding===copiedTaskBinding(task)&&
+        taskMatchesRequest(listed,task,terminals().find(t=>t.address===ask.terminal))&&listed.receiptKey===ask.receiptKey&&
         JSON.stringify(listed.approval)===JSON.stringify(ask.approval);
     }
     return this.askRead?.phase==="ready"&&this.askRead.scope===this.askScope()&&this.asks.includes(ask)&&
       ask.sourceAddress===this.addr&&ask.sourceEpoch===this.readEpoch&&(ask.machine??null)===(this.machine??null);
   }
 
-  async verifyAskDecision(ask,worker,revision,approval,hash) {
+  async verifyAskDecision(ask,worker,revision,approval,hash,inboxRevision=ask.inboxRevision) {
     const pendingLog=this.logPending&&!this.path&&!this.chatRead?.good,logLease=this.chatRead?.authority(),askLease=worker?null:this.askRead?.authority();
-    const expected=worker?permissionTaskKey(this.workerTasks().get(ask.terminal)):JSON.stringify(terminalStamp(this.t));
+    const expected=worker?copiedTaskBinding(this.workerTasks().get(ask.terminal)):JSON.stringify(terminalStamp(this.t));
     const current=()=>revision===this.decisionRevision&&(this.chatRead?.permits(logLease)||pendingLog&&this.logPending&&!this.path&&!this.chatRead?.good)&&
-      (worker||this.askRead?.permits(askLease))&&this.askDecisionCurrent(ask,worker)&&requestHash(ask.req)===hash&&
-      JSON.stringify(ask.approval)===approval&&expected===(worker?permissionTaskKey(this.workerTasks().get(ask.terminal)):JSON.stringify(terminalStamp(this.t)));
+      (worker?inboxSnapshot(shared).revision===inboxRevision:this.askRead?.permits(askLease))&&this.askDecisionCurrent(ask,worker)&&requestHash(ask.req)===hash&&
+      JSON.stringify(ask.approval)===approval&&expected===(worker?copiedTaskBinding(this.workerTasks().get(ask.terminal)):JSON.stringify(terminalStamp(this.t)));
     const refused=()=>{throw new Error("The request changed or is not verified. Refresh before deciding.");};
     if(!current())refused();
     const address=worker?ask.terminal:this.addr,machine=ask.machine??this.machine;
@@ -1074,7 +1103,7 @@ export default class Chat extends View {
     if(result.code!==0||terminal?.address!==address||terminal.state!=="live"||!terminal.foreground?.pid||!current())refused();
     if(worker){
       const task=this.workerTasks().get(address);
-      if(!task?.key||!liveTaskTerminal(terminal,{machine:null,slug:task.key.split("#")[0],id:task.id},task))refused();
+      if(!task?.key||!taskMatchesRequest(ask,task,terminal))refused();
     }else if(!this.t||JSON.stringify(terminalStamp(terminal))!==JSON.stringify(terminalStamp(this.t)))refused();
     const {rows}=await this.requestSample(address,machine,ask.id);
     if(machine&&this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
@@ -1085,17 +1114,29 @@ export default class Chat extends View {
     if(machine&&JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,address)))refused();
     const sample=rows[0];
     if(!current()||rows.length!==1||sample.requestHash!==hash||JSON.stringify(sample.approval)!==approval||
-        (!worker&&sample.receipt!==ask.receipt))refused();
+        (worker?receiptKey(...JSON.parse(sample.receipt))!==ask.receiptKey:sample.receipt!==ask.receipt))refused();
   }
 
   startVerifiedPermission(ask,machine,action,cx,run,worker=false) {
     if(!this.askDecisionCurrent(ask,worker))return false;
-    const revision=this.decisionRevision,approval=JSON.stringify(ask.approval),hash=requestHash(ask.req);
-    return startNativePermission(ask,machine,action,cx,async()=>{
-      await this.verifyAskDecision(ask,worker,revision,approval,hash);
-      if(revision!==this.decisionRevision||!this.askDecisionCurrent(ask,worker)||requestHash(ask.req)!==hash||JSON.stringify(ask.approval)!==approval)
+    const revision=this.decisionRevision,approval=JSON.stringify(ask.approval),hash=requestHash(ask.req),inboxRevision=ask.inboxRevision;
+    const origin=worker?null:this.myPane?.();
+    return startNativePermission(ask,machine,action,cx,async workCx=>{
+      await this.verifyAskDecision(ask,worker,revision,approval,hash,inboxRevision);
+      if(worker&&inboxSnapshot(shared).revision!==inboxRevision||revision!==this.decisionRevision||!this.askDecisionCurrent(ask,worker)||requestHash(ask.req)!==hash||JSON.stringify(ask.approval)!==approval)
         throw new Error("The request changed before dispatch.");
-      return run();
+      try { return await run(); }
+      finally {
+        if(!machine && workCx) {
+          // Delivery may be uncertain; observe, never resend. Use the host
+          // job context, not the expired click context.
+          try{
+            setShared(INBOX_REFRESH,{at:Date.now(),id:ask.id,origin});
+            if(!worker&&!this.historyClosed&&ask.sourceAddress===this.addr&&ask.sourceEpoch===this.readEpoch)
+              workCx.spawn(async cx=>{await this.readRequests(cx);});
+          }catch{} // a lost presentation context cannot turn a receipt into a failure
+        }
+      }
     });
   }
 
@@ -1129,7 +1170,7 @@ export default class Chat extends View {
         }
         await answerRemote(machine,ask.id,text,how,ask.req);
       }
-      else await answerAsk(this.askDir,ask.id,text,how,ask.req);
+      else await answerAsk(this.askDir,ask.id,text,action==='terminal'?TERMINAL_END:how,ask.req);
       if (action === 'terminal' && this.addr === address && this.readEpoch === epoch && !this.historyClosed &&
           !(worker ? [...this.shownAsks.values()] : this.asks).some(a=>a.id===ask.id && (a.requestHash??requestHash(a.req))!==hash)) {
         if (worker) this.workerCards.host.toTerminal(ask); else this.toTerminal();
@@ -1159,64 +1200,89 @@ export default class Chat extends View {
     return out;
   }
 
-  // The worker asks to show now, one per task, in its rows' order. From render: a request not
-  // read yet is read right after; one gone without an answer from here gets its quiet line.
+  copiedAskScope() {
+    return JSON.stringify([this.addr,this.readEpoch,this.assistant(),this.feature??null,this.machine??null]);
+  }
+
+  // The Inbox publishes verified open rows AND a bounded exact close journal.
+  // Terminal visibility and task/source replacement are presentation changes,
+  // not evidence of a decision or a closed request.
   workerAsks(cx) {
-    if(this.machine)return [];
-    const by = this.workerTasks();
-    const listed = (shared("inbox.asks") ?? []).filter((a) => by.has(a.terminal));
-    // Inbox refreshes the request-bound status even when this card was read earlier.
-    for (const a of listed) {
-      const old = this.shownAsks.get(a.id);
-      if (old && a.requestHash === old.requestHash) old.approval = a.approval;
-    }
-    const ids = new Set(listed.map((a) => a.id));
-    for (const id of [...this.answeredAsks]) if (!ids.has(id)) this.answeredAsks.delete(id);
-    const gone = [...this.shownAsks.values()].filter((a) => !ids.has(a.id));
-    const unread = listed.filter((a) => (!this.shownAsks.has(a.id) || a.requestHash && a.requestHash !== this.shownAsks.get(a.id).requestHash) && !this.readingAsks.has(a.id));
-    if (gone.length || unread.length) {
-      for (const a of gone) this.shownAsks.delete(a.id);
-      for (const a of unread) this.readingAsks.add(a.id);
-      this.workerCards.keep([...this.shownAsks.keys(), ...unread.map((a) => a.id)]);
-      cx.timer.after(0, (cx) => cx.spawn(async (cx) => {
-        for (const a of gone) {
-          if (a.answered) continue;
-          const how = (await readTextFile(`${this.askDir}/end/${a.id}`).catch(() => null))?.trim();
-          this.workerAskEnded(a, how || "No longer waiting");
-        }
-        for (const a of unread) {
-          const x = by.get(a.terminal);
-          const text = await readTextFile(`${this.askDir}/req/${a.id}.json`).catch(() => null);
-          this.readingAsks.delete(a.id);
-          if (text === null) continue;
-          let req = null;
-          try { req = JSON.parse(text); } catch {}
-          const w = req ? words(req) : { kind: "permission", title: UNREAD_APPROVAL, detail: "", unread: true };
-          const hash = requestHash(req);
-          if ((shared("inbox.asks") ?? []).some((b) => b.id === a.id && b.terminal === a.terminal && (!b.requestHash || b.requestHash === hash))) this.shownAsks.set(a.id, { id: a.id, terminal: a.terminal, req, requestHash: hash, words: w, approval: a.requestHash === hash ? a.approval : permissionStatus(req, undefined), ref: x.ref, title: x.title, at: this.shownAsks.get(a.id)?.at ?? Date.now() });
-        }
-        this.workerCards.refreshPermissionFocus?.([...this.shownAsks.values()]);
-        cx.notify();
-      }));
-    }
-    const order = this.taskOrder ?? [];
-    const rank = (a) => { const i = order.indexOf(a.ref); return i < 0 ? order.length : i; };
-    const out = [];
-    for (const a of [...this.shownAsks.values()].sort((a, b) => rank(a) - rank(b) || (a.id < b.id ? -1 : 1))) {
-      if (!this.answeredAsks.has(a.id) && !out.some((b) => b.ref === a.ref)) out.push(a);
-    }
-    // A worker asking for a secret (secret-card.js): its masked card too, when it asks nothing else.
-    for (const [address, x] of by) {
-      for (const s of this.secretCards.items(address)) {
-        if (!out.some((b) => b.ref === x.ref)) out.push({ id: `secret:${address}:${s.name}`, terminal: address, ref: x.ref, title: x.title, words: { kind: "secret", title: `Secret: ${s.name}` }, secret: s });
+    if(this.machine||this.historical)return [];
+    const by=this.workerTasks(),scope=this.copiedAskScope(),state=inboxSnapshot(shared),all=terminals();
+    const ownerOf=address=>all.find(t=>t.address===address);
+    const listed=state.rows.filter(a=>taskMatchesRequest(a,by.get(a.terminal),ownerOf(a.terminal)));
+    const ids=new Set(listed.map(a=>a.id));
+    const sameTask=a=>a.taskBinding===copiedTaskBinding(by.get(a.terminal))||(this.spaceTasks??[]).some(t=>copiedTaskBinding(t)===a.taskBinding);
+    const valid=(a,row)=>a.copiedScope===scope&&a.inboxIdentity===requestIdentity(row)&&sameTask(a);
+    let changed=false;
+    for(const [id,a] of this.shownAsks) {
+      const row=state.rows.find(b=>b.id===id), terminal=ownerOf(a.terminal);
+      const available=!!row&&taskMatchesRequest(row,by.get(a.terminal),terminal);
+      // Missing owner data is unavailable, not a close. A *known* different
+      // owner, or a changed task/view scope, must not inherit this card.
+      if(row&&valid(a,row)&&(available||!requestOwner(terminal))) {
+        // An equal recovery does not replace the request or its focus.
+        a.approval=row.approval; a.receiptKey=row.receiptKey; a.inboxRevision=state.revision;
+        a.stale=state.phase!=="ready"||row.unverified||!available; a.hidden=row.hidden;ids.add(id);
+        continue;
       }
+      const close=state.phase==="ready"&&state.closed.find(e=>requestIdentity(e)===a.inboxIdentity);
+      if(close&&a.copiedScope===scope&&!a.answered&&sameTask(a))
+        this.workerAskEnded(a,close.how,close.endedAt);
+      this.shownAsks.delete(id);this.answeredAsks.delete(id);changed=true;
     }
+    // Repair only the unknown line for a previously observed exact copied
+    // request. The close time, creation time and original task stay put.
+    if(state.phase==="ready"&&state.closed.length) {
+      this.loadAskEnds();
+      const next=this.askEnds.map(e=>{
+        if(!e.worker||!pendingEnd(e)||Date.now()-e.endedAt>=END_WINDOW)return e;
+        const close=state.closed.find(c=>requestIdentity(c)===e.inboxIdentity&&c.endedAt===e.endedAt);
+        return close&&close.how!==e.how&&close.how!==UNKNOWN_END?{...e,how:close.how}:e;
+      });
+      if(next.some((e,i)=>e!==this.askEnds[i])){this.askEnds=next;try{localStorage.setItem(`askends:${this.addr}`,JSON.stringify(next));}catch{}}
+    }
+    const unread=state.phase==="ready"?listed.filter(a=>!a.unverified&&!a.hidden&&!this.shownAsks.has(a.id)&&!this.readingAsks.has(a.id)):[];
+    if(changed||unread.length) {
+      for(const a of unread)this.readingAsks.add(a.id);
+      this.workerCards.keep([...this.shownAsks.keys(),...unread.map(a=>a.id)]);
+    }
+    if(unread.length)cx.timer.after(0,cx=>cx.spawn(async cx=>{
+      let retry=false;
+      for(const a of unread) {
+        const task=by.get(a.terminal),binding=copiedTaskBinding(task);
+        let req;
+        try{req=JSON.parse(await readTextFile(`${this.askDir}/req/${a.id}.json`));}catch{}
+        this.readingAsks.delete(a.id);
+        const latest=inboxSnapshot(shared),row=latest.rows.find(b=>requestIdentity(b)===requestIdentity(a));
+        const nowTask=this.workerTasks().get(a.terminal);
+        if(!req||requestHash(req)!==a.requestHash){retry=true;continue;}
+        if(!row||latest.phase!=="ready"||row.hidden||row.unverified||
+            this.historyClosed||scope!==this.copiedAskScope()||binding!==copiedTaskBinding(nowTask)||
+            !taskMatchesRequest(row,nowTask,terminals().find(t=>t.address===a.terminal)))continue;
+        this.shownAsks.set(a.id,{id:a.id,terminal:a.terminal,owner:a.owner,req,requestHash:a.requestHash,words:words(req),approval:row.approval,
+          receiptKey:row.receiptKey,inboxIdentity:requestIdentity(row),inboxRevision:latest.revision,copiedScope:scope,taskBinding:binding,
+          ref:task.ref,title:task.title,at:askAt(a.id)});
+      }
+      this.workerCards.refreshPermissionFocus?.([...this.shownAsks.values()]);
+      if(retry)cx.timer.after(500,cx=>cx.notify());else cx.notify();
+    }));
+    const order=this.taskOrder??[];
+    const rank=a=>{const i=order.indexOf(a.ref);return i<0?order.length:i;};
+    const out=[];
+    for(const a of [...this.shownAsks.values()].sort((a,b)=>rank(a)-rank(b)||(a.id<b.id?-1:1))) {
+      if(ids.has(a.id)&&!a.hidden&&!this.answeredAsks.has(a.id)&&!out.some(b=>b.taskBinding===a.taskBinding))out.push(a);
+    }
+    // A worker asking for a secret: unchanged, separate masked cards.
+    for(const [address,x] of by)for(const secret of this.secretCards.items(address))
+      if(!out.some(b=>b.ref===x.ref))out.push({id:`secret:${address}:${secret.name}`,terminal:address,ref:x.ref,title:x.title,words:{kind:"secret",title:`Secret: ${secret.name}`},secret});
     return out;
   }
 
   // Answered on its card here: the same delivery as the worker's own chat (answerAsk()).
   replyWorker(ask, text, cx) {
-    if(this.machine||ask.machine)return false; // copied remote permission cards never use local paths
+    if(this.machine||ask.machine||!this.askDecisionCurrent(ask,true))return false; // stale or copied remote cards never deliver
     const where = howAnswered(ask, text, "in the Assistant's chat");
     if (ask.words.kind === "permission" && ask.req) {
       if (this.shownAsks.get(ask.id) !== ask || !this.wasks?.includes(ask)) return false;
@@ -1236,10 +1302,11 @@ export default class Chat extends View {
   }
 
   // A worker's ask closed: its quiet line here, with its task.
-  workerAskEnded(ask, how) {
+  workerAskEnded(ask, how, endedAt=Date.now()) {
     this.loadAskEnds();
-    if (this.askEnds.some((e) => e.id === ask.id)) return;
-    this.askEnds = [...this.askEnds, { id: ask.id, title: `${ask.ref} · ${ask.words.title}`, how, at: this.afterNews(ask.ref, askAt(ask.id)), endedAt:Date.now() }].slice(-20);
+    if (this.askEnds.some(e=>e.id===ask.id)) return;
+    this.askEnds = [...this.askEnds, { id:ask.id, title:`${ask.ref} · ${ask.words.title}`, how, at:this.afterNews(ask.ref,askAt(ask.id)), endedAt,
+      worker:true,inboxIdentity:ask.inboxIdentity }].slice(-20);
     try { localStorage.setItem(`askends:${this.addr}`, JSON.stringify(this.askEnds)); } catch {}
   }
 
@@ -1276,7 +1343,11 @@ export default class Chat extends View {
   askTimelineCard(ask, owner, at, opts, task = null) {
     const permission = ask.words.kind === "permission"
       ? permissionBinding(ask, owner, ask.terminal ?? this.addr, ask.machine ?? this.machine, task) : undefined;
-    const parts = owner.strips(ask, opts);
+    const parts = ask.stale&&owner===this.workerCards&&!permission ? [
+      {key:"head",kind:"head",who:opts.who,neutral:true,links:[]},
+      {key:"title",kind:"title",text:ask.words.title},
+      {key:"status",kind:"status",text:"Request unavailable · refresh",attention:false}
+    ] : owner.strips(ask, opts);
     return {id: `card:${ask.id}`, at, owner, ask, question: ask.words.kind === "questions", permission,
       strips: permission ? permissionLayout(parts, this.width, this.column()) : parts};
   }
@@ -1971,18 +2042,26 @@ export default class Chat extends View {
   refreshChat(cx) {
     if(!this.addr||this.historyClosed||this.chatRead?.manual)return;
     const address=this.addr,epoch=this.readEpoch;
+    if(!this.historical&&!this.machine&&this.assistant())setShared(INBOX_REFRESH,{at:Date.now()});
     cx.spawn(async cx=>{
-      await this.readLatest(cx,true,true);
-      if(this.historyClosed||this.addr!==address||this.readEpoch!==epoch)return;
-      if(this.chatRead?.phase==="ready"&&this.earlierError)this.loadEarlier(cx);
-      if(!this.historical&&this.askRead?.error)await this.readRequests(cx,true);
+      // Independent read lanes: a slow log lookup does not delay the local
+      // approval inventory refresh, and neither path runs maintenance.
+      const requests=!this.historical&&!this.machine?this.readRequests(cx,true):null;
+      try{
+        await this.readLatest(cx,true,true);
+        if(this.historyClosed||this.addr!==address||this.readEpoch!==epoch)return;
+        if(this.chatRead?.phase==="ready"&&this.earlierError)this.loadEarlier(cx);
+        if(this.machine&&!this.historical&&this.askRead?.error)await this.readRequests(cx,true);
+      }finally{await requests;}
     });
   }
 
   refreshBar(t) {
     const scope=this.readScope();
     const click=(_e,cx)=>{cx.stop_propagation();if(!this.historyClosed&&scope===this.readScope())this.refreshChat(cx);};
+    const inbox=!this.machine&&this.assistant()&&!this.historical?inboxSnapshot(shared):null;
     const statuses=[
+      ...(inbox&&["stale","error","refreshing"].includes(inbox.phase)?[{key:"worker-asks",label:"Worker requests — decisions unavailable",phase:inbox.phase,hasGood:inbox.rows.length>0,error:inbox.phase==="refreshing"?null:"Request inventory unavailable"}]:[]),
       {key:"log",label:this.chatRead?.error&&!this.logPending?"Recorded messages — decisions unavailable":"Recorded messages",...(this.chatRead?.status??{phase:"pending"})},
       ...(this.preparationError?[{key:"prepare",label:"Prepare conversation — decisions unavailable",phase:"stale",hasGood:!!this.history?.snapshot,error:this.preparationError.error}]:[]),
       ...(this.earlierError?[{key:"earlier",label:"Earlier messages",phase:"stale",hasGood:!!this.conv,error:this.earlierError}]:[]),
@@ -4217,7 +4296,7 @@ export default class Chat extends View {
       this.historyRevision??0,this.firstTask,this.taskRef,this.machine,this.remoteTaskError??false,this.historical,this.t?.template,this.t?.cwd,this.t?.foreground?.cwd,
       this.t?.labels?.["herdr.task"],this.t?.labels?.["herdr.role"],this.t?.labels?.["herdr.space"],this.t?.labels?.["herdr.coordinator.space"],
       screenSig,machineSig,this.asks,
-      JSON.stringify((this.wasks??[]).map(a=>[a.id,a.terminal,a.ref,a.secret?.kept,a.requestHash,a.approval,
+      JSON.stringify((this.wasks??[]).map(a=>[a.id,a.terminal,a.ref,a.secret?.kept,a.requestHash,a.approval,a.inboxRevision,a.stale,a.inboxIdentity,a.taskBinding,
         a.words?.kind==="permission" ? permissionTaskKey(by.get(a.terminal)) : null])),
       ...(this.wasks??[]).filter(a=>a.words?.kind==="permission"),
       (this.sasks??[]).map(a=>`${a.name}:${a.kept}`).join("|"),this.measureGen??0];
@@ -4269,7 +4348,7 @@ export default class Chat extends View {
         !this.wasks?.includes(ask) || this.shownAsks?.get(id) !== ask) return false;
     const task = this.workerTasks().get(ask.terminal);
     if (!task || task.ref !== ask.ref || binding.task !== permissionTaskKey(task)) return false;
-    const listed = (shared("inbox.asks") ?? []).find(a => a.id === id && a.terminal === ask.terminal);
+    const listed = inboxSnapshot(shared).rows.find(a => a.id === id && a.terminal === ask.terminal);
     return matchesPermission(binding, ask, owner, ask.terminal, ask.machine ?? this.machine)
       && matchesInbox(binding, listed);
   }
@@ -4292,7 +4371,10 @@ export default class Chat extends View {
     if (!row.permission) return row;
     const current = this.currentPermissionRow(plan,row,contextCurrent);
     const s = presentPermissionStrip(row.s,row.owner.host.presentation?.(row.ask));
-    return !current ? {...row,s:unavailablePermissionStrip(s)} : s === row.s ? row : {...row,s};
+    const stale=row.owner===this.workerCards ? inboxSnapshot(shared).phase!=="ready"||row.ask.stale : this.askRead?.phase==="stale"||this.askRead?.phase==="error";
+    // Checking is a neutral status-only card, not a stale actionable card.
+    if(!stale&&!this.machine&&approvalChecking(row.ask.approval)&&s.kind!=="permission-controls")return s===row.s?row:{...row,s};
+    return !current ? {...row,s:unavailablePermissionStrip(s,stale)} : s === row.s ? row : {...row,s};
   }
 
   noteHistoryPress(plan, e, cx, paintedPermissions) {
@@ -4325,7 +4407,7 @@ export default class Chat extends View {
       if((row?.kind==="queued"||row?.kind==="pending"&&row.failed)&&
           (!this.decisionsReady()||paintedPermissions?.get("authority")!==this.decisionRevision))return;
       if(row?.kind==="cardstrip"&&row.ask&&(!this.decisionsReady()||paintedPermissions?.get("authority")!==this.decisionRevision||
-          row.owner===this.cards&&!this.askDecisionCurrent(row.ask,false)))return;
+          (row.owner===this.cards&&!this.askDecisionCurrent(row.ask,false)||row.owner===this.workerCards&&!this.askDecisionCurrent(row.ask,true))))return;
       // News-only refreshes leave the rest of the committed layout interactive,
       // but an old Review/Needs-you action must not act on a new task state.
       if (this.historyCurrent(plan) && (row?.kind !== "tasknews" || plan.source?.[0] === this.historyTaskInputs().news)) this.clickRow(key, plan.rows, cx, sizes);
@@ -4362,7 +4444,7 @@ export default class Chat extends View {
 
   historyKeyCurrent(plan, ask, owner, paintedPermissions) {
     if (!this.historyCurrent(plan)||paintedPermissions?.get("authority")!==this.decisionRevision||!this.decisionsReady()) return false;
-    if (ask.words?.kind !== "permission") return owner!==this.cards||this.askDecisionCurrent(ask,false);
+    if (ask.words?.kind !== "permission") return owner===this.workerCards?this.askDecisionCurrent(ask,true):owner!==this.cards||this.askDecisionCurrent(ask,false);
     if (owner.keyedFrame?.owner !== plan.owner || owner.keyedFrame?.scope !== plan.scope) return false;
     const row = plan?.index.get(`cs:card:${ask.id}:head`);
     const current = this.currentPermissionRow(plan, row);

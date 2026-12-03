@@ -1,3 +1,5 @@
+import { RefreshLane } from "./core/pane-refresh.js";
+import { INBOX_REQUESTS, INBOX_REFRESH, TERMINAL_END, inboxSnapshot, requestOwner, ownerMatches, projectNativeRequests, requestedEnds, NATIVE_REQUEST_SAMPLE, parseNativeRequests, requestPollMs } from "./native-requests.js";
 import { BoundedWait, DISPOSED } from "./bounded-wait.js";
 import { openWorkerView } from './task-view.js';
 // What needs the person, from every space and machine: the Tasks panel's "Needs you" (mods/tasks;
@@ -34,9 +36,9 @@ import { openWorkerView } from './task-view.js';
 // Shared: the source is lib/inbox.js; bin/sync-shared copies it into each mod in lib/COPIES.
 // Edit lib/inbox.js, never a mod's copy, then run bin/sync-shared.
 
+import { requestHash, words } from "./core/asks.js";
 import { LINE_MAX, REASONS, fit, reqReason, reportReason } from "./core/needs.js";
 import { SH } from "./core/paths.js";
-import { permissionStatus, requestHash } from "./core/asks.js";
 import { dirsReady } from "./dirs.js";
 import { notifies, spaceOfTerminal } from "./notify.js";
 import { toast, toastWho as whoOf } from "./ui.js";
@@ -84,32 +86,63 @@ const alerted = new Set(), seenAt = new Map();
 
 export function startInbox(cx) {
   if (started?.deref()) return;
-  const wait = new BoundedWait();
+  const wait = new BoundedWait(), lane = new RefreshLane(ASKS());
   const timers = [];
+  let refresh = shared(INBOX_REFRESH), maintenance = false;
+  const previous = inboxSnapshot(shared);
+  lane.ownerEpoch=(previous.engine??0)+1;
+  const owns=()=>!lane.disposed&&inboxSnapshot(shared).engine===lane.ownerEpoch;
+  put(INBOX_REQUESTS,{...previous,engine:lane.ownerEpoch,phase:previous.rows.length?"stale":"pending",revision:previous.revision+1});
+  const maintain = cx => {
+    if (maintenance || !owns()) return;
+    maintenance = true;
+    cx.spawn(async () => { try { await maintainAsks(owns); } catch {} finally { maintenance=false; } });
+  };
   const engine = { dispose() {
     if (started?.deref() === engine) started = null;
-    wait.dispose();
+    if(owns()){
+      const state=inboxSnapshot(shared);
+      put(INBOX_REQUESTS,{...state,phase:state.rows.length?"stale":"pending",revision:state.revision+1});
+    }
+    wait.dispose(); lane.dispose();
     for (const timer of timers) timer.cancel();
     timers.length = 0;
   } };
   started = new WeakRef(engine);
   cx.spawn(async (cx) => {
-    await exec("sh", ["-c", 'mkdir -p "$1/open" "$1/req" "$1/ans"', "x", ASKS()]).catch(() => {});
+    await exec("sh", ["-c", 'mkdir -p "$1/open" "$1/req" "$1/ans" "$1/end"', "x", ASKS()]).catch(() => {});
+    maintain(cx);
     try { for (;;) {
-      await flags().catch(() => {});
-      await readAsks().catch(() => {});
-      const got = await wait.next(cx, `${ASKS()}/req`, () => watchFolder(`${ASKS()}/req`), 4000, () => null);
-      if (got === DISPOSED) return;
+      const key = `${ASKS()}/req`;
+      // Arm the watch before sampling so a sidecar/close arriving during a
+      // read causes a trailing observation rather than a full poll delay.
+      const open = () => { try { return watchFolder(key); } catch(e) { return Promise.reject(e); } };
+      wait.prepare(key,open);
+      await readAsks(lane);
+      if (lane.disposed) return;
+      const state=inboxSnapshot(shared),interval=requestPollMs(state.rows,state.closed,4000);
+      const failed=Symbol("request watch failed");
+      const got=await wait.next(cx,key,open,interval,()=>failed);
+      if(got===DISPOSED||!owns())return;
+      if(got?.value===failed)await cx.sleep(interval);
     } } finally { engine.dispose(); }
   });
   cx.spawn(async () => { await readTasks().catch(() => {}); });
   // Agents' alerts (herdr-task alert): labels, so no program to run; a look each second.
   timers.push(cx.timer.every(1000, () => agentAlerts()));
+  // Lifecycle maintenance is not a refresh. Manual and receipt-triggered
+  // reads below never touch flags, prune files, or release a hook.
+  timers.push(cx.timer.every(4000, maintain));
   timers.push(cx.timer.every(20000, (cx) => cx.spawn(async () => { await readTasks().catch(() => {}); })));
   // A thread asked for (shared "chat.threadreq") that no coordinator chat took within 1.5 s
   // (none open in that space, or it shows its terminal): go to the worker itself instead.
   let fellBack = null;
-  timers.push(cx.timer.every(500, () => {
+  timers.push(cx.timer.every(500, (cx) => {
+    const next = shared(INBOX_REFRESH);
+    if (next !== refresh && !same(next,refresh)) {
+      refresh=next;
+      cx.spawn(async()=>{await readAsks(lane,true);});
+    }
     const q = shared("chat.threadreq");
     if (!q?.terminal || q.at === fellBack || shared("chat.threadack") === q.at) return;
     const age = Date.now() - q.at;
@@ -126,49 +159,100 @@ async function flags() {
   if (off.length) await exec("sh", ["-c", 'cd "$1/open" && shift && touch -- "$@"', "x", ASKS(), ...off]);
 }
 
-// The waiting requests (<terminal>.<time>.<hook pid>.json): one whose hook is gone is dropped.
-async function readAsks() {
-  const r = await exec("sh", ["-c", 'cd "$1/req" 2>/dev/null || exit 0; for f in *.json; do [ -f "$f" ] || continue; p=${f%.json}; p=${p##*.}; if kill -0 "$p" 2>/dev/null; then echo "$f"; else rm -f "$f"; fi; done; true', "x", ASKS()]);
-  const ids = r.stdout.split("\n").filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).sort();
-  const asks = await Promise.all(ids.map(async (id) => {
-    let req; try { req = JSON.parse(await readTextFile(`${ASKS()}/req/${id}.json`)); } catch {}
-    const metadata = await readTextFile(`${ASKS()}/req/${id}.status`).catch(() => null);
-    const advice = await readTextFile(`${ASKS()}/req/${id}.advice`).catch(() => null);
-    return { id, terminal: id.split(".")[0], ...(req ? { requestHash: requestHash(req), approval: permissionStatus(req, metadata, advice, id) } : {}) };
-  }));
-  // Codex's (it waits on the hook) that came on screen as a terminal goes back to it; Claude's
-  // terminal shows its prompt anyway, and releasing it would close its card on the web too.
-  const shown = asks.filter((a) => onScreen(a.terminal));
-  if (shown.length) {
-    const r = await exec("sh", ["-c", 'cd "$1/req" && shift && for i; do grep -q \'"turn_id"\' "$i.json" 2>/dev/null && echo "$i"; done; true', "x", ASKS(), ...shown.map((a) => a.id)]).catch(() => null);
-    for (const id of (r?.stdout ?? "").split("\n").filter(Boolean)) await release(id);
+// Maintenance retains the existing lifecycle behavior, but does not supply
+// inventory truth. In particular, terminal visibility is not a closure.
+async function maintainAsks(owns) {
+  if(!owns())return;
+  await flags().catch(() => {});
+  if(!owns())return;
+  // Old dead-hook files are cleaned independently of observational reads.
+  // A permission/probe failure is not proof the hook died.
+  await exec("python3",["-c",String.raw`
+import os, re, sys
+for name in os.listdir(sys.argv[1]):
+    match = re.fullmatch(r'[\w.-]+\.\d+\.([1-9]\d*)\.json', name)
+    if not match: continue
+    try: os.kill(int(match[1]), 0)
+    except ProcessLookupError:
+        try: os.unlink(os.path.join(sys.argv[1], name))
+        except FileNotFoundError: pass
+    except PermissionError: pass
+`,`${ASKS()}/req`],{timeout:15000}).catch(()=>{});
+  const state = inboxSnapshot(shared);
+  if(!owns()||state.phase!=="ready")return;
+  const all=terminals(), candidates=state.rows.filter(a=>a.codex&&!a.unverified&&ownerMatches(a,all.find(k=>k.address===a.terminal))&&onScreen(a.terminal));
+  if(!candidates.length)return;
+  // Recheck actual open rows separately from publication. Never use a
+  // retained row alone to release an already answered or changed request.
+  const sample=parseNativeRequests(await exec("python3",["-c",NATIVE_REQUEST_SAMPLE,ASKS()],{timeout:15000}),[]);
+  for(const a of candidates)if(owns()&&sample.rows.some(r=>r.id===a.id&&r.requestHash===a.requestHash)&&
+    ownerMatches(a,terminals().find(k=>k.address===a.terminal))&&onScreen(a.terminal))await release(a.id);
+}
+
+// Single read lane: only a complete verified sample publishes a new set of
+// rows/closures. Equal recovery changes authority without losing the rows.
+async function readAsks(lane, manual=false) {
+  const owns=()=>!lane.disposed&&(lane.ownerEpoch===undefined||inboxSnapshot(shared).engine===lane.ownerEpoch);
+  if(!owns())return;
+  await lane.request(async ticket => {
+    const previous = inboxSnapshot(shared), ended = requestedEnds(previous);
+    const before = new Map(terminals().map(t=>[t.address,requestOwner(t)]));
+    const sample = parseNativeRequests(await exec("python3", ["-c", NATIVE_REQUEST_SAMPLE, ASKS(), ...ended], {timeout:15000}), ended);
+    const after = new Map(terminals().map(t=>[t.address,requestOwner(t)]));
+    for(const row of sample.rows) if(!same(before.get(row.terminal),after.get(row.terminal)))throw new Error("Request owner changed during observation.");
+    if(!owns()||!lane.current(ticket))return {ok:false,error:"Request source changed."};
+    const data=projectNativeRequests(sample,previous,after,onScreen,req=>words(req).kind==="permission"?REASONS.permission:words(req).kind==="plan"?REASONS.plan:REASONS.question);
+    return {ok:true,data,contentKey:JSON.stringify(data)};
+  }, ({content,status,authority}) => {
+    if(!owns())return;
+    const previous=inboxSnapshot(shared), data=lane.good?.data??previous;
+    const next={engine:previous.engine,phase:lane.phase==="error"&&data.rows.length?"stale":lane.phase,revision:previous.revision+(authority||status?1:0),rows:data.rows,closed:data.closed};
+    put(INBOX_REQUESTS,next);
+    if(lane.phase!=="ready")return;
+    // No new alert, count transition, or forget-on-failure. One alert per
+    // exact row, only after verified attention. The old three-second delay
+    // remains an alert de-duplication window, not an actionability delay.
+    const now=Date.now(), left=next.rows.filter(a=>!a.hidden&&!a.unverified);
+    for(const a of left) {
+      if(!seenAt.has(a.id))seenAt.set(a.id,now);
+      else if(a.approval?.attention!==false && now-seenAt.get(a.id)>=3000 && !alerted.has(a.id)){alerted.add(a.id);alert(a).catch(()=>{});}
+    }
+    for(const id of seenAt.keys())if(!next.rows.some(a=>a.id===id)){seenAt.delete(id);alerted.delete(id);}
+  },{manual});
+  // A successful equal poll still runs the delayed alert check, without
+  // publishing a new revision or re-preparing any cards.
+  const state=inboxSnapshot(shared);
+  if(owns()&&lane.phase==="ready")for(const a of state.rows){
+    if(a.hidden||a.unverified||a.approval?.attention===false||!seenAt.has(a.id)||Date.now()-seenAt.get(a.id)<3000||alerted.has(a.id))continue;
+    alerted.add(a.id);alert(a).catch(()=>{});
   }
-  const left = asks.filter((a) => !onScreen(a.terminal));
-  // A few seconds in, an ask Herdr shows no agent waiting for gets its own alert.
-  const now = Date.now();
-  for (const a of left) {
-    if (!seenAt.has(a.id)) seenAt.set(a.id, now);
-    else if (a.approval?.attention !== false && now - seenAt.get(a.id) >= 3000 && !alerted.has(a.id)) { alerted.add(a.id); alert(a).catch(() => {}); }
-  }
-  for (const id of seenAt.keys()) if (!left.some((a) => a.id === id)) { seenAt.delete(id); alerted.delete(id); }
-  put("inbox.asks", left);
 }
 
 // No decision: Claude asks in its terminal.
-const release = (id) => writeTextFile(`${ASKS()}/ans/${id}.json`, "", null).catch(() => {});
+async function release(id) {
+  // The existing hand-back is an exclusive empty response (null expects a
+  // new file). Write its informational receipt only after that claim wins.
+  // A late receipt can explain the hand-back; it cannot decide anything.
+  try{await writeTextFile(`${ASKS()}/ans/${id}.json`,"",null);}catch{return;}
+  await writeTextFile(`${ASKS()}/end/${id}`,`${TERMINAL_END}\n`,null).catch(()=>{});
+}
 
 // A new ask nobody's chat shows: the sound and toast an agent needing you gets, unless Herdr
 // already gave them (the agent shows as blocked). An open chat alerts by itself. It says why, as
 // the Tasks row does.
 async function alert(a) {
+  const state=inboxSnapshot(shared);
+  if(state.phase!=="ready"||!state.rows.some(r=>r.id===a.id&&r.requestHash===a.requestHash&&!r.unverified&&!r.hidden)||!ownerMatches(a,terminals().find(k=>k.address===a.terminal)))return;
   if (chatOf(a.terminal) || threadShown(a.terminal) || terminals().find((k) => k.address === a.terminal)?.status === "blocked") return;
   // An Assistant whose space's Notify is Off stays quiet.
   if (!notifies(terminals().find((k) => k.address === a.terminal), "need")) return;
-  let req = null;
-  try { req = JSON.parse(await readTextFile(`${ASKS()}/req/${a.id}.json`) ?? ""); } catch {}
+  let req;try{req=JSON.parse(await readTextFile(`${ASKS()}/req/${a.id}.json`));}catch{return;}
+  const latest=inboxSnapshot(shared),current=latest.rows.find(r=>r.id===a.id&&r.requestHash===a.requestHash);
+  if(requestHash(req)!==a.requestHash||latest.phase!=="ready"||!current||current.hidden||current.unverified||current.approval?.attention===false)return;
+  const k=terminals().find(x=>x.address===a.terminal);
+  if(!ownerMatches(a,k)||chatOf(a.terminal)||threadShown(a.terminal)||k?.status==="blocked"||!notifies(k,"need"))return;
   if (settings()?.sounds?.enabled !== false) playSound("blocked");
-  const k = terminals().find((x) => x.address === a.terminal);
-  toast({ title: `${whoOf(k)} · Needs you`, body: req ? reqReason(req) : REASONS.question, level: "alert",
+  toast({ title: `${whoOf(k)} · Needs you`, body: reqReason(req), level: "alert",
     action: { name: "tabs-tasks.inbox", args: {} } });
 }
 
@@ -314,10 +398,15 @@ async function json(cmd, args) {
 // Every item now, most urgent first: asks and waiting agents, then problems. These are Tasks'
 // "Needs you" and the red counts; a task ready to merge isn't one (it's in Ready: ready()).
 export function items() {
-  const asks = shared("inbox.asks") ?? [];
-  const asking = new Set(asks.map((a) => a.terminal));
-  const out = asks.filter(a => a.approval?.attention !== false).map((a) => ({ key: `ask:${a.id}`, kind: "ask", id: a.id, terminal: a.terminal, at: Number(a.id.split(".")[1]) * 1000 || 0 }));
-  const all = terminals();
+  const state = inboxSnapshot(shared), all = terminals();
+  const by = new Map(all.map(t=>[t.address,t]));
+  const asks = state.rows.filter(a=>a.owner&&(!requestOwner(by.get(a.terminal))||ownerMatches(a,by.get(a.terminal))));
+  const asking = new Set(asks.filter(a=>!a.hidden||a.approval?.attention===false).map(a=>a.terminal));
+  const out = asks.filter(a=>!a.hidden && a.approval?.attention!==false).map(a=>({
+    key:`ask:${a.id}`,kind:"ask",id:a.id,terminal:a.terminal,owner:a.owner,requestHash:a.requestHash,taskKey:a.owner.task,inboxRevision:state.revision,
+    stale:state.phase!=="ready"||a.unverified||!ownerMatches(a,by.get(a.terminal)),why:state.phase!=="ready"||a.unverified||!ownerMatches(a,by.get(a.terminal))?"Request unavailable · refresh":a.reason,
+    at:Number(a.id.split(".").at(-2))*1000||0
+  }));
   forgetUnblocked(all);
   for (const k of all)
     if (k.state === "live" && k.status === "blocked" && !asking.has(k.address))
@@ -337,7 +426,7 @@ export const count = () => items().length;
 function taskItem(item) {
   if(item.folder && item.ref)return item;
   if(!item.terminal)return null;
-  const found=(shared("inbox.tasks")??[]).filter(t=>t.live?.includes(item.terminal));
+  const found=(shared("inbox.tasks")??[]).filter(t=>t.live?.includes(item.terminal)&&(!item.owner||t.taskKey===item.owner.task));
   return found.length===1?found[0]:null;
 }
 function featureItem(item) {

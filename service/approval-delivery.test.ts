@@ -3,6 +3,7 @@ import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,existsSync,rmSync} from
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {permissionStatus,requestHash,words} from '../core/asks.js';
+import * as nativeRequests from '../mods/chat/native-requests.js';
 import {RefreshLane} from '../core/pane-refresh.js';
 import {Compat} from './compat.ts';
 import {Asks} from './asks.ts';
@@ -27,22 +28,26 @@ test('real helper hand-back race and Advice persistence reach native and web con
   // transport/liveness check; feed its real persisted receipts to Chat's
   // strict request adapter and lane.
   const exec=async()=>({code:0,stdout:JSON.stringify({complete:true,rows:[[f.id,read(f.path),read(f.path.replace('.json','.status')),read(f.path.replace('.json','.advice'))]],ends:(native.asks.length?[[f.id,null]]:[])})});
-  const C=new Function('exec','words','permissionStatus','requestHash','RefreshLane','ASK_SNAPSHOT','UNREAD_APPROVAL',
-    `return class {${['readAsks','readRequests','requestSample','askScope'].map(method).join('\n')}}`)(exec,words,permissionStatus,requestHash,RefreshLane,'inert','Approval request details unavailable');
+  const C=new Function(...Object.keys(nativeRequests),'exec','words','permissionStatus','requestHash','RefreshLane','ASK_SNAPSHOT','UNREAD_APPROVAL',
+    `return class {${['readAsks','readRequests','requestSample','askScope'].map(method).join('\n')}}`)(...Object.values(nativeRequests),exec,words,permissionStatus,requestHash,RefreshLane,'inert','Approval request details unavailable');
   const native:any=new C();Object.assign(native,{addr:'fixture-worker',askDir:join(f.app,'data/chat-asks'),asks:[],askEnds:[],loadAskEnds(){},cards:{keep(){}},askAlert(){},askEnded(){}});
   // The owning Feature Assistant sees a worker card through the shared inbox,
   // rather than through its own terminal's local request reader.
   const inboxSource=readFileSync(new URL('../lib/inbox.js',import.meta.url),'utf8');
-  const start=inboxSource.indexOf('async function readAsks()'),inboxMethod=inboxSource.slice(start,inboxSource.indexOf('\n}',start)+2);
-  let listed:any[]=[];
-  const inbox=new Function('exec','readTextFile','ASKS','requestHash','permissionStatus','onScreen','seenAt','alerted','put',inboxMethod+';return readAsks;')(
-   async()=>({stdout:f.id+'.json\n'}),async(p:string)=>{try{return readFileSync(p,'utf8')}catch{return null}},()=>join(f.app,'data/chat-asks'),requestHash,permissionStatus,()=>false,new Map(),new Set(),(_key:string,value:any[])=>{listed=value});
-  const workerAt=source.indexOf('  workerAsks('),workerMethod=source.slice(workerAt,source.indexOf('\n  }',workerAt)+4);
-  const W=new Function('shared','requestHash','permissionStatus',`return class {${workerMethod}}`)(()=>listed,requestHash,permissionStatus);
-  const worker:any=new W();Object.assign(worker,{workerTasks:()=>new Map([['fixture-worker',{ref:'FIX-1'}]]),shownAsks:new Map([[f.id,{id:f.id,req:f.request,requestHash:f.requestHash,ref:'FIX-1'}]]),answeredAsks:new Set(),readingAsks:new Set(),workerCards:{keep(){}},secretCards:{items:()=>[]}});
+  const start=inboxSource.indexOf('async function readAsks('),inboxMethod=inboxSource.slice(start,inboxSource.indexOf('\n}',start)+2);
+  const task={id:1,key:'fixture#1',ref:'FIX-1',folder:'/synthetic',space:'space',feature:'feature',title:'Fixture',live:[{address:'fixture-worker'}]};
+  const terminal={address:'fixture-worker',state:'live',created_ms:1,pid:2,labels:{'herdr.task':task.key,'herdr.task.space':task.space,'herdr.feature':task.feature}};
+  let state:any=null;
+  const dependencies={...nativeRequests,exec:async(_bin:string,args:string[])=>({code:0,stdout:JSON.stringify({complete:true,rows:[[f.id,read(f.path),read(f.path.replace('.json','.status')),read(f.path.replace('.json','.advice'))]],ends:args.slice(3).map(id=>[id,null]),handed:[]})}),ASKS:()=>join(f.app,'data/chat-asks'),
+   shared:()=>state,terminals:()=>[terminal],same:nativeRequests.sameRequestValue,onScreen:()=>false,words,REASONS:{permission:'Asks permission',plan:'Plan to approve',question:'Question for you'},seenAt:new Map(),alerted:new Set(),put:(_key:string,value:any)=>{state=value},alert:async()=>{throw Error('unexpected alert')}};
+  const inbox=new Function(...Object.keys(dependencies),inboxMethod+';return readAsks;')(...Object.values(dependencies));
+  const lane=new RefreshLane('fixture');
+  const W=new Function(...Object.keys(nativeRequests),'shared','terminals','requestHash','words','readTextFile','askAt',`return class {${['copiedAskScope','workerAsks'].map(method).join('\n')}}`)(...Object.values(nativeRequests),()=>state,()=>[terminal],requestHash,words,async(p:string)=>read(p),()=>0);
+  const worker:any=new W();Object.assign(worker,{addr:'assistant',readEpoch:1,assistant:()=> 'space',feature:'feature',workerTasks:()=>new Map([['fixture-worker',task]]),spaceTasks:[task],askDir:join(f.app,'data/chat-asks'),shownAsks:new Map(),answeredAsks:new Set(),readingAsks:new Set(),workerCards:{keep(){}},secretCards:{items:()=>[]},loadAskEnds(){},askEnds:[]});
+  let pending=Promise.resolve();const cx={notify(){},timer:{after:(_ms:number,fn:any)=>fn({spawn:(f:any)=>{pending=f(cx)}})}};
   const check=async()=>{
    await native.readAsks({notify(){}});
-   await inbox();const forwarded=worker.workerAsks({})[0];
+   await inbox(lane);worker.workerAsks(cx);await pending;const forwarded=worker.workerAsks(cx)[0];
    // The real hook creates all three directories before publishing req/.
    for(const name of ["ans","end"])mkdirSync(join(f.app,"data/chat-asks",name),{recursive:true});
    const service=new Asks();await (service as any).read();

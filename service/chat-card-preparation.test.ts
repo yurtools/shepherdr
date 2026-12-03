@@ -2,6 +2,7 @@ import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import * as presentation from '../core/permission-presentation.js';
 import * as asks from '../core/asks.js';
+import * as nativeRequests from '../mods/chat/native-requests.js';
 import { historyHost } from './chat-preparation.test';
 import { model } from '../test/fixtures/chat-presentation';
 import { columnEdges, innerOf, PERMISSION_GAP, PERMISSION_HEIGHT } from '../mods/chat/permission-layout.js';
@@ -24,7 +25,7 @@ function cards() {
     strip('approval-cards.js') + '\nreturn {adviceControl,cancelAdviceControl,rememberedControls};')(
     () => '/synthetic', async (command: string) => { sent.push([command]); return {}; },
     (_command: string, ask: any) => sent.push(['dialog', ask.id]), () => {}, String, asks.requestHash);
-  const deps: any = { ...asks, ...presentation, InputState, div, ...approval };
+  const deps: any = { ...asks, ...presentation, ...nativeRequests, InputState, div, ...approval };
   const { AskCards, headStrip } = new Function(...Object.keys(deps), strip('cards.js') + '\nreturn {AskCards,headStrip};')(...Object.values(deps));
   const secrets = { asksOf: () => [], levels: () => [{ scope: 'space', label: 'This space' }, { scope: 'machine', label: 'This machine' }],
     scopeKey: (level: any) => level.scope, keep: async () => {}, decline: async () => {} };
@@ -154,6 +155,12 @@ function permission(id = 'fixture.1.1', extra: any = {}) {
     approval: {state: 'person', attention: true, text: 'Waiting for your decision'},
     sourceAddress: 'fixture', ...extra};
 }
+
+const copiedTask = (feature: string|null=null) => ({id:1,key:'repo#1',ref:'TASK-1',folder:'/repo',space:'space',feature,title:'Task',live:[{address:'worker'}]});
+const copiedTerminal = (task: any) => ({address:'worker',created_ms:1,pid:2,state:'live',cwd:'/repo',labels:{'herdr.task':task.key,'herdr.task.space':task.space,...(task.feature?{'herdr.feature':task.feature}:{})}});
+function copiedRow(ask:any,terminal:any){return {id:ask.id,terminal:ask.terminal,requestHash:ask.requestHash,approval:ask.approval,owner:nativeRequests.requestOwner(terminal),receiptKey:'synthetic-receipt'};}
+function bindCopied(h:any,ask:any,row:any,task:any){Object.assign(ask,{owner:row.owner,inboxIdentity:nativeRequests.requestIdentity(row),inboxRevision:1,receiptKey:row.receiptKey,copiedScope:h.v.copiedAskScope(),taskBinding:nativeRequests.copiedTaskBinding(task)});}
+const inbox = (rows:any[]) => ({phase:'ready',revision:1,rows,closed:[]});
 
 function actionRow(plan: any, ask: any, label: string) {
   const row = plan.rows.find((r: any) => r.ask === ask && r.s.ctls?.some((c: any) => c.label === label));
@@ -313,10 +320,11 @@ test('first permission click survives a source-only redraw but refuses changed c
 
 test('worker permission buttons match the exact listed terminal, payload, current status and task, including before redraw', () => {
   const ask=permission('worker.1.1',{terminal:'worker',ref:'TASK-1',sourceAddress:undefined});
-  let listed:any={id:ask.id,terminal:ask.terminal,requestHash:ask.requestHash,approval:ask.approval};
-  const h=host(key=>key==='inbox.asks'&&listed?[listed]:null);
+  const task=copiedTask(),terminal=copiedTerminal(task);
+  let listed:any=copiedRow(ask,terminal);
+  const h=host(key=>key===nativeRequests.INBOX_REQUESTS?inbox(listed?[listed]:[]):null,()=>1,{terminals:()=>[terminal]});
   h.v.asks=[];h.v.wasks=[ask];h.v.shownAsks=new Map([[ask.id,ask]]);h.v.answeredAsks=new Set();
-  h.v.workerTasks=()=>new Map([['worker',{ref:'TASK-1'}]]);
+  h.v.workerTasks=()=>new Map([['worker',task]]); bindCopied(h,ask,listed,task);
   h.update();
   let plan=h.v.history.snapshot,row=actionRow(plan,ask,'Deny');
   const press=()=>down(h,plan,slot(h,row,'Deny').center);
@@ -337,8 +345,8 @@ test('worker permission buttons match the exact listed terminal, payload, curren
   press();click();expect(h.f.sent).toHaveLength(2);
   press();h.v.answeredAsks.add(ask.id);click();expect(h.f.sent).toHaveLength(2);
   h.v.answeredAsks.clear();press();h.v.shownAsks.set(ask.id,{...ask});click();expect(h.f.sent).toHaveLength(2);
-  h.v.shownAsks.set(ask.id,ask);press();h.v.workerTasks=()=>new Map([['worker',{ref:'TASK-1',folder:'/different-task-folder'}]]);click();expect(h.f.sent).toHaveLength(2);
-  h.v.workerTasks=()=>new Map([['worker',{ref:'TASK-2'}]]);expect(h.v.permissionPresentation(plan,row).s.ctls[0].disabled).toBe(true);
+  h.v.shownAsks.set(ask.id,ask);press();h.v.workerTasks=()=>new Map([['worker',{...task,folder:'/different-task-folder'}]]);click();expect(h.f.sent).toHaveLength(2);
+  h.v.workerTasks=()=>new Map([['worker',{...task,ref:'TASK-2'}]]);expect(h.v.permissionPresentation(plan,row).s.ctls[0].disabled).toBe(true);
 });
 
 test('a same-terminal session change keeps its old permission unavailable even in newly prepared rows', () => {
@@ -440,16 +448,16 @@ test('a permission text reply that loses the submission race retains its card fo
 for (const role of ['coordinator','feature','worker']) test(`${role}: worker progress keeps permission information, secret input and keyed focus in the same timeline`, () => {
   const copied = role !== 'worker', feature = role === 'feature' ? 'feature-a' : null;
   const ask = copied ? permission('worker.1.1',{terminal:'worker',ref:'TASK-1',sourceAddress:undefined}) : permission();
-  const listed = {id:ask.id,terminal:ask.terminal,requestHash:ask.requestHash,approval:ask.approval};
-  const h = host(key => key === 'inbox.asks' && copied ? [listed] : null);
-  const task = {id:1,key:'repo#1',ref:'TASK-1',folder:'/repo',space:'space',feature,title:'Task',status:'working',started:1772946000000,
-    live:[{address:'worker',status:'working'}],report:{text:'Working',left:10}};
+  const task = {...copiedTask(feature),status:'working',started:1772946000000,live:[{address:'worker',status:'working'}],report:{text:'Working',left:10}};
+  const terminal=copiedTerminal(task),listed=copiedRow(ask,terminal);
+  const h=host(key=>key===nativeRequests.INBOX_REQUESTS&&copied?inbox([listed]):null,()=>1,{terminals:()=>[terminal]});
   const unrelated = {...task,id:2,key:'repo#2',ref:'TASK-2',space:'other',live:[{address:'other-worker',status:'working'}]};
   delete h.v.workerTasks; delete h.v.newsPlan;
   h.v.role = role; h.v.feature = feature; h.v.t.labels = {'herdr.role':role,'herdr.space':'space'};
   h.v.tasks = [task,unrelated]; h.v.spaceTasks = copied ? [task,unrelated] : undefined;
   h.v.asks = copied ? [] : [ask]; h.v.wasks = copied ? [ask] : [];
   h.v.shownAsks = new Map([[ask.id,ask]]); h.v.answeredAsks = new Set(); h.v.codexCard = () => null;
+  if(copied)bindCopied(h,ask,listed,task);
   const secret = {address:'fixture',name:'SYNTHETIC',why:'Fixture only'};
   h.v.sasks = [secret]; h.v.secretCards.prepare([secret],h.cx); h.drain(); h.update();
   const p = h.v.history.snapshot, owner = copied ? h.v.workerCards : h.v.cards;

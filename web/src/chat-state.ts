@@ -46,5 +46,5 @@ export function retainChat(was: Chat | undefined, next: Chat): Chat {
  * successfully observed. Old/demo wire formats without status retain their
  * existing behavior. In particular this fences saved navigation and
  * outbox pruning on the first, potentially incomplete, socket snapshot. */
-export const readsComplete = (sources?:SourceReadStatus[]) => !sources?.some(s=>!s.hasGood || !!s.error || s.pending)
+export const readsComplete = (sources?:SourceReadStatus[]) => sources === undefined || sources.length > 0 && !sources.some(s=>!s.hasGood || !!s.error || s.pending)
 export const chatInventoryComplete = (snap:Snapshot) => readsComplete(snap.taskReads) && readsComplete(snap.spaceReads)

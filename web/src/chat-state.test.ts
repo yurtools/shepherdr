@@ -24,6 +24,7 @@ test('an incomplete connected task or space observation cannot authorize missing
   const ready={machine:null,hasGood:true}
   const incomplete={machine:null,hasGood:false,pending:true}
   const stale={machine:'peer',hasGood:true,error:'Read failed'}
+  expect(chatInventoryComplete({taskReads:[],spaceReads:[]} as any)).toBe(false)
   expect(chatInventoryComplete({taskReads:[incomplete],spaceReads:[ready]} as any)).toBe(false)
   expect(chatInventoryComplete({taskReads:[ready],spaceReads:[stale]} as any)).toBe(false)
   expect(chatInventoryComplete({taskReads:[ready],spaceReads:[ready]} as any)).toBe(true)

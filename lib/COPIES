@@ -42,7 +42,7 @@ core/keys.js: keybinds
 core/machines.js: spaces-chat shepherdr-settings
 core/slash.js: chat
 core/mentions.js: chat
-core/agents.js: chat chat-models newspace shepherdr-settings coordinator workspace-sessions tabs-tasks menu-tasks new-menu-tasks spaces-chat tasks workspace-launchers pane-chat workspace-agents jump workspace-status-chat accept-card tasks-menu workspace-files
+core/agents.js: chat chat-models newspace shepherdr-settings coordinator workspace-sessions tabs-tasks menu-tasks new-menu-tasks spaces-chat tasks workspace-launchers pane-chat workspace-agents jump workspace-status-chat accept-card tasks-menu workspace-files workspace-changes
 core/settings.js: chat newspace shepherdr-settings coordinator
 core/host.js: chat newspace shepherdr-settings coordinator
 core/secrets.js: chat shepherdr-settings tabs-tasks
@@ -55,7 +55,7 @@ service.js: chat shepherdr-settings tabs-tasks
 bridge.js: tabs-tasks
 local.js: chat shepherdr-settings tabs-tasks
 machines.js: spaces-chat shepherdr-settings
-ui.js: workspace-approvals workspace-file-search workspace-files workspace-document workspace-file-actions accept-card artifacts chat chat-call chat-image chat-models chat-react coordinator jump toasts menu-tasks new-menu-tasks newspace pane-chat shepherdr-settings spaces-chat tabs-tasks task-browser task-pr tasks tasks-menu workspace-chrome-shepherdr workspace-status-chat confirm-chat prompt-chat machine-add-chat keybinds task-artifacts workspace-agents workspace-sessions workspace-launchers workspace-clipboard
+ui.js: workspace-approvals workspace-file-search workspace-files workspace-document workspace-file-actions accept-card artifacts chat chat-call chat-image chat-models chat-react coordinator jump toasts menu-tasks new-menu-tasks newspace pane-chat shepherdr-settings spaces-chat tabs-tasks task-browser task-pr tasks tasks-menu workspace-chrome-shepherdr workspace-status-chat confirm-chat prompt-chat machine-add-chat keybinds task-artifacts workspace-agents workspace-sessions workspace-launchers workspace-clipboard workspace-changes
 artview.js: accept-card artifacts chat chat-image jump task-artifacts
 artifact-sidebar.js: artifacts chat-image jump
 addons.js: chat pane-chat shepherdr-settings tabs-tasks artifacts jump accept-card toasts spaces-chat workspace-chrome-shepherdr
@@ -125,7 +125,7 @@ core/vendor/dagre.js: chat
 core/chat-find.js: chat
 core/chat-find-markdown.js: chat
 
-core/remote-session.js: chat pane-chat coordinator tabs-tasks menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tasks workspace-sessions workspace-launchers workspace-agents jump workspace-status-chat accept-card tasks-menu workspace-files
+core/remote-session.js: chat pane-chat coordinator tabs-tasks menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tasks workspace-sessions workspace-launchers workspace-agents jump workspace-status-chat accept-card tasks-menu workspace-files workspace-changes
 
 native-feature-routing.js: prompt-chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks chat workspace-sessions workspace-launchers pane-chat workspace-agents
 core/feature-gate.js: prompt-chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks chat workspace-sessions workspace-launchers pane-chat workspace-agents
@@ -137,7 +137,7 @@ core/managed-admission.js: accept-card tasks-menu chat coordinator menu-tasks ne
 core/reboot-control.js: spaces-chat
 core/reboot-ui.js: spaces-chat
 
-core/pane-refresh.js: tasks workspace-files
-pane-refresh-view.js: tasks workspace-files
+core/pane-refresh.js: tasks workspace-files workspace-changes
+pane-refresh-view.js: tasks workspace-files workspace-changes
 task-snapshot.js: tasks tasks-menu
 core/task-snapshot.js: tasks tasks-menu

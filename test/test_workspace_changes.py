@@ -174,6 +174,85 @@ class WorkspaceChanges(unittest.TestCase):
         self.assertIn(str(root), p.stdout)
         self.assertFalse((self.folder / "NOT_CREATED").exists())
 
+    def test_read_receipts_distinguish_empty_partial_and_replacement(self):
+        root = self.repo("a")
+        good = changes.snapshot(str(self.folder))
+        self.assertFalse(good["partial"])
+        self.assertEqual(good["repos"][0]["count"], 0)
+        self.assertEqual(good["folderIdentity"], changes.identity(str(self.folder)))
+        before = good["repos"][0]["identity"]
+        (root / "same.txt").write_text("changed\n")
+        orig = changes.status
+        with patch.object(changes, "status", side_effect=ValueError("Fixture nonzero status")):
+            failed = changes.snapshot(str(self.folder))
+            self.assertTrue(failed["partial"])
+            self.assertIn("Fixture nonzero status", failed["repos"][0]["error"])
+        with patch.object(changes, "MAX_FILES", 0):
+            self.assertTrue(changes.snapshot(str(self.folder))["partial"])
+        root.rename(self.folder / "retired")
+        new = self.repo("a")
+        self.assertNotEqual(before, orig(str(new), [str(new)])["identity"])
+        self.assertTrue(changes.snapshot(str(self.folder), [str(self.folder / "missing")])["partial"])
+
+    def test_malformed_git_records_are_not_valid_empty(self):
+        root = self.repo("a")
+        actual = changes.required
+        def bad(root, args, write=False):
+            if args[0] == "status":
+                return " M incomplete"  # no NUL terminator
+            return actual(root, args, write)
+        with patch.object(changes, "required", side_effect=bad):
+            with self.assertRaisesRegex(ValueError, "Incomplete Git status"):
+                changes.status(str(root), [str(root)])
+            self.assertTrue(changes.snapshot(str(root))["partial"])
+        def bad_stats(root, args, write=False):
+            if "--numstat" in args:
+                return "invalid\0"
+            return actual(root, args, write)
+        with patch.object(changes, "required", side_effect=bad_stats):
+            with self.assertRaisesRegex(ValueError, "Malformed Git statistics"):
+                changes.status(str(root), [str(root)])
+
+    def test_diff_identity_partial_and_same_stats_changed_preview_refuse_before_write(self):
+        root = self.repo("a")
+        (root / "same.txt").write_text("alpha\n")
+        snap = changes.snapshot(str(root))
+        repo = dict(snap["repos"][0]); repo.pop("name")
+        preview = changes.diff(str(root), str(root), "same.txt")
+        self.assertEqual(preview["identity"], repo["identity"])
+        self.assertEqual(preview["head"], repo["head"])
+        self.assertFalse(preview["partial"])
+        expected = {"folderIdentity": snap["folderIdentity"], "repo": repo,
+                    "diff": {"path": "same.txt", "lines": preview["lines"]}}
+        (root / "same.txt").write_text("bravo\n")  # same line counts, different diff
+        actual = changes.required
+        def no_write(root, args, write=False):
+            self.assertFalse(write, "stale commit must not stage or commit")
+            return actual(root, args, write)
+        with patch.object(changes, "required", side_effect=no_write):
+            with self.assertRaisesRegex(ValueError, "Selected diff changed"):
+                changes.commit(str(root), str(root), "Synthetic refusal", [], expected)
+            expected.pop("diff")
+            (root / "new.txt").write_text("new\n")
+            with self.assertRaisesRegex(ValueError, "Repository changed"):
+                changes.commit(str(root), str(root), "Synthetic refusal", [], expected)
+        (root / "new.txt").write_text("x" * 4001)
+        self.assertTrue(changes.diff(str(root), str(root), "new.txt")["partial"])
+        self.assertEqual(self.git(root, "diff", "--cached", "--name-only"), "")
+
+    def test_linked_worktree_receipt_differs_even_with_same_head_and_path(self):
+        root = self.repo("source")
+        work = self.folder / "worktree"
+        self.git(root, "worktree", "add", "--detach", str(work))
+        for p in (root, work):
+            (p / "same.txt").write_text("same fixture\n")
+        snap = changes.snapshot(str(self.folder))
+        a, b = snap["repos"]
+        self.assertEqual(a["head"], b["head"])
+        self.assertNotEqual(a["identity"], b["identity"])
+        self.assertEqual(a["files"], b["files"])
+        self.assertFalse(snap["partial"])
+
 
 if __name__ == "__main__":
     unittest.main()

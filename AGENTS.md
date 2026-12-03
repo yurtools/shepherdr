@@ -46,6 +46,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
   settings to other machines).
 - `workspace-approvals` runs the rule-list helper from `init()`, which can prune live rules. Native checks need a
   scratch form with `load()` overridden and an `approvalCall` stub that throws.
+- For approvals refresh native proof, use `test/fixtures/approval-refresh-native.js` in scratch with manager props
+  and approval/progress/keyholder stubs; `check --print-spec` only. Never run live approvals init: grant setup
+  can still maintain policy.
 - Window-mod methods (e.g. chat's `refocus()`) can be tested by extracting the method text from `mods/chat/main.js`
   and running it in node with stubs (see `test/test_chat_refocus.py`).
 - For native Chat/Terminal proof, focus the verified target terminal, use `herdr-app do pane-chat.toggle`, and

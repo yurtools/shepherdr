@@ -34,6 +34,7 @@ import { coordinatorTab } from "./coordinator.js";
 import { WORKTREE_RE, SH } from "./core/paths.js";
 import { dirsReady } from "./dirs.js";
 import { MachineLinks } from "./machine-links.js";
+import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { connectionRow, LoginBar, openLoginTerminal } from "./machine-connection-row.js";
 import { RebootDialog, rebootButton, rebootScope, readRecordedPreparation } from "./reboot.js";
 
@@ -302,11 +303,8 @@ export default class Spaces extends View {
     return due;
   }
 
-  refreshMachines(cx) {
-    cx.spawn(async cx => {
-      await this.links.refresh();
-      cx.notify();
-    });
+  refreshMachines(cx, manual = false) {
+    cx.spawn(async cx => { await this.links.refresh(() => cx.notify(), manual); });
   }
 
   reconnectMachine(machine, intent, cx) {
@@ -822,7 +820,7 @@ export default class Spaces extends View {
       .child(div().text_color(tone(t, w.status)).child(glyph(w.status)));
   }
 
-  close() { for (const wait of this.watching?.values() ?? []) wait.dispose(); this.watching?.clear(); this.popup?.close?.(); }
+  close() { this.links?.close(); for (const wait of this.watching?.values() ?? []) wait.dispose(); this.watching?.clear(); this.popup?.close?.(); }
 
   // One copy of Herdr's live lists for the whole render (live.js): past ~50 ms Herdr stops it.
   render(cx) {
@@ -853,6 +851,9 @@ export default class Spaces extends View {
     if (changed) setShared("space.colors", kept);
     // null on a wide sidebar (SHEP-135) or with voice off: child(null) throws (GitHub #869)
     const voice = this.voiceRow(t, collapsed);
+    const linkStatus = this.links.lane.status;
+    const linkDetail = refreshDetail("spaces-link-read", [{ key: "links", label: "Machine links", ...linkStatus }], t);
+    const retry = (_e, cx) => { cx.stop_propagation(); this.refreshMachines(cx, true); };
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
       .when(Boolean(voice), (el) => el.child(voice))
       .child(h_flex().h(31).pl(collapsed ? 2 : 16).pr(collapsed ? 2 : 10).items_center().justify_between().text_size(TEXT.label).font_medium().text_color(t.dim)
@@ -864,6 +865,13 @@ export default class Spaces extends View {
           .on_mouse_down("left", (e) => { this.addAt = rectOf(e); })
           .on_click(() => this.addMenu(sp.find(s => s.active)?.machine ?? null))
           .child(svg("mods/workspace-chrome/plus.svg").size(14))))
+      .when(!!linkDetail && !collapsed, el => el.child(linkDetail))
+      .when(!!linkStatus.error, el => el.child(collapsed
+        ? div().id("spaces-links-refresh").h(24).text_center().text_color(t.blocked).cursor_pointer().tab_stop(true)
+          .accessibility_label(`Refresh machine links. ${linkStatus.error}`).on_click(retry)
+          .on_key_down((e,cx)=>{if(["enter","space"," "].includes(e.key)){cx.stop_propagation();retry(e,cx);}}).child("↻")
+        : refreshButton("spaces-links-refresh", "Refresh machine links", t, retry,
+          (e,cx)=>{if(["enter","space"," "].includes(e.key)){cx.stop_propagation();retry(e,cx);}})))
       .child(v_flex().flex_1().min_h(0).px(8).pb(14).overflow_y_scrollbar().mode("always")
         .on_mouse_up("left", (_e, cx) => this.release(cx))
         .children(this.grouped(t, collapsed)));

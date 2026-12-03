@@ -110,11 +110,26 @@ describe("Native machine reconnect lifecycle (synthetic core, no credential or r
     await s.act(a, "continue"); expect(f.launches()).toHaveLength(2); expect(f.peeks).toEqual([f.peeks[0], f.peeks[0]]);
   });
 
+  test("a malformed login inventory is stale, not an empty or new connection observation", async () => {
+    const a=link("remote"),f=fixture(a),s=host(f);
+    await s.refresh();const good=s.machines;
+    f.machines=[link("remote","connected","replacement")];
+    f.terms=[{address:"duplicate",state:"live",name:"one",labels:{}},{address:"duplicate",state:"live",name:"two",labels:{}}];
+    expect(await s.refresh()).toBe(false);
+    expect(s.machines).toBe(good);
+    expect(s.lane.phase).toBe("stale");
+    await s.act(a,"login");expect(f.launches()).toEqual([]);
+    f.machines=[a];f.terms=[];
+    expect(await s.refresh()).toBe(true);
+    expect(s.machines).toBe(good);
+    expect(s.lane.phase).toBe("ready");
+  });
+
   test("a dialog error can reopen the same terminal; unrelated or remote terminals are ignored", async () => {
     const a = link("remote"); const f = fixture(a); const s = host(f); f.peekFails = true;
     await s.act(a, "login"); expect(status(s, a.name)).toMatchObject({ action: "continue", feedback: expect.stringContaining("Could not show") });
     f.peekFails = false; await s.act(a, "continue"); expect(f.launches()).toHaveLength(1);
-    const original = f.terms[0]; f.terms = [{ ...original, address: `other/${original.address}` }, { ...original, name: "different" }, { ...original, labels: { ...original.labels, "shepherdr.machine-link": "other" } }];
+    const original = f.terms[0]; f.terms = [{ ...original, address: `other/${original.address}` }, { ...original, name: "different" }, { ...original, address: "unrelated", labels: { ...original.labels, "shepherdr.machine-link": "other" } }];
     await s.refresh(); expect(status(s, a.name)?.action).toBe("login");
   });
 });

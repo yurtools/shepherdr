@@ -38,7 +38,7 @@ export default class Tabs extends View {
     watchRoleInstructions(cx);
     watchTerminalClipboard(cx,e=>toast({title:"Clipboard action failed",body:plainError(e),level:"error"}));
     watchBrowserTabs(cx, e => toast({ title: "Browser did not open", body: plainError(e), level: "error" }));
-    watchFeatures(cx, e => toast({ title: "Feature did not open", body: plainError(e), level: "error" }));
+    this.closeFeatures = watchFeatures(cx, e => toast({ title: "Feature did not open", body: plainError(e), level: "error" }));
     watchSessionHistory(cx, e => toast({ title: "Session did not open", body: plainError(e), level: "error" }));
     watchArtifactTabNames(cx);
     watchCompanions(cx, e => toast({ title: "View didn't switch", body: plainError(e), level: "error" }));
@@ -137,7 +137,7 @@ export default class Tabs extends View {
   }
 
   // One copy of Herdr's live lists for the whole render (live.js): past ~50 ms Herdr stops it.
-  close() { this.inboxWait?.dispose(); }
+  close() { this.inboxWait?.dispose(); this.closeFeatures?.(); }
 
   render(cx) {
     return inRender(() => this.draw(cx));

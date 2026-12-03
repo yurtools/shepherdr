@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import tempfile
+import subprocess
 import unittest
 from unittest.mock import patch
 
@@ -93,6 +94,96 @@ class SessionHistory(unittest.TestCase):
         row = self.rows()[0]
         self.assertEqual(row["title"], "Fix the test")
         self.assertEqual(H.preview(row)[-1], {"role": "user", "text": "Continue the migration"})
+
+    def test_incomplete_recognized_rollout_rejects_collection_not_a_false_empty(self):
+        p = self.log(self.primary)
+        with p.open("ab") as f:
+            f.write(b'{"type":')
+        with self.assertRaisesRegex(ValueError, "Incomplete session record"):
+            self.rows()
+        with p.open("ab") as f:
+            f.write(b' "event_msg", "payload": {}}\n')
+        self.assertEqual(len(self.rows()), 1)
+
+    def test_malformed_profile_title_and_saved_association_are_read_errors(self):
+        self.log(self.primary)
+        profiles = self.app / "data/agent-profiles.json"
+        valid_profiles = profiles.read_text()
+        profiles.write_text("{")
+        with self.assertRaises(ValueError):
+            self.rows()
+        profiles.write_text(valid_profiles)
+        index = self.primary / "session_index.jsonl"
+        valid_index = index.read_text()
+        index.write_text("malformed\n")
+        with self.assertRaisesRegex(ValueError, "Malformed session title index"):
+            self.rows()
+        index.write_text(valid_index)
+        row = self.rows()[0]
+        H.capture(row)
+        record = self.app / "data/session-history" / (row["key"] + ".json")
+        record.write_text("{")
+        with self.assertRaises(ValueError):
+            self.rows()
+
+    def test_traversal_and_known_rollout_read_errors_do_not_turn_into_empty(self):
+        p = self.log(self.primary)
+        with patch.object(H, "metadata", side_effect=PermissionError("unreadable rollout")):
+            with self.assertRaises(PermissionError):
+                self.rows()
+        with patch.object(H.os, "walk", side_effect=PermissionError("unreadable directory")):
+            with self.assertRaises(PermissionError):
+                self.rows()
+        self.assertTrue(p.is_file())
+
+    def test_explicit_scan_bound_is_not_a_complete_empty_collection(self):
+        self.log(self.primary)
+        with patch.object(H, "MAX_FILES", 0):
+            result = H.sessions("/project", "space", live=False)
+        self.assertTrue(result["truncated"])
+        self.assertEqual(result["sessions"], [])
+        empty = H.sessions("/unrelated", "space", live=False)
+        self.assertFalse(empty["truncated"])
+        self.assertEqual(empty["sessions"], [])
+
+    def test_folder_or_account_catalog_change_during_scan_rejects_read(self):
+        self.log(self.primary)
+        accounts = H.accounts()
+        with patch.object(H, "accounts", side_effect=[accounts, accounts[:1]]):
+            with self.assertRaisesRegex(ValueError, "account list changed"):
+                self.rows()
+        folder = self.app / "data/workspace-folders.json"
+        folder.write_text('{"space":"/project"}')
+        metadata = H.metadata
+        def change_root(path):
+            result = metadata(path)
+            folder.unlink()
+            return result
+        with patch.object(H, "metadata", side_effect=change_root):
+            with self.assertRaisesRegex(ValueError, "project folder"):
+                self.rows(folder="/fallback")
+
+    def test_corpus_read_is_bounded_and_does_not_misparse_window_fragments(self):
+        p = self.log(self.primary)
+        with p.open("a") as f:
+            for _ in range(12):
+                f.write(json.dumps({"type":"event_msg","payload":{"type":"agent_message","message":"x"*50000}})+"\n")
+            f.write(json.dumps({"type":"event_msg","payload":{"type":"agent_message","message":"Final visible reply"}})+"\n")
+        row = self.rows()[0]
+        self.assertEqual(H.preview(row)[-1]["text"], "Final visible reply")
+        self.assertEqual(row["session"], SID)
+
+    def test_running_inventory_missing_array_nonzero_and_partial_detail_are_unverified(self):
+        def response(data):
+            return subprocess.CompletedProcess([], 0, stdout=json.dumps(data), stderr="")
+        with patch.object(H.subprocess, "run", return_value=response({})):
+            self.assertFalse(H.active_logs()[2])
+        with patch.object(H.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["hc"])):
+            self.assertFalse(H.active_logs()[2])
+        with patch.object(H.subprocess, "run", side_effect=[response({"terminals":[{"address":"t1","state":"live"}]}), response({})]):
+            self.assertFalse(H.active_logs()[2])
+        with patch.object(H.subprocess, "run", return_value=response({"terminals":[]})):
+            self.assertEqual(H.active_logs(), ({}, {}, True))
 
 if __name__ == "__main__":
     unittest.main()

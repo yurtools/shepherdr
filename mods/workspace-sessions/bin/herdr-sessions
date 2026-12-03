@@ -21,15 +21,20 @@ def app_home():
 def load(path, default):
     try:
         return json.loads(Path(path).read_text())
-    except (OSError, ValueError):
+    except FileNotFoundError:
         return default
 
 def accounts():
     first = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser().resolve()
     out = [{"id": "codex", "name": "Codex", "home": str(first)}]
-    for p in load(app_home() / "data/agent-profiles.json", {}).get("profiles", []):
-        if p.get("agent") != "codex" or not Path(p.get("home", "")).is_absolute():
+    profiles = load(app_home() / "data/agent-profiles.json", {}).get("profiles", [])
+    if not isinstance(profiles, list) or any(not isinstance(p, dict) for p in profiles):
+        raise ValueError("Invalid account catalog.")
+    for p in profiles:
+        if p.get("agent") != "codex":
             continue
+        if not isinstance(p.get("home"), str) or not Path(p["home"]).is_absolute() or not isinstance(p.get("id"), str):
+            raise ValueError("Invalid Codex account profile.")
         home = str(Path(p["home"]).resolve())
         if not any(a["home"] == home for a in out):
             out.append({"id": p["id"], "name": p.get("name", p["id"]), "home": home})
@@ -39,24 +44,42 @@ def session_key(home, sid):
     return hashlib.sha256((str(Path(home).resolve()) + "\0" + sid).encode()).hexdigest()
 
 def chunks(path):
+    # Keep the existing bounded head/tail preview. Discard only fragments at
+    # intentional window boundaries, not malformed complete rollout records.
     with path.open("rb") as f:
-        # Session metadata may carry large instructions: read its entire first line, bounded.
         first = f.readline(2 * 1024 * 1024)
+        if first and not first.endswith(b"\n"):
+            raise ValueError("Incomplete session metadata.")
         rest = f.read(HEAD)
+        end = f.tell()
         size = f.seek(0, 2)
-        tail_at = max(len(first) + len(rest), size - TAIL)
+        tail_at = max(end, size - TAIL)
+        f.seek(max(0, tail_at - 1))
+        starts_line = tail_at == 0 or f.read(1) == b"\n"
         f.seek(tail_at)
         tail = f.read(TAIL)
-    lines = first.splitlines() + rest.splitlines()
-    if tail_at < size:
-        lines += tail.splitlines()[1:]
-    for line in lines:
+        if len(tail) != size - tail_at:
+            raise ValueError("Session changed during read.")
+        if end < size and not rest.endswith(b"\n"):
+            if tail_at == end:
+                rest += tail
+                tail = b""
+            else:
+                rest = rest[:rest.rfind(b"\n") + 1]
+        if (tail or rest) and not (tail or rest).endswith(b"\n"):
+            raise ValueError("Incomplete session record.")
+        if tail and tail_at > end and not starts_line:
+            tail = tail[tail.find(b"\n") + 1:] if b"\n" in tail else b""
+    for line in (first + rest + tail).splitlines():
         try:
             obj = json.loads(line)
-            if isinstance(obj, dict):
-                yield obj
+            if not isinstance(obj, dict):
+                raise ValueError("Invalid session record.")
+            yield obj
         except (ValueError, UnicodeDecodeError):
-            continue
+            # Old non-rollout JSONL files are not conversation records.
+            if path.name.startswith("rollout-"):
+                raise ValueError("Malformed session record.")
 
 def message_text(obj):
     p = obj.get("payload", {})
@@ -86,6 +109,8 @@ def metadata(path):
             hint = " ".join(message["text"].split())[:100]
     sid = meta.get("id") or meta.get("session_id")
     if not UUID.fullmatch(str(sid)) or not isinstance(meta.get("cwd"), str):
+        if path.name.startswith("rollout-"):
+            raise ValueError("Missing session identity.")
         return None
     # Internal subagents belong under their parent, not the person's session list.
     if isinstance(meta.get("source"), dict) and "subagent" in meta["source"]:
@@ -106,10 +131,15 @@ def active_logs():
     found, names, verified = {}, {}, True
     try:
         data = json.loads(subprocess.run(["hc", "ls", "--json"], capture_output=True, text=True, timeout=3, check=True).stdout)
-        for item in data.get("terminals", []):
+        terms = data.get("terminals")
+        if not isinstance(terms, list) or any(not isinstance(t, dict) or not isinstance(t.get("address"), str) or not isinstance(t.get("state"), str) for t in terms):
+            raise ValueError("Invalid running session inventory.")
+        for item in terms:
             if item.get("state") != "live" or "/" in item.get("address", ""):
                 continue
             t = json.loads(subprocess.run(["hc", "get", item["address"], "--json"], capture_output=True, text=True, timeout=3, check=True).stdout)
+            if not isinstance(t, dict) or not isinstance(t.get("labels", {}), dict) or not t.get("state") or t.get("state") != item["state"]:
+                raise ValueError("Incomplete running session details.")
             label = t.get("labels", {}).get("herdr.session")
             if label:
                 names[label] = item["address"]
@@ -135,19 +165,21 @@ def active_logs():
                     queue.extend(int(c) for c in children)
                 except OSError:
                     pass
-    except (OSError, ValueError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
         verified = False
     return found, names, verified
 
 def sessions(folder, space, live=True):
+    requested_folder = folder
     roots = load(app_home() / "data/workspace-folders.json", {})
-    folder = roots.get(space) or folder
+    folder = roots.get(space) or requested_folder
     if not folder or not Path(folder).is_absolute():
         raise ValueError("Choose a project folder for this space first.")
     live_paths, live_keys, verified = active_logs() if live else ({}, {}, True)
     rows, truncated = [], False
     records = app_home() / "data/session-history"
-    for account in accounts():
+    account_list = accounts()
+    for account in account_list:
         root = Path(account["home"])
         titles = {}
         try:
@@ -156,40 +188,62 @@ def sessions(folder, space, live=True):
                     x = json.loads(line)
                     titles[x["id"]] = x.get("thread_name")
                 except (ValueError, KeyError, TypeError):
-                    pass
-        except OSError:
+                    raise ValueError("Malformed session title index.")
+        except FileNotFoundError:
             pass
         files = []
+        def fail(error):
+            raise error
         for dirname in ("sessions", "archived_sessions"):
-            for p in (root / dirname).glob("**/*.jsonl"):
-                if len(files) >= MAX_FILES:
-                    truncated = True
+            directory = root / dirname
+            try:
+                directory.stat()
+            except FileNotFoundError:
+                continue
+            if not directory.is_dir():
+                raise ValueError("Invalid session directory.")
+            for parent, _, names in os.walk(directory, onerror=fail):
+                for name in names:
+                    if not name.endswith(".jsonl"):
+                        continue
+                    if len(files) >= MAX_FILES:
+                        truncated = True
+                        break
+                    files.append(Path(parent) / name)
+                if truncated:
                     break
-                files.append(p)
+            if truncated:
+                break
         for path in files:
+            # A broken unrelated JSONL file was never a session. Real
+            # rollout failures must fail the collection, not erase its row.
             try:
                 info = metadata(path)
-                if not info:
+            except ValueError:
+                if not path.name.startswith("rollout-"):
                     continue
-                key = session_key(root, info["session"])
-                saved = load(records / (key + ".json"), {})
-                if saved.get("feature"): info["feature"] = saved["feature"]
-                if saved.get("space"):
-                    if saved["space"] != space:
-                        continue
-                elif not inside(folder, info["cwd"]):
-                    continue
-                saved_title = saved.get("title")
-                generic = {account["name"], "Codex", "Assistant", "Chat"}
-                title = saved_title if saved_title and saved_title not in generic and not str(saved_title).isdigit() else titles.get(info["session"]) or saved_title or info.get("titleHint") or "Codex conversation"
-                row = {**info, "key": key, "kind": "codex", "home": str(root), "account": account["name"], "profile": account["id"],
-                       "path": str(path.resolve()), "space": space, "folder": folder,
-                       "title": title, "tabTitle": saved_title,
-                       "updated": int(path.stat().st_mtime * 1000), "argv": saved.get("argv") or [],
-                       "terminal": live_paths.get(str(path.resolve())) or live_keys.get(key), "associated": bool(saved.get("space"))}
-                rows.append(row)
-            except (OSError, ValueError, TypeError):
+                raise
+            if not info:
                 continue
+            key = session_key(root, info["session"])
+            saved = load(records / (key + ".json"), {})
+            if saved.get("feature"): info["feature"] = saved["feature"]
+            if saved.get("space"):
+                if saved["space"] != space:
+                    continue
+            elif not inside(folder, info["cwd"]):
+                continue
+            saved_title = saved.get("title")
+            generic = {account["name"], "Codex", "Assistant", "Chat"}
+            title = saved_title if saved_title and saved_title not in generic and not str(saved_title).isdigit() else titles.get(info["session"]) or saved_title or info.get("titleHint") or "Codex conversation"
+            row = {**info, "key": key, "kind": "codex", "home": str(root), "account": account["name"], "profile": account["id"],
+                   "path": str(path.resolve()), "space": space, "folder": folder,
+                   "title": title, "tabTitle": saved_title,
+                   "updated": int(path.stat().st_mtime * 1000), "argv": saved.get("argv") or [],
+                   "terminal": live_paths.get(str(path.resolve())) or live_keys.get(key), "associated": bool(saved.get("space"))}
+            rows.append(row)
+    if (load(app_home() / "data/workspace-folders.json", {}).get(space) or requested_folder) != folder or accounts() != account_list:
+        raise ValueError("The project folder or account list changed during collection.")
     rows.sort(key=lambda r: r["updated"], reverse=True)
     # Account+session is the identity, even when a log moved into archived_sessions.
     unique = {r["key"]: r for r in reversed(rows)}
@@ -242,12 +296,12 @@ def main():
         row = next((r for r in result["sessions"] if r["key"] == a.key), None)
         if not row:
             raise ValueError("This session is no longer available in this space/account.")
-        result = {"session": row, "liveVerified": result["liveVerified"], **({"messages": preview(row)} if a.command == "preview" else {})}
+        result = {"session": row, "folder": result["folder"], "truncated": result["truncated"], "liveVerified": result["liveVerified"], **({"messages": preview(row)} if a.command == "preview" else {})}
     print(json.dumps(result))
 
 if __name__ == "__main__":
     try:
         main()
-    except (OSError, ValueError, TypeError) as error:
+    except (OSError, ValueError, TypeError, AttributeError, KeyError) as error:
         print(json.dumps({"error": str(error)}))
         sys.exit(1)

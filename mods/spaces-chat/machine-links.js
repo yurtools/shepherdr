@@ -1,5 +1,7 @@
 // Native sidebar only. A reconnect is a local interactive hc login, not a
 // remove/add, SSH probe, update, or retry loop. The core owns authentication.
+import { RefreshLane } from "./core/pane-refresh.js";
+
 const LOGIN_LABEL = "shepherdr.machine-login";
 const LINK_LABEL = "shepherdr.machine-link";
 const linkKey = m => JSON.stringify([m.id ?? null, m.name]);
@@ -33,6 +35,7 @@ export class MachineLinks {
   constructor(hc, showTerminal) {
     this.hc = hc;
     this.showTerminal = showTerminal;
+    this.lane = new RefreshLane("local machine links");
     this.machines = [];
     this.read = false;
     this.active = new Map();
@@ -55,21 +58,54 @@ export class MachineLinks {
     return rows;
   }
 
-  refresh() {
-    if (this.reading) return this.reading;
-    this.reading = this.readSnapshot().finally(() => { this.reading = null; });
+  // Keep the whole registry + login-terminal observation atomic. No login,
+  // reconnect or launch here; those remain exclusively in act().
+  refresh(changed = () => {}, manual = false) {
+    const lane = this.lane, flight = this.reading;
+    const task = lane.request(async ticket => {
+      try {
+        const machines = (await this.list(["machine", "ls", "--json"], "machines")).filter(m => !m?.temporary);
+        if (machines.some(m => !m || typeof m.name !== "string" || !m.name ||
+            typeof m.state !== "string" || m.id != null && typeof m.id !== "string" ||
+            m.why != null && typeof m.why !== "string") ||
+            new Set(machines.map(m => m.name)).size !== machines.length)
+          throw Error("Invalid machine registry");
+        const terms = await this.list(["ls", "--label", `${LOGIN_LABEL}=1`, "--json"], "terminals");
+        if (terms.some(t => !t || typeof t.state !== "string" || typeof t.address !== "string" ||
+            t.state === "live" && (typeof t.name !== "string" || !t.labels || typeof t.labels !== "object" || Array.isArray(t.labels))) ||
+            new Set(terms.map(t => t.address)).size !== terms.length)
+          throw Error("Invalid login terminal list");
+        if (!lane.current(ticket)) return { ok: false, error: "Machine observation replaced." };
+        const data = {
+          machines: machines.map(({id,name,state,why}) => ({id,name,state,...(why == null ? {} : {why})})),
+          terms: terms.map(({address,state,name,labels}) => ({address,state,name,labels:{
+            [LOGIN_LABEL]:labels?.[LOGIN_LABEL], [LINK_LABEL]:labels?.[LINK_LABEL]
+          }}))
+        };
+        return { ok: true, data, contentKey: JSON.stringify(data) };
+      } catch { return { ok: false, error: "Could not read machine links and login status." }; }
+    }, delta => {
+      if (delta.content) this.applySnapshot(lane.good.data);
+      if (delta.content || delta.status) changed();
+    }, { manual });
+    if (flight) return flight;
+    this.reading = task.then(() => {
+      if (lane.disposed || lane.phase !== "ready") return false;
+      // An action may have added an active login since the last successful
+      // equal observation. Reconcile that transient state without redrawing a
+      // healthy equal list.
+      if (this.auxKey !== this.auxState() && this.applySnapshot(lane.good.data)) changed();
+      return true;
+    }).finally(() => { this.reading = null; });
     return this.reading;
   }
 
-  async readSnapshot() {
-    let machines;
-    try { machines = (await this.list(["machine", "ls", "--json"], "machines")).filter(m => !m.temporary); }
-    catch { return false; }
+  auxState() { return JSON.stringify([[...this.active], [...this.feedback]]); }
+
+  applySnapshot({ machines, terms }) {
+    const before = JSON.stringify([this.machines, [...this.active], [...this.feedback], this.read]);
     this.machines = machines;
     this.read = true;
-    let terms;
-    try { terms = await this.list(["ls", "--label", `${LOGIN_LABEL}=1`, "--json"], "terminals"); }
-    catch { return false; }
     const next = new Map();
     for (const m of machines) {
       const key = linkKey(m);
@@ -83,8 +119,11 @@ export class MachineLinks {
     this.active = next;
     const known = new Set(machines.map(linkKey));
     for (const key of this.feedback.keys()) if (!known.has(key)) this.feedback.delete(key);
-    return true;
+    this.auxKey = this.auxState();
+    return before !== JSON.stringify([this.machines, [...this.active], [...this.feedback], this.read]);
   }
+
+  close() { this.lane.dispose(); }
 
   // An intent is captured from the row so Refresh never starts a login, and
   // Continue never silently starts a replacement if the old terminal ended.
@@ -95,7 +134,7 @@ export class MachineLinks {
     this.feedback.delete(key);
     changed();
     try {
-      if (!await this.refresh()) {
+      if (!await this.refresh(changed, intent === "refresh")) {
         this.feedback.set(key, "Could not check the link. Try again.");
         return;
       }
@@ -114,8 +153,7 @@ export class MachineLinks {
         // Another click/view may have started it, or the launch response may
         // have been lost. Adopt only the exact labelled local terminal.
         if (!address) {
-          await this.refresh();
-          address = this.active.get(key);
+          if (await this.refresh(changed)) address = this.active.get(key);
         }
         if (!address) {
           this.feedback.set(key, "Could not open a login terminal. Retry, or run hc machine login in a local terminal.");

@@ -384,7 +384,7 @@ export class Compat {
 
   addrOf(key: string) { return featureChat(key) ? this.features?.addr(key) ?? null : this.chats.get(key) ?? null; }
 
-  snapshot(input: { host: string; user: string; machines: { name: string; here: boolean; state: string; coreId?: string }[]; spaces: Space[]; sections: any[]; rows: Row[]; artifacts?: any[]; settings?: SettingSection[]; off?: string[]; offPlugins?: string[]; automations?: any[]; taskReads?: Snapshot["taskReads"]; artifactReads?: Snapshot["artifactReads"] }): Snapshot {
+  snapshot(input: { host: string; user: string; machines: { name: string; here: boolean; state: string; coreId?: string }[]; spaces: Space[]; sections: any[]; rows: Row[]; artifacts?: any[]; settings?: SettingSection[]; off?: string[]; offPlugins?: string[]; automations?: any[]; taskReads?: Snapshot["taskReads"]; spaceReads?: Snapshot["spaceReads"]; artifactReads?: Snapshot["artifactReads"] }): Snapshot {
     const { host, spaces, rows } = input;
     this.worktreeScopes = new Map();
     const core = (machine: string | null) => input.machines.find(m => machine ? !m.here && m.name === machine : m.here)?.coreId ?? null;
@@ -583,7 +583,7 @@ export class Compat {
 
     this.chats = chats;
     this.last = {
-      terminalTransport: "core", taskReads: input.taskReads, artifactReads: input.artifactReads, name: "Shepherdr", host, user: input.user, places, machines, tasks, automations: automationsBySpace(input.automations ?? [], spaces, (s) => places.find((p) => p.id === s.id)?.name ?? s.name), asks: {}, needs, settings: [...(input.settings ?? []), ...notify],
+      terminalTransport: "core", taskReads: input.taskReads, spaceReads:input.spaceReads, artifactReads: input.artifactReads, name: "Shepherdr", host, user: input.user, places, machines, tasks, automations: automationsBySpace(input.automations ?? [], spaces, (s) => places.find((p) => p.id === s.id)?.name ?? s.name), asks: {}, needs, settings: [...(input.settings ?? []), ...notify],
       artifacts: (input.artifacts ?? []).map((a) => artifactOf(a, spaces, (addr) => { const k = kindOfTerm((this as any).terminalsOf?.(addr)); return k ? CLI_NAMES[k] ?? k : null; }, rows)),
       sections, last, read, off: input.offPlugins ?? [],
       // the Window page's look switches (shared keys the window reads too): the web follows the same ones

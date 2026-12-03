@@ -1,5 +1,5 @@
 import { agentTabChat, featureChat, parseFeatureRoute } from "@shared/feature-route.ts"
-import { retainChat, sameJson } from './chat-state.ts'
+import { retainChat, sameJson, readsComplete, chatInventoryComplete } from './chat-state.ts'
 import { taskRoute } from "./task-route.ts";
 import { loadFilters, normalizeFilters, saveFilters, toggleFilter } from "@core/task-filters.js"
 import { findArtifact } from "@core/artifact-owner.js"
@@ -854,7 +854,7 @@ export function connect() {
       // once loaded, the first snapshot with every machine in reach says which chats are gone (one connecting or out
       // of reach may not list its chats yet: then none is dropped); later ones don't, so a failed one left open a day
       // keeps its Retry
-      if (!pruned && msg.snapshot.machines.every((m) => !m.connecting && m.status !== 'off')) {
+      if (!pruned && chatInventoryComplete(msg.snapshot) && msg.snapshot.machines.every((m) => !m.connecting && m.status !== 'off')) {
         putOutbox(prune(state.outbox, Date.now(), chatIn(msg.snapshot)))
         pruned = true
       }
@@ -1074,7 +1074,7 @@ function stayOnShown() {
     if (r.place) { stayOnPlace(); return; }
     // A connecting machine may not have its task yet. Wait until the data is
     // complete before refusing the saved URL, never render it under another owner.
-    if (snap.machines.some(m => m.connecting)) return
+    if (snap.machines.some(m => m.connecting) || !chatInventoryComplete(snap)) return
     const split = ui.split.panes.length && ui.split.pane < 0 ? splitTo({ ...ui.split, pane: 0 }) : {}
     state = { ...state, ui: { ...ui, ...split, task: null, taskError: r.error } }
     linked = true
@@ -1099,6 +1099,7 @@ function stayOnPlace() {
     if (new URLSearchParams(location.search).get('place') !== slugOf(snap, ui.place)) syncUrl(true)
     return
   }
+  if (!readsComplete(snap.spaceReads)) return
   state = { ...state, ui: { ...ui, place: home(snap), task: null } }
   syncUrl(true)
 }

@@ -1,4 +1,4 @@
-import type { Chat, Message } from '@shared/types.ts'
+import type { Chat, Message, SourceReadStatus, Snapshot } from '@shared/types.ts'
 
 /** Values on the wire are JSON. Compare all fields, including nested request
  * hashes/choices, reaction state, history and tool progress, not just text or
@@ -41,3 +41,10 @@ export function retainChat(was: Chat | undefined, next: Chat): Chat {
   }
   return Object.keys(was).length === Object.keys(retained).length && Object.keys(retained).every(k => Object.hasOwn(was,k) && was[k as keyof Chat] === retained[k as keyof Chat]) ? was : retained
 }
+
+/** No absent row is proof of deletion until all applicable sources were
+ * successfully observed. Old/demo wire formats without status retain their
+ * existing behavior. In particular this fences saved navigation and
+ * outbox pruning on the first, potentially incomplete, socket snapshot. */
+export const readsComplete = (sources?:SourceReadStatus[]) => !sources?.some(s=>!s.hasGood || !!s.error || s.pending)
+export const chatInventoryComplete = (snap:Snapshot) => readsComplete(snap.taskReads) && readsComplete(snap.spaceReads)

@@ -1239,6 +1239,7 @@ export type SourceReadStatus = { machine: string | null; error?: string; pending
 
 export interface Snapshot {
   taskReads?: SourceReadStatus[]
+  spaceReads?: SourceReadStatus[]
   artifactReads?: SourceReadStatus[]
   terminalTransport?: 'core'
   name: string

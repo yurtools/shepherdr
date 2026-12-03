@@ -64,6 +64,7 @@ export class Model {
     return token;
   }
   taskReadStatus() { return this.taskSources.status(); }
+  spaceReadStatus() { return this.docSources.status(); }
   private docSources: ReadSources<any>;
   private machines: string[] = [];                    // connected other machines
   private known: { name: string; state: string; coreId?: string }[] = []; // every other machine, with its state (the sidebar's headers)

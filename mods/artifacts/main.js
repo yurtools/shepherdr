@@ -19,6 +19,9 @@ import { showInSidebar, backToList } from "./sidebar.js";
 import { artifactCli as cli, showViewer, openViewer } from "./artview.js";
 import { toast, plainError, TEXT, RADIUS } from "./ui.js";
 import { dirs } from "./dirs.js";
+import { RefreshLane } from "./core/pane-refresh.js";
+import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
+import { readDetail, observeDetail, sameValue } from "./detail-read.js";
 
 const ICON = "mods/artifacts/artifacts.svg";
 const modOf = (machine, id) => (machine ? `art-${machine.replace(/[^A-Za-z0-9_-]+/g, "-")}-${id}` : `art-${id}`);
@@ -39,7 +42,8 @@ export default class Artifacts extends View {
     this.ctx = null;      // { space, machine, cwd }
     this.store = null;    // { folder, name, store, machine }
     this.items = [];
-    this.error = null;
+    this.lane = null;
+    this.closed = false;
     this.all = true;      // every folder's, like Tasks; the toggle narrows it to this space's
     this.opening = null;
     // The search field (Shepherdr's "Filter artifacts"): by title or the task that made them, as
@@ -53,96 +57,137 @@ export default class Artifacts extends View {
       bound = true;
       try { cx.bind_keys([{ keystroke: "escape", action: "art_search_clear", context: "art_search > Input" }]); } catch {}
     }
-    cx.timer.every(4000, (cx) => { if (this.ctx?.machine || this.all) cx.spawn(async (cx) => this.load(cx)); });
+    cx.timer.every(4000, (cx) => {
+      const changed = this.scope();
+      if (changed) cx.notify();
+      if (this.lane && (changed || this.ctx.machine || this.all)) cx.spawn(async (cx) => this.load(cx));
+    });
     // "2h ago" moves on by the minute.
     cx.timer.every(60000, (cx) => cx.notify());
   }
 
-  locate(w, cx) {
-    const ctx = (this.ctx = w);
-    cx.spawn(async (cx) => {
-      let out;
-      try {
-        // A space can outlive its folder (a deleted test folder): its artifacts are then home's.
-        out = await cli(w.machine, ["where", "--folder", w.cwd || "~"])
-          .catch((e) => (String(e?.message).startsWith("No such folder") ? cli(w.machine, ["where", "--folder", "~"]) : Promise.reject(e)));
-      } catch (e) {
-        if (this.ctx === ctx) { this.store = null; this.error = `Couldn't find this space's artifacts. ${plainError(e)}`.trim(); cx.notify(); }
-        return;
-      }
-      if (this.ctx !== ctx) return;
-      const store = { folder: out.folder, name: out.name, path: out.store, machine: w.machine };
-      if (this.store?.path !== store.path || this.store?.machine !== store.machine) { this.items = []; this.loaded = null; }
-      this.store = store;
-      this.error = null;
-      await this.load(cx);
-      if (!w.machine) this.watch(cx);
-    });
+  // All and This folder are different sources, as is another machine/space.
+  // Reconcile on events as well as render; hidden copies may keep reading.
+  scope() {
+    if (this.closed) return false;
+    const w = where(), key = JSON.stringify([w, this.all]);
+    if (key === this.whereKey) return false;
+    this.whereKey = key;
+    this.lane?.dispose();
+    this.ctx = w;
+    this.lane = w ? new RefreshLane(key) : null;
+    this.store = null;
+    this.items = [];
+    this.opening = null;
+    return true;
   }
 
-  // This computer's artifacts folder changes: read again. One watch for the panel's life.
+  current(lane, key) {
+    return !this.closed && this.lane === lane && JSON.stringify([where(), this.all]) === key;
+  }
+
+  // One watch for the panel's life. A rejection marks the source stale and
+  // backs off on the existing bounded wait cadence, not an unbounded loop.
   watch(cx) {
-    if (this.watching) return;
+    if (this.watching || this.closed) return;
     this.watching = true;
     cx.spawn(async (cx) => {
+      const wait = this.artifactWait = new BoundedWait();
       try {
-        const wait = this.artifactWait = new BoundedWait();
         for (;;) {
-          const got = await wait.next(cx, dirs().artifacts, () => watchFolder(dirs().artifacts), 5000);
+          const failed = Symbol("watch failed");
+          const path = dirs().artifacts;
+          const open = () => {
+            try { return watchFolder(path); } catch (e) { return Promise.reject(e); }
+          };
+          const got = await wait.next(cx, path, open, 5000, () => failed);
           if (got === DISPOSED) return;
           if (got === TIMEOUT) continue;
+          if (got.value === failed) {
+            if (!this.ctx?.machine && this.lane && this.current(this.lane, this.whereKey))
+              this.lane.unavailable("Artifact folder watch stopped. Retrying.", this.changed(this.lane, this.whereKey, cx));
+            const retry = await wait.next(cx, "watch retry", () => new Promise(() => {}), 5000);
+            if (retry === DISPOSED) return;
+            wait.clear();
+            // Subscribe before the recovery read so changes during it aren't lost.
+            wait.prepare(path, open);
+          }
           if (!this.ctx?.machine) await this.load(cx);
         }
-      } catch {}
-      finally { this.artifactWait?.dispose(); }
-      this.watching = false;
+      } finally { wait.dispose(); this.watching = false; }
     });
   }
 
-  close() { this.artifactWait?.dispose(); }
+  close() { this.closed = true; this.artifactWait?.dispose(); this.lane?.dispose(); }
 
-  async load(cx) {
-    const s = this.store;
-    if (!s) return;
-    let items;
-    try {
-      if (this.all) items = (await cli(s.machine, ["list", "--all"])).artifacts;
-      else {
-        const text = await readTextFile(s.path, { on: s.machine });
-        items = text ? JSON.parse(text).artifacts ?? [] : [];
+  changed(lane, key, cx) {
+    return ({ content, status }) => {
+      if (!this.current(lane, key)) return;
+      if (content) {
+        const data = lane.good?.data;
+        this.items = data?.items ?? [];
+        this.store = data ? { folder: data.folder, name: folderName(data.folder), machine: this.ctx.machine } : null;
+        // Pane titles are updated only on actual content changes.
+        const titles = { ...(shared("artifacts.titles") ?? {}) };
+        let changed = false;
+        for (const a of this.items) {
+          const m = modOf(this.ctx.machine, a.id), v = `${a.title} · v${a.version}`;
+          if (titles[m] !== v) { titles[m] = v; changed = true; }
+        }
+        if (changed) setShared("artifacts.titles", titles);
       }
-    } catch (e) {
-      if (s === this.store) { this.error = `Couldn't read the artifacts. ${plainError(e)}`.trim(); cx.notify(); }
-      return;
-    }
-    if (s !== this.store) return;
-    const key = JSON.stringify(items);
-    if (key === this.loaded) return;
-    this.loaded = key;
-    this.items = items.filter((a) => a?.id);
-    this.error = null;
-    // Pane headers show an open artifact by its title (mods/pane-chat reads this).
-    const titles = { ...(shared("artifacts.titles") ?? {}) };
-    let changed = false;
-    for (const a of this.items) {
-      const m = modOf(s.machine, a.id), v = `${a.title} · v${a.version}`;
-      if (titles[m] !== v) { titles[m] = v; changed = true; }
-    }
-    if (changed) setShared("artifacts.titles", titles);
-    cx.notify();
+      if (content || status) cx.notify();
+    };
   }
 
-  // Makes sure the artifact's mod is in this app (pulling it from its machine), then calls fn(mod).
-  open(a, machine, cx) {
-    note("view", { view: "artifact", artifact: a.id });
-    this.opening = a.id;
+  async load(cx, manual = false) {
+    const scopeChanged = this.scope(), lane = this.lane, key = this.whereKey, w = this.ctx;
+    if (scopeChanged) cx.notify();
+    if (!lane || !w) return;
+    if (!w.machine) this.watch(cx);
+    const mode = this.all ? "all" : "folder", arg = w.cwd || "~";
+    const changed = this.changed(lane, key, cx);
+    await lane.request(async ticket => {
+      const current = () => this.current(lane, key) && lane.current(ticket);
+      const result = await readDetail(w.machine, mode, arg, current,
+        (link, source) => observeDetail(lane, ticket, key, changed, link, source));
+      if (!current() || !result.ok) return result;
+      const data = { items: result.items, folder: result.folder };
+      return { ok: true, data, contentKey: JSON.stringify(data) };
+    }, changed, { manual });
+  }
+
+  refresh(lane, key, cx) {
+    if (this.current(lane, key)) cx.spawn(async (cx) => this.load(cx, true));
+  }
+
+  // Opening a list entry is an explicit navigation, not refresh. Check the
+  // exact indexed row again, and fence the async viewer pull against switches.
+  open(a, machine, cx, lane, key, token) {
+    const current = () => this.current(lane, key) && lane?.permits(token);
+    if (!current() || this.opening) return;
+    const mode = this.all ? "all" : "folder", arg = this.ctx.cwd || "~";
+    const verify = async () => {
+      if (!current()) return false;
+      const r = await readDetail(machine, mode, arg, current);
+      return current() && r.ok && sameValue(lane.detailSource, [r.link, r.source]) &&
+        sameValue(r.items.find(row => row.id === a.id), a);
+    };
+    const opening = this.opening = { id: a.id, lane };
     cx.notify();
     cx.spawn(async (cx) => {
-      await openViewer({ ...a, machine }, null, async (view) => {
-        if (!await showInSidebar(view)) await showViewer(view);
-      });
-      this.opening = null;
-      cx.notify();
+      try {
+        if (!await verify() || !current()) {
+          toast({ title: "Artifact changed", body: "Refresh the list and open it again.", level: "error" }); return;
+        }
+        note("view", { view: "artifact", artifact: a.id });
+        await openViewer({ ...a, machine }, null, async (view, stillCurrent) => {
+          if (!await showInSidebar(view, stillCurrent) && stillCurrent()) await showViewer(view, stillCurrent);
+        }, { current, verify, matches: record => record.id === a.id && record.folder === a.folder &&
+          record.version === a.version && (record.created ?? null) === (a.created ?? null) && record.title === a.title });
+      } finally {
+        if (this.opening === opening) { this.opening = null; cx.notify(); }
+      }
     });
   }
 
@@ -151,40 +196,49 @@ export default class Artifacts extends View {
     if (bar) return this.titleBar(bar);
     if (props()?.head) return this.viewHead(cx);
     if (props()?.blank) return this.blankView();
-    const w = where();
-    const key = JSON.stringify(w);
-    if (w && key !== this.whereKey) { this.whereKey = key; this.locate(w, cx); }
-    const t = theme();
-    const empty = !this.error && this.store && !this.items.length;
+    if (this.scope() && this.lane) cx.spawn(async (cx) => this.load(cx));
+    const t = theme(), lane = this.lane, key = this.whereKey, token = lane?.authority();
+    const detail = lane && refreshDetail("art-refresh-detail", [{ key: "list", ...lane.status }], t);
+    const empty = lane?.good && !this.items.length;
     const q = this.query.value().trim();
-    const shown = q ? this.items.filter((a) => this.found(a, q)) : this.items;
+    // Read the host lists once per draw, not once per row on a large list.
+    const machine = this.ctx?.machine ?? null;
+    const people = new Map(agents().map(a => [a.address, a.program?.name]));
+    const space = spaces().find(s => s.active), tabs = new Set(space?.tabs.map(x => x.id) ?? []);
+    const openMods = new Set(panes().filter(p => tabs.has(p.tab)).map(p => p.mod));
+    const view = { machine, people, openMods, shown: shared("artifacts.view")?.mod, lane, key, token };
+    const shown = q ? this.items.filter((a) => this.found(a, q, view)) : this.items;
     return v_flex().id("artifacts").size_full().min_h(0).rounded(RADIUS.card).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(TEXT.body)
       .child(h_flex().h(42).flex_none().pl(14).pr(8).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child("Artifacts"))
         .child(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.dim).child(this.all ? "All folders" : this.store?.name ?? ""))
-        .child(this.toggle("art-all", "All", this.all, t, (cx) => { this.all = !this.all; this.loaded = null; cx.spawn(async (cx) => this.load(cx)); })))
-      .when(Boolean(this.store), (el) => el.child(this.searchField(t)))
+        .when(Boolean(lane), el => el.child(refreshButton("art-refresh", "Refresh artifacts", t,
+          (_e, cx) => this.refresh(lane, key, cx), (e, cx) => {
+            if (["enter", "space"].includes(e.keystroke)) { cx.stop_propagation(); this.refresh(lane, key, cx); }
+          })))
+        .child(this.toggle("art-all", "All", this.all, t, (cx) => {
+          if (!this.current(lane, key)) return;
+          this.all = !this.all; this.scope(); cx.spawn(async (cx) => this.load(cx));
+        })))
+      .child(this.searchField(t))
+      .when(Boolean(detail), el => el.child(detail))
       // A press in the list gives it the keyboard: F then goes to the search field.
       .child(v_flex().id("art-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(2)
         .track_focus(this.listFocus)
         .on_mouse_down("left", () => this.listFocus.focus())
         .on_key_down((e, cx) => { if (e.keystroke === "f" && !this.searching) { cx.stop_propagation(); this.query.focus(); cx.notify(); } })
-        .when(Boolean(this.error), (el) => el.child(h_flex().m(6).p(10).gap(8).items_start().rounded(8).bg(t.surface).border_1().border_color(t.border)
-          .child(div().size(8).mt(5).flex_none().rounded(4).bg(t.blocked))
-          .child(div().flex_1().text_size(12).text_color(t.muted).child(this.error))))
-        .when(!this.store && !this.error, (el) => el.child(div().px(18).py(28).text_center().text_size(TEXT.label).text_color(t.dim).child("Finding this space's folder…")))
+        .when(!lane, (el) => el.child(div().px(18).py(28).text_center().text_size(TEXT.label).text_color(t.dim).child("Pick a space to see its artifacts.")))
         .when(empty, (el) => el.child(this.emptyView(t)))
-        .when(Boolean(q) && !empty && !shown.length, (el) => el.child(div().px(18).py(28).text_center().text_size(TEXT.label).text_color(t.dim)
+        .when(Boolean(lane?.good && q) && !empty && !shown.length, (el) => el.child(div().px(18).py(28).text_center().text_size(TEXT.label).text_color(t.dim)
           .child(`No artifacts match “${q}”.`)))
-        .children(shown.map((a) => this.row(a, t))));
+        .children(shown.map((a) => this.row(a, t, view))));
   }
 
   // An artifact the search finds: by its title, the task that made it, who made it, or (with
   // All) its folder.
-  found(a, q) {
-    const m = this.store?.machine;
-    const who = a.publisher && agents().find((x) => x.address === (m ? `${m}/${a.publisher}` : a.publisher));
-    return matches(q, a.title, a.task, who?.program?.name, this.all ? folderName(a.folder) : null, this.all ? a.folder : null);
+  found(a, q, { machine: m, people }) {
+    const who = a.publisher && people.get(m ? `${m}/${a.publisher}` : a.publisher);
+    return matches(q, a.title, a.task, who, this.all ? folderName(a.folder) : null, this.all ? a.folder : null);
   }
 
   // The search field, as the Tasks panel's: a magnifier, the box, and at its end F (its key)
@@ -229,30 +283,26 @@ export default class Artifacts extends View {
   }
 
   // Which version, who made it and when: "v3 · Claude Code · 2h ago".
-  detail(a) {
-    const m = this.store?.machine;
-    const who = a.publisher && agents().find((x) => x.address === (m ? `${m}/${a.publisher}` : a.publisher));
-    return [`v${a.version}`, who?.program?.name, a.at ? ago(a.at) : null].filter(Boolean).join(" · ");
+  detail(a, { machine: m, people }) {
+    const who = a.publisher && people.get(m ? `${m}/${a.publisher}` : a.publisher);
+    return [`v${a.version}`, who, a.at ? ago(a.at) : null].filter(Boolean).join(" · ");
   }
 
-  row(a, t) {
-    const machine = this.store?.machine ?? null;
+  row(a, t, view) {
+    const { machine, lane, key, token } = view;
     const mod = modOf(machine, a.id);
-    const space = spaces().find((s) => s.active);
-    const tabs = new Set(space?.tabs.map((x) => x.id) ?? []);
-    const open = panes().find((p) => p.mod === mod && tabs.has(p.tab));
-    const shown = shared("artifacts.view")?.mod === mod;
-    const busy = this.opening === a.id;
-    return h_flex().id(`art-${a.id}`).flex_none().px(8).py(7).gap(10).items_start().rounded(RADIUS.card).cursor_pointer()
+    const open = view.openMods.has(mod), shown = view.shown === mod;
+    const busy = this.opening?.id === a.id && this.opening.lane === lane;
+    return h_flex().id(`art-${a.id}`).flex_none().px(8).py(7).gap(10).items_start().rounded(RADIUS.card)
       .when(shown, (el) => el.bg(t.selected))
-      .hover((s) => s.bg(shown ? t.selected : t.hover))
-      .on_click((_e, cx) => this.open(a, machine, cx))
+      .when(Boolean(token), el => el.cursor_pointer().hover(s => s.bg(shown ? t.selected : t.hover))
+        .on_click((_e, cx) => this.open(a, machine, cx, lane, key, token)))
       .child(h_flex().h(18).flex_none().items_center()
         .child(svg(ICON).size(14).flex_none().text_color(shown || open ? t.accent : t.dim)))
       .child(v_flex().flex_1().min_w(0).gap(2)
         .child(div().min_w(0).truncate().child(a.title))
         .child(h_flex().min_w(0).gap(8).text_size(TEXT.label).text_color(t.dim)
-          .child(div().flex_1().min_w(0).truncate().child(busy ? "Opening…" : open ? `Open · ${this.detail(a)}` : this.detail(a)))
+          .child(div().flex_1().min_w(0).truncate().child(busy ? "Opening…" : open ? `Open · ${this.detail(a, view)}` : this.detail(a, view)))
           // With All: its folder, dimmed, at the right (as task rows show where they ran).
           .when(this.all && Boolean(a.folder), (el) => el.child(div().flex_none().max_w(140).truncate().child(folderName(a.folder))))));
   }

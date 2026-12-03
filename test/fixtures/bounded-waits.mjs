@@ -247,17 +247,35 @@ if(helper) {
     self.call=null;self.voiceWait.dispose();await job;assert.equal(watches[1].cancellations,1);assert.equal(c.timers.size,0);
   });
 
-  for(const name of ['artifacts','spaces-chat'])test(`actual ${name} watch: quiet folder, event and disposal`,async()=>{
-    const c=clock(),watches=[];let updates=0,job;
+  for(const name of ['artifacts','spaces-chat'])test(`actual ${name} watch: quiet folder, falsey event and disposal`,async()=>{
+    const c=clock(),watches=[];let updates=0,job,disposals=0;
     const env={...helper,dirs:()=>({artifacts:'/artifacts'}),watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}};
     const proto=makeMethod(method(`mods/${name}/main.js`,'watch',name==='artifacts'?'\n  async load':'\n  // The space\'s own menu'),env);
-    const self=name==='artifacts'?{ctx:{},load:async()=>{updates++;}}:{watching:new Map(),git:{},refreshGit(){updates++;}};
+    const self=name==='artifacts'?{ctx:{},lane:{dispose(){disposals++;}},load:async()=>{updates++;}}:{watching:new Map(),git:{},refreshGit(){updates++;}};
     c.cx.spawn=fn=>{job=fn(c.cx);return job;};
     if(name==='artifacts')proto.watch.call(self,c.cx);else proto.watch.call(self,'/repo',c.cx);
     await flush();for(let i=0;i<3000;i++)await c.tick();assert.equal(watches[0].subscriptions,1);
-    watches[0].resolve([]);await flush();assert.equal(updates,1);
+    watches[0].resolve(false);await flush();assert.equal(updates,1);
     if(name==='artifacts')proto.close.call(self);else {self.watching.get('/repo').dispose();self.watching.delete('/repo');}
     await job;assert.equal(watches[1].cancellations,1);assert.equal(c.timers.size,0);
+    if(name==='artifacts' && source('mods/artifacts/main.js').includes('this.lane = null')) {
+      assert.equal(disposals,1);assert.equal(self.closed,true);
+    }
+  });
+
+  test('actual Artifacts watch: rejected watch backs off five seconds, rereads on reconnect, and closes in backoff',async()=>{
+    const c=clock(),watches=[];let updates=0,job,stale=0,disposed=0;
+    const env={...helper,dirs:()=>({artifacts:'/artifacts'}),watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}};
+    const proto=makeMethod(method('mods/artifacts/main.js','watch','\n  async load'),env);
+    const self={ctx:{},whereKey:'fixture',lane:{unavailable(){stale++;},dispose(){disposed++;}},current:()=>true,
+      changed:()=>()=>{},load:async()=>{updates++;}};
+    c.cx.spawn=fn=>{job=fn(c.cx);return job;};
+    proto.watch.call(self,c.cx);await flush();watches[0].reject(STOP);await flush();
+    assert.equal(stale,1);assert.equal(watches.length,1);assert.equal(updates,0);assert.equal([...c.timers][0].ms,5000);
+    await c.tick();assert.equal(watches.length,2);assert.equal(updates,1);
+    watches[1].resolve(null);await flush();assert.equal(updates,2);assert.equal(watches.length,3);
+    watches[2].reject(STOP);await flush();assert.equal(stale,2);
+    proto.close.call(self);await job;assert.equal(disposed,1);assert.equal(c.timers.size,0);
   });
 
   test('actual Coordinator instructions loop keeps paths, timeout and close behavior',async()=>{

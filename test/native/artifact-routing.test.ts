@@ -19,7 +19,7 @@ mock.module('herdr', () => fakeHerdr({
   actions.push([bin, args]);
   if (bin === 'herdr-app') { for (const s of ss) s.active = s.id === args[3]; return { code: 0, stdout: '{}' }; }
   if (args.includes('show')) return { code: 0, stdout: JSON.stringify(record) };
-  if (args.includes('pull')) { await gate?.(); return { code: 0, stdout: JSON.stringify({ mod: `art-${record.id}${args.includes('--version') ? '--v1' : ''}` }) }; }
+  if (args.includes('pull')) { await gate?.(); return { code: 0, stdout: JSON.stringify({ mod: `art-${record.id}${args.includes('--version') && Number(args[args.indexOf('--version') + 1]) < record.version ? '--v' + args[args.indexOf('--version') + 1] : ''}` }) }; }
   return { code: 0, stdout: '{}' };
  }
 }));
@@ -27,8 +27,6 @@ const { openViewer } = await import('../../lib/artview.js');
 const { showInSidebar } = await import('../../lib/artifact-sidebar.js');
 const { default: Accept } = await import('../../mods/accept-card/main.js');
 const { default: Artifacts } = await import('../../mods/artifacts/main.js');
-const { default: TaskArtifacts } = await import('../../mods/task-artifacts/main.js');
-const { PanelHost } = await import('../../mods/chat/panel.js');
 const cx: any = { notify() {}, spawn(f: any) { const p = Promise.resolve(f(cx)); work.push(p); return p; } };
 const active = (id: string) => { for (const s of ss) s.active = s.id === id; };
 const overlays = () => actions.filter(a => a[0] === 'overlay');
@@ -60,15 +58,15 @@ test('deleted or unrecorded owners do not open under B', async () => {
  expect(overlays()).toEqual([]);
  expect(ss.find(s => s.active)?.id).toBe('B');
 });
-test('Accept proof and task artifact cards use the same owner route', async () => {
+test('Accept proof and a guarded list viewer use the same durable owner route', async () => {
  viewProps = { machine: 'vm' };
  const accept: any = Object.create(Accept.prototype); accept.opening = false;
  accept.openProof(cx, { id: record.id, title: 'Stale proof title' }); await Promise.all(work);
  expect(overlays()[0][1]).toBe('vm/A'); expect(overlays()[0][2].kind).toBe('dialog');
  expect(overlays()[0][2].layout.children[0].content.props.artifact.title).toBe('Proof');
  active('B'); work = [];
- const task: any = Object.create(TaskArtifacts.prototype); task.opening = null;
- task.open({ id: record.id, title: 'Proof', v: 3 }, null, cx); await Promise.all(work);
+ await openViewer({ id: record.id, title: 'Proof', version: 3 }, null, undefined,
+  { current: () => ss.find(s => s.active)?.id === 'B', matches: (r: any) => r.id === record.id && r.version === 3, verify: async () => true });
  expect(overlays()[1][1]).toBe('A');
  expect(actions.some(a => a[0] === 'tab.rename' || a[1]?.includes?.('tab.new'))).toBe(false);
 });
@@ -89,14 +87,6 @@ test('sidebar reselects its owner after the layout write and keeps Back local', 
  expect(actions.filter(a => a[0] === 'layout.select').length).toBe(2);
  expect(actions.some(a => a[0] === 'tab.rename' || a[1]?.includes?.('tab.new'))).toBe(false);
 });
-test('late task-artifact lists cannot overwrite another stopped task', async () => {
- const h: any = Object.create(PanelHost.prototype); const first = { terminal: null, task: 'SHOP-4' };
- h.cur = first; h.rec = { ref: 'SHOP-4', folder: '/a', machine: null, agents: [], proof: null };
- // list returns no artifacts: the identity guard still matters when both terminals are null.
- const p = h.loadArts(h.rec, null, cx); h.cur = { terminal: null, task: 'SHOP-5' }; h.rec = { ref: 'SHOP-5', folder: '/b' };
- await p; expect(state.has('tasks.thread.artifacts')).toBe(false);
-});
-
 test('a remembered native sidebar proof does not follow a later selection of B', async () => {
  state.set('artifacts.view', { id: record.id, space: 'A', machine: null });
  const view: any = Object.create(Artifacts.prototype); view.viewHead(cx); await Promise.all(work);

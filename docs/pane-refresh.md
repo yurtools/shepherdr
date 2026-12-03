@@ -188,6 +188,78 @@ dispatch checks do not change the scheduler/CLI's existing locking or
 claim an atomic compare-and-swap for scheduling commands across the
 interval between verification and command entry.
 
+## Native artifact lists, task detail and Pull request (SHEP-112)
+
+The artifact list, task header and PR pane own separate lanes. All and This
+folder are separate scopes, qualified by the selected space, folder and
+machine. Task detail includes the exact selection/open generation, task
+key, owner and creation identity; the header alone reads its record and
+task artifacts. A genuine empty index/removed task is distinct from a
+failed read. Retained rows are labeled and their old callbacks cannot
+open a viewer or Review against another selection.
+
+`core/detail-snapshot.js`, `lib/detail-read.js` and
+`lib/task-detail-read.js` are native read adapters. They read the artifact
+index or **one** selected task list plus its optional usage sample, without
+invoking the task/artifact helper, remote helper installation, locks,
+publication, scheduling or a decision. The artifact CLI's ordinary list
+is tolerant of bad indexes and its remote wrapper can install a helper;
+neither is suitable for a validated read-only refresh. The collector
+checks the layout marker, root path/device/inode and inventory before and
+after a complete envelope. It follows repository/worktree common-dir and
+slug collision rules. Task-artifact log matches are part of the envelope:
+grep exit 1 means no matches; unreadable logs, nonzero, partial or malformed
+results are failures. Task detail reuses the accepted taskSnapshot schema
+on the selected list. A changed link/store/selection retires prior data
+and pending results; an unknown/disconnected source retains its last
+verified content with an error. Identity is as observed during reads,
+not an instantaneous fence for an unobserved relink.
+
+The artifact list keeps the local watch with 5 s bounded waits/retry,
+remote or All fallback every 4 s and relative-time redraw every 60 s.
+A failed watch reconnects after 5 s and reads again; falsey watch events
+are events. The task header keeps 3 s local / 12 s remote reads, and only
+the same header loads task artifacts at the existing >=15 s cadence.
+The task artifact child sends a scoped manual read request to that header,
+not another timer. Proof/agent membership changes fence a late artifact
+result. The PR pane keeps its existing layout-child shown gate and 30 s
+cadence; its dedicated Refresh only reads the recorded PR or branch.
+No PR is valid only for an explicit absent branch PR or no branch;
+a failed GitHub request does not clear the last verified PR or its switch.
+Existing 30/60 s relative-time invalidations are independent of freshness.
+
+Review is still the existing evidence card; its opener verifies the task's
+exact record/PR pointer, owner and current selected worker context. The
+card's existing owner-side decision token and conditional Accept are
+unchanged. Artifact views and PR links verify the current row and source on
+dispatch. The artifact viewer/sidebar's optional list-opening guard fences
+awaits before navigating and avoids reselecting an old owner after a later
+space change. Existing explicit Chat/proof and static version viewer
+openings retain their previous behavior. No refresh can publish, accept,
+merge, start an agent or retry a mutation.
+
+Run `bun test core/detail-snapshot.test.ts test/native/detail-refresh.test.ts`
+and the actual watch loop in `test/fixtures/bounded-waits.mjs`. The same
+controller replay can be copied into a clean archive of accepted base
+`a81772e6`; it fails six stale/recovery assertions and four repeat-work assertions there. The
+replay has 30 ms reads / 16 ms proxy frames and 750 ms reads / 250 ms proxy
+frames. Artifacts already skipped healthy equal reads: 100 equal reads on
+120 rows still produce 0 preparations, notifications and proxy frames.
+The overlap/error replay changes 9 reads to 8 and properly clears an equal
+recovery (one additional meaningful status frame). Serializing the
+overlap trades 20/740 ms of injected latency for one trailing read rather
+than simultaneous reads. Task detail + task artifacts keep 15 + 2 reads
+on the 45 s cadence replay, 4 → 2 content prepares and 5 → 4 proxy frames;
+the genuine task/artifact update latencies are unchanged. For 100 equal
+task record reads + 16 artifact reads on 120 rows, it eliminates 16
+notifications/frames and 1,920 row builds. PR keeps 4 reads, reduces
+4 → 1 prepares and 4 → 3 proxy frames with unchanged genuine update
+latency. On 100 equal PR reads with 120 checks, it eliminates 100
+prepares/notifications/frames and 12,000 check row builds. These are injected-clock controller/fake-builder
+counts, not QuickJS render times, real GitHub response times, GPUI pixels
+or production latency. Materialization of inert descriptions, where
+checked, is separately reported.
+
 ## Next consumers (separate feature tasks)
 
 1. **Files**: add lane for machine + exact project root + generation, with
@@ -209,7 +281,7 @@ interval between verification and command entry.
    A manual refresh must not exercise send/restore/follow actions,
    permission/approval decisions, queued sends or session resume.
    Live progress/Ready/inbox and exact receipts remain independent.
-4. **Artifacts / task artifacts / other read panes**: exact owner machine,
+4. **Other read panes** (artifact lists, task detail and PR implemented in SHEP-112): exact owner machine,
    folder / task / artifact ID and version; keep cache, selected item and
    viewer-local state. Reject partial lists, use same empty/error contract,
    coalesce watch and existing fallback. Do not duplicate the task

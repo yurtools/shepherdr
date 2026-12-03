@@ -4,6 +4,7 @@ import { v_flex, h_flex, InputState, Input, Scrollbar, v_virtual_list } from 'gp
 import { spaces, shared, exec, readTextFile, appHome, theme, settings, hc } from 'herdr';
 import { projectFolder } from './project-folder.js';
 import { RefreshLane } from './core/pane-refresh.js';
+import { DiffPreparation, EMPTY_DIFF } from './core/changes-diff.js';
 import { remoteConnection } from './core/remote-session.js';
 import { refreshButton, refreshDetail } from './pane-refresh-view.js';
 
@@ -12,18 +13,13 @@ const current = () => {
   return { space, key: JSON.stringify([space?.id, space?.machine, shared('workspace.roots')?.[space?.id] || space?.folder]) };
 };
 const fileKey = (root, path) => JSON.stringify([root, path]);
-const untab = text => text.replace(/[^\t]*\t/g, s => s.slice(0, -1).padEnd((s.length - 1) - (s.length - 1) % 4 + 4));
-function diffRows(lines) {
-  let old = 0, next = 0;
-  return lines.map(line => {
-    const match = /^@@ -(\d+)(?:,\d+)? \+(\d+)/.exec(line);
-    if (match) { old = +match[1]; next = +match[2]; return { kind: '@', text: line }; }
-    const kind = line[0];
-    if (kind === '-') return { kind, number: old++, text: untab(line.slice(1)) || ' ' };
-    if (kind === '+') return { kind, number: next++, text: untab(line.slice(1)) || ' ' };
-    if (kind === ' ') { old++; return { kind, number: next++, text: untab(line.slice(1)) || ' ' }; }
-    return { kind: '', text: line };
-  });
+// Keep preparation inside the read transaction: the lane publishes neither
+// rows nor the new receipt until all slices have finished. An overlapping
+// request supersedes this attempt, using RefreshLane's one trailing read.
+class DiffLane extends RefreshLane {
+  current(ticket) {
+    return super.current(ticket) && !this.dirty && (!ticket.matches || ticket.matches());
+  }
 }
 
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
@@ -86,7 +82,7 @@ function snapshotData(data) {
 
 export default class WorkspaceChanges extends View {
   init(_props, cx) {
-    this.repos = []; this.roots = []; this.rows = []; this.diffWidth = 300;
+    this.repos = []; this.roots = [];
     this.drafts = {}; this.filter = ''; this.collapsed = new Set();
     this.handle = cx.focus_handle();
     this.refresh(cx, true);
@@ -144,13 +140,12 @@ export default class WorkspaceChanges extends View {
   }
   clearDiff() {
     this.context.diff?.dispose(); this.context.diff = null; this.open = null;
-    this.setLines([]);
   }
   startContext(space, key, drawing = false) {
     this.save(); this.retire(this.context);
     const context = this.context = { key, space, on: space?.machine ?? null, cycle: new RefreshLane(key),
       snapshot: new RefreshLane(key), diff: null, force: true, scanned: 0 };
-    this.repos = []; this.roots = []; this.open = null; this.rows = []; this.diffWidth = 300;
+    this.repos = []; this.roots = []; this.open = null;
     this.note = null; this.picker = false; this.manualShown = false;
     this.restore(key, drawing); this.prepareList();
     context.refreshClick = (_e, cx) => { cx.stop_propagation(); if (this.valid(context)) this.refresh(cx, true); };
@@ -194,7 +189,8 @@ export default class WorkspaceChanges extends View {
     if (!this.valid(context)) return;
     const lane = context.snapshot, data = lane.good?.data;
     if (delta.content || delta.authority) {
-      const previous = this.open && this.repos.find(r => r.root === this.open.root)?.files.find(f => f.path === this.open.path);
+      const previousRepo = this.open && this.repos.find(r => r.root === this.open.root);
+      const previous = previousRepo?.files.find(f => f.path === this.open.path);
       this.repos = data?.repos ?? []; this.roots = data?.roots ?? [];
       if (data) {
         if (this.filter && !this.repos.some(r => r.root === this.filter)) { this.filter = ''; this.restoreInput(); this.save(); }
@@ -206,6 +202,8 @@ export default class WorkspaceChanges extends View {
             this.resetDiff(context, repo, this.open.path);
           } else if (!same(previous, repo.files.find(f => f.path === this.open.path))) {
             context.diff.unavailable('Selected file status changed; checking diff', () => {});
+          } else if (context.diff.flight && previousRepo?.receipt !== repo.receipt) {
+            context.diff.unavailable('Repository status changed; checking diff', () => {});
           }
         }
       }
@@ -272,23 +270,41 @@ export default class WorkspaceChanges extends View {
     if (this.open && root && this.open.root !== root) this.clearDiff();
     this.save(); cx.notify();
   }
-  setLines(lines) {
-    this.rows = diffRows(lines);
-    this.diffWidth = this.rows.reduce((width, r) => Math.max(width, (r.text.length + 1) * 7 + 50), 300);
-  }
+  // The lane's single immutable good value owns both rows and width, so
+  // a render or retained handler can never observe half a prepared diff.
+  get diffPresentation() { return this.context?.diff?.good?.data.prepared ?? EMPTY_DIFF; }
+  get rows() { return this.diffPresentation.rows; }
+  get diffWidth() { return this.diffPresentation.width; }
   diffScope(context, repo, path) {
     return JSON.stringify([context.key, context.link, context.folderIdentity, repo.identity, repo.head, path]);
   }
   resetDiff(context, repo, path) {
     this.clearDiff();
     this.open = { root: repo.root, path };
-    context.diff = new RefreshLane(this.diffScope(context, repo, path));
+    context.diff = new DiffLane(this.diffScope(context, repo, path));
   }
   async load(context, cx) {
-    const lane = context.diff, file = this.open, repo = this.repos.find(r => r.root === file?.root);
-    if (!lane || !repo || !this.valid(context) || context.snapshot.error) return;
+    const lane = context.diff;
+    if (!lane || !this.valid(context) || context.snapshot.error) return;
+    const changed = delta => {
+      if (!this.valid(context) || context.diff !== lane) return;
+      if (delta.content || delta.status || delta.authority) cx.notify();
+    };
     await lane.request(async ticket => {
-      const active = () => this.valid(context) && context.diff === lane && lane.current(ticket);
+      // Capture at each attempt, including the one trailing read. The ticket
+      // predicate also runs synchronously inside RefreshLane's publication,
+      // after the last await and before it installs good data/authority.
+      const file = this.open, repo = this.repos.find(r => r.root === file?.root);
+      if (!repo || !file) return failure('Selection changed');
+      const scope = lane.scope, epoch = lane.epoch, revision = lane.contentRevision, authority = lane.authorityRevision;
+      ticket.matches = () => {
+        if (!this.valid(context) || context.diff !== lane || this.open !== file || context.snapshot.error ||
+            lane.epoch !== epoch || lane.contentRevision !== revision || lane.authorityRevision !== authority) return false;
+        const selected = this.repos.find(r => r.root === file.root);
+        return !!selected && selected.receipt === repo.receipt && lane.scope === scope &&
+          this.diffScope(context, selected, file.path) === scope;
+      };
+      const active = () => lane.current(ticket);
       const link = await this.readLink(context);
       if (!active()) return failure('Selection changed');
       if (!same(link, context.link)) { this.sourceChanged(context, cx); return failure('Machine connection changed'); }
@@ -298,7 +314,10 @@ export default class WorkspaceChanges extends View {
       if (!active()) return failure('Selection changed');
       if (!same(link, after)) { this.sourceChanged(context, cx); return failure('Machine connection changed'); }
       if (data?.root !== file.root || data?.path !== file.path || !stamp(data.folderIdentity) || !repoStamp(data.identity, file.root) || !head(data.head) ||
-          typeof data.partial !== 'boolean' || !receipt(data.receipt) || !strings(data.lines)) return failure('Malformed diff');
+          typeof data.partial !== 'boolean' || !receipt(data.receipt) || !Array.isArray(data.lines)) return failure('Malformed diff');
+      // Reject malformed envelopes before trusting their claimed identity.
+      const previous = lane.good, preparation = new DiffPreparation(data.lines, previous?.data.prepared);
+      if (!strings(data.lines)) return failure('Malformed diff');
       if (!same(data.folderIdentity, context.folderIdentity)) {
         this.sourceChanged(context, cx); return failure('Diff source changed');
       }
@@ -309,14 +328,31 @@ export default class WorkspaceChanges extends View {
         context.snapshot.unavailable('Repository changed; refresh before viewing changes', delta => this.snapshotChanged(context, delta, cx));
         return failure('Repository changed');
       }
-      if (data.partial || data.lines.length > 1501 || data.lines.some(line => line.length > 4000)) return failure('Incomplete diff · preview limit reached');
-      const contentKey = JSON.stringify(data.lines);
-      return verified({ lines: data.lines, receipt: data.receipt }, contentKey, JSON.stringify([data.lines, data.receipt]));
-    }, delta => {
-      if (!this.valid(context) || context.diff !== lane) return;
-      if (delta.content) this.setLines(lane.good.data.lines);
-      if (delta.content || delta.status || delta.authority) cx.notify();
-    });
+      if (data.partial) return failure('Incomplete diff · preview limit reached');
+      let yielded = false;
+      while (!preparation.step()) {
+        // For actual changed content keep old rows visible with quiet progress.
+        // Equal automatic reads remain quiet and never rebuild their rows.
+        if (preparation.changed && previous && !lane.manual) lane.change(changed, () => { lane.manual = true; });
+        yielded = true;
+        await cx.sleep(0);
+        if (!active()) return failure('Selection changed');
+      }
+      // A linked connection may have changed during cooperative preparation.
+      if (yielded && context.on) {
+        const latest = await this.readLink(context);
+        if (!active()) return failure('Selection changed');
+        if (!same(link, latest)) { this.sourceChanged(context, cx); return failure('Machine connection changed'); }
+      }
+      if (!active()) return failure('Selection changed');
+      const prepared = preparation.result;
+      // Exact full line equality was checked in bounded steps, not inferred
+      // from a digest. The presentation reference is its lane-local key;
+      // receipt equality remains independent of presentation equality.
+      const authorityKey = previous?.contentKey === prepared && previous.data.receipt === data.receipt
+        ? previous.authorityKey : Object.freeze({ prepared, receipt: data.receipt });
+      return verified(Object.freeze({ prepared, receipt: data.receipt }), prepared, authorityKey);
+    }, changed);
   }
   sourceChanged(context, cx) {
     if (!this.valid(context)) return;
@@ -444,7 +480,7 @@ export default class WorkspaceChanges extends View {
     const guard = this.commitGuard(), enabled = !this.busy && !this.manualShown && context.snapshot.permits(guard.token) && (!guard.diff || guard.diff.permits(guard.diffToken)) && !!repo?.count && !!guard.message;
     const { add, del, files } = this.summary;
     const statuses = [{ key: 'repositories', label: 'Repositories', ...context.snapshot.status, manual: this.manualShown }];
-    if (context.diff) statuses.push({ key: 'diff', label: 'Diff', ...context.diff.status, manual: this.manualShown });
+    if (context.diff) statuses.push({ key: 'diff', label: 'Diff', ...context.diff.status, manual: this.manualShown || context.diff.manual });
     const detail = refreshDetail('changes-refresh-status', statuses, t);
     const revision = context.snapshot.authorityRevision;
     const scoped = fn => (_e, cx) => { if (this.valid(context) && rows === this.list && revision === context.snapshot.authorityRevision) fn(cx); };

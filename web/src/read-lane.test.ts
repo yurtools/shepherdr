@@ -70,3 +70,19 @@ test('HTTP, malformed and partial bodies are not successful empty data',async()=
     expect(await readJson('/fixture',x=>validWorktree('dir',x))).toEqual({root:'/fixture',entries:[]})
   }finally{globalThis.fetch=real}
 })
+
+test('a malformed/partial response cannot falsely identify a replacement source',async()=>{
+  const original=globalThis.fetch
+  try {
+    let body:any={root:'/fixture',entries:[{name:'kept',dir:false}],readSource:'old'}
+    globalThis.fetch=(async()=>Response.json(body)) as unknown as typeof fetch
+    const lane=new ReadLane('dir',()=>readJson('/fixture',x=>validWorktree('dir',x)))
+    await lane.request();const good=lane.state.data
+    body={error:'partial',partial:true,sourceVerified:true,readSource:'bogus'}
+    await lane.request();expect(lane.state.data).toBe(good)
+    body={error:'invalid',readSource:'unverified'}
+    await lane.request();expect(lane.state.data).toBe(good)
+    body={error:'New verified folder read failed',sourceVerified:true,readSource:'new'}
+    await lane.request();expect(lane.state.data).toBeUndefined()
+  } finally {globalThis.fetch=original}
+})

@@ -51,6 +51,13 @@ export async function readJson<T>(url: string, validate: (x: unknown) => boolean
   catch { throw new Error('Cannot reach Shepherdr right now.') }
   let data: any
   try { data = await response.json() } catch { throw new Error(response.ok ? 'Incomplete read.' : `Read failed (HTTP ${response.status}).`) }
-  if (!response.ok || data?.error != null || data?.partial === true || data?.complete === false || !validate(data)) throw new ReadFailure(typeof data?.error === 'string' && data.error || (response.ok ? 'Incomplete read.' : `Read failed (HTTP ${response.status}).`), response.ok && typeof data?.readSource==='string' ? data.readSource : undefined)
+  const incomplete = data?.partial !== undefined && data.partial !== false || data?.complete !== undefined && data.complete !== true
+  if (!response.ok || data?.error != null || incomplete || !validate(data)) {
+    // An error can establish a replacement only when the server explicitly
+    // verified its identity. A partial/malformed HTTP reply cannot do so.
+    const source = response.ok && !incomplete && data?.sourceVerified === true && typeof data?.error === 'string' &&
+      typeof data?.readSource === 'string' && data.readSource ? data.readSource : undefined
+    throw new ReadFailure(typeof data?.error === 'string' && data.error || (response.ok ? 'Incomplete read.' : `Read failed (HTTP ${response.status}).`),source)
+  }
   return data
 }

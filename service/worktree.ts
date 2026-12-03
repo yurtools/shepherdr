@@ -203,11 +203,11 @@ export async function checkedWorktree(hub: Hub, w: Where, what: string, path?: s
   let source: string | undefined;
   try {
     source = await sourceOf(hub,w,what,path);
-    if (w.machine && expectedCore !== undefined && JSON.parse(source)[0]?.[0] !== expectedCore) return {error:"Machine source changed.",readSource:source};
+    if (w.machine && expectedCore !== undefined && JSON.parse(source)[0]?.[0] !== expectedCore) return {error:"Machine source changed.",readSource:source,sourceVerified:true};
     const data = await worktree(hub,w,what,path);
     const after = await sourceOf(hub,w,what,path);
-    if (after!==source || epoch!==hub.connectionEpoch) return {error:"Folder or machine changed during the read.",readSource:after};
-    if (!validWorktree(what,data,path)) return {error:record(data) && typeof data.error==="string" ? data.error : "Incomplete read.",readSource:source};
+    if (after!==source || epoch!==hub.connectionEpoch) return {error:"Folder or machine changed during the read.",readSource:after,sourceVerified:true};
+    if (!validWorktree(what,data,path)) return {error:record(data) && typeof data.error==="string" ? data.error : "Incomplete read.",readSource:source,sourceVerified:true};
     return {...data as Record<string,unknown>,readSource:source};
   } catch {
     return {error:"Folder or machine could not be verified."};

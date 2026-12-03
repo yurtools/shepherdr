@@ -11,7 +11,7 @@ const pathName = (x: unknown) => typeof x === 'string' && !!x && !x.includes('\0
 const unique = (a: any[], key: string) => new Set(a.map(x => x[key])).size === a.length
 
 export function validWorktree(what: string, x: unknown, path?: string): boolean {
-  if (!record(x) || x.error != null || x.partial === true || x.complete === false) return false
+  if (!record(x) || x.error != null || (x.partial !== undefined && x.partial !== false) || (x.complete !== undefined && x.complete !== true) || (x.readSource !== undefined && (typeof x.readSource !== "string" || !x.readSource))) return false
   switch (what) {
     case 'dir': return str(x.root) && !!x.root && Array.isArray(x.entries) && x.entries.length <= 500 && flag(x.limited) &&
       x.entries.every((e: unknown) => record(e) && pathName(e.name) && !e.name.includes('/') && !['.', '..', '.git'].includes(e.name) && typeof e.dir === 'boolean') && unique(x.entries, 'name')

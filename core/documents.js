@@ -146,10 +146,11 @@ function* editableSteps(text) {
 // One resumable parser for both indexed buffers and the compatibility visitor.
 // A yield can occur inside a quoted record, never inside an escaped quote,
 // CRLF or surrogate pair. Record sizes include BOM and the record terminator.
-function* csvRecords(text, delimiter, emitCell, emitRecord) {
+function* csvRecords(text, delimiter, emitCell, emitRecord, emitSimple) {
   const parts = [], groups = [];
   let from = 0, quote = false, afterQuote = false, started = false;
   let bytes = text.startsWith('\uFEFF') ? 3 : 0, i = bytes ? 1 : 0, batch = 0;
+  const lineBreak = /\r\n|[\r\n]/, blank = /^[\r\n]+$/, simple = emitSimple && [',',';','\t'].includes(delimiter);
   from = i;
   const tooLong = () => Error(`CSV record exceeds ${PREVIEW.recordBytes / 1024} KiB. Use Source or open the original.`);
   const append = value => {
@@ -169,7 +170,30 @@ function* csvRecords(text, delimiter, emitCell, emitRecord) {
   };
   while (i < text.length) {
     if (++batch >= 256) { batch = 0; yield; }
-    const c = text[i], code = text.charCodeAt(i), astral = code >= 0xd800 && code <= 0xdbff;
+    const c = text[i];
+    // A bounded run of complete, short records without quotes can use the
+    // native string primitives. This avoids per-character/per-field dispatch
+    // for dense tiny records. The buffer was already validated; even with
+    // UTF-8 expansion and BOM, these short records fit the record-byte cap.
+    if (simple && !started && c !== '"') {
+      let limit = Math.min(i + 256, text.length);
+      if (limit < text.length && text[limit-1] === '\r' && text[limit] === '\n') limit++;
+      const chunk = text.slice(i,limit), quoteAt = chunk.indexOf('"');
+      const prefix = quoteAt < 0 ? chunk : chunk.slice(0,quoteAt);
+      const last = Math.max(prefix.lastIndexOf('\r'),prefix.lastIndexOf('\n'));
+      if (last >= 0) {
+        const complete = prefix.slice(0,last+1);
+        if (blank.test(complete)) {
+          const count = complete.length - (complete.match(/\r\n/g)?.length ?? 0);
+          if (emitSimple(count,false) === false) return;
+        } else {
+          const records = complete.split(lineBreak); records.pop();
+          if (emitSimple(records,complete.includes(delimiter)) === false) return;
+        }
+        i += last+1; from = i; bytes = 0; batch = 0; yield; continue;
+      }
+    }
+    const code = text.charCodeAt(i), astral = code >= 0xd800 && code <= 0xdbff;
     let width = 1;
     if (astral) {
       const low = text.charCodeAt(i + 1);
@@ -217,6 +241,22 @@ export function* csvIndexSteps(text, override = null, path = '') {
       if (index.total >= PREVIEW.csvRows) { index.limited = true; index.cells.length = from; return false; }
       index.total++; index.cols = Math.max(index.cols, index.cells.length - from);
       index.offsets.push(index.cells.length);
+    }, (records, hasDelimiter) => {
+      const count = typeof records === 'number' ? records : records.length;
+      const room = Math.min(count, PREVIEW.csvRows - index.total);
+      let cols = index.cols;
+      if (!hasDelimiter) {
+        let from = index.cells.length;
+        for (let j = 0; j < room; j++) { index.cells.push(typeof records === 'number' ? '' : records[j]); index.offsets.push(++from); }
+        cols = Math.max(cols,1);
+      } else for (let j = 0; j < room; j++) {
+        const cells = records[j].split(delimiter);
+        for (const cell of cells) index.cells.push(cell);
+        cols = Math.max(cols,cells.length); index.offsets.push(index.cells.length);
+      }
+      index.total += room; index.cols = cols;
+      if (room < count) { index.limited = true; return false; }
+
     });
   } catch (e) { index.error = String(e.message ?? e); index.cells = []; index.offsets = []; }
   return index;

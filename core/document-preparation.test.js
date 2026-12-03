@@ -34,6 +34,20 @@ test('flat snapshot is exact, serializable and reusable across pages and full-ce
   const crab=indexOf('🦀'.repeat(161));expect(page(crab).rows[0][0]).toBe('🦀'.repeat(160)+'…');
 });
 
+test('short-record runs and general parser agree across mixed record boundaries', () => {
+  for (const delimiter of [',',';','\t']) {
+    const text='\uFEFF'+'x'.repeat(255)+'\r\n'+ '\r\n'.repeat(150)+
+      Array.from({length:120},(_,i)=>`${i}${delimiter}🦀${delimiter}end${i%3===0?'\r':i%3===1?'\n':'\r\n'}`).join('')+
+      ['"a,b"','"two\r\nlines"','""'].join(delimiter)+'\r\n'+`${delimiter}x${delimiter}\n`.repeat(80)+`tail${delimiter}cell`;
+    const expected=[];visitCSV(text,delimiter,row=>{expected.push(row);});
+    const actual=indexOf(text,delimiter);
+    expect(actual.total).toBe(expected.length);
+    expect(actual.cells).toEqual(expected.flat());
+    expect(actual.offsets.at(-1)).toBe(actual.cells.length);
+    for (const row of [0,40,150,300,actual.total-1]) expect(page(actual,row).rows).toEqual(expected.slice(row,row+40).map(cells=>cells.map(cell=>[...cell].length>PREVIEW.cellChars?[...cell].slice(0,PREVIEW.cellChars).join('')+'…':cell)));
+  }
+});
+
 test('CSV record and edit bounds remain exact across suspended parser steps', () => {
   const cap = PREVIEW.recordBytes;
   expect(indexOf('\uFEFF'+'x'.repeat(cap-5)+'\r\n',',').error).toBeNull();
@@ -51,6 +65,7 @@ test('CSV record and edit bounds remain exact across suspended parser steps', ()
   expect(indexOf(escaped,',').cells).toEqual(['"'.repeat((cap-2)/2)]);
   const many=indexOf('\n'.repeat(PREVIEW.editChars),',');expect(many.total).toBe(PREVIEW.editChars);
   expect(page(many,PREVIEW.editChars-1).rows).toEqual([['']]);
+  const dense=indexOf('x\n'.repeat(PREVIEW.editChars/2),',');expect(dense.total).toBe(PREVIEW.editChars/2);expect(page(dense,dense.total-1).rows).toEqual([['x']]);
   let visited=[];visitCSV('ok\n"bad',',',row=>{visited.push(row);return false;});expect(visited).toEqual([['ok']]);
 });
 

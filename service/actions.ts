@@ -1,3 +1,4 @@
+import { checkedWorktree } from './worktree.ts';
 import { withOwnerAdmission, admissionCall } from "../core/managed-admission.js";
 import { featureChat } from "../web/shared/feature-route.ts";
 import { requireWebFeatures } from "./web-features.ts";
@@ -261,6 +262,17 @@ async function knownAgents(hub: Hub, compat: Compat, machine: string | null): Pr
 }
 
 export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
+  // A retained task row cannot silently dispatch against a replacement.
+  // This is an independent read fence; the existing owner-side evidence
+  // and task command checks still decide whether the operation is allowed.
+  if (compat.verifyTaskRead && ['close','delete','archive','reopen','task-resume','schedule','evidence','accept','later'].includes(b?.type)) {
+    const id = typeof b.task === 'string' ? b.task : typeof b.chat === 'string' && /\/(worker|Agent)$/.test(b.chat) ? b.chat.replace(/\/(worker|Agent)$/,'') : null;
+    if (id) {
+      const row = compat.taskRow(id);
+      if (!row || b.readRevision !== undefined && b.readRevision !== row.readRevision || !await compat.verifyTaskRead(row) ||
+          compat.taskRow(id)?.readRevision !== row.readRevision) throw new Error("Task data changed or is stale. Refresh before trying again.");
+    }
+  }
   // 2.1's screen names a chat by its key (compat.ts): its terminal here.
   const chat = (key: unknown) => {
     const a = typeof key === "string" ? compat.addrOf(key) : null;
@@ -600,6 +612,13 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     const sp = compat.spaceOf(b.place), message = b.message.trim().slice(0, 10_000);
     if (!sp) throw new Error("That space isn't here any more.");
     if (!message) throw new Error("Type a commit message first.");
+    if (b.scope !== undefined || b.observed !== undefined) {
+      const scope = compat.worktreeScope(`space:${b.place}`);
+      if (scope !== b.scope || !b.observed || !b.observed.readSource) throw new Error("Changes are not verified. Refresh before committing.");
+      const current = await checkedWorktree(hub,sp,"diff",undefined,scope ? JSON.parse(scope)[0] : undefined);
+      if (compat.worktreeScope(`space:${b.place}`) !== scope || current.error || JSON.stringify(current)!==JSON.stringify(b.observed))
+        throw new Error("Changes or the repository changed. Refresh before committing.");
+    }
     const r = await exec(hub, ["sh", "-c", 'cd "$1" && cd "$(git rev-parse --show-toplevel)" && git add -A && git commit -m "$2"', "commit", sp.folder, message], sp.machine ?? null);
     if (r.code !== 0) throw new Error(`Commit failed: ${(r.stderr || r.stdout).trim().split("\n").pop() ?? ""}`);
     return { ok: true };

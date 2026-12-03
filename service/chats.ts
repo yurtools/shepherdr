@@ -173,7 +173,8 @@ export class Chats {
       const t = f.reader.pinned ? null : force
         ? await this.hub.call('terminal.get',{terminal:addr}).catch(()=>null)
         : remote ? (this.hub.connected?await this.hub.call('terminal.get',{terminal:addr}).catch(()=>null):null) : await withForeground(addr, this.hub.terminals.get(addr));
-      if(force&&!f.reader.pinned&&(!t||t.address!==addr))throw new Error("Cannot verify the current agent. Try again.");
+      if(!f.reader.pinned && ((force || remote) && (!t || t.address!==addr) || this.hub.up === false))
+        throw new Error("Cannot verify the current agent. Try again.");
       let changed = await f.reader.locate(t,force);
       if(!force&&remote&&!t?.labels?.["herdr.feature.start"]&&!t?.labels?.["herdr.feature.binding"]&&t?.labels?.["herdr.role"]!=="feature"&&f.reader.path&&foregroundKind(t)&&f.pages.size){
         const signature=`${t.foreground.pid}|${f.reader.path}`;
@@ -185,7 +186,11 @@ export class Chats {
           void reopenRemote({hc,exec:(machine:string,args:string[])=>exec(this.hub,args,machine,30)},addr,terminalStamp(t)).then(()=>{f.recoverySaved=signature;}).catch(()=>{});
         }
       }
-      if (await f.reader.pull(force)) changed = true;
+      // The strict reader validates the same page/tail on automatic reads.
+      // Its failure leaves the last verified cursor and conversation intact.
+      if (f.reader.path && await f.reader.pull(true)) changed = true;
+      else if (force && !f.reader.path) throw new Error("No recorded session log is available yet.");
+      if ((f.reader as any).refreshError) { delete (f.reader as any).refreshError; changed = true; }
       if (!force&&await f.reader.lookJobs()) changed = true;
       // its CLI says it does something else now (a status change, no new line in its log): told too
       const said = JSON.stringify([t?.state, t?.status?.state ?? t?.status, reportMsg(t)]);
@@ -195,8 +200,12 @@ export class Chats {
       if(force&&(!f.pages.size||this.followed.get(addr)!==f))throw new Error("Chat is not open. Try again.");
       if (force || changed || !f.ready) this.publish(addr, f, force, force ? t : this.hub.terminals.get(addr));
     } catch (err) {
+      const reason="Could not verify recorded messages. Try Refresh.";
+      if (this.followed.get(addr) === f && (f.reader as any).refreshError !== reason) {
+        (f.reader as any).refreshError = reason;
+        this.publish(addr,f);
+      }
       if(force)throw err;
-      console.error(`chat ${addr}: ${(err as Error).message}`);
     } finally {
       if (f.again) this.nudge(addr);
     }

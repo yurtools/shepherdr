@@ -26,14 +26,16 @@ test("usage rides the existing host task-list read, with same slug/PID-like term
   const data = (cpu: number, rss: number) => [
     ["repo.json", { folder: "/same/repo", name: "repo", prefix: "T", tasks: [{ id: 1, state: "running", title: "Build" }, { id: 2, state: "queued", title: "Queued" }] }],
     [".task-usage.json", { "repo#1": { at: now, cpu_pct: cpu, rss_bytes: rss, workers: { t1: now - 1000 } }, "repo#2": { at: now, cpu_pct: 99, rss_bytes: 99, workers: { t1: now - 1000 } } }],
-  ].map(([name, value]) => `${name}\n${JSON.stringify(value)}\n@@herdr-task-list@@\n`).join("");
+  ];
   const hub = { terminals: new Map([["t1", row("t1", null)], ["remote/t1", row("t1", "remote")]]), async call(method: string, p: any) {
-    if (method === "machine.exec") return { code: 0, stdout: Buffer.from(p.on === "remote" ? data(280, 800) : data(15, 120)).toString("base64"), stderr: "" };
+    if (method === "machine.list") return {machines:[{name:"remote",id:"remote-core",state:"connected"}]};
+    if (method === "machine.exec") return { code: 0, stdout: Buffer.from(JSON.stringify({version:1,store:["/fixture/tasks","1","2"],complete:true,error:null,files:p.on === "remote" ? data(280, 800) : data(15, 120)})).toString("base64"), stderr: "" };
     throw Error(method);
   } };
   const puts: Record<string, any> = {};
   const model: any = new Model(hub as any, { put: (k: string, v: any) => { puts[k] = v; } } as any);
   model.machines = ["remote"];
+  model.taskSources.sync([{name:"remote",coreId:"remote-core",state:"connected"}]);
   await Promise.all([model.readLists(null), model.readLists("remote")]);
   model.build();
   expect(puts.tasks.filter((t: any) => t.id === 1).map((t: any) => [t.machine, t.usage.cpu_pct, t.usage.rss_bytes])).toEqual([[null, 15, 120], ["remote", 280, 800]]);

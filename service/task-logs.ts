@@ -1,51 +1,57 @@
-// The artifact ids a task's chat logs say were published (SHEP-60): the fallback that finds an older artifact that
-// names no task, for its task's Artifacts tab (core/task-artifacts.js). This machine's logs only. Each log is read in
-// the background, once, then only what was added to it; a log that gives a new id rebuilds the snapshot.
+// The artifact ids a task's chat logs say were published (SHEP-60): fallback
+// for older artifacts that name no task. Keep the existing model-driven
+// reads; a failed/partial read does not replace the verified ids.
 import { open, stat } from "node:fs/promises";
 import { publishedIds } from "../core/task-artifacts.js";
+import { RefreshLane } from "../core/pane-refresh.js";
 
 const CHUNK = 1 << 20;
-// a word cut at a chunk's end is read again with the next one
 const OVERLAP = 200;
+type Good = { size:number; modified:number; ids:string[] };
 
 export class TaskLogs {
-  private seen = new Map<string, { size: number; ids: string[] }>();
-  private reading = new Set<string>();
+  private lanes = new Map<string, any>();
   onChange: (() => void) | null = null;
 
-  /** What a log is known to say now (none yet: it is being read). */
   ids(path: string | null | undefined): string[] {
     if (!path) return [];
-    void this.read(path);
-    return this.seen.get(path)?.ids ?? [];
+    let lane = this.lanes.get(path);
+    if (!lane) { lane = new RefreshLane(path); this.lanes.set(path,lane); }
+    // Model builds are the existing read trigger. Concurrent builds latch
+    // one trailing observation, not another open/read.
+    const changed = (delta: {content:boolean;status:boolean}) => { if (delta.content || delta.status) this.onChange?.(); };
+    void lane.request(async (ticket:any) => {
+      const before = await stat(path);
+      if (!before.isFile()) return {ok:false,error:"Artifact log is unavailable."};
+      const identity = JSON.stringify([path,before.dev,before.ino]);
+      lane.rebase(ticket,identity,changed);
+      const was = lane.good?.data as Good | undefined;
+      if (was && was.size===before.size && was.modified===before.mtimeMs) return {ok:true,data:was,contentKey:JSON.stringify(was.ids),authorityKey:JSON.stringify([was.size,was.modified])};
+      const append = was && before.size > was.size;
+      const from = append ? Math.max(0,was.size-OVERLAP) : 0;
+      const ids = new Set(append ? was.ids : []);
+      const f = await open(path,"r");
+      try {
+        const start = await f.stat();
+        if (start.dev!==before.dev || start.ino!==before.ino || start.size!==before.size || start.mtimeMs!==before.mtimeMs) return {ok:false,error:"Artifact log changed during the read."};
+        const buf = Buffer.alloc(CHUNK+OVERLAP);
+        for (let at=from; at<before.size; at+=CHUNK) {
+          const expected = Math.min(buf.length,before.size-at);
+          const {bytesRead} = await f.read(buf,0,expected,at);
+          if (bytesRead!==expected) return {ok:false,error:"Artifact log read is incomplete."};
+          for (const id of publishedIds(buf.toString("utf8",0,bytesRead))) ids.add(id);
+        }
+        const after = await stat(path);
+        if (after.dev!==before.dev || after.ino!==before.ino || after.size!==before.size || after.mtimeMs!==before.mtimeMs) return {ok:false,error:"Artifact log changed during the read."};
+      } finally { await f.close(); }
+      const data:Good={size:before.size,modified:before.mtimeMs,ids:[...ids]};
+      return {ok:true,data,contentKey:JSON.stringify(data.ids),authorityKey:JSON.stringify([data.size,data.modified])};
+    },changed).catch(()=>{});
+    return lane.good?.data.ids ?? [];
   }
 
-  private async read(path: string) {
-    if (this.reading.has(path)) return;
-    this.reading.add(path);
-    try {
-      const was = this.seen.get(path) ?? { size: 0, ids: [] };
-      const size = (await stat(path).catch(() => null))?.size ?? 0;
-      if (size === was.size) return;
-      const from = size < was.size ? 0 : Math.max(0, was.size - OVERLAP);
-      const ids = new Set(size < was.size ? [] : was.ids);
-      const f = await open(path, "r");
-      try {
-        const buf = Buffer.alloc(CHUNK + OVERLAP);
-        for (let at = from; at < size; at += CHUNK) {
-          const { bytesRead } = await f.read(buf, 0, Math.min(CHUNK + OVERLAP, size - at), at);
-          for (const id of publishedIds(buf.toString("utf8", 0, bytesRead))) ids.add(id);
-        }
-      } finally {
-        await f.close();
-      }
-      const now = [...ids];
-      this.seen.set(path, { size, ids: now });
-      if (now.length !== was.ids.length) this.onChange?.();
-    } catch {
-      // gone or unreadable: nothing from it
-    } finally {
-      this.reading.delete(path);
-    }
+  error(path:string) {
+    const lane = this.lanes.get(path);
+    return lane?.error ? "An artifact log could not be verified." : !lane?.good ? "Reading artifact logs…" : undefined;
   }
 }

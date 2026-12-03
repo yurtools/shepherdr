@@ -64,9 +64,8 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
     else return new Response('unknown control',{status:400});
     return Response.json(state());
   }
-  if(p==='/api/action'&&req.method==='POST'){
-    const body=await req.json() as any;
-    if(body.type!=='chat-refresh')return new Response('Only refresh is allowed in this fixture',{status:400});
+  if(p==='/api/refresh/chat'&&req.method==='POST'){
+    const body={...await req.json() as any,type:'chat-refresh'};
     actions++;
     try{return Response.json(await act(hub,body,compat));}
     catch(e){return new Response((e as Error).message,{status:400});}

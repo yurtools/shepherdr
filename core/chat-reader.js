@@ -4,7 +4,7 @@
 // script on the agent's machine (null: here).
 // Shared core: the source is core/chat-reader.js.
 
-import { FIND, LOG, Conversation, records, resultText } from "./chat-log.js";
+import { FIND, LOG, Conversation, records, verifiedRecords, resultText } from "./chat-log.js";
 import { BgJobs } from "./bg-jobs.js";
 import { FIND_LIMITS } from "./chat-find.js";
 import { foregroundKind } from "./remote-session.js";
@@ -153,7 +153,7 @@ export class ChatReader {
       // (including fixed history); never publish another log's bytes into it.
       this.state="missing";return true;
     }
-    const {head,records:recs}=records(r.stdout);
+    const {head,records:recs}=strict ? verifiedRecords(r,page) : records(r.stdout);
     const offsets=head.slice(1,page?3:4).map(Number);
     if(offsets.length!==(page?2:3)||offsets.some(n=>!Number.isSafeInteger(n)||n<0))return fail("Cannot read the recorded conversation. Try again.");
     if(page){
@@ -190,13 +190,14 @@ export class ChatReader {
     const offs = [...new Set(want.map((s) => s.out))].slice(0, 40);
     const epoch=this.epoch;
     const r = await this.log(["results", this.path, ...offs.map(String)]);
-    if (r.code||epoch!==this.epoch) return out;
+    if (r.code||epoch!==this.epoch) throw new Error("Recorded activity is not available.");
     for (const part of String(r.stdout ?? "").split("\x1e").slice(1)) {
       const nl = part.indexOf("\n");
       const off = Number(part.slice(0, nl));
       const line = part.slice(nl + 1).replace(/\n$/, "");
       for (const s of want) if (s.out === off) out.set(s.id, resultText(line, s.id) ?? "");
     }
+    if (want.some(s => offs.includes(s.out) && !out.has(s.id))) throw new Error("Recorded activity is incomplete.");
     return out;
   }
 

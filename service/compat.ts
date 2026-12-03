@@ -110,7 +110,9 @@ const stepRow = (s: any, i: number) => ({ key: `${s.id ?? i}`, kind: STEP[s.kind
 export async function activity(reader: any, id: string): Promise<ActivityAnswer> {
   const x = (reader?.conv?.items ?? []).find((i: any) => i.id === id && i.kind === "tools");
   if (!x) return { error: "That turn isn't in the chat any more." };
-  const outs: Map<string, string> = await reader.results?.(x.steps).catch(() => new Map()) ?? new Map();
+  let outs: Map<string,string>;
+  try { outs = await reader.results?.(x.steps) ?? new Map(); }
+  catch { return {error:"Recorded activity could not be read."}; }
   return { steps: x.steps.map((s: any, i: number) => ({ id: `${s.id ?? i}`, kind: STEP[s.kind] ?? "other", tool: s.kind, at: 0, end: 1, title: s.line, doing: s.line, target: "", ...(outs.has(s.id) ? { out: outs.get(s.id) } : {}) })) };
 }
 
@@ -212,8 +214,11 @@ export class Compat {
   features: WebFeatures | null = null;
   private chats = new Map<string, string>();
   /** task id -> where herdr-task finds it */
+  private worktreeScopes = new Map<string, string>();
+  worktreeScope(id: string) { return this.worktreeScopes.get(id); }
   private tasks = new Map<string, { ref: string; folder: string; machine: string | null; key: string; pin: string; where: Where; featureOwner?: any }>();
 
+  verifyTaskRead: ((row:any)=>Promise<boolean>) | null = null;
   taskOf(id: string) { return this.tasks.get(id) ?? null; }
   taskRow(id:string) { const found=this.rows.filter(r=>taskId(r)===id);return found.length===1?found[0]:null; }
   taskByScope(machine: string | null, folder: string, ref: string) {
@@ -225,7 +230,7 @@ export class Compat {
   /** the artifacts' registries as herdr-artifact lists them (versions with who published them), for a chat's publishes */
   private rawArts: any[] = [];
   /** the artifact ids each chat log says were published (service/task-logs.ts), set by main */
-  taskLogs: { ids(path: string): string[] } | null = null;
+  taskLogs: { ids(path: string): string[]; error?(path:string):string|undefined } | null = null;
   private spaceList: Space[] = [];
   /** A space by its id: its folder and machine. */
   spaceOf(id: string) { const s = this.spaceList.find((x) => x.id === id); return s ? { id: s.id, folder: s.folder, machine: s.machine ?? null } : null; }
@@ -379,8 +384,12 @@ export class Compat {
 
   addrOf(key: string) { return featureChat(key) ? this.features?.addr(key) ?? null : this.chats.get(key) ?? null; }
 
-  snapshot(input: { host: string; user: string; machines: { name: string; here: boolean; state: string; coreId?: string }[]; spaces: Space[]; sections: any[]; rows: Row[]; artifacts?: any[]; settings?: SettingSection[]; off?: string[]; offPlugins?: string[]; automations?: any[] }): Snapshot {
+  snapshot(input: { host: string; user: string; machines: { name: string; here: boolean; state: string; coreId?: string }[]; spaces: Space[]; sections: any[]; rows: Row[]; artifacts?: any[]; settings?: SettingSection[]; off?: string[]; offPlugins?: string[]; automations?: any[]; taskReads?: Snapshot["taskReads"]; artifactReads?: Snapshot["artifactReads"] }): Snapshot {
     const { host, spaces, rows } = input;
+    this.worktreeScopes = new Map();
+    const core = (machine: string | null) => input.machines.find(m => machine ? !m.here && m.name === machine : m.here)?.coreId ?? null;
+    const spaceScope = (s: Space) => JSON.stringify([core(s.machine ?? null), s.id, s.folder]);
+    for (const s of spaces) this.worktreeScopes.set(`space:${s.id}`, spaceScope(s));
     this.host = host;
     this.rows = rows;
     this.rawArts = input.artifacts ?? [];
@@ -445,7 +454,7 @@ export class Compat {
       // machine's too, as its own window shows it); the space's folder until it has one
       const live = ak?.foreground?.cwd ?? ak?.cwd;
       const cwd = live ? (s.machine ? SPc.tilde(live) : shortHome(live)) : null;
-      return { id: s.id, ...(featureCatalog?{featureCatalog}:{}), reviewScope: { kind: "space" as const, space: s.id, folder: s.folder, machine: s.machine ?? null, name }, name, ...(!s.name || s.name === "~" ? { unnamed: true } : {}), ...(s.icon ? { emoji: s.icon } : {}),...(s.git ? { git: s.git.linked ? "linked" : "main", repo: s.git.repo, gitName: s.git.name, branch: s.git.branch ?? null } : {}), ...(s.git?.linked ? { worktree: true } : {}), machine: s.machine ?? host, level: 0, status: AGENT[s.assistantStatus] ?? "idle", mode: s.autopilot ? "autopilot" : "regular", chat: key, header, where, ...(cwd ? { cwd } : {}), assistantTab, ...(s.pilot ? { pilot: headerPilot(s.pilot) } : {}),store: artifactStore(s as any), ...((s as any).changedAt ? { changedAt: (s as any).changedAt } : {}),...(tabs.length ? { tabs } : {}) };
+      return { id: s.id, worktreeScope: spaceScope(s), ...(featureCatalog?{featureCatalog}:{}), reviewScope: { kind: "space" as const, space: s.id, folder: s.folder, machine: s.machine ?? null, name }, name, ...(!s.name || s.name === "~" ? { unnamed: true } : {}), ...(s.icon ? { emoji: s.icon } : {}),...(s.git ? { git: s.git.linked ? "linked" : "main", repo: s.git.repo, gitName: s.git.name, branch: s.git.branch ?? null } : {}), ...(s.git?.linked ? { worktree: true } : {}), machine: s.machine ?? host, level: 0, status: AGENT[s.assistantStatus] ?? "idle", mode: s.autopilot ? "autopilot" : "regular", chat: key, header, where, ...(cwd ? { cwd } : {}), assistantTab, ...(s.pilot ? { pilot: headerPilot(s.pilot) } : {}),store: artifactStore(s as any), ...((s as any).changedAt ? { changedAt: (s as any).changedAt } : {}),...(tabs.length ? { tabs } : {}) };
     });
 
     // every agent's own helper agents (SHEP-54): their chats open by t:<address>, as a tab's
@@ -461,10 +470,15 @@ export class Compat {
     const accepting = (r: Row) => { const at = acc?.[`${r.machine ?? ""}:${r.folder}:${r.ref}`]; return typeof at === "number" && Date.now() - at < 600000; };
     const tasks: Task[] = rows.filter((r) => r.section !== "done" || (r.done_at && Date.now() - r.done_at < 7 * 86400000)).map((r) => {
       const id = taskId(r);
+      const scope = JSON.stringify([core(r.machine ?? null), r.sourceScope ?? null, r.folder, r.slug, r.id, r.created ?? null, r.worktree, r.base, r.start, r.branch, r.pr ?? null]);
+      this.worktreeScopes.set(id, scope);
       if (r.worker) chats.set(`${id}/worker`, r.worker);
       else if (r.lastLog) chats.set(`${id}/worker`, `log:${r.machine ?? ""}|${r.lastLog.kind}|${r.lastLog.path}`);
+      const artifactLogIds = r.machine ? [] : (r.logs ?? []).flatMap((p:string) => this.taskLogs?.ids(p) ?? []);
+      const artifactLogError = !r.machine && this.taskLogs?.error && (r.logs ?? []).map((p:string)=>this.taskLogs!.error!(p)).find(Boolean);
       const t: Task = {
-        id, ref: r.ref, taskKey:`${r.slug}#${r.id}`, feature: r.feature ?? undefined, featureOwner: r.featureOwner ?? undefined, reviewMachine: r.machine ?? null, reviewSpace: placeOf(r) || r.space || undefined, name: r.title, status: SECTION[r.section] ?? "todo", place: placeOf(r), listName: placeName(r), age: r.started ? ago(r.started, false) : "",
+        ...(artifactLogError ? {artifactReadError:artifactLogError} : {}),
+        id, worktreeScope: scope, ...(r.readError ? {readError:r.readError} : {}), ...(r.readRevision ? {readRevision:r.readRevision} : {}), ref: r.ref, taskKey:`${r.slug}#${r.id}`, feature: r.feature ?? undefined, featureOwner: r.featureOwner ?? undefined, reviewMachine: r.machine ?? null, reviewSpace: placeOf(r) || r.space || undefined, name: r.title, status: SECTION[r.section] ?? "todo", place: placeOf(r), listName: placeName(r), age: r.started ? ago(r.started, false) : "",
         state: r.section, on: r.machine ?? host, created: "", ...(r.folder ? { taskFolder: r.folder } : {}),
         // its latest news (ms), as Jump orders tasks newest first
         at: Math.max(0, ...[r.done_at, r.ready_at, r.started].filter((x: unknown): x is number => typeof x === "number")),
@@ -484,7 +498,7 @@ export class Compat {
         ...(r.branch ? { branch: r.branch } : {}), ...(r.base ? { base: r.base } : {}),
         // its Artifacts tab (SHEP-60): its proof first, then newest first; its chat logs as the fallback (this machine's)
         ...((arts) => (arts.length ? { artifacts: arts } : {}))(taskArtifacts(this.rawArts, { ref: r.ref, folder: r.folder, machine: r.machine ?? null, agents: r.agents, proof: r.proof },
-          r.machine ? [] : (r.logs ?? []).flatMap((p: string) => this.taskLogs?.ids(p) ?? []))),
+          artifactLogIds)),
         ...(r.proof ? { proof: r.proof } : {}),
         // the task's browser (agent-browser), relayed for this machine's tasks
         ...(r.machine ? { browser: { ready: false, hint: `This task runs on ${r.machine}. Its browser can be watched only from that machine's Herdr for now.` } } : { browser: { ready: true } }),
@@ -569,7 +583,7 @@ export class Compat {
 
     this.chats = chats;
     this.last = {
-      terminalTransport: "core", name: "Shepherdr", host, user: input.user, places, machines, tasks, automations: automationsBySpace(input.automations ?? [], spaces, (s) => places.find((p) => p.id === s.id)?.name ?? s.name), asks: {}, needs, settings: [...(input.settings ?? []), ...notify],
+      terminalTransport: "core", taskReads: input.taskReads, artifactReads: input.artifactReads, name: "Shepherdr", host, user: input.user, places, machines, tasks, automations: automationsBySpace(input.automations ?? [], spaces, (s) => places.find((p) => p.id === s.id)?.name ?? s.name), asks: {}, needs, settings: [...(input.settings ?? []), ...notify],
       artifacts: (input.artifacts ?? []).map((a) => artifactOf(a, spaces, (addr) => { const k = kindOfTerm((this as any).terminalsOf?.(addr)); return k ? CLI_NAMES[k] ?? k : null; }, rows)),
       sections, last, read, off: input.offPlugins ?? [],
       // the Window page's look switches (shared keys the window reads too): the web follows the same ones
@@ -847,6 +861,6 @@ export class Compat {
       : reader.state === "none" || reader.state === "missing" ? ((t && t.state !== "live") || !t ? "ended" : kind ? "none" : "unsupported")
       : !reader.pinned && (!t || t.state !== "live") && !items.length ? "ended" : null;
     const failed = failedOf(addr);
-    return { key, messages, ...(addr?.includes("/")&&!reader.pinned?{remote:true}:{}), ...(reader.historyKey ? { historyKey: reader.historyKey } : {}), ...(failed.length ? { failed } : {}), ...head, ...under, ...(note ? { note } : {}), ...(notice ? { notice } : {}), ...(agent ? { agent } : {}), ...(jobs.length ? { jobs } : {}), working: st === "working", cli: reader.kind === "codex" ? "codex" : "claude", ...(reader.pinned || (t && t.state !== "live") ? { finished: true } : {}) };
+    return { key, messages, ...((reader as any).refreshError ? {readError:(reader as any).refreshError} : {}), ...(addr?.includes("/")&&!reader.pinned?{remote:true}:{}), ...(reader.historyKey ? { historyKey: reader.historyKey } : {}), ...(failed.length ? { failed } : {}), ...head, ...under, ...(note ? { note } : {}), ...(notice && !((reader as any).refreshError && reader.conv) ? { notice } : {}), ...(agent ? { agent } : {}), ...(jobs.length ? { jobs } : {}), working: st === "working", cli: reader.kind === "codex" ? "codex" : "claude", ...(reader.pinned || (t && t.state !== "live") ? { finished: true } : {}) };
   }
 }

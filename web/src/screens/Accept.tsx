@@ -9,7 +9,7 @@ import { findArtifact } from "@core/artifact-owner.js"
 // scroll. Accept stays in view under it either way.
 import clsx from 'clsx'
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { act, closeArtifact, getState, openArtifact, openTask, setUI, taskOf, useStore } from '../kernel.ts'
+import { act, currentTask, closeArtifact, getState, openArtifact, openTask, setUI, taskOf, useStore } from '../kernel.ts'
 import { Dialog } from '../rowmenu.tsx'
 import type { Artifact } from '@shared/types.ts'
 import { DownIcon, NextIcon, OpenIcon, Primary } from '../ui.tsx'
@@ -45,6 +45,8 @@ const listeners = new Set<() => void>()
 export const openAccept = (task: string) => {
   const { snap } = getState()
   if (!snap) return
+  const row = taskOf(snap,task)
+  if (!row || !currentTask(row)) return setUI({taskError:"Task data is stale. Refresh before reviewing."})
   const route = taskRoute(snap, task)
   if (!route.place) return setUI({ taskError: route.error })
   if (!openTask(task)) return
@@ -145,7 +147,7 @@ function IndividualAcceptCard() {
   const named = useStore((s) => (task && s.snap ? taskOf(s.snap, task)?.name : undefined))
   const ownerTask = useStore((s) => task && s.snap ? taskOf(s.snap, task) : undefined)
   const artifacts = useStore((s) => s.snap?.artifacts)
-  const [loaded, setT] = useState<{ task: string; value: Shown; machine: string | null } | null>(null)
+  const [loaded, setT] = useState<{ task: string; value: Shown; machine: string | null; revision?:string } | null>(null)
   const t = loaded?.task === task ? loaded.value : null
   const machine = loaded?.task === task ? loaded.machine : ownerTask?.reviewMachine ?? null
   const [error, setError] = useState<string | null>(null)
@@ -158,8 +160,10 @@ function IndividualAcceptCard() {
     if (!task) return
     let gone = false
     const source = getState().snap
-    const machine = source ? taskOf(source, task)?.reviewMachine ?? null : null
-    act({ type: 'evidence', task }).then((x) => !gone && setT({ task, value: x as Shown, machine }), (e) => !gone && setError(String(e?.message ?? e)))
+    const row = source ? taskOf(source,task) : null
+    const machine = row?.reviewMachine ?? null
+    const revision = row?.readRevision
+    act({ type: 'evidence', task, readRevision:revision } as never).then((x) => !gone && setT({ task, value: x as Shown, machine, revision }), (e) => !gone && setError(String(e?.message ?? e)))
     return () => { gone = true }
   }, [task])
 
@@ -171,11 +175,11 @@ function IndividualAcceptCard() {
   const proofArt = candidate?.place ? candidate : null
 
   const accept = async () => {
-    if (!ready || busy || locked.current || !e.decision_token || e.decision_error) return
+    if (!ready || busy || locked.current || !e.decision_token || e.decision_error || !ownerTask || !currentTask(ownerTask) || loaded?.revision !== ownerTask.readRevision) { setError('Task changed. Close and review its current evidence.'); return }
     locked.current = true
     setBusy(true); setError(null); setAccepting(task, true)
     try {
-      await act({ type: 'accept', task, expect: e.decision_token })
+      await act({ type: 'accept', task, expect: e.decision_token, readRevision:loaded?.revision } as never)
       // done: the next snapshot moves it out of Ready; until then its row still says Accepting…
       setTimeout(() => setAccepting(task, false), 15000)
       close()
@@ -190,9 +194,9 @@ function IndividualAcceptCard() {
   }
 
   const later = async (restore = false) => {
-    if (locked.current || busy) return
+    if (locked.current || busy || !ownerTask || !currentTask(ownerTask) || loaded?.revision !== ownerTask.readRevision) { setError('Task changed. Close and review its current evidence.'); return }
     locked.current = true; setBusy(true)
-    try { await act({ type: 'later', task, restore }); close() }
+    try { await act({ type: 'later', task, restore,readRevision:loaded?.revision } as never); close() }
     catch (err) { setError(String((err as Error)?.message ?? err)) }
     finally { locked.current = false; setBusy(false) }
   }
@@ -312,7 +316,7 @@ function BatchReview() {
     setLoading(true); setResults([]); select(new Set()); setItems([])
     const candidates = (getState().snap?.tasks ?? []).filter(t => !t.archived && ['ready', 'deferred'].includes(t.status) && inReviewScope(scope, reviewTask(t)))
     const read = await Promise.all(candidates.map(async t => {
-      try { const shown = await act({ type: 'evidence', task: t.id, featureOwner:t.featureOwner,taskKey:t.taskKey } as never) as Shown; return { ...reviewTask(t), ...shown, webId: t.id, deferred: shown.status === 'deferred' } }
+      try { const shown = await act({ type: 'evidence', task: t.id, featureOwner:t.featureOwner,taskKey:t.taskKey,readRevision:t.readRevision } as never) as Shown; return { ...reviewTask(t), ...shown, webId: t.id, readRevision:t.readRevision, deferred: shown.status === 'deferred' } }
       catch (e) { return { ...reviewTask(t), webId: t.id, deferred: t.status === 'deferred', error: String((e as Error)?.message ?? e) } }
     }))
     if (generation.current !== gen) return
@@ -327,7 +331,7 @@ function BatchReview() {
     locked.current = true; setBusy(true)
     await reviewBatch(chosen, async (x: any, preceding: string[]) => {
       setAccepting(x.webId, true)
-      try { return await act({ type: 'accept', task: x.webId, expect: x.evidence.decision_token, preceding,featureOwner:x.featureOwner,taskKey:x.taskKey } as never) }
+      try { return await act({ type: 'accept', task: x.webId, expect: x.evidence.decision_token, preceding,featureOwner:x.featureOwner,taskKey:x.taskKey,readRevision:x.readRevision } as never) }
       finally { setAccepting(x.webId, false) }
     }, setResults)
     select(new Set()); setBusy(false); locked.current = false
@@ -354,7 +358,7 @@ function BatchReview() {
               {x.evidence?.decision_error ? <p className="text-need-fg">{x.evidence.decision_error}</p> : null}
               {result ? <p role="status" className={result.state === 'refused' ? 'text-need-fg' : 'text-fg'}>{result.state === 'refused' ? 'Refused: ' : result.state === 'waiting' ? 'Waiting: ' : 'Success: '}{result.text}</p> : null}
               <div className="flex flex-wrap gap-3"><button disabled={busy} onClick={() => openAccept(x.webId)}>Evidence & proof</button>
-                {x.deferred ? <button disabled={busy} onClick={async () => { try { await act({ type: 'later', task: x.webId, restore: true,featureOwner:x.featureOwner,taskKey:x.taskKey } as never); void refresh() } catch (e) { setResults(old => [...old.filter(r => r.key !== key), { key, state: 'refused', text: String((e as Error)?.message ?? e) }]) } }}>Restore to review</button> : null}</div>
+                {x.deferred ? <button disabled={busy} onClick={async () => { try { await act({ type: 'later', task: x.webId, restore: true,featureOwner:x.featureOwner,taskKey:x.taskKey,readRevision:x.readRevision } as never); void refresh() } catch (e) { setResults(old => [...old.filter(r => r.key !== key), { key, state: 'refused', text: String((e as Error)?.message ?? e) }]) } }}>Restore to review</button> : null}</div>
             </div>
           </div>
         })}

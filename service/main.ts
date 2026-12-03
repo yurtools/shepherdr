@@ -38,7 +38,7 @@ import { keep, served as fileResponse, smaller } from "./media.ts";
 import { Asks } from "./asks.ts";
 import { Jobs } from "./jobs.ts";
 import { terminalBridge } from "./terminal.ts";
-import { worktree } from "./worktree.ts";
+import { checkedWorktree } from "./worktree.ts";
 import * as W from "../core/worktree.js";
 import * as SPm from "../core/spaces.js";
 import { browserRelay } from "./browser.ts";
@@ -285,8 +285,9 @@ settings.start();
 const artifacts = new Artifacts();
 compat.artifacts = artifacts;
 // other machines' artifacts, read there through herdr-core
+compat.verifyTaskRead = row => model.verifyTaskRead(row);
 artifacts.hub = hub;
-artifacts.machines = () => model.machineNames();
+artifacts.machines = () => model.taskMachines();
 artifacts.on(() => model.rebuild());
 // a task's chat logs, for its older artifacts that name no task (its Artifacts tab)
 const taskLogs = new TaskLogs();
@@ -324,7 +325,7 @@ compat.shared = { value: (k) => model.value(k), set: (k, v) => store.set(k, v) }
 store.on(() => model.rebuild());
 void store.load().catch(() => {});
 const snapshotOf = (b: Parameters<NonNullable<typeof model.onBuild>>[0]) => live.setSnapshot(alertNewAnd(compat.snapshot({
-  host: me?.host ?? "this machine", user: me?.name ?? "You", spaces: b.spaces, sections: b.sections, rows: b.rows, artifacts: artifacts.list, automations: b.automations,
+  host: me?.host ?? "this machine", user: me?.name ?? "You", spaces: b.spaces, sections: b.sections, rows: b.rows, artifacts: artifacts.list, automations: b.automations, taskReads: model.taskReadStatus(), artifactReads: artifacts.readStatus(),
   settings: [...settings.sections(webNow ?? ownLink(), b.spaces.map((s: any) => ({ id: s.id, name: s.name, machine: s.machine ?? null })), b.machines, me?.host ?? "this machine",
     // Settings › Autopilot (Everywhere's and each space's own), while its add-on is on
     offList().includes("autopilot") ? null : { everywhere: model.pilotEverywhere, trigger: (id) => model.pilotKnown(id)?.trigger }),
@@ -877,36 +878,69 @@ const server = Bun.serve<{ who: string }>({
       }
       if (path === "/api/push/test") return json(await push.test(endpoint));
     }
+    if (path === "/api/refresh/chat" && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      if (typeof body?.chat !== "string" || body.chat.length > 800 || (body.historyKey !== undefined && typeof body.historyKey !== "string")) return json({error:"Invalid conversation."},400);
+      try { return json(await act(hub, {type:"chat-refresh",chat:body.chat,historyKey:body.historyKey}, compat)); }
+      catch { return json({error:"Could not verify recorded messages. Try Refresh."},409); }
+    }
+    if (path === "/api/refresh/tasks" && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      if (!Array.isArray(body?.machines) || body.machines.length > 100 || !body.machines.every((m: unknown) => m === null || typeof m === "string")) return json({error:"Invalid task sources."},400);
+      await model.refreshTasks(body.machines);
+      return json({ok:true});
+    }
+    if ((path === "/api/refresh/artifacts" || path === "/api/refresh/task-artifacts") && req.method === "POST") {
+      const body = await req.json().catch(() => null);
+      if (!Array.isArray(body?.machines) || body.machines.length > 100 || !body.machines.every((m: unknown) => m === null || typeof m === "string")) return json({error:"Invalid artifact sources."},400);
+      await Promise.all([artifacts.refreshSources(body.machines), ...(path === "/api/refresh/task-artifacts" ? [model.refreshTasks(body.machines)] : [])]);
+      return json({ok:true});
+    }
     if (path === "/api/worktree" && url.searchParams.has("space")) {
       // the tab bar's Files and Changes (Herdr's own panels): the space's folder, its uncommitted changes against HEAD
-      const sp = compat.spaceOf(url.searchParams.get("space") ?? "");
+      const id = url.searchParams.get("space") ?? "";
+      const scope = compat.worktreeScope(`space:${id}`);
+      const sp = compat.spaceOf(id);
+      if (url.searchParams.has("scope") && url.searchParams.get("scope") !== scope) return json({error:"Folder changed. Refresh again."},409);
       if (!sp) return json({ error: "No folder" }, 404);
       try {
         const what = url.searchParams.get("what") ?? "";
         if (!["dir", "marks", "file", "diff", "patch"].includes(what)) throw new Error("Ask for dir, marks, file, diff or patch.");
-        const out: any = await worktree(hub, { folder: sp.folder, machine: sp.machine }, what, url.searchParams.get("path") ?? undefined);
+        const out: any = await checkedWorktree(hub, { folder: sp.folder, machine: sp.machine }, what, url.searchParams.get("path") ?? undefined, scope ? JSON.parse(scope)[0] : undefined);
         // in Herdr's panels' own words, not a task's
         const HERDR: Record<string, string> = { [(W as any).VIEW_WORDS.notGit]: "Not a git repository", [(W as any).VIEW_WORDS.folderGone]: "No folder" };
+        if (compat.worktreeScope(`space:${id}`) !== scope) return json({error:"Folder changed during the read."},409);
         if (out?.error && HERDR[out.error]) out.error = HERDR[out.error];
         return json(out);
       } catch (err) { return json({ error: (err as Error).message }, 400); }
     }
     if (path === "/api/worktree") {
-      const t = compat.taskOf(url.searchParams.get("task") ?? "");
+      const id = url.searchParams.get("task") ?? "";
+      const scope = compat.worktreeScope(id);
+      const t = compat.taskOf(id);
+      if (url.searchParams.has("scope") && url.searchParams.get("scope") !== scope) return json({error:"Task source changed. Refresh again."},409);
       if (!t) return json({ error: "No such task." }, 404);
-      try { return json(await worktree(hub, t.where, url.searchParams.get("what") ?? "", url.searchParams.get("path") ?? undefined)); }
+      if (compat.taskRow(id)?.readError) return json({error:"Task source is stale. Refresh tasks first."},409);
+      try {
+        const out = await checkedWorktree(hub, t.where, url.searchParams.get("what") ?? "", url.searchParams.get("path") ?? undefined, scope ? JSON.parse(scope)[0] : undefined);
+        return compat.worktreeScope(id) === scope ? json(out) : json({error:"Task source changed during the read."},409);
+      }
       catch (err) { return json({ error: (err as Error).message }, 400); }
     }
     if (path === "/api/activity") {
-      const addr = compat.addrOf(url.searchParams.get("chat") ?? "");
+      const chat = url.searchParams.get("chat") ?? "", addr = compat.addrOf(chat);
       const r = addr ? live.chats?.reader(addr) : null;
+      const history = r?.historyKey, expected = url.searchParams.get("history");
+      if (!r || expected && expected !== history) return json({error:"Conversation changed."},409);
       const id = url.searchParams.get("id") ?? "";
-      // a background shell's or watcher's last lines (core/bg-jobs.js), asked again every few seconds while shown
+      // A retained result belongs only to the same reader and history.
+      let value: unknown;
       if (url.searchParams.get("what") === "job") {
-        const out = id.startsWith("b:") && r ? await r.jobOutput(id.slice(2)).catch(() => null) : null;
-        return json(out === null ? { error: "It isn't running any more." } : { output: out });
-      }
-      return json(await activity(r, id));
+        const out = id.startsWith("b:") ? await r.jobOutput(id.slice(2)).catch(() => null) : null;
+        value = out === null ? { error: "Job output is unavailable." } : { output: out };
+      } else value = await activity(r, id);
+      if (compat.addrOf(chat) !== addr || live.chats?.reader(addr!) !== r || r.historyKey !== history) return json({error:"Conversation changed during the read."},409);
+      return json(value);
     }
     // Separate from doAction: voice and generic agent tools cannot invoke these controls.
     if (path === "/api/reboot-control" && req.method === "POST") {

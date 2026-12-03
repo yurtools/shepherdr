@@ -17,6 +17,7 @@ writeFileSync(log, JSON.stringify({ type: "user", uuid: "u1", timestamp: "2026-0
 // The hub as herdr-core feeds it, its machine.exec run here in that home.
 function hub() {
   const h = new Hub("hc");
+  h.up = true;
   (h as any).client = {
     call: async (method: string, p: any) => {
       if (method !== "machine.exec") throw new Error(`no ${method} here`);

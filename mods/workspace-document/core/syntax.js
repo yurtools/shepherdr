@@ -34,7 +34,7 @@ function classify(text, source, end, lang, sql, markup, hash, longType) {
   else if ((alpha(c)||c===95||c===36) && callAfter.test(source.slice(end,end+30))) kind='function';
   else if (c>=65 && c<=90 && (longType ?? typeName.test(text))) kind='type';
   else if (text.length===1 && '{}()[];,.<>:=+*/%!&|?~-'.includes(text)) kind='operator';
-  return {text,kind};
+  return kind;
 }
 // Pre-index unescaped closing quotes only when the first ordinary string is
 // encountered. The old regex requires a closing quote (unlike triple quotes
@@ -104,6 +104,10 @@ function* tokenSteps(source, lang) {
  // and enough lookahead for every short alternative. Long candidates carry
  // their scanner state across yields instead of running a huge regex.
  let end=0, pos=0, base=0, limit=0, window='', quotes, cursors={'"':0,"'":0,'`':0};
+ // The consumer completes this run before advancing the generator. Reuse one
+ // transient token; only syntaxTokens' full-token compatibility API copies it.
+ const token={text:'',kind:'plain'};
+ const emit=(text,kind)=>{token.text=text;token.kind=kind;return token;};
  while (pos<source.length) {
   if (pos>=limit) {
    base=Math.max(0,pos-1);limit=Math.min(source.length,pos+WINDOW);window=source.slice(base,limit+OVERLAP);
@@ -133,8 +137,10 @@ function* tokenSteps(source, lang) {
    stop=positions[i]+1;
   }
   pos=stop;
-  if (start>end) yield {text:source.slice(end,start),kind:'plain'};
-  const text=source.slice(start,stop);
+  if (start>end) yield emit(source.slice(end,start),'plain');
+  // A short regex match is already the exact token string. Avoid copying it
+  // out of the original buffer a second time.
+  const text=marker!==null && stop===start+marker.length ? marker : source.slice(start,stop);
   let longType;
   if (possibleLong && text.length>LONG_TOKEN) {
    longType=/^[A-Z]/.test(text);
@@ -143,14 +149,14 @@ function* tokenSteps(source, lang) {
     yield;
    }
   }
-  yield classify(text,source,stop,lang,sql,markup,hash,longType);
+  yield emit(text,classify(text,source,stop,lang,sql,markup,hash,longType));
   end=stop;
  }
- if(end<source.length)yield {text:source.slice(end),kind:'plain'};
+ if(end<source.length)yield emit(source.slice(end),'plain');
 }
 export function syntaxTokens(source, lang) {
  const out=[];
- for (const token of tokenSteps(source,lang)) if (token) out.push(token);
+ for (const token of tokenSteps(source,lang)) if (token) out.push({text:token.text,kind:token.kind});
  return out;
 }
 
@@ -170,7 +176,7 @@ function* lineSteps(text, lang, limit, lineChars = Infinity, packed = false) {
     // A prefix of remaining+1 units is enough to tell whether tab-expanded
     // text will overflow. Include a possible trailing CR when trimming.
     const cap=Math.min(end,start+remaining+1);
-    let part=token.text.slice(start,cap);
+    let part=start===0 && cap===token.text.length ? token.text : token.text.slice(start,cap);
     if (part.includes('\t')) part=part.replace(/\t/g,'    ');
     if (cap===end && part.endsWith('\r')) part=part.slice(0,-1);
     if (part.length>remaining || cap<end) {

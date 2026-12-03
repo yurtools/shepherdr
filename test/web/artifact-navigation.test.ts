@@ -29,7 +29,7 @@ const K = await import('../../web/src/kernel.ts');
 const art = { id: 'proof-1234', title: 'Identical', place: 'A', v: 3, machine: undefined, versions: [{ n: 3 }, { n: 1 }] };
 const snap: any = { host: 'fixture', user: 'Fixture', name: 'Fixture',
  places: ['A','B','vm/A'].map(id => ({ id, name: 'Identical', machine: id.startsWith('vm/') ? 'vm' : 'fixture', chat: `p:${id}`, tabs: [] })),
- machines: [{ machine: 'fixture', coreId: 'local-core', here: true, status: 'idle' }, { machine: 'vm', coreId: 'remote-core', status: 'idle' }],
+ machines: [{ id:'m:fixture', machine: 'fixture', coreId: 'local-core', here: true, status: 'idle' }, { id:'m:vm', machine: 'vm', coreId: 'remote-core', status: 'idle' }],
  tasks: [], artifacts: [art, { ...art, place: 'vm/A', machine: 'vm' }], settings: [], asks: {}, needs: [], automations: {}, last: {}, read: {}, sections: [] };
 const push = (snapshot: any) => socket.onmessage({ data: JSON.stringify({ type: 'snapshot', snapshot }) });
 

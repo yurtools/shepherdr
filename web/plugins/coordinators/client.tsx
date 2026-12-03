@@ -661,12 +661,15 @@ function SpacePanel({ place, what }: { place: Place; what: 'files' | 'changes' }
 function Commit({ place, read }: { place: Place; read: Got<Diff> }) {
   const fresh = useStore(s=>s.snapshotFresh)
   const [message, setMessage] = useState('')
+  const [draftSource,setDraftSource] = useState<string|undefined>()
+  const source=(read.data as any)?.readSource as string|undefined
+  const draftCurrent=!message.trim() || draftSource===source
   const [busy, setBusy] = useState(false)
   const [note, setNote] = useState('')
   useEffect(() => { setMessage(''); setNote('') }, [place.id])
   const go = async () => {
     if (!message.trim() || busy) return
-    if (!read.current()) { setNote('Changes are not verified. Refresh before committing.'); return }
+    if (!read.current() || !draftCurrent) { setNote('Changes source is not verified. Refresh and confirm the draft before committing.'); return }
     setBusy(true); setNote('')
     try {
       const r = (await act({ type: 'space-commit', place: place.id, message, scope:place.worktreeScope, observed:read.data } as never)) as { error?: string }
@@ -679,11 +682,12 @@ function Commit({ place, read }: { place: Place; read: Got<Diff> }) {
   }
   return (
     <>
+      {!draftCurrent && read.data ? <p role="status" className="px-3 pb-2 text-xs text-need-fg">Repository changed. Edit the message to confirm this source.</p> : null}
       {note ? <p role="alert" className="px-3 pb-2 text-[0.75rem] text-need-fg">{note}</p> : null}
       <div className="flex shrink-0 items-center gap-2 border-t border-line p-2.5">
-        <input value={message} onChange={(e) => setMessage(e.target.value)} onKeyDown={(e) => e.key === 'Enter' && void go()} placeholder="Commit message" aria-label="Commit message"
+        <input value={message} onChange={(e) => {setMessage(e.target.value);setDraftSource(source)}} onKeyDown={(e) => e.key === 'Enter' && void go()} placeholder="Commit message" aria-label="Commit message"
           className={`${field} h-8 min-w-0 flex-1 rounded-full bg-bg px-3 text-[0.8125rem] coarse:h-11`} />
-        <Primary disabled={!message.trim() || busy || !fresh || !read.data || !!read.error || read.manual} onClick={() => void go()}>{busy ? 'Committing…' : 'Commit'}</Primary>
+        <Primary disabled={!message.trim() || busy || !draftCurrent || !fresh || !read.data || !!read.error || read.manual} onClick={() => void go()}>{busy ? 'Committing…' : 'Commit'}</Primary>
       </div>
     </>
   )

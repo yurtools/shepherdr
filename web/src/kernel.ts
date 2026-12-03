@@ -563,7 +563,7 @@ export function useStore<T>(pick: (s: State) => T): T {
 /** change what waits to show in the chats; what a chat already shows goes at once */
 export function setOutbox(fn: (out: Outgoing[]) => Outgoing[]) {
   let out = fn(state.outbox)
-  for (const key of new Set(out.map((o) => o.chat))) if (state.chats[key]) out = settle(out, state.chats[key])
+  for (const key of new Set(out.map((o) => o.chat))) if (state.chatFresh[key] && state.chats[key] && !state.chats[key].readError) out = settle(out, state.chats[key])
   putOutbox(out)
   emit()
 }
@@ -836,11 +836,15 @@ export function connect() {
       // an add-on switched on or off in Settings › Window: the page starts again with its plugins in or out (main.tsx)
       const booted = (window as { shepherdrOff?: string[] }).shepherdrOff
       if (booted && msg.snapshot.off && [...msg.snapshot.off].sort().join() !== [...booted].sort().join()) return location.reload()
-      if (!msg.snapshot || !Array.isArray(msg.snapshot.places) || !Array.isArray(msg.snapshot.tasks) || !Array.isArray(msg.snapshot.machines)) {
+      if (!msg.snapshot || (msg.snapshot as any).error || (msg.snapshot as any).partial ||
+          !Array.isArray(msg.snapshot.places) || !msg.snapshot.places.every(p=>p && typeof p.id==='string' && typeof p.chat==='string') ||
+          !Array.isArray(msg.snapshot.tasks) || !msg.snapshot.tasks.every(t=>t && typeof t.id==='string' && typeof t.name==='string') ||
+          !Array.isArray(msg.snapshot.machines) || !msg.snapshot.machines.every(m=>m && typeof m.id==='string')) {
         if (state.snapshotFresh) { state = {...state,snapshotFresh:false}; emit() }
         return
       }
-      if (!sameJson(state.snap, msg.snapshot) || !state.snapshotFresh) state = { ...state, snap: sameJson(state.snap,msg.snapshot) ? state.snap : msg.snapshot, snapshotFresh:true }
+      const same = sameJson(state.snap,msg.snapshot)
+      if (!same || !state.snapshotFresh) state = { ...state, snap: same ? state.snap : msg.snapshot, snapshotFresh:true }
       followOff(msg.snapshot.off)
       noteView(state.ui)
       stayOnShown()

@@ -50,9 +50,13 @@ type List = any;
 export class Model {
   private taskSources: ReadSources<any>;
   private taskRevisions = new Map<string, {stamp:string; token:string}>();
+  private taskStamp(scope:string|undefined,list:List,task:any,error?:string) {
+    const {tasks,usage,...meta}=list;
+    return JSON.stringify([scope,this.taskSources.revision(list.machine),Object.entries(meta).sort(([a],[b])=>a.localeCompare(b)),task,error??null]);
+  }
   private taskRevision(list: List, task: any, error?: string) {
     const key = taskKey(list, task);
-    const stamp = JSON.stringify([this.taskSources.scope(list.machine), list.slug, list.folder, task, error ?? null]);
+    const stamp = this.taskStamp(this.taskSources.scope(list.machine),list,task,error);
     const old = this.taskRevisions.get(key);
     if (old?.stamp === stamp) return old.token;
     const token = crypto.randomUUID();
@@ -60,8 +64,7 @@ export class Model {
     return token;
   }
   taskReadStatus() { return this.taskSources.status(); }
-  private docOwners=new Map<string,string>();
-  private docs = new Map<string | null, any>();       // machine -> its herdr-app document
+  private docSources: ReadSources<any>;
   private machines: string[] = [];                    // connected other machines
   private known: { name: string; state: string; coreId?: string }[] = []; // every other machine, with its state (the sidebar's headers)
   private shared: any = {};
@@ -74,14 +77,17 @@ export class Model {
   /** The service's shared document (the person's pins, sidebar and Notify, in step with the window: lib/bridge.js). */
   doc: () => Record<string, any> = () => ({});
 
-  constructor(private hub: Hub, private live: Live) { this.taskSources = new ReadSources(hub, () => this.soon()); }
+  constructor(private hub: Hub, private live: Live) {
+    this.taskSources = new ReadSources(hub, () => this.soon());
+    this.docSources = new ReadSources(hub, () => this.soon());
+  }
 
   /** A shared value: the document's, else the window's own (a window not on 3.1 yet). */
   value(key: string) { const d = this.doc(); return key in d ? d[key] : this.shared[key]; }
 
   start() {
     this.hub.on((e) => {
-      if (e.type === "reset") { this.taskSources.sync(this.known, this.hub.up); this.soon(); void this.refresh(); }
+      if (e.type === "reset") { this.taskSources.sync(this.known, this.hub.up); this.docSources.sync(this.known,this.hub.up); this.soon(); void this.refresh(); }
       else if (e.type === "doc" && (e as any).data?.name === "herdr-app") void this.readDocs();
       else if ("terminal" in e && e.terminal) this.soon();
     });
@@ -148,14 +154,18 @@ export class Model {
     try {
       const epoch = this.hub.connectionEpoch;
       const r = await this.hub.call<{ machines: any[] }>("machine.list", {});
-      if(epoch !== this.hub.connectionEpoch || !Array.isArray(r.machines)) return;
+      if(epoch !== this.hub.connectionEpoch) return;
+      if(!Array.isArray(r.machines) || r.machines.some(m=>!m || typeof m.name!=="string" || typeof m.state!=="string") ||
+          new Set(r.machines.map(m=>m.name)).size!==r.machines.length) throw new Error("Incomplete machine registry.");
       this.machines = r.machines.filter((m) => m.state === "connected").map((m) => m.name);
       // every machine the window's sidebar lists, connected or not (a temporary one aside): an offline one reads "Offline"
       this.known = r.machines.filter((m) => !m.temporary).map((m) => ({ name: m.name, state: String(m.state ?? ""),coreId:m.id||this.known.find(x=>x.name===m.name)?.coreId }));
     } catch {}
     this.taskSources.sync(this.known, this.hub.up !== false);
+    this.docSources.sync(this.known,this.hub.up!==false);
     this.readShared();
     await Promise.all([this.readAutopilot(), this.readDocs(), this.readLists(null), ...this.machines.map((m) => this.readLists(m))]);
+    if (this.timer) { clearTimeout(this.timer); this.timer=null; }
     this.build();
   }
 
@@ -225,17 +235,15 @@ export class Model {
   }
 
   private async readDocs() {
-    let changed = false;
-    await Promise.all([null, ...this.machines].map(async (m) => {
-      try {
-        const expected=this.known.find(x=>x.name===m)?.coreId,epoch=this.hub.connectionEpoch;
-        const d = await this.hub.call<{ value: any }>("doc.get", { name: "herdr-app", ...(m ? { on: m } : {}) });
-        if(epoch!==this.hub.connectionEpoch)return;
-        if(m){if(!expected||expected!==this.known.find(x=>x.name===m)?.coreId)return;this.docOwners.set(m,expected);}
-        if (JSON.stringify(this.docs.get(m)) !== JSON.stringify(d.value)) { this.docs.set(m, d.value); changed = true; }
-      } catch {}
-    }));
-    if (changed) this.soon();
+    this.docSources.sync(this.known,this.hub.up!==false);
+    await Promise.all(this.docSources.machines().map(m=>this.docSources.request(m,async()=>{
+      const r = await this.hub.call<{value:any}>("doc.get",{name:"herdr-app",...(m?{on:m}:{})});
+      const d = r.value;
+      if (d !== null && (!d || !Array.isArray(d.spaces) || d.spaces.some((s:any)=>!s || typeof s.id!=="string" ||
+          typeof s.folder!=="string" || s.tabs!=null && (!Array.isArray(s.tabs) || s.tabs.some((t:any)=>!t || typeof t.id!=="string"))) ||
+          new Set(d.spaces.map((s:any)=>s.id)).size!==d.spaces.length)) return {ok:false,error:"Space records are incomplete."};
+      return {ok:true,data:d,contentKey:JSON.stringify(d)};
+    })));
   }
 
   private async readLists(m: string | null, manual = false) {
@@ -267,7 +275,7 @@ export class Model {
     return this.taskSources.verify(row.machine ?? null, async (data,scope) => {
       const before = data.lists.find((l:any) => l.slug===row.slug && l.folder===row.folder);
       const task = before?.tasks.find((t:any) => t.id===row.id);
-      if (!task || !Number.isFinite(task.created) || task.created <= 0 || this.taskRevisions.get(row.key)?.stamp !== JSON.stringify([scope,row.slug,row.folder,task,null])) return false;
+      if (!task || !Number.isFinite(task.created) || task.created <= 0 || this.taskRevisions.get(row.key)?.stamp !== this.taskStamp(scope,before,task)) return false;
       const r = await exec(this.hub, ["sh","-c",READ_DETAIL,"task",DETAIL_SCRIPT,"task",row.slug,""],row.machine ?? null);
       const envelope:any = detailEnvelope(r);
       if (!envelope.ok || JSON.stringify(envelope.envelope.store) !== data.snapshot.store) return false;
@@ -275,7 +283,13 @@ export class Model {
       if (!snap.ok) return false;
       const list = snap.lists.find((l:any) => l.slug===row.slug && l.folder===row.folder);
       const exact = list?.tasks.find((t:any) => t.id===row.id);
-      return !!exact && JSON.stringify(task)===JSON.stringify(exact) && this.taskRevisions.get(row.key)?.token===row.readRevision;
+      if (!exact) return false;
+      const normalized={...list,machine:row.machine??null,prefix:list.prefix||autoPrefix(list.folder)};
+      const live=this.agentsOf(normalized,exact);
+      const helpers=this.helpersOf(normalized,exact,live);
+      return this.taskStamp(scope,before,task)===this.taskStamp(scope,normalized,exact) &&
+        place(normalized,exact,{live,helpers}).section===row.section &&
+        this.taskRevisions.get(row.key)?.token===row.readRevision;
     });
   }
 
@@ -368,7 +382,8 @@ export class Model {
     const seen = this.shared["chat.seen"] ?? {};
     // the window's spaces (its herdr-app documents), and the service's own (a web-only install: no window)
     const own = (Array.isArray(this.doc().spaces) ? this.doc().spaces : []).map((x: any) => ({ id: x.machine ? `${x.machine}/${x.id}` : x.id, machine: x.machine ?? null, name: x.name, folder: x.folder, tabs: [], own: true }));
-    const fromDocs = [null, ...this.known.filter(m=>m.coreId&&m.coreId===this.docOwners.get(m.name)).map(m=>m.name)].flatMap((m) => spacesFromDoc(this.docs.get(m), m));
+    const docStatuses = new Map(this.docSources.status().map(s=>[s.machine,s]));
+    const fromDocs = this.docSources.machines().flatMap(m => spacesFromDoc(this.docSources.good(m),m).map((s:any)=>({...s,readError:docStatuses.get(m)?.error})));
     // each machine's spaces in the order the person dragged them into (core/spaces.js inOrder), Herdr's for the rest
     // and the machines in the order the person dragged them into (SHEP-153)
     const spaces = byMachineOrder(inOrder([...fromDocs, ...own.filter((x: any) => !fromDocs.some((y: any) => y.id === x.id))], this.value("spaces-chat")?.order), machineOrderOf(this.value("spaces-chat"))).map((s: any, at: number) => {

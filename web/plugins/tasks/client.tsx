@@ -143,14 +143,14 @@ function TaskRow({ t, ix, where, now }: { t: Task; ix: number; where?: string[];
       glyph={<TaskDot s={t.archived ? 'done' : t.status} w={t.archived || !t.report ? undefined : { ...t.report, eta: undefined }} />}
       ref_={refOf(t.id)}
       title={t.name}
-      sub={t.readError ? 'Last verified · ' + (t.sub ?? '') : t.sub}
+      sub={t.sub}
       usage={usageText(t, now) ?? undefined}
       usageTip={t.status === 'work' ? usageHelp(t) : undefined}
       // Scheduled (SHEP-38): its time until it starts ("6h") in the same place, counted live, in grey
       left={t.archived ? undefined : t.status === 'work' ? t.left : t.status === 'scheduled' && t.startsAt ? (TK.untilShort as (ms: number) => string)(t.startsAt) : undefined}
       leftQuiet={t.status === 'scheduled'}
       dim={t.status === 'done'}
-      where={where?.join(' · ')}
+      where={[...(where??[]),...(t.readError?['Last verified']:[])].join(' · ') || undefined}
       action={accept}
       // with ⌘ (Ctrl off a Mac), beside the focused pane in split view
       onOpen={(e) => !menu.held() && (splitClick(e) ? openSplit({ kind: 'task', id: t.id }) : openTask(t.id))}
@@ -235,12 +235,15 @@ const OTHER = MN.SCHEDULE_OTHER as { placeholder: string; label: string; button:
  *  yet also Start later (SHEP-38): a few times, or one typed in herdr-task's words (Other time…), and a scheduled one
  *  Start now and Unschedule. What herdr-task refuses (a time it doesn't know) shows under it, the menu kept open. */
 function TaskActions({ task: t, close }: { task: Task; close: () => void }) {
+  const openedRevision=useRef(t.readRevision)
+  const fresh=useStore(s=>s.snapshotFresh)
+  const stale=!fresh||!!t.readError||openedRevision.current!==t.readRevision
   const [typing, setTyping] = useState(false)
   const [text, setText] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [busy, setBusy] = useState(false)
   const go = async (when: Parameters<typeof scheduleTask>[1]) => {
-    if (!currentTask(t)) { setError('Task data changed or is stale. Refresh before trying again.'); return }
+    if (stale || !currentTask(t)) { setError('Task data changed or is stale. Refresh before trying again.'); return }
     setBusy(true)
     setError(null)
     const r = await scheduleTask(t, when).catch((e: Error) => ({ ok: false, error: e.message }))
@@ -255,30 +258,31 @@ function TaskActions({ task: t, close }: { task: Task; close: () => void }) {
         if (it.sep) return <MenuSeparator key={`sep${i}`} />
         if (it.heading) return <MenuLabel key={it.heading}>{t.status === 'scheduled' && t.sub ? `${it.heading} · ${capital(t.sub)}` : it.heading}</MenuLabel>
         if (it.id === 'schedule')
-          return <MenuItem key={it.label} disabled={busy} icon={<ClockIcon className={ic} />} onClick={() => void go(it.in ? { in: it.in } : { at: it.at })}>{it.label}</MenuItem>
+          return <MenuItem key={it.label} disabled={busy || stale} icon={<ClockIcon className={ic} />} onClick={() => void go(it.in ? { in: it.in } : { at: it.at })}>{it.label}</MenuItem>
         if (it.id === 'schedule-other')
           return typing ? (
             <div key="other">
             <form className="flex items-center gap-2 px-2 py-1 phone:px-3" onSubmit={(e) => { e.preventDefault(); if (text.trim()) void go({ at: text }) }}>
-              <input name="when" aria-label={OTHER.label} autoFocus placeholder={OTHER.placeholder} value={text} disabled={busy}
+              <input name="when" aria-label={OTHER.label} autoFocus placeholder={OTHER.placeholder} value={text} disabled={busy || stale}
                 onChange={(e) => { setText(e.target.value); setError(null) }}
                 className={clsx(field, 'h-7 min-w-0 flex-1 rounded-md bg-bg px-2 text-[0.8125rem] max-sm:text-base/6 phone:h-9')} />
-              <button type="submit" disabled={busy || !text.trim()} className="press-dim h-7 shrink-0 rounded-md bg-bubble px-2.5 text-[0.75rem] font-medium text-fg enabled:hover:bg-sel disabled:opacity-40 phone:h-9 phone:px-3 phone:text-[0.8125rem]">{OTHER.button}</button>
+              <button type="submit" disabled={busy || stale || !text.trim()} className="press-dim h-7 shrink-0 rounded-md bg-bubble px-2.5 text-[0.75rem] font-medium text-fg enabled:hover:bg-sel disabled:opacity-40 phone:h-9 phone:px-3 phone:text-[0.8125rem]">{OTHER.button}</button>
             </form>
             {/* what herdr-task refused, under the field, never widening the menu */}
             {error ? <p role="alert" className="w-0 min-w-full px-2 pb-1.5 text-[0.75rem]/4 text-need-fg phone:px-3 phone:text-[0.8125rem]/5">{error}</p> : null}
             </div>
           ) : (
-            <MenuItem key="other" disabled={busy} icon={<ClockIcon className={ic} />} onClick={() => setTyping(true)}>{it.label}</MenuItem>
+            <MenuItem key="other" disabled={busy || stale} icon={<ClockIcon className={ic} />} onClick={() => setTyping(true)}>{it.label}</MenuItem>
           )
-        if (it.id === 'start-now') return <MenuItem key="now" disabled={busy} icon={<PlayIcon className={ic} />} onClick={() => void go({ now: true })}>{it.label}</MenuItem>
-        if (it.id === 'unschedule') return <MenuItem key="off" disabled={busy} icon={<XIcon className={ic} />} onClick={() => void go({ off: true })}>{it.label}</MenuItem>
+        if (it.id === 'start-now') return <MenuItem key="now" disabled={busy || stale} icon={<PlayIcon className={ic} />} onClick={() => void go({ now: true })}>{it.label}</MenuItem>
+        if (it.id === 'unschedule') return <MenuItem key="off" disabled={busy || stale} icon={<XIcon className={ic} />} onClick={() => void go({ off: true })}>{it.label}</MenuItem>
         return (
           <MenuItem key={it.label} icon={t.pinned ? <UnpinIcon className={ic} /> : <PinTaskIcon className={ic} />} onClick={() => { close(); void pinTask(t, !t.pinned).catch(() => undefined) }}>
             {it.label}
           </MenuItem>
         )
       })}
+      {stale ? <p role="status" className="px-2 py-1 text-xs text-need-fg">Task changed or is stale. Reopen its menu after refresh.</p> : null}
       {error && !typing ? <p role="alert" className="w-0 min-w-full px-2 pt-1 pb-1.5 text-[0.75rem]/4 text-need-fg phone:px-3 phone:text-[0.8125rem]/5">{error}</p> : null}
     </>
   )

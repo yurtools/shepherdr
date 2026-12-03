@@ -51,6 +51,6 @@ export async function readJson<T>(url: string, validate: (x: unknown) => boolean
   catch { throw new Error('Cannot reach Shepherdr right now.') }
   let data: any
   try { data = await response.json() } catch { throw new Error(response.ok ? 'Incomplete read.' : `Read failed (HTTP ${response.status}).`) }
-  if (!response.ok || !validate(data)) throw new ReadFailure(typeof data?.error === 'string' && data.error || (response.ok ? 'Incomplete read.' : `Read failed (HTTP ${response.status}).`), response.ok && typeof data?.readSource==='string' ? data.readSource : undefined)
+  if (!response.ok || data?.error != null || data?.partial === true || data?.complete === false || !validate(data)) throw new ReadFailure(typeof data?.error === 'string' && data.error || (response.ok ? 'Incomplete read.' : `Read failed (HTTP ${response.status}).`), response.ok && typeof data?.readSource==='string' ? data.readSource : undefined)
   return data
 }

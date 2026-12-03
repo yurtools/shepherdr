@@ -30,7 +30,7 @@ import { windowSection, setWindow, offList, offPlugins } from "./window.ts";
 import { record, deleteAll, note as noteUsage, followSwitch, isOn as insightsOn, logLines } from "./usage.ts";
 import { insightsSummary } from "./voice-data.ts";
 import { Chats } from "./chats.ts";
-import { act, findMachines, hc as hcRun } from "./actions.ts";
+import { act, refreshChatRead, findMachines, hc as hcRun } from "./actions.ts";
 import { rebootAction } from "./reboot-ui.ts";
 import { AgentWatch } from "./watch.ts";
 import { Compat, activity, placeKey } from "./compat.ts";
@@ -38,7 +38,7 @@ import { keep, served as fileResponse, smaller } from "./media.ts";
 import { Asks } from "./asks.ts";
 import { Jobs } from "./jobs.ts";
 import { terminalBridge } from "./terminal.ts";
-import { checkedWorktree } from "./worktree.ts";
+import { checkedWorktree, worktree } from "./worktree.ts";
 import * as W from "../core/worktree.js";
 import * as SPm from "../core/spaces.js";
 import { browserRelay } from "./browser.ts";
@@ -881,7 +881,7 @@ const server = Bun.serve<{ who: string }>({
     if (path === "/api/refresh/chat" && req.method === "POST") {
       const body = await req.json().catch(() => null);
       if (typeof body?.chat !== "string" || body.chat.length > 800 || (body.historyKey !== undefined && typeof body.historyKey !== "string")) return json({error:"Invalid conversation."},400);
-      try { return json(await act(hub, {type:"chat-refresh",chat:body.chat,historyKey:body.historyKey}, compat)); }
+      try { return json(await refreshChatRead(hub,compat,body.chat,body.historyKey)); }
       catch { return json({error:"Could not verify recorded messages. Try Refresh."},409); }
     }
     if (path === "/api/refresh/tasks" && req.method === "POST") {
@@ -903,6 +903,7 @@ const server = Bun.serve<{ who: string }>({
       const sp = compat.spaceOf(id);
       if (url.searchParams.has("scope") && url.searchParams.get("scope") !== scope) return json({error:"Folder changed. Refresh again."},409);
       if (!sp) return json({ error: "No folder" }, 404);
+      if (sp.readError) return json({error:"Space source is stale."},409);
       try {
         const what = url.searchParams.get("what") ?? "";
         if (!["dir", "marks", "file", "diff", "patch"].includes(what)) throw new Error("Ask for dir, marks, file, diff or patch.");

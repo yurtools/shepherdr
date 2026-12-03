@@ -124,17 +124,22 @@ test('missing remote Assistant template must not delete the newly created space 
   // Fresh model and native sidebar read the saved documents, not an optimistic row.
   const snapshot: any = {};
   const hub: any = { terminals: new Map(), call: async (method: string, p: any) => {
+    if (method === 'machine.list') return {machines:[{name:remote,id:'linked-core',state:connected?'connected':'off'}]};
     if (method === 'doc.get') return { value: structuredClone(document(p.on ?? null)), version: 1 };
     throw new Error(method);
   } };
   const model = new Model(hub, { put: (key: string, value: any) => { snapshot[key] = value; } } as any);
-  const refresh = async (machines: string[]) => { (model as any).machines = machines; await (model as any).readDocs(); (model as any).build(); };
+  const refresh = async (machines: string[]) => { (model as any).machines = machines; (model as any).known=[{name:remote,coreId:'linked-core',state:connected?'connected':'off'}]; await (model as any).readDocs(); (model as any).build(); };
   await refresh([remote]);
   expect(snapshot.spaces.spaces.map((s: any) => s.id)).toEqual(['sp1', 'linked/sp1', id]);
   expect(snapshot.spaces.spaces.find((s: any) => s.id === id).tabs[0].terminals).toEqual(['linked/shell2']);
   connected = false;
   await refresh([]);
-  expect(snapshot.spaces.spaces.map((s: any) => s.id)).toEqual(['sp1']);
+  // Web retains the exact registered owner's stale rows so an open task
+  // does not jump to a different space on loss of transport. Native still
+  // shows its connection placeholder; no new launch or layout write.
+  expect(snapshot.spaces.spaces.map((s: any) => s.id)).toEqual(['sp1','linked/sp1',id]);
+  expect(snapshot.spaces.spaces.filter((s:any)=>s.machine===remote).every((s:any)=>!!s.readError)).toBe(true);
   expect(grouped(newSidebar())).toEqual(['machine-local', 'space-sp1', 'machine-linked', 'machine-connection-linked']);
   expect(document(remote).spaces.find(s => s.id === local(id))?.tabs.map(t => t.id)).toEqual(['tab2']);
   connected = true;

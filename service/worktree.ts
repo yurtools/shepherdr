@@ -142,6 +142,7 @@ export async function worktree(hub: Hub, w: Where, what: string, path?: string):
     if (!r.stdout) {
       const tracked = await git(["ls-files","--error-unmatch","--",p]);
       if (tracked.code===0) return {path:p,text:""};
+      if (tracked.code!==1 || !/did not match any file/i.test(tracked.stderr)) return {error:VIEW_WORDS.cantDiff};
       // --no-index exits 1 for an actual difference. A missing unchanged
       // path or a failed command is not a successful empty patch.
       r = await git(["diff", "--no-index", "--no-color", "--", "/dev/null", p]);
@@ -159,23 +160,26 @@ export async function worktree(hub: Hub, w: Where, what: string, path?: string):
 const SOURCE = `
 import json, os, subprocess, sys
 folder = os.path.realpath(sys.argv[1])
+what, path = sys.argv[2:]
 def identity(path):
     s = os.stat(path)
     return [os.path.realpath(path), str(s.st_dev), str(s.st_ino)]
 root = identity(folder)
 if not os.path.isdir(folder):
     raise OSError("Not a folder")
-r = subprocess.run(["git", "--no-optional-locks", "-C", folder, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], capture_output=True, text=True)
 repo = None
-if r.returncode == 0:
-    top, common = r.stdout.splitlines()
-    repo = [identity(top), identity(common)]
-elif "not a git repository" not in r.stderr:
-    raise OSError("Repository could not be verified")
-print(json.dumps([root, repo]))
+selected = identity(os.path.join(folder, path)) if path and what in ("dir", "file") else None
+if what not in ("dir", "file"):
+    r = subprocess.run(["git", "--no-optional-locks", "-C", folder, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir"], capture_output=True, text=True)
+    if r.returncode == 0:
+        top, common = r.stdout.splitlines()
+        repo = [identity(top), identity(common)]
+    elif "not a git repository" not in r.stderr:
+        raise OSError("Repository could not be verified")
+print(json.dumps([root, repo, selected]))
 `;
 
-async function sourceOf(hub: Hub, w: Where, what: string) {
+async function sourceOf(hub: Hub, w: Where, what: string,path?:string) {
   let link: unknown = null;
   if (w.machine) {
     const r = await hub.call<{machines:any[]}>("machine.list",{});
@@ -185,12 +189,12 @@ async function sourceOf(hub: Hub, w: Where, what: string) {
   }
   if (what==="pr") return JSON.stringify([link,w.machine,w.folder,w.branch,w.pr]);
   const r = await hub.call<{code:number;stdout:string;stderr:string}>("machine.exec",{
-    argv:["python3","-c",SOURCE,w.folder],...(w.machine ? {on:w.machine}:{}),timeout:20
+    argv:["python3","-c",SOURCE,w.folder,what,path?inside(path):""],...(w.machine ? {on:w.machine}:{}),timeout:20
   },25_000);
   if (r.code!==0 || typeof r.stdout!=="string") throw new Error("Folder or repository could not be verified.");
   const payload = JSON.parse(Buffer.from(r.stdout,"base64").toString());
   const identity = (x:any) => Array.isArray(x) && x.length===3 && x.every(i=>typeof i==="string");
-  if (!Array.isArray(payload) || payload.length!==2 || !identity(payload[0]) || !(payload[1]===null || Array.isArray(payload[1]) && payload[1].length===2 && payload[1].every(identity))) throw new Error("Incomplete folder identity.");
+  if (!Array.isArray(payload) || payload.length!==3 || !identity(payload[0]) || !(payload[2]===null || identity(payload[2])) || !(payload[1]===null || Array.isArray(payload[1]) && payload[1].length===2 && payload[1].every(identity))) throw new Error("Incomplete folder identity.");
   return JSON.stringify([link,payload]);
 }
 
@@ -198,10 +202,10 @@ export async function checkedWorktree(hub: Hub, w: Where, what: string, path?: s
   const epoch = hub.connectionEpoch;
   let source: string | undefined;
   try {
-    source = await sourceOf(hub,w,what);
+    source = await sourceOf(hub,w,what,path);
     if (w.machine && expectedCore !== undefined && JSON.parse(source)[0]?.[0] !== expectedCore) return {error:"Machine source changed.",readSource:source};
     const data = await worktree(hub,w,what,path);
-    const after = await sourceOf(hub,w,what);
+    const after = await sourceOf(hub,w,what,path);
     if (after!==source || epoch!==hub.connectionEpoch) return {error:"Folder or machine changed during the read.",readSource:after};
     if (!validWorktree(what,data,path)) return {error:record(data) && typeof data.error==="string" ? data.error : "Incomplete read.",readSource:source};
     return {...data as Record<string,unknown>,readSource:source};

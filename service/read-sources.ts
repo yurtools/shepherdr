@@ -3,16 +3,18 @@ import type { Hub } from "./hub.ts";
 
 export type SourceStatus = { machine: string | null; error?: string; pending?: boolean; manual?: boolean; hasGood: boolean };
 type Machine = { name: string; state: string; coreId?: string };
-type Source = { machine: string | null; owner: string | null; available: boolean; lane: any };
+type Source = { machine: string | null; owner: string | null; available: boolean; lane: any; serial:number; lastScope:string; failed:boolean };
 
 /** Same accepted lane for each independently observed machine store. A
  * disconnection is a failure of that exact source, not a deletion. A known
  * replacement/removed machine retires it. No timer or task helper here. */
 export class ReadSources<T> {
   private sources = new Map<string | null, Source>();
+  private sequence=0;
   constructor(private hub: Hub, private changed: () => void) {}
   private add(machine: string | null, owner: string | null, available: boolean) {
-    const s = { machine, owner, available, lane: new RefreshLane(JSON.stringify([machine, owner, null])) };
+    const scope=JSON.stringify([machine,owner,null]);
+    const s = { machine, owner, available, lane: new RefreshLane(scope),serial:++this.sequence,lastScope:scope,failed:false };
     this.sources.set(machine, s);
     return s;
   }
@@ -28,13 +30,21 @@ export class ReadSources<T> {
       let s = this.sources.get(m);
       if (!s) { s = this.add(m, now.owner, now.available); changed = true; }
       s.available = now.available;
-      if (!s.available) s.lane.unavailable("Machine is not available.", this.changed);
+      if (!s.available) s.lane.unavailable("Machine is not available.", (d:{content:boolean;status:boolean})=>this.notify(s,d));
     }
     if (changed) this.changed();
   }
   machines() { return [...this.sources.keys()]; }
   good(machine: string | null) { return this.sources.get(machine)?.lane.good?.data as T | undefined; }
   scope(machine: string | null) { return this.sources.get(machine)?.lane.scope as string | undefined; }
+  revision(machine:string|null) { return this.sources.get(machine)?.serial; }
+  private notify(s:Source,d:{content:boolean;status:boolean}) {
+    const failed=!!s.lane.error,scope=s.lane.scope;
+    if (failed!==s.failed || scope!==s.lastScope) {
+      s.serial=++this.sequence;s.failed=failed;s.lastScope=scope;
+    }
+    if (d.content || d.status) this.changed();
+  }
   status(): SourceStatus[] {
     return [...this.sources.values()].map(s => ({ machine: s.machine, hasGood: !!s.lane.good,
       ...(s.lane.error ? {error: s.lane.error} : {}), ...(!s.lane.good && !s.lane.error ? {pending:true} : {}),
@@ -64,9 +74,9 @@ export class ReadSources<T> {
   async request(machine: string | null, read: (cached?: T) => Promise<{ok: boolean; error?: string; store?: string | null; data?: T; contentKey?: string; authorityKey?: string}>, manual = false) {
     const s = this.sources.get(machine);
     if (!s) return;
-    if (!s.available) { s.lane.unavailable("Machine is not available.", this.changed); return; }
+    if (!s.available) { s.lane.unavailable("Machine is not available.", (d:{content:boolean;status:boolean})=>this.notify(s,d)); return; }
     const lane = s.lane;
-    const notify = (d:{content:boolean;status:boolean}) => { if (d.content || d.status) this.changed(); };
+    const notify = (d:{content:boolean;status:boolean}) => this.notify(s,d);
     await lane.request(async (ticket: any) => {
       const epoch = this.hub.connectionEpoch;
       const current = () => lane.current(ticket) && s.available && epoch === this.hub.connectionEpoch;

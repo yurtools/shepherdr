@@ -261,6 +261,28 @@ async function knownAgents(hub: Hub, compat: Compat, machine: string | null): Pr
   return Object.entries(AGENTS).map(([kind, a]) => ({ kind, name: a.name, installed: have.has(kind), run: a.run }));
 }
 
+/** The dedicated read-only web Refresh route and the legacy compatibility
+ * action share the same exact existing Chat lane. No action retry,
+ * restoration, send or lifecycle method is reachable here. */
+export async function refreshChatRead(hub:Hub,compat:Compat,key:string,historyKey?:string) {
+  if (featureChat(key)) {
+    const f=requireWebFeatures(compat.features),addr=f.addr(key);
+    if (!addr || !compat.refreshChat) throw new Error(REMOTE_UNREADY);
+    await f.verify(key,compat.reader?.(addr));
+    if(f.addr(key)!==addr)throw new Error("Conversation changed. Try again.");
+    await compat.refreshChat(addr,historyKey);
+    await f.verify(key,compat.reader?.(addr));
+    if(f.addr(key)!==addr)throw new Error("Conversation changed. Try again.");
+    return {ok:true};
+  }
+  const addr=compat.addrOf(key);
+  if(!addr || nativeFeatureWeb(hub.terminals.get(addr),addr))throw new Error("Conversation is unavailable.");
+  if(!compat.refreshChat)throw new Error("Refresh is unavailable. Try again.");
+  await compat.refreshChat(addr,historyKey);
+  if(compat.addrOf(key)!==addr)throw new Error("Conversation changed. Try again.");
+  return {ok:true};
+}
+
 export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
   // A retained task row cannot silently dispatch against a replacement.
   // This is an independent read fence; the existing owner-side evidence
@@ -280,6 +302,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if(nativeFeatureWeb(hub.terminals.get(a),a)&&!['earlier','chat-refresh','send','react','remote-reopen','model-menu','restart','restart-info','rewind'].includes(b.type))throw new Error(REMOTE_UNREADY);
     return a;
   };
+  if (b?.type==="chat-refresh" && typeof b.chat==="string") return refreshChatRead(hub,compat,b.chat,typeof b.historyKey==="string"?b.historyKey:undefined);
   if(typeof b?.type==='string'&&b.type.startsWith('feature-'))return requireWebFeatures(compat.features).action(b);
   if(featureChat(b?.chat)) {
     const f=requireWebFeatures(compat.features), key=b.chat;
@@ -299,11 +322,10 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       };
       return onceFeature(`${key}:${b.cid}`,send);
     }
-    if(b.type==='chat-refresh'||b.type==='earlier'){
+    if(b.type==='earlier'){
       const a=f.addr(key);if(!a)throw new Error(REMOTE_UNREADY);
       await f.verify(key,compat.reader?.(a));
-      if(b.type==='chat-refresh')await compat.refreshChat?.(a,b.historyKey);
-      else await (compat as any).earlier?.(a);
+      await (compat as any).earlier?.(a);
       await f.verify(key,compat.reader?.(a));return {ok:true};
     }
     throw new Error('This action is unavailable for linked Features. Use the verified Feature view or its own terminal.');
@@ -614,7 +636,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (!message) throw new Error("Type a commit message first.");
     if (b.scope !== undefined || b.observed !== undefined) {
       const scope = compat.worktreeScope(`space:${b.place}`);
-      if (scope !== b.scope || !b.observed || !b.observed.readSource) throw new Error("Changes are not verified. Refresh before committing.");
+      if (sp.readError || scope !== b.scope || !b.observed || !b.observed.readSource) throw new Error("Changes are not verified. Refresh before committing.");
       const current = await checkedWorktree(hub,sp,"diff",undefined,scope ? JSON.parse(scope)[0] : undefined);
       if (compat.worktreeScope(`space:${b.place}`) !== scope || current.error || JSON.stringify(current)!==JSON.stringify(b.observed))
         throw new Error("Changes or the repository changed. Refresh before committing.");
@@ -700,14 +722,6 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if ((kindOf(t) ?? "claude") === "claude") { const sent=await io.hc(["send",a,"/rewind"]);if(sent.code)throw new Error(refusal(sent).message);await Bun.sleep(700); await io.hc(["keys", a, ...Array(back).fill("up")]); }
     else { await io.hc(["keys", a, "esc", "esc"]); await Bun.sleep(500); if (back > 1) await io.hc(["keys", a, ...Array(back - 1).fill("left")]); }
     return { ok: true, terminal: true };
-  }
-  if (b?.type === "chat-refresh" && typeof b.chat === "string") {
-    const addr=chat(b.chat);
-    if(nativeFeatureWeb(hub.terminals.get(addr),addr))throw new Error(REMOTE_UNREADY);
-    if(!compat.refreshChat)throw new Error("Refresh is unavailable. Try again.");
-    await compat.refreshChat(addr,typeof b.historyKey==="string"?b.historyKey:undefined);
-    if(compat.addrOf(b.chat)!==addr)throw new Error("Conversation changed. Try again.");
-    return {ok:true};
   }
   if (b?.type === "earlier" && typeof b.chat === "string") {
     // the chat scrolled to its top ("Loading earlier…"): the log's page before what it shows

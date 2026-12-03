@@ -13,7 +13,7 @@ import * as SL from '@core/slash.js'
 const { typing: slashTyping, match: slashMatch } = SL as any
 import { openAccept } from '@client/screens/Accept.tsx'
 import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ComponentType, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from 'react'
-import { act, chatName, definePlugin, getDraft, getState, goChat, has, holdReload, openArtifact, openItem, openNeeds, openTask, registry, setDraft, setOutbox, setUI, taskOf, useDraft, useSnap, useStore, useUI, type UI } from '@client/kernel.ts'
+import { act, currentTask, chatName, definePlugin, getDraft, getState, goChat, has, holdReload, openArtifact, openItem, openNeeds, openTask, registry, setDraft, setOutbox, setUI, taskOf, useDraft, useSnap, useStore, useUI, type UI } from '@client/kernel.ts'
 import { anchorOf, keyOf, partsOf, placesOf, priorOf, reasonOf, retryCid, SEND_TIMEOUT, type Outgoing } from '@client/outbox.ts'
 import { dropFiles, keepFile, keptFile, postFile, retrying, sweepFiles } from '@client/uploads.ts'
 import { AlertIcon, BackIcon, CameraIcon, CheckIcon, CopyIcon, Count, DeleteIcon, dimmed, Dot, DownIcon, DownloadIcon, Empty, field, FileIcon, ic, IconButton, KeyIcon, LinkButton, LiveWave, MachineIcon, Menu, MenuItem, MenuSeparator, MenuSetting, MicIcon, ModeIcon, MoreIcon, NextIcon, PageIcon, PlanIcon, PlusIcon, Primary, QuestionIcon, ReplyIcon, RestartIcon, roundBtn, SearchIcon, SecretField, Sent, SmileIcon, Tab, Tabs, TextBox, UpIcon, useElapsed, XIcon } from '@client/ui.tsx'
@@ -3069,11 +3069,12 @@ function placeholderOf(chatKey: string, chat: Chat | undefined, fallback: string
 
 /** a task whose agent has ended: the window's line and its Resume, in place of the message box */
 function Ended({ chatKey }: { chatKey: string }) {
+  const task = useStore(s=>s.snap?.tasks.find(t=>t.id===taskChatId(chatKey)))
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
   const resume = async () => {
     setBusy(true); setError('')
-    try { await act({ type: 'task-resume', chat: chatKey } as never) } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
+    try { if(!task||!currentTask(task))throw new Error('Task data changed. Refresh first.'); await act({ type: 'task-resume', chat: chatKey,readRevision:task.readRevision } as never) } catch (e) { setError((e as Error).message) } finally { setBusy(false) }
   }
   return (
     <div className="mx-auto flex w-full max-w-read items-center gap-3 px-5 pt-2 pb-[max(env(safe-area-inset-bottom),--spacing(3))] text-[0.8125rem] text-fg2 phone:text-[0.9375rem]">
@@ -3090,12 +3091,19 @@ function RefreshBar({chatKey}: {chatKey:string}) {
   const chat = useStore(s => s.chats[chatKey])
   const fresh = useStore(s => s.chatFresh[chatKey])
   const historyKey = chat?.historyKey
+  const [recovered,setRecovered] = useState(false)
+  const hadReadError=useRef(false)
+  useEffect(()=>{
+    if (chat?.readError) hadReadError.current=true
+    else if (hadReadError.current && fresh) {hadReadError.current=false;setRecovered(true)}
+  },[chat?.readError,fresh])
+  useEffect(()=>{hadReadError.current=false;setRecovered(false)},[historyKey])
   const {state:request,refresh} = useRead(JSON.stringify(['chat-refresh',chatKey,historyKey]), () => readJson<{ok:true}>('api/refresh/chat', x => (x as any)?.ok === true, {
     method:'POST', headers:{'content-type':'application/json','x-shepherdr':'1'}, body:JSON.stringify({chat:chatKey, historyKey})
   }), {automatic:false})
   return <Refresh label="Refresh chat" state={{data:chat ? true : undefined,manual:request.manual,loading:!chat,
-    error:chat?.readError || (!fresh && chat ? 'Waiting for a current conversation update.' : undefined) || request.error}}
-    refresh={refresh} />
+    error:chat?.readError || (!fresh && chat ? 'Waiting for a current conversation update.' : undefined) || (!recovered ? request.error : undefined)}}
+    refresh={()=>{setRecovered(false);refresh()}} />
 }
 
 function ChatView({ chatKey, placeholder, unreachable }: { chatKey: string; placeholder: string; unreachable?: string }) {

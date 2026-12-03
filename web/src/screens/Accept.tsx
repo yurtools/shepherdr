@@ -146,6 +146,7 @@ function IndividualAcceptCard() {
   const task = useOpen()
   const named = useStore((s) => (task && s.snap ? taskOf(s.snap, task)?.name : undefined))
   const ownerTask = useStore((s) => task && s.snap ? taskOf(s.snap, task) : undefined)
+  const snapshotFresh=useStore(s=>s.snapshotFresh)
   const artifacts = useStore((s) => s.snap?.artifacts)
   const [loaded, setT] = useState<{ task: string; value: Shown; machine: string | null; revision?:string } | null>(null)
   const t = loaded?.task === task ? loaded.value : null
@@ -170,6 +171,7 @@ function IndividualAcceptCard() {
   if (!task) return null
   const ready = t?.state === 'ready' && (!t.status || ['ready', 'deferred'].includes(t.status))
   const e = t?.evidence ?? {}
+  const actionCurrent = snapshotFresh && !!ownerTask && !ownerTask.readError && loaded?.revision === ownerTask.readRevision
   // its proof as the app knows it, to draw in the card; one it doesn't know (yet) stays a row that opens it
   const candidate = e.proof ? findArtifact(artifacts, e.proof.id, machine) : undefined
   const proofArt = candidate?.place ? candidate : null
@@ -243,7 +245,8 @@ function IndividualAcceptCard() {
       cancel={settled ? A.ACCEPT.close : A.ACCEPT.cancel}
       foot={t && (error || settled) ? (
         <>
-          {error ? <p role="alert" className="text-need-fg">{error}</p> : null}
+          {!actionCurrent && t && ready ? <p role="status" className="text-need-fg">Task data changed or is stale. Close and review its current evidence.</p> : null}
+      {error ? <p role="alert" className="text-need-fg">{error}</p> : null}
           {settled ? (
             <p className="flex items-center gap-2 text-fg"><span className={clsx('size-[7px] shrink-0 rounded-full', t.state === 'done' ? 'bg-ready' : 'bg-fg3')} />{A.whereNow(t)}</p>
           ) : null}
@@ -251,8 +254,8 @@ function IndividualAcceptCard() {
       ) : null}
       // Accept shows while it is read too, not yet pressable; once settled only Close is left
       buttons={settled ? null : <>
-        <button className="px-3 py-2 text-fg2" disabled={!ready || busy} onClick={() => later(t?.status === 'deferred')}>{t?.status === 'deferred' ? 'Restore to review' : 'Later'}</button>
-        <Primary disabled={!ready || busy || !e.decision_token || !!e.decision_error} onClick={accept}>{busy ? A.ACCEPT.accepting : A.acceptLabel(e)}</Primary>
+        <button className="px-3 py-2 text-fg2" disabled={!ready || busy || !actionCurrent} onClick={() => later(t?.status === 'deferred')}>{t?.status === 'deferred' ? 'Restore to review' : 'Later'}</button>
+        <Primary disabled={!ready || busy || !actionCurrent || !e.decision_token || !!e.decision_error} onClick={accept}>{busy ? A.ACCEPT.accepting : A.acceptLabel(e)}</Primary>
       </>}>
       {t ? <p className="py-2 text-sm text-fg2">{e.decision_error || A.consequence(e)}{t.status === 'deferred' ? ' Deferred · still Ready and unaccepted.' : ''}</p> : null}
       {!t ? (

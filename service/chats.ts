@@ -20,7 +20,7 @@ type Followed = { reader: ChatReader; pages: Set<Watcher>; reading?: Promise<voi
   /** what its CLI said it does when last told (the working line's words while no call is open in its log) */
   said?: string;
   /** its subagents as last told (SHEP-54): one starting, changing state or ending is news for its chat */
-  kids?: string; recoverySaved?: string; recoveryAttempt?:number };
+  kids?: string; link?: string; recoverySaved?: string; recoveryAttempt?:number };
 
 /** a screen that keeps drawing (a spinner) asks for a read at most this often */
 const NUDGE = 200;
@@ -94,7 +94,8 @@ export class Chats {
     const work=(async()=>{
       if(before)try{await before;}catch{}
       if(this.followed.get(addr)!==f||epoch!==f.reader.epoch)return;
-      if(await f.reader.earlier())this.publish(addr,f);
+      try { if(await f.reader.earlier(true))this.publish(addr,f); }
+      catch { throw new Error("Earlier recorded messages could not be read."); }
     })();
     f.reading=f.earlier=work;
     const clear=()=>{if(f.reading===work)f.reading=undefined;if(f.earlier===work)f.earlier=undefined;};
@@ -161,21 +162,58 @@ export class Chats {
     return work;
   }
 
+  private async linkOf(machine:string|null) {
+    if (!machine) return undefined;
+    const list=await this.hub.call<{machines:any[]}>("machine.list",{});
+    const rows=list.machines.filter(m=>m.name===machine && m.state==="connected" && m.id);
+    if (rows.length!==1) throw new Error("Machine is not available.");
+    return JSON.stringify([rows[0].id,rows[0].session??null]);
+  }
+
   private async read(addr: string,f: Followed,force: boolean) {
     // no page on it now: its stream goes (it comes back with the next page)
     if (!f.pages.size && f.stream) { f.stream.close(); f.stream = undefined; }
     else void this.stream(addr, f);
     f.again = false;
     f.last = Date.now();
+    const historyBefore=f.reader.historyKey;
+    const epoch=this.hub.connectionEpoch;
     try {
       const remote=addr.includes('/')&&!addr.startsWith('log:');
+      const link=await this.linkOf(f.reader.machine ?? null);
+      if (f.link!==undefined && link!==f.link) {
+        // A verified replacement connection cannot borrow the old history.
+        const next=readerFor(this.io,addr);
+        Object.assign(f.reader,next);
+        f.ready=false;
+      }
+      f.link=link;
       // Do not present a stale remote report as the current foreground.
       const t = f.reader.pinned ? null : force
         ? await this.hub.call('terminal.get',{terminal:addr}).catch(()=>null)
         : remote ? (this.hub.connected?await this.hub.call('terminal.get',{terminal:addr}).catch(()=>null):null) : await withForeground(addr, this.hub.terminals.get(addr));
       if(!f.reader.pinned && ((force || remote) && (!t || t.address!==addr) || this.hub.up === false))
         throw new Error("Cannot verify the current agent. Try again.");
-      let changed = await f.reader.locate(t,force);
+      // Prepare against a candidate reader, keeping the published reader's
+      // immutable conversation/cursor untouched until this scope is verified.
+      const candidate:ChatReader=Object.assign(Object.create(Object.getPrototypeOf(f.reader)),f.reader);
+      let changed = await candidate.locate(t,force);
+      let failure:unknown;
+      try { if (candidate.path && await candidate.pull(true)) changed=true;
+        else if (force && !candidate.path) throw new Error("No recorded session log is available yet.");
+      } catch(e) { failure=e; }
+      if (link!==await this.linkOf(candidate.machine ?? null) || this.followed.get(addr)!==f || epoch!==this.hub.connectionEpoch || !f.pages.size && force)
+        throw new Error("Conversation changed during the read.");
+      // When the terminal inventory knows a replacement foreground, the
+      // prior candidate cannot publish for it. Status/report changes alone
+      // remain independent of history.
+      const latest:any=this.hub.terminals.get(addr);
+      if (!candidate.pinned && latest && t && (latest.created_ms != null && latest.created_ms!==t.created_ms || latest.pid != null && latest.pid!==t.pid ||
+          latest.foreground?.pid && latest.foreground.pid!==t.foreground?.pid))
+        throw new Error("Conversation changed during the read.");
+      if (!failure || candidate.historyKey!==historyBefore) Object.assign(f.reader,candidate);
+      if (failure) throw failure;
+      if ((f.reader as any).refreshError) { delete (f.reader as any).refreshError; changed=true; }
       if(!force&&remote&&!t?.labels?.["herdr.feature.start"]&&!t?.labels?.["herdr.feature.binding"]&&t?.labels?.["herdr.role"]!=="feature"&&f.reader.path&&foregroundKind(t)&&f.pages.size){
         const signature=`${t.foreground.pid}|${f.reader.path}`;
         if(f.recoverySaved!==signature&&Date.now()-(f.recoveryAttempt??0)>15000){
@@ -186,11 +224,6 @@ export class Chats {
           void reopenRemote({hc,exec:(machine:string,args:string[])=>exec(this.hub,args,machine,30)},addr,terminalStamp(t)).then(()=>{f.recoverySaved=signature;}).catch(()=>{});
         }
       }
-      // The strict reader validates the same page/tail on automatic reads.
-      // Its failure leaves the last verified cursor and conversation intact.
-      if (f.reader.path && await f.reader.pull(true)) changed = true;
-      else if (force && !f.reader.path) throw new Error("No recorded session log is available yet.");
-      if ((f.reader as any).refreshError) { delete (f.reader as any).refreshError; changed = true; }
       if (!force&&await f.reader.lookJobs()) changed = true;
       // its CLI says it does something else now (a status change, no new line in its log): told too
       const said = JSON.stringify([t?.state, t?.status?.state ?? t?.status, reportMsg(t)]);
@@ -200,8 +233,9 @@ export class Chats {
       if(force&&(!f.pages.size||this.followed.get(addr)!==f))throw new Error("Chat is not open. Try again.");
       if (force || changed || !f.ready) this.publish(addr, f, force, force ? t : this.hub.terminals.get(addr));
     } catch (err) {
+      if (!f.reader.pinned && f.reader.path) f.reader.logUnverified=true;
       const reason="Could not verify recorded messages. Try Refresh.";
-      if (this.followed.get(addr) === f && (f.reader as any).refreshError !== reason) {
+      if (this.followed.get(addr) === f && ((f.reader as any).refreshError !== reason || f.reader.historyKey!==historyBefore)) {
         (f.reader as any).refreshError = reason;
         this.publish(addr,f);
       }

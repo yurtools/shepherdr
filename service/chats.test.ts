@@ -1,5 +1,5 @@
 import { afterAll, expect, test } from "bun:test";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import { appendFileSync, mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { Hub } from "./hub.ts";
@@ -156,4 +156,25 @@ test("web Refresh resolves the exact foreground, queues behind a sampled tail, a
   fail=false;await act(h,{type:"chat-refresh",chat:"fixture/chat",historyKey},compat);
   live.leave(ws);
   expect(()=>chats.refresh("t92",historyKey)).toThrow("Chat is not open");
+});
+
+test("automatic web Chat failure and equal recovery retain immutable history, then a genuine append arrives",async()=>{
+  const h=hub(), term={address:"t93",state:"live",pid:4000,created_ms:1,argv:["claude"],cwd:"/work/demo",labels:{},foreground:{name:"claude",pid:4242,argv:["claude"],cwd:"/work/demo"}};
+  feed(h,"restarted","t93",term);
+  const chats=new Chats(h), seen:any[]=[];
+  const watch=(r:any)=>seen.push({conv:r.conv,history:r.historyKey,error:r.refreshError});
+  chats.watch("t93",watch);
+  for(let i=0;i<50&&chats.reader("t93")?.state!=="ready";i++)await Bun.sleep(20);
+  const reader:any=chats.reader("t93")!,good=reader.conv,history=reader.historyKey,logRead=reader.log.bind(reader);
+  expect(good).toBeTruthy();
+  reader.log=async()=>({code:0,stdout:"T 100 100 100 1:2\n"}); // missing completion footer
+  await (chats as any).tick("t93");
+  expect(reader.conv).toBe(good);expect(reader.historyKey).toBe(history);expect(seen.at(-1).error).toBeTruthy();
+  reader.log=logRead;
+  await (chats as any).tick("t93");
+  expect(reader.conv).toBe(good);expect(seen.at(-1).error).toBeUndefined();
+  const n=seen.length;await (chats as any).tick("t93");expect(seen.length).toBe(n);
+  appendFileSync(log,JSON.stringify({isSidechain:false,type:"assistant",uuid:"new-web-observation",message:{role:"assistant",content:[{type:"text",text:"New verified web observation"}]}})+"\n");
+  await (chats as any).tick("t93");expect(reader.conv.items.some((i:any)=>i.text==="New verified web observation")).toBe(true);expect(seen.length).toBe(n+1);
+  chats.unwatch("t93",watch);
 });

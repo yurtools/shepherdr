@@ -159,7 +159,8 @@ export class ChatReader {
     if(page){
       if(head[0]!=="P"||offsets[0]>offsets[1])return fail("Cannot read the recorded conversation. Try again.");
       const conv=new Conversation(this.kind);conv.feed(recs);
-      if(replace){
+      if(replace && strict && this.logIdentity && this.logIdentity!==head[4]) return fail("Conversation changed during the read.");
+      if(replace && !strict){
         const {kind,pid,pinned,locatedAt}=this;
         this.reset();Object.assign(this,{path,kind,pid,pinned,locatedAt});
       }
@@ -167,7 +168,16 @@ export class ChatReader {
       return true;
     }
     if(head[0]!=="T"||offsets[1]>offsets[2]||offsets[2]>offsets[0])return fail("Cannot read the recorded conversation. Try again.");
-    if(Number(head[2])<end||(this.logIdentity&&head[4]&&head[4]!==this.logIdentity))return this.pull(strict,true);
+    if(Number(head[2])<end||(this.logIdentity&&head[4]&&head[4]!==this.logIdentity)){
+      if(strict){
+        // Same rule as native: a verified new inode/shortened log retires
+        // this history even if reading its first replacement page fails.
+        const {kind,pid,pinned,locatedAt}=this;
+        this.reset();Object.assign(this,{path,kind,pid,pinned,locatedAt,logIdentity:head[4]});
+      }
+      return this.pull(strict,true);
+    }
+    if(strict && (Number(head[2])!==end || !this.logIdentity))return fail("Conversation changed during the read.");
     const recovered=this.state!=="ready";
     if(!recs.length){this.end=Number(head[3]);this.state="ready";return recovered;}
     let all=[...previous,...recs],start=this.start;
@@ -202,18 +212,18 @@ export class ChatReader {
   }
 
   // The page before what is read. -> true when there was one.
-  async earlier() {
+  async earlier(strict = false) {
     if (!this.start || !this.path || this.records.length >= FIND_LIMITS.pageRecords) return false;
     const path = this.path, before = this.start, epoch = this.epoch;
     const r = await this.log(["page", path, String(before), String(Math.min(PAGE,FIND_LIMITS.pageRecords-this.records.length))]);
-    if (r.code) return false;
-    const { head, records: recs } = records(r.stdout);
-    if (epoch !== this.epoch || path !== this.path || this.start !== before || head[0] !== "P" || (this.logIdentity&&head[4]&&head[4]!==this.logIdentity) || this.records.length + recs.length > FIND_LIMITS.pageRecords) return false;
-    this.start = Number(head[1]);
-    this.records = [...recs, ...this.records];
+    if (epoch !== this.epoch || path !== this.path || this.start !== before) return false;
+    if (r.code && !strict) return false;
+    const { head, records: recs } = strict ? verifiedRecords(r,true,before) : records(r.stdout);
+    if (head[0] !== "P" || (this.logIdentity&&head[4]&&head[4]!==this.logIdentity) || this.records.length + recs.length > FIND_LIMITS.pageRecords) return false;
+    const all = [...recs, ...this.records], conv = new Conversation(this.kind);
+    conv.feed(all);
     // Explicitly loaded history should not vanish on the next streamed reply.
-    this.keep = FIND_LIMITS.pageRecords;
-    this.rebuild();
+    Object.assign(this,{start:Number(head[1]),records:all,keep:FIND_LIMITS.pageRecords,conv});
     return true;
   }
 }

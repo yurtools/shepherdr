@@ -8,7 +8,7 @@ import { inReviewScope, reviewKey } from '../core/review.js';
 let properties: any = {}, data = new Map<string, any>(), calls: string[][] = [], rows: any[] = [], pending: Promise<any>[] = [];
 const scope = { kind: 'feature', space: 'sp1', folder: '/repo', machine: null, feature: 'f1', name: 'Shipping' };
 const evidence = { merges: true, destination: 'main', decision_token: 'a'.repeat(64), summary: 'Finished', checks: { state: 'passed', text: 'Checks passed' } };
-const row = (id: number, more: any = {}) => ({ id, ref: `APP-${id}`, title: `Task ${id}`, state: 'ready', status: 'ready', folder: '/repo', space: 'sp1', feature: 'f1', machine: null, evidence, ...more });
+const row = (id: number, more: any = {}) => ({ id, key: `repo#${id}`, ref: `APP-${id}`, title: `Task ${id}`, state: 'ready', status: 'ready', folder: '/repo', space: 'sp1', feature: 'f1', machine: null, evidence, ...more });
 const execute = async (_bin: string, args: string[]) => {
   calls.push(args);
   let result: any;
@@ -56,7 +56,7 @@ test('native scoped list selects active work only and preserves the exact select
 });
 
 test('Later is a separate native command and rapid clicks issue it once', async () => {
-  properties = { ref: 'APP-1', folder: '/repo' };
+  properties = { ref: 'APP-1', folder: '/repo', key:'repo#1' };
   const card: any = native(); card.scope = null; card.close = () => {};
   card.later(cx); card.later(cx); await settle();
   expect(calls.map(x => x[0])).toEqual(['later']);

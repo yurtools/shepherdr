@@ -301,7 +301,7 @@ export class PanelHost {
   // back at work.
   acceptable(st, addr) {
     const r = this.rec;
-    return Boolean(this.recordLane?.authority() && this.recordLane.good?.data.stamp && r && r.state === "ready" && !r.attention && st !== "blocked" && !readyWait(r, this.cur?.historical ? [] : [addr]))
+    return Boolean(!this.cur?.folderCollision && this.recordLane?.authority() && this.recordLane.good?.data.stamp && r && r.state === "ready" && !r.attention && st !== "blocked" && !readyWait(r, this.cur?.historical ? [] : [addr]))
       && !this.again(st, addr);
   }
 
@@ -314,7 +314,7 @@ export class PanelHost {
   // Accept shows what you approve first: the Accept card (mods/accept-card) runs herdr-task
   // accept from its own Accept; the header reads the task again on its timer.
   accept(cx, lane, selection, token, evidence) {
-    const current = () => this.taskCurrent(lane, selection) && lane?.permits(token) && !!evidence?.stamp;
+    const current = () => this.taskCurrent(lane, selection) && !this.cur?.folderCollision && lane?.permits(token) && !!evidence?.stamp;
     const refuse = () => notify({ title: "Review unavailable", body: "The task changed or could not be verified. Refresh it and try again.", level: "error" });
     if (!current()) { if (!this.closed) refuse(); return; }
     const request = this.reviewRequest = (this.reviewRequest ?? 0) + 1;
@@ -631,7 +631,7 @@ export class PanelHost {
     const detail = lane && refreshDetail("thread-refresh-detail", [{ key: "record", ...lane.status }], t);
     const report = detail ? detail.h(16).max_h(16).mx(0).my(0).p(0).border_color(t.background).bg(t.background)
       : lane?.good && !this.rec ? div().text_size(TEXT.label).text_color(t.dim).child("Task record no longer exists.")
-      : this.reportLine(st, t);
+      : want?.folderCollision ? div().text_size(TEXT.label).text_color(t.dim).child("Multiple task lists — task actions unavailable.") : this.reportLine(st, t);
     const title = this.rec?.title ?? want?.title ?? "";
     return h_flex().id("thread-task").flex_none().px(EDGE).gap(8).items_start().text_color(t.foreground)
       .child(h_flex().w(16).h(22).flex_none().items_center().justify_center().child(this.dot(st, addr)))

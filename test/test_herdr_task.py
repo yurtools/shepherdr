@@ -6440,3 +6440,81 @@ class LinkActions(unittest.TestCase):
         r = self.link.again("vmb", ["list"], lambda: subprocess.CompletedProcess([], *answers.pop(0)))
         self.assertEqual((r.returncode, r.stdout), (0, "[]"))
         self.assertFalse(self.link.lost(subprocess.CompletedProcess([], 1, "", "herdr-task: no such task")))
+
+
+class MovedListCollision(unittest.TestCase):
+    """Distinct saved slugs can share a current folder. An exact UI action
+    refuses a folder-routed command before the Store normalizes anything."""
+    def setUp(self):
+        from unittest import mock
+        from pathlib import Path
+        sys.path.insert(0, BIN)
+        from herdr_task import store
+        self.store = store
+        self.scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(self.scratch.cleanup)
+        root = Path(self.scratch.name)
+        self.folder = str(root / "project")
+        os.mkdir(self.folder)
+        self.tasks = root / "tasks"
+        self.tasks.mkdir()
+        self.patch = mock.patch.object(store, "STORE", str(self.tasks))
+        self.patch.start()
+        self.addCleanup(self.patch.stop)
+        self.slug = store.slug_of(self.folder)
+        self.current = self.tasks / (self.slug + ".json")
+        self.alias = self.tasks / "old-location.json"
+        self.other_folder = str(root / "other")
+        os.mkdir(self.other_folder)
+        self.other_slug = store.slug_of(self.other_folder)
+        self.other = self.tasks / (self.other_slug + ".json")
+        for path, folder, slug, prefix, title in [
+            (self.current, self.folder, self.slug, "NEW", "Current task"),
+            (self.alias, self.folder, "old-location", "OLD", "Moved task"),
+            (self.other, self.other_folder, self.other_slug, "OTHER", "Unrelated task"),
+        ]:
+            path.write_text(json.dumps(dict(folder=folder, slug=slug, prefix=prefix, tasks=[
+                dict(id=1, title=title, state="todo", created=1000),
+            ])))
+
+    def args(self, slug, ref, folder=None):
+        from argparse import Namespace
+        return Namespace(folder=folder or self.folder, id=ref, task_key=slug+"#1", feature_owner=None)
+
+    def test_folder_aliases_refuse_exact_commands_without_mutating_any_list(self):
+        from herdr_task.base import Fail
+        paths = (self.current, self.alias, self.other)
+        before = [p.read_bytes() for p in paths]
+        for slug, ref in [(self.slug, "NEW-1"), ("old-location", "OLD-1"), ("old-location", "1"), (self.slug, "1")]:
+            with self.assertRaises(Fail), self.store.open_store(self.args(slug, ref)) as s:
+                self.fail("Ambiguous action opened a writable store")
+        self.assertEqual([p.read_bytes() for p in paths], before)
+        # The unrelated folder still works.
+        with self.store.open_store(self.args(self.other_slug, "OTHER-1", self.other_folder), write=False) as s:
+            self.assertEqual(s.find("OTHER-1")["title"], "Unrelated task")
+        # An old alias key cannot bind the remaining list even if its numeric
+        # ID and supplied ref match. No new store is created.
+        self.alias.unlink()
+        with self.assertRaises(Fail), self.store.open_store(self.args("old-location", "NEW-1")) as s:
+            self.fail("A stale alias opened the current list")
+        with self.store.open_store(self.args(self.slug, "NEW-1"), write=False) as s:
+            self.assertEqual(s.find("NEW-1")["title"], "Current task")
+
+    def test_all_lists_keep_exact_keys_and_do_not_write_aliases(self):
+        import argparse
+        import contextlib
+        import io
+        from herdr_task.commands import cmd_list
+        before = {p.name: p.read_bytes() for p in (self.current, self.alias, self.other)}
+        for read_only in (True, False):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                cmd_list(argparse.Namespace(all=True, read_only=read_only, archived=False, json=True, feature_owner=None))
+            groups = json.loads(out.getvalue())
+            alias_rows = [t for g in groups if g["folder"] == self.folder for t in g["tasks"]]
+            self.assertEqual(sorted((t["key"], t["ref"], t["title"]) for t in alias_rows),
+                             sorted([(self.slug+"#1", "NEW-1", "Current task"), ("old-location#1", "OLD-1", "Moved task")]))
+            self.assertTrue(all(g.get("folderCollision") for g in groups if g["folder"] == self.folder))
+            self.assertEqual([t["title"] for g in groups if g["folder"] == self.other_folder for t in g["tasks"]], ["Unrelated task"])
+            self.assertEqual(self.current.read_bytes(), before[self.current.name])
+            self.assertEqual(self.alias.read_bytes(), before[self.alias.name])

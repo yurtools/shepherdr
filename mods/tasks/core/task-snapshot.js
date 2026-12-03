@@ -114,7 +114,7 @@ export function taskSnapshot(result, cached = null) {
     ["Task store changed during the read.", "A task store file contains invalid JSON.", "A task store file or directory could not be read."].includes(envelope.error)
       ? envelope.error : "Task list read is incomplete.", store);
   if (!store) return failure("Task list source is invalid.");
-  const lists = [], files = new Set(), folders = new Set();
+  const lists = [], files = new Set(), folders = new Map();
   const known = new Set(cached?.store === store ? cached.lists.map(l => l.slug + ".json") : []);
   let usage = null;
   for (const pair of envelope.files) {
@@ -136,15 +136,23 @@ export function taskSnapshot(result, cached = null) {
       continue;
     }
     const slug = name.slice(0, -5);
-    if (!d.folder.startsWith("/") || folders.has(d.folder) || (d.slug != null && d.slug !== slug)
+    if (!d.folder.startsWith("/") || (d.slug != null && d.slug !== slug)
       || !optionalString(d.prefix) || !optionalString(d.name)
       || !d.tasks.every(validTask) || new Set(d.tasks.map(t => t.id)).size !== d.tasks.length
       || !optionalArray(d.automations, validAutomation))
       return failure("A task list has invalid or duplicate records.", store);
-    folders.add(d.folder);
+    folders.set(d.folder, (folders.get(d.folder) ?? 0) + 1);
     lists.push({ ...d, slug });
   }
   if (envelope.store[1] === null && files.size) return failure("Task store identity changed.", store);
+  // A moved repository keeps its original list slug. Another valid list
+  // can exist at the same current folder. File/slug + numeric ID is the
+  // identity; folder equality is not corruption. Folder-routed mutations
+  // must distinguish this case, not discard the entire machine's data.
+  for (const list of lists) {
+    delete list.folderCollision; // derived, never trusted from a store file
+    if (folders.get(list.folder) > 1) list.folderCollision = true;
+  }
   lists.sort((a, b) => a.slug < b.slug ? -1 : a.slug > b.slug ? 1 : 0);
   // Usage updates drive presentation but are not authority to act on a
   // task. Unrelated sidecar changes are neither content nor authority.

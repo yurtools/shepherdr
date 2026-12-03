@@ -34,7 +34,13 @@ export function taskLists(stdout) {
     let d = null;
     try { d = JSON.parse(x.slice(nl + 1)); } catch {}
     const slug = x.slice(0, nl).replace(/\.json$/, "");
-    if (slug && isTaskList(d)) out.push({ slug, ...d });
+    if (slug && isTaskList(d) && (d.slug == null || d.slug === slug)) out.push({ ...d, slug });
+  }
+  const counts = new Map();
+  for (const l of out) counts.set(l.folder, (counts.get(l.folder) ?? 0) + 1);
+  for (const l of out) {
+    delete l.folderCollision;
+    if (counts.get(l.folder) > 1) l.folderCollision = true;
   }
   return out;
 }

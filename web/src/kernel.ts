@@ -769,13 +769,14 @@ let watched = ''
 
 export function currentTask(t: Task) {
   const current = state.snap?.tasks.find(x => x.id === t.id);
-  return !!current && state.snapshotFresh && !current.readError && current.readRevision === t.readRevision;
+  return !!current && state.snapshotFresh && !current.readError && !current.actionError && current.readRevision === t.readRevision;
 }
 export async function act(a: Action, signal?: AbortSignal) {
   const req=a as any;
   const taskId=typeof req.task==='string'?req.task:typeof req.chat==='string'&&/\/(worker|Agent)$/.test(req.chat)?req.chat.replace(/\/(worker|Agent)$/,''):null;
   const row=taskId&&state.snap?.tasks.find(t=>t.id===taskId);
   if (row && ['evidence','accept','later','schedule','close','delete','archive','reopen','task-resume'].includes(req.type)) {
+    if (row.actionError) throw new Error(row.actionError)
     if (!state.snapshotFresh || row.readError || req.readRevision !== undefined && req.readRevision !== row.readRevision) throw new Error('Task data changed or is stale. Refresh before trying again.')
     a = {...a, readRevision: req.readRevision ?? row.readRevision} as unknown as Action
   }

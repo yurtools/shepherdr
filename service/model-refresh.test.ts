@@ -57,3 +57,38 @@ test("actual artifact index parser retains good list on partial/error and clears
   mode="good";await a.readSource(null);expect(a.list).toBe(good);expect(a.readStatus()[0].error).toBeUndefined();
   mode="empty";await a.readSource(null);expect(a.list).toEqual([]);
 });
+
+test("aliased task lists preserve web rows and exact routes; only actions in the ambiguous folder are refused",async()=>{
+  const {Compat}=await import("./compat.ts");
+  const {act}=await import("./actions.ts");
+  let rows:any[]=[], reads=0;
+  const files:any[]=[
+    ["a.json",{...list,slug:"a",tasks:[{...task,title:"First list"}]}],
+    ["b.json",{...list,slug:"b",tasks:[{...task,title:"Second list"}]}],
+    ["else.json",{...list,folder:"/fixture/other",slug:"else",prefix:"OTHER",tasks:[{...task,title:"Other folder"}]}],
+  ];
+  const hub:any={up:true,connectionEpoch:1,terminals:new Map(),async call(method:string,p:any){
+    expect(method).toBe("machine.exec");reads++;
+    const detail=p.argv.includes(READ_DETAIL);
+    const selected=detail?files.filter(([name])=>p.argv.includes(name.slice(0,-5))):files;
+    return out({version:1,store:baseStore,complete:true,files:selected,error:null,...(detail?{folder:null}:{})});
+  }};
+  const model:any=new Model(hub,{put(k:string,v:any){if(k==="tasks")rows=v}} as any);
+  model.soon=()=>{}; model.taskSources.sync([]);
+  await model.readLists(null);model.build();
+  expect(rows.map(r=>[r.slug,r.folderCollision])).toEqual([["a",true],["b",true],["else",false]]);
+  expect(new Set(rows.map(r=>r.key)).size).toBe(3);
+  const c=new Compat(); c.verifyTaskRead=r=>model.verifyTaskRead(r);
+  const snap=c.snapshot({host:"host",user:"Person",sections:[],machines:[],spaces:[{id:"alpha",folder:list.folder,tabs:[]}],rows});
+  expect(new Set(snap.tasks.map(t=>t.id)).size).toBe(3);
+  expect(snap.tasks.map(t=>[t.taskKey,!!t.actionError])).toEqual([["a#1",true],["b#1",true],["else#1",false]]);
+  expect(c.taskOf("DEMO-1")).toBeNull();
+  expect(c.taskByScope(null,list.folder,"DEMO-1")).toBeNull();
+  for(const t of snap.tasks.slice(0,2)){
+    expect(c.taskOf(t.id)?.key).toBe(t.taskKey);
+    const before=reads;
+    await expect(act(hub,{type:"schedule",chat:`${t.id}/worker`,in:"1h"},c)).rejects.toThrow("Multiple task lists");
+    expect(reads).toBe(before);
+  }
+  expect(await model.verifyTaskRead(rows[2])).toBe(true);
+});

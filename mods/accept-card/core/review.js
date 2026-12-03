@@ -9,7 +9,7 @@ export function inReviewScope(scope, t) {
   if (!sameSpace) return false;
   return scope.kind === 'feature' ? scopedTask(scope, t) : scope.kind === 'space';
 }
-export const reviewKey = (t) => JSON.stringify([machine(t), t.folder, t.ref]);
+export const reviewKey = (t) => JSON.stringify([machine(t), t.folder, t.ref, t.taskKey ?? t.key ?? null]);
 export const reviewLabel = (items) => {
   if (!items.length) return "Choose tasks";
   const merges = items.filter(x => x.evidence?.merges).length, completes = items.length - merges;

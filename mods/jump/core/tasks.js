@@ -50,8 +50,15 @@ export function inSpace(space, thing) {
 }
 // A list's task id: HAT-4.
 export const refOf = (list, task) => `${list.prefix}-${task.id}`;
-// A task's pin key (shared "tasks.pinned"): "<machine, empty here>:<folder>#<id>".
-export const taskKey = (list, task) => `${list.machine ?? ""}:${list.folder}#${task.id}`;
+// Keep the existing pin/row identity for a unique folder. With two
+// distinct list files at that folder an old folder-only key is ambiguous;
+// the slug suffix distinguishes their overlapping numeric IDs.
+export const legacyTaskKey = (list, task) => `${list.machine ?? ""}:${list.folder}#${task.id}`;
+export const exactTaskKey = (list, task) => `${legacyTaskKey(list, task)}@${encodeURIComponent(list.slug)}`;
+export const taskKey = (list, task) => list.folderCollision ? exactTaskKey(list, task) : legacyTaskKey(list, task);
+// Keep an explicitly slug-bound pin even when another list later disappears.
+// An ambiguous old folder-only pin is not assigned to either list.
+export const taskPinKey = (list, task, pins) => list.slug && pins.has(exactTaskKey(list, task)) ? exactTaskKey(list, task) : taskKey(list, task);
 
 // herdr-task's auto_prefix: the initials of the folder name's words (herdr-app-ttt -> HAT, up to
 // 5), or a single word's first 4 letters (shepherdr -> SHEP); at least 2 letters.
@@ -202,7 +209,7 @@ const TASK_ITEMS = new Set(["check", "stopped", "waiting"]);
 export function holdingItems(items, truth) {
   return items.filter((x) => {
     if (!TASK_ITEMS.has(x.kind) || !x.ref || !x.folder) return true;
-    const p = truth.get(`${x.machine ?? ""}:${x.folder}:${x.ref}`);
+    const p = truth.get(`${x.machine ?? ""}:${x.folder}:${x.ref}${x.taskKey ? "|" + x.taskKey : ""}`);
     return !p || p.section === "needs";
   });
 }

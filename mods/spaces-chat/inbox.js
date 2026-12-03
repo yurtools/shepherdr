@@ -264,7 +264,7 @@ async function readTasksNow() {
         : x.needs === "asks" ? "asks" : null;
       if (!kind) continue;
       const last = x.agents?.[x.agents.length - 1];
-      tasks.push({ kind, machine, folder: g.folder, name: g.name, ref: x.ref ?? `#${x.id}`, title: x.title, attention: x.attention ?? null, why: x.why ?? null,
+      tasks.push({ kind, machine, folder: g.folder, name: g.name, taskKey: x.key ?? null, ref: x.ref ?? `#${x.id}`, title: x.title, attention: x.attention ?? null, why: x.why ?? null,
         feature: x.feature ?? null, featureOwner: x.featureOwner ?? null, status: x.status, pr: x.pr ?? null, space: pre(machine, x.space), tab: pre(machine, x.tab), live: (x.live ?? []).map((a) => pre(machine, a.address)).filter(a=>a && (machine ? a.startsWith(machine+"/") && a.split("/").length===2 : !a.includes("/"))),
         merging: Boolean(x.merge_requested && x.live?.length), at: x.ready_at ?? last?.ended ?? last?.at ?? x.started ?? x.created ?? 0 });
     }
@@ -323,7 +323,7 @@ export function items() {
     if (k.state === "live" && k.status === "blocked" && !asking.has(k.address))
       out.push({ key: `blocked:${k.address}`, kind: "blocked", terminal: k.address, at: blockedSince(k.address) });
   const tasks = shared("inbox.tasks") ?? [];
-  for (const x of tasks) if (x.kind !== "merge" && x.kind !== "deferred" && x.kind !== "asks") out.push({ key: `${x.kind}:${x.machine ?? ""}:${x.folder}:${x.ref}`, ...x });
+  for (const x of tasks) if (x.kind !== "merge" && x.kind !== "deferred" && x.kind !== "asks") out.push({ key: `${x.kind}:${x.machine ?? ""}:${x.folder}:${x.ref}${x.taskKey ? ":" + x.taskKey : ""}`, ...x });
   for (const p of shared("inbox.provider") ?? []) if (!asking.has(p.terminal)) out.push({ key: `provider:${p.terminal}`, kind: "provider", ...p });
   for (const a of shared("inbox.autos") ?? []) out.push({ key: `auto:${a.machine ?? ""}:${a.id}`, kind: "auto", ...a, at: a.error?.at ?? 0 });
   return out;

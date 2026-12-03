@@ -201,7 +201,7 @@ export default class Jump extends View {
       const line = status === "working" ? task.progress?.text : status === "needs" ? task.waits ?? task.attention : task.summary;
       if (q && !matches(q, ref, task.title, task.progress?.text, task.summary, task.waits, task.attention, space ? this.nameOf(space) : null, list.name, machineName(list.machine))) continue;
       const at = Math.max(0, ...[task.archived, task.done_at, task.ready_at, task.progress?.at, task.started, task.created].filter((x) => typeof x === "number"));
-      out.push({ kind: "task", key: `t:${list.machine ?? ""}:${list.slug}#${task.id}`, ref, label: task.title, live, taskKey: { machine: list.machine ?? null, folder: list.folder, slug: list.slug, id: task.id }, space: task.space, feature: task.feature, featureOwner:task.featureOwner, status, pct: task.progress?.done,
+      out.push({ kind: "task", key: `t:${list.machine ?? ""}:${list.slug}#${task.id}`, ref, label: task.title, live, taskKey: { machine: list.machine ?? null, folder: list.folder, slug: list.slug, id: task.id }, space: task.space, feature: task.feature, featureOwner:task.featureOwner, folderCollision:list.folderCollision, status, pct: task.progress?.done,
         sub: [task.archived ? "Archived" : STATUS[status], line && capital(String(line).split("\n")[0]), place].filter(Boolean).join(" · "), at });
     }
     for (const [, arts] of this.arts) for (const a of arts) {
@@ -263,7 +263,7 @@ export default class Jump extends View {
   async openTask(r) {
     const workers = r.live.filter((a) => a.role !== "reviewer");
     const w = workers.find((a) => a.status === "blocked") ?? workers[0] ?? r.live[0];
-    const want = { terminal: w?.address, task: r.ref, title: r.label, key: r.taskKey, space: r.space, feature: r.feature, featureOwner:r.featureOwner };
+    const want = { terminal: w?.address, task: r.ref, title: r.label, key: r.taskKey, space: r.space, feature: r.feature, featureOwner:r.featureOwner, folderCollision:r.folderCollision };
     if (!find(layout(), "tasks-thread") && layouts().includes(TASKS_LAYOUT)) {
       try { await resolveTaskView(want); run("layout.switch", { name: TASKS_LAYOUT }); } catch {}
     }

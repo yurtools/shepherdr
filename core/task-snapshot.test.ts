@@ -31,7 +31,6 @@ test("nonzero with valid JSON, missing success marker, truncated, malformed rows
     wire([["one.json", { ...list, tasks: [{ ...task, state: "unknown" }] }]]),
     wire([["one.json", { ...list, tasks: [{ ...task, agents: {} }] }]]),
     wire([["one.json", { ...list, slug: "different" }]]),
-    wire([["one.json", list], ["two.json", list]]),
     wire([["one.json", list], ["one.json", list]]),
   ]) expect(taskSnapshot(r, cached).ok).toBe(false);
   // Actual removal, not a damaged file masquerading as auxiliary data.
@@ -63,4 +62,44 @@ test("real read-only shell collector on a throwaway task store: absence, complet
     rmSync(join(data, "LAYOUT")); mkdirSync(join(data, "LAYOUT"));
     expect(actual().ok).toBe(false);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+
+test("moved-list aliases keep separate slugs, prefixes and overlapping task IDs; unrelated rows survive", () => {
+  const got = read([["old-location.json", { ...list, slug: "old-location", prefix: "OLD" }],
+    ["current-location.json", { ...list, slug: "current-location", prefix: "NEW", tasks: [{ ...task, title: "Other task" }] }],
+    ["unrelated.json", { folder: "/fixture/elsewhere", prefix: "ELSE", tasks: [task] }]]);
+  expect(got.ok).toBe(true);
+  expect(got.lists.map((l: any) => [l.slug, l.prefix, l.tasks[0].id, Boolean(l.folderCollision)]))
+    .toEqual([["current-location", "NEW", 1, true], ["old-location", "OLD", 1, true], ["unrelated", "ELSE", 1, false]]);
+  expect(read([["one.json", { ...list, folderCollision: true }]]).lists[0].folderCollision).toBeUndefined();
+  expect(read([["one.json", list], ["two.json", { ...list, slug: "one" }]]).ok).toBe(false);
+  expect(read([["one.json", list], ["two.json", { ...list, tasks: [task, task] }]]).ok).toBe(false);
+});
+
+test("the selected detail reads only its exact slug despite aliases in the same store", async () => {
+  const {READ_DETAIL, DETAIL_SCRIPT, detailEnvelope} = await import("./detail-snapshot.js");
+  const root=mkdtempSync(join(tmpdir(),"task-alias-detail-")), data=join(root,"data"), dir=join(data,"tasks");
+  try {
+    mkdirSync(dir,{recursive:true});writeFileSync(join(data,"LAYOUT"),"2\n");
+    const rows=[["first",{...list,slug:"first",prefix:"FIRST",tasks:[{...task,title:"First recorded task"}]}],
+      ["second",{...list,slug:"second",prefix:"SECOND",tasks:[{...task,title:"Second recorded task"}]}]] as const;
+    for(const [slug,d] of rows)writeFileSync(join(dir,slug+".json"),JSON.stringify(d));
+    const env={...process.env,HOME:root,SHEPHERDR_HOME:root};
+    for(const [slug,d] of rows){
+      const r=Bun.spawnSync(["sh","-c",READ_DETAIL,"task",DETAIL_SCRIPT,"task",slug,""],{env});
+      const envelope:any=detailEnvelope({code:r.exitCode,stdout:r.stdout.toString()});
+      expect(envelope.ok).toBe(true);
+      expect(envelope.envelope.files.map((p:any)=>p[0])).toEqual([slug+".json"]);
+      const selected=taskSnapshot({code:0,stdout:JSON.stringify(envelope.envelope)}) as any;
+      expect(selected.ok).toBe(true);
+      expect(selected.lists[0]).toEqual(d);
+    }
+    const all=Bun.spawnSync(["sh","-c",READ_TASK_SNAPSHOT,"sh",SNAPSHOT_SCRIPT],{env});
+    const snapshot=taskSnapshot({code:all.exitCode,stdout:all.stdout.toString()}) as any;
+    console.log("same-folder complete store:",JSON.stringify({ok:snapshot.ok,lists:snapshot.lists?.length??0,error:snapshot.error??null}));
+    expect(snapshot.ok).toBe(true);
+    expect(snapshot.lists).toHaveLength(2);
+    expect(readdirSync(dir).sort()).toEqual(["first.json","second.json"]);
+  } finally { rmSync(root,{recursive:true,force:true}); }
 });

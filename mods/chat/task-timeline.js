@@ -6,8 +6,8 @@ import { scopedTask, qualifyAddress, addressMachine } from "./core/task-owner.js
 
 export function taskLink(x) {
   if (!x) return null;
-  const { id, ref, key, folder, title, feature, featureOwner, machine, unresolved, mentionOnly } = x;
-  return { id, ref, key, folder, title, space: x.space ?? x.queue?.space, feature, featureOwner, machine, unresolved, mentionOnly };
+  const { id, ref, key, folder, title, feature, featureOwner, machine, unresolved, mentionOnly, folderCollision } = x;
+  return { id, ref, key, folder, title, space: x.space ?? x.queue?.space, feature, featureOwner, machine, unresolved, mentionOnly, ...(folderCollision ? { folderCollision: true } : {}) };
 }
 
 export function taskTimelineInputs(tasks, spaceTasks, space, feature, machine) {

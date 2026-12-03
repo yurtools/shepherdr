@@ -81,7 +81,6 @@ import * as attach from "./attach.js";
 import * as slash from "./slash.js";
 import * as mentions from "./core/mentions.js";
 import { SH } from "./core/paths.js";
-import { settle } from "./core/pending.js";
 import { dirsReady } from "./dirs.js";
 import * as agent from "./agent.js";
 import * as choices from "./settings.js";
@@ -92,7 +91,7 @@ const DICT_SLOW = 5000;
 const UNREAD_APPROVAL = "Approval request details unavailable";
 const approvalTitle = title => title === "Claude asks for something the chat can't read" ? UNREAD_APPROVAL : title;
 import { openWorkerView, checkedTaskCore } from "./task-view.js";
-import { activeTaskThread, updateTaskThread } from "./task-thread-state.js";
+import { activeTaskThread, updateTaskThread, threadIdentity } from "./task-thread-state.js";
 import { liveTaskTerminal } from "./core/task-owner.js";
 import { PanelHost, inner, openTaskThread, backToTasks, requestWorkerTerminal, THREAD, STACK as TASKS_STACK, BODY as THREAD_BODY, CHAT as THREAD_CHAT, TERM as THREAD_TERM, PR as THREAD_PR, BROWSER as THREAD_BROWSER } from "./panel.js";
 import { markRead, onScreen, unread } from "./unread.js";
@@ -956,12 +955,12 @@ export default class Chat extends View {
 
   async readRequests(cx,manual=false) {
     const address=this.addr,machine=this.machine,epoch=this.readEpoch,scope=this.askScope();
-    if(!address||this.historyClosed)return;
+    if(!address||this.historyClosed||this.historical)return;
     let lane=this.askRead;
     if(!lane||lane.scope!==scope){
       lane?.dispose();lane=this.askRead=new RefreshLane(scope);
     }
-    const current=()=>this.askRead===lane&&!this.historyClosed&&scope===this.askScope();
+    const current=()=>this.askRead===lane&&!this.historyClosed&&!this.historical&&scope===this.askScope();
     await lane.request(async ticket=>{
       if(machine&&this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
       if(!current()||!lane.current(ticket))return {ok:false,error:"Conversation changed."};
@@ -1038,7 +1037,7 @@ export default class Chat extends View {
   }
 
   decisionsReady() {
-    return !this.historyClosed&&this.phase==="ready"&&!this.preparationError&&
+    return !this.historyClosed&&!this.historical&&this.phase==="ready"&&!this.preparationError&&
       (this.chatRead?.phase==="ready"||this.logPending&&!this.path&&!this.chatRead?.good)&&!this.remoteUnavailable;
   }
 
@@ -1283,6 +1282,7 @@ export default class Chat extends View {
 
   *timelinePlan() {
     const out = [];
+    if (this.historical) return out; // no live cards for a recorded worker address
     for (const a of this.asks) { yield;out.push(this.askTimelineCard(a, this.cards, askAt(a.id), {who: this.cli()})); }
     const cq = this.codexCard();
     if (cq) out.push({ id: `card:${cq.id}`, at: cq.at, strips: this.codexCards.strips(cq, { who: "Codex" }), owner: this.codexCards, ask: cq, question: true });
@@ -1338,7 +1338,11 @@ export default class Chat extends View {
   // Accept on a Ready task's news line: the Tasks panel's command (herdr-task accept: merges
   // first when there's something to merge, else done).
   acceptTask(x, _cx) {
-    return openWorkerView({ task: x.ref, folder: x.folder, machine: this.machine ?? null, space: x.task?.space, feature: x.task?.feature, featureOwner: x.task?.featureOwner },
+    if(x.task?.folderCollision)return;
+    const [slug, id] = String(x.task?.key ?? "").split("#");
+    const machine = this.machine ?? null;
+    return openWorkerView({ task: x.ref, folder: x.folder, machine, space: x.task?.space, feature: x.task?.feature, featureOwner: x.task?.featureOwner,
+      key: slug && id ? { machine, folder: x.folder, slug, id: Number(id) } : null },
       { review: view => openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
         props: { ref: view.task, folder: view.key.folder, machine: view.key.machine, title: view.title, featureOwner:view.featureOwner, key:`${view.key.slug}#${view.key.id}`, feature:view.feature,space:view.space } }) });
   }
@@ -1513,12 +1517,7 @@ export default class Chat extends View {
     }
     if(this.gatedFeature()&&!this.historical)return this.locateNativeFeature(cx,readOnly,read);
     // A recorded history is not a live address, even if core has reused its name.
-    if (this.historical) {
-      const log = this.endedLog;
-      if (!this.path && log?.path && KINDS[log.kind]) { this.path = log.path; this.kind = KINDS[log.kind]; this.reset(read); this.pinned = true; }
-      else if (!this.path) this.set("ended", cx);
-      return;
-    }
+    if (this.historical) return this.locateRecordedTask(cx, read);
     const address=this.addr, epoch=this.readEpoch;
     const current=()=>address===this.addr&&epoch===this.readEpoch&&!this.historyClosed&&!this.swapping;
     if(this.taskView?.featureOwner)try{await checkedTaskCore(this.taskKey.machine,this.taskView.featureOwner);}
@@ -1588,13 +1587,7 @@ export default class Chat extends View {
     }
     if (this.thread && this.taskView && !gone && !liveTaskTerminal({ ...t, address }, this.taskKey, this.taskView)) {
       // Do not follow unrelated processes or retained shells.
-      this.historical = true;
-      this.ended = true;
-      this.askWait?.dispose();
-      if (!this.path && this.endedLog?.path && KINDS[this.endedLog.kind]) { this.path = this.endedLog.path; this.kind = KINDS[this.endedLog.kind]; this.reset(read); this.pinned = true; }
-      else if (!this.path) this.set("ended", cx);
-      cx.notify();
-      return;
+      return this.locateRecordedTask(cx, read);
     }
     if (gone || t?.state !== "live") {
       // Restarted from here (perhaps before Herdr restarted): the new agent carries the origin.
@@ -1604,13 +1597,7 @@ export default class Chat extends View {
       if (!gone && t && !this.thread && !this.companion && await this.checkLost(this.addr, cx, t)) return;
       // A thread's worker that ended: its conversation stays to read, the box goes (composer()).
       if (this.thread) {
-        // Read once from its own log, when the list gave one (read-only, with Resume).
-        const log = this.endedLog;
-        this.endedLog = null;
-        if (!this.path && log?.path && KINDS[log.kind]) { this.path = log.path; this.kind = KINDS[log.kind]; this.reset(read); this.pinned = true; }
-        else if (!this.conv && !this.path) this.set("ended", cx);
-        if (!this.ended) { this.ended = true; this.historical = true; this.askWait?.dispose(); cx.notify(); }
-        return;
+        return this.locateRecordedTask(cx, read);
       }
       this.set("ended", cx);
       return;
@@ -1680,6 +1667,28 @@ export default class Chat extends View {
       const signature=`${address}|${pid}|${this.path}`;this.remoteSaving=true;this.remoteAttempt=Date.now();
       cx.spawn(async()=>{try{await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},address,terminalStamp(t));this.remoteSaved=signature;}catch{}finally{this.remoteSaving=false;}});
     }
+  }
+
+  // The selected task's recorded path is a different source of identity
+  // from live process discovery. A failed FIND must not veto reading that
+  // fixed path after the worker ends (the LOG reader still verifies its bytes).
+  // Prefer the path already located for this worker, otherwise the record
+  // supplied by the exact task opening. Never discover by the reused address.
+  locateRecordedTask(cx, read) {
+    if (!this.historical) {
+      this.historical = this.ended = true;
+      this.askWait?.dispose();
+      this.askRead?.dispose(); this.askRead = null;
+      if (this.asks?.length) { this.asks = []; this.cards?.keep([]); }
+      this.decisionRevision = (this.decisionRevision ?? 0) + 1;
+      this.permissionPress = null;
+      cx.notify();
+    }
+    const log = this.endedLog;
+    if (!this.path && log?.path && KINDS[log.kind]) this.acceptLog(log.path, KINDS[log.kind], read);
+    if (!this.path) { this.set("ended", cx); return; }
+    this.logUnverified = false; // discovery is settled, NOT a successful LOG read
+    if (["ended", "unsupported", "none"].includes(this.phase)) this.set(this.conv ? "ready" : "finding", cx);
   }
 
   acceptLog(path, kind, read = null) {
@@ -1965,7 +1974,7 @@ export default class Chat extends View {
       await this.readLatest(cx,true,true);
       if(this.historyClosed||this.addr!==address||this.readEpoch!==epoch)return;
       if(this.chatRead?.phase==="ready"&&this.earlierError)this.loadEarlier(cx);
-      if(this.askRead?.error)await this.readRequests(cx,true);
+      if(!this.historical&&this.askRead?.error)await this.readRequests(cx,true);
     });
   }
 
@@ -2918,12 +2927,16 @@ export default class Chat extends View {
 
   // The tasks "@" lists: this folder's, then (an Assistant's) every folder's on its machine.
   mentionableTasks() {
-    const seen = new Set(), out = [];
+    const groups = new Map();
     for (const x of [...(this.tasks ?? []), ...(this.spaceTasks ?? [])]) {
-      const k = `${x.folder}|${taskRef(x)}`;
-      if (x.ref && !seen.has(k) && !x.archived) { seen.add(k); out.push(x); }
+      if (!x.ref || x.archived) continue;
+      const k = JSON.stringify([x.folder, taskRef(x)]);
+      const records = groups.get(k) ?? new Map();
+      records.set(x.key ?? k, x); groups.set(k, records);
     }
-    return out;
+    // Text mentions carry only folder/ref. Do not pick one of two slug
+    // identities with the same visible name.
+    return [...groups.values()].filter(g => g.size === 1).map(g => g.values().next().value);
   }
 
   reviewReady(t) {
@@ -3050,7 +3063,7 @@ export default class Chat extends View {
     try {
       const d = JSON.parse(r?.stdout ?? "null");
       if (Array.isArray(d)) {
-        const next = d.flatMap((g) => (g.tasks ?? []).map((x) => ({ ...x, folder: g.folder, ...(binding ? {
+        const next = d.flatMap((g) => (g.tasks ?? []).map((x) => ({ ...x, folder: g.folder, ...(g.folderCollision ? { folderCollision: true } : {}), ...(binding ? {
           machine, live:(x.live??[]).map(a=>({...a,address:qualifyAddress(machine,a.address)})),
           held_ask:qualifyAddress(machine,x.held_ask), trust_ask:qualifyAddress(machine,x.trust_ask)
         } : {}) }))).filter(x => binding ? scopedTask({kind:"feature",machine,space:binding.space,feature,featureOwner:binding},x) : !this.feature || x.feature === this.feature && !x.featureOwner);
@@ -3108,7 +3121,7 @@ export default class Chat extends View {
       if (!ordered.has(e.ref)) { ordered.add(e.ref); order.push(e.ref); }
       const asks = Boolean(x) && (this.wasks ?? []).some(a => a.ref === e.ref && (byRef.get(e.ref) || x.live?.some(w => w.address === a.terminal)));
       const live = Boolean(x) && last.get(key) === e && (e.event === "needs-you" || e.event === "failed") && (x.status === "needs" || asks);
-      const accept = lastReady.get(key) === e && x?.status === "ready" && !asks;
+      const accept = lastReady.get(key) === e && x?.status === "ready" && !x.folderCollision && !asks;
       const row = { kind: "tasknews", id: e.id, at: e.at, ref: e.ref, task: taskLink(x), taskId: x?.id ?? null, folder: x?.folder ?? null, title: x?.title ?? "",
         ...newsWords(e, x), live, asks: live && asks, accept, busy: accept && this.accepting.has(e.ref) };
       if (e.made) extra.push({ at: e.at, row }); else inline.set(e.id, row);
@@ -3133,7 +3146,7 @@ export default class Chat extends View {
     const machine = x.machine !== undefined ? x.machine : this.machine ?? null;
     return openWorkerView({ task: taskRef(x), title: x.title, folder: x.folder, machine,
       key: slug && number ? { machine, folder: x.folder, slug, id: Number(number) } : null,
-      space: x.space, feature: x.feature, featureOwner: x.featureOwner }, { mode: "chat" });
+      space: x.space, feature: x.feature, featureOwner: x.featureOwner, folderCollision: x.folderCollision }, { mode: "chat" });
   }
 
   // A worker's thread ({ terminal, task, title }) is resolved by its exact label.
@@ -3881,7 +3894,7 @@ export default class Chat extends View {
       const want = { terminal: nav.addr, task: nav.ref ?? String(nav.task).split(":").pop(), folder: nav.folder, machine: nav.machine };
       return openWorkerView(want, { mode: nav.tab === "review" ? "chat" : nav.tab ?? "chat",
         ...(nav.tab === "review" ? { review: view => openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
-          props: { ref: view.task, folder: view.key.folder, machine: view.key.machine, title: view.title } }) } : {}) });
+          props: { ref: view.task, folder: view.key.folder, machine: view.key.machine, title: view.title, key:`${view.key.slug}#${view.key.id}`, featureOwner:view.featureOwner, feature:view.feature, space:view.space } }) } : {}) });
     }
     if (nav.kind === "tasks" || nav.kind === "needs") {
       run("layout.select", { stack: "panel-body", child: TASKS_STACK });
@@ -4065,28 +4078,36 @@ export default class Chat extends View {
     });
   }
 
+  taskActionsAmbiguous() {
+    const current = this.inner && shared("tasks.thread");
+    return (current && threadIdentity(current) === threadIdentity(this.taskView) ? current : this.taskView)?.folderCollision === true;
+  }
+
+  taskSelectionCurrent() {
+    return !this.historyClosed && (!this.inner || threadIdentity(activeTaskThread()) === threadIdentity(this.taskView));
+  }
+
   // A task's chat: herdr-task switch starts its worker again on the pick, in the same session
   // when the CLI stays the same (else with a handover), and ends the old one. Only herdr-task
   // starts it, so it never gets a pane, a tab or herdr.chat (the parked sweep would end it);
   // the Tasks panel's view then follows the new worker, as after Resume.
   switchTask(pick, cx) {
-    if (this.restarting || !this.addr) return;
+    if (this.restarting || !this.addr || !this.taskSelectionCurrent()) return;
+    if (this.taskActionsAmbiguous()) { toast({ title: "Multiple task lists", body: "Task actions are unavailable for this folder.", level: "info" }); return; }
     this.restarting = true;
     this.note = { id: `note-${Date.now()}`, text: "Restarting…" };
     cx.spawn(async (cx) => {
       try {
         const t = JSON.parse((await hc(["get", this.addr, "--json"])).stdout);
         const k = this.taskKey;
-        const ref = k?.id != null ? String(k.id) : t.labels?.["herdr.task"];
-        const folder = k?.folder ?? t.foreground?.cwd ?? t.cwd;
-        if (!ref || !folder) throw new Error("This chat's task wasn't found.");
+        const ref = this.taskRef ?? (k?.id != null ? String(k.id) : null);
+        const folder = k?.folder;
+        if (!ref || !folder || !k?.slug || !this.taskSelectionCurrent()) throw new Error("This chat's exact task wasn't found.");
         const built = agent.argvFor(pick, { agent: this.kind, argv: t.foreground?.argv ?? [], home: this.dflt?.home });
         const on = k?.machine ?? this.machine;
         this.swapping = true;
-        const cli = (a) => exec(`${appHome()}/mods/tasks/bin/herdr-task`, a);
-        const r = this.taskView?.featureOwner ? await scopedTaskCommand({machine:on,folder,key:k,featureOwner:this.taskView.featureOwner},
-          ["switch",ref,"--argv",JSON.stringify(built.base)]) : await settle(cli, await cli([...(on ? ["--on", on] : []), "switch", ref, "--folder", folder,
-          "--argv", JSON.stringify(built.base), "--json"]));
+        const r = await scopedTaskCommand({machine:on,folder,key:k,featureOwner:this.taskView?.featureOwner},
+          ["switch",ref,"--argv",JSON.stringify(built.base)]);
         let out = null;
         try { out = JSON.parse(r.stdout || "null"); } catch {}
         if (r.code !== 0 || !out?.terminal) throw new Error(out?.error || r.stderr?.trim().split("\n").pop() || "Its agent didn't start.");
@@ -4107,13 +4128,11 @@ export default class Chat extends View {
   // (a handoff when that's gone); the Tasks panel's view then follows the new agent.
   resumeTask(cx) {
     const k = this.taskKey;
-    if (!k || this.resuming) return;
+    if (!k || this.resuming || !this.taskSelectionCurrent() || this.taskActionsAmbiguous()) return;
     this.resuming = true;
     cx.spawn(async (cx) => {
       try {
-        const cli = (a) => exec(`${appHome()}/mods/tasks/bin/herdr-task`, a);
-        const r = this.taskView?.featureOwner ? await scopedTaskCommand({...k,key:k,featureOwner:this.taskView.featureOwner},["resume",String(k.id)]) :
-          await settle(cli, await cli([...(k.machine ? ["--on", k.machine] : []), "resume", String(k.id), "--json", "--folder", k.folder]));
+        const r = await scopedTaskCommand({...k,key:k,featureOwner:this.taskView?.featureOwner},["resume",this.taskRef ?? String(k.id)]);
         let out = null;
         try { out = JSON.parse(r.stdout || "null"); } catch {}
         if (r.code !== 0 || !out?.terminal) throw new Error(out?.error || r.stderr?.trim().split("\n").pop() || "Its agent didn't start.");
@@ -4194,7 +4213,7 @@ export default class Chat extends View {
     const machineSig=JSON.stringify(Object.entries(shared("spaces-chat")?.machines??{}).map(([id,m])=>[id,m.name]));
     return [this.addr,this.path,this.kind,this.role,this.feature,this.pickKey()??this.areaKey(),
       this.width,this.column(),zoomOf(),this.findQuery(),tasks.links,tasks.workers,this.reach,
-      this.historyRevision??0,this.firstTask,this.taskRef,this.machine,this.remoteTaskError??false,this.t?.template,this.t?.cwd,this.t?.foreground?.cwd,
+      this.historyRevision??0,this.firstTask,this.taskRef,this.machine,this.remoteTaskError??false,this.historical,this.t?.template,this.t?.cwd,this.t?.foreground?.cwd,
       this.t?.labels?.["herdr.task"],this.t?.labels?.["herdr.role"],this.t?.labels?.["herdr.space"],this.t?.labels?.["herdr.coordinator.space"],
       screenSig,machineSig,this.asks,
       JSON.stringify((this.wasks??[]).map(a=>[a.id,a.terminal,a.ref,a.secret?.kept,a.requestHash,a.approval,
@@ -6261,7 +6280,7 @@ export default class Chat extends View {
     if (this.thread && this.ended) return div().flex_none().w_full().max_w(this.column() + 28).mx_auto().px(14).pt(8)
       .child(h_flex().w_full().h(36).px(12).gap(8).items_center().rounded(10).border_1().border_color(t.border)
         .text_size(12.5).text_color(t.dim).child(div().size(6).flex_none().rounded(3).bg(t.dim)).child(div().flex_1().child(WORDS.ended))
-        .when(Boolean(this.taskKey), (el) => el.child(this.button("chat-resume", this.resuming ? WORDS.resuming : "Resume",null, "primary", t, (cx) => this.resumeTask(cx)))));
+        .when(Boolean(this.taskKey && !this.taskActionsAmbiguous()), (el) => el.child(this.button("chat-resume", this.resuming ? WORDS.resuming : "Resume",null, "primary", t, (cx) => this.resumeTask(cx)))));
     // An open card, or the agent's own dialog in its terminal, doesn't lock the box: words
     // written there answer it ("Reply instead…").
     const ready = this.phase === "ready" || this.phase === "fresh";
@@ -6660,8 +6679,8 @@ export default class Chat extends View {
     // A thread whose worker ended before its conversation was read: the same quiet words.
     if (this.phase === "ended" && this.companion) return root.child(this.notice(t, WORDS.agentEnded, null, [
       this.button("chat-close-view", "Close view", null, "secondary", t, () => this.closeSelf())]));
-    if (this.phase === "ended" && this.thread) return root.child(this.notice(t, WORDS.taskEnded, null, [
-      ...(this.taskKey ? [this.button("chat-resume", this.resuming ? WORDS.resuming : "Resume",null, "primary", t, (cx) => this.resumeTask(cx))] : []),
+    if (this.phase === "ended" && this.thread) return root.child(this.notice(t, WORDS.taskEnded, "No saved conversation is available.", [
+      ...(this.taskKey && !this.taskActionsAmbiguous() ? [this.button("chat-resume", this.resuming ? WORDS.resuming : "Resume",null, "primary", t, (cx) => this.resumeTask(cx))] : []),
       this.button("chat-close", this.inner ? "Back to tasks" : "Close", null, "secondary", t, () => this.closeSelf())]));
     if (this.phase === "ended" && !this.swapping && this.endedAssistant) return root.child(this.notice(t, WORDS.assistantEnded, WORDS.assistantEndedBody, [
       this.button("chat-restart-assistant", this.restarting ? WORDS.restarting : "Restart Assistant", null, "primary", t, (cx) => this.restartAssistant(cx)),
@@ -6681,7 +6700,7 @@ export default class Chat extends View {
     if (this.phase === "none") return root.child(this.notice(t, WORDS.notFound, WORDS.notFoundBody, [open]));
     if (this.phase === "history-unavailable") return root.child(this.notice(t, "Retained conversation unavailable",
       "Codex’s saved history segments could not be verified. Open Terminal to see the conversation from Codex itself.", [open]));
-    if ((this.phase === "finding" && !starting) || this.phase === "ended") return root.child(this.notice(t, this.swapping ? WORDS.restarting : WORDS.opening, null));
+    if ((this.phase === "finding" && !starting) || this.phase === "ended") return root.child(this.notice(t, this.swapping ? WORDS.restarting : this.thread && this.chatRead?.error ? "Recorded conversation unavailable" : WORDS.opening, null));
 
     this.syncPaneZoom();
     this.sizeBox();
@@ -6689,7 +6708,7 @@ export default class Chat extends View {
     this.wasks = this.workerAsks(cx);
     // Secrets asked for: this agent's, and its workers' (shown with their asks); another machine's
     // agents using one are answered from here (secrets.js serveRemote()).
-    this.sasks = this.addr ? this.secretCards.items(this.addr) : [];
+    this.sasks = this.addr && !this.historical ? this.secretCards.items(this.addr) : [];
     this.secretCards.prepare([...this.sasks, ...this.wasks.filter((a) => a.secret).map((a) => a.secret)], cx);
     secrets.serveRemote(terminals());
     if (this.focusSecret) {
@@ -6702,7 +6721,7 @@ export default class Chat extends View {
     }
     const prepared=this.prepareHistory(t,cx);
     if(!prepared)return root.when(this.finding,el=>el.child(this.findBar(t,[])))
-      .child(this.notice(t, WORDS.opening, this.error??null)).child(this.composer(t,st));
+      .child(this.notice(t, this.thread && this.preparationError ? "Could not prepare the conversation" : WORDS.opening, this.error??null)).child(this.composer(t,st));
     const {rows,keys,sizes,index:rowIndex}=prepared;
     const paintedPermissions = new Map([["authority",this.decisionRevision]]);
     const event=fn=>this.historyEvent(prepared,fn);

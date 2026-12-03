@@ -322,16 +322,33 @@ export function newsWords(e, x) {
 // New events carry the canonical folder; synthesized events always carry it.
 export const newsTaskKey = (ref, folder) => folder ? JSON.stringify([ref, folder]) : ref;
 function* newsTaskIndexPlan(tasks) {
-  const byKey = new Map(), byRef = new Map();
+  const byKey = new Map(), byRef = new Map(), byFolderRef = new Map();
+  const exactOf = task => task?.slug ? `${task.slug}#${task.id}` : task?.key;
+  const qualified = (base, task) => exactOf(task) ? JSON.stringify([base, exactOf(task)]) : null;
   for (const [ref, task] of tasks) {
     yield;
-    const key = newsTaskKey(task.ref ?? ref, task.folder);
-    byKey.set(key, task);
-    const visible = task.ref ?? ref;
+    const visible = task.ref ?? ref, base = newsTaskKey(visible, task.folder);
+    let key = base;
+    if (byFolderRef.has(base)) {
+      // Older log notices carry a folder/ref, not a slug. Once ambiguous,
+      // retire that join and synthesize only exact, separate task rows.
+      const previous = byKey.get(base);
+      if (previous) {
+        byKey.delete(base);
+        const priorKey = qualified(base, previous);
+        if (priorKey) byKey.set(priorKey, previous);
+      }
+      key = qualified(base, task);
+      byFolderRef.set(base, null);
+    } else byFolderRef.set(base, base);
+    if (key !== null) byKey.set(key, task);
     if (byRef.has(visible)) byRef.set(visible, null);
     else byRef.set(visible, key);
   }
-  return { byKey, byRef, keyOf: e => e.folder ? newsTaskKey(e.ref, e.folder) : byRef.get(e.ref) ?? null };
+  return { byKey, byRef, keyOf: e => {
+    const base = newsTaskKey(e.ref, e.folder);
+    return e.folder ? (byFolderRef.has(base) ? byFolderRef.get(base) : base) : byRef.get(e.ref) ?? null;
+  } };
 }
 export function newsTaskIndex(tasks) {
   const plan = newsTaskIndexPlan(tasks);
@@ -379,7 +396,7 @@ export function newsTimeline(items, tasks, options) {
   return all.map((e) => {
     const x = byKey.get(e.taskKey);
     return { ...e, ...newsWords(e, x), task: x ?? null, live: last.get(e.taskKey) === e && (e.event === "needs-you" || e.event === "failed") && x?.status === "needs",
-      accept: lastReady.get(e.taskKey) === e && x?.status === "ready" };
+      accept: lastReady.get(e.taskKey) === e && x?.status === "ready" && !x.folderCollision };
   });
 }
 

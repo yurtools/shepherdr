@@ -24,7 +24,9 @@ async function readList(machine, slug) {
     : await readTextFile(`${dirs().tasks}/${slug}.json`);
   let list;
   try { list = JSON.parse(text || 'null'); } catch { throw new Error("The task list could not be read."); }
-  if (!isTaskList(list)) throw new Error('The task list is unavailable.');
+  if (!isTaskList(list) || list.slug != null && list.slug !== slug ||
+      new Set(list.tasks.map(t => t?.id)).size !== list.tasks.length)
+    throw new Error('The task list is unavailable or its identity is invalid.');
   return { ...list, slug };
 }
 
@@ -48,7 +50,7 @@ export async function resolveTaskView(want) {
   const [slug, id] = String(label ?? '').split('#');
   const explicit = want.key ?? null;
   const machine = explicit ? explicit.machine ?? null : want.machine !== undefined ? want.machine ?? null : addressMachine(want.terminal);
-  let list, task;
+  let list, task, folderCollision = want.folderCollision === true;
   const refMatches = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
   if (explicit?.slug || (!want.folder && slug && id)) {
     const k = explicit?.slug ? explicit : { slug, id: Number(id) };
@@ -64,7 +66,9 @@ export async function resolveTaskView(want) {
       if (!root) throw new Error('The requested folder could not be resolved on that machine.');
       folder = root + folder.slice(1);
     }
-    const matches = taskLists(r.stdout).flatMap(l => l.folder === folder ? l.tasks.filter(t => refMatches(refOf(l, t), want.task)).map(t => [l, t]) : []);
+    const lists = taskLists(r.stdout).filter(l => l.folder === folder);
+    folderCollision = lists.length > 1;
+    const matches = lists.flatMap(l => l.tasks.filter(t => refMatches(refOf(l, t), want.task)).map(t => [l, t]));
     if (matches.length === 1) [list, task] = matches[0];
   }
   if (!task || (want.task && !refMatches(want.task, refOf(list, task)) && want.task !== String(task.id))) throw new Error('The exact task was not found. Open it from its task list.');
@@ -101,6 +105,7 @@ export async function resolveTaskView(want) {
   const saved = selected ? [...(task.agents ?? [])].reverse().find(a => qualifyAddress(machine, a.address) === selected.address) : last;
   return { terminal: selected?.address ?? qualifyAddress(machine, last?.address) ?? null,
     task: refOf(list, task), title: task.title, key, space: space.id, feature: task.feature ?? null, featureOwner: task.featureOwner ?? null,
+    folderCollision,
     historical, log: saved?.log ? { path: saved.log, kind: saved.agent ?? null } : null,
     session: saved?.session ?? null,
     note: selected || historical ? null : want.note ?? (task.started ? 'No saved conversation is available.' : "This task hasn't started.") };

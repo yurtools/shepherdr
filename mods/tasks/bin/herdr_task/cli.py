@@ -196,7 +196,7 @@ def main():
             if argv[2:3] in (["reboot-inventory"], ["reboot-admission"], ["reboot-control"], ["reboot-ui-state"]):
                 raise Fail("Reboot inventory uses the installed owner helper through the existing link, not --on.")
             if any(a.split("=",1)[0] in ("--feature-owner","--task-key") for a in argv[2:]):
-                raise Fail("Run scoped Feature commands on the verified owner’s installed helper, without --on.")
+                raise Fail("Run scoped task commands on the verified owner’s installed helper, without --on.")
             return remote(argv[1], argv[2:])
         except Fail as e:
             if "--json" in argv:
@@ -572,8 +572,6 @@ def main():
         p.print_help()
         return 1
     try:
-        if getattr(args,"task_key",None) and not getattr(args,"feature_owner",None):
-            raise Fail("A scoped task key requires its exact Feature owner.")
         expected = getattr(args,"admission_epoch",None)
         if expected is not None or getattr(args,"admission_owner",None) is not None:
             if getattr(args,"admission_protocol",None) != 1:

@@ -32,7 +32,7 @@ import { taskDot, ownProgress } from "./dot.js";
 import { taskMenu } from "./core/menus.js";
 import { machinesInOrder, machineOrderOf, chatPane } from "./core/spaces.js";
 // The rules for a task's status, order and words: shared with the web app (core/tasks.js).
-import { RANK, STATUS, RANK_OF, ORDER, GROUP_BY, groupBy, groupNow, machineOf, machineName, refOf, taskKey, autoPrefix, place,
+import { RANK, STATUS, RANK_OF, ORDER, GROUP_BY, groupBy, groupNow, machineOf, machineName, refOf, taskKey, exactTaskKey, taskPinKey, autoPrefix, place,
   queueReason, reportOf as report, secondLine, leftOf, order, matches, day, ago, capital, short, autoWhere, fromLine, inSpace, holdingItems, usageOf, usageLabel } from "./core/tasks.js";
 import { loadFilters, saveFilters, normalizeFilters, toggleFilter, filterLabel, filterChoices, splitFilterChoices } from "./core/task-filters.js";
 import { RefreshLane } from "./core/pane-refresh.js";
@@ -421,7 +421,19 @@ export default class Tasks extends View {
     const visibleLists = this.lists.filter(l => !l.machine || registered.has(l.machine));
     let placed = visibleLists.flatMap((l) => l.tasks.map((task) => this.place(l, task)));
     // Each task's status as its list says it now, archived ones too: a Needs-you item the list has moved past is stale.
-    const truth = new Map(placed.filter(p => this.authority(p.list)).map((p) => [`${p.list.machine ?? ""}:${p.list.folder}:${refOf(p.list, p.task)}`, p]));
+    const refKey = p => `${p.list.machine ?? ""}:${p.list.folder}:${refOf(p.list, p.task)}`;
+    const exactRefKey = p => `${refKey(p)}|${p.list.slug}#${p.task.id}`;
+    const itemKey = x => `${x.machine ?? ""}:${x.folder}:${x.ref}${x.taskKey ? "|" + x.taskKey : ""}`;
+    const truth = new Map(), routes = new Map();
+    for (const p of placed) {
+      const key = refKey(p);
+      routes.set(key, (routes.get(key) ?? 0) + 1);
+      if (this.authority(p.list)) { truth.set(key, p); truth.set(exactRefKey(p), p); }
+    }
+    // A legacy inbox reference does not contain a list slug. It cannot
+    // hide a different list's row or choose one of two matching records.
+    for (const [key, count] of routes) if (count > 1) truth.delete(key);
+    const uniqueRef = key => routes.get(key) === 1;
     // Archived tasks (herdr-task: Done ones archive themselves after a while) leave every list and
     // count: only the Archived view and a search show them, the latest archived first.
     let archived = placed.filter((p) => this.shelved(p)).sort((a, b) => (b.task.archived ?? 0) - (a.task.archived ?? 0));
@@ -448,11 +460,11 @@ export default class Tasks extends View {
     // Pinned (the person's pins, shared "tasks.pinned"): at the top of the grouped list, and in no
     // other group there, Needs you included (its item for a pinned task shows as that task's row).
     const pinSet = this.pins();
-    const isPin = (p) => pinSet.has(taskKey(p.list, p.task));
+    const isPin = (p) => pinSet.has(taskPinKey(p.list, p.task, pinSet));
     const pinned = placed.filter(isPin);
-    const pinNamed = new Set(pinned.map((p) => `${p.list.machine ?? ""}:${p.list.folder}:${refOf(p.list, p.task)}`));
+    const pinNamed = new Set(pinned.flatMap(p => [exactRefKey(p), ...(uniqueRef(refKey(p)) ? [refKey(p)] : [])]));
     const pinLive = new Set(pinned.flatMap((p) => p.live.map((a) => a.address)));
-    const pinNeed = (x) => pinNamed.has(`${x.machine ?? ""}:${x.folder}:${x.ref}`) || Boolean(x.terminal && pinLive.has(x.terminal));
+    const pinNeed = (x) => pinNamed.has(itemKey(x)) || Boolean(x.terminal && pinLive.has(x.terminal));
     // In the sidebar's order: each list as its space, a list no space works in after its machine's
     // spaces, by name.
     const lists = [...visibleLists].sort((a, b) => spaceOf(a).at - spaceOf(b).at || this.lists.indexOf(a) - this.lists.indexOf(b));
@@ -465,9 +477,9 @@ export default class Tasks extends View {
 
     // Needs you: everything that needs the person (inbox.js), from every space and machine. A task
     // in it isn't shown again further down.
-    const named = new Set(inbox.filter((x) => x.ref && x.folder).map((x) => `${x.machine ?? ""}:${x.folder}:${x.ref}`));
+    const named = new Set(inbox.filter((x) => x.ref && x.folder).map(itemKey));
     const asking = new Set(inbox.filter((x) => x.terminal).map((x) => x.terminal));
-    const inNeeds = (p) => named.has(`${p.list.machine ?? ""}:${p.list.folder}:${refOf(p.list, p.task)}`) || p.live.some((a) => asking.has(a.address));
+    const inNeeds = (p) => named.has(exactRefKey(p)) || uniqueRef(refKey(p)) && named.has(refKey(p)) || p.live.some((a) => asking.has(a.address));
     // A task Herdr saw go wrong that the list hasn't caught up with yet shows as itself.
     const extra = placed.filter((p) => p.section === "needs" && !inNeeds(p)).sort(order("needs"));
     placed = placed.filter((p) => p.section !== "needs" && !inNeeds(p));
@@ -869,7 +881,7 @@ export default class Tasks extends View {
     // Where it is: its machine (with more than one) and space whatever the grouping, as the Automations group sits
     // under no machine or space heading; none with "Where on task rows" off.
     const where = bare || shared("tasks.place") === false ? null : autoWhere(machineName(list.machine), placeName(list), this.multi);
-    return this.line(`auto-${list.machine ?? ""}:${list.folder}#${a.id}`, {
+    return this.line(`auto-${list.machine ?? ""}:${list.folder}#${a.id}${list.folderCollision ? "@" + encodeURIComponent(list.slug) : ""}`, {
       go, glyph: svg("mods/tasks/repeat.svg").size(14).flex_none().text_color(err ? red() : t.dim),
       ref: null, title: a.title, dim: a.paused, sub, meta: when, where,
     }, t);
@@ -907,9 +919,10 @@ export default class Tasks extends View {
   // A task's Needs-you item (check, waiting, stopped): the task itself opens, as its row in any
   // group would; its list not read yet, its live agent's chat.
   openNeed(x) {
-    const list = this.lists.find((l) => (l.machine ?? null) === (x.machine ?? null) && l.folder === x.folder);
-    const task = list?.tasks.find((y) => refOf(list, y) === x.ref);
-    const go = task ? this.guardedTarget(this.place(list, task)) : null;
+    const matches = this.lists.filter(l => (l.machine ?? null) === (x.machine ?? null) && l.folder === x.folder)
+      .flatMap(list => list.tasks.filter(task => refOf(list, task) === x.ref && (!x.taskKey || x.taskKey === `${list.slug}#${task.id}`)).map(task => ({list, task})));
+    const exact = matches.length === 1 ? matches[0] : null;
+    const go = exact ? this.guardedTarget(this.place(exact.list, exact.task)) : null;
     if (go) go();
     else if (x.live?.[0]) this.toWorker(x.live[0], x);
   }
@@ -919,12 +932,13 @@ export default class Tasks extends View {
   toWorker(address, x = null) {
     const k = terminals().find((y) => y.address === address);
     const m = machineOf(address);
+    if (x?.taskKey && k?.labels?.["herdr.task"] !== x.taskKey) return;
     if (threads() && k?.labels?.["herdr.task"]) {
       const [slug, id] = k.labels["herdr.task"].split("#");
       const list = this.listOf(slug, m);
       const task = list?.tasks.find((y) => String(y.id) === id);
       return openThread({ terminal: address, task: x?.ref ?? this.taskRef(address), title: x?.title ?? task?.title ?? "",
-        key: list ? { machine: m, folder: list.folder, slug, id: Number(id) } : null, space: task?.space, feature: task?.feature, featureOwner:task?.featureOwner });
+        key: list ? { machine: m, folder: list.folder, slug, id: Number(id) } : null, space: task?.space, feature: task?.feature, featureOwner:task?.featureOwner, folderCollision: !!list?.folderCollision });
     }
     toAgent(address);
   }
@@ -1005,7 +1019,7 @@ export default class Tasks extends View {
     const { list, task } = p;
     const m = list.machine ?? null;
     const key = { machine: m, folder: list.folder, slug: list.slug, id: task.id };
-    const open = (terminal, more = {}) => () => openThread({ terminal, task: refOf(list, task), title: task.title, key, space: task.space, feature: task.feature, featureOwner:task.featureOwner, ...more });
+    const open = (terminal, more = {}) => () => openThread({ terminal, task: refOf(list, task), title: task.title, key, space: task.space, feature: task.feature, featureOwner:task.featureOwner, folderCollision: !!list.folderCollision, ...more });
     const worker = p.live.find((x) => x.role !== "reviewer" && x.status === "blocked") ?? p.live.find((x) => x.role !== "reviewer") ?? p.live[0];
     if (worker) return open(worker.address);
     const last = task.agents?.[task.agents.length - 1];
@@ -1027,14 +1041,14 @@ export default class Tasks extends View {
     const left = leftOf(p, w);
     const usage = usageLabel(usageOf(list.usage?.[`${list.slug}#${task.id}`], section, live));
     // Pin / Unpin in its right-click menu (not an archived task's: archived ones drop out of Pinned).
-    const key = taskKey(list, task);
+    const key = taskKey(list, task), pins = this.pins(), pinKey = taskPinKey(list, task, pins);
     const token = this.authority(list);
     return this.line(`task-${key}`, {
       go: this.guardedTarget(p, token), glyph: this.glyph(p, w), ref: refOf(list, task), title: task.title,
-      sub: token ? sub : "Last verified" + (sub ? ` · ${sub}` : ""), usage, left, leftColor: section === "scheduled" ? t.dim : null,
+      sub: list.folderCollision ? ["Multiple lists for this folder", token ? sub : "Last verified"].filter(Boolean).join(" · ") : token ? sub : "Last verified" + (sub ? ` · ${sub}` : ""), usage, left, leftColor: section === "scheduled" ? t.dim : null,
       dim: section === "done", selected: focused, where: bare ? null : this.whereOf(list.machine, placeName(list, task)),
       action: ["ready", "deferred"].includes(section) ? this.acceptButton(p, t, token) : null,
-      pin: this.shelved(p) ? null : { key, on: this.pins().has(key), status: section, token, p, machine: list.machine ?? null, folder: list.folder,
+      pin: this.shelved(p) ? null : { key: pinKey, on: pins.has(pinKey), status: section, token, p, machine: list.machine ?? null, folder: list.folder,
         ref: refOf(list, task), featureOwner:task.featureOwner, taskKey:`${list.slug}#${task.id}`, sub: section === "scheduled" ? sub : null },
     }, t);
   }
@@ -1050,18 +1064,31 @@ export default class Tasks extends View {
   prunePins(placed, cx) {
     const pins = pinnedKeys();
     if (!pins.length) return;
-    const have = new Set(placed.map((p) => taskKey(p.list, p.task)));
-    const read = new Map(this.lists.map(l => [`${l.machine ?? ""}:${l.folder}`, { list: l, token: this.authority(l) }]));
-    const gone = pins.filter(k => !have.has(k) && read.get(k.slice(0, k.lastIndexOf("#")))?.token);
+    const have = new Set(placed.flatMap(p => [taskKey(p.list, p.task), exactTaskKey(p.list, p.task)]));
+    const read = new Map();
+    for (const list of this.lists) {
+      const folder = `${list.machine ?? ""}:${list.folder}`;
+      const rows = read.get(folder) ?? [];
+      rows.push({ list, token: this.authority(list) }); read.set(folder, rows);
+    }
+    const gone = [];
+    for (const key of pins) {
+      if (have.has(key)) continue;
+      const cut = key.lastIndexOf("#"), suffix = /^(\d+)(?:@(.*))?$/.exec(key.slice(cut + 1));
+      if (!suffix || cut < 0) continue;
+      const candidates = read.get(key.slice(0, cut)) ?? [];
+      const matches = suffix[2] == null ? candidates : candidates.filter(x => encodeURIComponent(x.list.slug) === suffix[2]);
+      // Do not prune an unqualified pin against an arbitrary alias.
+      if (matches.length === 1 && matches[0].token) gone.push({ key, id: Number(suffix[1]), ...matches[0] });
+    }
     if (gone.length) cx.timer.after(0, () => {
       // A newer snapshot (including equal recovery) can invalidate this
       // deferred UI-state write. Never prune using unverified rows.
-      const prune = new Set(gone.filter(k => {
-        const { list, token } = read.get(k.slice(0, k.lastIndexOf("#")));
+      const prune = new Set(gone.filter(({ list, token, id }) => {
         if (!this.permits(token)) return false;
-        const task = list.tasks.find(t => taskKey(list, t) === k);
+        const task = list.tasks.find(t => t.id === id);
         return !task || this.withCurrentFrame(() => this.shelved(this.place(list, task)));
-      }));
+      }).map(x => x.key));
       if (prune.size) setShared(PINS, pinnedKeys().filter(k => !prune.has(k)));
     });
   }
@@ -1103,14 +1130,14 @@ export default class Tasks extends View {
   // "tasks.accepting", accepting()).
   acceptButton(p, t, token) {
     const key = `${p.list.machine ?? ""}:${p.list.folder}:${refOf(p.list, p.task)}`;
-    const busy = accepting(key), verified = !!token && taskActionEligible(p.task), enabled = verified && !busy;
+    const busy = accepting(key), verified = !!token && taskActionEligible(p.task, p.list), enabled = verified && !busy;
     // Soft, as the chat header's Review: there is one per Ready row, so never the solid look.
-    return h_flex().id(`accept-${key}`).h(24).px(10).flex_none().items_center().rounded(12).whitespace_nowrap()
+    return h_flex().id(`accept-${key}${p.list.folderCollision ? "@" + encodeURIComponent(p.list.slug) : ""}`).h(24).px(10).flex_none().items_center().rounded(12).whitespace_nowrap()
       .text_size(TEXT.label).font_medium().text_color(t.foreground).bg(t.hover)
       .when(!enabled, (el) => el.opacity(0.6))
       .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.selected))
         .on_click((_e, cx) => { cx.stop_propagation(); void this.accept(p, token, this.rowGuard(p, token)); }))
-      .child(busy ? "Accepting…" : verified ? "Review" : "Last verified");
+      .child(busy ? "Accepting…" : verified ? "Review" : p.list.folderCollision ? "List ambiguous" : "Last verified");
   }
 
   // Accept shows what you approve first: the Accept card (mods/accept-card) runs herdr-task

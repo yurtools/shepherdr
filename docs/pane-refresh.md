@@ -781,3 +781,66 @@ actual interruptions, production native frame latency, per-copy mounted API
 coverage, or resolution of the original reported banner. No runtime build,
 install, second live window, real decision, live stress, approval or commit
 operation is part of this verification.
+
+## Same-folder task lists and recorded worker Chat (SHEP-118)
+
+A task list is identified by the machine/store and its filename slug. The
+numeric task ID is unique **within that list**. Moving a repository keeps its
+old slug (`store.py`'s `moved_list`); a second legitimate list may name the
+same current folder. SHEP-108's folder uniqueness assertion rejected the
+whole machine's otherwise complete snapshot in that case. It now accepts
+the distinct list files, including overlapping numeric IDs, and derives a
+folder-collision marker. Duplicate filenames, mismatched stored slugs,
+duplicate IDs within a list, malformed records and incomplete/nonzero
+envelopes still fail the same validation.
+
+Both native and web lists retain their individual rows, counts, prefixes,
+exact keys and transcript routes. In a colliding folder the row/pin keys
+and web task routes are slug-qualified; a legacy ambiguous folder-only pin
+is not assigned to either list or pruned during the collision. A visible
+ref/folder alone cannot select between identical refs, including a legacy
+task-news notice. Exact artifact keys and logged publication evidence
+remain usable. The read-only all-list helper also reads the actual alias
+files, instead of resolving the current folder twice; its ordinary
+all-list read never writes through a colliding folder.
+
+Folder-routed task actions in that folder are deliberately unavailable,
+not stale reads. Unrelated folders continue normally. Review, schedule,
+Later and the task's Resume/Switch (including the web equivalents) use the
+selected slug/ID; the owner helper checks the exact existing folder route,
+task key and ref under its existing lock and refuses multiple matching
+lists before any mutation. Feature owner checks and admission checks
+remain in force. This is a refusal fence, not a new way to merge, move or
+edit task lists; old helpers that cannot verify the ordinary exact-key
+flag refuse instead of receiving a folder-only retry. No automated
+repair, rename, rewrite or merge of stored lists is performed. The
+scheduler's existing folder-based operation is not changed by this fix.
+
+The native task header's detail collector reads **only** the requested
+slug and optional usage record, not the whole machine snapshot. Therefore
+the same-folder rejection does not by itself explain a nested Chat that
+has already opened. A separate SHEP-111 regression was reproduced:
+a failed live session lookup left `logUnverified` set after a worker
+ended. The selected task had an exact saved log, but the strict reader
+refused it *before reading any bytes*, and the historical follower
+correctly stopped after its one attempt. The recorded-path transition now
+settles live discovery independently of the strict log read, retains only
+the same selected conversation, retires live request authority and clears
+the loading notice on actual read or preparation failure. Missing
+recorded data, verified empty data and an inaccessible log remain distinct.
+Refresh uses that same recorded path without following a reused terminal.
+
+Reproduce with `bun test core/task-snapshot.test.ts`,
+`bun test test/native/tasks-refresh.test.ts`,
+`bun test test/native/task-chat-loading.test.ts` (separate process for
+native mocks), and `bun test service/chat-refresh.test.ts service/model-refresh.test.ts`.
+The same synthetic selected-detail and nested-worker tests on a clean
+`dd0b6d76` archive show the whole-store rejection and the failed
+historical transition. The selected detail-only read succeeds before
+and after. The nested transition first fails at `a81772e6` (SHEP-111);
+the immediately preceding stage reads the saved page successfully.
+These are controller, shell collector and synthetic description checks,
+not actual native pixels, a production stall duration or proof that the
+original observed single loading frame followed that exact transition.
+No new poll clock, timeout, retry loop, log-sharing mechanism, live
+window action or render budget change is introduced.

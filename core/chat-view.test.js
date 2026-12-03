@@ -315,3 +315,14 @@ test("task child rows distinguish retained shells and unavailable status without
   expect(subagentsOf([parent, { ...child, labels: { ...child.labels, "herdr.task": "x#2" } }], "t1")).toEqual([]);
   expect(subagentsOf([{ ...parent, labels: {} }, { ...child, labels: { "herdr.role": "helper" } }], "t1")[0].status).toBe("needs");
 });
+
+test("same-folder identical refs synthesize separate exact task news; a legacy notice cannot select either", () => {
+  const tasks = ["first", "second"].map((slug, i) => ["FIX-1", { ref:"FIX-1", folder:"/fixture", key:slug+"#1", id:1,
+    title:slug, started:100, ready_at:200+i, status:"ready", folderCollision:true }]);
+  const events = newsTimeline([{kind:"news",id:"legacy",event:"ready",ref:"FIX-1",folder:"/fixture",at:200,text:"Ready"}], tasks, {start:0});
+  expect(events.find(e=>e.id==="legacy").task).toBeNull();
+  const ready=events.filter(e=>e.made&&e.event==="ready");
+  expect(ready.map(e=>e.task.key)).toEqual(["first#1","second#1"]);
+  expect(new Set(ready.map(e=>e.id)).size).toBe(2);
+  expect(ready.every(e=>!e.accept)).toBe(true);
+});

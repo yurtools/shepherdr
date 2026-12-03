@@ -37,8 +37,11 @@ export function taskArtifacts(arts, task, logIds = []) {
     if (a.id === proof) return true;
     // kept for another folder: another list's task of the same number
     if (task?.folder && a.folder && a.folder !== task.folder) return false;
-    // it names its task: that one only
-    if (a.task) return String(a.task).toUpperCase() === ref;
+    // The artifact registry's exact slug key wins over its display ref.
+    if (a.taskKey && task?.key) return a.taskKey === task.key;
+    // In a shared folder a legacy ref alone cannot prove which list.
+    if (a.task && !task?.folderCollision) return String(a.task).toUpperCase() === ref;
+    if (a.task && String(a.task).toUpperCase() !== ref) return false;
     return (a.versions ?? []).some((v) => byAgent(agents, v)) || said.has(a.id);
   });
   return mine.sort((x, y) => Number(y.id === proof) - Number(x.id === proof) || (y.at ?? 0) - (x.at ?? 0)).map((a) => a.id);

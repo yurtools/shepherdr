@@ -14,12 +14,11 @@
 
 import { View, div } from "gpui-kit";
 import { v_flex } from "gpui-base";
-import { props, closeOverlay, theme, shared, setShared, exec, appHome, spaces } from "herdr";
+import { props, closeOverlay, theme, shared, setShared, spaces } from "herdr";
 import { menuRow, heading, toast, TEXT } from "./ui.js";
 import { taskMenu } from "./core/menus.js";
 import { normalizeFilters, toggleFilter } from "./core/task-filters.js";
 import { scopedTaskCommand } from "./task-command.js";
-import { settle } from "./core/pending.js";
 import { verifyTaskAction, machineAvailable, ROW_LEASE } from "./task-snapshot.js";
 import { taskOwner } from "./core/task-owner.js";
 
@@ -85,10 +84,7 @@ async function rowPick(p, key, open, dispatch) {
     dispatch();
     const args = it.id === "start-now" ? ["start", p.ref, "--now"] : it.id === "unschedule" ? ["edit", p.ref, "--at", ""]
       : ["edit", p.ref, ...(it.in ? ["--in", it.in] : ["--at", it.at])];
-    const cli = a => exec(`${appHome()}/mods/tasks/bin/herdr-task`, a);
-    const r = task.featureOwner
-      ? await scopedTaskCommand({ machine: list.machine, folder: list.folder, key: p.taskKey, featureOwner: task.featureOwner }, args)
-      : await settle(cli, await cli([...(list.machine ? ["--on", list.machine] : []), ...args, "--json", "--folder", list.folder]));
+    const r = await scopedTaskCommand({ machine: list.machine, folder: list.folder, key: p.taskKey, featureOwner: task.featureOwner }, args);
     let out = null;
     try { out = JSON.parse(r.stdout || "null"); } catch {}
     if (r.code !== 0 || !out || out.error) throw new Error(out?.error || r.stderr?.trim() || "herdr-task refused it.");

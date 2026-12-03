@@ -943,7 +943,11 @@ and lineage cuts, sampled size, and SHA-256 hashes of contiguous complete-record
 chunks, including bytes omitted from display (such as tool results and
 bookkeeping). The healthy automatic tail verifies its last consumed chunk and
 the complete added records; a same-size file change or failed boundary triggers
-bounded reconciliation. That tail check alone does **not** prove arbitrary
+bounded reconciliation. On Linux, an exact unchanged observation uses a
+boundary-hash-only equal shortcut. A machine with an already installed Bun can
+validate small plain appended records without Python startup; any unsupported
+event/host goes through the same bounded Python receipt reader with the
+established projection filter. Bun is not a new requirement. That tail check alone does **not** prove arbitrary
 earlier bytes still match.
 
 Manual Refresh verifies all retained chunks, even if size and inode are

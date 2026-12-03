@@ -619,7 +619,7 @@ trace = None
 try:
     options = json.loads(sys.argv[3])
     if options.get("trace") is True:
-        trace = {"rawRangeBytes":0,"hashedRecords":0,"parsedRecords":0}
+        trace = {"producer":"python","rawRangeBytes":0,"hashedRecords":0,"parsedRecords":0}
     read_sample(sys.argv[2], options)
 except Exception:
     print("partial reconcile" if reconciling else "partial")
@@ -627,6 +627,97 @@ except Exception:
 finally:
     if trace is not None:
         print(json.dumps(trace,separators=(",",":")),file=sys.stderr)
+`;
+
+// Optional stdlib fast path on a machine already running Bun. Only simple,
+// complete small appended records in a single physical file qualify. The
+// exact same receipt schema/boundary and observation fences apply. Any
+// unsupported event or changed identity falls through to the general reader.
+const FAST_APPEND = String.raw`
+import {openSync,closeSync,readSync,writeSync,fstatSync,statSync,realpathSync,readFileSync} from "node:fs";
+import {createHash} from "node:crypto";
+const LIMIT=16*1024*1024, CHUNK=256*1024;
+const hash=raw=>createHash("sha256").update(raw).digest("hex");
+const [file,request]=process.argv.slice(-2);
+let fd;
+function require(ok){if(!ok)throw Error("not a healthy small append");}
+function observe(path,stat){
+    require(typeof stat.mtimeNs==="bigint"&&typeof stat.ctimeNs==="bigint");
+    const size=Number(stat.size);
+    require(Number.isSafeInteger(size));
+    return [path,String(stat.dev)+":"+String(stat.ino),size,String(stat.mtimeNs),String(stat.ctimeNs)];
+}
+function generation(pid){
+    return readFileSync("/proc/"+pid+"/stat","utf8").split(")").at(-1).trim().split(/\s+/)[19];
+}
+function current(source){
+    if(!source)return true;
+    return source[5]===file&&generation(source[0])===source[1]&&
+      (source[0]===source[7]&&source[1]===source[8]||generation(source[7])===source[8]);
+}
+function raw(lo,hi){
+    require(0<=lo&&lo<=hi&&hi-lo<=LIMIT);
+    const bytes=Buffer.alloc(hi-lo);
+    require(readSync(fd,bytes,0,bytes.length,lo)===bytes.length);
+    return bytes;
+}
+function plain(line,source){
+    const record=JSON.parse(line);
+    require(record&&typeof record==="object"&&typeof record.type==="string"&&!Array.isArray(record));
+    const head=Buffer.from(line).subarray(0,400).toString();
+    const has=(s,b)=>s.includes(b);
+    const codex=!has(head,'"isSidechain":false')&&has(head,'"type":"response_item"')&&has(head,'"type":"message"')&&record.type==="response_item"&&record.payload?.type==="message";
+    const claude=has(head,'"isSidechain":false')&&["assistant","user"].includes(record.type)&&(has(line,'"type":"assistant","uuid"')||has(line,'"type":"user","message"'));
+    require((codex||claude)&&!has(head,'"type":"queue-operation"')&&!has(line,'"tool_result"')&&!has(line,'"tool_use"')&&!has(head,'_call"')&&!has(head,'"function_call_output"')&&!has(head,'"custom_tool_call_output"')&&!has(line,'"data":')&&!has(line,'"image_url":')&&Buffer.byteLength(line)<=262144);
+    if(source?.[2]==="claude")require(("sessionId" in record?record.sessionId:source[4])===source[4]);
+    return Number(has(line,'"type":"text"')||has(line,'"role":"user","content":"')||has(head,'"type":"message"'));
+}
+try{
+    const options=JSON.parse(request),old=options.old,source=options.source;
+    require(options.op==="tail"&&old&&old.path===file&&old.identity.length===1&&old.identity[0][0]===file&&old.size===old.end&&realpathSync(file)===file&&current(source));
+    fd=openSync(file,"r");
+    const observed=observe(file,fstatSync(fd,{bigint:true})),id=observed[1],size=observed[2];
+    require(id===old.identity[0][1]&&(!source||source[6]===id)&&size>old.end&&size-old.end<=65536&&size-old.start<=LIMIT);
+    const metadata=old.identity[0][3];
+    if(metadata){
+        let bytes=raw(0,Math.min(size,4096)),nl=bytes.indexOf(10);
+        if(nl<0){bytes=raw(0,Math.min(size,1024*1024+1));nl=bytes.indexOf(10);}
+        require(nl>=0&&hash(bytes.subarray(0,nl+1))===metadata);
+    }
+    const spans=old.spans.slice(),last=spans.at(-1);
+    let previous=Buffer.alloc(0),checked=0;
+    if(last){
+        require(last[1]===old.end&&last[1]-last[0]<=CHUNK);
+        if(last[0]){require(raw(last[0]-1,last[0])[0]===10);checked++;}
+        previous=raw(last[0],last[1]);checked+=previous.length;
+        require(hash(previous)===last[2]);
+    }else require(old.end===0&&old.start===0);
+    const added=raw(old.end,size);checked+=added.length;
+    require(added.at(-1)===10);
+    const decoded=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(added);
+    require(Buffer.byteLength(decoded)===added.length);
+    const lines=decoded.slice(0,-1).split("\n");
+    require(lines.length<=128);
+    let pos=old.end, msgs=0, projected=[];
+    for(const line of lines){
+        msgs+=plain(line,source);
+        projected.push(String(pos)+"\tJ\t"+line+"\n");
+        pos+=Buffer.byteLength(line)+1;
+    }
+    require(pos===size);
+    if(last&&previous.length+added.length<=CHUNK&&last[3]+lines.length<=128){
+        spans[spans.length-1]=[last[0],size,hash(Buffer.concat([previous,added])),last[3]+lines.length];
+    }else spans.push([old.end,size,hash(added),lines.length]);
+    require(spans.length<=512);
+    require(JSON.stringify(observed)===JSON.stringify(observe(file,fstatSync(fd,{bigint:true})))&&
+        JSON.stringify(observed)===JSON.stringify(observe(file,statSync(file,{bigint:true})))&&realpathSync(file)===file&&current(source));
+    const receipt={path:file,identity:old.identity,start:old.start,end:size,size,spans,observed:[observed]};
+    const out="T "+size+" "+old.end+" "+size+" "+id+"\n"+projected.join("")+"#\t"+old.end+"\t"+msgs+"\t"+lines.length+"\n#receipt\t"+JSON.stringify(receipt)+"\n#done\n";
+    if(options.trace)writeSync(2,JSON.stringify({producer:"bun-append",rawRangeBytes:checked,hashedRecords:last?.[3]??0,parsedRecords:lines.length})+"\n");
+    const wire=Buffer.from(out);
+    for(let at=0;at<wire.length;){const n=writeSync(1,wire,at,wire.length-at);require(n>0);at+=n;}
+}catch{process.exitCode=75;}
+finally{if(fd!==undefined)closeSync(fd);}
 `;
 
 // Reads a log on the agent's machine, sending back only what the chat shows. Each kept line
@@ -740,9 +831,18 @@ if [ "$mode" = receipt ]; then
        [ "$(TZ=UTC0 stat -Lc '%d:%i %s %y %z' "$f" 2>/dev/null)" = "$5" ] &&
        generation "$9" "${"$"}{10}" && generation "${"$"}{11}" "${"$"}{12}"; then
       printf 'T %s %s %s %s\n#receipt\t%s\n#done\n' "$7" "$7" "$7" "${"$"}{13}" "${"$"}{14}"
-      case "$3" in *'"trace":true'*) printf '{"rawRangeBytes":%s,"hashedRecords":%s,"parsedRecords":0}\n' "$(($7 - $6))" "${"$"}{15}" >&2;; esac
+      case "$3" in *'"trace":true'*) printf '{"producer":"shell-equal","rawRangeBytes":%s,"hashedRecords":%s,"parsedRecords":0}\n' "$(($7 - $6))" "${"$"}{15}" >&2;; esac
       exit 0
     fi
+  fi
+  # An existing Bun runtime can validate/project a simple small append
+  # without Python startup. On any refusal, use the same general receipt
+  # producer below, inside this single LOG request.
+  if [ "$4" = equal ] && [ -r /proc/self/stat ] && command -v bun >/dev/null 2>&1; then
+    bun --no-env-file -e "$(cat <<'SHEP_FAST_APPEND'
+${FAST_APPEND}
+SHEP_FAST_APPEND
+)" -- "$f" "$3" && exit 0
   fi
   py=python3
   [ -r /proc/self/stat ] && [ -x /usr/bin/python3 ] && py=/usr/bin/python3

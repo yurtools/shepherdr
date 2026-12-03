@@ -246,3 +246,25 @@ test("a bounded rewrite crossing the first retained byte aligns to a real record
     expect(texts(r).at(-1)).toBe(before);expect(new Set(texts(r)).size).toBe(texts(r).length);
   }finally{f.dispose();}
 });
+
+test("small appended text uses an exact receipt and malformed appended JSON cannot pass the shortcut",async()=>{
+  const f=fixture(),path=join(f.dir,"append.jsonl");
+  try{
+    writeFileSync(path,reply("Initial",1));const r=asFixed(f,path);await r.pull(true);
+    let trace;
+    const real=r.log.bind(r);
+    r.log=async args=>{
+      const request=[...args];request[2]=JSON.stringify({...JSON.parse(args[2]),trace:true});
+      const result=await real(request);
+      try{trace=JSON.parse(result.stderr);}catch{trace=null;}
+      return result;
+    };
+    appendFileSync(path,reply("Complete Unicode café",2));await r.pull(true);
+    expect(texts(r)).toEqual(["Initial","Complete Unicode café"]);
+    expect(r.end).toBe(statSync(path).size);expect(trace?.parsedRecords).toBe(1);
+    const old=r.conv,end=r.end;
+    appendFileSync(path,'{"type":"ignored","value":invalid}\n');
+    await expect(r.pull(true)).rejects.toThrow("fully verified");
+    expect(r.conv).toBe(old);expect(r.end).toBe(end);
+  }finally{f.dispose();}
+});

@@ -53,7 +53,7 @@ import { agents, panes, terminals, spaces, inRender } from "./live.js";
 import { bindChatMount, paneMayBeAbsent, paneMount, layoutMount } from "./presentation.js";
 import { chatPane, chatLabel, runningFeatureAssistant } from "./core/spaces.js";
 import * as fs from "fs/promises";
-import { FIND, LOG, Conversation, records, verifiedRecords, foundLog, logOwner, sameLogThread, recordedSample, recordedCheck, resultText, summary, excerpt, names, pilotLine, discardableTurn } from "./core/chat-log.js";
+import { FIND, LOG, Conversation, records, verifiedRecords, foundLog, logOwner, sameLogThread, recordedSample, recordedCheck, recordedOutput, resultText, summary, excerpt, names, pilotLine, discardableTurn } from "./core/chat-log.js";
 import { BgJobs } from "./core/bg-jobs.js";
 import { ChatReader } from "./core/chat-reader.js";
 import { preview } from "./core/recipe.js";
@@ -775,12 +775,13 @@ export default class Chat extends View {
   // Forget what was read: another log file, or this one replaced.
   reset(read = null, retain = false) {
     if (!retain) {
-    this.finding=false; this.findSelected=null; this.findSnapshot=null; this.findCloseAnchor=null; this.findProjectionCache=null; this.findIdx=0;
-    this.findBox?.set_value?.("");this.findJump=false;
-    this.clearHistory();
-    this.diagramSources = new Set();
-    this.clearLinkedMarkdown();
+      this.finding=false; this.findSelected=null; this.findSnapshot=null; this.findCloseAnchor=null; this.findProjectionCache=null; this.findIdx=0;
+      this.findBox?.set_value?.("");this.findJump=false;
+      this.clearHistory();
+      this.diagramSources = new Set();
+      this.clearLinkedMarkdown();
     }
+    this.permissionPress=null;
     this.readEpoch=(this.readEpoch??0)+1;
     // Only the current read may carry its lane across a verified new identity.
     if (!read?.current()) { this.chatRead?.dispose(); this.chatRead=null; this.logRead=null; this.refreshQueued=null; }
@@ -793,15 +794,15 @@ export default class Chat extends View {
     this.sourceReceipt=null;this.logOwnerStamp=null;this.reconcileNeeded=false;
     this.resultEpoch=(this.resultEpoch??0)+1;
     if (!retain) {
-    this.byteReceipt=null;this.replacement=false;this.retainStart=null;this.keepHistory=false;this.timelineIdentity=null;this.recordVersions=null;
-    this.records = [];
-    this.rowRevisions = new Map();
-    this.start = null;
-    this.end = 0;
-    this.conv = null;
-    this.historyMode = null;
-    this.logIdentity = null;
-    this.results?.clear();this.opened?.clear();
+      this.byteReceipt=null;this.replacement=false;this.retainStart=null;this.keepHistory=false;this.timelineIdentity=null;this.recordVersions=null;this.rewriteAnchor=null;
+      this.records = [];
+      this.rowRevisions = new Map();
+      this.start = null;
+      this.end = 0;
+      this.conv = null;
+      this.historyMode = null;
+      this.logIdentity = null;
+      this.results?.clear();this.opened?.clear();
     }
     // What the agent left running in the background (core/bg-jobs.js), the row opened, and the
     // last lines each printed (job id -> text, while open), the ones being stopped.
@@ -1977,20 +1978,50 @@ export default class Chat extends View {
         this.historyRevision=(this.historyRevision??0)+1;
         // Offset-keyed optimistic ownership must not attach to another
         // provider record at that position. Keep verified prefix only.
-        const prior=new Set(previous),versions=new Map(),intact=new Set();
+        const prior=new Set(previous),versions=new Map(),intact=new Set(),oldAt=new Map(),oldUnique=new Map(),newUnique=new Map();
+        const unique=(map,r)=>map.set(r.data,map.has(r.data)?null:r.off);
+        for(const record of previous)if(record.kind==="J"){oldAt.set(record.off,record.data);unique(oldUnique,record);}
         for(const record of sample.records){
           if(!prior.has(record))versions.set(record.off,this.historyRevision);
           else if(!versions.has(record.off))versions.set(record.off,this.recordVersions?.get(record.off)??0);
-          if(record.kind==="J"&&prior.has(record))intact.add(record.off);
+          if(record.kind==="J"){unique(newUnique,record);if(prior.has(record))intact.add(record.off);}
         }
         this.recordVersions=versions;
-        // Keep existing row ids and tool offsets. An old display key or
-        // optimistic reaction cannot nominate different bytes at that id.
-        const intactId=id=>{const match=/^(?:u[a]?|a|e|q|t|s|art)(\d+)(?:$|:)/.exec(String(id));return !match||intact.has(Number(match[1]));};
-        if(next)for(const id of next.own)if(!intactId(id))next.own.delete(id);
-        for(const id of this.myReacts.keys())if(!intactId(id))this.myReacts.delete(id);
-        for(const id of this.opened??[])if(!intactId(id))this.opened.delete(id);
-        for(const id of this.unfolded??[])if(!intactId(id))this.unfolded.delete(id);
+        // A shifted, uniquely identical provider record can keep its
+        // presentation anchor/selection. Its physical offset and action id
+        // still come from the new log; duplicate/changed records never guess.
+        const remap=id=>{
+          if(id==null)return null;
+          let valid=true;
+          const mapped=String(id).replace(/(^|:)(u[a]?|a|e|q|t|s|art)(\d+)(?=$|:)/,(_whole,sep,kind,bytes)=>{
+            const off=Number(bytes),data=oldAt.get(off);
+            if(intact.has(off))return sep+kind+bytes;
+            const to=oldUnique.get(data)===off?newUnique.get(data):null;
+            if(to==null){valid=false;return _whole;}
+            return sep+kind+to;
+          });
+          return valid?mapped:null;
+        };
+        const remapSet=set=>new Set([...set??[]].map(remap).filter(id=>id!=null));
+        if(next)next.own=remapSet(next.own);
+        this.myReacts=new Map([...this.myReacts].map(([id,mine])=>[remap(id),mine]).filter(([id])=>id!=null));
+        if(this.opened)this.opened=remapSet(this.opened);
+        if(this.unfolded)this.unfolded=remapSet(this.unfolded);
+        if(this.findSelected){
+          const id=remap(this.findSelected.id),logicalId=remap(this.findSelected.logicalId);
+          if(id!=null&&(!this.findSelected.logicalId||logicalId!=null)){
+            if(id!==this.findSelected.id||logicalId!==this.findSelected.logicalId&&this.findSelected.logicalId!=null){
+              this.findSelected={...this.findSelected,id,...(logicalId!=null?{logicalId}:{})};this.findJump=true;
+            }
+          }else{this.findSelected=null;this.findJump=true;}
+        }
+        this.findCloseAnchor=remap(this.findCloseAnchor);
+        const anchorId=this.anchor?.id??(!this.pinned?this.history?.snapshot?.rows[this.range?.start??0]?.id:null);
+        const moved=remap(anchorId);
+        if(moved==null)this.rewriteAnchor=null;
+        else if(moved!==anchorId||this.rewriteAnchor)this.rewriteAnchor=moved;
+        if(this.anchor)this.anchor=moved==null?null:{...this.anchor,id:moved};
+
       }
       const state={records:sample.records,start:sample.start,end:sample.end,byteReceipt:sample.byteReceipt,
         logIdentity:sample.logIdentity,historyMode:sample.historyMode,reconcileNeeded:false,replacement:false,retainStart:null};
@@ -2009,7 +2040,7 @@ export default class Chat extends View {
       return true;
     } catch(e) {
       if(current()){
-        this.reconcileNeeded=true;
+        if(forced||this.reconcileNeeded||sample?.rewritten||this.replacement||e?.reconcile)this.reconcileNeeded=true;
         if(source&&String(e?.message??e).includes("session log"))this.logUnverified=true;
       }
       throw e;
@@ -2082,6 +2113,16 @@ export default class Chat extends View {
         }
         if(this.swapping||this.phase==="ended"||this.phase==="unsupported")
           return {ok:false,error:"Conversation is not ready to read."};
+        if(this.sourceReceipt&&!this.historical){
+          const verify=transaction.verify, expected=this.t;
+          transaction.verify=async()=>{
+            await verify?.();
+            const latest=terminals().find(t=>t.address===address);
+            if(latest&&(latest.state!=="live"||latest.created_ms!=null&&latest.created_ms!==expected?.created_ms||
+                latest.pid!=null&&latest.pid!==expected?.pid||latest.foreground?.pid&&latest.foreground.pid!==expected?.foreground?.pid))
+              throw Error("Current agent changed during the read. Try again.");
+          };
+        }
         if(readOnly&&this.sourceReceipt&&!this.historical){
           const verify=transaction.verify, stamp=terminalStamp(this.t);
           transaction.verify=async()=>{
@@ -2199,15 +2240,18 @@ export default class Chat extends View {
     const path = this.path,epoch=this.readEpoch,resultEpoch=this.resultEpoch;
     cx.spawn(async (cx) => {
       try {
-        const r = await this.log(["results", path, ...offs.map(String)]);
-        if (r.code || path !== this.path || epoch!==this.readEpoch || resultEpoch!==this.resultEpoch || this.historyClosed) return;
-        for (const part of r.stdout.split("\x1e").slice(1)) {
+        const output=await recordedOutput(args=>this.log(args),this,offs);
+        if (path !== this.path || epoch!==this.readEpoch || resultEpoch!==this.resultEpoch || this.historyClosed) return;
+        for (const part of output.split("\x1e").slice(1)) {
           const nl = part.indexOf("\n");
           const off = Number(part.slice(0, nl));
           const line = part.slice(nl + 1).replace(/\n$/, "");
           for (const s of want) if (s.out === off) this.results.set(s.id, resultText(line, s.id) ?? "");
         }
-      } catch {}
+      } catch {
+        if(path===this.path&&epoch===this.readEpoch&&resultEpoch===this.resultEpoch)
+          for(const s of want)if(this.results.get(s.id)===null)this.results.delete(s.id);
+      }
       this.historyRevision=(this.historyRevision??0)+1;
       cx.notify();
     });
@@ -4388,7 +4432,7 @@ export default class Chat extends View {
   }
 
   historyCurrent(plan) {
-    return this.historyVisible(plan)&&this.history.snapshot===plan&&plan.context===this.history.context&&equal(plan.context,this.historyContext());
+    return !this.replacement&&this.historyVisible(plan)&&this.history.snapshot===plan&&plan.context===this.history.context&&equal(plan.context,this.historyContext());
   }
 
   historyVisible(plan) {
@@ -4536,6 +4580,9 @@ export default class Chat extends View {
 
   prepareHistory(t,cx) {
     if(this.historyClosed)return null;
+    // The last plan can remain readable during a same-thread physical
+    // replacement, but it must not be republished for the new generation.
+    if(this.replacement){this.history?.suspend();this.preparingHistory=null;return this.history?.snapshot??null;}
     const work=this.history??=new Preparation();
     const context=this.historyContext(), source=this.historyStamp(), failure=this.preparationError;
     if(failure?.work===work&&!failure.retry&&equal(context,failure.context)&&equal(source,failure.source))return work.snapshot;
@@ -4572,6 +4619,7 @@ export default class Chat extends View {
     this.historyTask=cx.timer.after(0,cx=>inRender(()=>{
       this.historyTask=null;
       if(this.history!==work||work.closed)return;
+      if(this.replacement){work.suspend();this.preparingHistory=null;return;}
       if(this.presentationAbsent()){
         work.suspend();this.preparingHistory=null;this.permissionPress=null;
         // A retry that was already queued is still due on reveal. Do not
@@ -4601,6 +4649,10 @@ export default class Chat extends View {
         this.taskOrder=work.snapshot.taskOrder;this.needsAt=work.snapshot.needsAt;
         if(work.snapshot.seenNew)this.seenNew={...this.seenNew,...work.snapshot.seenNew};
         this.preparingHistory=null;
+        if(this.rewriteAnchor){
+          if(!this.pinned&&work.snapshot.positions.has(this.rewriteAnchor)){this.anchor={id:this.rewriteAnchor,until:Date.now()+3000};this.reanchor=true;}
+          this.rewriteAnchor=null;
+        }
         if(work.snapshot.follow!==false)this.stick=true;
         cx.notify();
       }
@@ -4655,10 +4707,11 @@ export default class Chat extends View {
       }
       rows.push(row);
     }}
-    plan.rows=rows;plan.recent=new RecentIndex(rows.length);
+    plan.rows=rows;plan.recent=new RecentIndex(rows.length);plan.recordVersions=host.recordVersions;
+    const reconciling=!!host.recordVersions&&host.recordVersions!==previous?.recordVersions;
     for(let i=0;i<rows.length;i++){
       yield;
-      const row=rows[i];
+      let row=rows[i];
       if(q){
         const f=host.findData(row,q,Math.max(0,FIND_LIMITS.matches-plan.findTotal));
         row.find=f;plan.findLimited||=f.limited;
@@ -4673,6 +4726,10 @@ export default class Chat extends View {
         }
       }
       const key=host.key(row);
+      if(reconciling&&!q&&["agent","user"].includes(row.kind)){
+        const old=previous?.index.get(row.id),pos=previous?.positions.get(row.id);
+        if(old&&previous.keys[pos]===key&&JSON.stringify(old)===JSON.stringify(row))row=rows[i]=old;
+      }
       plan.keys.push(key);plan.index.set(row.id,row);plan.positions.set(row.id,i);
       const h=this.heights.get(key)??host.guess(row);
       plan.geometry.push(Number.isFinite(h)&&h>0?Math.min(h,40000):60);
@@ -5068,7 +5125,7 @@ export default class Chat extends View {
     const content=x.findHtml?.html??x.text??x.code??'', previous=this.rowRevisions.get(x.id);
     const offset=/^(?:u[a]?|a|e|q|t|s|art)(\d+)(?:$|:)/.exec(x.blk??x.id);
     const recorded=offset?this.recordVersions?.get(Number(offset[1]))??0:0;
-    if(!previous||previous.content!==content||(previous.recorded??0)!==recorded)this.rowRevisions.set(x.id,{content,recorded,revision:(previous?.revision??-1)+1,contentRevision:(previous?.contentRevision??-1)+1});
+    if(!previous||previous.content!==content||(previous.recorded??0)!==recorded)this.rowRevisions.set(x.id,{content,...(recorded?{recorded}:{}),revision:(previous?.revision??-1)+1,contentRevision:(previous?.contentRevision??-1)+1});
     const revision=this.rowRevisions.get(x.id).revision;
     const q = this.findQuery();
     const found = q && x.find?.hits.length ? `|f:${q}` : "";

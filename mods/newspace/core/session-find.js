@@ -21,8 +21,7 @@ for path in paths:
 // interface for callers that already perform their own verification.
 // No process environments, command lines, transcript contents or account search.
 export const FIND_RECEIPT = String.raw`
-import json, os, re, subprocess, sys
-from pathlib import Path
+import json, os, re, sys
 
 ID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
 ROLLOUT = re.compile(r"rollout-.*?(" + ID + r")(?:_(" + ID + r"))?\.jsonl$")
@@ -31,9 +30,11 @@ def file_id(st):
     return str(st.st_dev) + ":" + str(st.st_ino)
 
 def proc(pid):
-    if Path("/proc/self/stat").exists():
-        fields = Path("/proc", str(pid), "stat").read_text().rsplit(")", 1)[1].split()
+    if os.path.exists("/proc/self/stat"):
+        with open("/proc/"+str(pid)+"/stat") as f:
+            fields = f.read().rsplit(")", 1)[1].split()
         return fields[19]
+    import subprocess
     return subprocess.check_output(["ps", "-p", str(pid), "-o", "lstart="], text=True).strip() or None
 
 def process_tree(pid):
@@ -62,10 +63,13 @@ def process_tree(pid):
         todo.extend(children.get(p, []))
     return sorted(seen)
 
-def writer_paths(pid):
+def writer_paths(pid, budget):
     fd = Path("/proc", str(pid), "fd")
     if Path("/proc/self/stat").exists():
         for d in fd.iterdir():
+            budget[0] -= 1
+            if budget[0]<0:
+                raise ValueError("writer inventory budget")
             try:
                 target = os.readlink(d)
                 deleted = target.endswith(" (deleted)")
@@ -86,6 +90,9 @@ def writer_paths(pid):
         r = subprocess.run(["lsof", "-a", "-p", str(pid), "-FfanDi"], stdout=subprocess.PIPE, text=True)
         record = {}
         for line in r.stdout.splitlines() + ["f"]:
+            budget[0]-=1
+            if budget[0]<0:
+                raise ValueError("writer inventory budget")
             if not line:
                 continue
             key, value = line[0], line[1:]
@@ -96,18 +103,32 @@ def writer_paths(pid):
             else:
                 record[key] = value
 
+def invalid_constant(_):
+    raise ValueError("invalid JSON constant")
+
+def decode_json(raw):
+    return json.loads(raw, parse_constant=invalid_constant)
+
+def internal_source(source):
+    return isinstance(source, dict) and any(k in source for k in ("subagent", "guardian", "review")) or source in ("subagent", "guardian", "review")
+
 def bounded_json(path, first=False):
-    with path.open("rb") as stream:
+    with open(path, "rb") as stream:
         raw = stream.readline(1024 * 1024 + 1) if first else stream.read(1024 * 1024 + 1)
     if len(raw) > 1024 * 1024 or (first and not raw.endswith(b"\n")):
         raise ValueError("incomplete metadata")
-    return json.loads(raw)
+    return decode_json(raw)
 
 def discover(kind, pid):
+    # Heavy stdlib modules are needed for discovery, not a healthy simple
+    # transcript tail sample.
+    global Path, subprocess
+    from pathlib import Path
+    import subprocess
     generation = proc(pid)
     if not generation:
         raise ValueError("foreground unavailable")
-    candidates, pending = [], 0
+    candidates, pending, descriptor_budget = [], 0, [32768]
     for p in process_tree(pid):
         try:
             stamp = proc(p)
@@ -150,7 +171,7 @@ def discover(kind, pid):
             candidates.append([kind, str(root), sid, str(path), file_id(path.stat()), p, stamp])
         elif kind == "codex":
             try:
-                writers = list(writer_paths(p))
+                writers = list(writer_paths(p, descriptor_budget))
             except FileNotFoundError:
                 continue
             for path, ident in writers:
@@ -162,7 +183,7 @@ def discover(kind, pid):
                 m = bounded_json(path, True)
                 payload = m.get("payload") or {}
                 source = payload.get("source")
-                if isinstance(source, dict) and any(k in source for k in ("subagent", "guardian", "review")) or source in ("subagent", "guardian", "review"):
+                if internal_source(source):
                     continue
                 if m.get("type") != "session_meta" or payload.get("id") != match[1] or not source:
                     raise ValueError("unverified rollout metadata")
@@ -202,11 +223,16 @@ export function foundLog(result) {
 export const FIND = `
 kind="$1"; pid="$2"
 if [ "$3" = receipt ]; then
-  python3 - "$kind" "$pid" <<'SHEP_FIND_RECEIPT'
+  # The receipt needs only stdlib. Linux's system interpreter avoids a
+  # user's version-manager shim on every healthy read; don't use macOS's
+  # potentially uninstalled system developer-tools stub.
+  py=python3
+  [ -r /proc/self/stat ] && [ -x /usr/bin/python3 ] && py=/usr/bin/python3
+  exec "$py" -S - "$kind" "$pid" <<'SHEP_FIND_RECEIPT'
 ${FIND_RECEIPT}
 try:
     print(json.dumps(discover(sys.argv[1], int(sys.argv[2])), separators=(",", ":")))
-except (OSError, ValueError, KeyError, IndexError, TypeError, StopIteration, subprocess.SubprocessError):
+except Exception:
     sys.exit(1)
 SHEP_FIND_RECEIPT
   exit $?

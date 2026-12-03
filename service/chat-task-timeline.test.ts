@@ -170,11 +170,16 @@ test('changes with no rendered news difference keep the same transaction and nev
 
 for (const role of ['coordinator','feature','worker']) test(`${role}: log bookkeeping bytes alone do not rebuild displayed history`, async () => {
   const h=fixture(role,true), p=h.plan, conv=h.v.conv, before=h.metrics();
-  h.v.records=[];h.v.readEpoch=1;h.v.end=100;h.v.logIdentity="1:2";h.step();
+  h.v.records=[];h.v.readEpoch=1;h.v.path="/fixture";h.v.end=100;h.v.logIdentity="1:2";
+  h.v.byteReceipt={path:h.v.path,identity:[[h.v.path,"1:2",null,""]],observed:[[h.v.path,"1:2",100,"1","1"]],
+    start:0,end:100,size:100,spans:[[0,100,"0".repeat(64),1]]};h.step();
   const stable=h.v.history.snapshot, start=h.metrics();
   // Actual pull() path: the reader advanced through bytes that LOG omitted.
   for(let i=1;i<=3;i++){
-    h.v.log=async()=>({code:0,stdout:`T ${100+i*10} ${h.v.end} ${100+i*10} 1:2\n#\t${h.v.end}\t0\t0\n#done\n`});
+    h.v.log=async()=>{
+      const end=100+i*10,start=h.v.end,receipt={...h.v.byteReceipt,end,size:end,observed:[[h.v.path,"1:2",end,"1","1"]],spans:[...h.v.byteReceipt.spans,[start,end,"0".repeat(64),1]]};
+      return {code:0,stdout:`T ${end} ${start} ${end} 1:2\n#\t${start}\t0\t0\n#receipt\t${JSON.stringify(receipt)}\n#done\n`};
+    };
     await h.v.pull(h.cx);expect(h.v.end).toBe(100+i*10);expect(h.v.conv).toBe(conv);
     h.step();
   }

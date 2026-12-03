@@ -22,10 +22,10 @@ const log = (args: string[],home?:string) => {
   return {code:r.exitCode,stdout:r.stdout.toString()};
 };
 function host(path: string, watchFolder: () => Promise<unknown>, io?: {hc:Function;exec:Function;remoteConnection?:Function}) {
-  const C = new Function('BoundedWait','DISPOSED','Conversation','records','verifiedRecords','RefreshLane','BgJobs','remoteConnection','ownWords','watchFolder','starting','openCard','hc','exec','FIND','foregroundKind','terminalStamp','runningFeatureAssistant','liveTaskTerminal','foundLog','recordedSample','recordedCheck','logOwner','sameLogThread','FIND_LIMITS',`
+  const C = new Function('BoundedWait','DISPOSED','Conversation','records','verifiedRecords','RefreshLane','BgJobs','remoteConnection','ownWords','watchFolder','starting','openCard','hc','exec','FIND','foregroundKind','terminalStamp','runningFeatureAssistant','liveTaskTerminal','foundLog','recordedSample','recordedCheck','logOwner','sameLogThread','FIND_LIMITS','terminals',`
     const PAGE=200,KEEP=2000,KINDS={claude:'claude','claude-code':'claude',codex:'codex'},norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),same=(a,b)=>norm(a)===norm(b);
     return class {${[...(io?['locate','locateRecordedTask','acceptLog','refreshChat']:[]),'follow','readScope','readLatest','reset','set','pull','rebuild','commitConversation','historyRecords','settlePending'].filter(n=>source.includes(' '+n+'(')).map(method).join('\n')}}
-  `)(BoundedWait,DISPOSED,Conversation,records,verifiedRecords,RefreshLane,BgJobs,io?.remoteConnection,ownWords,watchFolder,()=>false,()=>false,io?.hc,io?.exec,FIND,foregroundKind,terminalStamp,()=>true,()=>true,foundLog,recordedSample,recordedCheck,logOwner,sameLogThread,FIND_LIMITS);
+  `)(BoundedWait,DISPOSED,Conversation,records,verifiedRecords,RefreshLane,BgJobs,io?.remoteConnection,ownWords,watchFolder,()=>false,()=>false,io?.hc,io?.exec,FIND,foregroundKind,terminalStamp,()=>true,()=>true,foundLog,recordedSample,recordedCheck,logOwner,sameLogThread,FIND_LIMITS,()=>[]);
   const v: any = new C();
   Object.assign(v,{path,kind:'codex',addr:'fixture',readEpoch:0,start:null,end:0,records:[],pending:[],replied:[],myReacts:new Map(),phase:'finding',
     log:async(args:string[])=>log(args),...(!io?{locate:async()=>{}}:{}),retryPreparation:()=>{},clearHistory(){},clearLinkedMarkdown(){},lookJobs:async()=>{},flag:async()=>{},status:()=>null,ownTerminal:()=>null,alerts:()=>{},drainQueue:()=>{},range:{start:9}});
@@ -338,5 +338,25 @@ test('ended task reads its recorded log even after live session lookup failed', 
     expect(v.historical).toBe(true);expect(v.logWait.disposed).toBe(true);
     expect(v.chatRead.phase).toBe('ready');expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Saved worker reply']);
     expect({lookups,finds,reads}).toEqual({lookups:2,finds:1,reads:1});
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+test('a terminal generation changed after the log sample cannot publish old authority',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'chat-refresh-terminal-generation-'));
+  try{
+    const h=manualFixture(dir),{v,cx,path}=h;await v.readLatest(cx,false);
+    const old=v.conv,end=v.end,real=v.log;
+    appendFileSync(path,claudeLine('Uncommitted candidate','new'));
+    let changed=false;
+    v.log=async(args:string[])=>{
+      const r=await real(args);
+      if(!changed&&JSON.parse(args[2]).op==="reconcile"){changed=true;h.terminal.created_ms++;}
+      return r;
+    };
+    v.refreshChat(cx);await h.spawned.at(-1);
+    expect(v.chatRead.phase).toBe('stale');expect(v.conv).toBe(old);expect(v.end).toBe(end);
+    delete v.reset;v.log=real;
+    v.refreshChat(cx);await h.spawned.at(-1);
+    expect(v.chatRead.phase).toBe('ready');expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Already recorded','Uncommitted candidate']);
   }finally{rmSync(dir,{recursive:true,force:true});}
 });

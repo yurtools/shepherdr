@@ -4,7 +4,7 @@
 // script on the agent's machine (null: here).
 // Shared core: the source is core/chat-reader.js.
 
-import { FIND, LOG, Conversation, foundLog, logOwner, sameLogThread, recordedSample, recordedCheck, resultText } from "./chat-log.js";
+import { FIND, LOG, Conversation, foundLog, logOwner, sameLogThread, recordedSample, recordedCheck, recordedOutput, resultText } from "./chat-log.js";
 import { BgJobs } from "./bg-jobs.js";
 import { FIND_LIMITS } from "./chat-find.js";
 import { foregroundKind } from "./remote-session.js";
@@ -39,7 +39,7 @@ export class ChatReader {
     this.historyMode = null;
     this.logIdentity = null;
     this.logUnverified = false;
-    this.byteReceipt = null;this.sourceReceipt=null;this.logOwnerStamp=null;
+    this.byteReceipt = null;this.sourceReceipt=null;this.logOwnerStamp=null;this.resultRevision=0;
     this.reconcileNeeded=false;this.replacement=false;this.retainStart=null;
     this.bg = new BgJobs(); // what it left running in the background
     this.state = "finding"; // finding | pending (no log yet) | ready | none (not a chat agent) | missing
@@ -132,14 +132,17 @@ export class ChatReader {
   }
 
   // The newest page first; after that, what the log gained since. -> true when there's something new.
-  async pull(strict = false, replace = false) {
+  /** @param {boolean} [strict] @param {boolean} [replace] @param {(() => void)|null} [onSample] */
+  async pull(strict = false, replace = false, onSample = null) {
     const fail=message=>{if(strict)throw Error(message);return false;};
     if(this.logUnverified)return fail("Cannot verify the current session log.");
     if(!this.path)return fail("No recorded session log is available yet.");
     const path=this.path,epoch=this.epoch,previous=this.records,end=this.end,source=this.sourceReceipt,receipt=this.byteReceipt;
     const current=()=>path===this.path&&epoch===this.epoch&&previous===this.records&&end===this.end&&source===this.sourceReceipt&&receipt===this.byteReceipt;
+    let sample;
     try{
-      const sample=await recordedSample(args=>this.log(args),this,{manual:this.reconcileNeeded,replace:replace||this.replacement,keep:this.keep,want:PAGE});
+      onSample?.();
+      sample=await recordedSample(args=>this.log(args),this,{manual:this.reconcileNeeded,replace:replace||this.replacement,keep:this.keep,want:PAGE});
       if(!current())return fail("Conversation changed. Try again.");
       if(sample.retire){
         if(source&&source[6]!==sample.retire){this.logUnverified=true;return fail("Cannot verify the current session log.");}
@@ -150,7 +153,7 @@ export class ChatReader {
           const {kind,pid,pinned,locatedAt,logOwnerStamp}=this;
           this.reset();Object.assign(this,{path,kind,pid,pinned,locatedAt,sourceReceipt:source,logOwnerStamp,logIdentity:sample.retire});
         }
-        return this.pull(strict,true);
+        return this.pull(strict,true,onSample);
       }
       const conv=sample.changed?new Conversation(this.kind):this.conv;
       if(sample.changed)conv.feed(sample.records);
@@ -160,11 +163,12 @@ export class ChatReader {
       }
       if(replace&&!this.replacement&&this.logIdentity&&this.logIdentity!==sample.logIdentity)return fail("Recording changed during the read.");
       const changed=sample.changed||sample.rewritten||this.replacement||this.state!=="ready";
+      if(sample.rewritten||this.replacement)this.resultRevision++;
       Object.assign(this,{records:sample.records,start:sample.start,end:sample.end,byteReceipt:sample.byteReceipt,
         logIdentity:sample.logIdentity,historyMode:sample.historyMode,conv,state:"ready",reconcileNeeded:false,replacement:false,retainStart:null});
       return changed;
     }catch(e){
-      if(current())this.reconcileNeeded=true;
+      if(current()&&(this.reconcileNeeded||sample?.rewritten||this.replacement||e?.reconcile))this.reconcileNeeded=true;
       if(strict)throw e;
       return false;
     }
@@ -177,10 +181,10 @@ export class ChatReader {
     const want = (steps ?? []).filter((s) => s.out !== undefined);
     if (!want.length || !this.path) return out;
     const offs = [...new Set(want.map((s) => s.out))].slice(0, 40);
-    const epoch=this.epoch,receipt=this.byteReceipt;
-    const r = await this.log(["results", this.path, ...offs.map(String)]);
-    if (r.code||epoch!==this.epoch||receipt!==this.byteReceipt) throw new Error("Recorded activity is not available.");
-    for (const part of String(r.stdout ?? "").split("\x1e").slice(1)) {
+    const epoch=this.epoch,revision=this.resultRevision;
+    const output=await recordedOutput(args=>this.log(args),this,offs);
+    if (epoch!==this.epoch||revision!==this.resultRevision) throw new Error("Recorded activity is not available.");
+    for (const part of output.split("\x1e").slice(1)) {
       const nl = part.indexOf("\n");
       const off = Number(part.slice(0, nl));
       const line = part.slice(nl + 1).replace(/\n$/, "");

@@ -178,3 +178,32 @@ test("automatic web Chat failure and equal recovery retain immutable history, th
   await (chats as any).tick("t93");expect(reader.conv.items.some((i:any)=>i.text==="New verified web observation")).toBe(true);expect(seen.length).toBe(n+1);
   chats.unwatch("t93",watch);
 });
+
+test("three web Refresh requests after one sample coalesce one trailing reconciliation",async()=>{
+  const h=hub(),term={address:"t137",state:"live",pid:4000,created_ms:1,cwd:"/work/demo",labels:{},foreground:{name:"claude",pid:process.pid,cwd:"/work/demo"}};
+  feed(h,"restarted",term.address,term);
+  const client=(h as any).client,call=client.call;
+  let gets=0;
+  client.call=async(method:string,p:any)=>{if(method==="terminal.get"){gets++;return term;}return call(method,p);};
+  const chats=new Chats(h),watch=()=>{};
+  chats.watch(term.address,watch);
+  try{
+    for(let i=0;i<100&&chats.reader(term.address)?.state!=="ready";i++)await Bun.sleep(20);
+    const r=chats.reader(term.address)!,key=r.historyKey,original=r.log.bind(r);
+    let release!:()=>void,reads=0,checks=0,sampled!:()=>void;
+    const ready=new Promise<void>(resolve=>{sampled=resolve});
+    r.log=async(args:string[])=>{
+      const result=await original(args),op=JSON.parse(args[2]).op;
+      if(op==="check")checks++;
+      else if(++reads===1){sampled();await new Promise<void>(resolve=>{release=resolve});}
+      return result;
+    };
+    const first=chats.refresh(term.address,key);await ready;
+    appendFileSync(log,JSON.stringify({isSidechain:false,type:"assistant",uuid:"trailing-fixture",message:{role:"assistant",content:[{type:"text",text:"Trailing sample recorded reply"}]}})+"\n");
+    const second=chats.refresh(term.address,key),third=chats.refresh(term.address,key);
+    expect(second).toBe(first);expect(third).toBe(first);
+    release();await first;
+    expect(reads).toBe(2);expect(checks).toBe(2);expect(gets).toBe(4);
+    expect(r.conv!.items.filter(i=>i.text==="Trailing sample recorded reply")).toHaveLength(1);
+  }finally{chats.unwatch(term.address,watch);}
+});

@@ -11,7 +11,7 @@ except ImportError:
  sys.path.insert(0,os.path.realpath(entry));from herdr_task import approvals as A
 
 def parser():
- p=argparse.ArgumentParser();p.add_argument('command',choices=['advice','cancel-advice','evaluate','answer','status-error','inspect','preview','grant','history-inspect','history-preview','history-grant','list','history','revoke','clear-history','review','review-input','decide','launch','feature-launch','override','record'])
+ p=argparse.ArgumentParser();p.add_argument('command',choices=['advice','cancel-advice','evaluate','answer','status-error','inspect','preview','grant','history-inspect','history-preview','history-grant','list','history','observe-rules','observe-history','observe-request','revoke','clear-history','review','review-input','decide','launch','feature-launch','override','record'])
  p.add_argument('--attempt')
  p.add_argument('--request');p.add_argument('--terminal');p.add_argument('--space',default='');p.add_argument('--role',default='agent');p.add_argument('--cwd',default='')
  p.add_argument('--scope',choices=['task','space','account','global'],default='task');p.add_argument('--match',choices=['exact','prefix','tool'],default='exact');p.add_argument('--prefix');p.add_argument('--hours',type=float,default=1);p.add_argument('--stage',type=int)
@@ -19,6 +19,13 @@ def parser():
  p.add_argument('--respond',action='store_true');p.add_argument('--task-grant',action='store_true');p.add_argument('--hash');p.add_argument('--answer');p.add_argument('--argv');p.add_argument('--mode',choices=[*A.MODES,'inherit']);return p
 
 def main(a):
+ if a.command in ('observe-rules','observe-history','observe-request'):
+  from herdr_task import approval_observe as O
+  try:
+   if a.command=='observe-request':return O.observe_request(a.request,a.terminal,a.hash)
+   return O.observe(a.command.removeprefix('observe-'),a.space,a.id)
+  except (OSError, UnicodeError, json.JSONDecodeError):
+   raise ValueError('Approval data could not be read or changed during observation.') from None
  if a.command in ('advice','cancel-advice'):
   from herdr_task import approval_advice as advice
   if a.command=='advice':return advice.request(a.request,a.hash,a.terminal)

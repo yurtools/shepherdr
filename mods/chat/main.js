@@ -1,3 +1,4 @@
+import { requestPaneSwitch } from "./native-switch.js";
 import { RefreshLane } from "./core/pane-refresh.js";
 import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { BoundedWait, DISPOSED } from "./bounded-wait.js";
@@ -3181,15 +3182,15 @@ export default class Chat extends View {
   // ---- leaving, closing ---------------------------------------------------------------------
 
   // Back to the terminal: the header's switch (pane-chat) puts the agent's terminal back in
-  // this pane's spot. It acts on the focused pane, so focus this one first.
+  // this pane's spot. Route the exact pane and agent, without a focus + broadcast race.
   toTerminal() {
     // A thread's worker has no pane: the Tasks panel's header switches to its terminal there.
     if (this.thread) { if (!this.ended) requestWorkerTerminal(this.addr); return; }
     const mine = this.myPane();
     if(this.gatedFeature()&&!this.companion){try{queueNativeFeature({...nativeFeatureRef(mine,this.addr),type:'swap',mode:'terminal'});}catch(e){toast({title:String(e.message??e),level:'info'});}return;}
     if (!mine) return;
-    run("pane.focus", { pane: mine });
-    run("pane-chat.toggle");
+    try { requestPaneSwitch(mine, "terminal", this.addr, this.t); }
+    catch (e) { toast({ title: "View didn't switch", body: plainError(e), level: "info" }); }
   }
 
   // An Assistant whose agent ended after it ran: its session can be resumed (restartAssistant()).

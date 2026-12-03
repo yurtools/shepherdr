@@ -1,24 +1,30 @@
 import {beforeEach,expect,mock,test} from 'bun:test';
 import {fakeHerdr} from '../../service/fake-herdr';
 import {fakeGpuiKit,fakeGpuiBase,built,byId} from '../../service/fake-gpui';
+let catalog:any,focusPane:string,tick:any;
 let ps:any[],ts:any[],ss:any[],state:Map<string,any>,actions:any[],viewProps:any,reads:Record<string,number>,work:Promise<any>[];
 mock.module('gpui-kit',()=>fakeGpuiKit());mock.module('gpui-base',()=>fakeGpuiBase());
 mock.module('herdr',()=>fakeHerdr({
- spaces:()=>{reads.spaces++;return ss;},panes:()=>{reads.panes++;return ps;},terminals:()=>{reads.terminals++;return ts;},machines:()=>[],agents:()=>[],
+ spaces:()=>{reads.spaces++;return ss.map(s=>({...s,tabs:s.tabs.map((t:any)=>({...t,panes:ps.filter(p=>p.tab===t.id).length}))}));},panes:()=>{reads.panes++;return ps;},terminals:()=>{reads.terminals++;return ts;},machines:()=>[{name:null,layout:"ready"}],agents:()=>[],
  shared:(k:string)=>state.get(k),setShared:(k:string,v:any)=>state.set(k,v),props:()=>viewProps,
  theme:()=>new Proxy({},{get:()=> '#444444'}),settings:()=>({zoom:1}),layout:()=>({}),window:()=>({platform:'linux'}),home:()=>'/fixture',
- focused:()=>({pane:ps[0]?.pane,tab:'tab'}),run:(...a:any[])=>actions.push(a),openOverlay:(p:any)=>actions.push(['overlay',p]),closeOverlay:()=>{},
- hc:async(args:string[])=>{actions.push(['hc',args]);if(args[0]==='label')for(const label of args.slice(2)){const i=label.indexOf('=');ts[0].labels[label.slice(0,i)]=label.slice(i+1);}return {code:0,stdout:'{}'};},
+ focused:()=>({pane:focusPane,tab:'tab',space:'space'}),run:(...a:any[])=>actions.push(a),openOverlay:(p:any)=>actions.push(['overlay',p]),closeOverlay:()=>{},
+ hc:async(args:string[])=>{actions.push(['hc',args]);if(args[0]==='get')return {code:0,stdout:JSON.stringify(ts[0])};if(args[0]==='label')for(const label of args.slice(2)){const i=label.indexOf('=');ts[0].labels[label.slice(0,i)]=label.slice(i+1);}return {code:0,stdout:'{}'};},
  exec:async(bin:string,args:string[])=>{
   if(bin==='sh')return {code:0,stdout:'{}'};
   const cmd=args[1];actions.push([cmd,args]);
-  if(cmd==='pane.split'){ps.push({pane:'replacement-chat',mod:'chat',tab:'tab'});return {code:0,stdout:'{"pane":"replacement-chat"}'};}
-  if(cmd==='terminal.keep'){ps.push({pane:'replacement-terminal',terminal:'fixture-agent',tab:'tab'});return {code:0,stdout:'{"pane":"replacement-terminal"}'};}
+  if(bin==='python3'){
+   if(cmd==='feature-update')catalog={...catalog,...JSON.parse(args[2])};
+   return {code:0,stdout:JSON.stringify(catalog)};
+  }
+  if(cmd==='pane.split'){ps.push({pane:'replacement-chat',mod:'chat',tab:'tab'});focusPane='replacement-chat';return {code:0,stdout:'{"pane":"replacement-chat"}'};}
+  if(cmd==='terminal.keep'){ps.push({pane:'replacement-terminal',terminal:'fixture-agent',tab:'tab'});focusPane='replacement-terminal';return {code:0,stdout:'{"pane":"replacement-terminal"}'};}
   if(cmd==='terminal.park')ps=ps.filter(p=>!p.terminal);
-  if(cmd==='pane.close')ps=ps.filter(p=>p.pane!==args[3]);
+  if(cmd==='pane.close')ps=ps.filter(p=>p.pane!==JSON.parse(args[2]).pane);
   return {code:0,stdout:'{}'};
  }
 }));
+const S=await import('../../mods/tabs-tasks/native-switch.js');
 const {default:Tabs}=await import('../../mods/tabs-tasks/main.js');
 const {default:Pane}=await import('../../mods/pane-chat/main.js');
 const {default:Prompt}=await import('../../mods/prompt-chat/main.js');
@@ -26,13 +32,13 @@ const {renameTab}=await import('../../mods/tabs-tasks/coordinator.js');
 const rec={id:'fixture-feature',space:'space',name:'Feature tab title consistency',folder:'/fixture'};
 beforeEach(()=>{
  ss=[{id:'space',active:true,tabs:[{id:'tab',active:true,name:'t55',named:false}]}];ps=[{pane:'chat',mod:'chat',tab:'tab'}];
- ts=[{address:'fixture-agent',state:'live',program:{agent:true,name:'Codex'},status:'idle',labels:{'herdr.role':'feature','herdr.feature':rec.id,'herdr.chat':'chat'}}];
+ ts=[{address:'fixture-agent',state:'live',created_ms:1,pid:10,keep:true,foreground:{pid:11,name:'codex'},program:{agent:true,name:'Codex'},status:'idle',labels:{'herdr.role':'feature','herdr.feature':rec.id,'herdr.coordinator.space':'space','herdr.chat':'chat'}}];
  state=new Map<string,any>([['workspace.features',[rec]],['addons.off',['autopilot']],['counts.red',false],['counts.green',false]]);
- actions=[];viewProps={pane:'chat'};reads={spaces:0,panes:0,terminals:0};work=[];built.length=0;
+ catalog={...rec};focusPane='chat';actions=[];viewProps={pane:'chat'};reads={spaces:0,panes:0,terminals:0};work=[];built.length=0;
 });
 const text=(e:any):string=>typeof e==='string'?e:(e?.kids??[]).map(text).join(' ');
 function drawTabs(){built.length=0;const v:any=Object.create(Tabs.prototype);v.syncPanel=()=>{};v.render(cx);return text(byId('tab-tab'));}
-const cx:any={notify(){},spawn:(f:any)=>{const p=Promise.resolve(f(cx));work.push(p);return p;},timer:{after(){}}};
+const cx:any={notify(){},spawn:(f:any)=>{const p=Promise.resolve(f(cx));work.push(p);return p;},timer:{after(){},every(_ms:number,f:any){tick=()=>f(cx);}},sleep:async()=>{}};
 test('the real tab and pane render methods agree through host title, status and program changes without render-time renames',()=>{
  for(const name of ['t55','Codex','tb3','Manual host drift'])for(const status of ['idle','working','blocked','done']) {
   ss[0].tabs[0].name=name;ts[0].status=status;ts[0].program.name=status==='working'?'Working CLI':'Codex';
@@ -52,11 +58,11 @@ test('ordinary manual names, terminal addresses and automatic program naming kee
 test('Chat/Terminal swaps retain feature slot and props so a recreated chat remains resumable',async()=>{
  state.set('coordinator.slots',{[`feature-${rec.id}`]:{...rec,feature:rec.id,tab:'tab',pane:'chat'}});
  const original=structuredClone(ts[0]);state.set('pending-approval',{terminal:original.address,id:'still-open'});
- const v:any=Object.create(Pane.prototype);v.toTerminal('chat',cx);await Promise.all(work);
+ const v:any=Object.create(Pane.prototype);S.watchNativeSwitches(cx,(e:any)=>{throw e;},{tabOrder:async()=>ps.filter(p=>p.tab==="tab").map(p=>p.pane),workspaceCall:async(cmd:string,p:any)=>{if(cmd==='feature-update')catalog={...catalog,...p};return catalog;}});v.toTerminal('chat',cx);tick();await Promise.all(work);
  expect(state.get('coordinator.slots')[`feature-${rec.id}`]).toMatchObject({pane:'replacement-terminal',tab:'tab',feature:rec.id});
  viewProps={pane:'replacement-terminal'};expect(text(v.render(cx))).toContain(rec.name);expect(drawTabs()).toContain(rec.name);
- v.busy=false;v.toChat(ps[0],cx);await Promise.all(work);
- const split=actions.find(a=>a[0]==='pane.split');const props=JSON.parse(split[1][split[1].indexOf('--props')+1]);
+ v.toChat(ps[0],cx);tick();await Promise.all(work);
+ const split=actions.find(a=>a[0]==='pane.split');const props=JSON.parse(split[1][2]).props;
  expect(props).toMatchObject({feature:rec.id,role:'feature',slot:`feature-${rec.id}`,featureRecord:rec});
  expect(state.get('coordinator.slots')[`feature-${rec.id}`]).toMatchObject({pane:'replacement-chat',tab:'tab'});
  expect(ts[0].address).toBe(original.address);expect(ts[0].labels['herdr.feature']).toBe(original.labels['herdr.feature']);

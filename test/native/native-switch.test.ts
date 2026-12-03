@@ -221,6 +221,7 @@ function success(mode:string, feature=false) {
   if (mode==="chat") { expect(p.mod).toBe("chat");expect(h.agent.labels[LABEL]).toBe(p.pane); }
   else { expect(p.terminal).toBe("agent");expect(h.agent.labels[LABEL]??"").toBe(""); }
   expect(h.agent.keep).toBe(true);
+  expect(h.agent.created_ms).toBe(21);expect(h.agent.report.session_id).toBe("fixture-logical");expect(h.agent.argv).toEqual(["env","CODEX_HOME=/fixture/account","codex"]);
   if(feature) {
     expect(h.feature).toMatchObject({pane:p.pane,tab:"tab",view:mode,session:"fixture-logical",home:"/fixture/account"});
     expect(h.state.get("coordinator.slots")["feature-f"].pane).toBe(p.pane);

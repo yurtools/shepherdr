@@ -75,6 +75,45 @@ contention reports busy rather than starting anything. The existing Feature
 catalog's own durable create/launch/view/session receipts remain the authority
 for Features. A start with a matching existing launch is observation only.
 
+### Manual task handoff
+
+Both the window/service's `task-tick` and the owner's `scheduler-pass` can
+hold admission for several seconds, even without a launch. Their passes
+include task/news/cleanup writes and managed effects, not just polling, so
+they keep the existing full claims. The service's 15-second polling interval
+and the scheduler's 15-second sleep after a round are not upper bounds on a
+round's duration.
+
+For ordinary manual `herdr-task add` and `start`, a busy **live scheduler
+pass in the admitted phase** can now hand off admission. The owner pins the
+call's owner and preparation epoch before waiting. The short scheduler entry
+gate (`task-handoff.lock`) is held by the waiting manual call for at most a
+20-second scheduler wait; the two top-level polling paths skip an entry
+that would jump that waiter. They do not wait on or hold this gate while
+performing the pass or settling. Other managed operations still compete
+through the original barrier. Subsequent ordinary polls can run as before.
+
+The manual call waits only before opening or mutating a task list, and only
+while the exact scheduler claim is admitted and the execution lock is busy.
+It checks the hold/owner/epoch during the wait and checks the exact claim's
+normal settlement and the barrier again before admitting. An observed
+dispatching/receipted/uncertain claim, a different outstanding claim, an
+orphaned admitted claim, or a lost settlement is a refusal, not permission
+to retry or clear the journal. A fully settled pass is safe to leave behind.
+The gate is only transient process coordination, not a new durable claim,
+lease, hold, or authority to dispatch. A timed-out waiter leaves the
+scheduler and journal alone. Hold and release never take this gate; a
+preparation that begins and ends during a wait also invalidates the old
+intent. The existing task/Feature ownership, queue and resource checks and
+the one durable invocation/receipt path still run after admission, once.
+
+This handoff applies at the installed owner helper, including the existing
+linked task epoch flags. It does not change linked routing, the remote
+Feature enablement gate, or the controller's role-launch retry. A mixed
+installation with an older polling helper does not participate in the new
+entry gate, and continuously competing unrelated operations or unusually
+long passes can still refuse a start. No claim is expired to make room.
+
 Native and web ordinary managed role launch adapters use `claim`, then
 `dispatch` with the opaque token, then `finish`. Dispatch is the existing
 owner-local managed **role launch**, not a generic command proxy; it does not

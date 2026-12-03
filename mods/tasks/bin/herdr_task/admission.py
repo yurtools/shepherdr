@@ -8,6 +8,7 @@ claim; controller death is not proof that a dispatch didn't occur.
 """
 import contextlib
 import contextvars
+import errno
 import fcntl
 import functools
 import json
@@ -29,6 +30,12 @@ REARMABLE = LANES
 DENIED = 'This machine is preparing for reboot. Managed starts are held.'
 DISARMED = 'Automatic managed work needs deliberate rearming after preparation.'
 BUSY = 'Another managed operation is unresolved on this owner. Inspect admission status before retrying.'
+SCHEDULER_PASSES = ('task-tick', 'scheduler-pass')
+TASK_HANDOFF = ('task-add', 'task-start')
+# Owner task calls have a 30 s outer window budget (linked actions also
+# have a pending-job receipt). Allow a normal scheduler round to finish,
+# not an unbounded wait on a slow provider or an unresolved journal.
+HANDOFF_WAIT = 20
 _current = contextvars.ContextVar('managed_admission', default=None)
 _expected = contextvars.ContextVar('managed_expected_owner', default=None)
 
@@ -310,27 +317,36 @@ def control(action, operation, owner=None, lane=None, revision=None):
         return report(d)
 
 
-def acquire(kind, lane=None, owner=None, born=None, epoch=None, pending=False):
+def expected_scope(owner, epoch):
     expected = _expected.get()
     if expected:
         if owner is not None and owner != expected[0] or epoch is not None and epoch != expected[1]:
             raise Refused('The pending managed request belongs to a different owner or preparation epoch.')
         owner, epoch = expected
+    return owner, epoch
+
+
+def check_intent(d, lane=None, born=None, epoch=None, pending=False):
+    if d['hold']:
+        raise Refused(DENIED)
+    if epoch is not None and (type(epoch) is not int or epoch != d['epoch']):
+        raise Refused('This pending managed intent predates preparation. Retry it deliberately.')
+    if pending and d['epoch']:
+        raise Refused('The disconnected owner intent needs deliberate retry after preparation.')
+    if born is not None and d['last'] and born < d['last']['releasedAt']:
+        raise Refused('This pending managed intent predates release. Retry it deliberately.')
+    if lane is not None:
+        cutoff = d['lanes'][lane]
+        if cutoff is None or born is not None and born < cutoff:
+            raise Refused(DISARMED)
+
+
+def acquire(kind, lane=None, owner=None, born=None, epoch=None, pending=False):
+    owner, epoch = expected_scope(owner, epoch)
     if not identifier(kind) or lane not in (*LANES, None):
         raise Refused('Invalid managed admission request.')
     with transaction(owner) as (root, d):
-        if d['hold']:
-            raise Refused(DENIED)
-        if epoch is not None and (type(epoch) is not int or epoch != d['epoch']):
-            raise Refused('This pending managed intent predates preparation. Retry it deliberately.')
-        if pending and d['epoch']:
-            raise Refused('The disconnected owner intent needs deliberate retry after preparation.')
-        if born is not None and d['last'] and born < d['last']['releasedAt']:
-            raise Refused('This pending managed intent predates release. Retry it deliberately.')
-        if lane is not None:
-            cutoff = d['lanes'][lane]
-            if cutoff is None or born is not None and born < cutoff:
-                raise Refused(DISARMED)
+        check_intent(d, lane, born, epoch, pending)
         if d['claim']:
             raise Refused(BUSY)
         token = secrets.token_hex(24)
@@ -366,20 +382,102 @@ def transition(token, phase, owner=None, once=False, receipt=None):
 
 
 @contextlib.contextmanager
-def executing(wait=0):
-    """An owner-local operation cannot be abandoned while its process lives."""
+def owner_lock(name, wait=0):
     root = journal_directory()
-    with (root / 'execution.lock').open('a') as lock:
+    with (root / name).open('a') as lock:
         until = time.monotonic()+wait
         while True:
             try:
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 break
             except OSError as e:
+                # Only an actual flock conflict is evidence of contention.
+                # I/O or unsupported-lock errors are not a waitable pass.
+                if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    raise
                 if time.monotonic() >= until:
                     raise Refused(BUSY) from e
                 time.sleep(0.025)
         yield
+
+
+def executing(wait=0):
+    """An owner-local operation cannot be abandoned while its process lives."""
+    return owner_lock('execution.lock', wait)
+
+
+def scheduler_settled(d, token):
+    return any(isinstance(r, dict) and r.get('token') == token and
+               r.get('outcome') == 'settled' for r in d['recent'])
+
+
+def task_execution(stack, owner, epoch):
+    """Wait before admission, never around a task callback or dispatch.
+
+    The handoff gate excludes new scheduler passes until we either acquire
+    or give up. The existing pass still owns execution and settles itself.
+    Pin its exact claim and require its own normal settlement, not just a
+    free execution lock (a crashed process also releases its OS lock).
+    """
+    until = time.monotonic() + HANDOFF_WAIT
+    token = None
+    while True:
+        try:
+            stack.enter_context(executing())
+            break
+        except Refused:
+            with transaction(owner) as (_, d):
+                check_intent(d, epoch=epoch)
+                c = d['claim']
+                if c:
+                    if (c['kind'] not in SCHEDULER_PASSES or c['lane'] != 'scheduler'
+                            or c['phase'] != 'admitted' or c['epoch'] != epoch
+                            or token is not None and c['token'] != token):
+                        raise Refused(BUSY)
+                    token = c['token']
+                elif token is not None and not scheduler_settled(d, token):
+                    raise Refused(BUSY)
+            if c is None and token is None:
+                # The pass may have settled between the lock refusal and
+                # journal read. Try the lock once, without polling an
+                # unidentified operation or assuming any claim is cleared.
+                stack.enter_context(executing())
+                break
+            if time.monotonic() >= until:
+                raise Refused('The scheduler is still busy on this owner. No task operation was started.')
+            time.sleep(0.1)
+    if token is not None:
+        with transaction(owner) as (_, d):
+            check_intent(d, epoch=epoch)
+            if d['claim'] or not scheduler_settled(d, token):
+                raise Refused(BUSY)
+
+
+@contextlib.contextmanager
+def enter_admission(kind, lane, owner, born, wait):
+    with contextlib.ExitStack() as stack:
+        if kind in TASK_HANDOFF and lane is None:
+            # Capture the intent before waiting, including for owner-local
+            # CLI calls: a hold/release in the gap must invalidate it.
+            owner, epoch = expected_scope(owner, None)
+            with transaction(owner) as (_, d):
+                check_intent(d, epoch=epoch)
+                owner, epoch = d['owner'], d['epoch']
+            # A scheduler uses this gate only for its short admission step.
+            # Another manual waiter need not queue behind this one.
+            with owner_lock('task-handoff.lock', wait=0.25):
+                task_execution(stack, owner, epoch)
+                grant = acquire(kind, lane, owner, born, epoch=epoch)
+        elif kind in SCHEDULER_PASSES and lane == 'scheduler':
+            with owner_lock('task-handoff.lock'):
+                stack.enter_context(executing(wait))
+                grant = acquire(kind, lane, owner, born)
+        else:
+            stack.enter_context(executing(wait))
+            grant = acquire(kind, lane, owner, born)
+        # No gate held over work. All durable claim/settlement semantics
+        # remain the same; hold can enter while either side is waiting.
+        yield grant
 
 
 @contextlib.contextmanager
@@ -392,8 +490,8 @@ def admitted(kind, lane=None, owner=None, born=None, wait=0):
             raise Refused(BUSY)
         yield active
         return
-    with executing(wait):
-        token, owner, lanes, admitted_epoch = acquire(kind, lane, owner, born)
+    with enter_admission(kind, lane, owner, born, wait) as grant:
+        token, owner, lanes, admitted_epoch = grant
         claim = dict(token=token, owner=owner, lanes=lanes, epoch=admitted_epoch, uncertain=False, dispatching=False, invoked=False)
         reset = _current.set(claim)
         try:

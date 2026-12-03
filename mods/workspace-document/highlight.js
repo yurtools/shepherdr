@@ -7,6 +7,11 @@ import { PREVIEW, formatCount } from './core/documents.js';
 export function highlighted({display,busy,error}, t, id) {
   const data=display?.data, colors={plain:t.foreground,keyword:t.ansi5,string:t.ansi2,comment:t.dim,number:t.ansi1,function:t.ansi4,type:t.ansi3,operator:t.ansi6};
   const list=`highlight-${id}-${display?.revision ?? 0}`, w=Math.min(80000,60+(data?.columns ?? 80)*8);
+  const runs = line => {
+    const children=[];
+    for(let i=0;i<line.length;i+=2)children.push(div().flex_none().text_color(colors[line[i]]??t.foreground).child(line[i+1].replace(/ /g,'\u00a0')));
+    return children;
+  };
   return v_flex().flex_1().min_h(0)
     .child(div().px(10).py(4).flex_none().text_size(11).text_color(t.dim).child('Highlighted source · read only. Choose Edit to change the file.'))
     .when(busy,el=>el.child(div().p(8).text_color(t.dim).child(data ? 'Preparing highlight… Showing the previous preview.' : 'Preparing highlight… You can switch to Edit or close this file.')))
@@ -16,7 +21,7 @@ export function highlighted({display,busy,error}, t, id) {
       .child(div().relative().size_full().min_w(w)
         .child(v_virtual_list(list,data.lines.length,20,i=>String(i),(range)=>data.lines.slice(range.start,range.end).map((line,j)=>h_flex().h(20).min_w(w).items_center().font_family(settings().font_family).text_size(12.5)
           .child(div().w(50).pr(10).flex_none().text_right().text_color(t.dim).child(String(range.start+j+1)))
-          .children(line.map(token=>div().flex_none().text_color(colors[token.kind]??t.foreground).child(token.text.replace(/ /g,'\u00a0'))))))
+          .children(runs(line))))
           .size_full())
         .child(Scrollbar.vertical(list).absolute().inset_0()))));
 }

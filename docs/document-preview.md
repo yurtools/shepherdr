@@ -45,6 +45,7 @@ Editable Table and Highlight preparation run in short cooperative foreground
 JavaScript slices, separated by native host sleeps. This is not an off-thread
 JavaScript worker. Highlight retains the lexical grammar across checkpoints,
 including multiline comments, strings, template markers and incomplete tokens.
+Its snapshot packs text/color pairs to avoid a large retained token-object graph.
 The render callback consumes the prepared page or highlighted lines without a
 parse or a whole-buffer scan. While new data is preparing, the last successfully
 prepared preview remains visible with an explicit notice; table navigation and

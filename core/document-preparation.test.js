@@ -109,14 +109,14 @@ test('prepared highlights retain clipping, colors, line numbers and surrogate bo
   const text='/*\tstart\r\n'+ 'a'.repeat(PREVIEW.highlightLineChars-1)+'🦀end\r\nlast */\nconst Value = 42;';
   const {data,steps}=suspended(highlightSteps(text,'typescript'));
   expect(steps).toBeGreaterThan(5);expect(data.limited).toBe(true);expect(data.lines.length).toBe(4);
-  expect(data.lines[0]).toEqual([{text:'/*    start',kind:'comment'}]);
-  expect(data.lines[1]).toEqual([{text:'a'.repeat(PREVIEW.highlightLineChars-1)+'…',kind:'comment'}]);
-  expect(data.lines[2]).toEqual([{text:'last */',kind:'comment'}]);
-  expect(data.lines[3].filter(t=>t.kind!=='plain').map(t=>t.kind)).toEqual(['keyword','type','operator','number','operator']);
+  expect(data.lines[0]).toEqual(['comment','/*    start']);
+  expect(data.lines[1]).toEqual(['comment','a'.repeat(PREVIEW.highlightLineChars-1)+'…']);
+  expect(data.lines[2]).toEqual(['comment','last */']);
+  expect(data.lines[3].filter((kind,i)=>i%2===0&&kind!=='plain')).toEqual(['keyword','type','operator','number','operator']);
   expect(data.columns).toBe(PREVIEW.highlightLineChars);
   for(const text of ['a'.repeat(511)+'\r\nrest', 'x\n'.repeat(12001),'x'.repeat(65535)+'🦀','\t'.repeat(65536)]) {
     expect(finishPreview(textExcerptSteps(text,PREVIEW.highlightChars,PREVIEW.highlightLines))).toEqual(textExcerpt(text,PREVIEW.highlightChars,PREVIEW.highlightLines));
     const prepared=finishPreview(highlightSteps(text,'typescript'));expect(prepared.lines.length).toBeLessThanOrEqual(PREVIEW.highlightLines);
-    expect(prepared.lines.every(l=>l.reduce((n,t)=>n+t.text.length,0)<=PREVIEW.highlightLineChars+1)).toBe(true);
+    expect(prepared.lines.every(l=>l.reduce((n,part,i)=>n+(i%2?part.length:0),0)<=PREVIEW.highlightLineChars+1)).toBe(true);
   }
 });

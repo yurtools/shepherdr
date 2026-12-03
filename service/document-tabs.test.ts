@@ -14,7 +14,7 @@ function editorProbe(options:any) {
  return { options, value:()=>text, on(name:string,fn:any){if(name==='change')change=fn;},
   edit(next:string,cx:any){text=next;change?.({},cx);}, release(){}, focus(){}, set_selected_range(){} };
 }
-mock.module("gpui-kit",()=>fakeGpuiKit());mock.module("gpui-base",()=>fakeGpuiBase({EditorState:{new:editorProbe},TextView:{markdown:(id:string,text:string)=>element("TextView").id(id).child(text)}}));
+mock.module("gpui-kit",()=>fakeGpuiKit());mock.module("gpui-base",()=>fakeGpuiBase({EditorState:{new:editorProbe},v_virtual_list:(id:string,_count:number,_height:number,_key:any,render:any)=>element('DocumentVirtualList').id(id).row_render(render),TextView:{markdown:(id:string,text:string)=>element("TextView").id(id).child(text)}}));
 const { default: Document }=await import("../mods/workspace-document/main.js");
 let view:any, pending:Promise<any>[], released:string[], cx:any;
 const key=(name:string)=>`:/project/${name}`;
@@ -516,7 +516,7 @@ test('Highlight is prepared outside render and a replacement keeps the old descr
   view.highlightMode(doc,false,cx);expect(doc.preparingBuffer).toBeNull();
   view.highlightMode(doc,true,cx);
  } finally {await gate.drain();}
- const previous=doc.bufferDisplay, editor=doc.editor;expect(previous.data.lines[1][0].kind).toBe('comment');
+ const previous=doc.bufferDisplay, editor=doc.editor;expect(previous.data.lines[1][0]).toBe('comment');
  const jobs=pending.length;built.length=0;view.render(cx);built.length=0;view.render(cx);expect(doc.bufferDisplay).toBe(previous);expect(pending.length).toBe(jobs);
  const late=heldPreparation();
  try {
@@ -526,7 +526,13 @@ test('Highlight is prepared outside render and a replacement keeps the old descr
   view.highlightMode(doc,true,cx);
  } finally {await late.drain();}
  expect(doc.bufferDisplay.key.text).toBe(doc.text);expect(doc.bufferDisplay.revision).toBe(previous.revision+1);
- expect(doc.bufferDisplay.data.lines[2].some((token:any)=>token.text==='Other')).toBe(true);expect(doc.editor).toBe(editor);
+ expect(doc.bufferDisplay.data.lines[2].includes('Other')).toBe(true);expect(doc.editor).toBe(editor);
+ // The real deferred renderer consumes packed pairs without dropping runs.
+ built.length=0;view.render(cx);const list=built.find(el=>el.kind==='DocumentVirtualList');
+ const render=list.calls.find(([name]:any)=>name==='row_render')[1][0];
+ const rows=render({start:0,end:3});expect(rows).toHaveLength(3);
+ expect(shown('Other')).toBe(true);expect(shown('line */')).toBe(true);
+ expect(shown('Preparing highlight')).toBe(false);
 });
 
 test('an active preparation wake failure keeps last good data and retires the request',async()=>{

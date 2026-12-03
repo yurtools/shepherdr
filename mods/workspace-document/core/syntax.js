@@ -157,7 +157,7 @@ export function syntaxTokens(source, lang) {
 // Build and clip individual displayed runs before publication. Even a single
 // multiline token can be very large; emit a checkpoint for every line, and
 // never expand tabs on the invisible tail of a minified line.
-function* lineSteps(text, lang, limit, lineChars = Infinity) {
+function* lineSteps(text, lang, limit, lineChars = Infinity, packed = false) {
  const lines=[[]]; let limited=false, columns=80, width=0, clipped=false, offset=0;
  const lastNewline=text.lastIndexOf('\n');
  for (const token of tokenSteps(text,lang)) {
@@ -178,7 +178,13 @@ function* lineSteps(text, lang, limit, lineChars = Infinity) {
      if(cut>0 && /[\uD800-\uDBFF]/.test(part[cut-1]))cut--;
      part=part.slice(0,cut)+'…';clipped=true;limited=true;
     }
-    lines[lines.length-1].push({kind:token.kind,text:part}); width+=part.length;
+    // Retain pairs of strings for the native view instead of one JS object
+    // per token. A full excerpt may have tens of thousands of runs, and a
+    // foreground GC cycle over that object graph can exceed the slice budget.
+    const line=lines[lines.length-1];
+    if (packed) line.push(token.kind,part);
+    else line.push({kind:token.kind,text:part});
+    width+=part.length;
    }
    if(nl<0) {
     if (clipped && offset+end>lastNewline) return {lines,limited:true,columns:Math.max(columns,width)};
@@ -198,7 +204,7 @@ export function highlightedLines(text, lang, limit=12000) {
 }
 export function* highlightSteps(text, lang) {
  const excerpt=yield* textExcerptSteps(text,PREVIEW.highlightChars,PREVIEW.highlightLines);
- const data=yield* lineSteps(excerpt.text,lang,PREVIEW.highlightLines,PREVIEW.highlightLineChars);
+ const data=yield* lineSteps(excerpt.text,lang,PREVIEW.highlightLines,PREVIEW.highlightLineChars,true);
  data.limited ||= excerpt.limited;
  return data;
 }

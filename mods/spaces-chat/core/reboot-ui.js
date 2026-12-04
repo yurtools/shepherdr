@@ -26,7 +26,7 @@ export const modeLabel = label;
 async function jsonResult(p) {
   const r = await p;
   let v; try { v=JSON.parse(r.stdout); } catch {}
-  must(r.code===0&&v&&!v.error, 'The compatible installed owner helper is unavailable.');
+  must(r.code===0&&v&&!v.error, typeof v?.error==='string'?short(v.error):'The compatible installed owner helper is unavailable.');
   return v;
 }
 async function localId(io) {
@@ -58,7 +58,7 @@ async function scopeOf(io, selected) {
   let owners;
   try { owners=entries.length?freezeOwners(entries):[]; }
   catch { return {owners:[],missing:selected.map(s=>({machine:s.machine,name:s.name,issue:'Ambiguous owner routes — unavailable',count:null}))}; }
-  return {owners:owners.map(o=>({...o,names:o.aliases.map(a=>selected.find(s=>s.machine===a).name),unavailable:entries.find(e=>e.machine===o.machine)?.unavailable??null})),missing};
+  return {owners:owners.map(o=>({...o,names:o.aliases.map(a=>selected.find(s=>s.machine===a).name),unavailable:entries.find(e=>e.machine===o.machine)?.unavailable??null})),missing,reachableRoutes:entries.filter(e=>e.reachable).map(e=>e.machine)};
 }
 
 async function route(io, o, verifyAliases=true) {
@@ -185,6 +185,124 @@ async function refresh(io,s,before, journalOnly=false) {
   refreshPhase(s);
 }
 
+// A cleanup preview is a fresh admission observation, independent of the
+// frozen stop plan. It neither creates a hold nor adopts another controller's
+// confirmation or target set. Old helpers lack the additive cleanup capability.
+function cleanupFact(a) {
+  const c=a?.cleanup;
+  must(c&&Number.isSafeInteger(a.revision)&&a.revision>=0&&typeof c.held==='boolean'&&typeof c.cancelled==='boolean'&&
+    Array.isArray(c.lanes)&&equal(c.lanes,LANES.filter(lane=>c.lanes.includes(lane)))&&equal(c.lanes,a.automaticPending)&&
+    c.held===!!a.hold&&c.cancelled===!!a.hold?.cancelled&&(c.blocked===null||typeof c.blocked==='string'),
+    'Compatible reboot cleanup status is unavailable.');
+  const pending=c.held||c.lanes.length>0;
+  must(!pending&&c.operation===null||pending&&typeof c.operation==='string'&&c.operation===(a.hold??a.last)?.operation,
+    'The exact reboot hold or release receipt is unavailable.');
+  return pending?{operation:c.operation,revision:a.revision,held:c.held,cancelled:c.cancelled,lanes:c.lanes}:null;
+}
+const controllerBlock = s => s?.pending?'An earlier controller action is in flight or unknown. Open managed agent controls to inspect it.':
+  s?.previousPending?'A previous controller receipt is unknown. Inspect it in managed agent controls.':
+  s?.error?'An earlier controller action was refused or its outcome is unknown. Refresh managed agent controls before cleanup.':
+  s?.owners?.some(o=>s.details[o.owner]?.holdUncertain)?'An earlier hold receipt is unknown. Inspect it in managed agent controls.':null;
+async function cleanupObservation(io, owner, scope) {
+  const record=await getStore(io,owner);
+  const {owners,missing,reachableRoutes=[]}=await scopeOf(io,scope);
+  const reports=new Map(), blocked=controllerBlock(record.value);
+  const rows=await Promise.all(owners.map(async o=>{
+    const row={owner:o.owner,name:namesOf(o),machine:o.machine,aliases:o.aliases,reachableAliases:o.aliases.filter(a=>reachableRoutes.includes(a)),session:o.session};
+    if(!o.reachable)return {...row,state:'unknown',candidate:null,reason:o.unavailable??'Unreachable owner'};
+    try {
+      const a=await adm(io,o,{op:'status'}), candidate=cleanupFact(a);
+      reports.set(o.owner,a);
+      return {...row,state:candidate?'pending':blocked||a.cleanup.blocked?'unknown':'clean',candidate,reason:blocked??a.cleanup.blocked};
+    } catch(e){return {...row,state:'unknown',candidate:null,reason:msg(e)};}
+  }));
+  for(const m of missing)rows.push({owner:null,name:m.name,machine:m.machine,aliases:[m.machine],reachableAliases:[],session:null,state:'unknown',candidate:null,reason:m.issue});
+  return {record,owners,missing,reports,view:{revision:record.revision,rows}};
+}
+export function cleanupHeading(view, scope) {
+  if(!view)return {enabled:false,kind:'loading',label:'Checking reboot holds'};
+  const rows=scope.length===1?view.rows.filter(r=>r.aliases.includes(scope[0].machine)).map(r=>
+    r.reachableAliases.includes(scope[0].machine)&&(!scope[0].coreId||scope[0].coreId===r.owner)?r:{...r,state:'unknown',candidate:null}):view.rows;
+  const pending=rows.some(r=>r.state==='pending'), unknown=!rows.length||rows.some(r=>r.state==='unknown');
+  return {enabled:pending,kind:pending?(unknown?'mixed':'pending'):unknown?'unknown':'clean',
+    label:pending?(unknown?'Reboot cleanup available; some owners unknown':'Reboot cleanup available'):unknown?'Reboot hold status unknown':'No reboot hold or disarms'};
+}
+export function cleanupScreen(view) {
+  if(!view)return {lines:[],confirm:false};
+  const pending=view.rows.filter(r=>r.candidate);
+  const confirm=pending.length>0&&!pending.some(r=>r.reason);
+  return {confirm,lines:view.rows.map(r=>{
+    const c=r.candidate;
+    return r.name+(r.owner?' ('+r.owner+')':'')+': '+(c?
+      (c.held?(c.cancelled?'Cancelled hold ':'Hold '):'Released preparation ')+c.operation+' · '+(c.lanes.length?'Restore '+c.lanes.join(', '):'No disarmed lanes')+(r.reason?' · Blocked: '+r.reason:''):
+      r.state==='clean'?'No hold or disarms':'Unknown — not included. '+(r.reason??'Unavailable'));
+  })};
+}
+const cleanupReceipt = c => ({operation:c.operation,revision:c.revision,held:c.held,lanes:c.lanes});
+const hasCleanupReceipt = (a,c) => {
+  const r=a?.last?.cleanup;
+  return r&&a.last.operation===c.operation&&Number.isSafeInteger(a.revision)&&a.revision>c.revision&&r.operation===c.operation&&r.revision===c.revision&&r.held===c.held&&equal(r.lanes,c.lanes);
+};
+function mergeCleanup(s,o,a) {
+  const d=s.details[o.owner];
+  if(!d)return; // a different recorded scope, never adopt this owner
+  d.admission=a;d.fresh=false;d.holdUncertain=false;d.issue=null;
+  invalidate(s);refreshPhase(s);
+}
+async function inspectCleanup(io,record) {
+  const s=clone(record.value), p=s.pending;
+  try{
+    const a=await adm(io,p.route,{op:'status'});
+    must(hasCleanupReceipt(a,p.candidate),'No exact cleanup receipt is verified. Inspect the owner journal; never replay the action.');
+    mergeCleanup(s,p.route,a);s.pending=null;s.error=null;
+    return stateView(await putStore(io,record,p.temporary?null:s));
+  }catch(e){s.error=msg(e);return stateView({...record,value:s});}
+}
+async function runCleanup(io,owner,request) {
+  const obs=await cleanupObservation(io,owner,request.scope);
+  const {view}=obs;
+  must(equal(request.confirmation,view),'The selected owners, holds or disarms changed. Refresh and confirm again.');
+  must(cleanupScreen(view).confirm,'Cleanup is blocked. Inspect the exact owner or controller receipt in managed agent controls.');
+  let record=obs.record, s=record.value;
+  const temporary=!s;
+  if(temporary){
+    // A durable pending record also covers a hold with no local controller.
+    // This is an inspection-only preview, not an adopted frozen plan.
+    s={version:1,operation:'cleanup-'+record.nonce,mode:CHECKPOINT,owners:obs.owners,missing:obs.missing,
+      details:Object.fromEntries(obs.owners.map(o=>[o.owner,{...newDetail(),admission:obs.reports.get(o.owner)??null}])),
+      plans:{},plan:null,confirmation:null,phase:'preview',pending:null};
+  }else s=clone(s);
+  let error=null;
+  for(const row of view.rows.filter(r=>r.candidate)){
+    const o=obs.owners.find(o=>o.owner===row.owner), c=row.candidate;
+    // Persist one exact owner request before dispatch. No later owner is
+    // touched after refusal, supersession or uncertain transport.
+    resetFresh(s);invalidate(s);
+    s.pending={op:'cleanup',route:o,candidate:c,temporary};
+    record=await putStore(io,record,s);
+    const before=async()=>must((await getStore(io,owner)).revision===record.revision,'Another view superseded cleanup. Inspect its outcome.');
+    let invoked=false;
+    try{
+      const a=await adm({...io,invoke:(argv,machine)=>{invoked=true;return io.invoke(argv,machine);}},o,{op:'cleanup',...cleanupReceipt(c)},before);
+      if(typeof a.cleanupRefused==='string'&&a.cleanupRefused)error=short(a.cleanupRefused);
+      else{
+        must(hasCleanupReceipt(a,c),'The exact owner cleanup receipt is unavailable. Inspect it; never replay.');
+        mergeCleanup(s,o,a);
+      }
+    }catch(e){
+      // Never discard a pending receipt merely because the response failed.
+      if(invoked)throw Error(msg(e)+' · Cleanup outcome unknown. Open managed agent controls to inspect; never replay.');
+      // A verified pre-invocation route/CAS refusal did not reach the owner.
+      error=msg(e);
+    }
+    s.pending=null;s.error=error;
+    try{record=await putStore(io,record,temporary?null:s);}
+    catch(e){throw Error(msg(e)+' · Controller cleanup receipt unavailable. Open managed agent controls to inspect.');}
+    if(error)break;
+  }
+  return {...(await cleanupObservation(io,owner,request.scope)).view,error};
+}
+
 // Each explicit effect reserves the controller revision DURABLY before any
 // owner call. A crashed controller is never replayed. Cancel can supersede
 // an in-flight step; owner-side cancellation cannot undo admitted effects.
@@ -192,6 +310,8 @@ async function refresh(io,s,before, journalOnly=false) {
 export async function rebootUiAction(io,request) {
   must(request && typeof request.op==='string','Invalid preparation action.');
   const owner=await localId(io);
+  if(request.op==='cleanup-status')return (await cleanupObservation(io,owner,request.scope)).view;
+  if(request.op==='cleanup')return runCleanup(io,owner,request);
   let record=await getStore(io,owner), s=record.value;
   if(request.op==='open'){
     // Cached readiness is never current evidence, including reopening a
@@ -211,6 +331,10 @@ export async function rebootUiAction(io,request) {
   }
   must(s && request.revision===record.revision,'The preparation changed. Reopen before acting.');
   const op=request.op;
+  if(s.pending?.op==='cleanup'){
+    must(op==='refresh','Inspect the exact cleanup receipt before any other preparation action.');
+    return inspectCleanup(io,record);
+  }
   if(op==='discard'){
     must(!s.pending&&['preview','released'].includes(s.phase)&&!(s.phase==='released'&&s.owners.some(o=>startupClaim(s.details[o.owner],s))),'Cancel and release the exact holds, and inspect any outstanding startup claim before closing.');
     return stateView(await putStore(io,record,null));
@@ -409,7 +533,7 @@ export function preparationScreen(view, scope) {
   }
   if(s.phase!=='preview'||s.pending){
     actions.push(make('refresh',s.pending?'Inspect unknown action':'Refresh verification'));
-    if(s.phase!=='released'||s.pending)actions.push(make('cancel','Cancel preparation'));
+    if(s.pending?.op!=='cleanup'&&(s.phase!=='released'||s.pending))actions.push(make('cancel','Cancel preparation'));
     if(!s.pending&&['holding','prepared'].includes(s.phase)&&(!s.plan||s.plan.invalidated)&&s.owners.some(o=>activeHold(s.details[o.owner],s)&&!s.details[o.owner].admission.claim&&!s.details[o.owner].admission.hold.cancelled))
       actions.push(make('freeze',s.plan?'Freeze changed scope again':'Freeze exact target preview',{},'yellow'));
     if(!s.pending&&s.phase==='prepared'&&s.mode===STOP_NOW&&s.plan&&!s.plan.invalidated&&!s.confirmation&&!s.missing.length&&s.plan.owners.some(o=>o.frozen))
@@ -429,7 +553,7 @@ export function preparationScreen(view, scope) {
     s.mode===STOP_NOW&&s.phase==='prepared'&&!s.confirmation?'Review the full frozen identity set below. Confirming does not stop anything; each subsequent stop is a separate deliberate step.':null,
     s.confirmation?'Scope confirmed. Each per-terminal Stop action can abruptly end work. Observed drift requires a new freeze and confirmation.':null,
     s.previousPending?'Previous controller action outcome remains unknown: '+s.previousPending.op+'. Inspect the owner receipt; never replay it.':null,
-    s.pending?'An action may still be in flight or have an unknown outcome. Never replay it. Inspect or cancel; cancellation cannot undo an admitted call.':null,
+    s.pending?.op==='cleanup'?'Cleanup may still be in flight or its outcome may be unknown. Inspect the exact owner receipt. Never replay it.':s.pending?'An action may still be in flight or have an unknown outcome. Never replay it. Inspect or cancel; cancellation cannot undo an admitted call.':null,
     s.plan?.invalidated?(s.phase==='released'?'The old frozen plan is no longer a preparation. Its target history is retained.':'Confirmation is invalidated. Observe and freeze again before any further stop.'):null,
     s.error?'Action refused or outcome unknown: '+s.error:null,
     s.phase!=='preview'&&s.phase!=='released'?'Closing this dialog does not release any hold. Cancel prevents further steps; release only after claims settle.':null,

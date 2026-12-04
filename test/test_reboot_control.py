@@ -98,6 +98,26 @@ class Control(unittest.TestCase):
     def rows(self, r):
         return {x['info']['address']: x for x in r['plan']['targets']}
 
+    def test_cleanup_refuses_unverified_stop_receipt_even_after_claim_inspection(self):
+        self.freeze(); self.confirm()
+        def lost(_address):
+            raise B.Unknown('Lost receipt')
+        self.core.effect=lost
+        self.stop()
+        status=A.status(CORE)
+        self.assertIn('Outstanding reboot-stop',status['cleanup']['blocked'])
+        A.control('cancel',self.op,CORE)
+        self.call('abandon',target=self.target,inspected=True)
+        status=A.status(CORE)
+        self.assertIsNone(status['claim'])
+        self.assertIn('Unverified stop',status['cleanup']['blocked'])
+        r=A.owner_call(dict(version=1,owner=CORE,op='cleanup',operation=self.op,
+                            revision=status['revision'],held=True,lanes=list(A.LANES)),CORE)
+        self.assertIn('Unverified stop',r['cleanupRefused'])
+        self.assertEqual(A.status(CORE),status)
+        self.assertEqual(self.core.stops,['t1'])
+        self.assertEqual(self.core.launches,[])
+
     def test_full_identity_confirmation_exact_capability_unchanged(self):
         self.feature()
         self.worker()

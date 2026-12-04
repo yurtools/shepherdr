@@ -1,10 +1,10 @@
 // Native counterpart of the web Spaces sheet. The shared controller and
 // presentation are also used by the service; no Assistant is involved.
-import { div } from 'gpui-kit';
+import { div, svg } from 'gpui-kit';
 import { v_flex, h_flex } from 'gpui-base';
 import { theme, props, openOverlay, closeOverlay, hc, exec } from 'herdr';
 import { button, red, amber, TEXT, RADIUS } from './ui.js';
-import { rebootUiAction, preparationScreen } from './core/reboot-ui.js';
+import { rebootUiAction, preparationScreen, cleanupHeading, cleanupScreen } from './core/reboot-ui.js';
 
 export const rebootScope = (machines, look, links=[]) => machines.map(m=>({machine:m??null,name:look(m).name,coreId:links.find(x=>x.name===m)?.id||undefined}));
 export function openReboot(scope) {
@@ -26,6 +26,24 @@ export function rebootButton(id, scope, t, collapsed=false, top=false) {
     .child(top&&!collapsed?(recorded?'⏻ Prep':'⏻ Reboot'):'⏻')
     .when(recorded,el=>el.text_color(amber()).accessibility_label('Managed agent controls for Spaces, recorded preparation; open to verify')),action);
 }
+export function cleanupButton(id, scope, t, view, collapsed=false, top=false, words=false) {
+  const status=cleanupHeading(view,scope), unknown=['mixed','unknown'].includes(status.kind);
+  const label='Release reboot hold for '+(top?'Spaces':scope[0]?.name??'This computer')+' · '+status.label;
+  const action=()=>openOverlay({mod:'spaces-chat',kind:'dialog',frame:'none',width:550,height:550,props:{view:'reboot-cleanup',scope}});
+  const el=div().id(id).relative().h(collapsed?18:22).w(words?60:collapsed?18:22).flex_none().rounded(RADIUS.control).flex().items_center().justify_center()
+    .accessibility_label(label).text_color(status.enabled?amber():t.dim)
+    .on_mouse_down('left',(_e,cx)=>cx.stop_propagation())
+    .gap(3).child(svg('mods/spaces-chat/release-hold.svg').size(collapsed?12:14))
+    .when(words,e=>e.child('Release'))
+    .when(unknown,e=>e.child(div().absolute().right(0).top(0).text_size(9).font_semibold().text_color(amber()).child('?')))
+    .when(status.kind==='loading',e=>e.opacity(0.45))
+    .on_click((_e,cx)=>{cx.stop_propagation();if(status.enabled)action();});
+  return status.enabled?keyActivate(el.cursor_pointer().hover(s=>s.bg(t.hover)),action):el;
+}
+export const readCleanup = scope => rebootUiAction(nativeIo,{op:'cleanup-status',scope});
+export const cleanupChange = () => localStorage.getItem('reboot.cleanup.changed')??'';
+const noteCleanupChange = () => localStorage.setItem('reboot.cleanup.changed',String(Date.now())+'-'+Math.random());
+
 // Native herdr.exec takes milliseconds; match the service adapter’s 45-second
 // per-helper deadline, not a deadline for the whole multi-owner action.
 const nativeIo={hc,invoke:(argv,on)=>exec(argv[0],argv.slice(1),{on,timeout:45_000})};
@@ -45,14 +63,14 @@ export class RebootDialog {
   }
   go(req,cx) {
     if(this.busy)return;
-    this.busy=true;this.error='';cx.notify();
+    this.busy=true;this.error='';if(req.op!=='open')noteCleanupChange();cx.notify();
     cx.spawn(async cx=>{
       try{
         const view=this.view=await rebootUiAction(nativeIo,req);noteRecorded(view);
         if(view.state?.ready)cx.timer.after(15000,cx=>{if(this.view===view){this.view={...view,state:{...view.state,ready:false}};cx.notify();}});
       }
       catch(e){this.error=String(e?.message??e).slice(0,300);this.view=null;}
-      finally{this.busy=false;cx.notify();}
+      finally{this.busy=false;if(req.op!=='open')noteCleanupChange();cx.notify();}
     });
   }
   closeDialog(){if(!this.busy)closeOverlay(this.p.overlay);}
@@ -93,5 +111,52 @@ export class RebootDialog {
       .child(h_flex().items_center().justify_between().gap(6)
         .child(para(this.busy?'Checking owner receipts…':'Closing never releases a hold.',t.dim).flex_1())
         .child(this.busy?closer:keyActivate(closer,()=>this.closeDialog())));
+  }
+}
+
+// The explicit confirmation is built from a fresh owner read, not the header
+// cache. Closing (including Escape) has no owner effect.
+export class CleanupDialog {
+  init(cx){
+    this.p=props()??{};this.scope=this.p.scope??[];this.view=null;this.error='';this.busy=false;this.completed=false;
+    this.go(false,cx);
+  }
+  go(confirm,cx){
+    if(this.busy||confirm&&(!cleanupScreen(this.view).confirm||this.error||this.completed))return;
+    this.busy=true;this.error='';this.completed=false;cx.notify();
+    if(confirm)noteCleanupChange();
+    cx.spawn(async cx=>{
+      try{
+        const next=await rebootUiAction(nativeIo,confirm?{op:'cleanup',scope:this.scope,confirmation:this.view}:{op:'cleanup-status',scope:this.scope});
+        this.view=next;this.error=next.error??'';this.completed=confirm&&!this.error;
+        if(confirm)await readRecordedPreparation();
+      }catch(e){this.error=String(e?.message??e).slice(0,300);this.view=null;}
+      finally{this.busy=false;if(confirm)noteCleanupChange();cx.notify();}
+    });
+  }
+  closeDialog(){if(!this.busy)closeOverlay(this.p.overlay);}
+  inspect(){if(!this.busy){this.closeDialog();openReboot(this.scope);}}
+  render(cx){
+    const t=theme(), screen=cleanupScreen(this.view);
+    const para=(s,color=t.muted)=>div().w_full().text_size(TEXT.body).text_color(color).child(s);
+    const action=(id,label,fn,disabled=false,kind='secondary')=>{
+      const el=button(id,label,{kind,disabled,onClick:(_e,cx)=>fn(cx)}).accessibility_label(label);
+      return disabled?el:keyActivate(el,fn);
+    };
+    return v_flex().id('reboot-cleanup-dialog').size_full().min_h(0).gap(10).p(18).bg(t.popover).rounded(10).border_1().border_color(t.border)
+      .on_key_down(e=>{if(e.key==='escape')this.closeDialog();})
+      .child(div().font_semibold().text_size(TEXT.title).text_color(t.foreground).child('Release reboot hold'))
+      .child(para('Cancel and release only the holds listed below. Restore only reboot-disarmed automatic lanes, subject to your existing settings. No agent is stopped, resumed or replayed.'))
+      .child(v_flex().flex_1().min_h(0).gap(8).overflow_y_scrollbar()
+        .when(this.busy,e=>e.child(para('Checking exact owner receipts…')))
+        .when(!!this.error,e=>e.child(para(this.error,red())))
+        .when(this.completed,e=>e.child(para('Cleanup receipt received. Fresh status below.',t.foreground)))
+        .children(screen.lines.map(line=>para(line,t.foreground))))
+      .child(h_flex().gap(6).items_center()
+        .child(action('cleanup-inspect','Inspect managed controls',()=>this.inspect(),this.busy))
+        .child(action('cleanup-refresh','Refresh status',cx=>this.go(false,cx),this.busy)))
+      .child(h_flex().justify_between().items_center().gap(6)
+        .child(action('cleanup-cancel',this.completed?'Close':'Cancel',()=>this.closeDialog(),this.busy))
+        .child(action('cleanup-confirm','Release reboot hold',cx=>this.go(true,cx),this.busy||!screen.confirm||!!this.error||this.completed,'primary')));
   }
 }

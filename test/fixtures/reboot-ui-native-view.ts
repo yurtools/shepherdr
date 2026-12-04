@@ -6,3 +6,5 @@ v=await rebootAction(f.hub,{op:'preview',revision:v.revision,scope:fixtureScope,
 v=await rebootAction(f.hub,{op:'hold',revision:v.revision})
 v=await rebootAction(f.hub,{op:'freeze',revision:v.revision})
 console.log('export const view='+JSON.stringify(v)+';\nexport const scope='+JSON.stringify(fixtureScope)+';')
+
+console.log('export const cleanup='+JSON.stringify(await rebootAction(f.hub,{op:'cleanup-status',scope:fixtureScope}))+';');

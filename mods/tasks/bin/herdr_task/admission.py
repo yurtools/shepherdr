@@ -88,6 +88,19 @@ def valid(d):
                  and type(d['claim'].get('at')) is int and type(d['claim'].get('epoch')) is int))
 
 
+def valid_cleanup_receipt(d):
+    last = d['last']
+    if not last or 'cleanup' not in last:
+        return True
+    r = last['cleanup']
+    return (isinstance(r, dict) and set(r) == {'operation', 'revision', 'held', 'lanes'}
+            and r['operation'] == last['operation']
+            and type(r['revision']) is int and 0 <= r['revision'] < d['revision']
+            and type(r['held']) is bool and isinstance(r['lanes'], list)
+            and r['lanes'] == [lane for lane in LANES if lane in r['lanes']]
+            and bool(r['held'] or r['lanes']))
+
+
 def valid_plans(d):
     # New fields are optional for accepted stage-2 journals. Do not treat a
     # malformed stage-3 record as an empty history or permit start/release.
@@ -110,7 +123,7 @@ def read(root):
     except (OSError, ValueError) as e:
         raise Refused('The owner admission journal cannot be read safely.') from e
     from .reboot_startup import valid_receipts
-    if not valid(d) or not valid_plans(d) or not valid_receipts(d):
+    if not valid(d) or not valid_cleanup_receipt(d) or not valid_plans(d) or not valid_receipts(d):
         raise Refused('The owner admission journal is invalid or from an unsupported version.')
     return d
 
@@ -271,11 +284,96 @@ def status(owner=None):
         return report(d)
 
 
+def cleanup_candidate(d):
+    """Only disarms made by the exact reboot barrier, never settings."""
+    hold = d['hold']
+    lanes = [lane for lane in LANES if d['lanes'][lane] is None]
+    operation = (hold or d['last'] or {}).get('operation')
+    blocked = None
+    if hold or lanes:
+        if not operation:
+            blocked = 'The reboot disarms have no exact release receipt.'
+        elif d['claim']:
+            c = d['claim']
+            blocked = f"Outstanding {c['kind']} claim ({c['phase']}). Inspect its exact outcome."
+        else:
+            # Do not reinterpret any uncertain stop/resume as settled. The
+            # manual inspection/recovery dialog remains available.
+            for p in d.get('rebootPlans', {}).values():
+                if p['operation'] != operation:
+                    continue
+                for t in p['targets'].values():
+                    resume = t['resume']
+                    if (t['dispatch'] in ('attempted', 'receipted', 'uncertain') and t['state'] != 'verified-stopped'
+                            or isinstance(resume, dict) and resume['state'] in ('dispatching', 'unknown')):
+                        blocked = 'Unverified stop or resume receipt. Inspect the exact target in managed agent controls.'
+                        break
+                if blocked:
+                    break
+    elif d['claim'] and d['claim'].get('startupInvalidated'):
+        blocked = 'An outstanding claim predates this core. Inspect its exact outcome.'
+    return dict(operation=operation if hold or lanes else None, held=bool(hold),
+                cancelled=bool(hold and hold['cancelled']), lanes=lanes, blocked=blocked)
+
+
 def report(d):
     return {**{k: v for k, v in d.items() if k not in ('version','rebootPlans','startupRecoveries')}, 'version': VERSION, 'state': ('draining' if d['claim'] else 'held') if d['hold'] else 'released',
             'admissionDrained': d['claim'] is None, 'automaticPending': [k for k,v in d['lanes'].items() if v is None],
             'startupRecovery': (d.get('startupRecoveries', {}).get((d['last'] or {}).get('operation'))),
+            'cleanup': cleanup_candidate(d),
             'ready': False}  # inventory and verified exits are a different stage
+
+
+def apply_control(d, action, operation, lane=None, revision=None, fact=None):
+    """Existing exact admission transitions, inside the caller's journal lock."""
+    from .reboot_startup import stamp_fields
+    hold = d['hold']
+    if action == 'hold':
+        if hold:
+            if hold['operation'] != operation:
+                raise Refused('A different preparation operation already holds this owner.')
+            return False
+        if type(revision) is not int or revision != d['revision']:
+            raise Refused('The owner admission state changed. Refresh before preparing.')
+        # Do not reuse an ended operation ID (late controller retry).
+        if (operation in d.get('startupRecoveries', {}) or d['last'] and d['last']['operation'] == operation or
+                any(p['operation'] == operation for p in d.get('rebootPlans', {}).values())):
+            raise Refused('This preparation operation already ended.')
+        d['epoch'] += 1
+        at = base.now()
+        d['hold'] = dict(operation=operation, at=at, cancelled=False, **stamp_fields(fact, at))
+        d['lanes'] = dict.fromkeys(LANES)
+    elif action in ('cancel', 'release'):
+        if action == 'release' and not hold and d['last'] and d['last']['operation'] == operation:
+            return False
+        if not hold or hold['operation'] != operation:
+            raise Refused('The exact preparation operation no longer holds this owner.')
+        if action == 'cancel':
+            if hold['cancelled']:
+                return False
+            hold['cancelled'] = True
+        else:
+            if d['claim']:
+                raise Refused(BUSY)
+            at = base.now()
+            released = stamp_fields(fact, at)
+            d['last'] = dict(operation=operation, releasedAt=at, preparedAt=hold['at'],
+                             releaseGeneration=released['generation'], releaseBootAt=released.get('bootAt'))
+            for key in ('generation', 'bootAt'):
+                if key in hold:
+                    d['last'][key] = hold[key]
+            d['hold'] = None
+    elif action == 'rearm':
+        if hold or d['claim'] or not d['last'] or d['last']['operation'] != operation:
+            raise Refused('Release the exact preparation operation and settle its claims first.')
+        if lane not in REARMABLE:
+            raise Refused('This lane requires deliberate individual recovery, not bulk rearming.')
+        if d['lanes'][lane] is not None:
+            return False
+        d['lanes'][lane] = base.now()
+    else:
+        raise Refused('Unknown preparation operation.')
+    return True
 
 
 def control(action, operation, owner=None, lane=None, revision=None):
@@ -283,57 +381,49 @@ def control(action, operation, owner=None, lane=None, revision=None):
         raise Refused('Supply an exact preparation operation ID.')
     # Capture generation outside the short journal transaction. If absent,
     # a newly created hold cannot be auto-cleared on timestamp alone.
-    from .reboot_startup import stamp, stamp_fields
+    from .reboot_startup import stamp
     fact = stamp(owner) if action in ('hold', 'release') else None
     with transaction(owner) as (root, d):
-        hold = d['hold']
-        if action == 'hold':
-            if hold:
-                if hold['operation'] != operation:
-                    raise Refused('A different preparation operation already holds this owner.')
-                return report(d)
-            if type(revision) is not int or revision != d['revision']:
-                raise Refused('The owner admission state changed. Refresh before preparing.')
-            # Do not reuse an ended operation ID (late controller retry).
-            if (operation in d.get('startupRecoveries', {}) or d['last'] and d['last']['operation'] == operation or
-                    any(p['operation'] == operation for p in d.get('rebootPlans', {}).values())):
-                raise Refused('This preparation operation already ended.')
-            d['epoch'] += 1
-            at = base.now()
-            d['hold'] = dict(operation=operation, at=at, cancelled=False, **stamp_fields(fact, at))
-            d['lanes'] = dict.fromkeys(LANES)
-        elif action in ('cancel', 'release'):
-            if action == 'release' and not hold and d['last'] and d['last']['operation'] == operation:
-                return report(d)
-            if not hold or hold['operation'] != operation:
-                raise Refused('The exact preparation operation no longer holds this owner.')
-            if action == 'cancel':
-                if hold['cancelled']:
-                    return report(d)
-                hold['cancelled'] = True
-            else:
-                if d['claim']:
-                    raise Refused(BUSY)
-                at = base.now()
-                released = stamp_fields(fact, at)
-                d['last'] = dict(operation=operation, releasedAt=at, preparedAt=hold['at'],
-                                 releaseGeneration=released['generation'], releaseBootAt=released.get('bootAt'))
-                for key in ('generation', 'bootAt'):
-                    if key in hold:
-                        d['last'][key] = hold[key]
-                d['hold'] = None
-        elif action == 'rearm':
-            if hold or d['claim'] or not d['last'] or d['last']['operation'] != operation:
-                raise Refused('Release the exact preparation operation and settle its claims first.')
-            if lane not in REARMABLE:
-                raise Refused('This lane requires deliberate individual recovery, not bulk rearming.')
-            if d['lanes'][lane] is not None:
-                return report(d)
-            d['lanes'][lane] = base.now()
-        else:
-            raise Refused('Unknown preparation operation.')
-        write(root, d)
+        if apply_control(d, action, operation, lane, revision, fact):
+            write(root, d)
         return report(d)
+
+
+def cleanup(owner, payload):
+    """One explicit cancel/release/rearm transaction. No managed effects.
+    A known refusal is receipted separately from a lost/uncertain write.
+    """
+    operation, revision, lanes, held = (payload.get(k) for k in ('operation', 'revision', 'lanes', 'held'))
+    def refuse(reason):
+        return dict(owner=owner, cleanupRefused=reason)
+    if (not identifier(operation) or type(revision) is not int or type(held) is not bool
+            or not isinstance(lanes, list) or lanes != [lane for lane in LANES if lane in lanes]
+            or not (held or lanes)):
+        return refuse('Supply the exact observed hold, revision and reboot-disarmed lanes.')
+    from .reboot_startup import stamp
+    fact = stamp(owner) if held else None
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(executing())
+        except Refused:
+            return refuse(BUSY)
+        with transaction(owner) as (root, d):
+            candidate = cleanup_candidate(d)
+            if (revision != d['revision'] or operation != candidate['operation']
+                    or held != candidate['held'] or lanes != candidate['lanes']):
+                return refuse('The exact owner hold or automatic lanes changed. Refresh and confirm again.')
+            if candidate['blocked']:
+                return refuse(candidate['blocked'])
+            if held:
+                apply_control(d, 'cancel', operation)
+                apply_control(d, 'release', operation, fact=fact)
+            for lane in lanes:
+                apply_control(d, 'rearm', operation, lane=lane)
+            # Keep the owner receipt beside the exact release. No new plan,
+            # no changes to task settings, receipts or saved sessions.
+            d['last']['cleanup'] = dict(operation=operation, revision=revision, held=held, lanes=lanes)
+            write(root, d)
+            return report(d)
 
 
 def expected_scope(owner, epoch):
@@ -623,6 +713,7 @@ def owner_call(payload, owner):
     action = payload.get('op')
     fields = {'status': (), 'startup': (), 'hold': ('operation', 'revision'), 'cancel': ('operation',),
               'release': ('operation',), 'rearm': ('operation', 'lane'),
+              'cleanup': ('operation', 'revision', 'held', 'lanes'),
               'claim': ('kind', 'lane', 'born', 'epoch', 'pending', 'terminal', 'created'), 'finish': ('token', 'outcome'),
               'dispatch': ('token', 'argv'), 'first-effect': ('token', 'phase'), 'restart': ('old', 'argv', 'chat', 'resume', 'automatic'), 'check-restart': ('token',), 'resolve': ('token', 'revision', 'inspected')}
     if action not in fields or set(payload) - {'version', 'owner', 'op', *fields[action]}:
@@ -632,6 +723,8 @@ def owner_call(payload, owner):
     if action == 'startup':
         from .reboot_startup import reconcile
         return reconcile(owner)
+    if action == 'cleanup':
+        return cleanup(owner, payload)
     if action in ('hold', 'cancel', 'release', 'rearm'):
         return control(action, payload.get('operation'), owner, payload.get('lane'), payload.get('revision'))
     if action == 'claim':

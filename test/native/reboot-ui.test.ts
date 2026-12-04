@@ -46,7 +46,7 @@ mock.module('herdr', () => fakeHerdr({
     }
   },
 }))
-const { RebootDialog, rebootButton, readRecordedPreparation } = await import('../../mods/spaces-chat/reboot.js')
+const { RebootDialog, rebootButton, readRecordedPreparation, CleanupDialog, cleanupButton, readCleanup } = await import('../../mods/spaces-chat/reboot.js')
 beforeEach(() => {
   f = fakeOwners(); calls = []; overlay = null; stored = new Map(); closed = []; timeoutBefore = () => false
   ;(globalThis as any).localStorage = { getItem: (k: string) => stored.get(k), setItem: (k: string, v: string) => stored.set(k, v) }
@@ -202,4 +202,41 @@ test('lost owner stop reply invalidates confirmation and exposes the uncertain c
   expect(f.calls.filter(c => c.op === 'stop')).toHaveLength(1)
   expect(calls.every(c => c.timeout === DEADLINE_MS)).toBe(true)
   console.log('Lost owner reply: confirmation invalidated; refresh used status/reconcile; 1 fake local stop, unresolved claim retained')
+})
+
+test('native cleanup heading states, exact confirmation, Cancel and duplicate activation', async () => {
+  const scope=fixtureScope.slice(0,1)
+  const heading=(view:any,collapsed=false)=>cleanupButton('fixture-cleanup',scope,theme,view,collapsed,true)
+  const ctx={stop_propagation(){},notify(){},timer:{after(){}},spawn:(fn:any)=>{work=fn(ctx)}}
+  let work:Promise<void>
+  const clean=await readCleanup(scope)
+  const disabled=heading(clean,true)
+  expect(disabled.calls).toContainEqual(['accessibility_label',['Release reboot hold for Spaces · No reboot hold or disarms']])
+  expect(handler(disabled,'on_key_down')).toBeUndefined()
+  handler(disabled,'on_click')!({},ctx)
+  expect(overlay).toBeNull()
+  const o=f.state['core-local']
+  o.last={operation:'released-demo'};o.revision++
+  o.lanes.scheduler=null
+  const released=await readCleanup(scope)
+  const active=heading(released,true)
+  expect(handler(active,'on_key_down')).toBeDefined()
+  handler(active,'on_click')!({},ctx)
+  expect(overlay.props).toMatchObject({view:'reboot-cleanup',scope})
+  let dialog:any=new CleanupDialog()
+  dialog.init(ctx);await work!
+  expect(text(dialog.render(ctx))).toContain('Released preparation released-demo · Restore scheduler')
+  dialog.closeDialog()
+  expect(o.lanes.scheduler).toBeNull()
+  expect(f.calls.filter(c=>c.op==='cleanup')).toHaveLength(0)
+  dialog=new CleanupDialog();dialog.init(ctx);await work!
+  built.length=0;dialog.render(ctx)
+  const confirm=byId('cleanup-confirm')
+  handler(confirm,'on_click')!({},ctx)
+  dialog.go(true,ctx)
+  await work!
+  expect(dialog.error).toBe('')
+  expect(f.calls.filter(c=>c.op==='cleanup')).toHaveLength(1)
+  expect(text(dialog.render(ctx))).toContain('No hold or disarms')
+  expect(handler(heading(await readCleanup(scope)),'on_key_down')).toBeUndefined()
 })

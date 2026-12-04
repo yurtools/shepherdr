@@ -34,6 +34,7 @@ unsupported layout, and unknown operation fail closed.
 | cancel | operation | Record cancellation; does not lift the start barrier. |
 | release | operation | Release that exact hold only after admitted operations settle. No dispatch, replay, resume or rearm. |
 | rearm | operation (last released ID), lane | Explicitly resume the selected automatic behavior, separately from release. |
+| cleanup | operation, revision, held, lanes (exact ordered reboot-disarmed lane list) | Explicit revision-checked cancel/release/rearm for one verified owner, under its execution and journal locks. Restores only the listed still-disarmed lanes; refuses outstanding claims and unverified stop/resume receipts. No replay or dispatch. |
 | resolve | token, revision, inspected: true | Explicit owner reconciliation while held (or for an exact startup-invalidated claim), after inspecting the specific unresolved claim. Refused while its owner execution lock is held. Never proof of exit or permission to repeat an unknown dispatch. |
 
 `state` is `released`, `draining` (held, unresolved claim), or `held`
@@ -42,13 +43,21 @@ unsupported layout, and unknown operation fail closed.
 complete inventory and verified exits with the held barrier and no
 outstanding claims, on every selected owner.
 
+A compatible status includes a `cleanup` candidate (operation, held/cancelled,
+remaining lane names, and a refusal reason if any). The shortcut uses the
+existing cancel, release and per-lane rearm transitions in one short journal
+transaction; it persists the exact cleanup receipt under the release record.
+Owner drift or a live lock returns an explicit refusal without mutation.
+A missing receipt is not proof of refusal or permission to repeat an action.
+Older helpers without this candidate capability are unknown to the shortcut.
+
 The journal and two locks live at the owner's **state** root in
 `reboot-admission/` (see `layout.Where.reboot_admission` and
 `core/paths.js`). This is a new state kind with no legacy predecessor.
 It stays at that root even before/after migration, so a migration cannot move
 an active lock. An atomic replace, file fsync and directory fsync persist
 each transition; there is no lease or age-based clearing. The verified new-core startup
-transition below is the only automatic release/rearm; there is no change to resource limits, queue limits, automation enabled/paused
+transition below is the only automatic release/rearm; *deliberate* cleanup is a separate confirmation; there is no change to resource limits, queue limits, automation enabled/paused
 settings, approvals or account settings. Scratch tests isolate their stores.
 A real owner cannot bypass the journal by changing its task-store selection.
 

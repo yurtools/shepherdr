@@ -28,6 +28,7 @@ t="${HC_TERMINAL_ID:-}"
 case "$t" in */*|*..*) exit 0 ;; esac
 d="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/chat-asks"
 flag="$d/open/$t"
+case "$0" in */*) script_dir=${0%/*} ;; *) script_dir=. ;; esac
 
 # The chat's flag was touched in the last 15 seconds.
 fresh() {
@@ -53,27 +54,56 @@ id="$t.$(date +%s).$$"
 req="$d/req/$id.json"
 ans="$d/ans/$id.json"
 end="$d/end/$id"
-done_() { rm -f "$req" "$req.tmp" "$ans" "${req%.json}.context" "${req%.json}.status" "${req%.json}.advice" "$d/../approvals/pending/$id.json" "$d/../approvals/advice/$id.json"; exit 0; }
+# Remove the staged input first: the startup fallback can consume those bytes
+# only once, and must never recreate a request after this cleanup.
+done_() { rm -f "$req.tmp" "$req" "$ans" "${req%.json}.context" "${req%.json}.status" "${req%.json}.advice" "$d/../approvals/pending/$id.json" "$d/../approvals/advice/$id.json"; exit 0; }
 # Over without a decision from here: why, for the card's quiet line, then go.
 ended() { printf '%s\n' "$1" > "$end.tmp" 2>/dev/null && mv "$end.tmp" "$end" 2>/dev/null; done_; }
 # Claude stops the hook itself when its prompt is refused or interrupted in the terminal.
 trap 'ended "$(how declined)"' TERM INT HUP
 mkdir -p "$d/req" "$d/ans" "$d/end" 2>/dev/null || exit 0
 find "$d/end" -type f -mmin +1440 -delete 2>/dev/null
-cat > "$req.tmp" 2>/dev/null && mv "$req.tmp" "$req" 2>/dev/null || done_
+cat > "$req.tmp" 2>/dev/null || done_
 
 # Local policy makes explicit remembered grants, delegated reviews, and native Codex review
 # available without an agent editing its own settings. Missing policy support keeps manual cards.
-policy="$(dirname "$0")/approval-policy.py"
+policy="$script_dir/approval-policy.py"
+publish_fallback() {
+  [ ! -f "$req.tmp" ] || mv "$req.tmp" "$req" 2>/dev/null || [ -f "$req" ]
+}
+policy_error() {
+  python3 "$policy" status-error --request "$req" >/dev/null 2>&1 || rm -f "${req%.json}.status"
+}
+deliver_answer() {
+  if [ -f "$ans" ]; then cat "$ans" 2>/dev/null; done_; fi
+}
 policy_check() {
   [ -f "$policy" ] || return
   # The helper publishes request-bound status and claims an answer exclusively. A person's
   # concurrent answer wins unchanged, including against a native Auto-review handoff.
-  python3 "$policy" evaluate --request "$req" --terminal "$t" --respond >/dev/null 2>&1 ||
-    python3 "$policy" status-error --request "$req" >/dev/null 2>&1 || rm -f "${req%.json}.status"
-  if [ -f "$ans" ]; then cat "$ans" 2>/dev/null; done_; fi
+  python3 "$policy" evaluate --request "$req" --terminal "$t" --respond >/dev/null 2>&1 || policy_error
+  deliver_answer
 }
-policy_check
+# The same evaluator process publishes its checking marker before exposing
+# the raw request. If the interpreter/helper cannot start promptly, publish
+# the original bytes anyway: missing status is unknown, not silent suppression.
+# This short-lived observer cannot decide anything, and never consumes stdin.
+if [ -f "$policy" ]; then
+  (sleep 0.75; publish_fallback) </dev/null >/dev/null 2>&1 &
+  if python3 "$policy" evaluate --request "$req" --terminal "$t" --respond --publish >/dev/null 2>&1; then
+    publish_fallback || done_
+  elif [ -f "$req.tmp" ]; then
+    # A missing/incompatible helper may not understand the new option. Keep
+    # the normal request and existing evaluation/terminal fallback available.
+    publish_fallback || done_
+    policy_check
+  else
+    policy_error
+  fi
+  deliver_answer
+else
+  publish_fallback || done_
+fi
 
 # Claude's own status now: blocked, working, idle, done; "gone" once the terminal ended.
 status() {
@@ -84,7 +114,7 @@ status() {
 # no result there yet means.
 how() {
   sleep 0.5
-  r=$(python3 "$(dirname "$0")/ask-end.py" "$req" 2>/dev/null)
+  r=$(python3 "$script_dir/ask-end.py" "$req" 2>/dev/null)
   case "${r:-$1}" in
     declined) echo "Declined or interrupted in the terminal" ;;
     *) echo "Answered in the terminal" ;;

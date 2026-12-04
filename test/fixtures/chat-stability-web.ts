@@ -6,8 +6,10 @@ import { activity, Compat, newsKey } from '../../service/compat.ts';
 import { Live } from '../../service/live.ts';
 import { permissionStatus } from '../../core/asks.js';
 import type { Watcher } from '../../service/chats.ts';
-const [dist, portArg] = process.argv.slice(2);
+const [dist, portArg, messagesArg, tasksArg] = process.argv.slice(2);
 const port = Number(portArg || 19585);
+const messageCount = Number(messagesArg || 60), taskCount = Number(tasksArg || 3);
+if (!Number.isInteger(messageCount) || messageCount < 60 || messageCount > 2000 || !Number.isInteger(taskCount) || taskCount < 3 || taskCount > 1000) throw Error("Invalid fictional fixture size.");
 const start = Date.parse('2025-01-01T12:00:00Z');
 const keys = ['p:fixture', 't:feature', 'DEMO-1/worker'];
 const terminals = new Map(keys.map((key, i) => {
@@ -16,12 +18,12 @@ const terminals = new Map(keys.map((key, i) => {
     'herdr.role': ['coordinator','feature','worker'][i], 'herdr.coordinator.space': 'fixture', ...(i === 1 ? {'herdr.feature':'feature-one'} : i===2 ? {'herdr.task':'DEMO-1'} : {}) } }];
 }));
 const readers = new Map([...terminals].map(([addr], i) => [addr, { addr, state:'ready', machine:null, kind:'codex', start:0, historyKey:keys[i], conv: { items: [
-  ...Array.from({length: 60}, (_, n) => ({ id:`m${n}`, kind:n%2?'agent':'user', at:start+n*1000, text:n%2?`Synthetic reply ${n}. **Keep this text selected.**\n\n\`example ${n}\``:`Synthetic request ${n}.` })),
+  ...Array.from({length: messageCount}, (_, n) => ({ id:`m${n}`, kind:n%2?'agent':'user', at:start+n*1000, text:n%2?`Synthetic reply ${n}. **Keep this text selected.**\n\n\`example ${n}\``:`Synthetic request ${n}.` })),
   {id:'tool',kind:'tools',steps:[{id:'cmd1',kind:'run',line:'Run fixture check',count:1}]},
-  {id:'tail',kind:'agent',at:start+61000,text:'Synthetic reply streaming.'},
+  {id:'tail',kind:'agent',at:start+(messageCount+1)*1000,text:'Synthetic reply streaming.'},
 ], meta:{model:'gpt-5.4',at:start}, doing:'Checking fixture' } }]));
 const row = (id:number, extra={}) => ({ id, ref:`DEMO-${id}`, key:`demo#${id}`, title:`Fixture task ${id}`, space:'fixture', folder:'/fixture', machine:null, feature:'feature-one', list:'Fixture tasks', section:'working', started:start+500, worker:null, ...extra });
-let rows:any[] = [row(1,{worker:'worker'}), row(2,{section:'ready',feature:'feature-two',ready_at:start+58000,summary:'Original synthetic result'}),row(3,{space:'elsewhere',folder:'/elsewhere'})];
+let rows:any[] = [row(1,{worker:'worker'}), row(2,{section:'ready',feature:'feature-two',ready_at:start+58000,summary:'Original synthetic result'}),row(3,{space:'elsewhere',folder:'/elsewhere'}),...Array.from({length:taskCount-3},(_,i)=>row(i+4))];
 const spaces = [{id:'fixture',name:'Chat stability fixture',folder:'/fixture',assistant:'assistant',machine:null,tabs:[{id:'tb1',name:'Assistant',terminals:['assistant']},{id:'tb2',name:'Feature fixture',terminals:['feature']}]},{id:'elsewhere',name:'Elsewhere',folder:'/elsewhere',machine:null}];
 const compat:any = new Compat();
 compat.terminalsOf = (a:string) => terminals.get(a);
@@ -60,7 +62,7 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
     else if(kind==='duplicate'){publish(addr)}
     else if(kind==='doing'){r.conv.doing=`Checking fixture ${n}`;publish(addr)}
     else if(kind==='stream'){r.conv.items.find(x=>x.id==='tail')!.text=`Synthetic reply streaming ${n}.`;publish(addr)}
-    else if(kind==='reply'){r.conv.items.push({id:`reply-${n}`,kind:'agent',at:start+62000+n*1000,text:`New synthetic reply ${n}.`} as any);publish(addr)}
+    else if(kind==='reply'){r.conv.items.push({id:`reply-${n}`,kind:'agent',at:start+(messageCount+2+n)*1000,text:`New synthetic reply ${n}.`} as any);publish(addr)}
     else if(kind==='tool'){(r.conv.items.find(x=>x.id==='tool') as any).steps.push({id:`cmd${n}`,kind:'run',line:`Run fixture check ${n}`,count:1});publish(addr)}
     else if(kind==='result'){(r.conv.items.find(x=>x.id==='tool') as any).steps.at(-1).out=n;publish(addr)}
     else if(kind==='permission'){const req={tool_name:'Read',tool_input:{file_path:`synthetic-${n}.txt`},session_id:'synthetic-session'};open.set(addr,{id:`fixture-ask-${addr}`,terminal:addr,at:Date.now(),req,words:{kind:'permission',title:`Read synthetic-${n}.txt`,detail:'Inert request'},approval:permissionStatus(req,undefined)});snapshot();fakeChats.refreshAll()}

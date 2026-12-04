@@ -220,6 +220,46 @@ class Publish(unittest.TestCase):
                                 missing.append(f"{os.path.relpath(f, mod)} imports {m.group(1) or m.group(2)}")
                 self.assertEqual(missing, [])
 
+    def test_generated_recipe_viewer_uses_the_selected_version_without_migrating_cached_copies(self):
+        """A new generated copy carries the current table view and shared recipe helpers.
+        An already-current installed copy is not rewritten simply because the template changed."""
+        from pathlib import Path
+
+        mods = Path(A.APP) / "mods"
+        mods.mkdir(parents=True)
+        d = Path(self.recipe())
+        recipe = {"recipe": 1, "blocks": [
+            {"type": "table", "id": "results", "columns": ["Result"], "rows": [[f"value {i}"] for i in range(100)]},
+            {"type": "form", "id": "answer", "fields": [{"name": "note"}]},
+        ]}
+        original = json.dumps(recipe)
+        (d / "recipe.json").write_text(original)
+        first = self.publish(str(d))
+        aid, mod = first["id"], first["mod"]
+        cached = mods / mod
+        # A scratch stand-in for an already generated legacy viewer, with its
+        # exact version and markup fingerprint still current.
+        (cached / "recipe-view.js").write_text("// previous native viewer\n")
+        self.assertEqual(A.local_mod(aid, 1), mod)
+        self.assertEqual((cached / "recipe-view.js").read_text(), "// previous native viewer\n")
+        recipe["blocks"][0]["rows"][-1] = ["new last cell"]
+        latest = json.dumps(recipe)
+        (d / "recipe.json").write_text(latest)
+        second = self.publish(str(d), id=aid, title=None)
+        self.assertEqual(second["version"], 2)
+        self.assertEqual((cached / "recipe-view.js").read_bytes(), Path(A.RECIPE_VIEW).read_bytes())
+        self.assertEqual((cached / "recipe.js").read_bytes(), Path(A.RECIPE_CORE).read_bytes())
+        self.assertEqual((Path(A.FILES) / aid / "v1" / "recipe.json").read_text(), original)
+        self.assertEqual((Path(A.FILES) / aid / "v2" / "recipe.json").read_text(), latest)
+        oldmod = A.local_mod(aid, 1)
+        self.assertNotEqual(oldmod, mod)
+        for path, version, value in ((cached, 2, latest), (mods / oldmod, 1, original)):
+            self.assertIn(f"export default {value};", (path / "recipe-data.js").read_text())
+            helper = (path / "artifact.js").read_text()
+            self.assertIn(f"export const id = {json.dumps(aid)};", helper)
+            self.assertIn(f"export const version = {version};", helper)
+            self.assertEqual((path / "recipe.js").read_bytes(), Path(A.RECIPE_CORE).read_bytes())
+
     def panel(self):
         d = os.path.join(self.dir, "panel")
         os.makedirs(d, exist_ok=True)

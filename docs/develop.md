@@ -81,14 +81,47 @@ mounted owner cannot be projected into another leaf by this host. The primary
 owner remains untouched. Linked/native Feature gates and the existing
 not-yet-started Assistant action remain separate.
 
-Run `bun test test/native/native-switch.test.ts` in its own process for the
-exact header and controller replay with inert host tripwires, including
-delayed placements, stale events, reconnect, rejected receipts and burst
-metrics. Its model clock and Bun timings are not native frame or input latency.
-No provider, live Herdr command, permission or policy helper is used.
-Atomic replacement, pane geometry/zoom, draft persistence at disposal and
-actual paint/input latency require independent P2/host work; this switch does
-not change the reader, retained Task panel or permission presentation.
+For a new replacement, the controller reads the bounded tab geometry and
+uses a perpendicular split for a leaf with siblings. The wrapper takes the
+old slot's size; collapsing it after verified replacement preserves order,
+axes and sibling weights. A sole unit-weight leaf can reuse its parent axis.
+Unsupported arrangements fail closed. The controller compares the mounted
+wrapper before retirement and the collapsed result afterward. The host clears
+zoom when splitting; restore it only on the exact selected replacement, with
+no retry of an uncertain toggle. Wide/Comfortable is not changed. A previously
+admitted P0 keep receipt is reconciled with its original order fence, not
+replayed or retroactively repaired.
+
+On verified Chat disposal, capture and flush a dirty draft (including edits
+inside the debounce), with one in-flight write and one latest trailing
+snapshot. The existing permission hand-back starts without waiting for it.
+The viewport handoff stores bounded plain data only: exact owner, tab, view,
+recording identity, pin and an anchor row ID. A new Chat can restore that anchor
+only after verified reverse switching, when the same recording and row are
+present. No older-page read or native handle is retained for this purpose.
+Host close deadlines, disk failures, older rows outside the cold page and
+simultaneous external host mutations remain limitations.
+
+The retained Task mode stack does not select Chat again if the exact worker
+is already hidden there. Repeated exact Terminal selections are quiet; a
+normal round trip uses one stack selection in each direction without a file
+write. A different worker or space hides an old raw terminal, then uses the
+existing conditional layout-file update, reload observation and exact worker
+checks. A superseded request cannot publish its pointer or focus; a CAS already
+in flight can finish on the hidden block and is never authority to show it.
+The reader, permission presentation and task action authority are unchanged.
+
+Run `bun test test/native/native-switch.test.ts` and
+`bun test test/native/task-mode-switch.test.ts` in separate processes for
+exact header/controller replays, retained Task entities, weighted/mixed-axis
+layouts, draft flushes, delayed placements, stale events, rejected receipts
+and burst metrics. Copy `test/fixtures/native-switch-geometry-native.js` as
+`main.js` in a scratch copy of `mods/tabs-tasks` for an inert
+`herdr-app check --print-spec`: this checks native interpretation and eager
+description only, not live initialization. No provider, live pane switch or
+permission helper is used. Model clocks and Bun timings are not native paint
+or pointer latency. An atomic one-transition main-pane replacement still
+requires a host API; this implementation uses two structural transitions.
 
 ### Local Feature Terminal opening
 
@@ -363,6 +396,92 @@ description construction, not layout, paint, pointer, live store or fleet proof.
 No change to the host deadline, live Tasks init, installation or second window
 is involved.
 
+### Artifact row budgets
+
+The native Artifacts index still filters the complete verified snapshot by title,
+task, current maker and (with All) folder path/name, including the home alias.
+It tokenizes the query once and constructs at most 40 displayed artifact rows.
+The pager shows the total matching count. Intentional scope/query changes reset
+it; equal reads keep both page and scroll, and changed lists clamp a page only
+if it no longer exists. Last-good rows remain pageable during an unavailable
+read, but opening still requires the exact verified row and read-lane token.
+No index read, title publication, watch, refresh interval or viewer-open guard
+was changed. Filtering still scans the complete in-memory index.
+
+The native and browser recipe viewers construct at most 40 rows **per table
+block** at a time; small tables retain their existing layout. First/Previous/
+Next/Last controls reach every original row, with the original header and
+alignment. Paging changes no recipe data or block ID, and independent tables
+keep their own page. Other blocks (including drafts, sent choices, code copy,
+media/file controls and the markup/version bar) retain their existing state and
+routes. On the web, Copy all rows uses the existing clipboard/fallback path
+to copy the headers and full original table as quoted TSV, not just the
+displayed page. Browser text selection and Find operate on the current page.
+Very wide individual rows or many simultaneously visible table blocks can
+still be expensive; this is a row budget, not a new recipe size limit.
+
+Native recipe mods carry their own generated `recipe-view.js` and `recipe.js`.
+New publications/updates made with these templates gain the pager. An already
+current installed native copy is **not** regenerated just because the templates
+changed; no old artifact is migrated or republished. The existing normal
+materialization path for a missing/recreated version uses the available
+templates and that version's original data. The web app/standalone viewer uses
+its current bundle for whichever stored recipe version is selected. Publication,
+media, lock, version selection and markup/reply authority are unchanged.
+
+For an inert native comparison with the accepted SHA archived in scratch:
+
+```sh
+python3 test/fixtures/artifact-row-benchmark.py <accepted-archive> /tmp/artifacts-before.json
+python3 test/fixtures/artifact-row-benchmark.py "$PWD" /tmp/artifacts-after.json
+```
+
+It runs 20 fresh `herdr-app check --print-spec` processes per condition over
+20/100/250/1,000 × 8 recipe cells (rows × columns) and validated index
+inventories of the same row counts, including broad and selective full-index
+search. Keep HOME and HERDR_APP_HOME unchanged and avoid concurrent heavy
+work. An optional bounded 20,000-iteration callback precedes the timed
+operation; two failed checks stop that condition, with no assigned latency.
+The report records successful p50/p95/max/n, interruptions and actual eager
+row counts. This is description construction, not native layout/paint, input
+or scroll behavior. Use `bun test test/native/detail-refresh.test.ts` and
+`bun test service/recipe-copy.test.ts` separately for the inert callbacks and
+all-page traversal, and the guarded generated-recipe/import checks in
+`test/test_herdr_artifact_publish.py` for local copy compatibility.
+
+Build the affected app and standalone viewer, and build the accepted archive's
+standalone viewer with the same locked dependencies. Serve only the synthetic
+loopback fixture (not the running service):
+
+```sh
+bun test/fixtures/artifact-table-web.ts <before-viewer.html> <after-viewer.html> web/dist 19734
+```
+
+Open `http://127.0.0.1:19734/before?artifact=fixture-20&v=1` in the task
+browser, then use its existing CDP URL for the paired measurements and
+interaction checks:
+
+```sh
+bun test/fixtures/artifact-table-browser-benchmark.ts <cdp-url> http://127.0.0.1:19734 before /tmp/table-before.json 20
+bun test/fixtures/artifact-table-browser-benchmark.ts <cdp-url> http://127.0.0.1:19734 after /tmp/table-after.json 20
+bun test/fixtures/artifact-table-browser.ts <cdp-url> http://127.0.0.1:19734 <scratch-screenshot-dir>
+```
+
+On Linux, keep the synthetic server in a detached session for the duration
+of the run. If a run is interrupted, `--resume` after the sample count
+reuses completed conditions only when the exact inputs, fixture and built
+viewer have been verified unchanged.
+
+The browser benchmark times the recipe-JSON resolution to DOM commit and two
+animation frames, records actual rAF intervals and LongTask entries overlapping
+that window, with and without a finite adjacent arithmetic callback. Every
+navigation verifies the exact row/cell count and observes 20 samples at
+1280×800 and 390×844. This uses the real built recipe renderer, not physical
+display latency or phone hardware. The separate app interaction fixture
+traverses each cell, copies the original table, checks drafts and sent choices,
+and captures exact synthetic version-bound replies and Mark up coordinates;
+the fixture records these without sending or executing anything.
+
 ### Permission-card interaction checks
 
 Use the inert fixtures, not a live request. The native preparation tests in
@@ -439,6 +558,61 @@ fixture. With the accepted pre-fix dist, use `before` to retain the failing
 copied-card observation without issuing another cancellation. The guarded
 broker cadence test compares the old 15-second trigger with the new one-second
 observer using a fictional clock and inert start and observation calls.
+
+### Bun Chat replay and projection
+
+The service's ChatReader prepares a separate Conversation for a verified
+append: immutable prefix items are retained, while tool calls, questions,
+the mutable tail and other replay state are copied before applying the
+suffix. A rewritten/dropped prefix or an earlier page rebuilds from the
+retained records. Long reconstruction yields after bounded record batches;
+a yielded read rechecks the retained byte receipt before committing.
+Native sub-readers keep their original scheduling. The existing per-reader
+read lane, source/session fences and page record budgets still apply.
+
+Compat indexes the current task snapshot by exact recorded owner,
+machine/folder and task ID, including ambiguous ref handling. Its prepared
+news and mention indexes contain only the metadata for their existing
+scope; no permission card or complete chat payload is shared between
+routes or sockets. Each page is projected against current presentation
+state. Local publication yields between pages; linked fanout stays within the
+existing verified observation. The reader retains at most one newest
+trailing observation (including a pending explicit resend); retired
+readers/watches and slow sockets cannot send a late projection.
+
+From a task worktree with the frozen dependencies installed, archive the
+accepted comparison revision in scratch and run the same fictional
+benchmark against it and the candidate, sequentially:
+
+```sh
+bun test/fixtures/bun-chat-benchmark.ts <accepted-archive> projection
+bun test/fixtures/bun-chat-benchmark.ts "$PWD" projection
+# Repeat the pair for replay, fanout, idle and model.
+```
+
+The benchmark uses no live agent or store. It measures 25 jobs per
+condition (median, nearest-rank p95, max and sample count), 5 ms timer
+overshoot, process CPU time and sampled RSS. Replay measures the pure
+preparation stage, not the shell collector/receipt transport. Fanout
+exercises the actual service publication and Live with three fictional
+sockets; equal-snapshot timing includes Compat.snapshot itself. Idle runs
+can be repeated in alternate fresh processes to distinguish small CPU
+differences from timer noise. Busy conditions add 1 ms of finite CPU work
+before each job; neither mode represents production load.
+
+`core/chat-replay-transaction.test.js`, `service/chats.test.ts` and
+`service/chat-stability.test.ts` cover replay parity at each cut, prior
+state immutability, verified bytes/cursors, close/reconnect, coalescing and
+backpressure. For a separate unchanged-frontend measurement, the inert
+`chat-stability-web.ts web/dist <port> 600 500` fixture can be run with a
+single built dist against the accepted and candidate service sources.
+Open the loopback fixture in the task browser; then run
+`bun test/fixtures/bun-chat-browser-benchmark.ts <task-browser-cdp-url>
+http://127.0.0.1:<port> <scratch-shots-dir>`. It checks actual DOM tail
+updates, retained rows/selection/draft/scroll, rAF gaps and Long Task
+observations at desktop and phone viewports. Neither synthetic Bun timing
+nor Chromium DOM timing measures native pixels, pointer latency or live
+provider/permission processing.
 
 ### Web Chat history budget
 

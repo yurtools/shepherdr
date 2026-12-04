@@ -1,9 +1,11 @@
 import { beforeEach, expect, mock, test } from "bun:test";
 import { fakeHerdr } from "./fake-herdr";
+import { branch, leaf, split, remove, type Node } from "../test/fixtures/native-switch-geometry";
 import { fakeGpuiBase, fakeGpuiKit, byId, built, handler } from "./fake-gpui";
 let serial = 0, focus = "agent-pane", shown: string | null = null;
 let ps: any[] = [], ts: any[] = [], ss: any[] = [], calls: any[] = [], overlays: any[] = [];
 const state = new Map<string, any>();
+let agentRoot:Node;
 const t = new Proxy({}, { get: () => "#000000" });
 mock.module("herdr", () => fakeHerdr({
   panes: () => ps, terminals: () => ts,
@@ -15,14 +17,15 @@ mock.module("herdr", () => fakeHerdr({
   run: (command: string, args: any) => { calls.push([command, args]); if(command==="pane.focus")focus=args.pane; },
   openOverlay: (spec: any) => overlays.push(spec), theme: () => t,
   exec: async (bin: string, args: string[]) => {
-    if (bin === "sh" && args[1].includes("hc connect")) return { code: 0, stdout: JSON.stringify({ result: { value: { spaces: [{ tabs: [{ id: "tab-agent", root: { type: "row", children: ps.map(p => ({ id: p.pane })) } }] }] } } }), stderr: "" };
+    if (bin === "sh" && args[1].includes("hc connect")) return { code: 0, stdout: JSON.stringify({ result: { value: { spaces: [{ id:"space", tabs: [{ id: "tab-agent", root: agentRoot }] }] } } }), stderr: "" };
     calls.push([args[1], JSON.parse(args[2])]);
     const command = args[1], data = JSON.parse(args[2]);
-    if (command === "pane.close") ps = ps.filter(p => p.pane !== data.pane);
+    if (command === "pane.close") { remove(agentRoot,data.pane); ps = ps.filter(p => p.pane !== data.pane); }
     if (command === "pane.focus") focus=data.pane;
     if (command === "terminal.show") {focus=data.pane;shown=data.terminal;}
     if (command !== "pane.split") return { code: 0, stdout: "{}", stderr: "" };
     const pane = ++serial === 1 ? "new-pane" : `new-pane-${serial}`;
+    expect(split(agentRoot,data.pane,pane,data.direction)).toBe(true);
     ps.push({ pane, tab: "tab-agent", ...(data.mod ? { mod: data.mod } : { terminal: `display-shell-${serial}` }) });
     if(!data.mod)ts.push({address:`display-shell-${serial}`,state:"live",created_ms:serial,pid:200+serial,foreground:{name:"bash",pid:200+serial},labels:{}});
     focus=pane;shown=null;
@@ -45,13 +48,14 @@ const coord = () => ({ key: "test", sel: { agent: "codex", model: "m", effort: "
 beforeEach(() => {
   serial = 0; focus = "agent-pane"; shown=null; state.clear(); built.length = 0; calls = []; overlays = [];
   ps = [{ pane: "agent-pane", tab: "tab-agent", mod: "chat" }, { pane: "assistant-pane", tab: "tab-assistant", mod: "chat" }];
+  agentRoot=branch("tab-agent","row",[leaf("agent-pane")]);
   ts = [
     { address: "t1", state: "live", agent: "codex", program: { agent: true, name: "Codex (Account 2)" }, labels: { "herdr.chat": "agent-pane" } },
     { address: "t2", state: "live", agent: "codex", program: { agent: true, name: "Codex" }, labels: { "herdr.chat": "assistant-pane", "herdr.role": "coordinator", "herdr.chat.origin": "slot:assistant" } },
   ];
   ts.forEach((t,i)=>Object.assign(t,{created_ms:100+i,pid:10+i,foreground:{name:"codex",pid:20+i}}));
   ss = [{ id: "space", machine: null, tabs: [{ id: "tab-agent", name: "Codex (Account 2)" }, { id: "tab-assistant", name: "Assistant" }] }];
-  job=null;S.watchNativeSwitches(controller,(e:any)=>{throw e;},{directionFor:C.directionFor});
+  job=null;S.watchNativeSwitches(controller,(e:any)=>{throw e;});
 });
 test("profile and model menus use the pressed settings control, independent of the previous context menu", () => {
   const c: any = coord(); modelButton(t, c, {}, cx);

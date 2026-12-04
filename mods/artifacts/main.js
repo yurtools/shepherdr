@@ -12,7 +12,7 @@ import { BoundedWait, TIMEOUT, DISPOSED } from "./bounded-wait.js";
 // from before windows were cut (props.bar), so it can still be closed.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { spaces, panes, agents, readTextFile, watchFolder, home, theme, closeOverlay, props, shared, setShared } from "herdr";
 import { note } from "./usage.js";
 import { showInSidebar, backToList } from "./sidebar.js";
@@ -22,6 +22,7 @@ import { dirs } from "./dirs.js";
 import { RefreshLane } from "./core/pane-refresh.js";
 import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { readDetail, observeDetail, sameValue } from "./detail-read.js";
+import { rowPage } from "./core/recipe.js";
 
 const ICON = "mods/artifacts/artifacts.svg";
 const modOf = (machine, id) => (machine ? `art-${machine.replace(/[^A-Za-z0-9_-]+/g, "-")}-${id}` : `art-${id}`);
@@ -53,6 +54,9 @@ export default class Artifacts extends View {
     this.query.on("focus", (_e, cx) => { this.searching = true; cx.notify(); });
     this.query.on("blur", (_e, cx) => { this.searching = false; cx.notify(); });
     this.listFocus = cx.focus_handle();
+    this.listScroll = ScrollHandle.new();
+    this.page = 0;
+    this.pageScope = null;
     if (!bound) {
       bound = true;
       try { cx.bind_keys([{ keystroke: "escape", action: "art_search_clear", context: "art_search > Input" }]); } catch {}
@@ -118,7 +122,7 @@ export default class Artifacts extends View {
     });
   }
 
-  close() { this.closed = true; this.artifactWait?.dispose(); this.lane?.dispose(); }
+  close() { this.closed = true; this.artifactWait?.dispose(); this.lane?.dispose(); this.listScroll?.release(); }
 
   changed(lane, key, cx) {
     return ({ content, status }) => {
@@ -206,8 +210,13 @@ export default class Artifacts extends View {
     const people = new Map(agents().map(a => [a.address, a.program?.name]));
     const space = spaces().find(s => s.active), tabs = new Set(space?.tabs.map(x => x.id) ?? []);
     const openMods = new Set(panes().filter(p => tabs.has(p.tab)).map(p => p.mod));
-    const view = { machine, people, openMods, shown: shared("artifacts.view")?.mod, lane, key, token };
-    const shown = q ? this.items.filter((a) => this.found(a, q, view)) : this.items;
+    const view = { machine, people, openMods, shown: shared("artifacts.view")?.mod, lane, key, token, homePath: home() };
+    const words = q.toLowerCase().split(/\s+/).filter(Boolean);
+    const shown = words.length ? this.items.filter(a => this.found(a, words, view)) : this.items;
+    const scope = JSON.stringify([key, q]);
+    if (this.pageScope !== scope) { this.pageScope = scope; this.page = 0; this.listScroll?.scroll_to_item(0); }
+    const page = rowPage(shown, this.page);
+    if (page.page !== this.page) { this.page = page.page; this.listScroll?.scroll_to_item(0); }
     return v_flex().id("artifacts").size_full().min_h(0).rounded(RADIUS.card).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(TEXT.body)
       .child(h_flex().h(42).flex_none().pl(14).pr(8).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child("Artifacts"))
@@ -222,23 +231,52 @@ export default class Artifacts extends View {
         })))
       .child(this.searchField(t))
       .when(Boolean(detail), el => el.child(detail))
+      .when(page.pages > 1, el => el.child(this.pager(page, q, scope, t, view)))
       // A press in the list gives it the keyboard: F then goes to the search field.
       .child(v_flex().id("art-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(2)
         .track_focus(this.listFocus)
+        .when(!!this.listScroll, el => el.track_scroll(this.listScroll))
         .on_mouse_down("left", () => this.listFocus.focus())
         .on_key_down((e, cx) => { if (e.keystroke === "f" && !this.searching) { cx.stop_propagation(); this.query.focus(); cx.notify(); } })
         .when(!lane, (el) => el.child(div().px(18).py(28).text_center().text_size(TEXT.label).text_color(t.dim).child("Pick a space to see its artifacts.")))
         .when(empty, (el) => el.child(this.emptyView(t)))
         .when(Boolean(lane?.good && q) && !empty && !shown.length, (el) => el.child(div().px(18).py(28).text_center().text_size(TEXT.label).text_color(t.dim)
           .child(`No artifacts match “${q}”.`)))
-        .children(shown.map((a) => this.row(a, t, view))));
+        .children(page.rows.map(a => this.row(a, t, view))));
+  }
+
+  // Read-only navigation remains available on stale last-good data. Actual
+  // artifact opening still requires the original, verified lane token.
+  pager(page, q, scope, t, { lane, key }) {
+    const { start, end, total, pages } = page, items = this.items;
+    const button = (id, label, name, to) => {
+      const enabled = to !== page.page;
+      const go = (_e, cx) => {
+        if (!this.current(lane, key) || this.items !== items || this.pageScope !== scope || this.page !== page.page || this.query.value().trim() !== q) return;
+        cx.stop_propagation(); this.page = to; this.listScroll?.scroll_to_item(0); cx.notify();
+      };
+      return h_flex().id(`art-page-${id}`).h(24).px(8).flex_none().items_center().rounded(RADIUS.control)
+        .text_color(enabled ? t.foreground : t.dim).accessibility_label(`${name} artifacts page`)
+        .when(enabled, e => e.cursor_pointer().hover(s => s.bg(t.hover)).tab_stop(true).on_click(go)
+          .on_key_down((e, cx) => { if (["enter", "space"].includes(e.keystroke)) go(e, cx); })).child(label);
+    };
+    return h_flex().id("art-pager").flex_none().px(6).gap(2).items_center().text_size(TEXT.label)
+      .child(button("first", "«", "First", 0))
+      .child(button("prev", "‹", "Previous", Math.max(0, page.page - 1)))
+      .child(div().flex_1().min_w(0).text_center().text_color(t.dim).child(`Items ${start + 1}–${end} of ${total}`))
+      .child(button("next", "›", "Next", Math.min(pages - 1, page.page + 1)))
+      .child(button("last", "»", "Last", pages - 1));
   }
 
   // An artifact the search finds: by its title, the task that made it, who made it, or (with
   // All) its folder.
-  found(a, q, { machine: m, people }) {
+  found(a, words, { machine: m, people, homePath }) {
     const who = a.publisher && people.get(m ? `${m}/${a.publisher}` : a.publisher);
-    return matches(q, a.title, a.task, who, this.all ? folderName(a.folder) : null, this.all ? a.folder : null);
+    // Each filter word can match any field. The folder's final component is
+    // already included in its full path; only the home alias adds new text.
+    const folder = this.all ? a.folder : "";
+    const text = `${a.title} ${a.task ?? ""} ${who ?? ""} ${folder}${folder === homePath && this.all ? " ~" : ""}`.toLowerCase();
+    return words.every(word => text.includes(word));
   }
 
   // The search field, as the Tasks panel's: a magnifier, the box, and at its end F (its key)
@@ -304,7 +342,7 @@ export default class Artifacts extends View {
         .child(h_flex().min_w(0).gap(8).text_size(TEXT.label).text_color(t.dim)
           .child(div().flex_1().min_w(0).truncate().child(busy ? "Opening…" : open ? `Open · ${this.detail(a, view)}` : this.detail(a, view)))
           // With All: its folder, dimmed, at the right (as task rows show where they ran).
-          .when(this.all && Boolean(a.folder), (el) => el.child(div().flex_none().max_w(140).truncate().child(folderName(a.folder))))));
+          .when(this.all && Boolean(a.folder), (el) => el.child(div().flex_none().max_w(140).truncate().child(folderName(a.folder, view.homePath))))));
   }
 
   // Over an artifact in the sidebar: ‹ Artifacts back to the list, its title, which version with
@@ -414,21 +452,13 @@ export default class Artifacts extends View {
 }
 
 // A folder by its last part ("~" at home), as the sidebar names spaces.
-function folderName(folder) {
+function folderName(folder, h = home()) {
   if (!folder) return "";
-  const h = home();
   return folder === h ? "~" : String(folder).split("/").filter(Boolean).pop() ?? folder;
 }
 
 // Esc in the search field clears it (bound once: the art_search_clear action).
 let bound = false;
-
-// Whether every word typed is in one of these, any case (Shepherdr's matches(): its lists' filters).
-function matches(q, ...fields) {
-  const words = String(q).toLowerCase().split(/\s+/).filter(Boolean);
-  const all = fields.filter((f) => f != null && f !== "").join(" ").toLowerCase();
-  return words.every((w) => all.includes(w));
-}
 
 function ago(ms) {
   const m = Math.floor((Date.now() - ms) / 60000);

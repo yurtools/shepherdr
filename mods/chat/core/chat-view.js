@@ -361,13 +361,13 @@ export function newsTaskIndex(tasks) {
 // identity is attached so a click or review cannot pick a twin. Yield the
 // joins and sort for the native window's bounded preparation pass. Logged
 // events take precedence over mutable task records (e.g. a second Ready).
-export function* newsEventsPlan(items, tasks, { start = null } = {}) {
-  const index = yield* newsTaskIndexPlan(tasks);
+export function* newsEventsPlan(items, tasks, { start = null, boundedSort = true, taskIndex = null } = {}) {
+  const index = taskIndex ?? (yield* newsTaskIndexPlan(tasks));
   const { byKey, keyOf } = index;
   const all = [], said = new Set();
   let first = 0;
   for (const it of items) {
-    yield;
+    if (boundedSort) yield;
     if (!first && recordedNewsAt(it.at) !== undefined) first = it.at;
     if (it.kind !== "news") continue;
     const key = keyOf(it);
@@ -375,7 +375,7 @@ export function* newsEventsPlan(items, tasks, { start = null } = {}) {
     all.push({ ...it, taskKey: key });
   }
   for (const [key, x] of byKey) for (const [event, at] of [["started", x.started], ["ready", x.ready_at], ["done", x.done_at]]) {
-    yield;
+    if (boundedSort) yield;
     if (recordedNewsAt(at) === undefined || said.has(JSON.stringify([key, event])) || (at < first && start !== 0)) continue;
     // A ready not yet said, while the task is still at work (its checks running,
     // SHEP-175) or needs the person: not ready yet. Deferred and merging have
@@ -383,11 +383,16 @@ export function* newsEventsPlan(items, tasks, { start = null } = {}) {
     if (event === "ready" && !["ready", "deferred", "merging", "done"].includes(x.status)) continue;
     all.push({ id: `tn:${key}:${event}:${at}`, at, ref: x.ref ?? key, folder: x.folder, taskKey: key, event, text: "", made: true });
   }
-  return { ...index, all: yield* sortPlan(all, (a, b) => a.at - b.at) };
+  // Synchronous service projection need not dispatch a generator for every
+  // comparison/copy. Keep the native planner's bounded stable merge sort,
+  // including its behavior for legacy malformed timestamps.
+  const ordered = !boundedSort && all.every(e => Number.isFinite(e.at))
+    ? all.sort((a, b) => a.at - b.at) : yield* sortPlan(all, (a, b) => a.at - b.at);
+  return { ...index, all: ordered };
 }
 
 export function newsTimeline(items, tasks, options) {
-  const plan = newsEventsPlan(items, tasks, options);
+  const plan = newsEventsPlan(items, tasks, { ...options, boundedSort: false });
   let step;
   do { step = plan.next(); } while (!step.done);
   const { all, byKey } = step.value;

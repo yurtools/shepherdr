@@ -163,10 +163,12 @@ export async function openWorkerView(want, { panel = true, mode = null, review =
     if (view.metadataError && !fallback?.current?.()) throw new Error('The task row is no longer verified. Refresh tasks and try again.');
     if (review) { review(view); return { ok: true, view }; }
     const previous = stored(space);
-    const changed = threadIdentity(view) !== threadIdentity(previous);
+    const changed = threadIdentity(view) !== threadIdentity(previous) || taskTerminalBinding(view) !== taskTerminalBinding(previous);
     const shown = shared('tasks.thread.displayed');
     const otherView = shown !== threadIdentity(view) || previous?.open === false;
     const next = { ...view, open: true, at: Math.max(Date.now(), (previous?.at ?? 0) + 1), mode: view.metadataError ? "terminal" : mode ?? (changed ? (view.terminal && !view.historical ? 'terminal' : 'chat') : previous?.mode ?? 'chat') };
+    if ((changed || otherView) && find(layout(), 'tasks-thread-body')?.active === 'tasks-thread-term' && !exactTaskTerminal(next))
+      run('layout.select', { stack: 'tasks-thread-body', child: 'tasks-thread-chat' });
     setShared(VIEWS, { ...shared(VIEWS), [spaceKey(space)]: next });
     setShared('tasks.thread', next);
     setShared('tasks.thread.displayed', threadIdentity(next));
@@ -179,7 +181,7 @@ export async function openWorkerView(want, { panel = true, mode = null, review =
       // terminal request across that refresh (the header may be busy).
       const pending = shared('tasks.thread.termreq');
       if (next.mode === 'terminal' && pending?.identity === threadIdentity(next))
-        setShared('tasks.thread.termreq', { ...pending, selection: next.at, at: Math.max(Date.now(), pending.at + 1) });
+        setShared('tasks.thread.termreq', { ...pending, selection: next.at, binding: taskTerminalBinding(next), at: Math.max(Date.now(), pending.at + 1) });
     }
     if (panel || !space.active) run('layout.show', { id: 'panel' });
     if (view.metadataError) notify({ title: 'Task Chat unavailable', body: view.metadataError + ' The existing Terminal is available; retry Chat when ready.', level: 'error' });
@@ -191,19 +193,44 @@ export async function openWorkerView(want, { panel = true, mode = null, review =
   }
 }
 
+// An address alone is not proof that the retained terminal block still
+// belongs to the same task generation. This receipt is only a layout hint;
+// every new Terminal request still verifies the live owner before exposing it.
+export function taskTerminalBinding(want) {
+  const stamp = want?.workerStamp;
+  return want?.terminal && !want.historical && Number.isInteger(stamp?.created_ms) && stamp.created_ms > 0 && Number.isInteger(stamp?.pid) && stamp.pid > 0
+    ? JSON.stringify([shared("layout") ?? null, threadIdentity(want), stamp.created_ms, stamp.pid]) : null;
+}
+export function exactTaskTerminal(want, tree = layout()) {
+  const bound = taskTerminalBinding(want);
+  return bound != null && shared('tasks.thread.termBound') === bound &&
+    find(tree, 'tasks-thread-term')?.content?.terminal === want.terminal;
+}
 export function showTaskMode(want, mode) {
-  if (!want || threadIdentity(activeTaskThread()) !== threadIdentity(want)) return;
   const active = activeTaskThread();
-  updateTaskThread(want, { mode, ...(mode === 'chat' ? { chatAttempt: (active.chatAttempt ?? 0) + 1, chatError: null } : {}) });
-  const previous = shared('tasks.thread.termreq')?.at ?? 0;
-  setShared('tasks.thread.termreq', null);
-  // Never expose the previous worker while the asynchronous terminal pointer catches up.
-  run('layout.select', { stack: 'tasks-thread-body', child: 'tasks-thread-chat' });
+  if (!want || threadIdentity(active) !== threadIdentity(want) || active.at !== want.at) return;
+  const body = find(layout(), 'tasks-thread-body');
+  const previous = shared('tasks.thread.termreq');
+  const select = child => { if (body?.active !== child) run('layout.select', { stack: 'tasks-thread-body', child }); };
   if (mode === 'terminal' && want.terminal && !want.historical) {
-    setShared('tasks.thread.termreq', { terminal: want.terminal, identity: threadIdentity(want), selection: active.at, at: Math.max(Date.now(), previous + 1) });
-  } else if (['pr', 'browser', 'artifacts'].includes(mode)) {
-    run('layout.select', { stack: 'tasks-thread-body', child: `tasks-thread-${mode}` });
+    const exact = exactTaskTerminal(active);
+    // Only hide a raw terminal which belongs to another/unverified worker.
+    // An already shown exact terminal needs neither a selection nor a write.
+    if (body?.active === 'tasks-thread-term') {
+      if (exact && active.mode === 'terminal' && !previous) return;
+      if (!exact) select('tasks-thread-chat');
+    }
+    if (active.mode !== mode) updateTaskThread(active, { mode });
+    if (previous?.identity === threadIdentity(active) && previous.selection === active.at &&
+        previous.terminal === active.terminal && previous.binding === taskTerminalBinding(active) && active.mode === mode) return;
+    setShared('tasks.thread.termreq', { terminal: active.terminal, identity: threadIdentity(active), selection: active.at,
+      binding: taskTerminalBinding(active), nonce: Math.random().toString(36), at: Math.max(Date.now(), (previous?.at ?? 0) + 1) });
+    return;
   }
+  const retry = mode === 'chat' && (active.mode !== 'chat' || active.chatError);
+  if (active.mode !== mode || retry) updateTaskThread(active, { mode, ...(retry ? { chatAttempt: (active.chatAttempt ?? 0) + 1, chatError: null } : {}) });
+  if (previous !== null) setShared('tasks.thread.termreq', null);
+  select(['pr', 'browser', 'artifacts'].includes(mode) ? `tasks-thread-${mode}` : 'tasks-thread-chat');
 }
 
 // Failure of a mounted Chat must not stop the independent terminal request.
@@ -268,6 +295,8 @@ export function reconcileTaskPanel() {
   if (shared('tasks.thread.selecting')) return;
   if (!shared(VIEWS) && shared('tasks.thread')?.key) { void restoreSavedTask(); return; }
   if (shared('tasks.thread.displayed') === threadIdentity(want)) return;
+  if (find(layout(), 'tasks-thread-body')?.active === 'tasks-thread-term' && !exactTaskTerminal(want))
+    run('layout.select', { stack: 'tasks-thread-body', child: 'tasks-thread-chat' });
   if(want?.featureOwner) {
     if(shared('tasks.thread.openingNative')===threadIdentity(want))return;
     const id=threadIdentity(want);
@@ -284,7 +313,8 @@ export function reconcileTaskPanel() {
   setShared('tasks.thread.displayed', threadIdentity(want));
   if (!want) {
     setShared('tasks.thread.termreq', null);
-    run('layout.select', { stack: 'tasks-thread-body', child: 'tasks-thread-chat' });
+    if (find(layout(), 'tasks-thread-body')?.active !== 'tasks-thread-chat')
+      run('layout.select', { stack: 'tasks-thread-body', child: 'tasks-thread-chat' });
     run('layout.select', { stack: 'tasks', child: 'tasks-list' });
   } else {
     setShared('tasks.thread', want);

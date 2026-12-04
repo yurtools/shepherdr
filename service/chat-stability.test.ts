@@ -65,3 +65,22 @@ test('secret card first-observed time is stable across own/copied chat and snaps
   try{f.snap();f.publish('t3');f.publish('t1');expect(f.client.chats()).toEqual([])}finally{time.mockRestore()}
   pending=false;f.snap();expect(card('p:fixture')).toBeUndefined();expect(card('t:t2')).toBeUndefined();expect(card('DEMO-1/worker')).toBeUndefined();
 });
+
+test("slow page is detached before projection; another page and reconnect receive complete current state",()=>{
+  const f=setup(), fresh=f.connect();
+  const slow=f.client.ws;
+  let closed=0;
+  slow.close=(code:number)=>{expect(code).toBe(1013);closed++;slow.readyState=3;};
+  slow.getBufferedAmount=()=>1<<20;
+  f.prep.mockClear();fresh.events.length=0;f.client.events.length=0;
+  const r:any=f.readers.get("t1");r.conv.items.push({id:"tail",kind:"agent",at:now+1000,text:"A fictional update"});
+  f.publish("t1");
+  expect(closed).toBe(1);expect(f.client.chats()).toEqual([]);
+  expect(f.prep.mock.calls.map(c=>c[0])).toEqual(["p:fixture"]);
+  expect(f.live.watched().sort()).toEqual(["t1","t2","t3"]);
+  expect(fresh.chats().at(-1).messages.at(-1).text).toBe("A fictional update");
+  expect(slow.data.chats.size).toBe(0);
+  const restored=f.connect();expect(restored.chats()[0]).toEqual(fresh.chats().at(-1));
+  f.live.leave(fresh.ws);f.live.leave(restored.ws);
+  expect(f.live.watched()).toEqual([]);
+});

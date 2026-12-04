@@ -12,7 +12,13 @@ import { reportMsg, subagentsOf } from "../core/chat-view.js";
 /** A page following a chat: told the reader (and the terminal now) each time the conversation changes. */
 export type Watcher = (reader: ChatReader, terminal: any, force?: boolean) => void;
 
-type Followed = { reader: ChatReader; pages: Set<Watcher>; reading?: Promise<void>; refresh?: Promise<void>; refreshSampling?: boolean; refreshAgain?: boolean; earlier?: Promise<void>; idleSince: number | null; ready: boolean;
+type Publication = {
+  force: boolean; t: any; watchEpoch: number; connection: number; stamp: string; link?: string;
+  history: ChatReader["historyKey"]; path: ChatReader["path"]; source: unknown; records: unknown; conv: unknown; receipt: unknown; revision: ChatReader["resultRevision"];
+};
+
+type Followed = { reader: ChatReader; pages: Set<Watcher>; reading?: Promise<void>; refresh?: Promise<void>; refreshSampling?: boolean; refreshAgain?: boolean; earlier?: Promise<void>; idleSince: number | null; ready: boolean; watchEpoch: number;
+  publishing?: Promise<void>; pendingPublication?: Publication; publishingView?: Publication;
   /** a change came while it was being read: read once more after */
   again?: boolean;
   /** its terminal's watch-only stream, and a read it asked for soon */
@@ -54,16 +60,21 @@ export class Chats {
   private followed = new Map<string, Followed>();
 
   constructor(private hub: Hub) {
-    const io = { sh: (script: string, args: string[], on: string | null) => sh(hub, script, args, on) };
+    const io = { sh: (script: string, args: string[], on: string | null) => sh(hub, script, args, on), yieldReplay: () => new Promise<void>(resolve => setImmediate(resolve)) };
     this.io = io;
     hub.on((e) => { if ("terminal" in e && e.terminal && this.followed.has(e.terminal)) void this.tick(e.terminal); });
     setInterval(() => { for (const a of this.followed.keys()) void this.tick(a); }, 1000);
   }
-  private io: { sh: (script: string, args: string[], on: string | null) => Promise<{ code: number; stdout: string }> };
+  // A zero-delay continuation lets due timers run between complete page
+  // projections. It is scheduled only while a publication has more pages;
+  // no new observer cadence, polling timer or timeout.
+  private yieldPage = () => Bun.sleep(0);
+  private io: { sh: (script: string, args: string[], on: string | null) => Promise<{ code: number; stdout: string }>; yieldReplay: () => Promise<void> };
 
   watch(addr: string, page: Watcher) {
     let f = this.followed.get(addr);
-    if (!f) this.followed.set(addr, (f = { reader: readerFor(this.io, addr), pages: new Set(), idleSince: null, ready: false }));
+    if (!f) this.followed.set(addr, (f = { reader: readerFor(this.io, addr), pages: new Set(), idleSince: null, ready: false, watchEpoch: 0 }));
+    if (!f.pages.size) f.watchEpoch++;
     f.pages.add(page);
     f.idleSince = null;
     if (f.ready) page(f.reader, this.hub.terminals.get(addr));
@@ -73,12 +84,11 @@ export class Chats {
   unwatch(addr: string, page: Watcher) {
     const f = this.followed.get(addr);
     if (!f) return;
-    f.pages.delete(page);
-    if (!f.pages.size) f.idleSince = Date.now();
+    if (f.pages.delete(page) && !f.pages.size) { f.watchEpoch++; f.idleSince = Date.now(); }
   }
 
   /** Tells every page its chats again (what they show changed outside the logs: an ask). */
-  refreshAll() { for (const [addr, f] of this.followed) if (f.ready) this.publish(addr, f); }
+  refreshAll() { for (const [addr, f] of this.followed) if (f.ready) void this.publish(addr, f).catch(()=>{}); }
 
   /** The agents whose chats pages follow now (a page open on them). */
   addresses() { return [...this.followed].filter(([, f]) => f.pages.size).map(([a]) => a); }
@@ -90,12 +100,20 @@ export class Chats {
     const f=this.followed.get(addr);
     if(!f)return Promise.resolve();
     if(f.earlier)return f.earlier;
-    const before=f.reading,epoch=f.reader.epoch;
+    const before=f.reading,epoch=f.reader.epoch,watchEpoch=f.watchEpoch,connection=this.hub.connectionEpoch;
+    const current=()=>this.followed.get(addr)===f&&epoch===f.reader.epoch&&watchEpoch===f.watchEpoch&&connection===this.hub.connectionEpoch&&f.pages.size>0;
     const work=(async()=>{
       if(before)try{await before;}catch{}
-      if(this.followed.get(addr)!==f||epoch!==f.reader.epoch)return;
-      try { if(await f.reader.earlier(true))this.publish(addr,f); }
-      catch { throw new Error("Earlier recorded messages could not be read."); }
+      if(!current())return;
+      try {
+        const reader=f.reader, stamp=JSON.stringify(terminalStamp(this.hub.terminals.get(addr)));
+        const candidate=Object.assign(Object.create(Object.getPrototypeOf(reader)),reader) as ChatReader;
+        if(!await candidate.earlier(true,current))return;
+        if (candidate.machine && f.link!==await this.linkOf(candidate.machine)) throw new Error("Machine changed.");
+        if (!current() || stamp!==JSON.stringify(terminalStamp(this.hub.terminals.get(addr))))return;
+        Object.assign(reader,candidate);
+        await this.publish(addr,f);
+      } catch { throw new Error("Earlier recorded messages could not be read."); }
     })();
     f.reading=f.earlier=work;
     const clear=()=>{if(f.reading===work)f.reading=undefined;if(f.earlier===work)f.earlier=undefined;};
@@ -133,11 +151,12 @@ export class Chats {
     if(!f||!f.pages.size)throw new Error("Chat is not open. Try again.");
     if(historyKey&&historyKey!==f.reader.historyKey)throw new Error("Conversation changed. Try again.");
     if(f.refresh){if(f.refreshSampling)f.refreshAgain=true;return f.refresh;}
+    const watchEpoch=f.watchEpoch;
     const work=(async()=>{
       do {
         f.refreshAgain=false;
         while(f.reading)try{await f.reading;}catch{}
-        if(this.followed.get(addr)!==f||!f.pages.size||(historyKey&&historyKey!==f.reader.historyKey))
+        if(this.followed.get(addr)!==f||watchEpoch!==f.watchEpoch||!f.pages.size||(historyKey&&historyKey!==f.reader.historyKey))
           throw new Error("Conversation changed. Try again.");
         try{await this.tick(addr,true);}
         catch(e){if(!f.refreshAgain)throw e;}
@@ -182,11 +201,13 @@ export class Chats {
     f.again = false;
     f.last = Date.now();
     const historyBefore=f.reader.historyKey;
-    const epoch=this.hub.connectionEpoch;
+    const epoch=this.hub.connectionEpoch,watchEpoch=f.watchEpoch;
+    const current=()=>this.followed.get(addr)===f&&epoch===this.hub.connectionEpoch&&watchEpoch===f.watchEpoch;
     let candidate:ChatReader|undefined;
     try {
       const remote=addr.includes('/')&&!addr.startsWith('log:');
       const link=await this.linkOf(f.reader.machine ?? null);
+      if(!current())throw new Error("Conversation changed during the read.");
       if (f.link!==undefined && link!==f.link) {
         // A verified replacement connection cannot borrow the old history.
         const next=readerFor(this.io,addr);
@@ -204,11 +225,12 @@ export class Chats {
       // immutable conversation/cursor untouched until this scope is verified.
       candidate=Object.assign(Object.create(Object.getPrototypeOf(f.reader)),f.reader) as ChatReader;
       let changed = await candidate.locate(t,force);
+      if(!current())throw new Error("Conversation changed during the read.");
       let failure:unknown;
-      try { if (candidate.path && await candidate.pull(true,false,force?()=>{f.refreshSampling=true;}:null)) changed=true;
+      try { if (candidate.path && await candidate.pull(true,false,force?()=>{f.refreshSampling=true;}:null,current)) changed=true;
         else if (force && !candidate.path) throw new Error("No recorded session log is available yet.");
       } catch(e) { failure=e; }
-      if (link!==await this.linkOf(candidate.machine ?? null) || this.followed.get(addr)!==f || epoch!==this.hub.connectionEpoch || !f.pages.size && force)
+      if (link!==await this.linkOf(candidate.machine ?? null) || !current() || !f.pages.size && force)
         throw new Error("Conversation changed during the read.");
       // When the terminal inventory knows a replacement foreground, the
       // prior candidate cannot publish for it. Status/report changes alone
@@ -217,12 +239,15 @@ export class Chats {
       if(force&&!candidate.pinned&&(!latest||latest.state!=="live"||JSON.stringify(terminalStamp(latest))!==JSON.stringify(terminalStamp(t))))
         throw new Error("Conversation changed during the read.");
       if(force&&remote&&link!==await this.linkOf(candidate.machine??null))throw new Error("Conversation changed during the read.");
-      if(this.followed.get(addr)!==f||epoch!==this.hub.connectionEpoch||force&&!f.pages.size)throw new Error("Conversation changed during the read.");
+      if(!current()||force&&!f.pages.size)throw new Error("Conversation changed during the read.");
       if (!candidate.pinned && latest && t && (latest.created_ms != null && latest.created_ms!==t.created_ms || latest.pid != null && latest.pid!==t.pid ||
           latest.foreground?.pid && latest.foreground.pid!==t.foreground?.pid))
         throw new Error("Conversation changed during the read.");
-      if (!failure || candidate.historyKey!==historyBefore) Object.assign(f.reader,candidate);
-      if (failure) throw failure;
+      if (failure) {
+        if (candidate.historyKey!==historyBefore) Object.assign(f.reader,candidate);
+        throw failure;
+      }
+      Object.assign(f.reader,candidate);
       if ((f.reader as any).refreshError) { delete (f.reader as any).refreshError; changed=true; }
       if(!force&&remote&&!t?.labels?.["herdr.feature.start"]&&!t?.labels?.["herdr.feature.binding"]&&t?.labels?.["herdr.role"]!=="feature"&&f.reader.path&&foregroundKind(t)&&f.pages.size){
         const signature=`${t.foreground.pid}|${f.reader.path}`;
@@ -234,21 +259,34 @@ export class Chats {
           void reopenRemote({hc,exec:(machine:string,args:string[])=>exec(this.hub,args,machine,30)},addr,terminalStamp(t)).then(()=>{f.recoverySaved=signature;}).catch(()=>{});
         }
       }
+      const stamp=JSON.stringify(terminalStamp(this.hub.terminals.get(addr)));
       if (!force&&await f.reader.lookJobs()) changed = true;
+      if (!current()) throw new Error("Conversation changed during the read.");
+      if (stamp!==JSON.stringify(terminalStamp(this.hub.terminals.get(addr)))) {
+        f.again=true;
+        if(force)throw new Error("Conversation changed during the read.");
+        return;
+      }
       // its CLI says it does something else now (a status change, no new line in its log): told too
       const said = JSON.stringify([t?.state, t?.status?.state ?? t?.status, reportMsg(t)]);
       if (said !== f.said) { f.said = said; changed = true; }
       const kids = subagentsOf([...this.hub.terminals.values()], addr).map((k: any) => `${k.address}:${k.status}:${k.ended ?? ""}`).join(" ");
       if (kids !== (f.kids ?? "")) { f.kids = kids; changed = true; }
       if(force&&(!f.pages.size||this.followed.get(addr)!==f))throw new Error("Chat is not open. Try again.");
-      if (force || changed || !f.ready) this.publish(addr, f, force, force ? t : this.hub.terminals.get(addr));
+      if (force || changed || !f.ready || f.publishing) await this.publish(addr, f, force, force ? t : this.hub.terminals.get(addr));
     } catch (err) {
+      // A retired read cannot relabel/publish the current conversation.
+      if (!current()) {
+        if (f.pages.size) f.again=true;
+        if (force) throw err;
+        return;
+      }
       if (!f.reader.pinned && f.reader.path) f.reader.logUnverified=true;
       if(force||candidate?.reconcileNeeded)f.reader.reconcileNeeded=true;
       const reason="Could not verify recorded messages. Try Refresh.";
       if (this.followed.get(addr) === f && ((f.reader as any).refreshError !== reason || f.reader.historyKey!==historyBefore)) {
         (f.reader as any).refreshError = reason;
-        this.publish(addr,f);
+        await this.publish(addr,f);
       }
       if(force)throw err;
     } finally {
@@ -256,8 +294,52 @@ export class Chats {
     }
   }
 
-  private publish(addr: string, f: Followed, force = false, t: any = this.hub.terminals.get(addr)) {
+  private publish(addr: string, f: Followed, force = false, t: any = this.hub.terminals.get(addr)): Promise<void> {
     f.ready = true;
-    for (const page of f.pages) page(f.reader, t, force);
+    if (!f.pages.size) return Promise.resolve();
+    // A socket's projection consults current permission and owner state.
+    // Never share its JSON with another socket. Instead let the event loop
+    // run between distinct page projections; keep only one newest trailing
+    // observation per reader, including an outstanding forced resend.
+    const watchEpoch = f.watchEpoch, connection = this.hub.connectionEpoch;
+    const inherit = (p?: Publication) => p?.watchEpoch === watchEpoch && p.connection === connection && p.force;
+    f.pendingPublication = { force: force || !!inherit(f.pendingPublication) || !!inherit(f.publishingView), t,
+      watchEpoch, connection, link: f.link, history: f.reader.historyKey, path: f.reader.path, source: f.reader.sourceReceipt, records: f.reader.records,
+      conv: f.reader.conv, receipt: f.reader.byteReceipt, revision: f.reader.resultRevision,
+      stamp: JSON.stringify(terminalStamp(this.hub.terminals.get(addr))) };
+    if (f.publishing) return f.publishing;
+    f.publishing = Promise.resolve().then(async () => {
+      try {
+        while (f.pendingPublication) {
+          const p = f.publishingView = f.pendingPublication;
+          f.pendingPublication = undefined;
+          const current = () => this.followed.get(addr) === f && f.watchEpoch === p.watchEpoch &&
+            this.hub.connectionEpoch === p.connection && f.link === p.link && f.reader.historyKey === p.history &&
+            f.reader.path === p.path && f.reader.sourceReceipt === p.source &&
+            f.reader.records === p.records && f.reader.conv === p.conv && f.reader.byteReceipt === p.receipt &&
+            f.reader.resultRevision === p.revision && JSON.stringify(terminalStamp(this.hub.terminals.get(addr))) === p.stamp;
+          let projected = false;
+          for (const page of [...f.pages]) {
+            // Linked reads already verified their link immediately before
+            // this publication. Keep their fanout in that same observation
+            // rather than introduce an async gap or additional remote IO.
+            if (projected && !f.reader.machine) await this.yieldPage();
+            if (f.pendingPublication) break;
+            if (!current()) {
+              if (p.force) throw new Error("Conversation changed during publication.");
+              break;
+            }
+            if (!f.pages.has(page)) continue;
+            page(f.reader, p.force ? p.t : this.hub.terminals.get(addr), p.force);
+            projected = true;
+          }
+          f.publishingView = undefined;
+        }
+      } finally {
+        f.publishing = undefined;
+        f.publishingView = undefined;
+      }
+    });
+    return f.publishing;
   }
 }

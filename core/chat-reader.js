@@ -131,15 +131,40 @@ export class ChatReader {
     this.conv.feed(this.records);
   }
 
+  // Service-only cooperative reconstruction. An exact retained prefix is
+  // already verified by recordedSample (record identity, not byte offset
+  // alone). A dropped/rewritten prefix or earlier page needs a fresh replay.
+  // The native sub-reader has no yieldReplay adapter and keeps its old path.
+  async prepareConversation(records, current = () => true, onYield = () => {}) {
+    const previous = this.records;
+    const append = this.conv && previous.length <= records.length &&
+      previous.every((record, i) => record === records[i]);
+    const conv = append ? this.conv.fork() : new Conversation(this.kind);
+    let i = append ? previous.length : 0;
+    let since = performance.now();
+    while (i < records.length) {
+      const end = Math.min(i + 16, records.length);
+      conv.feed(records.slice(i, end));
+      i = end;
+      if (i < records.length && performance.now() - since >= 2 && this.io.yieldReplay) {
+        onYield();
+        await this.io.yieldReplay();
+        if (!current()) throw new Error("Conversation changed during replay.");
+        since = performance.now();
+      }
+    }
+    return conv;
+  }
+
   // The newest page first; after that, what the log gained since. -> true when there's something new.
-  /** @param {boolean} [strict] @param {boolean} [replace] @param {(() => void)|null} [onSample] */
-  async pull(strict = false, replace = false, onSample = null) {
+  /** @param {boolean} [strict] @param {boolean} [replace] @param {(() => void)|null} [onSample] @param {() => boolean} [admitted] */
+  async pull(strict = false, replace = false, onSample = null, admitted = () => true) {
     const fail=message=>{if(strict)throw Error(message);return false;};
     if(this.logUnverified)return fail("Cannot verify the current session log.");
     if(!this.path)return fail("No recorded session log is available yet.");
     const path=this.path,epoch=this.epoch,previous=this.records,end=this.end,source=this.sourceReceipt,receipt=this.byteReceipt;
-    const current=()=>path===this.path&&epoch===this.epoch&&previous===this.records&&end===this.end&&source===this.sourceReceipt&&receipt===this.byteReceipt;
-    let sample;
+    const current=()=>admitted()&&path===this.path&&epoch===this.epoch&&previous===this.records&&end===this.end&&source===this.sourceReceipt&&receipt===this.byteReceipt;
+    let sample, yielded = false;
     try{
       onSample?.();
       sample=await recordedSample(args=>this.log(args),this,{manual:this.reconcileNeeded,replace:replace||this.replacement,keep:this.keep,want:PAGE});
@@ -153,12 +178,18 @@ export class ChatReader {
           const {kind,pid,pinned,locatedAt,logOwnerStamp}=this;
           this.reset();Object.assign(this,{path,kind,pid,pinned,locatedAt,sourceReceipt:source,logOwnerStamp,logIdentity:sample.retire});
         }
-        return this.pull(strict,true,onSample);
+        return this.pull(strict,true,onSample,admitted);
       }
-      const conv=sample.changed?new Conversation(this.kind):this.conv;
-      if(sample.changed)conv.feed(sample.records);
-      if(this.reconcileNeeded||sample.rewritten||this.replacement){
-        await recordedCheck(args=>this.log(args),this,sample);
+      let conv=this.conv;
+      if(sample.changed){
+        if(this.io.yieldReplay) conv=await this.prepareConversation(sample.records,current,()=>{yielded=true;});
+        else { conv=new Conversation(this.kind);conv.feed(sample.records); }
+      }
+      if(!current())return fail("Conversation changed. Try again.");
+      // Yielding allows the source to change during reconstruction. Use the
+      // existing receipt check before publishing even an ordinary append.
+      if(this.reconcileNeeded||sample.rewritten||this.replacement||yielded){
+        await recordedCheck(args=>this.log(args),this,sample,yielded||sample.verifyFull);
         if(!current())return fail("Conversation changed. Try again.");
       }
       if(replace&&!this.replacement&&this.logIdentity&&this.logIdentity!==sample.logIdentity)return fail("Recording changed during the read.");
@@ -168,7 +199,7 @@ export class ChatReader {
         logIdentity:sample.logIdentity,historyMode:sample.historyMode,conv,state:"ready",reconcileNeeded:false,replacement:false,retainStart:null});
       return changed;
     }catch(e){
-      if(current()&&(this.reconcileNeeded||sample?.rewritten||this.replacement||e?.reconcile))this.reconcileNeeded=true;
+      if(current()&&(this.reconcileNeeded||sample?.rewritten||this.replacement||yielded||e?.reconcile))this.reconcileNeeded=true;
       if(strict)throw e;
       return false;
     }
@@ -195,14 +226,17 @@ export class ChatReader {
   }
 
   // The page before what is read. -> true when there was one.
-  async earlier(strict = false) {
+  async earlier(strict = false, admitted = () => true) {
     if(!this.start||!this.path||!this.byteReceipt||this.records.length>=FIND_LIMITS.pageRecords)return false;
     const path=this.path,before=this.start,epoch=this.epoch,previous=this.records,receipt=this.byteReceipt;
-    const current=()=>epoch===this.epoch&&path===this.path&&this.start===before&&previous===this.records&&receipt===this.byteReceipt;
+    const current=()=>admitted()&&epoch===this.epoch&&path===this.path&&this.start===before&&previous===this.records&&receipt===this.byteReceipt;
     try{
       const sample=await recordedSample(args=>this.log(args),this,{earlier:true,want:Math.min(PAGE,FIND_LIMITS.pageRecords-this.records.length)});
       if(!current())return false;
-      const conv=new Conversation(this.kind);conv.feed(sample.records);
+      let conv;
+      if(this.io.yieldReplay) conv=await this.prepareConversation(sample.records,current);
+      else { conv=new Conversation(this.kind);conv.feed(sample.records); }
+      if(!current())return false;
       await recordedCheck(args=>this.log(args),this,sample,true);
       if(!current())return false;
       Object.assign(this,{start:sample.start,records:sample.records,byteReceipt:sample.byteReceipt,keep:FIND_LIMITS.pageRecords,conv});

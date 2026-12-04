@@ -324,18 +324,29 @@ def result(log, attempt, session=None):
     return value
 
 
+class ObservationFailure(ValueError):
+    """Finite, request-independent presentation reason, never provider text."""
+    def __init__(self, reason):
+        super().__init__(reason)
+        self.reason = reason
+
+
 def observe(job, meta):
     """Only a completed first turn of the exact worker can yield advice. On
     a blocked worker do not answer its questions or permissions.
     """
-    if not matches(job, meta) or meta.get('state') != 'live' or agents.status_word(meta) == 'blocked':
-        raise ValueError('Worker unavailable or blocked')
+    if not matches(job, meta):
+        raise ValueError('Worker unavailable')
+    if meta.get('state') != 'live':
+        raise ObservationFailure('worker-ended')
+    if agents.status_word(meta) == 'blocked':
+        raise ObservationFailure('worker-blocked')
     if agents.status_word(meta) not in ('idle', 'done') or not meta.get('turn'):
         return None
     if meta['turn'] != 1:
         raise ValueError('Advice turn changed')
     pid = (meta.get('foreground') or {}).get('pid')
     if not pid or not agents.agent_running(meta):
-        raise ValueError('Worker exited')
+        raise ObservationFailure('worker-ended')
     session, log = sessions.session_of(pid)
     return result(log, job['attempt'], session) if session and log else None

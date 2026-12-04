@@ -59,6 +59,96 @@ class IndependentAdvice(unittest.TestCase):
         D.worker_pass()  # confirm the ended worker is gone
         return self.state()
 
+    def test_scheduler_advice_cadence_is_independent_of_automation_round(self):
+        # Fictional clock and actual guarded broker. No thread, core or provider
+        # runs. Submit just after the empty scheduler observation; compare the
+        # regular 15s automation trigger with the independent observer.
+        class InlineThread:
+            def __init__(self, target, **kwargs): self.target = target
+            def start(self): self.target()
+            def is_alive(self): return False
+        with mock.patch.object(D, '_pass_thread', None), mock.patch.object(D.threading, 'Thread', InlineThread):
+            D.schedule_worker_pass()  # automation round at t=0, no job
+            self.request()            # immediately after round
+            D.schedule_worker_pass()  # next round at t=15
+            self.assertEqual(self.state()['state'], 'pending')
+            D.schedule_worker_pass()  # next round at t=30
+            self.assertEqual(self.state()['state'], 'ready')
+            D.schedule_worker_pass()  # cleanup receipt
+            print('15s automation cadence: launch at 15s; result at 30s (synthetic clock)')
+            self.file.unlink(); self.side.unlink()
+            self.start.reset_mock(); self.observe.reset_mock()
+            clock = 0
+            stages = []
+            def wait(seconds):
+                nonlocal clock
+                if clock == 0:
+                    self.request()  # submit just after empty observation
+                elif self.state()['state'] == 'ready':
+                    stages.append(('result', clock))
+                    return True
+                elif self.state()['state'] == 'pending':
+                    stages.append(('launch', clock))
+                clock += seconds
+                if clock > 10:
+                    self.fail('Advice did not settle within fictional bound')
+                return False
+            D.schedule_worker_pass(continuous=True, wait=wait)
+            self.assertEqual(stages, [('launch', 1), ('result', 2)])
+            self.start.assert_called_once(); self.observe.assert_called_once()
+            self.assertFalse(self.ans.exists())
+            print('Independent observation: launch at 1s; result at 2s (synthetic clock)')
+
+    def test_fast_observer_yields_new_passes_during_ordinary_scheduler_round(self):
+        class InlineThread:
+            def __init__(self, target, **kwargs): self.target = target
+            def start(self): self.target()
+            def is_alive(self): return False
+        self.request()
+        with mock.patch.object(D, '_pass_thread', None), mock.patch.object(D.threading, 'Thread', InlineThread):
+            with D.ordinary_round():
+                D.schedule_worker_pass(continuous=True, wait=lambda _: True)
+            self.start.assert_not_called()
+            D.schedule_worker_pass(continuous=True, wait=lambda _: True)
+        self.start.assert_called_once(); self.assertEqual(self.state()['state'], 'pending')
+        self.assertFalse(self.ans.exists())
+
+    def test_public_stage_tracks_admitted_start_receipt_and_verified_observation(self):
+        self.request(); self.assertEqual(self.state()['stage'], 'queued')
+        original = self.start.side_effect
+        def start(*args):
+            self.assertEqual(self.state()['stage'], 'starting')
+            return original(*args)
+        self.start.side_effect = start
+        D.worker_pass(); self.assertEqual(self.state()['stage'], 'waiting')
+        self.inspect.side_effect = None; self.inspect.return_value = None
+        D.worker_pass(); self.assertEqual(self.state()['stage'], 'observation-unavailable')
+        before = self.side.stat().st_mtime_ns
+        D.worker_pass(); self.assertEqual(self.side.stat().st_mtime_ns, before)
+        self.workers[self.state()['attempt']].update(status={'state':'done'},turn=1)
+        self.inspect.side_effect = lambda job:self.workers.get(job['attempt'], {})
+        self.observe.return_value = None
+        D.worker_pass(); self.assertEqual(self.state()['stage'], 'attaching')
+        self.observe.return_value = RESULT
+        D.worker_pass(); self.assertEqual(self.state()['state'], 'ready')
+        self.assertNotIn('stage', self.state())
+        self.start.assert_called_once(); self.assertFalse(self.ans.exists())
+
+    def test_busy_admission_is_not_mislabeled_as_reboot_or_worker_capacity(self):
+        from herdr_task import admission
+        with mock.patch.object(admission, 'admitted', side_effect=admission.Refused(admission.BUSY)):
+            self.assertEqual(self.request()['state'], 'busy')
+        self.assertEqual(self.state()['reason'], 'admission-busy')
+        self.assertFalse(D.jobs()); self.start.assert_not_called(); self.assertFalse(self.ans.exists())
+
+    def test_blocked_worker_stage_is_redacted_and_no_question_is_answered(self):
+        self.request(); D.worker_pass(); attempt=self.state()['attempt']
+        self.observe.side_effect = self.real_observe
+        self.workers[attempt].update(name=W.name(attempt),labels={W.LABEL:attempt,'herdr.role':'worker'},status='blocked')
+        D.worker_pass()
+        self.assertEqual((self.state()['state'], self.state()['reason']), ('failed','worker-blocked'))
+        self.assertFalse(self.ans.exists()); self.stop.assert_called_once()
+
     def test_preparation_defers_advice_without_creating_a_worker_or_decision(self):
         from herdr_task import admission
         original=self.path.read_bytes()

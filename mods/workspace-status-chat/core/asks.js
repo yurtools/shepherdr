@@ -92,6 +92,37 @@ function adviceText(state, v, ownerType) {
   }
   return typeof state === 'string' && Object.hasOwn(ADVICE_STATES,state) ? ADVICE_STATES[state] : undefined;
 }
+// A worker's stage and failure reason are finite codes from the broker.
+// Unknown/older metadata falls back to a neutral state, not a guessed cause.
+const WORKER_LABELS = {
+  processing:'Preparing an Advice worker…',
+  pending:'Advice worker is preparing an explanation. The permission is still waiting.',
+  unavailable:'Could not start an Advice worker. Check your Worker settings or decide here.',
+  busy:'Advice is busy. No new worker was requested. Try again shortly.',
+  failed:'Advice worker did not return a usable explanation. Try again or decide here.',
+  expired:'Advice timed out. Try again or decide here.',
+  cancelled:'Advice cancelled. No decision was sent. Worker cleanup may still be pending.',
+};
+const WORKER_STAGES = {
+  processing:{queued:'Advice request admitted; waiting for worker start.',starting:'Starting the configured Advice worker…'},
+  pending:{waiting:'Worker start confirmed; waiting for its completed Advice reply.',attaching:'Advice worker reports its first turn ended; waiting for a verified reply.',
+    'observation-unavailable':'Advice worker status unavailable; waiting for a verified observation.'},
+};
+const WORKER_REASONS = {
+  busy:{'reboot-preparation':'Advice is deferred during reboot preparation. The permission is still waiting.',
+    'admission-busy':'Advice was not admitted; another managed operation is busy or unresolved. Try again later.',
+    'admission-unavailable':'Advice admission could not be verified. No new worker was requested.',
+    capacity:'Both Advice worker slots are in use. No new worker was started. Try again shortly.'},
+  unavailable:{'worker-setup':'Advice worker setup unavailable. Check your Worker settings or decide here.',
+    'launch-unconfirmed':'Advice worker start not confirmed. No launch was retried for this attempt.'},
+  failed:{'worker-blocked':'Advice worker became blocked; its question or permission was not answered.',
+    'worker-ended':'Advice worker ended without an attached reply.', 'invalid-result':'Advice reply could not be verified or was not usable.',
+    'launch-unconfirmed':'Advice worker start was not confirmed; no launch was retried for this attempt.',
+    'observation-unavailable':'Advice reply observation failed. No reply was attached.'},
+};
+const knownLabel = (map, key) => map && typeof key === 'string' && Object.hasOwn(map,key) ? map[key] : undefined;
+const workerAdviceText = (state,v) => knownLabel(knownLabel(WORKER_STAGES,state),v.stage) ?? knownLabel(knownLabel(WORKER_REASONS,state),v.reason) ?? knownLabel(WORKER_LABELS,state);
+
 /** @param {string} [id] Original local hook ID (required for independent advice). */
 export function permissionAdvice(req, metadata, id) {
   let v; try { v = typeof metadata === 'string' ? JSON.parse(metadata) : metadata; } catch { return undefined; }
@@ -105,20 +136,12 @@ export function permissionAdvice(req, metadata, id) {
       const summary = reviewReason(v.summary), detail = reviewReason(v.detail, 2400);
       return summary && detail ? {...info,text:summary,detail} : undefined;
     }
-    const text = (v.source === 'independent' ? {
+    const text = v.source === 'independent' ? knownLabel({
       processing:'Preparing advice…', pending:'Waiting for advice. The permission is still waiting.',
       unavailable:'Advice is unavailable. You can still decide or ask the Assistant.',
       busy:'Advice capacity is busy. Try again shortly.', failed:'Advice did not return a usable explanation.',
       expired:'Advice timed out. Try again or decide here.', cancelled:'Advice cancelled. No decision was sent.',
-    } : {
-      processing:'Preparing an Advice worker…',
-      pending:'Advice worker is preparing an explanation. The permission is still waiting.',
-      unavailable:'Could not start an Advice worker. Check your Worker settings or decide here.',
-      busy:v.reason==='reboot-preparation'?'Advice is deferred during reboot preparation. The permission is still waiting.':'Both Advice worker slots are in use. No new worker was started. Try again shortly.',
-      failed:'Advice worker did not return a usable explanation. Try again or decide here.',
-      expired:'Advice timed out. Try again or decide here.',
-      cancelled:'Advice cancelled. No decision was sent.',
-    })[state];
+    },state) : workerAdviceText(state,v);
     return typeof text === 'string' ? {...info,text} : undefined;
   }
   const owner = typeof v.owner === 'string' && /^[\w.-]+$/.test(v.owner) ? v.owner : undefined;
@@ -165,6 +188,8 @@ function decisionStatus(req, metadata) {
   if (v.state === 'person') {
     const detail = v.reason === 'review-unavailable' && v.delivery === 'failed' ? 'Review delivery failed or timed out; receipt was not confirmed. You can decide here.'
       : v.reason === 'review-unavailable' && v.delivery === 'not-sent' ? 'No other compatible owning Assistant available for review. You can decide here.'
+      : v.reason === 'review-unavailable' && v.delivery === 'unknown' ? 'Review delivery could not be confirmed. You can decide here.'
+      : v.reason === 'review-unavailable' && v.delivery === 'sent' ? (v.input_read === true ? 'Assistant requested the review details, but is now unavailable. You can decide here.' : 'Review request was sent, but the Assistant is now unavailable; acknowledgment not confirmed. You can decide here.')
       : v.reason === 'assistant-asked' && reviewReason(v.review_reason) ? `Assistant asks you: ${reviewReason(v.review_reason)}` : v.reason === 'pipeline-stage' && Number.isInteger(v.stage) && v.stage >= 0 && v.stage < 1000 ? `Command ${v.stage+1} needs an allow rule. Every component command must be allowed, including conditional branches.` : STATUS_DETAILS[v.reason] ?? 'You can decide here.';
     const note = ['deny-uncertain','rule-partial'].includes(v.rule_note) ? STATUS_DETAILS[v.rule_note] : '';
     return { state: 'person', text: 'Waiting for your decision', detail: note ? `${detail} ${note}` : detail, attention: true };

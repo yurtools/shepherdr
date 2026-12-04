@@ -6,7 +6,7 @@ import { requestHash, permissionStatus } from '../../core/asks.js';
 const dist=process.argv[2],port=Number(process.argv[3]??19570),now=Date.now();
 const origin='p:fixture-origin',copy='p:fixture-copy',id='synthetic.1.1';
 const request=(generation:number)=>({tool_name:'Read',tool_input:{file_path:`synthetic-${generation}.txt`},session_id:`synthetic-session-${generation}`});
-let attemptCounter=0,attempt='',generation=1,closed=false,unreachable=false,failed=false,delay=2000,adviceState='',reviewState='person',connections=0;
+let attemptCounter=0,attempt='',generation=1,closed=false,unreachable=false,failed=false,delay=2000,cancelDelay=0,cancelFailed=false,adviceState='',reviewState='person',connections=0;
 let adviceProgress:Record<string,unknown>={},reviewProgress:Record<string,unknown>={};
 const activity:{type:string;command?:string;at:number}[]=[];
 const req=()=>request(generation),hash=()=>requestHash(req());
@@ -19,14 +19,17 @@ const push=()=>{for(const ws of sockets)for(const chat of chats())ws.send(JSON.s
 Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
  const url=new URL(req.url),path=url.pathname;
  if(path==='/api/ws')return server.upgrade(req)?undefined:new Response('upgrade failed',{status:400});
- if(path==='/fixture/state')return Response.json({generation,closed,unreachable,failed,adviceState,reviewState,activity,connections});
+ if(path==='/fixture/state')return Response.json({generation,closed,unreachable,failed,adviceState,reviewState,activity,connections,attempt});
  if(path==='/fixture/control'&&req.method==='POST'){
   const x=await req.json() as any;
   if(x.replace){generation++;closed=false;attempt='';adviceState='';reviewState='person';adviceProgress={};reviewProgress={};}
   if(typeof x.closed==='boolean')closed=x.closed;
   if(typeof x.unreachable==='boolean')unreachable=x.unreachable;
   if(typeof x.failed==='boolean')failed=x.failed;
+  if(typeof x.cancelDelay==='number')cancelDelay=Math.max(0,Math.min(15000,x.cancelDelay));
+  if(typeof x.cancelFailed==='boolean')cancelFailed=x.cancelFailed;
   if(typeof x.delay==='number')delay=Math.max(0,Math.min(15000,x.delay));
+  if(x.newAttempt)attempt=(++attemptCounter).toString(16).padStart(32,'0');
   if(typeof x.advice==='string'){adviceState=x.advice;if(!attempt)attempt=(++attemptCounter).toString(16).padStart(32,'0');}
   if(typeof x.review==='string')reviewState=x.review;
   if(x.adviceProgress&&typeof x.adviceProgress==='object')adviceProgress=x.adviceProgress;
@@ -53,7 +56,9 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
   if(x.type==='permission-info'&&x.question===id&&x.hash===hash()&&!closed&&x.command==='cancel-advice'){
    if(x.attempt!==attempt)return new Response('Stale advice attempt',{status:400});
    activity.push({type:x.type,command:x.command,at:Date.now()});
-   if(['processing','pending'].includes(adviceState)){adviceState='cancelled';push();}
+   const sentHash=hash(),sentAttempt=attempt,error=cancelFailed;await Bun.sleep(cancelDelay);
+   if(error)return new Response('Synthetic cancellation error',{status:400});
+   if(!closed&&hash()===sentHash&&attempt===sentAttempt&&['processing','pending'].includes(adviceState)){adviceState='cancelled';push();}
    return Response.json({ok:true});
   }
   if(['answer','permission-info'].includes(x.type)&&x.question===id&&x.hash===hash()&&!closed){

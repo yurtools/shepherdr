@@ -177,7 +177,7 @@ def status_key(req):
 def information_progress(ticket, availability=None):
  """Public observations only; never used in a policy or ticket eligibility check."""
  value={}
- if ticket.get('delivery') in ('sending','sent','failed','not-sent'):value['delivery']=ticket['delivery']
+ if ticket.get('delivery') in ('sending','sent','failed','not-sent','unknown'):value['delivery']=ticket['delivery']
  activity=availability if availability is not None else ticket.get('owner_availability')
  if activity in ('idle','busy','unknown','unavailable'):value['owner_availability']=activity
  if ticket.get('input_read') is True:value['input_read']=True
@@ -236,7 +236,7 @@ def review_status(path, req, retry_unavailable=False):
    if state=='ask':
     reason=public_review_reason(ticket.get('reason',''),req,ticket)
     code=ticket.get('reason_code','assistant-asked')
-    return waiting(path,req,code,('Assistant asks you: ' if code=='assistant-asked' else '')+reason,review_reason=reason)
+    return waiting(path,req,code,('Assistant asks you: ' if code=='assistant-asked' else '')+reason,review_reason=reason,progress=information_progress(ticket))
    if state=='unavailable':
     if retry_unavailable:return None
     return waiting(path,req,'review-unavailable','Assistant review is unavailable. You can decide here.',progress=information_progress(ticket,'unavailable'))
@@ -696,6 +696,12 @@ def note_review_progress(file,ticket,req,*,sent=False,input_read=False):
    if sent:current['delivery']='sent'
    if input_read:current['input_read']=True
    write(file,current)
+   # Publish the exact receipt immediately, rather than waiting for another
+   # owner lookup or the next hook check. Only update an already-published
+   # review-pending status; never replace a human fallback, rule note, or end.
+   old=read(path.with_suffix('.status')) or {}
+   if isinstance(old,dict) and old.get('request_hash')==status_key(req) and old.get('state')=='assistant' and old.get('reason')=='review-pending' and old.get('reviewer')==current.get('reviewer_type'):
+    status(path,req,'assistant','review-pending',current['reviewer_type'],progress=information_progress(current,old.get('owner_availability')))
 
 def review_ticket(path, req, ctx, force=False):
  ticket_path=store()/'pending'/(Path(path).stem+'.json')

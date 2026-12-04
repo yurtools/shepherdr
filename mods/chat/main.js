@@ -1130,9 +1130,16 @@ export default class Chat extends View {
     const revision=this.decisionRevision,approval=JSON.stringify(ask.approval),hash=requestHash(ask.req),inboxRevision=ask.inboxRevision;
     const origin=worker?null:this.myPane?.();
     return startNativePermission(ask,machine,action,cx,async workCx=>{
-      await this.verifyAskDecision(ask,worker,revision,approval,hash,inboxRevision);
-      if(worker&&inboxSnapshot(shared).revision!==inboxRevision||revision!==this.decisionRevision||!this.askDecisionCurrent(ask,worker)||requestHash(ask.req)!==hash||JSON.stringify(ask.approval)!==approval)
-        throw new Error("The request changed before dispatch.");
+      try {
+        await this.verifyAskDecision(ask,worker,revision,approval,hash,inboxRevision);
+        if(worker&&inboxSnapshot(shared).revision!==inboxRevision||revision!==this.decisionRevision||!this.askDecisionCurrent(ask,worker)||requestHash(ask.req)!==hash||JSON.stringify(ask.approval)!==approval)
+          throw new Error("The request changed before dispatch.");
+      } catch (error) {
+        // This exact verification failed before the helper was invoked. A
+        // fresh explicit cancel click is not a replay of a transport.
+        if(action==='cancel-advice')return 'not-sent';
+        throw error;
+      }
       try { return await run(); }
       finally {
         if(!machine && workCx) {
@@ -1145,7 +1152,7 @@ export default class Chat extends View {
           }catch{} // a lost presentation context cannot turn a receipt into a failure
         }
       }
-    });
+    },this.askDir);
   }
 
   // The card's answer goes to the waiting hook; it prints it as Claude's decision.

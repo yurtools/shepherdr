@@ -179,7 +179,7 @@ test('independent advice is exact-id and payload bound, has explicit failure and
   expect(permissionStatus(req,status,invalid,id).advice).toBeUndefined();
  expect(permissionStatus(req,status,result,'other').advice).toBeUndefined();
  expect(permissionStatus({...req,session_id:'replacement'},status,result,id).advice).toBeUndefined();
- for(const [state,text] of [['pending','Advice worker'],['busy','slots'],['unavailable','Could not start'],['cancelled','cancelled'],['failed','usable explanation'],['expired','timed out']]){
+ for(const [state,text] of [['pending','Advice worker'],['busy','busy'],['unavailable','Could not start'],['cancelled','cancelled'],['failed','usable explanation'],['expired','timed out']]){
   const v=permissionStatus(req,status,{...base,state},id);
   expect(v.advice.text).toContain(text);expect(v.state).toBe('person');
  }
@@ -187,4 +187,21 @@ test('independent advice is exact-id and payload bound, has explicit failure and
  // Older attempt metadata stays readable without pretending it launched a worker.
  const legacy=permissionStatus(req,status,{...base,source:'independent',state:'pending'},id).advice;
  expect(legacy.source).toBe('independent');expect(legacy.text).not.toContain('worker');
+});
+
+test('Advice stage and failure presentation uses only finite exact-request metadata',()=>{
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},id='synthetic.1.1',base={version:1,request_hash:requestHash(req)},review={...base,state:'person',reason:'manual'};
+ const advice={...base,source:'worker',request_id:id,attempt:'a'.repeat(32),expires:Date.now()/1000+180};
+ const cases=[
+  ['processing',{stage:'queued'},'admitted'],['processing',{stage:'starting'},'Starting'],
+  ['pending',{stage:'waiting'},'start confirmed'],['pending',{stage:'attaching'},'verified reply'],['pending',{stage:'observation-unavailable'},'status unavailable'],
+  ['busy',{reason:'admission-busy'},'not admitted'],['busy',{reason:'admission-unavailable'},'could not be verified'],['busy',{reason:'capacity'},'slots'],
+  ['unavailable',{reason:'worker-setup'},'setup unavailable'],['unavailable',{reason:'launch-unconfirmed'},'start not confirmed'],
+  ['failed',{reason:'worker-blocked'},'blocked'],['failed',{reason:'worker-ended'},'ended'],['failed',{reason:'invalid-result'},'could not be verified'],
+  ['cancelled',{},'cleanup may still be pending'],['expired',{},'timed out'],
+ ];
+ for(const [state,extra,part] of cases){const got=permissionStatus(req,review,{...advice,state,...extra},id);expect(got.advice.text).toContain(part);expect(got.state).toBe('person');}
+ const unknown=permissionStatus(req,review,{...advice,state:'pending',stage:'PRIVATE',reason:'PRIVATE'},id);
+ expect(unknown.advice.text).not.toContain('PRIVATE');
+ expect(permissionStatus(req,review,{...advice,state:'pending',request_id:'replaced'},id).advice).toBeUndefined();
 });

@@ -151,3 +151,33 @@ test('remote permission observation cannot authorize dispatch across a relink du
  await expect(h.v.verifyAskDecision(ask,false,revision,JSON.stringify(ask.approval),ask.requestHash)).rejects.toThrow('not verified');
  expect(h.deliveries).toBe(0);expect(h.attempts).toBe(0);
 });
+
+test('native cancellation receipt schedules one exact fresh read after an older probe',async()=>{
+ const source=readFileSync(new URL('../lib/permission-progress.js',import.meta.url),'utf8').replace(/^import .*\n/gm,'').replace(/^export /gm,'');
+ const p=await import('../core/permission-presentation.js');let value:any,reads=0,calls=0,releaseRead:Function=()=>{},releaseSend:Function=()=>{};
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},id='fixture.1.2',hash=requestHash(req),target='a'.repeat(32);
+ const advice={version:1,request_hash:hash,source:'worker',request_id:id,attempt:target,state:'pending'};
+ const body=(state:string)=>({code:0,stdout:`req\t${JSON.stringify(req)}\nstatus\t${JSON.stringify({version:1,request_hash:hash,state:'person',reason:'manual'})}\nadvice\t${JSON.stringify({...advice,state})}\n`});
+ const exec=(_bin:string,_args:string[])=>{reads++;return reads===1?new Promise(resolve=>releaseRead=()=>resolve(body('pending'))):Promise.resolve(body('cancelled'));};
+ const adapter=new Function('shared','setShared','requestHash','exec',...Object.keys(p),source+'\nreturn {startNativePermission,nativePermission,pollNativePermission};')(()=>value,(_k:string,v:any)=>{value=v;},requestHash,exec,...Object.values(p));
+ const ask={id,req,requestHash:hash,approval:{state:'person',advice:{source:'worker',attempt:target,state:'pending'}}};
+ const jobs:Promise<any>[]=[];const cx={notify(){},spawn(fn:Function){const job=Promise.resolve().then(()=>fn(cx));jobs.push(job);return job;}};
+ const run=async()=>{calls++;await new Promise(resolve=>releaseSend=resolve);return 'delivered';};
+ expect(adapter.startNativePermission(ask,null,'cancel-advice',cx,run,'/synthetic')).toBe(true);
+ adapter.pollNativePermission(ask,null,'/synthetic',cx);await Promise.resolve();expect(reads).toBe(1);expect(calls).toBe(1);
+ releaseSend();await jobs[0];expect(reads).toBe(1);expect(adapter.nativePermission(ask,null).cancel.phase).toBe('delivered');
+ releaseRead();await jobs[1];await jobs[2];expect(reads).toBe(2);expect(adapter.nativePermission(ask,null).cancel.phase).toBe('confirmed');
+ expect(calls).toBe(1);
+});
+
+test('native cancel verification refuses a changed stage before dispatch and permits a fresh explicit click',async()=>{
+ const h=fixture(),hash=requestHash(req),status={version:1,request_hash:hash,state:'person',reason:'manual'},advice={version:1,request_hash:hash,source:'worker',request_id:id,attempt:'a'.repeat(32),state:'processing',stage:'queued'};
+ h.set(snapshot([row(req,status,advice)]));await h.read();const old=h.v.asks[0];
+ const starting={...advice,stage:'starting'};h.set(snapshot([row(req,status,starting)]));let calls=0;
+ const run=async()=>{calls++;return 'delivered';};
+ expect(h.v.startVerifiedPermission(old,null,'cancel-advice',h.cx,run)).toBe(true);
+ expect(await h.finished()).toBe('not-sent');expect(calls).toBe(0);
+ h.set(snapshot([row(req,status,starting)],[[id,null]]));await h.read();
+ h.set(snapshot([row(req,status,starting)]));expect(h.v.startVerifiedPermission(h.v.asks[0],null,'cancel-advice',h.cx,run)).toBe(true);
+ expect(await h.finished()).toBe('delivered');expect(calls).toBe(1);
+});

@@ -3,7 +3,7 @@
 import { useEffect, useSyncExternalStore } from 'react'
 import { HttpError } from '@client/uploads.ts'
 import { act, getState } from '@client/kernel.ts'
-import { permissionJournal, permissionKey, permissionPending, permissionBlocked, permissionFeedback } from '@core/permission-presentation.js'
+import { permissionJournal, permissionKey, permissionPending, permissionBlocked, permissionFeedback, cancelAdviceBlocked } from '@core/permission-presentation.js'
 import type { Action, Question } from '@shared/types.ts'
 
 const STORE = 'shepherdr.permission-progress'
@@ -37,23 +37,27 @@ async function reconcile(key: string, q: Question, afterReceipt = false) {
   finally { probing.delete(key); if (trailing.delete(key)) void reconcile(key,q) }
 }
 
-type PermissionAction = 'allow' | 'deny' | 'dismiss' | 'terminal' | 'review' | 'advice'
+type PermissionAction = 'allow' | 'deny' | 'dismiss' | 'terminal' | 'review' | 'advice' | 'cancel-advice'
 export function usePermissionProgress(q: Question) {
   const key = q.requestHash && q.sent === undefined && !q.closed ? permissionKey(q.id,q.requestHash) : null
   const version = useSyncExternalStore(subscribe,()=>JSON.stringify(journal.get(key) ?? null),()=> 'null')
   const entry = JSON.parse(version)
   const pending = permissionPending(entry)
+  // A newly pushed stage/result is a reason to observe promptly, not itself
+  // a transport acknowledgment. Coalesce it with any already-running probe.
+  const statusStamp = JSON.stringify(q.approval ?? null)
   useEffect(()=>{
     if (!key || !pending) return
-    void reconcile(key,q)
+    void reconcile(key,q,true)
     const timer = setInterval(()=>void reconcile(key,q),3000)
     return ()=>clearInterval(timer)
-  },[key,pending])
+  },[key,pending,statusStamp])
   const start = async (action: PermissionAction, body: Action) => {
     if (!key || q.inventoryStale || q.approval?.state === 'checking') return false
     const s=getState()
     const matches=(candidate?:Question)=>candidate?.id===q.id && candidate?.requestHash===q.requestHash &&
-      candidate?.to===q.to && candidate?.inventoryRevision===q.inventoryRevision && !candidate?.inventoryStale && candidate?.approval?.state !== 'checking' && !candidate?.closed && candidate?.sent===undefined
+      candidate?.to===q.to && candidate?.inventoryRevision===q.inventoryRevision && !candidate?.inventoryStale && candidate?.approval?.state !== 'checking' && !candidate?.closed && candidate?.sent===undefined &&
+      (action!=='cancel-advice' || candidate?.approval?.advice?.attempt===q.approval?.advice?.attempt && ['processing','pending'].includes(candidate?.approval?.advice?.state ?? ''))
     if(!s.snapshotFresh || !(s.snap?.needs?.some(n=>matches(n.question)) ||
         Object.entries(s.chats).some(([chat,c])=>s.chatFresh[chat] && !c.readError && c.messages.some(m=>matches(m.question))))) return false
     const attempt = journal.begin(key,action,q.approval)
@@ -69,7 +73,8 @@ export function usePermissionProgress(q: Question) {
     } finally { void reconcile(key,q,true) }
   }
   return {key,entry,start,blocked:(action: PermissionAction)=>permissionBlocked(entry,action),
-    decision:permissionFeedback(entry,'decision'), advice:permissionFeedback(entry,'advice'),
+    decision:permissionFeedback(entry,'decision'), advice:permissionFeedback(entry,'advice',q.approval?.advice),
+    cancelBlocked:cancelAdviceBlocked(entry,q.approval?.advice),
     stopAdvice:()=>journal.stopAdvice(key)}
 }
 export type PermissionProgress = ReturnType<typeof usePermissionProgress>

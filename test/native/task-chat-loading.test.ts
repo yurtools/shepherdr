@@ -55,6 +55,7 @@ mock.module("herdr", () => fakeHerdr({
       const start=performance.now();
       const request=fixture.benchmark&&receipt?[...args.slice(0,5),JSON.stringify({...receipt,trace:true}),...args.slice(6)]:args;
       const r = Bun.spawnSync(["sh", ...request],{env:{PATH:process.env.PATH!,HOME:fixture.dir}});
+      if (fixture.measureBytes) fixture.maxBytes = Math.max(fixture.maxBytes ?? 0, r.stdout.byteLength);
       const result = fixture.readFail ? empty : fixture.readMalformed ? { code: 0, stdout: "malformed LOG response" } : { code: r.exitCode, stdout: r.stdout.toString() };
       if(fixture.benchmark){
         let trace=null;try{trace=JSON.parse(r.stderr.toString())}catch{}
@@ -163,6 +164,29 @@ test("live-to-ended task keeps its exact saved transcript after a failed live lo
   expect(chat.logWait.disposed).toBe(true);
   expect(f.reads).toBe(1);
   expect(visibleRows()).toEqual(["Synthetic worker reply"]);
+});
+
+test("historical task Chat pages a multi-megabyte provider log without a whole-file read", async () => {
+  const f=setup(), count=900;
+  f.measureBytes=true;
+  const prefix=readFileSync(f.path,"utf8").split("\n")[0]+"\n";
+  writeFileSync(f.path,prefix+Array.from({length:count},(_,i)=>message("Synthetic reply "+i+" "+"x".repeat(8000))).join(""));
+  const size=readFileSync(f.path).length;
+  expect(size).toBeGreaterThan(7*1000*1000);
+  const h=await open(record(1,f.path,true));
+  await h.chat.follow(h.cx);
+  expect(h.chat.chatRead.phase).toBe("ready");
+  expect(h.chat.start).toBeGreaterThan(0);
+  expect(h.visibleRows()?.at(-1)).toStartWith("Synthetic reply 899 ");
+  const before=h.chat.start, reads=f.reads;
+  h.chat.loadEarlier(h.cx); await h.spawned.at(-1)(h.cx);
+  expect(h.chat.earlierError).toBeNull();
+  expect(h.chat.start).toBeLessThan(before);
+  expect(h.visibleRows()?.at(-1)).toStartWith("Synthetic reply 899 ");
+  expect(f.reads).toBeGreaterThan(reads);
+  expect(h.chat.decisionsReady()).toBe(false);
+  expect(f.maxBytes).toBeLessThan(8*1024*1024);
+  console.log(`provider log bytes=${size}; max LOG reply bytes=${f.maxBytes}; newest + earlier pages verified; read-only historical Chat`);
 });
 
 test("the visible unfocused nested Chat reads, publishes and refreshes only its worker while Feature Chat has rows", async () => {

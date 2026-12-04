@@ -23,10 +23,10 @@ try{
       await ctl('summary',addr,42);check('Assistant Ready summary without new log',await sees(msg,'Updated synthetic result 42'));
       await ctl('deferred',addr);await page.waitForTimeout(300);check('Assistant Review removed on Deferred',await page.locator(`${msg} [data-news="DEMO-2"] button`).count()===0);
     }
-    await page.locator(`${tool} button`).click();check(`${role} opened tool`,await sees(tool,'Run fixture check'));
+    await page.locator(`${tool} button[aria-expanded]`).click();check(`${role} opened tool`,await sees(tool,'Run fixture check'));
     await ctl('tool',addr,2);check(`${role} open tool shows new command`,await sees(tool,'Run fixture check 2'));
     await ctl('result',addr,82);check(`${role} open tool shows completed result`,await sees(tool,'Synthetic output 82'));
-    check(`${role} tool stays expanded`,await page.locator(`${tool} button`).getAttribute('aria-expanded')==='true');await shot(`${role}-desktop-activity`);
+    check(`${role} tool stays expanded`,await page.locator(`${tool} button[aria-expanded]`).getAttribute('aria-expanded')==='true');await shot(`${role}-desktop-activity`);
     await page.setViewportSize({width:390,height:844});await page.locator(tail).waitFor();await page.waitForTimeout(400);
     // The actual composer is focused with a local unsent draft. No action API is called.
     const box=page.locator(`textarea[data-chat="${key}"]`).filter({visible:true}).first();await box.fill(`${role} local draft`);await box.focus();await box.evaluate(el=>(el as HTMLTextAreaElement).setSelectionRange(2,7));

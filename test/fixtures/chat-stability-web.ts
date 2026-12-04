@@ -2,7 +2,7 @@
 // No live store, core, asks, commands or actions. Run with a built web/dist.
 import '../preload.ts';
 import { join } from 'node:path';
-import { Compat, newsKey } from '../../service/compat.ts';
+import { activity, Compat, newsKey } from '../../service/compat.ts';
 import { Live } from '../../service/live.ts';
 import { permissionStatus } from '../../core/asks.js';
 import type { Watcher } from '../../service/chats.ts';
@@ -74,7 +74,12 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
     return Response.json(state());
   }
   if(path==='/api/reach')return Response.json({from:'fixture',spaces:[],checked:0});
-  if(path==='/api/activity'){const a=live.compat!.addrOf(new URL(req.url).searchParams.get('chat')!);const r=readers.get(a!);return Response.json({steps:(r?.conv.items.find(x=>x.id==='tool') as any)?.steps.map((s:any)=>({id:s.id,title:s.line,...(s.out===undefined?{}:{out:`Synthetic output ${s.out}`})}))??[]})}
+  if(path==='/api/activity'){
+    // Use the same validated Step shape as the real read-only endpoint. The
+    // previous fixture omitted kind, so the accepted reader rejects its output.
+    const query=new URL(req.url).searchParams;const a=live.compat!.addrOf(query.get('chat')!);const r=readers.get(a!);
+    return Response.json(await activity({...r,results:async(steps:any[])=>new Map(steps.filter(s=>s.out!==undefined).map(s=>[s.id,`Synthetic output ${s.out}`]))},query.get('id')??''));
+  }
   if(path.startsWith('/api/'))return new Response('Inert fixture: no actions',{status:404});
   const file=Bun.file(join(dist,path==='/'?'index.html':path));return await file.exists()?new Response(file):new Response(Bun.file(join(dist,'index.html')));
 },websocket:{open(ws){connections++;sockets.add(ws);live.join(ws as any)},message(ws,raw){live.message(ws as any,String(raw))},close(ws){sockets.delete(ws);live.leave(ws as any)}}});

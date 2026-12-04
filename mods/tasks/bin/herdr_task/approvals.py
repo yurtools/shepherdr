@@ -1,7 +1,7 @@
 """Shepherdr approval policy: explicit grants, bounded delegation and a local audit trail.
 The requesting CLI remains responsible for its sandbox and managed policy enforcement.
 """
-import contextlib, hashlib, json, math, os, re, secrets, shlex, struct, subprocess, tempfile, time
+import contextlib, functools, hashlib, json, math, os, re, secrets, shlex, struct, subprocess, tempfile, time
 from pathlib import Path
 MODES = ('manual','rules','assistant','codex-review')
 SHELL_TOOLS = ('Bash','shell','shell_command','local_shell','exec_command','container.exec','functions.exec_command')
@@ -189,11 +189,18 @@ def owner_availability(meta):
  state=meta.get('status');state=state.get('state') if isinstance(state,dict) else state
  return 'busy' if state in ('working','blocked') else 'idle' if state in ('idle','done') else 'unknown'
 
+CHECKING_SECONDS = 15
+
+def checking_metadata(req):
+ # Presentation only, never an authorization lease. A stopped helper must not
+ # leave the person's permission hidden behind an indefinite checking state.
+ return {'version':1,'request_hash':status_key(req),'state':'checking','reason':'','expires':time.time()+CHECKING_SECONDS}
+
 def status(path, req, state, reason='', reviewer='', stage=None, review_reason='', rule_note='', progress=None):
  """Publish request-bound codes and sanitized review rationale, never private review data."""
  path=Path(path);answer=path.parent.parent/'ans'/path.name
  if read(path)!=req or answer.exists():return
- value={'version':1,'request_hash':status_key(req),'state':state,'reason':reason}
+ value=checking_metadata(req) if state=='checking' else {'version':1,'request_hash':status_key(req),'state':state,'reason':reason}
  if reviewer in ('feature','space'):value['reviewer']=reviewer
  if isinstance(stage,int):value['stage']=stage
  if reason=='assistant-asked' and review_reason:value['review_reason']=review_reason
@@ -205,10 +212,12 @@ def status(path, req, state, reason='', reviewer='', stage=None, review_reason='
   with contextlib.suppress(FileNotFoundError):path.with_suffix('.status').unlink()
 
 def waiting(path, req, reason, detail, reviewer='', stage=None, review_reason='', progress=None):
- old=read(Path(path).with_suffix('.status')) or {}
- if reason in ('deny-uncertain','rule-partial') and old.get('request_hash')==status_key(req) and old.get('reason')=='assistant-asked' and old.get('state')=='person':
-  status(path,req,'person','assistant-asked',old.get('reviewer',''),review_reason=old.get('review_reason',''),rule_note=reason)
-  return {'action':'wait','reason':detail}
+ if reason in ('deny-uncertain','rule-partial'):
+  # Only these reasons can retain an existing Assistant hand-back note.
+  old=read(Path(path).with_suffix('.status')) or {}
+  if old.get('request_hash')==status_key(req) and old.get('reason')=='assistant-asked' and old.get('state')=='person':
+   status(path,req,'person','assistant-asked',old.get('reviewer',''),review_reason=old.get('review_reason',''),rule_note=reason)
+   return {'action':'wait','reason':detail}
  status(path,req,'processing' if reason=='review-requested' else 'assistant' if reason=='review-pending' else 'person',reason,reviewer,stage,review_reason,progress=progress)
  return {'action':'wait','reason':detail}
 
@@ -335,11 +344,14 @@ def rule_seed(req,ctx):
  # the request and terminal have gone. Never retain the full tool input.
  if not ctx.get('account') or not ctx.get('cwd') or not is_permission(req) or '[redacted]' in summary(req) or '[redacted]' in redact(json.dumps(req.get('tool_input'),ensure_ascii=False)):
   return None
- stages=request_stages(req)
+ # The analysis is a pure function of this exact request. Reuse it only in
+ # this call; history retains the same size limits and redaction gates.
+ analysis=request_analysis(req)
+ stages=[s['argv'] for s in analysis['stages']] if analysis['complete'] and all(s['exact'] for s in analysis['stages']) else None
  if stages and len(json.dumps(stages))>4000:stages=None
  words=stages[0] if stages and len(stages)==1 else None
  return {'context':{k:ctx.get(k,'') for k in ('terminal','space','task','session','account','cwd')},
-         'tool':req.get('tool_name'),'words':words,'stages':stages,'analysis':request_analysis(req) if len(json.dumps(request_analysis(req)))<=8000 else None,'pipeline':pipeline_syntax(shell_value(req)),'action_key':action_key(req)}
+         'tool':req.get('tool_name'),'words':words,'stages':stages,'analysis':analysis if len(json.dumps(analysis))<=8000 else None,'pipeline':pipeline_syntax(shell_value(req)),'action_key':action_key(req)}
 
 def audit(req,ctx,decision,reason,source):
  row={'id':secrets.token_hex(8),'at':int(time.time()*1000),'key':request_key(req),'terminal':ctx.get('terminal'),'space':ctx.get('space'),
@@ -367,12 +379,15 @@ def rule_context_matches(rule,req,ctx):
  return True
 
 def matches(rule,req,ctx,words=None,pipeline=False):
+ return _matches(rule,req,ctx,words,pipeline)
+
+def _matches(rule,req,ctx,words=None,pipeline=False,*,payload_facts=None):
  if not rule_context_matches(rule,req,ctx):return False
  if rule.get('match')=='tool':return req.get('tool_name') not in SHELL_TOOLS
  if rule.get('match')=='request':
   # Existing exact denies retain their full identity for every request shape.
   # Only a whole-chain ALLOW is prevented from standing in for component grants.
-  return rule.get('action_key')==action_key(req) and (rule.get('decision')=='deny' or not pipeline and not pipeline_syntax(shell_value(req)))
+  return rule.get('action_key')==(payload_facts[0]() if payload_facts else action_key(req)) and (rule.get('decision')=='deny' or not pipeline and not (payload_facts[1]() if payload_facts else pipeline_syntax(shell_value(req))))
  if words is None:
   parsed=request_analysis(req);stages=parsed['stages']
   words=stages[0]['argv'] if parsed['complete'] and len(stages)==1 else None
@@ -382,8 +397,14 @@ def matches(rule,req,ctx,words=None,pipeline=False):
 
 def matching_decision(saved,req,ctx):
  parsed=request_analysis(req);stages=parsed['stages'];shell=req.get('tool_name') in SHELL_TOOLS
+ # Only pure request facts are shared within a scan. Scope, account, expiry,
+ # stage and deny checks still run for every applicable rule in their original order.
+ @functools.cache
+ def payload_key():return action_key(req)
+ @functools.cache
+ def payload_pipeline():return pipeline_syntax(shell_value(req))
  # Unrelated legacy exact payloads stay narrow; pipeline hashes cannot bypass stages.
- payload=[r for r in saved if r.get('match') in ('request','tool') and matches(r,req,ctx)]
+ payload=[r for r in saved if r.get('match') in ('request','tool') and _matches(r,req,ctx,payload_facts=(payload_key,payload_pipeline))]
  denied=next((r for r in payload if r.get('decision')=='deny'),None)
  if denied:return response('deny',f'{denied["scope"]} {denied["match"]} rule {denied["id"]}','rule'),None
  allows=[];missing=None;uncertain=False

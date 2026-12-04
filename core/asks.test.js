@@ -75,6 +75,18 @@ test('permission statuses require exact request binding and never expose arbitra
   }
 });
 
+test('request-bound checking has a finite display lifetime and never asserts a decision', () => {
+  const req={tool_name:'FictionalRead',tool_input:{label:'sample'}}, base={version:1,request_hash:requestHash(req),state:'checking'};
+  const active={...base,expires:Date.now()/1000+15};
+  expect(permissionStatus(req,active)).toMatchObject({state:'checking',attention:false});
+  for(const invalid of [{...active,expires:1},{...active,expires:'later'},{...active,expires:Date.now()/1000+60},{...active,request_hash:'wrong'}])
+    expect(permissionStatus(req,invalid)).toMatchObject({state:'unknown',attention:true});
+  expect(permissionStatus({...req,session_id:'different'},active)).toMatchObject({state:'unknown',attention:true});
+  expect(permissionStatus(req,{...active,state:'person',reason:'manual'})).toMatchObject({state:'person',attention:true});
+  // Installed older hooks have a version-one marker without the new deadline.
+  expect(permissionStatus(req,base)).toMatchObject({state:'checking',attention:false});
+});
+
 test('native JS and Python bind nested Unicode and numeric request values identically', () => {
   const req = {session_id:'test',tool_name:'mcp__test__action',tool_input:{z:[1,1.0,-0,1e-7,1e21,true,null,'é 🧪'], '10':'ten', '2':'two'}};
   const out = Bun.spawnSync(['python3','-c', 'import sys,json;sys.path.insert(0,"mods/tasks/bin");from herdr_task.approvals import status_key;print(status_key(json.loads(sys.stdin.read())))'],{stdin:Buffer.from(JSON.stringify(req))});

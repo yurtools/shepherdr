@@ -44,7 +44,25 @@ try{
  await page.goto(base+'/?place=fixture-space');
  if((await state()).stage==='checking')await control('manual');
  await visible('Waiting for your decision');await checkButtons(false);
- if(mode==='before'){
+ if(mode==='initial'){
+  const neutral=async()=>{
+   await visible('Checking saved rules');
+   await page.waitForFunction(()=>![...document.querySelectorAll('button')].some(b=>b.textContent?.trim()==='Allow once'&&b.getClientRects().length));
+   verified(await state(),false,0);
+  };
+  await control('checking-finite');await neutral();await shot('initial-desktop-checking');
+  await control('manual');await visible('Waiting for your decision');await checkButtons(false);
+  await page.getByRole('button',{name:/FIX-1 Synthetic worker/}).first().click();
+  await page.setViewportSize({width:390,height:844});await checkButtons(false);
+  await control('checking-finite');await neutral();await shot('initial-phone-checking');
+  await control('checking-expired');await visible('Approval status unavailable');await checkButtons(false);
+  verified(await state(),false);await shot('initial-phone-expired');
+  await control('manual');await visible('Waiting for your decision');await checkButtons(false);await shot('initial-phone-person');
+  await control('checking-finite');await neutral();await control('closed');
+  await visible('No longer waiting · outcome not reported');
+  const final=await state();assert.equal(final.open.length,0);assert.equal(final.needs.length,0);assert.equal(final.ends.length,1);assert.equal(final.actions,0);
+  console.log(JSON.stringify({browser:'Chromium 1280×800 and 390×844',checks:'finite checking, expired unknown, manual, neutral close; original and copied request',actions:final.actions,observations:final.observations,connections:final.connections}));
+ }else if(mode==='before'){
   await control('checking');await visible('Checking saved rules');await checkButtons(false);await shot('before-desktop-checking');
   await control('manual');
   const s=await control('unavailable');assert.equal(s.open.length,0);assert.equal(s.ends.length,1);

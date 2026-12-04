@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, expect, test } from "bun:test";
+import { afterEach, beforeEach, expect, spyOn, test } from "bun:test";
 import { mkdtempSync, mkdirSync, writeFileSync, renameSync, rmSync, utimesSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -130,6 +130,26 @@ test("new permissions are briefly neutral until verified status, then checking/m
   put("unknown.1700000000.9",req,null);await read(a);
   expect(a.of("unknown")[0].approval).toMatchObject({state:"unknown",attention:true});
   expect(snap(a,"unknown").needs).toHaveLength(1);
+});
+
+test("a finite checking marker expires to attention on the same verified row without a closure",async()=>{
+  const id="finite.1700000000.12",a=make();
+  const path=put(id,req,"checking",0),status=join(dir,"req",id+".status");
+  let now=Date.now();const clock=spyOn(Date,"now").mockImplementation(()=>now);
+  try {
+    const marker={version:1,request_hash:requestHash(req),state:"checking",expires:now/1000+15};
+    writeFileSync(status,JSON.stringify(marker));await read(a);
+    expect(a.of("finite")[0].approval).toMatchObject({state:"checking",attention:false});
+    expect(quickChoices(new Compat().question(a.of("finite")[0],"chat"))).toEqual([]);
+    expect(snap(a,"finite").needs).toEqual([]);
+    // Later observation: identical files, only the wall clock advances.
+    now+=16000;await read(a);
+    expect(a.of("finite")[0]).toMatchObject({id,req,approval:{state:"unknown",attention:true}});
+    expect(snap(a,"finite").needs).toHaveLength(1);
+    expect(a.endsOf("finite")).toEqual([]);
+    expect(existsSync(path)).toBe(true);
+    expect(existsSync(join(dir,"ans",id+".json"))).toBe(false);
+  }finally{clock.mockRestore();}
 });
 
 test("remote framed inventory rejects partial/failed samples, fences delayed reconnect results and persists exact-owner late receipts",async()=>{

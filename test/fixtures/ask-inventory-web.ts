@@ -17,7 +17,7 @@ const {Compat}=await load('service/compat.ts');
 const {requestHash}=await load('core/asks.js');
 const id='fixture-worker.1700000000.12',path=join(dir,'req',id+'.json'),body={tool_name:'Read',tool_input:{file_path:'example.txt'},session_id:'synthetic-session'};
 const put=()=>{writeFileSync(path,JSON.stringify(body));utimesSync(path,1700000000,1700000000);};
-const status=(state:string)=>writeFileSync(join(dir,'req',id+'.status'),JSON.stringify({version:1,request_hash:requestHash(body),state,reason:'manual'}));
+const status=(state:string,expires?:number)=>writeFileSync(join(dir,'req',id+'.status'),JSON.stringify({version:1,request_hash:requestHash(body),state,reason:'manual',expires}));
 put();status('person');
 let asks=new Asks(),stage='present',connections=0,actions=0,observations=0;
 const compat=new Compat();
@@ -51,6 +51,8 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
    else if(kind==='partial')mkdirSync(join(dir,'req','partial.1700000000.9.json'));
    else if(kind==='complete')rmSync(join(dir,'req','partial.1700000000.9.json'),{recursive:true});
    else if(kind==='checking')status('checking');
+   else if(kind==='checking-finite')status('checking',Date.now()/1000+15);
+   else if(kind==='checking-expired')status('checking',Date.now()/1000-1);
    else if(kind==='manual')status('person');
    else if(kind==='unknown')rmSync(join(dir,'req',id+'.status'),{force:true});
    else if(kind==='closed'){rmSync(path);row.section='working';worker.status.state='working';}

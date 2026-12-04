@@ -16,7 +16,27 @@ def parser():
  p.add_argument('--request');p.add_argument('--terminal');p.add_argument('--space',default='');p.add_argument('--role',default='agent');p.add_argument('--cwd',default='')
  p.add_argument('--scope',choices=['task','space','account','global'],default='task');p.add_argument('--match',choices=['exact','prefix','tool'],default='exact');p.add_argument('--prefix');p.add_argument('--hours',type=float,default=1);p.add_argument('--stage',type=int)
  p.add_argument('--id');p.add_argument('--token');p.add_argument('--decision',choices=['allow','deny','ask'],default='allow');p.add_argument('--reason',default='')
- p.add_argument('--respond',action='store_true');p.add_argument('--task-grant',action='store_true');p.add_argument('--hash');p.add_argument('--answer');p.add_argument('--argv');p.add_argument('--mode',choices=[*A.MODES,'inherit']);return p
+ p.add_argument('--respond',action='store_true');p.add_argument('--publish',action='store_true');p.add_argument('--task-grant',action='store_true');p.add_argument('--hash');p.add_argument('--answer');p.add_argument('--argv');p.add_argument('--mode',choices=[*A.MODES,'inherit']);return p
+
+def publish_initial(request):
+ # The hook staged the exact original bytes. The first observable request
+ # should already have a correlated checking status, not a guessed state.
+ # No context, rule, or decision is supplied by this publication step.
+ path=Path(request);staged=Path(str(path)+'.tmp');side=path.with_suffix('.status')
+ req=A.read(staged);marker=None
+ if isinstance(req,dict) and A.is_permission(req):
+  try:
+   value=A.checking_metadata(req)
+   # Same exclusive, complete-file publication primitive as answers, but
+   # applied only to the display sidecar: never replace an existing status.
+   A.answer_once(side,value);marker=value
+  except (OSError,ValueError,OverflowError):pass
+ try:os.replace(staged,path)
+ except FileNotFoundError:
+  # The hook's bounded startup fallback may have published the raw request
+  # first. Never recreate it, and remove only our own orphaned sidecar.
+  if marker and A.read(path)!=req and A.read(side)==marker:
+   side.unlink(missing_ok=True)
 
 def main(a):
  if a.command in ('observe-rules','observe-history','observe-request'):
@@ -38,6 +58,7 @@ def main(a):
   if isinstance(req,dict) and A.is_permission(req):A.status(a.request,req,'person','policy-error')
   return {'ok':True}
  if a.command in ('evaluate','answer'):
+  if a.command=='evaluate' and a.publish:publish_initial(a.request)
   req=A.read(a.request)
   if not isinstance(req,dict):raise ValueError('This request closed.')
   out=A.evaluate(a.request,a.terminal,audit_decision=not a.respond) if a.command=='evaluate' else {'action':'answer'}

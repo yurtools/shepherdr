@@ -153,7 +153,13 @@ function decisionStatus(req, metadata) {
   const unknown = { state: 'unknown', text: 'Approval status unavailable', detail: 'You can decide here.', attention: true };
   let v; try { v = typeof metadata === 'string' ? JSON.parse(metadata) : metadata; } catch { return unknown; }
   if (v?.version !== 1 || v.request_hash !== requestHash(req)) return unknown;
-  if (v.state === 'checking') return { state: 'checking', text: 'Checking saved rules…', attention: false };
+  if (v.state === 'checking') {
+    // New hooks publish a finite checking marker before the request. Expiry
+    // is display-only: it restores attention, never declares a decision.
+    // Keep legacy markers readable during a rolling upgrade.
+    if (Object.hasOwn(v,'expires') && (!Number.isFinite(v.expires) || v.expires*1000 <= Date.now() || v.expires*1000 > Date.now()+20000)) return unknown;
+    return { state: 'checking', text: 'Checking saved rules…', attention: false };
+  }
   if (v.state === 'processing') return { state: 'processing', text: 'Finding the owning Assistant for review…', attention: false };
   if (v.state === 'assistant') return reviewProgress(v,ownerName(v.reviewer));
   if (v.state === 'person') {

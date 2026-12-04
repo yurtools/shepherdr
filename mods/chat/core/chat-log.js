@@ -1427,6 +1427,40 @@ export class Conversation {
     this.queue = [];
   }
 
+  // An append transaction must never mutate the published prefix. Keep
+  // immutable messages by reference; copy the mutable tail and every object
+  // still addressable by a later result, question, reply or pilot event.
+  fork() {
+    const next = Object.assign(new Conversation(this.kind), this);
+    const steps = new Map([...this.calls.values()].map(s => [s, { ...s }]));
+    const mutable = new Set(this.questions.values());
+    if (this.pilot) mutable.add(this.pilot);
+    const last = this.items.at(-1);
+    if (last && (last.kind === "tools" || this.kind === "claude" && ["user", "agent"].includes(last.kind))) mutable.add(last);
+    const copies = new Map();
+    next.items = this.items.map(item => {
+      let copy = mutable.has(item) ? { ...item } : item;
+      if (item.kind === "tools" && (copy !== item || item.steps.some(s => steps.has(s)))) {
+        copy = { ...item, steps: item.steps.map(s => steps.get(s) ?? s) };
+      } else if (copy !== item && item.paths) copy.paths = [...item.paths];
+      if (copy !== item) copies.set(item, copy);
+      return copy;
+    });
+    const remap = map => new Map([...map].map(([k, v]) => [k, copies.get(v) ?? v]));
+    next.pilot = copies.get(this.pilot) ?? this.pilot;
+    next.replies = remap(this.replies);
+    next.questions = remap(this.questions);
+    next.calls = new Map([...this.calls].map(([k, v]) => [k, steps.get(v)]));
+    next.open = new Map(this.open);
+    next.waits = new Set(this.waits);
+    next.stops = new Map(this.stops);
+    next.reactions = new Map(this.reactions); // react replaces the value, never modifies it
+    next.bg = this.bg.map(j => ({ ...j }));
+    next.helpers = new Map([...this.helpers].map(([k, v]) => [k, { ...v }]));
+    next.queue = [...this.queue];
+    return next;
+  }
+
   push(item) {
     this.items.push(item);
     return item;

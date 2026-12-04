@@ -1,7 +1,7 @@
 // Real scratch transcript files and helper processes; no real agent, account,
 // core, prompts or terminal stream. The reader runs the production wire.
 import {test,expect} from "bun:test";
-import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,appendFileSync,openSync,closeSync,rmSync,statSync} from "node:fs";
+import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,appendFileSync,rmSync,statSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {ChatReader} from "./chat-reader.js";
@@ -13,20 +13,46 @@ const meta=(ordinal=0,logical=1,base=null,source="cli")=>line(ordinal,"session_m
 const reply=(text,n)=>line(n,"response_item",{type:"message",role:"assistant",id:uuid(n),content:[{type:"output_text",text}]});
 const claude=(text,n,session=1)=>JSON.stringify({isSidechain:false,type:"assistant",uuid:uuid(n),sessionId:uuid(session),message:{role:"assistant",content:[{type:"text",text}]}})+"\n";
 const texts=r=>r.conv.items.filter(i=>i.kind==="agent").map(i=>i.text);
-const term=kind=>({address:"fixture",state:"live",created_ms:1,pid:2,foreground:{name:kind,pid:process.pid},status:{app:kind}});
+const term=(kind,pid=process.pid)=>({address:"fixture",state:"live",created_ms:1,pid:2,foreground:{name:kind,pid},status:{app:kind}});
 function fixture(){
   const dir=mkdtempSync(join(tmpdir(),"shep-receipts-"));
-  const fds=new Set(),requests=[];
+  const requests=[];
   const io={sh:async(script,args)=>{
     requests.push({script:script===FIND?"FIND":"LOG",op:args[1]==="receipt"?JSON.parse(args[3]).op:args[1]});
     const r=Bun.spawnSync(["sh","-c",script,...args],{env:{PATH:process.env.PATH,HOME:dir}});
     return{code:r.exitCode,stdout:r.stdout.toString(),stderr:r.stderr.toString()};
   }};
   const file=(account,logical,generation)=>{const folder=join(dir,account,"sessions","2026","01","01");mkdirSync(folder,{recursive:true});return join(folder,"rollout-2026-01-01-"+uuid(logical)+(generation?"_"+uuid(generation):"")+".jsonl");};
-  const open=(path,flags="a")=>{const fd=openSync(path,flags);fds.add(fd);return fd;};
-  const close=fd=>{fds.delete(fd);closeSync(fd);};
-  const dispose=()=>{for(const fd of fds)closeSync(fd);rmSync(dir,{recursive:true,force:true});};
-  return{dir,io,file,open,close,dispose,requests};
+  const dispose=()=>rmSync(dir,{recursive:true,force:true});
+  return{dir,io,file,dispose,requests};
+}
+// Use an actual isolated writer, not the Bun test runner's process tree. In
+// the shared CI runner its unrelated children/runtime descriptors are not a
+// provider's descriptor inventory. Every mutation is acknowledged by the same
+// synthetic foreground before FIND, without sleeps or a PID/age guess.
+function writer(f){
+  const p=Bun.spawn(["python3","-u","-c",`
+import json, sys
+opened = {}
+for raw in sys.stdin:
+    op, key, *args = json.loads(raw)
+    if op == "open":
+        opened[key] = open(args[0], args[1])
+    else:
+        opened.pop(key).close()
+    print("ok", flush=True)
+`],{env:{PATH:process.env.PATH,HOME:f.dir},stdin:"pipe",stdout:"pipe",stderr:"inherit"});
+  const reader=p.stdout.getReader();let next=0;
+  async function command(args){
+    p.stdin.write(JSON.stringify(args)+"\n");p.stdin.flush();
+    let timer;
+    try{
+      const ack=async()=>{let text="";while(text.length<3){const result=await reader.read();if(result.done)break;text+=Buffer.from(result.value).toString();}return text;};
+      const result=await Promise.race([ack(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("fixture writer did not acknowledge")),2000);})]);
+      if(result!=="ok\n")throw Error("fixture writer failed");
+    }finally{clearTimeout(timer);}
+  }
+  return{pid:p.pid,open:async(path,mode="a")=>{const key=++next;await command(["open",key,path,mode]);return key;},close:key=>command(["close",key]),dispose:async()=>{p.stdin.end();await p.exited;await reader.cancel();}};
 }
 const force=async(r,t=null)=>{await r.locate(t,true);return r.pull(true);};
 const asFixed=(f,p)=>new ChatReader(f.io,"fixture").fixed(p,"codex");
@@ -93,22 +119,22 @@ test("a full Refresh beyond retained record budget is an explicit failure, not a
 });
 
 test("receipt discovery never selects a guardian, read-only parent, or another writable main candidate",async()=>{
-  const f=fixture();
+  const f=fixture(),w=writer(f);
   try{
     const main=f.file("account",1),parent=f.file("account",2),guard=f.file("account",3),other=f.file("other-account",4);
     writeFileSync(main,meta()+reply("Main",1));writeFileSync(parent,meta(0,2));writeFileSync(guard,meta(0,3,null,{subagent:{other:"guardian"}}));writeFileSync(other,meta(0,4)+reply("Other",1));
-    const mainFd=f.open(main);f.open(parent,"r");f.open(guard);
-    const t=term("codex"),source=foundLog(await f.io.sh(FIND,["chat","codex",String(process.pid),"receipt"]));
-    expect(source[4]).toBe(uuid(1));expect(source[5]).toBe(main);
+    const mainFd=await w.open(main);await w.open(parent,"r");await w.open(guard);
+    const t=term("codex",w.pid),source=foundLog(await f.io.sh(FIND,["chat","codex",String(w.pid),"receipt"]));
+    expect(source[4]).toBe(uuid(1));expect(source[5]).toBe(main);expect(source[7]).toBe(w.pid);
     const r=new ChatReader(f.io,"fixture");await r.locate(t,true);await r.pull(true);const old=r.conv,key=r.historyKey;
-    f.open(other);await expect(r.locate(t,true)).rejects.toThrow("Cannot read");
+    await w.open(other);await expect(r.locate(t,true)).rejects.toThrow("Cannot read");
     expect(r.conv).toBe(old);expect(r.logUnverified).toBe(true);
-    f.close(mainFd);await r.locate(t,true);await r.pull(true);
+    await w.close(mainFd);await r.locate(t,true);await r.pull(true);
     expect(r.historyKey).not.toBe(key);expect(texts(r)).toEqual(["Other"]);expect(r.sourceReceipt[3]).toBe(join(f.dir,"other-account"));
     // A logical UUID in metadata must agree with the filename, not a generation suffix.
     writeFileSync(other,meta(0,5)+reply("Invalid identity",1));
     await expect(r.locate(t,true)).rejects.toThrow("Cannot read");
-  }finally{f.dispose();}
+  }finally{await w.dispose();f.dispose();}
 });
 
 test("Claude registry parse is exact and ambiguity, stale generation and wrong recorded UUID fail closed",async()=>{
@@ -136,14 +162,14 @@ test("Claude registry parse is exact and ambiguity, stale generation and wrong r
 });
 
 test("same logical Codex generation retains only validated lineage, and invalid cuts never mix histories",async()=>{
-  const f=fixture(),t=term("codex");
+  const f=fixture(),w=writer(f),t=term("codex",w.pid);
   try{
     const one=f.file("account",1),two=f.file("account",1,2);
     const prefix=meta()+reply("Retained prefix",1);
-    writeFileSync(one,prefix+reply("Discarded tail",2));const fd=f.open(one);
+    writeFileSync(one,prefix+reply("Discarded tail",2));const fd=await w.open(one);
     const r=new ChatReader(f.io,"fixture");await r.locate(t,true);await r.pull(true);const old=r.conv,ref=r.records[0],key=r.historyKey;
     const cut={thread_id:uuid(1),end_byte_offset:Buffer.byteLength(prefix),end_ordinal_exclusive:2};
-    writeFileSync(two,meta(2,1,{...cut,end_byte_offset:7})+reply("New generation",3));f.close(fd);f.open(two);
+    writeFileSync(two,meta(2,1,{...cut,end_byte_offset:7})+reply("New generation",3));await w.close(fd);await w.open(two);
     await r.locate(t,true);expect(r.historyKey).not.toBe(key);expect(r.sourceReceipt[4]).toBe(uuid(1));
     await expect(r.pull(true)).rejects.toThrow("fully verified");expect(r.conv).toBe(old);
     writeFileSync(two,meta(2,1,cut)+reply("New generation",3));await force(r,t);
@@ -155,7 +181,7 @@ test("same logical Codex generation retains only validated lineage, and invalid 
     await force(r,t);expect(texts(r)).toEqual(["Replaced prefix","New generation"]);
     writeFileSync(two,meta(2,1,{...cut,end_ordinal_exclusive:3})+reply("Invalid cut",3));
     const good=r.conv;await r.locate(t,true);await expect(r.pull(true)).rejects.toThrow();expect(r.conv).toBe(good);
-  }finally{f.dispose();}
+  }finally{await w.dispose();f.dispose();}
 });
 
 test("a rewrite after sampling but before commit is rejected and a fresh sample recovers",async()=>{

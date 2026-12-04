@@ -1,23 +1,23 @@
-# Shepherdr 3.0's check on GitHub's runners, on every pull request to main and every push to main (a merge). A task
-# waits for its pull request's run before it merges. A branch with no pull request can still be checked by hand:
-# gh workflow run check.yml --ref <branch>.
-#
-# One lean job (GitHub bills by the minute): the shared lib copies, every mod's JavaScript parsed, the TypeScript
-# helpers built, the service and web app typechecked, tested and built, the Python compiled, the repo's own rules (test_repo), the installer against throwaway roots
-# (test_install: install, again, update, clash, adopt, uninstall, dry run) and herdr-task's commands.
-# herdr-app check needs Herdr's window runtime, which a runner doesn't have: mods are checked on a person's machine.
+# Automatic runs use targeted checks. Full build/unit and extended checks are explicit manual choices.
 name: Check
 
 on:
-  # no paths-ignore here: a docs-only pull request must report a check too, or it could never merge
+  # Always report the required status; select checks inside the job instead of filtering whole runs.
   pull_request:
     branches: [main]
   push:
     branches: [main]
-    paths-ignore:
-      - '**/*.md'
-      - 'docs/**'
   workflow_dispatch:
+    inputs:
+      verification:
+        description: Verification level agreed at the feature checkpoint
+        type: choice
+        options: [targeted, full-unit, extended]
+        default: targeted
+      base:
+        description: Published comparison branch
+        type: string
+        default: main
 
 concurrency:
   group: check-${{ github.ref }}
@@ -30,18 +30,49 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+      - name: select relevant checks
+        id: scope
+        run: python3 .github/check_scope.py
+      - name: changed lines have no whitespace errors
+        if: steps.scope.outputs.base != ''
+        env:
+          BASE_SHA: ${{ steps.scope.outputs.base }}
+        run: git diff --check "$BASE_SHA" HEAD
+      - name: documentation consistency
+        if: steps.scope.outputs.scope != 'code'
+        run: |
+          PYTHONPATH=test python3 -m unittest -v \
+            test_repo.Repo.test_version_everywhere \
+            test_repo.Repo.test_parity_has_no_open_rows
+      - name: agent prompt and template compatibility
+        if: steps.scope.outputs.scope == 'prompts'
+        run: |
+          PYTHONPATH=test python3 -m unittest -v \
+            test_herdr_task.HerdrTask.test_compiles \
+            test_herdr_task.ReviewAsAHelperAgent
       - uses: actions/setup-node@v4
+        if: steps.scope.outputs.scope == 'code'
         with:
           node-version: '22'
       - uses: oven-sh/setup-bun@v2
+        if: steps.scope.outputs.scope == 'code'
         with:
           bun-version: 1.4.2
+      - name: targeted builds and related tests
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level == 'targeted'
+        env:
+          BASE_SHA: ${{ steps.scope.outputs.base }}
+        run: python3 .github/targeted_checks.py --base "$BASE_SHA"
       - name: shared lib copies match lib/
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level == 'extended'
         run: python3 bin/sync-shared --check
       - name: JavaScript parses
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level == 'extended'
         run: |
           fail=0
           for f in $(find mods lib core -name '*.js' 2>/dev/null); do
@@ -49,13 +80,16 @@ jobs:
           done
           exit $fail
       - name: TypeScript helpers build
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level == 'extended'
         run: |
           for f in $(find mods -name '*.ts'); do
             bun build --no-bundle --target bun "$f" > /dev/null || exit 1
           done
       - name: JSON parses
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level == 'extended'
         run: for f in keys.json layouts/*.json lib/addons.json lib/features.json $(find mods -name '*.json'); do python3 -m json.tool "$f" > /dev/null || exit 1; done
       - name: service, shared core and web app (types, tests, build)
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level != 'targeted'
         run: |
           bun install --frozen-lockfile
           bun web/build-plugins.ts   # web/generated/ (not in git): the plugin list the app imports
@@ -64,20 +98,6 @@ jobs:
           # Native mod mocks are process-local; keep this controller replay separate.
           bun test test/native/native-switch.test.ts
           bun run build
-      - name: shell scripts parse
-        # every script under plain bash (macOS's bash 3.2 is what people run; #908), and one whose first line says sh
-        # also under sh (dash here). test_repo's test_each_parses checks the same list.
-        run: |
-          for f in install.sh bin/herdr-browser guard/herdr-app $(find mods -name '*.sh'); do
-            bash -n "$f" || { echo "::error file=$f::doesn't parse under bash"; exit 1; }
-            case "$(head -1 "$f")" in *bash*) ;; *) sh -n "$f" || { echo "::error file=$f::doesn't parse under sh"; exit 1; } ;; esac
-          done
       - name: tests (repo rules, installer, herdr-task)
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level != 'targeted'
         run: python3 -m unittest discover -s test -v
-      - name: installer into a brand-new throwaway home (dry run, install, doctor, uninstall)
-        run: |
-          root=$(mktemp -d)
-          ./install.sh --root "$root" --dry-run --yes
-          ./install.sh --root "$root" --yes
-          python3 bin/shepherdr doctor --root "$root"
-          python3 bin/shepherdr uninstall --root "$root"

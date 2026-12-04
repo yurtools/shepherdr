@@ -1,5 +1,6 @@
 """The instructions agents start with: ~/.config/herdr-core/templates, and the built-in ones."""
 
+import hashlib
 import os
 import re
 
@@ -138,6 +139,31 @@ MANAGED_REVIEW_RULE = (
 )
 WORKER_MD = WORKER_MD.replace(next(x for x in WORKER_MD.splitlines() if x.startswith("- Review,")), MANAGED_REVIEW_RULE)
 
+# Retain old defaults for migration; retention follows the space's additional instructions.
+WORKER_MD_BEFORE_MEMORY = WORKER_MD
+MEMORY_RULE = (
+    "- If you learn a verified, durable lesson, decision or recurring project convention, suggest retaining it "
+    "according to this space's additional instructions. You may include the suggestion with `--agents-md "
+    "\"<one line>\"` in your ready command "
+    "for your Assistant to consider. Keep temporary task details in the existing task evidence."
+)
+WORKER_MD = WORKER_MD.replace(
+    next(line for line in WORKER_MD.splitlines() if line.startswith("- Anything about setting up or testing")),
+    MEMORY_RULE)
+
+# Preserve the previous default so unedited worker prompts adopt scoped checks.
+WORKER_MD_BEFORE_SCOPED_CHECKS = WORKER_MD
+SCOPED_CHECK_RULE = (
+    "- Before finishing, run the smallest relevant checks for the changes. Reuse passing results while their covered "
+    "code, dependencies and configuration remain unchanged. Broaden or repeat checks when changes, failures or "
+    "unresolved concerns justify it."
+)
+WORKER_MD = WORKER_MD.replace("- Run the project's checks before you say you're done.", SCOPED_CHECK_RULE)
+
+WORKER_MD_BEFORE_FEATURE_VERIFICATION = WORKER_MD
+FEATURE_VERIFICATION_RULE = "- For code changes, build affected components and run targeted unit tests against accepted prerequisites, using the configured build service when available. Follow the space's branch-push permissions for offload. Documentation-only changes need document checks without a runtime rebuild. Full builds, all-unit-test runs and extended CI are separate checkpoint choices; do not add them automatically to every task. Record the tested commit, comparison base, prerequisite/dependency identities, commands, scope and result."
+WORKER_MD = WORKER_MD.replace(SCOPED_CHECK_RULE, SCOPED_CHECK_RULE + "\n" + FEATURE_VERIFICATION_RULE)
+
 REVIEWER_MD_BEFORE_SUBAGENT = """You review one Herdr task's work before it can merge. Read only: never edit files, commit or push.
 - Read the task, then the diff of its branch against its base, and run the project's checks.
 - Report each finding with a level: blocker (wrong, breaks something, or unsafe), major (should be fixed before merging), minor (a nit or a later improvement).
@@ -158,6 +184,28 @@ REVIEWER_SANDBOX = ("- A check that can't run in a read-only sandbox (Codex's): 
                     "in my sandbox:\", and your worker runs them and checks the output.\n")
 REVIEWER_MD = REVIEWER_MD_BEFORE_SANDBOX + REVIEWER_SANDBOX
 
+# Keep earlier reviewer defaults recognizable while reusing valid check evidence.
+REVIEWER_MD_BEFORE_SCOPED_CHECKS = REVIEWER_MD
+REVIEWER_CHECK_RULE = (
+    "- Read the task, then the diff of its branch against its base, and assess the worker's existing check evidence "
+    "for relevance and validity. Run additional targeted checks when findings, changed code or missing evidence "
+    "justify them. Reuse passing results while the code, dependencies and configuration they cover remain unchanged."
+)
+REVIEWER_SANDBOX_RULE = (
+    "- A check that can't run in a read-only sandbox (Codex's): `herdr-app check` hangs there on the window's "
+    "services and `shepherdr doctor` can't reach the Shepherdr service, as with anything needing the network, a "
+    "window or writes outside the folder. Don't run or wait on those. If needed evidence is missing, list the "
+    "relevant checks in your findings under \"Not run in my sandbox:\", explain what each would verify, and ask "
+    "the worker to run them. Reuse valid existing evidence for those checks when available."
+)
+REVIEWER_MD = REVIEWER_MD.replace(
+    "- Read the task, then the diff of its branch against its base, and run the project's checks.",
+    REVIEWER_CHECK_RULE).replace(REVIEWER_SANDBOX.strip(), REVIEWER_SANDBOX_RULE)
+REVIEWER_MD_BEFORE_FEATURE_VERIFICATION = REVIEWER_MD
+REVIEWER_MD = REVIEWER_MD.replace(REVIEWER_CHECK_RULE, REVIEWER_CHECK_RULE + "\n" + '- Assess evidence against the chosen verification scope and accepted prerequisites. Documentation-only changes do not require runtime builds. Missing targeted evidence justifies a focused request; a review or pull request does not itself require full builds or extended CI.')
+OLD_REVIEWERS = (REVIEWER_MD_BEFORE_FEATURE_VERIFICATION, REVIEWER_MD_BEFORE_SCOPED_CHECKS, REVIEWER_MD_BEFORE_SUBAGENT,
+                 REVIEWER_MD_BEFORE_FEEDBACK, REVIEWER_MD_BEFORE_SANDBOX)
+
 
 # Earlier worker defaults: a file still saying one, unedited, gets today's.
 OLD_WORKER_REVIEW = WORKER_MD_BEFORE_NEWS.replace(WORKER_MD_BEFORE_NEWS.split("\n")[4] + "\n", "")
@@ -169,7 +217,13 @@ OLD_WORKER_READY = """You work on one Herdr task. Stay within the task's scope a
 - When the work is finished, run the `herdr-task ready` command given at the end of your brief, with a short summary. That puts the task in Ready for the person, who accepts it. Never mark a task done yourself.
 """
 OLD_WORKER_MD = OLD_WORKER_READY.split("- When the work is finished")[0]
-OLD_WORKERS = (WORKER_MD_BEFORE_RECEIPTS, WORKER_MD_BEFORE_ACCOUNTS, WORKER_MD_BEFORE_ASK, WORKER_MD_BEFORE_OFTEN, WORKER_MD_BEFORE_SUGGEST, WORKER_MD_BEFORE_COMMAND, WORKER_MD_BEFORE_FEEDBACK, WORKER_MD_BEFORE_SUBAGENTS, WORKER_MD_BEFORE_LEFT, WORKER_MD_BEFORE_DETAILS, WORKER_MD_BEFORE_CUT, WORKER_MD_BEFORE_ESTIMATE, WORKER_MD_BEFORE_SUMMARY, WORKER_MD_BEFORE_GATE, WORKER_MD_BEFORE_TEMPLATES, WORKER_MD_BEFORE_NEWS, OLD_WORKER_READY, OLD_WORKER_MD, OLD_WORKER_MD.replace(OLD_WORKER_MD.split("\n")[0], OLD_WORKER_FIRST), OLD_WORKER_REVIEW)
+OLD_WORKERS = (WORKER_MD_BEFORE_FEATURE_VERIFICATION, WORKER_MD_BEFORE_SCOPED_CHECKS, WORKER_MD_BEFORE_MEMORY, WORKER_MD_BEFORE_RECEIPTS, WORKER_MD_BEFORE_ACCOUNTS, WORKER_MD_BEFORE_ASK, WORKER_MD_BEFORE_OFTEN, WORKER_MD_BEFORE_SUGGEST, WORKER_MD_BEFORE_COMMAND, WORKER_MD_BEFORE_FEEDBACK, WORKER_MD_BEFORE_SUBAGENTS, WORKER_MD_BEFORE_LEFT, WORKER_MD_BEFORE_DETAILS, WORKER_MD_BEFORE_CUT, WORKER_MD_BEFORE_ESTIMATE, WORKER_MD_BEFORE_SUMMARY, WORKER_MD_BEFORE_GATE, WORKER_MD_BEFORE_TEMPLATES, WORKER_MD_BEFORE_NEWS, OLD_WORKER_READY, OLD_WORKER_MD, OLD_WORKER_MD.replace(OLD_WORKER_MD.split("\n")[0], OLD_WORKER_FIRST), OLD_WORKER_REVIEW)
+
+# Fingerprints recognize earlier unedited defaults without embedding their integration-specific guidance.
+OLD_WORKER_DIGESTS = {
+    "c1a5d333ba8bacb3877e5c0e4a18f865974cfd5867b96ca6bf2b2b33e90a6549",
+    "f658a95f6133d2a0f1443f58971b79e1223bf0150f74454a30e32d291cf41adc",
+}
 
 
 TEMPLATE_HEADS = {
@@ -201,9 +255,9 @@ def instructions(role):
         except OSError:
             body = None
         text = None
-    if body is None or (role == "worker" and body.strip() in [x.strip() for x in OLD_WORKERS]) \
-            or (role == "reviewer" and body.strip() in (REVIEWER_MD_BEFORE_SUBAGENT.strip(), REVIEWER_MD_BEFORE_FEEDBACK.strip(),
-                                                    REVIEWER_MD_BEFORE_SANDBOX.strip())):
+    if body is None or (role == "worker" and (body.strip() in [x.strip() for x in OLD_WORKERS]
+            or hashlib.sha256(body.strip().encode("utf8")).hexdigest() in OLD_WORKER_DIGESTS)) \
+            or (role == "reviewer" and body.strip() in [x.strip() for x in OLD_REVIEWERS]):
         body = WORKER_MD if role == "worker" else REVIEWER_MD
     new = head + body.strip() + "\n"
     if text is None or new.strip() != text.strip():

@@ -15,10 +15,13 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 
 ## Tests
 
+- Run the smallest set of checks relevant to the changed behavior and affected components. Broaden the run only
+  when the affected scope, a failure or an unresolved concern justifies it. Reuse passing results while the code,
+  dependencies and configuration they cover remain unchanged; repeat checks only when that evidence is invalidated.
 - Quick checks are fine here (seconds): `bin/sync-shared --check`, `python3 -m unittest discover -s test` and the
   `node --check` loop in [docs/develop.md](docs/develop.md). The installer tests use throwaway roots only.
 - Shell checks: plain `bash -n` is the real one. Dash (`sh -n` here) misses bash-only parse errors that macOS's bash 3.2
-  hits, so run `bash -n` on every script.
+  hits, so run `bash -n` on affected scripts. Check all scripts when shell tooling changes justify that scope.
 - Installer tests run from `test/`: `cd test && python3 -m unittest test_install`. To run an older installer copy for a
   before-check, export `SHEPHERDR_HANDED_OVER=1` (else it hands over to the source's `bin/shepherdr`), and use a full
   `git archive` of the tree, since `herdr_task` lives beside `bin/`.
@@ -72,12 +75,20 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - Header layout checks: the web app keeps its pinned-lists and sidebar state across page loads, so a stub page can
   start with leftovers; set localStorage then reload, or use a new port. Never `pkill -f` a stub: it matches your own
   shell.
-- GitHub runs the whole check on every pull request to main and after each merge: the Check workflow
-  (`.github/workflows/check.yml`). Merging waits for it. A failure's log is `gh run view <run> --log-failed`.
-- If a PR has no visible Check run after the normal trigger delay, inspect the exact task head with
-  `gh api repos/<repo>/commits/<sha>/check-runs`; the PR rollup can be empty. If no Check is queued or running
-  for that head, dispatch the existing workflow with `gh workflow run check.yml --ref <branch>` and verify its head SHA.
-- Still write tests with your change: the installer's in `test/test_install.py`, the repo's rules in
+- Ordinary code tasks build the affected components and run targeted unit tests against accepted prerequisites.
+  Reuse valid results for unchanged inputs. Documentation-only changes need document checks without runtime builds.
+- GitHub reports the required Check status on pull requests and pushes to main (`.github/workflows/check.yml`).
+  Automatic runs select targeted checks; they do not certify the full suite. At a feature push/PR checkpoint,
+  offer existing targeted evidence, `full-unit` (full build and automated tests), or `extended` (also all syntax,
+  shared-copy and configuration checks). Record the choice, tested head/base, dependency identities and result.
+  Do not repeat the question or checks for unchanged tested inputs.
+- `.github/check_scope.py` selects changed scope; `.github/targeted_checks.py` builds changed components and runs
+  identifiable related tests. Missing scope/evidence requires a focused follow-up, never an implicit full run.
+  If a Check is missing, inspect the exact head's check runs and trigger configuration. Dispatch only the chosen
+  level: `gh workflow run check.yml --ref <branch> -f verification=<level> -f base=<comparison-branch>`.
+  Merging still waits for required checks. A failed log is `gh run view <run> --log-failed`.
+- Add or update tests when changed behavior or regression risk is not adequately covered by existing tests.
+  The installer's in `test/test_install.py`, the repo's rules in
   `test/test_repo.py`, herdr-task's in `test/test_herdr_task.py`. herdr-task's can use a real throwaway git repo
   (tempfile) for git logic and mock only hc and gh.
 - For the opt-in real Linux task-owned systemd scope test, use a working user systemd manager and run
@@ -187,6 +198,9 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - For native task timeline proof, copy `mods/chat` into scratch, rename `main.js` to `chat.js`, copy
   `test/fixtures/chat-task-timeline-native.js` as `main.js` and run `herdr-app check --print-spec`; it
   materializes synthetic history/news, not pixels or live events.
+- For editable Document timing proof, copy `mods/workspace-document` to scratch, rename `main.js` to `document.js`,
+  use `test/fixtures/document-preparation-native.js` as `main.js` with a synthetic `config.js`, then
+  `herdr-app check --print-spec` only; never run live Document.init or claim paint proof.
 - For Chat footer proof, copy `mods/chat` into scratch, rename its `main.js` to `chat.js`, copy
   `test/fixtures/chat-footer-native.js` as `main.js`, and run `herdr-app check --print-spec`.
   Count labels and clocks from the materialized description, not as evidence of native pixels or pointer events.

@@ -138,7 +138,7 @@ function panel({ watch = false } = {}) {
   c.suspended = true; p.init({}, c.cx); c.suspended = false;
   const query = { text: "", focuses: 0, value() { return this.text; }, set_value(v: string) { this.text = v; }, focus() { this.focuses++; } };
   p.query = query; p.width = 760;
-  const merge = p.merge.bind(p); p.merge = () => { prepares++; return merge(); };
+  const merge = p.merge.bind(p); p.merge = (...args: any[]) => { prepares++; return merge(...args); };
   const row = p.row.bind(p); p.row = (...args: any[]) => { rows++; return row(...args); };
   c.onframe = () => { render(p); };
   return p;
@@ -411,7 +411,9 @@ for (const lag of [false, true]) test(`folded Tasks and cut-off Done: no discard
   expect(byId("task-:/synthetic#2")).toBeDefined(); expect(byId("task-:/synthetic#1")).toBeDefined();
   // Unfolding still exposes the entire group via explicit pages. The Done
   // expand control is on page two, after the remaining To do rows.
-  click("task-page-next"); await c.run(c.t + c.delay + 1);
+  for(let page=0;!byId("more-done")&&page<5;page++){
+    click("task-page-next");await c.run(c.t+c.delay+1);
+  }
   const beforeMore = rows; click("more-done"); await c.run(c.t + c.delay + 1); const expanded = rows - beforeMore;
   expect(expanded).toBeLessThanOrEqual(TASK_PAGE_ITEMS);
   const seen = new Set<string>();
@@ -532,7 +534,7 @@ test("large For you, Space and Status lists: complete pages, chip totals, pins a
   p.query.set_value("long long"); render(p);
   expect(visibleTaskIds()).toEqual(["task-:/synthetic#2"]);
   p.query.set_value(""); p.setFilters(["queued"]); render(p);
-  expect(visibleTaskIds().length).toBe(40);
+  expect(visibleTaskIds().length).toBe(TASK_PAGE_ITEMS);
   expect(p.filters).toEqual(["queued"]);
   expect(commands).toEqual([]); expect(overlays).toEqual([]);
 });
@@ -551,7 +553,7 @@ test("archive projection uses verified content and rechecks revived exact worker
   expect(words(byId("task-list"))).toContain("Archived 500");
   expect(visibleTaskIds()[0]).toBe("task-:/synthetic#1");
   click("task-page-next"); render(p);
-  expect(visibleTaskIds()[0]).toBe("task-:/synthetic#41");
+  expect(visibleTaskIds()[0]).toBe(`task-:/synthetic#${TASK_PAGE_ITEMS+1}`);
   p.query.set_value("History 500"); render(p);
   expect(words(byId("tasks"))).toContain("Searching archived tasks");
   // Replacing the search before its first continuation cannot publish the
@@ -617,4 +619,122 @@ test("long blocked reasons are prepared outside draw, and a superseded report ne
   await c.run(c.t + c.delay + 5);
   expect(p.reportReasons.has("worker")).toBe(false);
   expect(commands).toEqual([]); expect(overlays).toEqual([]);
+});
+
+test("resolved permission: newer exact Working observation replaces retained blocked summary", async () => {
+  const { requestOwner, INBOX_REQUESTS } = requests!;
+  const p=panel();
+  const owner={address:"worker",state:"live",status:"blocked",created_ms:wall-500000,pid:30,status_ms:wall-1000,
+    labels:{"herdr.task":"fixture#1","herdr.task.space":"owner","herdr.role":"worker"},
+    foreground:{name:"codex"}, report:{kind:"permission",msg:"approve Bash: synthetic check"}};
+  terms=[owner];shown=[{address:owner.address,status:"blocked",since:owner.status_ms}];
+  put([task(1,"running",{started:wall-500000,progress:{text:"Testing exact replay",done:40}})]); await once(p);
+  const id="worker.1779999000.30", row={id,terminal:"worker",owner:requestOwner(owner),requestHash:"fixture",reason:"Asks permission",approval:{state:"person",attention:true}};
+  const snap=(phase:string,revision:number,rows:any[],closed:any[]=[])=>shared.set(INBOX_REQUESTS,{phase,revision,rows,closed});
+  snap("ready",1,[row]);render(p);expect(byId(`need-ask:${id}`)).toBeDefined();
+  // Hook inventory proves the request is gone. The same worker now has a
+  // strictly newer status observation; the lower-level summary lags.
+  shown=[{address:owner.address,status:"working",since:wall}];
+  snap("ready",2,[],[{...row,endedAt:wall,how:"No longer waiting · outcome not reported"}]);
+  render(p);expect(p.place(p.lists[0],p.lists[0].tasks[0]).section).toBe("working");
+  expect(byId("need-blocked:worker")).toBeUndefined();
+  expect(byId("task-:/synthetic#1")).toBeDefined();expect(words(byId("task-list"))).toContain("Testing exact replay");
+  // A real request, unavailable inventory, or absence of ordered status
+  // evidence is not suppressed. Neither is a newer blocked observation.
+  snap("stale",3,[]);render(p);expect(byId("need-blocked:worker")).toBeDefined();
+  snap("ready",4,[]);shown[0].since=null;render(p);expect(byId("need-blocked:worker")).toBeDefined();
+  shown[0].since=wall;terms[0].status_ms=wall+1;render(p);expect(byId("need-blocked:worker")).toBeDefined();
+  terms[0].status_ms=wall-1000;snap("ready",5,[row]);render(p);expect(byId(`need-ask:${id}`)).toBeDefined();
+  snap("ready",6,[]);shown[0].status="blocked";render(p);expect(byId("need-blocked:worker")).toBeDefined();
+  expect(commands).toEqual([]);expect(overlays).toEqual([]);
+});
+
+test("large plan is coalesced; live status and exact Review stay current while preparation is pending", async () => {
+  const p=panel(), n=1500; p.width=2000;
+  const records=Array.from({length:n},(_,i)=>task(i+1,i===0?"running":i===1?"ready":i%3===0?"done":"todo",{done_at:wall-i*1000}));
+  const worker={address:"worker",state:"live",status:"working",foreground:{name:"codex"},labels:{"herdr.task":"fixture#1","herdr.task.space":"owner","herdr.role":"worker"},status_ms:wall-1000};
+  terms=[worker];shown=[worker]; put(records); await once(p); await c.run(c.t+50);render(p);
+  const index=p.archiveIndex, plan=p.planResult, oldReview=handler(byId("accept-:/synthetic:FIX-2"),"on_click")!;
+  expect(index.count).toBe(n);expect(plan.plan.tasksOf.working).toEqual([]);expect(byId("task-:/synthetic#1")).toBeDefined();
+  const focus=p.listFocus, scroll=p.listScroll, query=p.query;expect(oldReview).toBeDefined();
+  for(let i=0;i<20;i++)render(p);
+  expect(p.planResult).toBe(plan);expect(p.archiveIndex).toBe(index);
+  await once(p);expect(p.planResult).toBe(plan);expect(p.archiveIndex).toBe(index);
+  spaces[0].active=false;render(p);expect(p.planResult).toBe(plan);spaces[0].active=true;
+  files.get("")!.push([".task-usage.json", {"fixture#1":{at:wall+c.t,cpu_pct:25,rss_bytes:1048576,workers:{worker:1}}}]);
+  await once(p);expect(words(render(p))).toContain("CPU 25%");expect(p.planResult).toBe(plan);expect(p.archiveIndex).toBe(index);
+  failures.set("","partial");await once(p);expect(words(render(p))).toContain("Last verified");
+  expect(p.planResult).toBe(plan);expect(p.archiveIndex).toBe(index);
+  expect(handler(byId("accept-:/synthetic:FIX-2"),"on_click")).toBeUndefined();
+  failures.clear();await once(p);render(p);expect(p.planResult).toBe(plan);expect(p.archiveIndex).toBe(index);
+  // Query supersession happens before the first deferred continuation.
+  p.query.set_value("Fixture task 1499");render(p);const abandoned=p.planWanted;
+  p.query.set_value("Fixture task 1500");render(p);expect(p.planWanted).not.toBe(abandoned);
+  expect(words(byId("tasks"))).toContain("Preparing tasks");await c.run(c.t+60);render(p);
+  expect(visibleTaskIds()).toEqual(["task-:/synthetic#1500"]);
+  p.query.set_value("");render(p);await c.run(c.t+60);render(p);
+  // Genuine current blocked state shows immediately, during re-preparation;
+  // stale cached Working does not hide it or preserve a Review callback.
+  const staticPlan=p.planResult;
+  terms[0]={...worker,status:"blocked"};shown=[terms[0]];render(p);
+  expect(byId("need-blocked:worker")).toBeDefined();expect(p.planResult).toBe(staticPlan);
+  expect(words(byId("tasks"))).not.toContain("Preparing tasks");
+  await c.run(c.t+60);render(p);expect(byId("need-blocked:worker")).toBeDefined();
+  terms[0]={...worker,status:"working"};shown=[terms[0]];render(p);
+  expect(byId("need-blocked:worker")).toBeUndefined();expect(byId("task-:/synthetic#1")).toBeDefined();
+  // Replacement snapshot preempts pending index/plan. Old Review is revoked
+  // even before the new index has finished. Equal recovery is not authority.
+  put([{...records[0],state:"todo"},{...records[1],state:"todo"},...records.slice(2)]);await once(p);
+  oldReview({},c.cx);await c.run(c.t+60);render(p);expect(overlays.filter(o=>o.mod==="accept-card")).toEqual([]);
+  expect(p.archiveIndex).not.toBe(index);expect(p.planResult.plan.tasksOf.ready.length).toBe(0);
+  expect(p.listFocus).toBe(focus);expect(p.listScroll).toBe(scroll);expect(p.query).toBe(query);
+  expect(c.intervals.map(x=>x.ms)).toEqual([10000,10000,60000]);
+  p.query.set_value("not present");render(p);p.close();await c.run(c.t+60);
+  expect(p.planResult).toBeNull();expect(c.errors).toEqual([]);expect(commands).toEqual([]);
+});
+
+test("static/live overlay preserves exact counts, order, owner groups and archived membership at audit sizes", async () => {
+  const P = await import("../../mods/tasks/task-plan.js");
+  const T = await import("../../core/tasks.js");
+  const id = (p: any) => JSON.stringify([p.list.machine, p.list.folder, p.list.slug, p.task.id]);
+  const ids = (rows: any[]) => rows.map(id);
+  const digest = (p: any) => ({
+    sections: Object.fromEntries(Object.entries(p.tasksOf).map(([k,rs]: any) => [k,ids(rs)])),
+    rest: Object.fromEntries(Object.entries(p.restOf).map(([k,rs]: any) => [k,ids(rs)])),
+    pins:ids(p.pinned), youPins:ids(p.pinsForYou), extra:p.extra.map((n:any)=>[id(n.p),n.pin]),
+    groups:p.groups.map((g:any)=>[g.key,g.list.slug,g.owner?.id,g.done,g.twin,ids(g.items)]),
+    work:p.workGroups.map((g:any)=>[g.key,g.list.slug,g.owner?.id,g.twin,ids(g.items)]),
+    archive:ids(p.archived),found:ids(p.found),today:p.doneToday,
+  });
+  for(const n of [50,500,1500,5000]) {
+    const ownerSpaces=[{id:"owner",machine:null,folder:"/synthetic",name:"Twin"},{id:"peer/owner",machine:"peer",folder:"/synthetic",name:"Twin"}];
+    const lists=Array.from({length:4},(_,g)=>({machine:g>=2?"peer":null,folder:"/synthetic",slug:`list-${g}`,prefix:"FIX",name:`Alias ${g}`,folderCollision:true,
+      tasks:Array.from({length:Math.floor(n/4)+(g<n%4?1:0)},(_,i)=>task(i+1,i===0?"running":i===1?"ready":i%7===0?"done":i%7===1?"scheduled":i%7===2?"queued":i%7===3?"done":"todo",
+        {space:g%2===0?"owner":g===1?null:"peer/owner",title:`Fixture ${g} row ${i+1}`,ready_at:wall-1000,started:wall-1000,
+          done_at:wall-1000,scheduled_for:wall+1000,...(i%7===3?{archived:wall-i}:{}),...(i%7===2?{held:"Tail needle"}:{})}))}));
+    const index=P.finish(P.buildIndex(lists));expect(index.count).toBe(n);
+    const live=new Map(),revived=new Map(),running=new Map(),partialEntries=new Map(),pins=new Set<string>();
+    for(const list of lists){
+      const entries=index.records.get(list).dynamic, history=index.archived.find((p:any)=>p.list===list);
+      partialEntries.set(list,[...entries]);running.set(list,1);
+      for(const e of entries) live.set(e.task,T.place(list,e.task,{now:wall,live:e.task.state==="running"?[{address:`${list.slug}-worker`,status:"working",role:"worker"}]:[]}));
+      if(history){const e=index.records.get(list).ids.get(history.task.id);revived.set(list,[e]);live.set(e.task,e.p);partialEntries.get(list).push(e);partialEntries.get(list).sort((a:any,b:any)=>a.index-b.index);}
+      for(const t of list.tasks.filter((t:any)=>t.id%5===0))pins.add(T.exactTaskKey(list,t));
+    }
+    const unique=new Set<string>(),named=new Set<string>(),asking=new Set<string>();
+    // A qualified legacy alias is ambiguous; an exact qualified ref still
+    // suppresses only its own list. No accidental same-folder deduplication.
+    const staticTask=lists[0].tasks[4];named.add(P.exactRoute({list:lists[0],task:staticTask}));
+    for(const [q,here] of [["",null],["fixture",null],["",ownerSpaces[1]],["tail needle",null]] as any){
+      const liveMatches=new Set([...live.values()].filter((p:any)=>!q||T.matches(q,p.task.title)).map((p:any)=>p.task));
+      const input={index,visibleLists:lists,live,revived,here,q,pins,named,asking,unique,spaces:ownerSpaces,now:wall,running,history:null,partialEntries,liveMatches};
+      const full=P.finish(P.preparePlan(input));
+      const current=P.finish(P.preparePlan({...input,partial:true}));
+      const statics=P.finish(P.preparePlan({...input,staticOnly:true,live:new Map([...live].filter(([t]:any)=>t.archived)),liveMatches:new Set()}));
+      const merged=P.combinePlans(statics,current,index);
+      expect(digest(merged)).toEqual(digest(full));
+      if(!q&&!here){const rows=Object.values(merged.tasksOf).flat();expect(rows.length+merged.extra.length+merged.archived.length+1).toBe(n);expect(new Set(ids(rows)).size).toBe(rows.length);}
+    }
+    expect(P.dueCount(index.scheduled,wall)).toBe(0);expect(P.dueCount(index.scheduled,wall+1000)).toBe(index.scheduled.length);
+  }
 });

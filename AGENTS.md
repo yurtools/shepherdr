@@ -15,10 +15,13 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 
 ## Tests
 
+- Run the smallest set of checks relevant to the changed behavior and affected components. Broaden the run only
+  when the affected scope, a failure or an unresolved concern justifies it. Reuse passing results while the code,
+  dependencies and configuration they cover remain unchanged; repeat checks only when that evidence is invalidated.
 - Quick checks are fine here (seconds): `bin/sync-shared --check`, `python3 -m unittest discover -s test` and the
   `node --check` loop in [docs/develop.md](docs/develop.md). The installer tests use throwaway roots only.
 - Shell checks: plain `bash -n` is the real one. Dash (`sh -n` here) misses bash-only parse errors that macOS's bash 3.2
-  hits, so run `bash -n` on every script.
+  hits, so run `bash -n` on affected scripts. Check all scripts when shell tooling changes justify that scope.
 - Installer tests run from `test/`: `cd test && python3 -m unittest test_install`. To run an older installer copy for a
   before-check, export `SHEPHERDR_HANDED_OVER=1` (else it hands over to the source's `bin/shepherdr`), and use a full
   `git archive` of the tree, since `herdr_task` lives beside `bin/`.
@@ -77,7 +80,8 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - If a PR has no visible Check run after the normal trigger delay, inspect the exact task head with
   `gh api repos/<repo>/commits/<sha>/check-runs`; the PR rollup can be empty. If no Check is queued or running
   for that head, dispatch the existing workflow with `gh workflow run check.yml --ref <branch>` and verify its head SHA.
-- Still write tests with your change: the installer's in `test/test_install.py`, the repo's rules in
+- Add or update tests when changed behavior or regression risk is not adequately covered by existing tests.
+  The installer's in `test/test_install.py`, the repo's rules in
   `test/test_repo.py`, herdr-task's in `test/test_herdr_task.py`. herdr-task's can use a real throwaway git repo
   (tempfile) for git logic and mock only hc and gh.
 - For the opt-in real Linux task-owned systemd scope test, use a working user systemd manager and run

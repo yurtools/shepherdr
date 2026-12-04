@@ -2,14 +2,51 @@ import { beforeEach, expect, mock, test } from 'bun:test';
 import { fakeHerdr } from './fake-herdr';
 import {fakeGpuiKit,fakeGpuiBase} from './fake-gpui';
 mock.module('gpui-kit',()=>fakeGpuiKit());mock.module('gpui-base',()=>fakeGpuiBase());
-let calls:any[],ps:any[],ts:any[],ss:any[],rows:any[],state:Map<string,any>;
-mock.module('herdr',()=>fakeHerdr({appHome:()=>'/app',home:()=>'/person',spaces:()=>ss,panes:()=>ps,terminals:()=>ts,
+let calls:any[],ps:any[],ts:any[],ss:any[],rows:any[],state:Map<string,any>,focusSpace:string;
+const ok=(value:any={})=>({code:0,stdout:JSON.stringify(value),stderr:''});
+function launch(args:string[]){
+ const labels=Object.fromEntries(args.flatMap((a,i)=>a==='--label'?[args[i+1].split(/=(.*)/s).slice(0,2)]:[]));
+ ts.push({address:'t-new',state:'live',created_ms:11,pid:22,foreground:{pid:23,name:'codex'},labels,keep:true});
+ return {address:'t-new',first_message:{sent:true}};
+}
+mock.module('herdr',()=>fakeHerdr({appHome:()=>'/app',home:()=>'/person',spaces:()=>ss,panes:()=>ps,terminals:()=>ts,focused:()=>({space:focusSpace}),
  shared:(k:string)=>state.get(k),setShared:(k:string,v:any)=>state.set(k,v),run:(cmd:string,args:any)=>calls.push([cmd,args]),openOverlay:(spec:any)=>calls.push(['overlay',spec]),
- hc:async(args:any)=>{calls.push(['hc',args]);return {code:0,stdout:JSON.stringify(args[0]==='run'?{address:'t-new',first_message:{sent:true}}:args[0]==='ls'?{terminals:ts}:args[0]==='get'?ts.find(t=>t.address===args[1])??{}:{})}},
- exec:async(bin:string,args:string[])=>{calls.push([bin,args]);if(bin==='sh'&&args[2]==='managed-admission'){const req=JSON.parse(args[3]),owner='fixture-owner';if(req.op==='claim')return {code:0,stdout:JSON.stringify({version:1,owner,epoch:0,token:'fixture'})};if(req.op==='dispatch'){calls.push(['hc',req.argv]);return {code:0,stdout:JSON.stringify({version:1,owner,epoch:0,result:{code:0,stdout:JSON.stringify({address:'t-new',first_message:{sent:true}})}})};}return {code:0,stdout:JSON.stringify({version:1,owner,epoch:0})};}if(args[1]==='feature-get'){const p=JSON.parse(args[2]);return {code:0,stdout:JSON.stringify(rows.find(r=>r.id===p.id))};}if(args[1]==='feature-update'){const p=JSON.parse(args[2]);rows=rows.map(r=>r.id===p.id?{...r,...p}:r);return {code:0,stdout:JSON.stringify(rows.find(r=>r.id===p.id))};}return {code:0,stdout:bin==='herdr-app'?'{"tab":"feature-tab","pane":"feature-pane"}':JSON.stringify({features:rows}),stderr:''};}}));
+ hc:async(args:any)=>{
+  calls.push(['hc',args]);
+  if(args[0]==='label'){
+   const owner=ts.find(t=>t.address===args[1]);
+   if(owner)for(const field of args.slice(2)){const at=field.indexOf('=');owner.labels[field.slice(0,at)]=field.slice(at+1);}
+  }
+  return ok(args[0]==='run'?launch(args):args[0]==='ls'?{terminals:ts}:args[0]==='get'?ts.find(t=>t.address===args[1])??{}:{});
+ },
+ exec:async(bin:string,args:string[])=>{
+  calls.push([bin,args]);
+  if(bin==='sh'&&args[2]==='managed-admission'){
+   const req=JSON.parse(args[3]),owner='fixture-owner';
+   if(req.op==='claim')return ok({version:1,owner,epoch:0,token:'fixture'});
+   if(req.op==='dispatch'){
+    calls.push(['hc',req.argv]);
+    return ok({version:1,owner,epoch:0,result:ok(launch(req.argv))});
+   }
+   return ok({version:1,owner,epoch:0});
+  }
+  if(args[1]==='feature-get'){const p=JSON.parse(args[2]);return ok(rows.find(r=>r.id===p.id));}
+  if(args[1]==='feature-update'){const p=JSON.parse(args[2]);rows=rows.map(r=>r.id===p.id?{...r,...p}:r);return ok(rows.find(r=>r.id===p.id));}
+  if(bin==='herdr-app'){
+   const p=JSON.parse(args[2]);
+   if(args[1]==='space.select')focusSpace=p.id;
+   if(args[1]==='terminal.keep'){
+    ss.find(s=>s.id===focusSpace).tabs.push({id:'feature-tab',panes:1});
+    ps.push({pane:'feature-pane',tab:'feature-tab',terminal:p.terminal});
+    return ok({pane:'feature-pane',pending:true});
+   }
+   return ok({tab:'feature-tab',pane:'feature-pane'});
+  }
+  return ok({features:rows});
+ }}));
 const {openFeature,featureSettings,startFeature,watchFeatures,executeNativeFeature,refreshLinkedFeatures}=await import('../mods/workspace-launchers/features.js');
 const {nativeFeatureDraftKey}=await import('../mods/workspace-launchers/native-feature-routing.js');
-beforeEach(()=>{calls=[];ps=[];ts=[];ss=[{id:'space',tabs:[]}];rows=[{...record}];state=new Map();});
+beforeEach(()=>{calls=[];ps=[];ts=[];ss=[{id:'space',tabs:[]}];rows=[{...record}];state=new Map();focusSpace='space';});
 const record:any={id:'stable-feature',space:'space',name:'Browser tabs',created:123,status:'active',folder:'/repo',settings:{agent:'codex',profile:'account-two'},session:'saved-id',home:'/account-two',argv:['env','CODEX_HOME=/account-two','codex']};
 test('a feature opens with its persistent identity, original account and resumable record',async()=>{
  await openFeature(record);
@@ -26,7 +63,7 @@ test('clicking a running feature focuses its existing view without launching a d
  expect(calls).toContainEqual(['tab.rename',{id:'old-tab',name:record.name}]);
 });
 test('a closed view reattaches the same live Feature Assistant',async()=>{
- ts=[{address:'t-feature',state:'live',program:{agent:true},labels:{'herdr.feature':'stable-feature','herdr.role':'feature','herdr.coordinator.space':'space'}}];
+ ts=[{address:'t-feature',state:'live',created_ms:11,pid:22,program:{agent:true},labels:{'herdr.feature':'stable-feature','herdr.role':'feature','herdr.coordinator.space':'space'}}];
  await openFeature(record);expect(calls.find(c=>c[0]==='hc'&&c[1][0]==='label')[1]).toContain('t-feature');expect(calls.find(c=>c[0]==='hc'&&c[1][0]==='label')[1]).toContain('herdr.chat=');
 });
 test('a stopped feature resumes in its existing pane rather than creating a second tab',async()=>{

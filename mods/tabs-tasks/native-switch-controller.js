@@ -7,7 +7,7 @@ import { switchState } from "./native-switch.js";
 
 const LABEL = "herdr.chat";
 const { same, unique, fail, journal, active, location, selection, companionRows,
-  stamp, agrees, lifetime, ownerKeys, shape, featureStamp, position, slotStamp,
+  stamp, agrees, ownerMatches, lifetime, ownerKeys, shape, featureStamp, position, slotStamp,
   extraStamp, extraOwner, featureFor, write, remove } = switchState;
 
 class Refusal extends Error {}
@@ -71,6 +71,10 @@ export async function readNativeTabOrder(space, tab, machine) {
 // with unknown completion, even after controller re-creation.
 export async function executeNativeSwitch(initial, { sleep, workspaceCall, directionFor, tabOrder = readNativeTabOrder, alive = () => true }) {
   let r = initial, full = r.full ?? null, link = r.link ?? null;
+  const movingMount = () => !r.extra && ["issued", "ack"].includes(
+    r.modeTo === "terminal" ? r.placement : r.retirement);
+  const matchesOwner = (expected, actual, compare = agrees, retainedChat = false) =>
+    r.extra ? compare(expected, actual) : ownerMatches(expected, actual, r.space, movingMount() || retainedChat, compare);
   const current = () => {
     if (!alive() || journal()[r.owner.address]?.nonce !== r.nonce ||
         journal()[r.owner.address]?.attempt !== r.attempt ||
@@ -85,7 +89,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, direc
     if (!s || !tab || (s.machine ?? null) !== machine || !machines().some(m => (m.name ?? null) === machine && m.layout === "ready"))
       fail("The original tab or its connection is unavailable.");
     const t = unique(ts.filter(t => t.address === r.owner.address && t.state === "live"));
-    if (!t || !agrees(stamp(t), { ...r.owner, ...(full ?? {}),
+    if (!t || !matchesOwner(stamp(t), { ...r.owner, ...(full ?? {}),
       foreground: full?.foreground ?? r.owner.foreground ?? t.foreground?.pid ?? null,
       kind: full?.kind ?? r.owner.kind ?? t.foreground?.name ?? null }))
       fail("The agent's identity changed.");
@@ -158,7 +162,9 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, direc
     const t = await get(r.owner.address);
     model();
     const now = stamp(t);
-    if (!foregroundKind(t) || !lifetime(now) || !agrees(r.owner, now) || (r.observed && !agrees(r.observed, now)) || (full && !same(full, now)))
+    if (!foregroundKind(t) || !lifetime(now) || !matchesOwner(r.owner, now) ||
+        (r.observed && !matchesOwner(r.observed, now, agrees, r.mode === "chat")) ||
+        (full && !matchesOwner(full, now, same)))
       fail("The exact foreground agent changed or is unavailable.");
     if (!full) { full = now; patch({ full }); }
     if (link) {
@@ -264,6 +270,16 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, direc
         if (f?.pane !== r.replacement || f.shown !== r.owner.address)
           fail("The companion projection could not be confirmed.");
       }
+    }
+    if (r.feature) {
+      const row = await workspaceCall("feature-get", { id: r.feature[0], space: r.space });
+      const slot = shared("coordinator.slots")?.[`feature-${r.feature[0]}`];
+      if (!same(featureStamp(row), r.feature) || !same(position(row), [r.replacement, r.tab, r.modeTo]) ||
+          slot?.feature !== row.id || slot.space !== r.space || slot.tab !== r.tab || slot.pane !== r.replacement)
+        fail("The Feature binding changed.");
+      const checked = model();
+      if (!complete(checked)) fail("The original pane removal was not confirmed.");
+      destination(checked);
     }
     return true;
   };

@@ -1,4 +1,4 @@
-import { permissionBlocked, permissionFeedback } from "./core/permission-presentation.js";
+import { permissionBlocked, permissionFeedback, cancelAdviceBlocked } from "./core/permission-presentation.js";
 import { requestHash } from "./core/asks.js";
 
 const status = value => JSON.stringify(value ?? null);
@@ -50,12 +50,16 @@ export function unavailablePermissionStrip(s, stale=false) {
 // need not wait for a fresh timeline preparation pass.
 export function presentPermissionStrip(s, entry) {
   if (!entry) return s;
-  if (s.kind === 'permission-feedback') return {...s,text:permissionFeedback(entry,s.lane)};
+  if (s.kind === 'permission-feedback') return {...s,text:permissionFeedback(entry,s.lane,s.advice)};
   if (s.kind !== 'permission-controls') return s;
   let changed = false;
   const ctls = s.ctls.map(c => {
     if (c.permissionAction === 'stopAdvice') {
-      if (c.independent) return c; // authoritative attempt, even in another view
+      if (c.independent) {
+        const disabled = c.disabled || cancelAdviceBlocked(entry,c.advice);
+        if (disabled === c.disabled) return c;
+        changed = true; return {...c,disabled};
+      }
       const disabled = !entry.advice || entry.advice.stopped || !permissionBlocked(entry,'advice') || entry.advice.statusState === 'ready' || entry.closed;
       if (disabled === c.disabled) return c;
       changed = true; return {...c,disabled};

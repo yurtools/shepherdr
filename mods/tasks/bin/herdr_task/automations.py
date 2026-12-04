@@ -667,11 +667,15 @@ def one_pass(report):
     # Advice jobs are bounded and have their own lock. They don't wait for
     # a busy Assistant or hold the task-list lock during worker lifecycle I/O.
     try:
-        from .approval_advice import schedule_worker_pass
+        from .approval_advice import schedule_worker_pass, ordinary_round
         schedule_worker_pass()
     except Exception:
         print("Advice worker pass could not finish; will reconcile next round.", flush=True)
-    return admitted_pass(report)
+        return admitted_pass(report)
+    # The fast Advice observer yields new passes while ordinary scheduler
+    # work is underway. Never block the ordinary round on the Advice thread.
+    with ordinary_round():
+        return admitted_pass(report)
 
 
 @admission.guard("scheduler-pass", "scheduler", skip=True)
@@ -763,6 +767,14 @@ def cmd_scheduler(args):
     with open(os.path.join(STORE, ".scheduler.json"), "w") as f:
         json.dump({"pid": os.getpid(), "hash": started, "at": now(), "terminal": os.environ.get("HC_TERMINAL_ID")}, f)
     print(f"herdr-automations: watching {STORE} every 15 s.", flush=True)
+    if not args.once:
+        # Advice is time-sensitive and already has a bounded, independently
+        # admitted pass. Observe it even while other automation work is slow.
+        try:
+            from .approval_advice import schedule_worker_pass
+            schedule_worker_pass(continuous=True)
+        except Exception:
+            print("Advice observer unavailable; will reconcile next round.", flush=True)
     while True:
         report = {"started": [], "done": [], "attention": [], "fired": []}
         try:

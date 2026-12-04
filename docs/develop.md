@@ -392,6 +392,24 @@ worker, provider and reviewed request are never executed. `test/fixtures/approva
 passes the resulting request-bound metadata through the native inbox and web
 card converters; this checks that the decision path remains separate.
 
+Advice cancellation has its own presentation lane in the existing request
+journal, keyed by the request and the broker's exact attempt. A helper receipt
+only triggers a fresh read; it is not a cancellation confirmation. Copied
+cards and reconnects retain the same pending or bounded uncertain feedback
+without replaying it. Only a verified cancellation sidecar confirms it;
+replacement attempts do not inherit the feedback. Human decision controls
+continue to use their separate existing verification and delivery path.
+
+The long-lived scheduler attempts an Advice observation every second while
+jobs exist, outside its normal 15-second task round. It yields new passes
+during an ordinary round and still takes the existing admission and Advice
+pass locks on every pass. A slow core, active claim or hold can delay a pass;
+this is a cadence, not a provider latency guarantee. Public stages are
+finite, request-bound observations (admitted, starting, start receipt,
+waiting for a verifiable reply, observation unavailable). Review delivery
+and input access publish their already-verified receipts immediately, not an
+inferred decision or proof that the Assistant understood the request.
+
 After building, start the loopback-only `bun test/fixtures/chat-permission-web.ts
 web/dist 19570` fixture, and open `http://127.0.0.1:19570` in the task browser.
 Run `bun test/fixtures/chat-permission-browser.ts <task-browser-cdp-url>
@@ -402,6 +420,14 @@ and closure. It reports click-to-DOM latency (not physical display latency)
 and counts only inert transport calls. It never answers an actual permission
 or contacts a model. A real native gesture or model response requires separate
 evidence; passing these fixtures does not certify either.
+
+For the delayed cancellation and review feedback repro, run
+`bun test/fixtures/advice-cancel-browser.ts <task-browser-cdp-url>
+http://127.0.0.1:19570 <screenshot-directory> after` against that same loopback
+fixture. With the accepted pre-fix dist, use `before` to retain the failing
+copied-card observation without issuing another cancellation. The guarded
+broker cadence test compares the old 15-second trigger with the new one-second
+observer using a fictional clock and inert start and observation calls.
 
 ## Parity check (a machine that runs these mods by hand)
 

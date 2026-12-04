@@ -76,7 +76,7 @@ export class AskCards {
     // don't move under the pointer when the helper is slow.
     if (w.kind === "permission" && ask.req && !w.unread) {
       const progress = this.host.presentation?.(ask);
-      for (const lane of status ? ['decision','advice'] : ['decision']) out.push({key:`permission-feedback-${lane}`,kind:'permission-feedback',lane,text:permissionFeedback(progress,lane)});
+      for (const lane of status ? ['decision','advice'] : ['decision']) out.push({key:`permission-feedback-${lane}`,kind:'permission-feedback',lane,advice:status?.advice,text:permissionFeedback(progress,lane,status?.advice)});
     }
     if (w.detail) out.push({ key: "detail", kind: "detail", lines: w.detail.split("\n"), clip: long && !open ? SHORT : null });
     if (w.cut) out.push({ key: "cut", kind: "text", tone: "dim", text: "Some of it is too long for the chat; the terminal shows it all." });

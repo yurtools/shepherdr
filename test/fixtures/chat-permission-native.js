@@ -48,6 +48,7 @@ export default class Fixture extends View {
     example(640,604,false,null,null,{label:'Advice worker pending',review:{state:'person',reason:'manual'},advice:{source:'worker',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'pending',expires:Date.now()/1000+14}}),
     example(300,264,false,null,null,{label:'Advice worker returned',review:{state:'person',reason:'manual'},advice:{source:'worker',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'ready',summary:'Normally reads a file; target withheld.',detail:'Risks: Unknown data. Unknowns: Path and contents. Recommendation: Check the original request.'}}),
     example(300,264,false,null,null,{label:'Advice worker unavailable',review:{state:'person',reason:'manual'},advice:{source:'worker',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'unavailable'}}),
+    ...[null,'delivered','failed'].map(result=>example(300,264,false,'cancel-advice',result,{label:'Shared cancel '+(result??'sending'),review:{state:'person',reason:'manual'},advice:{source:'worker',request_id:'synthetic.1.1',attempt:'2'.repeat(32),state:'pending',stage:'waiting',expires:Date.now()/1000+180}})),
     ...['processing','failed','expired','cancelled'].map(state=>example(300,264,false,null,null,{label:`Worker advice ${state}`,review:{state:'person',reason:'manual'},advice:{source:'worker',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state,expires:Date.now()/1000+180}}))
     ];}
   render(){

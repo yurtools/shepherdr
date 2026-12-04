@@ -136,3 +136,53 @@ test('even a newer unchanged observation fences an older conflicting result',()=
  expect(permissionFeedback(f.entry(),'advice')).toBe('Advice status received; no decision sent.');
  expect(permissionBlocked(f.entry(),'advice')).toBe(false);
 });
+
+const pendingAdvice = attempt => ({...person,advice:{source:'worker',state:'pending',attempt,requestHash:hash}});
+test('cancel is shared by exact request and attempt, not a component lifetime',()=>{
+ const f=fixture(), copy=f.make(), status=pendingAdvice('a'.repeat(32));
+ const cancel=f.j.begin(key,'cancel-advice',status);
+ expect(cancel).not.toBeNull();
+ expect(permissionFeedback(copy.get(key),'advice',status.advice)).toContain('Cancelling advice');
+ expect(copy.begin(key,'cancel-advice',status)).toBeNull();
+ expect(permissionBlocked(copy.get(key),'allow')).toBe(false);
+ const old=f.j.observation(key);
+ f.j.finish(cancel,'delivered');
+ expect(permissionFeedback(f.entry(),'advice',status.advice)).toContain('checking');
+ f.j.reconcile(old,{state:'open',approval:{...person,advice:{...status.advice,state:'cancelled'}}});
+ expect(permissionFeedback(f.entry(),'advice',status.advice)).toContain('checking');
+ f.see({state:'unknown'});
+ expect(permissionFeedback(f.entry(),'advice',status.advice)).not.toContain('cancelled');
+ f.advance(DELIVERY_LIMIT); f.j.expire(key);
+ expect(permissionFeedback(f.entry(),'advice',status.advice)).toContain('not confirmed');
+ expect(f.make().begin(key,'cancel-advice',status)).toBeNull();
+ const next=pendingAdvice('b'.repeat(32));
+ expect(permissionFeedback(f.entry(),'advice',next.advice)).not.toContain('Cancellation');
+ expect(f.j.begin(key,'cancel-advice',next)).not.toBeNull();
+});
+
+test('Ask Assistant receipt with unchanged human status is not a review acknowledgment',()=>{
+ const f=fixture(),review=f.j.begin(key,'review',person);
+ f.j.finish(review,'delivered');f.see();
+ expect(permissionFeedback(f.entry(),'decision')).toContain('checking request status');
+ f.advance(8001);f.j.expire(key);f.see();
+ expect(permissionFeedback(f.entry(),'decision')).toContain('not confirmed');
+ expect(permissionBlocked(f.entry(),'deny')).toBe(false);
+});
+
+test('read-only cancellation confirmation is exact, and late receipt cannot overwrite it',()=>{
+ const f=fixture(),status=pendingAdvice('c'.repeat(32)),attempt=f.j.begin(key,'cancel-advice',status);
+ const read=f.j.observation(key);
+ f.see({state:'open',approval:{...person,advice:{...status.advice,state:'cancelled'}}});
+ expect(f.entry().cancel.phase).toBe('confirmed');
+ expect(f.j.finish(attempt,'failed')).toBe(false);
+ expect(f.j.reconcile(read,{state:'open',approval:status})).toBe(false);
+ expect(permissionFeedback(f.entry(),'advice',status.advice)).toContain('Cancellation confirmed');
+ expect(permissionBlocked(f.entry(),'allow')).toBe(false);
+});
+
+test('a verified pre-dispatch refusal permits a fresh click, never an uncertain resend',()=>{
+ const f=fixture(),status=pendingAdvice('d'.repeat(32)),a=f.j.begin(key,'cancel-advice',status);
+ f.j.finish(a,'not-sent');expect(permissionFeedback(f.entry(),'advice',status.advice)).toContain('not sent');
+ const b=f.make().begin(key,'cancel-advice',status);expect(b).not.toBeNull();
+ f.j.finish(b,'failed');expect(f.j.begin(key,'cancel-advice',status)).toBeNull();
+});

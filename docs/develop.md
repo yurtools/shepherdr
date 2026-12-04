@@ -130,7 +130,13 @@ bun test service core web && bunx tsc --noEmit -p . && (cd web && bunx vite buil
 The web app against your live data: `bun service/main.ts` (stop the installed service first: it holds port 7788),
 then open the tailnet link. Never on a changed `HOME` or `HERDR_APP_HOME`.
 
-GitHub runs these and more on every pull request (`.github/workflows/check.yml`). `herdr-app check <mod folder>`
+GitHub always reports Check on pull requests and pushes to main (`.github/workflows/check.yml`).
+Known documentation changes run version and parity consistency checks; agent-prompt changes add focused template
+checks. Runtime changes, mixed changes containing runtime files, unknown paths and manual dispatches run the full
+suite above, including installer and shell checks through Python discovery. Scope selection lives in
+`.github/check_scope.py`; whole workflows are not skipped by Markdown path filters.
+
+`herdr-app check <mod folder>`
 needs the window's runtime and runs a mod's `init()` for real (it can reach the live app): only on a person's
 machine, and never for `shepherdr-settings` (its init pushes settings to other machines).
 

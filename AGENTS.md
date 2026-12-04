@@ -75,8 +75,10 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - Header layout checks: the web app keeps its pinned-lists and sidebar state across page loads, so a stub page can
   start with leftovers; set localStorage then reload, or use a new port. Never `pkill -f` a stub: it matches your own
   shell.
-- GitHub runs the whole check on every pull request to main and after each merge: the Check workflow
-  (`.github/workflows/check.yml`). Merging waits for it. A failure's log is `gh run view <run> --log-failed`.
+- GitHub reports the required Check result on every pull request to main and every push to main
+  (`.github/workflows/check.yml`). Known documentation changes run consistency checks; agent-prompt changes also
+  run focused template checks. Any runtime or unknown path, and manual dispatches, require the full suite.
+  `.github/check_scope.py` selects the scope. Merging waits for Check; a failure's log is `gh run view <run> --log-failed`.
 - If a PR has no visible Check run after the normal trigger delay, inspect the exact task head with
   `gh api repos/<repo>/commits/<sha>/check-runs`; the PR rollup can be empty. If no Check is queued or running
   for that head, dispatch the existing workflow with `gh workflow run check.yml --ref <branch>` and verify its head SHA.

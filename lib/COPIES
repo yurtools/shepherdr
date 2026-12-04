@@ -146,7 +146,7 @@ pane-refresh-view.js: tasks workspace-files workspace-changes chat artifacts tas
 task-snapshot.js: tasks tasks-menu chat task-artifacts task-pr
 core/task-snapshot.js: tasks tasks-menu chat task-artifacts task-pr
 
-core/detail-snapshot.js: artifacts chat task-artifacts task-pr
+core/detail-snapshot.js: artifacts chat task-artifacts task-pr tasks jump spaces-chat tabs-tasks workspace-status-chat
 detail-read.js: artifacts chat task-artifacts task-pr
 task-detail-read.js: chat task-artifacts task-pr
 feature-list-refresh.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks

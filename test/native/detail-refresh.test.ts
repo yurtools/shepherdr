@@ -117,8 +117,20 @@ mock.module("herdr", () => fakeHerdr({
   },
   exec: async (bin: string, args: string[], opts: any) => {
     const m = opts?.on ?? "";
-    if (bin === "sh" && args[1]?.includes("exec python3 -c") && ["all", "folder", "task", "task-artifacts"].includes(args[4])) {
-      const mode = args[4]; return measured(mode === "task" || mode === "task-artifacts" ? mode : "artifacts", m, result(m, mode, args[5]));
+    if (bin === "sh" && args[1]?.includes("exec python3 -c") && ["all", "folder", "task", "task-record", "task-artifacts"].includes(args[4])) {
+      const mode = args[4] === "task-record" ? "task" : args[4];
+      let r = result(m, mode, args[5]);
+      if (args[4] === "task-record" && !(r instanceof Error) && r.code === 0) {
+        try {
+          const d = JSON.parse(r.stdout), q = JSON.parse(args[6]);
+          for (const [, l] of d.files ?? []) if (Array.isArray(l.tasks)) {
+            l.tasks = l.tasks.filter((t: any) => t.id === q.id);
+            if (l.tasks.length) l.recordDigest = new Bun.CryptoHasher("sha256").update(JSON.stringify(l)).digest("hex");
+          }
+          r = {...r, stdout:JSON.stringify(d)};
+        } catch {}
+      }
+      return measured(mode === "task" || mode === "task-artifacts" ? mode : "artifacts", m, r);
     }
     if (bin === "sh" && args[1]?.includes("printf") && args[1]?.includes('"home"')) return { code: 0, stdout: JSON.stringify({ home: "/fixture", config: "/fixture/config", data: "/fixture/data", state: "/fixture/state", on: true }) };
     if (bin === "sh" && args[1]?.includes("@@usage@@")) {

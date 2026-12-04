@@ -1,4 +1,5 @@
 import { beforeEach, expect, mock, test } from 'bun:test';
+import { taskProjection } from '../fixtures/task-projection';
 import { fakeHerdr } from '../../service/fake-herdr';
 import { fakeGpuiKit, fakeGpuiBase } from '../../service/fake-gpui';
 
@@ -19,15 +20,13 @@ mock.module('gpui-base', () => fakeGpuiBase());
 mock.module('herdr', () => fakeHerdr({
   spaces: () => ss, terminals: () => terms, agents: () => [], panes: () => [], machines: () => [], home: () => '/scratch', appHome: () => '/scratch/app',
   shared: (k: string) => state?.get(k), setShared: (k: string, v: any) => state?.set(k, v), layout: () => tree,
-  hc: async (args: string[]) => ok((coreTerms ?? terms).find(t => t.address === args[1]) ?? {}),
+  hc: async (args: string[]) => args.join(" ") === "machine ls --json" ? ok({machines:[{name:machine,id:"remote-core",state:"connected"}]}) : ok((coreTerms ?? terms).find(t => t.address === args[1]) ?? {}),
   readTextFile: async (path: string) => JSON.stringify(lists.find(l => path.endsWith('/' + l.slug + '.json'))),
   exec: async (bin: string, args: string[], options: any) => {
     if (bin === 'herdr-app') { calls.push(['select', args[3]]); await selectGate?.(); select(args[3]); return ok({}); }
     if (bin === 'sleep') { await Bun.sleep(1); return ok({}); }
-    if (bin === 'sh' && args[2] === 'task-list-find') return ok({matches: lists.filter(l => l.folder === args[4] && (l.machine ?? null) === (options?.on ?? null)).map(l => l.slug)});
     if (bin === 'sh' && args[2] === 'task-list') {
-      const text = JSON.stringify(lists.find(l => l.slug === args[4] && (l.machine ?? null) === (options?.on ?? null)));
-      return text ? ok({stamp: ['1','2','3','4','5'],size:Buffer.byteLength(text),offset:0,end:Buffer.byteLength(text),text}) : ok({error:"The task list could not be read."});
+      return ok(taskProjection(lists.filter(l => (l.machine ?? null) === (options?.on ?? null)), args[4], args[5], JSON.parse(args[6])));
     }
     return ok({});
   },

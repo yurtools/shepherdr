@@ -2,6 +2,7 @@
 // schedule from SHEP-107. Can be copied to the accepted base for a before run.
 // No Herdr process, task/helper command, native window or real task data.
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
+import { taskProjection } from "../fixtures/task-projection";
 import { fakeHerdr } from "../../service/fake-herdr";
 import { fakeGpuiBase, fakeGpuiKit, built, byId, handler } from "../../service/fake-gpui";
 
@@ -83,9 +84,8 @@ mock.module("herdr", () => fakeHerdr({
     // Only the actual inspected read-only commands are accepted. Schedule
     // dispatch is recorded as a synthetic receipt, never a subprocess.
     if (bin === "sh" && args[2] === "task-list") {
-      const hit = files.get(opts?.on ?? "")?.find(([name]) => name === args[4] + ".json");
-      const text = hit && JSON.stringify(hit[1]);
-      return c.read(wait,{code:0,stdout:JSON.stringify(text ? {stamp:["1","2","3","4","5"],size:Buffer.byteLength(text),offset:0,end:Buffer.byteLength(text),text} : {error:"The task list could not be read."}),stderr:""});
+      const rows = (files.get(opts?.on ?? "") ?? []).filter(([name, d]) => Array.isArray(d?.tasks)).map(([name,d]) => ({...d,slug:name.slice(0,-5)}));
+      return c.read(wait,{code:0,stdout:JSON.stringify(taskProjection(rows,args[4],args[5],JSON.parse(args[6]))),stderr:""});
     }
     if (bin === "sh" && args[0] === "-c" && args[1].includes("SHEP_TASKS") && /@@herdr-task-list@@|exec python3 -c/.test(args[1])) {
       const machine = opts?.on ?? "";

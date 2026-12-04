@@ -172,3 +172,22 @@ test("the folder-only path finds the exact list without bulk-reading transport",
   expect(await openWorkerView({folder:list.folder,task:"FIX-1"},{mode:"chat"})).toMatchObject({ok:true,view:{mode:"chat",terminal:"t1"}});
   expect(chunks).toBeGreaterThan(1);
 });
+
+test("paged row layout availability does not replace the live fallback authority fence", async () => {
+  writeSize(10*MiB+1);
+  const p = Object.create(Tasks.prototype);
+  const placed = {list,task,live:[{address:terminal.address,role:"worker"}],section:"working"};
+  const token = {};
+  let verified = true;
+  p.permits = (candidate: any) => candidate === token && verified;
+  // The page has already determined the layout availability. The accepted
+  // SHEP-144 callback must still verify its exact row authority at fallback.
+  expect(p.guardedTarget(placed,token,false)).toBeNull();
+  const click = p.guardedTarget(placed,token,true);
+  const opening = click();
+  verified = false;
+  expect(await opening).toMatchObject({ok:false});
+  expect(selection()).toBeUndefined();
+  verified = true;
+  expect(await p.guardedTarget(placed,token,true)()).toMatchObject({ok:true,view:{terminal:"t1",mode:"terminal",metadataError:expect.any(String)}});
+});

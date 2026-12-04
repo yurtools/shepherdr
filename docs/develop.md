@@ -308,6 +308,50 @@ Keep HOME and HERDR_APP_HOME unchanged for the inert native runtime; do not
 start a normal Herdr window, install the branch or check the real mod init.
 The check cannot establish actual layout/paint latency or scroll/focus pixels.
 
+### Native Tasks row budget
+
+The Tasks list plans its complete groups and counts from the verified lists and
+current host state, then builds at most 40 logical list items (rows, headings and
+controls) per page. A heading is repeated when a page starts inside a group;
+archive navigation also has bounded header/footer overhead.
+The page controls reach every item, including expanded Done, search and
+Archived. An intentional query, status, grouping, archive or space-scope
+change resets the page. Refresh keeps a valid page and clamps it if it shrinks.
+The native virtual-list renderers do not allow the row's Review, right-click or
+heading callbacks, so the explicit pager keeps those existing controls.
+
+The archive index is prepared only when verified list content is merged, not
+on each focus or progress redraw. Archived records are still checked for exact
+revived workers and stale inbox references; the index confers no action
+authority. Large archive searches cooperate in at most 64-record steps with a
+2 ms target, publishing only the current index/query/owner-name result. Long
+permission reports are validated outside render and cached against their exact
+messages; a pending search is labeled until those reasons settle. Automatic
+equal reads do not rebuild the index or notify. The existing read lanes,
+owner checks, Review guards and watch intervals remain in force.
+
+For the native description comparison (SHEP-145), use a clean accepted-base
+archive and the candidate tree:
+
+```sh
+python3 test/fixtures/tasks-render-benchmark.py <accepted-archive> /tmp/tasks-before.json
+python3 test/fixtures/tasks-render-benchmark.py "$PWD" /tmp/tasks-after.json
+```
+
+The driver copies only the tasks mod to scratch, replaces host calls with
+fictional lists/terminals and inert action tripwires, and runs sequential
+`herdr-app check --print-spec` processes with the installed native builders.
+It covers For you/Space, full archive and archived search, 256 KiB-class
+status and blocked permission strings, and search beyond the displayed prefix.
+Two interruptions stop a condition; failed descriptions have no timing.
+Prepared-search/report modes materialize completed cache state; the guarded
+`test/native/tasks-refresh.test.ts` replay tests actual cooperative
+continuations, supersession, page traversal and authority fences. Run that
+fixture through its service wrapper in isolation. The timings are native
+description construction, not layout, paint, pointer, live store or fleet proof.
+No change to the host deadline, live Tasks init, installation or second window
+is involved.
+
 ### Permission-card interaction checks
 
 Use the inert fixtures, not a live request. The native preparation tests in

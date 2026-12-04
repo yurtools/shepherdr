@@ -304,7 +304,7 @@ export function toAlert(args) {
 export { LINE_MAX, REASONS, fit, reqReason, reportReason } from "./core/needs.js";
 
 // Why an item needs the person, in at most LINE_MAX characters. req: an ask's request, when read.
-export function reasonOf(item, req = null) {
+export function reasonOf(item, req = null, reportLine = reportReason) {
   if (item.why) return item.why;
   if (item.kind === "ask") return req ? reqReason(req) : REASONS.question;
   if (item.kind === "blocked") {
@@ -313,7 +313,7 @@ export function reasonOf(item, req = null) {
     if (t?.why) return t.why;
     const report = terminals().find((k) => k.address === item.terminal)?.report;
     const kind = report?.kind;
-    return kind === "auth" ? REASONS.signedOut : kind === "permission" ? reportReason(report?.msg) ?? REASONS.permission : REASONS.question;
+    return kind === "auth" ? REASONS.signedOut : kind === "permission" ? reportLine(report?.msg, item.terminal) ?? REASONS.permission : REASONS.question;
   }
   if (item.kind === "check") return fit(item.attention);
   // "Agent stopped" only when its process really ended; one alive and waiting (its own words

@@ -35,6 +35,8 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
   if(path==='/fixture/control'&&req.method==='POST'){
     const {kind}=await req.json() as {kind:string}
     if(kind==='drift')f.drift()
+    else if(kind==='startup')f.recoveredLocal()
+    else if(kind==='startup-uncertain')f.recoveredLocal(true)
     else if(kind==='stale'){
       const get=JSON.parse((await f.io.invoke(['sh','-c','exec "$HOME/.local/bin/herdr-task" reboot-ui-state "$1"','state',JSON.stringify({version:1,owner:'core-local',op:'get'})],null)).stdout)
       await f.io.invoke(['sh','-c','exec "$HOME/.local/bin/herdr-task" reboot-ui-state "$1"','state',JSON.stringify({version:1,owner:'core-local',op:'put',revision:get.revision,value:get.value})],null)

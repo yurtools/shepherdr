@@ -33,7 +33,7 @@ export function fakeOwners(){
   const core=(id:string)=>({core:id,session:'default',coreVersion:id==='core-old'?'0.1.20':'0.1.21',protocolGeneration:1,process:{pid:42,start:['boot','100']}})
   const counts=(o:any)=>({assistant:o.targets.filter((t:any)=>t.info.role==='assistant'&&t.state!=='verified-stopped').length,feature:o.targets.filter((t:any)=>t.info.role==='feature'&&t.state!=='verified-stopped').length,worker:o.targets.filter((t:any)=>t.info.role==='worker'&&t.state!=='verified-stopped').length,uncertain:o.unknown.length,excluded:o.excluded})
   const observation=(id:string,o:any)=>({version:1,owner:core(id),complete:!o.unknown.length,counts:counts(o),rows:[...o.targets.filter((t:any)=>t.state!=='verified-stopped').map((t:any)=>({...t.info,state:'managed',reasons:[]})),...o.unknown],capability:{available:false,code:'no-verified-exact-instance-contract'}})
-  const admission=(id:string,o:any)=>({version:1,owner:id,epoch:o.epoch,revision:o.revision,hold:o.hold,claim:o.claim,last:o.last,automaticPending:lanes.filter(l=>o.lanes[l]===null)})
+  const admission=(id:string,o:any)=>({version:1,owner:id,epoch:o.epoch,revision:o.revision,hold:o.hold,claim:o.claim,last:o.last,startupRecovery:o.startupRecovery,automaticPending:lanes.filter(l=>o.lanes[l]===null)})
   const reply=(id:string,o:any,p:any,fresh=false)=>({version:1,owner:id,epoch:o.epoch,plan:copy(p),hold:o.hold,claim:o.claim,
     observation:fresh?observation(id,o):null,ready:fresh&&!!o.hold&&!o.hold.cancelled&&!o.claim&&!p.drift&&!o.unknown.length&&o.targets.every((t:any)=>t.state==='verified-stopped')&&(p.mode===CHECKPOINT||!!p.confirmation),priorUnknown:[],priorUncertain:[]})
   const result=(v:any,code=0)=>({code,stdout:JSON.stringify(v),stderr:''})
@@ -112,5 +112,20 @@ export function fakeOwners(){
     if(method==='machine.exec'){const r=await io.invoke(p.argv,p.on??null);return {...r,stdout:Buffer.from(r.stdout).toString('base64'),stderr:Buffer.from(r.stderr).toString('base64')}}
     throw Error('Unexpected fake RPC: '+method)
   }}
-  return {io,hub,calls,state,stored:()=>copy(value),routeDrift:()=>{routeDrift=true},aliasDrift:()=>{aliasDrift=true},loseStop:()=>{loseStop=true},drift:(id='core-peer')=>{state[id].drift=true},stale:()=>{stale=true}}
+  // Synthetic projection of the owner-local startup receipt. All actual
+  // generation/lock/CAS decisions are covered by test_reboot_startup.py.
+  function recoveredLocal(uncertain=false){
+    const id='core-local',o=state[id],d=value?.details[id];
+    if(!o.hold||!d||!value||value.owners.length!==1)throw Error('Fixture requires a local held scope');
+    const op=o.hold.operation,plan=o.plans[value.plans[id]];
+    o.last={operation:op,releasedAt:1796200000000,startupRecovered:true};
+    o.startupRecovery={operation:op,at:1796200000000,restoredLanes:lanes};
+    o.hold=null;o.epoch++;o.revision++;o.lanes=Object.fromEntries(lanes.map(l=>[l,1796200000000]));
+    if(uncertain&&plan){const t=plan.targets[0];t.state='unknown';t.dispatch='uncertain';o.claim={kind:'reboot-stop',phase:'uncertain',token:t.identity,startupInvalidated:op};}
+    if(plan){plan.drift=true;plan.reason='Preparation predates the verified new owner core. Target outcomes are not inferred.';d.reply=reply(id,o,plan);}
+    d.admission=admission(id,o);d.fresh=false;d.inventory=null;
+    if(value.plan)value.plan.invalidated=true;
+    value.confirmation=null;value.phase='released';value.startupRecovery=o.startupRecovery.at;revision++;
+  }
+  return {io,hub,calls,state,recoveredLocal,stored:()=>copy(value),routeDrift:()=>{routeDrift=true},aliasDrift:()=>{aliasDrift=true},loseStop:()=>{loseStop=true},drift:(id='core-peer')=>{state[id].drift=true},stale:()=>{stale=true}}
 }

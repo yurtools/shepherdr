@@ -168,3 +168,26 @@ test('actual native reboot dialog and millisecond transport contract', () => {
   if (result.exitCode !== 0) throw Error(new TextDecoder().decode(result.stdout)+new TextDecoder().decode(result.stderr))
   expect(result.exitCode).toBe(0)
 })
+
+test('reopened local startup receipt retires old preparation without replay and separates uncertain outcomes',async()=>{
+  for(const uncertain of [false,true]){
+    const {f,go,view}=await setup(STOP_NOW,local)
+    await go('hold');await go('freeze');const confirmation=stopConfirmation(view().state.plan)
+    await go('confirm',{confirmation})
+    const prior=view().revision
+    f.recoveredLocal(uncertain)
+    const count=f.calls.length
+    const opened:any=await rebootAction(f.hub,{op:'open'})
+    const screen=preparationScreen(opened,local) as unknown as RebootPresentation
+    expect(opened.revision).toBeGreaterThan(prior)
+    expect(opened.state.ready).toBe(false)
+    expect(screen.lines.join(' ')).toContain('Obsolete reboot hold cleared')
+    expect(screen.groups[0].status).toContain(uncertain?'outstanding claim needs inspection':'automatic lanes restored')
+    const actions=[...screen.actions,...screen.groups.flatMap(g=>[...g.actions,...g.targets.flatMap(t=>t.actions)])]
+    expect(actions.some(a=>['stop','confirm','rearm','release'].includes(a.request.op))).toBe(false)
+    expect(actions.some(a=>a.request.op==='discard')).toBe(!uncertain)
+    expect(actions.some(a=>a.request.op==='abandon')).toBe(uncertain)
+    await expect(rebootAction(f.hub,{op:'stop',revision:prior,owner:'core-local',target:'a'.repeat(64),confirmation} as any)).rejects.toThrow('changed')
+    expect(f.calls.length).toBe(count) // opening and stale UI do not invoke any owner
+  }
+})

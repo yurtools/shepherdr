@@ -28,12 +28,13 @@ unsupported layout, and unknown operation fail closed.
 
 | Operation | Additional fields | Meaning |
 | --- | --- | --- |
-| status | none | Independent preparation state; `epoch`, `revision`, hold, unresolved claim, recent receipts and automatic lanes awaiting decisions. |
+| status | none | Read-only preparation state; `epoch`, `revision`, hold, unresolved claim, recent receipts, automatic lanes awaiting decisions, and the latest startup-recovery receipt if any. |
+| startup | none | Owner-local startup reconciliation; only a verified older preparation is retired. No route, supplied clock, claimed generation, dispatch or input. |
 | hold | operation (unique ID), revision (from status) | Atomically fence new managed operations and disarm automatic lanes. Same still-active operation is idempotent. |
 | cancel | operation | Record cancellation; does not lift the start barrier. |
 | release | operation | Release that exact hold only after admitted operations settle. No dispatch, replay, resume or rearm. |
 | rearm | operation (last released ID), lane | Explicitly resume the selected automatic behavior, separately from release. |
-| resolve | token, revision, inspected: true | Explicit owner reconciliation while held, after inspecting the specific unresolved claim. Refused while its owner execution lock is held. Never proof of exit or permission to repeat an unknown dispatch. |
+| resolve | token, revision, inspected: true | Explicit owner reconciliation while held (or for an exact startup-invalidated claim), after inspecting the specific unresolved claim. Refused while its owner execution lock is held. Never proof of exit or permission to repeat an unknown dispatch. |
 
 `state` is `released`, `draining` (held, unresolved claim), or `held`
 (held, claim settled). `admissionDrained` concerns admission alone.
@@ -46,8 +47,8 @@ The journal and two locks live at the owner's **state** root in
 `core/paths.js`). This is a new state kind with no legacy predecessor.
 It stays at that root even before/after migration, so a migration cannot move
 an active lock. An atomic replace, file fsync and directory fsync persist
-each transition; there is no lease, time-based clearing, implicit release,
-or change to resource limits, queue limits, automation enabled/paused
+each transition; there is no lease or age-based clearing. The verified new-core startup
+transition below is the only automatic release/rearm; there is no change to resource limits, queue limits, automation enabled/paused
 settings, approvals or account settings. Scratch tests isolate their stores.
 A real owner cannot bypass the journal by changing its task-store selection.
 
@@ -137,9 +138,9 @@ Remote recovery uses the accepted exact owner/session contract plus
 admission before shell input. None of these changes enable the separate
 remote Feature feature gate.
 
-## Pending decisions after release
+## Pending decisions after release in the same core
 
-Release permits deliberate manual managed starts, but automatic lanes stay
+Deliberate release permits deliberate manual managed starts, but automatic lanes stay
 disarmed. Existing queue/schedule entries, worktrees, saved sessions,
 progress, user holds, and old first-message/Advice records are not consumed
 by release. Ordinary automatic maintenance (merge/tidy/retry) is also
@@ -165,11 +166,94 @@ suspended while held.
   event baseline. The person's settings and actual permission decisions stay
   independent.
 
-A release is not an approval to merge, clean up, start over or stop a
+Neither deliberate release nor startup reconciliation is an approval to merge, clean up, start over or stop a
 conversation. The stage-3 journal retains intentional stop/unknown target observations
 and deliberate same-session resume claims, without enabling automatic replay.
 The exact atomic core capability remains unavailable. Readiness UI must
 present pending and unknown outcomes explicitly.
+
+## Startup after a verified new owner core
+
+Starting/reloading the window or web page is **not** a reboot signal. On
+owner-local startup the service, native controller read, and the first
+automatic admission (including the standalone scheduler on a linked owner)
+share the same journal transition. A late startup can retry a read after
+unavailability/contention; there is at most one durable recovery per
+preparation operation. A linked controller does not invoke startup on a
+peer, discover new routes or infer the peer's clock. Each owner evaluates
+its own existing default core.
+
+The installed core 0.1.23 generation-1 `server.status` exposes `core.id`,
+`version`, `pid` and `uptime_ms`, **not** a start epoch or a process
+generation UUID. On Linux the helper negotiates the documented read API on
+the already running default local socket, checks the persisted owner ID,
+matches the socket peer UID/PID to the status PID and uses kernel boot ID
+plus process start ticks as the generation. It cross-checks uptime in
+milliseconds against kernel start ticks, `/proc/stat` boot time and
+`CLOCK_BOOTTIME` using paired wall/boot samples; a conservative earliest
+start bound includes clock/rounding uncertainty. An unresolved identity,
+schema, process, clock disagreement, future/malformed timestamp, or a
+non-Linux/missing kernel fact leaves the gates unchanged. The helper never
+starts a core to check it.
+
+New holds retain their verified generation and boot-time anchor (or an
+explicit unknown stamp); release retains the original hold time and
+generation. All preparation times are Unix **milliseconds**, and must be
+strictly earlier than the conservative verified core-start bound. Same
+generation stamps, including old frozen plan stamps, refuse even with a
+misleading older wall timestamp. Legacy journals with no generation stamp
+use their owner-bound persisted hold timestamp, or an older frozen plan
+as a bound if the hold was already released, else the release timestamp as
+the only bound. If a legacy hold was released after startup without a
+retained original time/old plan, the helper cannot prove it stale: use
+deliberate rearm. Historical clock shifts not recorded by legacy journals
+cannot be retroactively measured; detectable skew, inconsistent generation
+or timestamps near the bound are refused. New stamps also reject observed
+same-boot clock-anchor changes.
+
+The owner reads the journal revision and checks core facts outside
+both locks. A still-live stamped preparation generation is a refusal
+shortcut, not clearance. It then takes the existing nonblocking execution
+lock (never breaks a live lock), CAS-checks and persists the local
+transition under the short journal lock.
+An older hold (including cancelled) is retired; only disarmed lanes are
+rearmed, with a fresh cutoff at reconciliation and a new admission epoch
+when a barrier actually changes. Already explicitly armed lanes retain
+their cutoff. Old pending inputs/compound launches are not replayed. Prior
+plans are invalidated, not erased. A recovery receipt records the old
+hold/release, operation, verified owner generation/start bound, changed
+lanes and any outstanding claim phase. Internal admission journal schema
+3 is written on recovery (external protocol remains 1); an older owner
+helper must refuse rather than ignore the new receipt/fences. Ordinary
+configuration and task records are independent.
+
+An unresolved old claim still blocks admission independently of the hold:
+its token, original phase, receipts and exact target remain, and late
+generic dispatch/finish using it is refused. For stop/resume claims the
+display becomes unknown, not verified; their original phase/dispatch
+evidence is retained. Inspect the exact claim using the owner workflow;
+the ordinary restrictions for unknown direct delivery and distinct
+stop/resume reconciliation still apply. Current-generation claims or
+a live execution lock leave preparation unchanged. No restart proves a
+particular call succeeded or failed.
+
+### Durable barrier and fence inventory
+
+| State, authoritative owner | Creation / normal clear | Consumers | Verified new-core startup |
+| --- | --- | --- | --- |
+| Admission `hold`, operation, timestamp, cancelled (owner journal) | Hold increments epoch; cancel keeps hold; exact drained release ends it | All managed start/mutation paths, readiness, role/Feature launch | Retire only proven older hold; retain receipt and reject operation-ID reuse |
+| Admission `last`, epoch, lanes (owner journal) | Release retains disarms; rearm sets a timestamp per lane | Linked epoch, native role claims, delayed/compound intents | Retire disarms with fresh cutoff/epoch; keep explicit rearm cutoffs and old-intent refusal |
+| `scheduler` (owner journal); task queue/schedule and automation `_rebootRearm`/missed records (task store) | Hold disarms, rearm sets baseline; queue/limits independent | `task-tick`, `scheduler-pass`, scheduled/queued start, automation, cleanup/merge/tidy, memory guard | Normal eligible queue resumes; old timed/event automation occurrences baseline as missed, not replayed |
+| `native` (owner journal); `workspace.role.starts`, `coordinator.pending/opening/slots`, Feature creation/launch receipts (controller/catalog) | Hold disarms, rearm grants new intents; pending/uncertain owner/slot/launch identities settle separately | Native restored/new Assistant/Feature roles; linked and web launches | Lane restored; old epochs, offline unknown and exact pending claims still need explicit reconciliation; no new linked discovery or Feature gate change |
+| `first-send` (owner journal); `workspace.role.first` (native/web shared record) | Delayed first-send keeps born/epoch; receipt clears exact record | `flushFirst`, web idle timer, `first-effect` | Lane restored; old text and unknown delivery retained/fenced, never replayed |
+| `advice` (owner journal); deferred ticket, queued job `admissionEpoch` (Advice store) | Hold defers request; rearm allows new attempt; stale queued job retired on deliberate retry | Advice request, pass, independent worker launch | New requests admitted normally; old queued attempts not launched, no permission decision |
+| `recovery` (owner journal); saved `admissionObserved`, provider retry/backup, lost shell and record stamps (terminal/task store) | Hold disarms, rearm cutoff permits new recoverable observation; exact session gates independent | `revive_pass`, provider retry/nudge/takeover, role restart/lost-session | Lane restored; old lost shells/cuts remain deliberate recovery; keep account/session/worker identity |
+| `news` (owner journal); per-scope `_rebootRearm`, outbox, dispatching/unknown delivery receipts (news store) | Hold defers; rearm establishes fresh event baseline | Task/home/PR/main news and held news delivery | Future news resumes; old undelivered/uncertain records kept or missed, not replayed |
+| `autopilot` (owner journal); `rebootRearm`, pending/inflight and events (Autopilot store) | Hold disarms; rearm resets occurrence baseline; per-space on/off independent | Scheduler autopilot pass, explicit run-now | Future wakes under normal settings; old pending marked missed, inflight evidence retained |
+| Admission claim, recent settlements, execution/journal/task-handoff locks (owner journal/OS) | Claim before mutation, receipt/settlement or exact inspection; OS releases lock on process exit | All managed effects and manual scheduler fairness | No locks cleared; keep unresolved exact claim, mark old dispatch invalidated and report separately; no claim replay/expiry |
+| Frozen `rebootPlan(s)`, confirm, targets, dispatch/stopped/checkpoint/resume receipts and exact prepared/pinned gates (owner journal) | Freeze under hold; deliberate stop/inspection/saved-session successor; user acceptance independent | Stop/resume, `prepared_terminal/worker/role`, `pinned_task`, archive/tidy/merge/backup | Invalidate obsolete plan for new stop/readiness; keep all history, exact session and worker pins, uncertainty and receipts |
+| Controller `controller.json` revision, scope, phase, confirmation/pending, native/browser recorded badge (controlling computer) | CAS before action; explicit cancel/release/discard | Native and web Spaces controls | Project only local owner's durable receipt; invalidate old CAS/confirmation, retire local preparation phase and badge, keep prior pending evidence; mixed/remote scope remains for explicit observation |
+| User settings, machine hold, queue/resource limits, task states, approval/account and remote Feature enablement (their existing stores) | Person's setting or ordinary task lifecycle | All existing guards | Unchanged; startup is not authorization to accept, merge, start arbitrary saved sessions or bypass limits |
 
 ## Compatibility and evidence boundary
 
@@ -183,7 +267,7 @@ client cannot be made safe retroactively. The later UI must refuse to assert
 machine readiness unless every managed start path is compatible. No core
 exact-instance CAS or cross-machine atomic stop is claimed.
 
-Guarded tests use scratch journals/real scratch Git lists, fake core
+Guarded tests (including `test_reboot_startup.py`) use scratch journals/real scratch Git lists, fake core
 receipts and competing processes, including abrupt helper exit. They do not
 stop or reboot a real agent, change live settings, answer a permission,
 contact a live remote owner or prove core atomic process control.

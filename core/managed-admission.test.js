@@ -58,3 +58,23 @@ test('a first-send intent from the pre-preparation epoch cannot be replayed on r
  await expect(withOwnerAdmission(f.io,{...spec,kind:'role-first',lane:'first-send',epoch:0},()=>{throw new Error('must not send');})).rejects.toThrow('predates preparation');
  expect(f.calls.map(r=>r.op)).toEqual(['status']);expect(f.claims).toBe(0);
 });
+
+test('local startup reconciles before a role admission, not before a linked call or old first-send',async()=>{
+ const f={calls:[],epoch:1,hold:{operation:'old'},pending:['scheduler','native','first-send'],verified:true};
+ const io={hc:async()=>{throw Error('no discovery');},invoke:async(argv,on)=>{
+   expect(on).toBeNull();
+   const r=JSON.parse(argv.at(-1));f.calls.push(r.op);
+   if(r.op==='startup'&&f.verified){f.epoch++;f.hold=null;f.pending=[];}
+   if(r.op==='claim')expect(r.epoch).toBe(f.epoch);
+   return {code:0,stdout:JSON.stringify({version:1,owner:'local',epoch:f.epoch,hold:f.hold,automaticPending:f.pending,token:'claim'})};
+ }};
+ const epoch=await withOwnerAdmission(io,{kind:'role-start',lane:'native'},p=>p.epoch);
+ expect(epoch).toBe(2);
+ expect(f.calls).toEqual(['status','startup','claim','finish']);
+ f.hold={operation:'another-old'};f.pending=['first-send'];f.calls=[];
+ await expect(withOwnerAdmission(io,{kind:'role-first',lane:'first-send',epoch:2},()=>{throw Error('do not send');})).rejects.toThrow('predates preparation');
+ expect(f.calls).toEqual(['status','startup']);
+ f.hold={operation:'same-core'};f.pending=['native'];f.verified=false;f.calls=[];
+ await expect(withOwnerAdmission(io,{kind:'role-start',lane:'native'},()=>{throw Error('do not start');})).rejects.toThrow('preparing');
+ expect(f.calls).toEqual(['status','startup']);
+});

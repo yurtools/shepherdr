@@ -50,9 +50,9 @@ be replaced by a new ID under the same hold after a known refused dispatch or
 resolved drift. Old plans remain inspectable, not executable. The owner's
 journal and the same short journal/execution locks persist the claims and
 receipts using atomic replace and fsync. The internal journal changes to schema
-2 on the first freeze so a stage-2-only helper refuses it instead of exposing
+2 on the first freeze (or schema 3 if startup recovery receipts exist) so a stage-2-only helper refuses it instead of exposing
 private resume evidence or replaying stopped work; the public protocol stays 1.
-No lease or timeout clears a claim.
+No lease, timeout or core restart clears a claim.
 
 | `op` | Additional fields | Meaning |
 | --- | --- | --- |
@@ -62,15 +62,19 @@ No lease or timeout clears a claim.
 | `confirm` | `confirmation` | Confirm red's complete frozen scope and identity set, not count alone. No dispatch. |
 | `stop` | `target`, same `confirmation` | One confirmed target only; no bulk RPC, replay or successor selection. |
 | `reconcile` | — | Fresh owner inventory and exact retained finished/process evidence; update outcomes, no actions. |
-| `abandon` | `target`, `inspected: true` | After cancel and observation of an unresolved stop, explicitly settle its admission claim as inspected **unknown**, not stopped. Never retry it. |
+| `abandon` | `target`, `inspected: true` | After cancel (or verified startup retirement of that exact old hold) and observation of an unresolved stop, explicitly settle its admission claim as inspected **unknown**, not stopped. Never retry it. |
 | `resume` | `target` | After releasing this hold, deliberately launch the saved exact session/account in a new managed terminal; no fresh handoff or first message. Requires verified stopped evidence. |
 | `resume-reconcile` | `target` | Observe the one recorded resume intent and, if exact, publish its durable role/session successor. Never launch it again. |
 | `resume-abandon` | `target`, `inspected: true` | Explicitly settle an inspected unresolved resume as unknown, not verified; never replay it. |
 
 Cancel/release/rearm remain stage-2 owner admission operations. Cancel stops
 future claims, not an already admitted call; release cannot cross an unsettled
-claim. Release preserves automatic lanes' disarmed state and does not dispatch
-anything. Generic admission finish/resolve cannot clear a stop/resume claim.
+claim. Deliberate release in the same core preserves automatic lanes' disarmed
+state and does not dispatch anything. On verified newer owner-core startup,
+[admission recovery](reboot-admission.md#startup-after-a-verified-new-owner-core)
+retires an obsolete hold and disarms and invalidates its plan for stop, while
+retaining target/confirmation/dispatch/resume evidence and exact successor
+gates. Startup is not a stop or resume receipt. Generic admission finish/resolve cannot clear a stop/resume claim.
 An inspected unknown result is retained and cannot be submitted again just by
 changing the plan ID. Operation IDs with persisted plans cannot be reused.
 
@@ -185,7 +189,7 @@ launch provider and this does not enumerate detached providers. Old terminal
 records and unresolved resume attempts are protected from automatic recovery
 and generic fresh-session fallback even after rearm, including task Start,
 Tell/Fix fallback, provider retry/backup and ordinary managed role launch.
-After scheduler rearm, affected tasks remain pinned against automatic
+After deliberate or verified startup scheduler rearm, affected tasks remain pinned against automatic
 completion, merge, worktree tidy and archive until an exact successor is
 verified or a subsequent explicit acceptance/completion is recorded. This
 does not revoke an already authorized external merge.

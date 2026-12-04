@@ -76,15 +76,32 @@ After release, **Resume saved session** is a deliberate per-target attempt for
 a verified stopped instance, not a fresh conversation. **Rearm** each selected
 automatic lane separately. The existing owner helper verifies the precise
 session/account, role and task/worktree conditions; it can refuse a resume.
-Finishing the controller's preparation does not delete owner history, rearm
-lanes, or replay anything.
+Finishing the controller's preparation in the same core does not delete
+owner history, rearm lanes, or replay anything.
+
+After a **verified new owner core starts**, the owner-local startup check
+retires a strictly older reboot-only hold and restores its still-disarmed
+automatic lanes. It also invalidates obsolete stop preparation and updates
+the local controller on reopen (the recorded badge refreshes if startup
+settles late). Same-core window/service restarts, unverified start times,
+and current/newer holds remain held/disarmed as before. A controller on a
+different computer never clears an owner's gates: each linked owner must
+verify its own new core. Cached remote rows require explicit refresh. The
+new core is not proof of any agent exit, saved-session successor or
+completed input. An unresolved claim remains visible and blocks starts
+until inspected through the exact owner workflow; a lost stop/resume is
+still unknown. No old first message, stop or arbitrary session is replayed.
+See the [startup contract](reboot-admission.md#startup-after-a-verified-new-owner-core)
+for timestamp, platform and legacy evidence limits.
 
 The native and serving web controller on the same computer share a local CAS
 record beside the owner admission journal. It persists the frozen scope,
 plan IDs, invalidation and in-flight mark before owner actions. Reopening
 the dialog on that controller shows the recorded scope, not a new selection;
 a stale dialog cannot authorize a new action. A lost controller receipt is
-inspect/cancel only, never replayed. Other computers have their own controller
+inspect/cancel only, never replayed. Startup retirement preserves its
+unknown outcome and invalidates the old revision; mixed-owner scope is not
+silently discarded or released. Other computers have their own controller
 record; if serving moves, return to the original controller to manage its
 frozen scope. A different existing hold is shown with its exact operation; deliberate
 owner-only cancel and release are available when the owner permits them, but

@@ -1,3 +1,4 @@
+import { soleGeometry } from "../fixtures/native-switch-geometry";
 import {beforeEach,expect,mock,test} from 'bun:test';
 import {fakeHerdr} from '../../service/fake-herdr';
 import {fakeGpuiKit,fakeGpuiBase,built,byId} from '../../service/fake-gpui';
@@ -58,7 +59,7 @@ test('ordinary manual names, terminal addresses and automatic program naming kee
 test('Chat/Terminal swaps retain feature slot and props so a recreated chat remains resumable',async()=>{
  state.set('coordinator.slots',{[`feature-${rec.id}`]:{...rec,feature:rec.id,tab:'tab',pane:'chat'}});
  const original=structuredClone(ts[0]);state.set('pending-approval',{terminal:original.address,id:'still-open'});
- const v:any=Object.create(Pane.prototype);S.watchNativeSwitches(cx,(e:any)=>{throw e;},{tabOrder:async()=>ps.filter(p=>p.tab==="tab").map(p=>p.pane),workspaceCall:async(cmd:string,p:any)=>{if(cmd==='feature-update')catalog={...catalog,...p};return catalog;}});v.toTerminal('chat',cx);tick();await Promise.all(work);
+ const v:any=Object.create(Pane.prototype);S.watchNativeSwitches(cx,(e:any)=>{throw e;},{tabGeometry:async()=>soleGeometry(ps.filter(p=>p.tab==="tab").map(p=>p.pane)),workspaceCall:async(cmd:string,p:any)=>{if(cmd==='feature-update')catalog={...catalog,...p};return catalog;}});v.toTerminal('chat',cx);tick();await Promise.all(work);
  expect(state.get('coordinator.slots')[`feature-${rec.id}`]).toMatchObject({pane:'replacement-terminal',tab:'tab',feature:rec.id});
  viewProps={pane:'replacement-terminal'};expect(text(v.render(cx))).toContain(rec.name);expect(drawTabs()).toContain(rec.name);
  v.toChat(ps[0],cx);tick();await Promise.all(work);

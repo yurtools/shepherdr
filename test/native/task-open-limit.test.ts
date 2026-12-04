@@ -18,7 +18,7 @@ mock.module("gpui-base", () => fakeGpuiBase());
 mock.module("herdr", () => fakeHerdr({
   home: () => root ?? "/fixture", appHome: () => "/fixture", theme: () => theme, settings: () => ({}),
   layout: () => tree, spaces: () => [space], terminals: () => terminal ? [terminal] : [], agents: () => [], panes: () => [], machines: () => list?.machine ? [{name:list.machine, layout:"ready"}] : [],
-  shared: (k: string) => state?.get(k), setShared: (k: string,v: any) => state?.set(k,v),
+  shared: (k: string) => structuredClone(state?.get(k)), setShared: (k: string,v: any) => state?.set(k,structuredClone(v)),
   hc: async (args: string[]) => {
     if (args.join(" ") === "server status --json") return ok({core:{id:coreId}});
     if (args.join(" ") === "machine ls --json") return ok({machines:[{name:"peer",id:linkId,session:"fixture",state:"connected"}]});

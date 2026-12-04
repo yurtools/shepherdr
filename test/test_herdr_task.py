@@ -2806,7 +2806,18 @@ class ReviewAsAHelperAgent(unittest.TestCase):
         self.assertIn(templates.WORKER_MD_BEFORE_SUBAGENTS, templates.OLD_WORKERS)
         self.assertIn(templates.WORKER_MD_BEFORE_COMMAND, templates.OLD_WORKERS)
         with open(os.path.join(ROOT, "templates", "reviewer.md")) as f:
-            self.assertIn(templates.REVIEWER_MD.strip(), f.read())
+            reviewer = f.read()
+        body = templates.FRONT.sub("", reviewer, count=1).strip()
+        self.assertEqual(templates.REVIEWER_MD.strip(), body)
+        for words in (templates.REVIEWER_MD, body):
+            for required in ("Read only: never edit files, commit or push",
+                             "actual diff against the assignment and completion criteria",
+                             "consolidated findings as your last message for the existing collector",
+                             "Do not create extra review rounds or replacement Reviewers",
+                             "Review directly when delegation is unavailable",
+                             "blocker (wrong, breaks something, or unsafe)",
+                             "Not run in my sandbox:"):
+                self.assertIn(required, words)
 
     def test_an_unedited_old_reviewer_gets_todays(self):
         sys.path.insert(0, BIN)
@@ -2820,6 +2831,22 @@ class ReviewAsAHelperAgent(unittest.TestCase):
             with open(os.path.join(d, "reviewer.md"), "w") as f:
                 f.write(templates.TEMPLATE_HEADS["reviewer"] + "My own words.")
             self.assertEqual(templates.instructions("reviewer"), "My own words.")
+
+    def test_reviewer_fallback_and_previous_default_keep_custom_words(self):
+        from unittest import mock
+        from herdr_task import templates
+        d = tempfile.mkdtemp()
+        path = os.path.join(d, "reviewer.md")
+        with mock.patch.object(templates, "TEMPLATES", d), \
+             mock.patch.object(templates, "OLD_INSTRUCTIONS", tempfile.mkdtemp()):
+            self.assertEqual(templates.instructions("reviewer"), templates.REVIEWER_MD.strip())
+            with open(path, "w") as f:
+                f.write(templates.TEMPLATE_HEADS["reviewer"] + templates.REVIEWER_MD_BEFORE_VISIBLE_WORKFLOW)
+            self.assertEqual(templates.instructions("reviewer"), templates.REVIEWER_MD.strip())
+            custom = templates.REVIEWER_MD_BEFORE_VISIBLE_WORKFLOW.strip() + "\nMy own instruction."
+            with open(path, "w") as f:
+                f.write(templates.TEMPLATE_HEADS["reviewer"] + custom)
+            self.assertEqual(templates.instructions("reviewer"), custom)
 
     def test_the_reviewer_says_which_checks_its_sandbox_cant_run(self):
         """#840: herdr-app check hangs and doctor can't reach the service in Codex's read-only sandbox."""

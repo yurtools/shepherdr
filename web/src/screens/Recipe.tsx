@@ -7,6 +7,7 @@ import { useEffect, useRef, useState, type ReactNode, type RefObject } from 'rea
 import { ArrowUpRightIcon } from '@heroicons/react/16/solid'
 import { Markdown } from '@plugins/chat/markdown.tsx'
 import { Primary } from '../ui.tsx'
+import { copyText } from '../copy.ts'
 import * as R from '@core/recipe.js'
 import { Pdf } from '../Pdf'
 
@@ -19,6 +20,42 @@ export const UNREADABLE = "This artifact's recipe can't be read."
 const { chartShapes, choiceReply, formReply, isLink } = R as any
 const PALETTE = ['var(--accent)', 'var(--focus)', 'var(--ready)', 'var(--work)', 'var(--merged)', 'var(--need)']
 const TONE: Record<string, string> = { info: 'bg-well shadow-soft', good: 'bg-ready/10', warn: 'bg-work/12', bad: 'bg-need/10' }
+
+/** The block and its markup identity do not change when the presentation page does. */
+function Table({ b }: { b: Block }) {
+  const [position, setPosition] = useState({ rows: b.rows, page: 0 })
+  const [copiedRows, setCopiedRows] = useState<unknown>(null)
+  const page = R.rowPage(b.rows, position.rows === b.rows ? position.page : 0)
+  const { start, end, total, pages } = page
+  const table = (
+    <table className="w-full border-collapse">
+      <thead><tr>{b.columns.map((c: any, i: number) => <th key={i} className={clsx('border-b border-line px-3 py-2 text-left font-medium text-fg2', (c.align ?? '') === 'right' && 'text-right')}>{c.label ?? c}</th>)}</tr></thead>
+      <tbody>{page.rows.map((r: unknown[], i: number) => <tr key={start + i} className="border-b border-line last:border-0">{r.map((c, j) => <td key={j} className={clsx('px-3 py-2 align-top', b.columns[j]?.align === 'right' && 'text-right tabular-nums')}>{String(c ?? '')}</td>)}</tr>)}</tbody>
+    </table>
+  )
+  if (pages === 1) return <div className="overflow-x-auto rounded-box shadow-box">{table}</div>
+  const btn = (label: string, name: string, to: number) => (
+    <button type="button" aria-label={`${name} table page`} disabled={to === page.page}
+      className="press-dim h-8 min-w-8 shrink-0 rounded-box text-base enabled:hover:bg-hover disabled:text-fg3 disabled:cursor-default phone:h-10 phone:min-w-10"
+      onClick={() => setPosition({ rows: b.rows, page: to })}>{label}</button>
+  )
+  return (
+    <div className="overflow-hidden rounded-box shadow-box">
+      <div className="flex flex-wrap items-center gap-1 border-b border-line px-2 py-1">
+        <nav aria-label="Table pages" className="flex min-w-[240px] flex-1 items-center gap-1">
+          {btn('«', 'First', 0)}{btn('‹', 'Previous', Math.max(0, page.page - 1))}
+          <div role="status" className="min-w-0 flex-1 text-center text-xs text-fg2 tabular-nums">Rows {start + 1}–{end} of {total}</div>
+          {btn('›', 'Next', Math.min(pages - 1, page.page + 1))}{btn('»', 'Last', pages - 1)}
+        </nav>
+        <button type="button" className="press-dim h-8 shrink-0 rounded-box px-2 text-xs text-fg2 hover:bg-hover phone:h-10"
+          onClick={(e) => { void copyText(R.tableText(b), e.currentTarget).then(ok => setCopiedRows(ok ? b.rows : null)) }}>
+          {copiedRows === b.rows ? 'Copied all rows' : 'Copy all rows'}
+        </button>
+      </div>
+      <div className="overflow-x-auto">{table}</div>
+    </div>
+  )
+}
 
 function Chart({ b }: { b: Block }) {
   const s = chartShapes(b)
@@ -206,14 +243,7 @@ export function Recipe({ recipe, asset, reply }: Props) {
       case 'heading': { const H = (`h${Math.min(3, Math.max(1, b.level ?? 2)) + 1}`) as 'h2'; return <H className={clsx('font-semibold text-balance', (b.level ?? 2) <= 1 ? 'text-xl' : 'text-base')}>{b.text}</H> }
       case 'text': return <Markdown text={b.md} />
       case 'list': { const L = b.ordered ? 'ol' : 'ul'; return <L className={clsx('flex flex-col gap-1 pl-5', b.ordered ? 'list-decimal' : 'list-disc')}>{b.items.map((x: string, i: number) => <li key={i}><Markdown text={x} /></li>)}</L> }
-      case 'table': return (
-        <div className="overflow-x-auto rounded-box shadow-box">
-          <table className="w-full border-collapse">
-            <thead><tr>{b.columns.map((c: any, i: number) => <th key={i} className={clsx('border-b border-line px-3 py-2 text-left font-medium text-fg2', (c.align ?? '') === 'right' && 'text-right')}>{c.label ?? c}</th>)}</tr></thead>
-            <tbody>{b.rows.map((r: unknown[], i: number) => <tr key={i} className="border-b border-line last:border-0">{r.map((c, j) => <td key={j} className={clsx('px-3 py-2 align-top', b.columns[j]?.align === 'right' && 'text-right tabular-nums')}>{String(c ?? '')}</td>)}</tr>)}</tbody>
-          </table>
-        </div>
-      )
+      case 'table': return <Table b={b} />
       case 'chart': return <Chart b={b} />
       case 'stats': return <dl className="grid grid-cols-2 gap-3 @lg:grid-cols-4">{b.items.map((x: any, i: number) => <div key={i} className="rounded-box bg-well p-3 shadow-soft"><dt className="text-fg2">{x.label}</dt><dd className="text-xl font-semibold tabular-nums">{String(x.value)}</dd>{x.note ? <dd className="text-fg3">{x.note}</dd> : null}</div>)}</dl>
       case 'image': return <figure className="flex flex-col gap-1.5"><Pic src={asset(b.src)} alt={b.caption ?? ''} w={b.w} h={b.h} />{b.caption ? <figcaption className="text-fg2">{b.caption}</figcaption> : null}</figure>

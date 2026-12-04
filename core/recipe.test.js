@@ -1,8 +1,36 @@
 // SHEP-79: a button may carry a plain https link (href), alone or with a reply; buttons sit side by side
 import { expect, test } from "bun:test";
-import { problems, blockName, preview, mediaKind, mdParts } from "./recipe.js";
+import { problems, blockName, preview, mediaKind, mdParts, rowPage, ROWS_PER_PAGE, tableText } from "./recipe.js";
 
 const one = (b) => problems({ recipe: 1, blocks: [b] });
+
+test("row pages reach every unmodified row in order and clamp at the ends", () => {
+  for (const count of [0, 20, 40, 41, 100, 250, 1000]) {
+    const rows = Array.from({ length: count }, (_, r) => [r, null, false, "", `row ${r}`]);
+    const first = rowPage(rows, -1), last = rowPage(rows, 1000);
+    expect(first.page).toBe(0);
+    expect(last.end).toBe(count);
+    expect(last.page).toBe(first.pages - 1);
+    const all = [];
+    for (let i = 0; i < first.pages; i++) {
+      const page = rowPage(rows, i);
+      expect(page.rows.length).toBeLessThanOrEqual(ROWS_PER_PAGE);
+      expect(page.start).toBe(all.length);
+      all.push(...page.rows);
+    }
+    expect(all).toEqual(rows);
+    expect(all.every((r, i) => r === rows[i])).toBe(true);
+  }
+});
+
+test("copy all table data includes every page, header and exact escaped cell", () => {
+  const rows = Array.from({ length: 100 }, (_, i) => [i, `row ${i}`]);
+  rows.push([null, 'a\tb\nc"d'], [false, ""]);
+  const b = { columns: ["Number", { label: "Value", align: "right" }], rows };
+  const text = tableText(b);
+  expect(text).toBe(["Number\tValue", ...Array.from({ length: 100 }, (_, i) => `${i}\trow ${i}`), '\t"a\tb\nc""d"', "false\t"].join("\n"));
+  expect(b.rows).toBe(rows);
+});
 
 test("a button needs a label and a reply, an https link or both", () => {
   expect(one({ type: "button", label: "Ship", reply: "ship" })).toEqual([]);

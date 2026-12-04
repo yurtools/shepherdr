@@ -320,6 +320,61 @@ test.skipIf(baseline)("artifact manual burst, malformed/partial/nonzero/empty, f
   v.close(); expect(v.lane.disposed).toBe(true); safe();
 });
 
+test("large artifact index pages preserve exact rows, last-good state, filter and open authority", async () => {
+  const inventory = Array.from({ length: 107 }, (_, i) => ({ ...artifact(i + 1, 2), task: `FIX-${i + 1}` }));
+  arts.set("", inventory);
+  const v = listPanel(); await drain();
+  const original = v.items, focus = v.listFocus, input = v.query, scrolls: number[] = [];
+  v.listScroll = { scroll_to_item: (i: number) => scrolls.push(i), release() {} };
+  const ids = () => built.flatMap(e => e.calls.filter(([n, a]: any) => n === "id" && /^art-fixture-/.test(a[0])).map(([, a]: any) => a[0]));
+  const want = (start: number, end: number) => inventory.slice(start, end).map(a => `art-${a.id}`);
+  draw(v); expect(ids()).toEqual(want(0, 40));
+  expect(handler(byId("art-page-prev"), "on_click")).toBeUndefined();
+  const staleNext = retained("art-page-next");
+  click("art-page-next"); draw(v); expect(ids()).toEqual(want(40, 80));
+  staleNext({}, c.cx); draw(v); expect(ids()).toEqual(want(40, 80));
+  // Keyboard as well as pointer navigation, then an exact last-page open.
+  handler(byId("art-page-last"), "on_key_down")!({ keystroke: "enter" }, c.cx); draw(v);
+  expect(ids()).toEqual(want(80, 107)); expect(words(draw(v))).toContain("Items 81–107 of 107");
+  const retainedOpen = retained(want(106, 107)[0]);
+  const scrollCount = scrolls.length;
+  await drain(); reset(); v.load(c.cx); await drain();
+  expect(v.items).toBe(original); expect(c.notifications).toBe(0); expect(scrolls.length).toBe(scrollCount);
+  draw(v); expect(ids()).toEqual(want(80, 107));
+  failure.set(":artifacts", "partial"); v.load(c.cx); await drain(); draw(v);
+  expect(ids()).toEqual(want(80, 107)); expect(words(draw(v))).toContain("Last verified data");
+  expect(handler(byId(want(106, 107)[0]), "on_click")).toBeUndefined();
+  retainedOpen({}, c.cx); await drain(); expect(pulls).toBe(0);
+  click("art-page-prev"); draw(v); expect(ids()).toEqual(want(40, 80));
+  failure.clear(); v.load(c.cx); await drain(); draw(v);
+  expect(v.items).toBe(original); expect(ids()).toEqual(want(40, 80));
+  click("art-page-last"); draw(v); click(want(106, 107)[0]); await drain(6 * lag + 100);
+  const opened = actions.find(a => a[0] === "overlay")[1].layout.children[0].content.props.artifact;
+  expect(opened.id).toBe(inventory[106].id); expect(opened.version).toBe(2);
+  const stalePager = retained("art-page-prev");
+  input.set_value("FIX-107"); draw(v); expect(ids()).toEqual(want(106, 107));
+  expect(byId("art-pager")).toBeUndefined(); stalePager({}, c.cx);
+  input.set_value(""); draw(v); expect(ids()).toEqual(want(0, 40));
+  expect(v.query).toBe(input); expect(v.listFocus).toBe(focus);
+  click("art-page-last"); draw(v);
+  arts.set("", inventory.slice(0, 45)); v.load(c.cx); await drain(); draw(v);
+  expect(ids()).toEqual(want(40, 45)); expect(words(draw(v))).toContain("Items 41–45 of 45");
+  click("art-all"); await drain(); draw(v); expect(ids()).toEqual(want(0, 40));
+  expect(scrolls.every(i => i === 0)).toBe(true);
+  v.close(); expect(v.lane.disposed).toBe(true); safe();
+});
+
+test("artifact word filtering still covers publisher, title, task, home alias and full folder path", () => {
+  const v: any = Object.create(Artifacts.prototype), people = new Map([["worker", "Fixture Agent"], ["vm/worker", "Other Agent"]]);
+  const a = { ...artifact(), publisher: "worker", task: "FIX-88", folder: "/fixture" };
+  const found = (text: string, machine: string | null = null) => v.found(a, text.toLowerCase().split(/\s+/), { people, machine, homePath: "/fixture" });
+  v.all = true;
+  expect(found("FIX-88 agent ~")).toBe(true); expect(found("/fixture Fixture")).toBe(true);
+  expect(found("Other fix-88", "vm")).toBe(true); expect(found("Other fix-88")).toBe(false);
+  v.all = false;
+  expect(found("FIX-88 agent")).toBe(true); expect(found("~")).toBe(false); expect(found("/fixture")).toBe(false);
+});
+
 test.skipIf(baseline)("one task-artifact owner, equal/error recovery, manual refresh and stale Review and artifact callbacks", async () => {
   const { h, child } = detailPanel(); await drain(3 * lag + 100);
   const original = taskArts(), record = h.rec;

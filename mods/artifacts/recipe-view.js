@@ -10,7 +10,7 @@ import { appHome, theme } from "herdr";
 import { PdfPreview, pdfView } from './pdf-view.js';
 import { asset, reply } from "./artifact.js";
 import data from "./recipe-data.js";
-import { chartShapes, choiceReply, formReply, isLink, mdParts, mediaKind, withIds } from "./recipe.js";
+import { chartShapes, choiceReply, formReply, isLink, mdParts, mediaKind, rowPage, withIds } from "./recipe.js";
 
 const TONE = { info: "surface", good: "done", warn: "working", bad: "blocked" };
 
@@ -20,6 +20,7 @@ export default class RecipeView extends View {
     this.recipe = null;
     this.error = null;
     this.tab = new Map();      // a tabs block's picked tab
+    this.tablePages = new Map(); // independent page of each immutable table block
     this.open = new Set();     // details blocks unfolded
     this.sent = new Map();     // a choice's or form's words, once sent
     this.inputs = new Map();   // a form field's InputState
@@ -91,6 +92,35 @@ export default class RecipeView extends View {
     return this.inputs.get(k);
   }
 
+  // Keep the original table block (including its Mark up target), header and
+  // cells. Only the rows in the selected page are constructed during render.
+  table(b, t) {
+    const page = rowPage(b.rows, this.tablePages.get(b.id));
+    const { start, end, total, pages } = page;
+    const control = (key, label, name, to) => {
+      const enabled = page.page !== to;
+      const go = (_e, cx) => {
+        if ((this.tablePages.get(b.id) ?? 0) !== page.page) return;
+        cx.stop_propagation(); this.tablePages.set(b.id, to); cx.notify();
+      };
+      return div().id(`table-${b.id}-page-${key}`).h(26).px(8).flex_none().flex().items_center().rounded(6)
+        .text_color(enabled ? t.foreground : t.dim).accessibility_label(`${name} table page`)
+        .when(enabled, e => e.cursor_pointer().hover(s => s.bg(t.hover)).tab_stop(true).on_click(go)
+          .on_key_down((e, cx) => { if (["enter", "space"].includes(e.keystroke)) go(e, cx); })).child(label);
+    };
+    return v_flex().w_full().rounded(8).border_1().border_color(t.border).overflow_hidden()
+      .when(pages > 1, e => e.child(h_flex().w_full().p(4).gap(2).items_center().border_b_1().border_color(t.border).text_size(12)
+        .child(control("first", "«", "First", 0))
+        .child(control("prev", "‹", "Previous", Math.max(0, page.page - 1)))
+        .child(div().flex_1().min_w(0).text_center().text_color(t.muted).child(`Rows ${start + 1}–${end} of ${total}`))
+        .child(control("next", "›", "Next", Math.min(pages - 1, page.page + 1)))
+        .child(control("last", "»", "Last", pages - 1))))
+      .child(h_flex().w_full().px(10).py(6).bg(t.surface).children(b.columns.map(c => div().flex_1().min_w(0).text_size(12).font_medium().text_color(t.muted)
+        .when((c.align ?? "") === "right", (e) => e.text_right()).child(String(c.label ?? c)))))
+      .children(page.rows.map(r => h_flex().w_full().px(10).py(6).border_t_1().border_color(t.border)
+        .children(r.map((c, i) => div().flex_1().min_w(0).text_size(13).whitespace_normal().when(b.columns[i]?.align === "right", (e) => e.text_right()).child(String(c ?? ""))))));
+  }
+
   chart(b, t) {
     const s = chartShapes(b);
     const colors = [t.accent, t.working, t.done, t.blocked, t.muted];
@@ -140,11 +170,7 @@ export default class RecipeView extends View {
       case "list": return v_flex().gap(4).children(b.items.map((x, i) => h_flex().gap(8).items_start()
         .child(div().flex_none().w(16).text_size(13).text_color(t.muted).child(b.ordered ? `${i + 1}.` : "•"))
         .child(this.md(`${b.id}-${i}`, x, t))));
-      case "table": return v_flex().w_full().rounded(8).border_1().border_color(t.border).overflow_hidden()
-        .child(h_flex().w_full().px(10).py(6).bg(t.surface).children(b.columns.map((c, i) => div().flex_1().min_w(0).text_size(12).font_medium().text_color(t.muted)
-          .when((c.align ?? "") === "right", (e) => e.text_right()).child(String(c.label ?? c)))))
-        .children(b.rows.map((r, ri) => h_flex().w_full().px(10).py(6).border_t_1().border_color(t.border)
-          .children(r.map((c, i) => div().flex_1().min_w(0).text_size(13).whitespace_normal().when(b.columns[i]?.align === "right", (e) => e.text_right()).child(String(c ?? ""))))));
+      case "table": return this.table(b, t);
       case "chart": return this.chart(b, t);
       case "stats": return h_flex().flex_wrap().gap(8).children(b.items.map((x) => v_flex().min_w(120).flex_1().p(10).gap(2).rounded(8).bg(t.surface)
         .child(div().text_size(12).text_color(t.muted).child(String(x.label)))

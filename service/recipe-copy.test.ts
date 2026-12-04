@@ -9,6 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeHerdr } from "./fake-herdr";
 import { built, byId, dispatch, element, fakeGpuiBase, fakeGpuiKit } from "./fake-gpui";
+import { blockName, withIds } from "../core/recipe.js";
 
 const theme = new Proxy({}, { get: () => "#000000" });
 mock.module("herdr", () => fakeHerdr({ theme: () => theme }));
@@ -32,13 +33,15 @@ copyFileSync(join(import.meta.dir, "../mods/artifacts/recipe-view.js"), join(dir
 copyFileSync(join(import.meta.dir, "../mods/artifacts/core/recipe.js"), join(dir, "recipe.js"));
 copyFileSync(join(import.meta.dir, "../mods/artifacts/pdf-view.js"), join(dir, "pdf-view.js"));
 writeFileSync(join(dir, "recipe-data.js"), `export default ${JSON.stringify(RECIPE)};\n`);
-writeFileSync(join(dir, "artifact.js"), "export const asset = (s) => s; export const reply = async () => true;\n");
+writeFileSync(join(dir, "artifact.js"), "export const asset = (s) => s; export const replies = []; export const reply = async (text) => { replies.push(text); return true; };\n");
 const { default: RecipeView } = await import(join(dir, "recipe-view.js"));
+const { replies } = await import(join(dir, "artifact.js"));
 
 let clipboard: string[] = [];
 let timers: [number, (cx: any) => void][] = [];
 const cx: any = new Proxy({
   write_to_clipboard: (s: string) => clipboard.push(s),
+  spawn: (f: (cx: any) => unknown) => f(cx),
   timer: { after: (ms: number, f: (cx: any) => void) => timers.push([ms, f]) },
 }, { get: (t, k) => (t as any)[k] ?? (() => {}) });
 
@@ -88,4 +91,44 @@ describe("Copy buttons on code in the window's recipe view (SHEP-228)", () => {
     draw(v);
     expect(label("copy-c-c0")).toBe("Copied");
   });
+});
+
+test("large native recipe tables page every cell without replacing the block, draft, copy or reply state", async () => {
+  const v = new RecipeView(); v.init({}, cx); replies.length = 0;
+  const table = (id: string, n: number) => ({ type: "table", id, title: "Fixture results",
+    columns: Array.from({ length: 8 }, (_, c) => ({ label: `Header ${c}`, align: c % 2 ? "right" : "left" })),
+    rows: Array.from({ length: n }, (_, r) => Array.from({ length: 8 }, (_, c) => `${id}:${r}:${c}`)) });
+  const large = table("results", 1000), small = table("small", 20), nested = table("nested", 41);
+  const form = { type: "form", id: "draft", title: "Fixture form", fields: [{ name: "note", label: "Note" }, { name: "ok", label: "OK", kind: "checkbox" }] };
+  v.recipe = withIds({ recipe: 1, blocks: [large, small, { type: "details", id: "extra", summary: "More", blocks: [nested] },
+    { type: "code", id: "cmd", text: "fixture command" }, form, { type: "choice", id: "pick", question: "Fixture?", options: [{ label: "Yes" }] }] });
+  const original = v.recipe, ids = original.blocks.map((b: any) => b.id);
+  const draft = { value: () => "keep me" };
+  v.inputs.set("draft:note", draft); v.checks.set("draft:ok", true);
+  const children = (e: any): string[] => typeof e === "string" ? [e] : (e?.kids ?? []).flatMap(children);
+  const cells = (id: string) => children(byId(`blk-${id}`)).filter(text => text.startsWith(`${id}:`));
+  draw(v); expect(cells("small")).toEqual(small.rows.flat()); expect(byId("table-small-page-next")).toBeUndefined();
+  dispatch(byId("copy-cmd")!, "on_click", cx); dispatch(byId("ch-pick-0")!, "on_click", cx);
+  draw(v); expect(label("copy-cmd")).toBe("Copied"); expect(v.sent.get("pick")).toBe("Fixture?: Yes");
+  const seen: string[] = [];
+  for (let i = 0; i < 25; i++) {
+    draw(v); const page = cells("results");
+    expect(page).toHaveLength(320); seen.push(...page);
+    expect(children(byId("blk-results"))).toContain(`Rows ${i * 40 + 1}–${(i + 1) * 40} of 1000`);
+    if (i < 24) dispatch(byId("table-results-page-next")!, "on_click", cx);
+  }
+  expect(seen).toEqual(large.rows.flat());
+  expect(byId("table-results-page-next")!.calls.some(([n]: any) => n === "on_click")).toBe(false);
+  dispatch(byId("det-extra")!, "on_click", cx); draw(v);
+  dispatch(byId("table-nested-page-last")!, "on_click", cx); draw(v);
+  // Nested navigation does not change the outer table or any other block.
+  expect(v.tablePages.get("results")).toBe(24); expect(v.tablePages.get("nested")).toBe(1);
+  expect(v.recipe).toBe(original); expect(v.recipe.blocks.map((b: any) => b.id)).toEqual(ids);
+  expect(blockName(v.recipe.blocks[0])).toBe("the table “Fixture results”");
+  expect(v.inputs.get("draft:note")).toBe(draft); expect(v.checks.get("draft:ok")).toBe(true);
+  expect(label("copy-cmd")).toBe("Copied"); expect(replies).toEqual(["Fixture?: Yes"]);
+  dispatch(byId("fs-draft")!, "on_click", cx); await Promise.resolve();
+  expect(replies).toEqual(["Fixture?: Yes", "Fixture form\nNote: keep me\nOK: yes"]);
+  expect(v.sent.has("draft")).toBe(true);
+  dispatch(byId("table-results-page-first")!, "on_click", cx); draw(v); expect(cells("results")).toEqual(large.rows.slice(0, 40).flat());
 });

@@ -354,47 +354,64 @@ The check cannot establish actual layout/paint latency or scroll/focus pixels.
 
 ### Native Tasks row budget
 
-The Tasks list plans its complete groups and counts from the verified lists and
-current host state, then builds at most 40 logical list items (rows, headings and
-controls) per page. A heading is repeated when a page starts inside a group;
-archive navigation also has bounded header/footer overhead.
-The page controls reach every item, including expanded Done, search and
-Archived. An intentional query, status, grouping, archive or space-scope
-change resets the page. Refresh keeps a valid page and clamps it if it shrinks.
-The native virtual-list renderers do not allow the row's Review, right-click or
-heading callbacks, so the explicit pager keeps those existing controls.
+The Tasks list retains the verified snapshot and builds at most 24 logical
+list items (rows, headings and controls) per page. A heading is repeated
+when a page starts inside a group; archive navigation also has bounded
+header/footer overhead. The page controls reach every item, including
+expanded Done, search and Archived. An intentional query, status, grouping,
+archive or space-scope change resets the page. Refresh retains a valid page
+and clamps it only when the complete list shrinks. Native virtual rows do
+not allow independent Review, right-click and heading callbacks.
 
-The archive index is prepared only when verified list content is merged, not
-on each focus or progress redraw. Archived records are still checked for exact
-revived workers and stale inbox references; the index confers no action
-authority. Large archive searches cooperate in at most 64-record steps with a
-2 ms target, publishing only the current index/query/owner-name result. Long
-permission reports are validated outside render and cached against their exact
-messages; a pending search is labeled until those reasons settle. Automatic
-equal reads do not rebuild the index or notify. The existing read lanes,
-owner checks, Review guards and watch intervals remain in force.
+`mods/tasks/task-plan.js` indexes immutable task records, with numeric IDs
+inside exact machine/list identities. Changed large revisions are indexed
+and their static grouping/search plan prepared cooperatively in bounded runs
+and merge steps. One latest ticket supersedes earlier work; equal verified
+reads, usage-only updates and live progress/focus changes do not rebuild the
+static plan. The pin membership keeps the exact ordered shared values for
+comparison instead of serializing or rebuilding the same set every draw.
+The currently observed worker/helper status and Needs rows are
+projected independently on every draw and overlaid in the original stable
+order. The plan contains no action tokens, native builders or callbacks.
+While a changed static plan is pending, the list labels its incomplete counts
+and pages and continues to show the current live rows. It does not clamp
+page state against the temporary subset. Existing read lanes retain a
+verified snapshot on failure; Review and navigation still use their current
+exact guards. Archived records still check exact revived workers. Large
+archive searches use the existing cooperative search and report validation.
 
-For the native description comparison (SHEP-145), use a clean accepted-base
+A retained blocked terminal summary may disagree with the native agent's
+newer Working observation. Tasks suppresses only that synthetic permission
+report row for an exact live worker when the current inventory is verified,
+there is no request for that terminal, and the agent's status timestamp is
+strictly newer. Real, unavailable or ambiguous request/status observations
+are not suppressed. No permission delivery or decision path changes.
+
+For the SHEP-132 native description comparison, use a clean accepted-base
 archive and the candidate tree:
 
 ```sh
-python3 test/fixtures/tasks-render-benchmark.py <accepted-archive> /tmp/tasks-before.json
-python3 test/fixtures/tasks-render-benchmark.py "$PWD" /tmp/tasks-after.json
+python3 test/fixtures/tasks-render-benchmark.py <accepted-archive> /tmp/tasks-before.json --budget --samples 20 --load both
+python3 test/fixtures/tasks-render-benchmark.py "$PWD" /tmp/tasks-after.json --budget --samples 20 --load both
 ```
 
 The driver copies only the tasks mod to scratch, replaces host calls with
 fictional lists/terminals and inert action tripwires, and runs sequential
 `herdr-app check --print-spec` processes with the installed native builders.
-It covers For you/Space, full archive and archived search, 256 KiB-class
-status and blocked permission strings, and search beyond the displayed prefix.
-Two interruptions stop a condition; failed descriptions have no timing.
-Prepared-search/report modes materialize completed cache state; the guarded
+The budget matrix covers 50/500/1500/5000 records, folded and expanded Done,
+search, full archive and pins, plus four current worker/Ready records in the
+modest busy non-archive cases and finite adjacent arithmetic. Two
+interruptions stop a condition; failed descriptions have no timing. The
+candidate fixture drains the real index/static-plan generator in init to
+time its individual steps and then materializes a prepared description;
+`--pending` measures the initial pending/cold frame instead. The guarded
 `test/native/tasks-refresh.test.ts` replay tests actual cooperative
-continuations, supersession, page traversal and authority fences. Run that
-fixture through its service wrapper in isolation. The timings are native
-description construction, not layout, paint, pointer, live store or fleet proof.
-No change to the host deadline, live Tasks init, installation or second window
-is involved.
+continuations, supersession, live status, equal usage refresh, page traversal
+and authority fences. Run that fixture through its service wrapper in
+isolation. These are JS/native description measurements, not actual native
+layout, paint, pointer events, scroll pixels, timer scheduling or live
+fleet proof. No host deadline, live Tasks init, install or second window is
+involved.
 
 ### Artifact row budgets
 

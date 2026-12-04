@@ -22,9 +22,10 @@ const source = readFileSync(new URL("../mods/tasks/main.js", import.meta.url), "
 const start = source.includes("  machineList()") ? "  machineList()" : "  live(list, task)";
 const methods = source.slice(source.indexOf(start), source.indexOf("  // Why a queued task waits"));
 const taskKeySource = source.match(/^const terminalTaskKey = .*;$/m)?.[0] ?? "";
+const terminalTaskKey = await import("../mods/tasks/task-plan.js").then(m => m.terminalKey, () => null);
 function native(terms: any[], observed: any = {}) {
   const rows = terms.map(k => ({ ...k, status: k.status?.state ?? null }));
-  const deps = { ...T, ...Owner, ...CV, ...Helpers, helper: CV.isHelper,
+  const deps = { ...T, ...Owner, ...CV, ...Helpers, ...(taskKeySource ? {} : { terminalTaskKey }), helper: CV.isHelper,
     terminals: () => rows, agents: () => rows.map(k => ({ address: k.address, status: k.status })),
     panes: () => [], chatPane: () => null, machines: () => [{ name: null, layout: "loaded" }, { name: "peer", layout: "loaded" }], ...observed };
   return new (new Function(...Object.keys(deps), `${taskKeySource} return class { ${methods} }`)(...Object.values(deps)))();

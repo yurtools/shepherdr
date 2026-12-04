@@ -643,7 +643,8 @@ test("resolved permission: newer exact Working observation replaces retained blo
   // evidence is not suppressed. Neither is a newer blocked observation.
   snap("stale",3,[]);render(p);expect(byId("need-blocked:worker")).toBeDefined();
   snap("ready",4,[]);shown[0].since=null;render(p);expect(byId("need-blocked:worker")).toBeDefined();
-  shown[0].since=wall;terms[0].status_ms=wall+1;render(p);expect(byId("need-blocked:worker")).toBeDefined();
+  shown[0].since=wall;terms[0].status_ms=0;render(p);expect(byId("need-blocked:worker")).toBeDefined();
+  terms[0].status_ms=wall+1;render(p);expect(byId("need-blocked:worker")).toBeDefined();
   terms[0].status_ms=wall-1000;snap("ready",5,[row]);render(p);expect(byId(`need-ask:${id}`)).toBeDefined();
   snap("ready",6,[]);shown[0].status="blocked";render(p);expect(byId("need-blocked:worker")).toBeDefined();
   expect(commands).toEqual([]);expect(overlays).toEqual([]);
@@ -744,4 +745,29 @@ test("static/live overlay preserves exact counts, order, owner groups and archiv
     }
     expect(P.dueCount(index.scheduled,wall)).toBe(0);expect(P.dueCount(index.scheduled,wall+1000)).toBe(index.scheduled.length);
   }
+});
+
+test("indexed pin pruning keeps a revived task, preserves an error pin, and rechecks on recovery", async () => {
+  const p=panel();
+  const records=Array.from({length:500},(_,i)=>task(i+1,i===0||i===2?"done":"todo",i===0||i===2?{archived:wall-1000,done_at:wall-1000}:{}));
+  const worker={address:"revived",state:"live",status:"working",program:{key:"codex"},foreground:{name:"codex"},labels:{"herdr.task":"fixture#1","herdr.task.space":"owner"}};
+  terms=[worker];shown=[worker];shared.set("tasks.pinned",[":/synthetic#1",":/synthetic#2",":/synthetic#3",":/synthetic#999"]);
+  put(records);await once(p);await c.run(c.t+100);render(p);
+  expect(shared.get("tasks.pinned")).toEqual([":/synthetic#1",":/synthetic#2"]);
+  const pins=p.pinInventory, plan=p.planResult;
+  shared.set("tasks.pinned",[...shared.get("tasks.pinned")]);render(p);
+  expect(p.pinInventory).toBe(pins);expect(p.planResult).toBe(plan);
+  expect(p.planResult.plan.archived.map((r:any)=>r.task.id)).toEqual([3]);
+  const index=p.archiveIndex;
+  terms=[{...worker,status:"idle"}];shown=[terms[0]];render(p);await c.run(c.t+100);render(p);
+  expect(shared.get("tasks.pinned")).toEqual([":/synthetic#2"]);
+  expect(p.archiveIndex).toBe(index);expect(p.planResult.plan.archived.map((r:any)=>r.task.id)).toEqual([1,3]);
+  p.pageStart=TASK_PAGE_ITEMS*2;render(p);const focus=p.listFocus,scroll=p.listScroll;
+  failures.set("","partial");await once(p);shared.set("tasks.pinned",[":/synthetic#2",":/synthetic#998"]);render(p);
+  await c.run(c.t+100);expect(shared.get("tasks.pinned")).toContain(":/synthetic#998");
+  expect(p.pageStart).toBe(TASK_PAGE_ITEMS*2);
+  failures.clear();await once(p);await c.run(c.t+100);render(p);
+  expect(shared.get("tasks.pinned")).toEqual([":/synthetic#2"]);expect(p.pageStart).toBe(TASK_PAGE_ITEMS*2);
+  expect(p.listFocus).toBe(focus);expect(p.listScroll).toBe(scroll);expect(p.archiveIndex).toBe(index);
+  expect(commands).toEqual([]);expect(overlays).toEqual([]);
 });

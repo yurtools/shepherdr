@@ -335,7 +335,9 @@ inside exact machine/list identities. Changed large revisions are indexed
 and their static grouping/search plan prepared cooperatively in bounded runs
 and merge steps. One latest ticket supersedes earlier work; equal verified
 reads, usage-only updates and live progress/focus changes do not rebuild the
-static plan. The currently observed worker/helper status and Needs rows are
+static plan. The pin membership keeps the exact ordered shared values for
+comparison instead of serializing or rebuilding the same set every draw.
+The currently observed worker/helper status and Needs rows are
 projected independently on every draw and overlaid in the original stable
 order. The plan contains no action tokens, native builders or callbacks.
 While a changed static plan is pending, the list labels its incomplete counts

@@ -340,7 +340,7 @@ export default class Tasks extends View {
   // the current frame supplies live projections and the current inbox rows.
   // Large jobs are coalesced to one latest ticket, never a queue of frames.
   prepared(input, key, cx) {
-    const same = a => a?.input.index === input.index && a.input.history === input.history && a.key === key;
+    const same = a => a?.input.index === input.index && a.input.history === input.history && a.input.pins === input.pins && a.key === key;
     if (input.partial) { this.planWanted = null; return null; }
     if (!same(this.planWanted)) this.planWanted = { input, key };
     const wanted = this.planWanted;
@@ -784,7 +784,7 @@ export default class Tasks extends View {
       if (x.kind !== "blocked" || x.key !== `blocked:${x.terminal}` || x.folder || x.ref || !workers.has(x.terminal) || requests.has(x.terminal)) return true;
       const term = this.termAt(x.terminal), agent = this.agentAt(x.terminal);
       return !(term?.report?.kind === "permission" && agent?.status === "working" &&
-        Number.isFinite(term.status_ms) && Number.isFinite(agent.since) && agent.since > term.status_ms);
+        Number.isFinite(term.status_ms) && term.status_ms > 0 && Number.isFinite(agent.since) && agent.since > term.status_ms);
     });
   }
 
@@ -792,11 +792,11 @@ export default class Tasks extends View {
   // checks the current lane token and revived worker before writing.
   pruneIndexedPins(index, visibleLists, visible, live, revived, pins, cx) {
     if (!index || !pins.size) return;
-    const key = JSON.stringify([[...pins], visibleLists.map(l => [l.machine, l.slug]),
+    const key = JSON.stringify([visibleLists.map(l => [l.machine, l.slug]),
       [...this.sources.values()].map(s => [s.machine, s.lane.epoch, s.lane.authorityRevision, s.lane.phase]),
       [...revived].map(([l, es]) => [l.machine, l.slug, es.map(e => e.task.id)]), this.machineList().map(m => [m.name, m.layout])]);
-    if (this.pruneTicket?.index === index && this.pruneTicket.key === key) return;
-    this.pruneTicket = { index, key };
+    if (this.pruneTicket?.index === index && this.pruneTicket.pins === pins && this.pruneTicket.key === key) return;
+    this.pruneTicket = { index, pins, key };
     const active = [];
     for (const pin of pins) {
       const cut = pin.lastIndexOf("#"), suffix = /^(\d+)(?:@(.*))?$/.exec(pin.slice(cut + 1));
@@ -840,7 +840,7 @@ export default class Tasks extends View {
     // Live classification and focus do not invalidate static metadata.
     // Only exact inputs for static suppression, archive revival and search
     // (including a queued task's running count and scheduled words) do.
-    const key = JSON.stringify([visibleLists.map(l => [l.machine, l.slug]), here ? [here.machine ?? null, here.id, here.folder] : null, q, [...pins],
+    const key = JSON.stringify([visibleLists.map(l => [l.machine, l.slug]), here ? [here.machine ?? null, here.id, here.folder] : null, q,
       [...staticNamed], [...staticUnique], owners, [...revived].map(([l, es]) => [l.machine, l.slug, es.map(e => e.task.id)]),
       q ? [...running.values()] : null, new Date(now).toDateString(), q && index ? dueCount(index.scheduled, now) : null]);
     return { input, key, inbox, archivePending, live };
@@ -1464,7 +1464,15 @@ export default class Tasks extends View {
   // The person's pinned tasks (shared "tasks.pinned": task keys), once a render.
   pins() {
     if (!this.frame) return new Set(pinnedKeys());
-    return (this.frame.pins ??= new Set(pinnedKeys()));
+    if (this.frame.pins) return this.frame.pins;
+    const keys = pinnedKeys(), previous = this.pinInventory;
+    // shared() returns fresh arrays. Keep an exact copy of the original
+    // order/value (including duplicates) rather than hash, stringify or
+    // rebuild a large membership set on every hover/progress redraw.
+    if (!previous || keys.length !== previous.keys.length || !keys.every((key, i) => key === previous.keys[i])) {
+      this.pinInventory = { keys: keys.slice(), set: new Set(keys) };
+    }
+    return this.frame.pins = this.pinInventory.set;
   }
 
   // A pinned task that's archived or deleted drops out, once its list is read (a list not read yet,

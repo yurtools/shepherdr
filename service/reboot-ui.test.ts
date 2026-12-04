@@ -187,7 +187,7 @@ test('reopened local startup receipt retires old preparation without replay and 
     expect(actions.some(a=>['stop','confirm','rearm','release'].includes(a.request.op))).toBe(false)
     expect(actions.some(a=>a.request.op==='discard')).toBe(!uncertain)
     expect(actions.some(a=>a.request.op==='abandon')).toBe(uncertain)
-    await expect(rebootAction(f.hub,{op:'stop',revision:prior,owner:'core-local',target:'a'.repeat(64),confirmation})).rejects.toThrow('changed')
+    await expect(rebootAction(f.hub,{op:'stop',revision:prior,owner:'core-local',target:'a'.repeat(64),confirmation} as any)).rejects.toThrow('changed')
     expect(f.calls.length).toBe(count) // opening and stale UI do not invoke any owner
   }
 })

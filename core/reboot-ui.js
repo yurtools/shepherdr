@@ -395,7 +395,7 @@ export function preparationScreen(view, scope) {
       ].filter(Boolean).join(' · '),actions:a});
     }
     const uncertain=plan?.uncertain??d.inventory?.rows.filter(r=>r.state==='uncertain')??[];
-    return {name:namesOf(o),status:ownerState(s,o),counts:c?((s.plan&&!verifiedFrozen||d.unsupported||d.issue)?'Eligible count unknown · observed: ':'')+roles.map(r=>roleName(r)+': '+c[r]).join(' · ')+' · Uncertain: '+c.uncertain+' · Excluded: '+c.excluded:'Agent count unknown',
+    return {name:namesOf(o),status:ownerState(s,o),counts:c?((recovered(d,s)&&plan)?'At old freeze: ':(s.plan&&!verifiedFrozen||d.unsupported||d.issue)?'Eligible count unknown · observed: ':'')+roles.map(r=>roleName(r)+': '+c[r]).join(' · ')+' · Uncertain: '+c.uncertain+' · Excluded: '+c.excluded:'Agent count unknown',
       detail:[existing?'Existing hold '+existing.operation+'. Recovery affects this owner only; no other controller plan is adopted.':null,o.aliases.length>1?'Aliases deduplicated by verified owner ID.':null,plan?.reason,reply?.priorUnknown?.length?'Earlier stop outcomes unknown: '+reply.priorUnknown.length:null,reply?.priorUncertain?.length?'Earlier uncertain candidates: '+reply.priorUncertain.length:null, d.admission?.claim?'Outstanding claim: '+d.admission.claim.kind+' / '+d.admission.claim.phase+(d.admission.claim.startupInvalidated?' · predates this core; inspect its exact outcome, never replay.':''):null,plan?.capability?.available===false&&s.mode===STOP_NOW?'Compatible best-effort stop unavailable.':null].filter(Boolean).join(' '),
       targets,uncertain:uncertain.map(r=>[r.address,roleName(r.role),(r.reasons??[]).map(x=>typeof x==='string'?x:x.reason??x.message??x.code??'uncertain').join('; ')].filter(Boolean).join(' · ')),
       actions};
@@ -418,12 +418,13 @@ export function preparationScreen(view, scope) {
   }
   const unknown=(s.plan?s.owners.filter(o=>!frozen(s,o)||!s.details[o.owner].admission||s.details[o.owner].issue).length:s.owners.filter(o=>!s.details[o.owner].inventory).length)+s.missing.length;
   const currentCount=s.plan?s.plan.verifiedCount:sumTargets(s);
+  const retired=s.phase==='released'&&!!(s.startupRecovery||s.owners.some(o=>recovered(s.details[o.owner],s)));
   const lines=[
-    'Frozen scope: '+[...s.owners.map(namesOf),...s.missing.map(o=>o.name)].join(' · '),
-    currentCount+' '+(s.plan?'frozen verified target(s)':'observed managed agent(s)')+' · '+unknown+' owner(s) with unknown counts. '+(unknown?'Unknown is not zero. ':'')+'Aliases are counted once.',
-    s.mode===STOP_NOW?RED_GUIDANCE:MANUAL_GUIDANCE,
-    EXCLUSIONS,
-    s.ready?'At this verification, all selected managed agents were confirmed stopped and admission held. Refresh before rebooting. This is not whole-computer readiness.':s.phase==='released'?((s.startupRecovery||s.owners.some(o=>recovered(s.details[o.owner],s)))?'Obsolete reboot hold cleared after verifying the new owner core. No operation was replayed.':'Holds released. Nothing was replayed by release.'):'Not all selected owners are verified stopped and held.',
+    (retired?'Previous preparation: ':'Frozen scope: ')+[...s.owners.map(namesOf),...s.missing.map(o=>o.name)].join(' · '),
+    retired?'Obsolete reboot hold cleared after verifying the new owner core. No operation was replayed.':currentCount+' '+(s.plan?'frozen verified target(s)':'observed managed agent(s)')+' · '+unknown+' owner(s) with unknown counts. '+(unknown?'Unknown is not zero. ':'')+'Aliases are counted once.',
+    retired?'Automatic lanes follow your existing settings. This is not evidence of a stopped agent or a delivered message.':s.mode===STOP_NOW?RED_GUIDANCE:MANUAL_GUIDANCE,
+    retired?'The old preparation is kept for inspection. Refresh to observe the owners; current agent counts are not inferred.':EXCLUSIONS,
+    retired?null:s.ready?'At this verification, all selected managed agents were confirmed stopped and admission held. Refresh before rebooting. This is not whole-computer readiness.':s.phase==='released'?'Holds released. Nothing was replayed by release.':'Not all selected owners are verified stopped and held.',
     s.phase==='preview'?'Hold managed starts before freezing the exact target set. This disarms automatic lanes; release and rearm are separate.':null,
     s.mode===STOP_NOW&&s.phase==='prepared'&&!s.confirmation?'Review the full frozen identity set below. Confirming does not stop anything; each subsequent stop is a separate deliberate step.':null,
     s.confirmation?'Scope confirmed. Each per-terminal Stop action can abruptly end work. Observed drift requires a new freeze and confirmation.':null,
@@ -433,5 +434,5 @@ export function preparationScreen(view, scope) {
     s.error?'Action refused or outcome unknown: '+s.error:null,
     s.phase!=='preview'&&s.phase!=='released'?'Closing this dialog does not release any hold. Cancel prevents further steps; release only after claims settle.':null,
   ].filter(Boolean);
-  return {title:modeLabel(s),lines,groups,actions};
+  return {title:retired?'Reboot recovery':modeLabel(s),lines,groups,actions};
 }

@@ -179,6 +179,26 @@ REVIEWER_SANDBOX = ("- A check that can't run in a read-only sandbox (Codex's): 
                     "in my sandbox:\", and your worker runs them and checks the output.\n")
 REVIEWER_MD = REVIEWER_MD_BEFORE_SANDBOX + REVIEWER_SANDBOX
 
+# Keep earlier reviewer defaults recognizable while reusing valid check evidence.
+REVIEWER_MD_BEFORE_SCOPED_CHECKS = REVIEWER_MD
+REVIEWER_CHECK_RULE = (
+    "- Read the task, then the diff of its branch against its base, and assess the worker's existing check evidence "
+    "for relevance and validity. Run additional targeted checks when findings, changed code or missing evidence "
+    "justify them. Reuse passing results while the code, dependencies and configuration they cover remain unchanged."
+)
+REVIEWER_SANDBOX_RULE = (
+    "- A check that can't run in a read-only sandbox (Codex's): `herdr-app check` hangs there on the window's "
+    "services and `shepherdr doctor` can't reach the Shepherdr service, as with anything needing the network, a "
+    "window or writes outside the folder. Don't run or wait on those. If needed evidence is missing, list the "
+    "relevant checks in your findings under \"Not run in my sandbox:\", explain what each would verify, and ask "
+    "the worker to run them. Reuse valid existing evidence for those checks when available."
+)
+REVIEWER_MD = REVIEWER_MD.replace(
+    "- Read the task, then the diff of its branch against its base, and run the project's checks.",
+    REVIEWER_CHECK_RULE).replace(REVIEWER_SANDBOX.strip(), REVIEWER_SANDBOX_RULE)
+OLD_REVIEWERS = (REVIEWER_MD_BEFORE_SCOPED_CHECKS, REVIEWER_MD_BEFORE_SUBAGENT,
+                 REVIEWER_MD_BEFORE_FEEDBACK, REVIEWER_MD_BEFORE_SANDBOX)
+
 
 # Earlier worker defaults: a file still saying one, unedited, gets today's.
 OLD_WORKER_REVIEW = WORKER_MD_BEFORE_NEWS.replace(WORKER_MD_BEFORE_NEWS.split("\n")[4] + "\n", "")
@@ -223,8 +243,7 @@ def instructions(role):
             body = None
         text = None
     if body is None or (role == "worker" and body.strip() in [x.strip() for x in OLD_WORKERS]) \
-            or (role == "reviewer" and body.strip() in (REVIEWER_MD_BEFORE_SUBAGENT.strip(), REVIEWER_MD_BEFORE_FEEDBACK.strip(),
-                                                    REVIEWER_MD_BEFORE_SANDBOX.strip())):
+            or (role == "reviewer" and body.strip() in [x.strip() for x in OLD_REVIEWERS]):
         body = WORKER_MD if role == "worker" else REVIEWER_MD
     new = head + body.strip() + "\n"
     if text is None or new.strip() != text.strip():

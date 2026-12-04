@@ -42,6 +42,26 @@ export const CHARTS = ["bar", "line", "pie"];
 export const FIELDS = ["text", "textarea", "select", "checkbox"];
 const MAX_BLOCKS = 400;
 
+// Bounded presentation only: the source rows, order and block IDs stay intact.
+// The native artifact index also uses this window over its verified results.
+export const ROWS_PER_PAGE = 40;
+export function rowPage(rows, requested = 0) {
+  const total = rows.length, pages = Math.max(1, Math.ceil(total / ROWS_PER_PAGE));
+  const page = Math.max(0, Math.min(requested, pages - 1));
+  const start = page * ROWS_PER_PAGE, end = Math.min(start + ROWS_PER_PAGE, total);
+  return { page, pages, start, end, total, rows: rows.slice(start, end) };
+}
+
+// Copy the entire table even when only one page of its cells is mounted.
+// Quoted TSV keeps tabs, line breaks and quotes inside their original cells.
+export function tableText(b) {
+  const cell = v => {
+    const s = String(v ?? "");
+    return /["\t\r\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
+  };
+  return [b.columns.map(c => c.label ?? c), ...b.rows].map(r => r.map(cell).join("\t")).join("\n");
+}
+
 const str = (v) => typeof v === "string";
 const arr = (v) => Array.isArray(v);
 

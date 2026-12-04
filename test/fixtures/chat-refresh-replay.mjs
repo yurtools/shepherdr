@@ -44,7 +44,7 @@ function fixture(h,file,wait) {
  const draft={text:'Unsent synthetic draft'},selection={id:'message'};
  const ch=Object.assign(new Chat,{path:file,kind:'codex',addr:'synthetic',readEpoch:0,start:null,end:0,records:[],pending:[],replied:[],myReacts:new Map(),phase:'finding',own:new Set(),
    log:args=>{const check=args[0]==="receipt"&&JSON.parse(args[2]).op==="check";if(check)checks++;else reads++;if(broken)return h.read(wait,{code:1,stdout:''});const p=spawnSync('sh',['-c',CLog.LOG,'log',...args],{encoding:'utf8',timeout:5000});return h.read(wait,{code:p.status,stdout:p.stdout});},
-   locate:async()=>true,retryPreparation(){},lookJobs:async()=>{},flag:async()=>{},status:()=>null,ownTerminal:()=>null,alerts:()=>{},drainQueue(){},
+   locate:async()=>true,assistant:()=>null,readRequests:async()=>{},retryPreparation(){},lookJobs:async()=>{},flag:async()=>{},status:()=>null,ownTerminal:()=>null,alerts:()=>{},drainQueue(){},
    range:{start:9},pinned:false,scrollTop:42,draft,findSelected:selection});
  return {ch,cx,append,trigger:()=>watch?.([]),fail:()=>{broken=true},recover:()=>{broken=false},
    metrics:()=>({reads,checks,watchOpens:opens,peakWatches:peak,activeWatches:active}),state:()=>[h.t,ch.conv?.items.length??0,!!(migrated?ch.chatRead?.error:ch.error),migrated?ch.chatRead?.phase??null:ch.refreshStatus??null],

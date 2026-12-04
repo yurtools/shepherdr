@@ -147,6 +147,38 @@ test('native Refresh queues behind an older sample, coalesces clicks, and merges
   }finally{rmSync(dir,{recursive:true,force:true});}
 });
 
+// SHEP-123's independent request refresh must survive SHEP-137's manual
+// trailing read. Only the recorded bytes are sampled again; an unrelated
+// delayed request inventory must not hold the final conversation commit.
+test('a delayed request inventory does not block the coalesced transcript Refresh',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'chat-refresh-independent-'));
+  let releaseAsk=()=>{},releaseSample=()=>{};
+  try{
+    const h=manualFixture(dir),{v,cx,path}=h;await v.readLatest(cx,false);
+    let asks=0,reads=0,checks=0,askFinished=false,signalSample!:()=>void;
+    const sampled=new Promise<void>(r=>{signalSample=r;});
+    v.readRequests=async(_cx:any,manual:boolean)=>{
+      expect(manual).toBe(true);asks++;
+      await new Promise<void>(r=>{releaseAsk=r;});askFinished=true;
+    };
+    v.log=async(args:string[])=>{
+      const sample=log(args,dir);
+      if(JSON.parse(args[2]).op==='check'){checks++;return sample;}
+      if(++reads===1)await new Promise<void>(r=>{releaseSample=r;signalSample();});
+      return sample;
+    };
+    v.refreshChat(cx);await sampled;
+    expect(asks).toBe(1);expect(askFinished).toBe(false);
+    appendFileSync(path,claudeLine('Newest while inventory waits','two'));
+    v.refreshChat(cx);v.refreshChat(cx);
+    expect(h.spawned).toHaveLength(1);expect(v.chatRead.status.manual).toBe(true);
+    const read=v.logRead;releaseSample();await read;
+    expect(v.chatRead.phase).toBe('ready');expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Already recorded','Newest while inventory waits']);
+    expect({asks,reads,checks,askFinished}).toEqual({asks:1,reads:2,checks:2,askFinished:false});
+    releaseAsk();await h.spawned[0];expect(askFinished).toBe(true);
+  }finally{releaseSample();releaseAsk();rmSync(dir,{recursive:true,force:true});}
+});
+
 test('native Refresh failures preserve a ready conversation and are retryable; closing invalidates a late result',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'chat-refresh-retry-'));
   try{

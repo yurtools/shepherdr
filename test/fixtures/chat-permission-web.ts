@@ -10,7 +10,7 @@ if(!Number.isInteger(historyCount)||historyCount<0||historyCount>600)throw Error
 const history=Array.from({length:historyCount},(_,i)=>({id:`history-${i}`,who:i%2?'agent':'you',at:now-1000000+i*1000,text:`Synthetic historic message ${i}.`}));
 const origin='p:fixture-origin',copy='p:fixture-copy',id='synthetic.1.1';
 const request=(generation:number)=>({tool_name:'Read',tool_input:{file_path:`synthetic-${generation}.txt`},session_id:`synthetic-session-${generation}`});
-let attemptCounter=0,attempt='',generation=1,closed=false,unreachable=false,failed=false,delay=2000,cancelDelay=0,cancelFailed=false,adviceState='',reviewState='person',connections=0;
+let attemptCounter=0,attempt='',generation=1,closed=false,unreachable=false,failed=false,delay=2000,startDelay=1000,cancelDelay=0,cancelFailed=false,adviceState='',reviewState='person',connections=0;
 let adviceProgress:Record<string,unknown>={},reviewProgress:Record<string,unknown>={};
 const activity:{type:string;command?:string;at:number}[]=[];
 const req=()=>request(generation),hash=()=>requestHash(req());
@@ -33,6 +33,7 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
   if(typeof x.cancelDelay==='number')cancelDelay=Math.max(0,Math.min(15000,x.cancelDelay));
   if(typeof x.cancelFailed==='boolean')cancelFailed=x.cancelFailed;
   if(typeof x.delay==='number')delay=Math.max(0,Math.min(15000,x.delay));
+  if(typeof x.startDelay==='number')startDelay=Math.max(0,Math.min(15000,x.startDelay));
   if(x.newAttempt)attempt=(++attemptCounter).toString(16).padStart(32,'0');
   if(typeof x.advice==='string'){adviceState=x.advice;if(!attempt)attempt=(++attemptCounter).toString(16).padStart(32,'0');}
   if(typeof x.review==='string')reviewState=x.review;
@@ -49,7 +50,7 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
    if(['processing','pending','ready'].includes(adviceState))return Response.json({ok:true});
    const sentHash=hash(), sentAttempt=attempt=(++attemptCounter).toString(16).padStart(32,'0');
    // A synthetic scheduler starts a worker after the immediate receipt.
-   adviceState='processing';push();const error=failed;await Bun.sleep(1000);
+   adviceState='processing';push();const error=failed;await Bun.sleep(startDelay);
    if(!closed&&hash()===sentHash&&attempt===sentAttempt&&adviceState==='processing'){
     adviceState='pending';push();
    }

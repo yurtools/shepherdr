@@ -25,7 +25,7 @@ const enabled=async(name:string)=>{await page.waitForFunction(name=>[...document
 const disabled=async(name:string)=>{await page.waitForFunction(name=>[...document.querySelectorAll('button')].some(b=>b.textContent?.trim()===name&&b.getAttribute('aria-disabled')==='true'),name);};
 const shot=async(name:string)=>{if(shots)await page.screenshot({path:join(shots,name+'.png')});};
 const reset=async(extra:Record<string,unknown>={})=>{
-  await fixture({replace:true,closed:false,unreachable:false,failed:false,delay:2000,...extra});
+  await fixture({replace:true,closed:false,unreachable:false,failed:false,delay:2000,startDelay:1000,...extra});
   const s=await fixture();await visible(`Read synthetic-${s.generation}.txt`);await enabled('Advice');
   return s;
 };
@@ -52,7 +52,8 @@ try {
   await page.setViewportSize({width:1280,height:800});await page.goto(base);await visible('Synthetic permission fixture.');
   await button('Request origin').click();await page.getByText('Working',{exact:true}).waitFor();
   const baseline=(await fixture()).activity.length;
-  let before=await reset({delay:5000});await pressAdvice();await disabled('Advice');await enabled('Allow once');await enabled('Deny');await enabled('Ask Assistant');
+  // Hold the inert start stage long enough to inspect its separate controls.
+  let before=await reset({delay:5000,startDelay:5000});await pressAdvice();await disabled('Advice');await enabled('Allow once');await enabled('Deny');await enabled('Ask Assistant');
   await visible('Preparing an Advice worker');
   await visible('Advice worker is preparing an explanation');await page.getByText('Advice worker is preparing an explanation',{exact:false}).first().scrollIntoViewIfNeeded();await shot('desktop-pending');
   const initial=(await fixture()).activity.length;assert.equal(initial-before.activity.length,1);

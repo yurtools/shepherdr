@@ -42,7 +42,7 @@ function Table({ b }: { b: Block }) {
   return (
     <div className="overflow-hidden rounded-box shadow-box">
       <div className="flex flex-wrap items-center gap-1 border-b border-line px-2 py-1">
-        <nav aria-label="Table pages" className="flex min-w-[240px] flex-1 items-center gap-1">
+        <nav aria-label="Table pages" className="flex min-w-0 flex-1 basis-[240px] flex-wrap items-center gap-1">
           {btn('«', 'First', 0)}{btn('‹', 'Previous', Math.max(0, page.page - 1))}
           <div role="status" className="min-w-0 flex-1 text-center text-xs text-fg2 tabular-nums">Rows {start + 1}–{end} of {total}</div>
           {btn('›', 'Next', Math.min(pages - 1, page.page + 1))}{btn('»', 'Last', pages - 1)}

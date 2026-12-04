@@ -352,6 +352,87 @@ description construction, not layout, paint, pointer, live store or fleet proof.
 No change to the host deadline, live Tasks init, installation or second window
 is involved.
 
+### Artifact row budgets
+
+The native Artifacts index still filters the complete verified snapshot by title,
+task, current maker and (with All) folder path/name, including the home alias.
+It tokenizes the query once and constructs at most 40 displayed artifact rows.
+The pager shows the total matching count. Intentional scope/query changes reset
+it; equal reads keep both page and scroll, and changed lists clamp a page only
+if it no longer exists. Last-good rows remain pageable during an unavailable
+read, but opening still requires the exact verified row and read-lane token.
+No index read, title publication, watch, refresh interval or viewer-open guard
+was changed. Filtering still scans the complete in-memory index.
+
+The native and browser recipe viewers construct at most 40 rows **per table
+block** at a time; small tables retain their existing layout. First/Previous/
+Next/Last controls reach every original row, with the original header and
+alignment. Paging changes no recipe data or block ID, and independent tables
+keep their own page. Other blocks (including drafts, sent choices, code copy,
+media/file controls and the markup/version bar) retain their existing state and
+routes. On the web, Copy all rows uses the existing clipboard/fallback path
+to copy the headers and full original table as quoted TSV, not just the
+displayed page. Browser text selection and Find operate on the current page.
+Very wide individual rows or many simultaneously visible table blocks can
+still be expensive; this is a row budget, not a new recipe size limit.
+
+Native recipe mods carry their own generated `recipe-view.js` and `recipe.js`.
+New publications/updates made with these templates gain the pager. An already
+current installed native copy is **not** regenerated just because the templates
+changed; no old artifact is migrated or republished. The existing normal
+materialization path for a missing/recreated version uses the available
+templates and that version's original data. The web app/standalone viewer uses
+its current bundle for whichever stored recipe version is selected. Publication,
+media, lock, version selection and markup/reply authority are unchanged.
+
+For an inert native comparison with the accepted SHA archived in scratch:
+
+```sh
+python3 test/fixtures/artifact-row-benchmark.py <accepted-archive> /tmp/artifacts-before.json
+python3 test/fixtures/artifact-row-benchmark.py "$PWD" /tmp/artifacts-after.json
+```
+
+It runs 20 fresh `herdr-app check --print-spec` processes per condition over
+20/100/250/1,000 × 8 recipe cells (rows × columns) and validated index
+inventories of the same row counts, including broad and selective full-index
+search. Keep HOME and HERDR_APP_HOME unchanged and avoid concurrent heavy
+work. An optional bounded 20,000-iteration callback precedes the timed
+operation; two failed checks stop that condition, with no assigned latency.
+The report records successful p50/p95/max/n, interruptions and actual eager
+row counts. This is description construction, not native layout/paint, input
+or scroll behavior. Use `bun test test/native/detail-refresh.test.ts` and
+`bun test service/recipe-copy.test.ts` separately for the inert callbacks and
+all-page traversal, and the guarded generated-recipe/import checks in
+`test/test_herdr_artifact_publish.py` for local copy compatibility.
+
+Build the affected app and standalone viewer, and build the accepted archive's
+standalone viewer with the same locked dependencies. Serve only the synthetic
+loopback fixture (not the running service):
+
+```sh
+bun test/fixtures/artifact-table-web.ts <before-viewer.html> <after-viewer.html> web/dist 19734
+```
+
+Open `http://127.0.0.1:19734/before?artifact=fixture-20&v=1` in the task
+browser, then use its existing CDP URL for the paired measurements and
+interaction checks:
+
+```sh
+bun test/fixtures/artifact-table-browser-benchmark.ts <cdp-url> http://127.0.0.1:19734 before /tmp/table-before.json 20
+bun test/fixtures/artifact-table-browser-benchmark.ts <cdp-url> http://127.0.0.1:19734 after /tmp/table-after.json 20
+bun test/fixtures/artifact-table-browser.ts <cdp-url> http://127.0.0.1:19734 <scratch-screenshot-dir>
+```
+
+The browser benchmark times the recipe-JSON resolution to DOM commit and two
+animation frames, records actual rAF intervals and LongTask entries overlapping
+that window, with and without a finite adjacent arithmetic callback. Every
+navigation verifies the exact row/cell count and observes 20 samples at
+1280×800 and 390×844. This uses the real built recipe renderer, not physical
+display latency or phone hardware. The separate app interaction fixture
+traverses each cell, copies the original table, checks drafts and sent choices,
+and captures exact synthetic version-bound replies and Mark up coordinates;
+the fixture records these without sending or executing anything.
+
 ### Permission-card interaction checks
 
 Use the inert fixtures, not a live request. The native preparation tests in

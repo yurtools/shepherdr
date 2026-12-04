@@ -1,4 +1,4 @@
-import { requestPaneSwitch } from "./native-switch.js";
+import { requestPaneSwitch, retiringChatSwitch, switchViewportScope, rememberSwitchViewport, switchViewportCandidate, switchViewportReady, takeSwitchViewport } from "./native-switch.js";
 import { RefreshLane } from "./core/pane-refresh.js";
 import { INBOX_REFRESH, TERMINAL_END, UNKNOWN_END, END_WINDOW, pendingEnd, requestPollMs, inboxSnapshot, requestOwner, taskMatchesRequest, copiedTaskBinding, requestIdentity, receiptKey, displayApproval, approvalChecking } from "./native-requests.js";
 import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
@@ -692,6 +692,10 @@ export default class Chat extends View {
     this.dict = new Dictation(this.originKey);
     if (addonOn("voice")) warmAudio();
     this.draftFile = `${appHome()}/data/chat-drafts/${safe(this.companion ? `${this.originKey}:view:${this.companion}` : this.originKey)}.json`;
+    // A viewport receipt, if any, existed before this new copy was mounted.
+    // Ordinary Chat renders do not read the switch cache on every frame.
+    this.switchViewportPossible = false;
+    if (!this.thread) try { this.switchViewportPossible = switchViewportCandidate(this.addr, this.companion); } catch {}
     if (!this.addr && this.role) this.phase = "fresh";
     if (this.phase === "fresh") this.loadChoice(cx);
     this.loadFirst(cx, labels);
@@ -821,19 +825,59 @@ export default class Chat extends View {
   async close(cx) {
     this.askWait?.dispose(); this.logWait?.dispose(); this.voiceWait?.dispose();
     if (this.host) return this.host.close(cx);
+    // Snapshot the exact exiting view before history and native handles are
+    // retired. A local edit within the 400ms debounce must not be lost.
+    let switching = false;
+    try { switching = this.rememberSwitchView(); } catch {} // optional handoff must not block close
+    this.draftClosing = true;
+    const draft = this.draftFile && (this.machine || switching && (this.draftRevision ?? 0) > (this.draftSaved ?? 0))
+      ? this.saveDraft() : switching ? this.draftWrite : null;
     this.clearHistory(true);
     this.chatRead?.dispose(); this.askRead?.dispose();
     const cleanup = this.clearLinkedMarkdown(true, cx);
-    if(this.machine)await this.saveDraft().catch(()=>{});
-    this.box.release();
-    this.findBox.release();
-    this.scroll.release();
-    this.dict.cancel();
+    const release = () => { this.box.release(); this.findBox.release(); this.scroll.release(); this.dict.cancel(); };
+    if (!draft) release();
     // Start the hook handoff before yielding to child cleanup: close has a
     // short host deadline, and Codex must still be able to ask in Terminal.
     const handoff = this.addr && !this.machine && !this.companion && !this.historical
       ? exec("sh", ["-c", 'rm -f "$1/open/$2"; for f in "$1/req/$2".*.json; do [ -f "$f" ] && grep -q \'"turn_id"\' "$f" && : > "$1/ans/${f##*/}"; done; true', "x", this.askDir, this.addr]) : null;
+    // Save captures only data; no pending writer reads a released textarea.
+    // Keep the permission hand-back concurrent with the final local write.
+    if (draft) { await draft.catch(()=>{}); release(); }
     await Promise.all([cleanup, handoff, this.call ? this.hangup() : null]);
+  }
+
+  rememberSwitchView() {
+    if (this.thread || this.historical) return false;
+    const pane = this.lastPane ?? this.presentationMount?.pane;
+    if (!retiringChatSwitch(pane, this.addr, this.companion, this.t)) return false;
+    if (this.t && !this.logUnverified && this.history?.snapshot) {
+      const scope = switchViewportScope(this.logIdentity, this.timelineIdentity);
+      const anchor = this.anchor?.id ?? this.history.snapshot.rows[this.range?.start ?? -1]?.id;
+      try { rememberSwitchViewport(pane, this.t, this.companion, scope, this.pinned, anchor); } catch {}
+    }
+    return true;
+  }
+
+  restoreSwitchView(mine, plan, cx) {
+    if (!this.switchViewportPossible || this.thread || this.historical || this.switchViewportApplying || !this.t || !this.logIdentity ||
+        !this.timelineIdentity || this.switchViewportChecked || !this.historyCurrent(plan)) return;
+    try { if (!switchViewportReady(mine, this.addr, this.companion)) return; } catch { return; }
+    this.switchViewportApplying = true;
+    cx.timer.after(0, cx => {
+      this.switchViewportApplying = false;
+      if (this.historyClosed || !this.historyCurrent(plan) || this.myPane() !== mine) return;
+      this.switchViewportChecked = true;
+      let receipt;
+      try { receipt = takeSwitchViewport(mine, this.t, this.companion, switchViewportScope(this.logIdentity, this.timelineIdentity)); } catch { return; }
+      // A user already browsing the new Chat wins. A missing old row (older
+      // than the cold page, for example) does not authorize extra log reads.
+      if (!receipt || receipt.pinned || !this.pinned || this.finding || !plan.positions.has(receipt.anchor)) return;
+      this.pinned = false; this.stick = false;
+      this.anchor = { id: receipt.anchor, until: Date.now() + 3000 };
+      this.reanchor = true;
+      cx.notify();
+    });
   }
 
   // ---- drafts -----------------------------------------------------------------------------
@@ -842,7 +886,7 @@ export default class Chat extends View {
     const text = await fs.readFile(this.draftFile, "utf8").catch(() => null);
     let d = null;
     try { d = JSON.parse(text ?? "null"); } catch {}
-    if (!d) return;
+    if (!d || this.draftClosing) return;
     if (d.text && !this.box.value()) this.box.set_value(d.text);
     this.files = Array.isArray(d.files) ? d.files : [];
     this.quote = d.quote ?? null;
@@ -855,19 +899,42 @@ export default class Chat extends View {
   }
 
   saveSoon(cx) {
+    if (this.draftClosing) return;
+    this.draftRevision = (this.draftRevision ?? 0) + 1;
     this.saveAt = Date.now();
-    cx.timer.after(400, (cx) => { if (Date.now() - this.saveAt >= 380) cx.spawn(async () => this.saveDraft()); });
+    cx.timer.after(400, (cx) => {
+      if (!this.draftClosing && Date.now() - this.saveAt >= 380) cx.spawn(async () => this.saveDraft());
+    });
   }
 
   async saveDraft() {
     const d = { text: this.box.value(), files: this.files, quote: this.quote, queue: this.queue, ...((this.machine||this.gatedFeature())?{remoteFailed:this.pending.filter(p=>!p.delivered&&p.msg)}:{}) };
     this.markTyping(!!(d.text.trim() || d.files.length || d.quote));
     const empty = !d.text.trim() && !d.files.length && !d.quote && !d.queue.length && !d.remoteFailed?.length;
-    try {
-      if (empty) { if (await fs.exists(this.draftFile)) await fs.unlink(this.draftFile); return; }
-      await fs.mkdir(`${appHome()}/data/chat-drafts`, { recursive: true });
-      await fs.writeFile(this.draftFile, JSON.stringify(d));
-    } catch {}
+    // One in-flight write and one latest trailing snapshot. Capture the file
+    // and bytes now, not after an await that might cross a view change.
+    const pending = { path: this.draftFile, revision: this.draftRevision ?? 0, text: empty ? null : JSON.stringify(d) };
+    const last = this.draftPending ?? this.draftActive;
+    if (this.draftWrite && last?.path === pending.path && last.revision === pending.revision && last.text === pending.text) return this.draftWrite;
+    this.draftPending = pending;
+    if (!this.draftWrite) {
+      this.draftWrite = (async () => {
+        try {
+          while (this.draftPending) {
+            const next = this.draftPending; this.draftPending = null; this.draftActive = next;
+            try {
+              if (next.text == null) { if (await fs.exists(next.path)) await fs.unlink(next.path); }
+              else {
+                await fs.mkdir(`${appHome()}/data/chat-drafts`, { recursive: true });
+                await fs.writeFile(next.path, next.text);
+              }
+              if (next.path === this.draftFile) this.draftSaved = next.revision;
+            } catch {} // retain dirty revision so the switch close can flush it
+          }
+        } finally { this.draftActive = null; this.draftWrite = null; }
+      })();
+    }
+    return this.draftWrite;
   }
 
   // While the box holds unsent words, its agent's terminal says so (herdr.typing=<ms>, again each
@@ -6659,7 +6726,11 @@ export default class Chat extends View {
   column() { return shared("chat.width") === "comfortable" ? COMFORTABLE_COLUMN : Math.max(240, this.width - 36); }
 
   myPane() {
-    if (this.companion) return companionPane(this.companion);
+    if (this.companion) {
+      const pane = companionPane(this.companion);
+      if (pane && panes().some(p => p.pane === pane && p.mod === "chat")) this.lastPane = pane;
+      return pane;
+    }
     if (!this.addr && this.role) return this.slotPane();
     // A thread's pane is the one its opener recorded for this worker (openThread()).
     if (this.thread) return threadOf(this.addr);
@@ -6968,6 +7039,7 @@ export default class Chat extends View {
     const prepared=this.prepareHistory(t,cx);
     if(!prepared)return root.when(this.finding,el=>el.child(this.findBar(t,[])))
       .child(this.notice(t, this.thread && this.preparationError ? "Could not prepare the conversation" : WORDS.opening, this.error??null)).child(this.composer(t,st));
+    this.restoreSwitchView(mine, prepared, cx);
     const {rows,keys,sizes,index:rowIndex}=prepared;
     const paintedPermissions = new Map([["authority",this.decisionRevision]]);
     const event=fn=>this.historyEvent(prepared,fn);

@@ -81,14 +81,47 @@ mounted owner cannot be projected into another leaf by this host. The primary
 owner remains untouched. Linked/native Feature gates and the existing
 not-yet-started Assistant action remain separate.
 
-Run `bun test test/native/native-switch.test.ts` in its own process for the
-exact header and controller replay with inert host tripwires, including
-delayed placements, stale events, reconnect, rejected receipts and burst
-metrics. Its model clock and Bun timings are not native frame or input latency.
-No provider, live Herdr command, permission or policy helper is used.
-Atomic replacement, pane geometry/zoom, draft persistence at disposal and
-actual paint/input latency require independent P2/host work; this switch does
-not change the reader, retained Task panel or permission presentation.
+For a new replacement, the controller reads the bounded tab geometry and
+uses a perpendicular split for a leaf with siblings. The wrapper takes the
+old slot's size; collapsing it after verified replacement preserves order,
+axes and sibling weights. A sole unit-weight leaf can reuse its parent axis.
+Unsupported arrangements fail closed. The controller compares the mounted
+wrapper before retirement and the collapsed result afterward. The host clears
+zoom when splitting; restore it only on the exact selected replacement, with
+no retry of an uncertain toggle. Wide/Comfortable is not changed. A previously
+admitted P0 keep receipt is reconciled with its original order fence, not
+replayed or retroactively repaired.
+
+On verified Chat disposal, capture and flush a dirty draft (including edits
+inside the debounce), with one in-flight write and one latest trailing
+snapshot. The existing permission hand-back starts without waiting for it.
+The viewport handoff stores bounded plain data only: exact owner, tab, view,
+recording identity, pin and an anchor row ID. A new Chat can restore that anchor
+only after verified reverse switching, when the same recording and row are
+present. No older-page read or native handle is retained for this purpose.
+Host close deadlines, disk failures, older rows outside the cold page and
+simultaneous external host mutations remain limitations.
+
+The retained Task mode stack does not select Chat again if the exact worker
+is already hidden there. Repeated exact Terminal selections are quiet; a
+normal round trip uses one stack selection in each direction without a file
+write. A different worker or space hides an old raw terminal, then uses the
+existing conditional layout-file update, reload observation and exact worker
+checks. A superseded request cannot publish its pointer or focus; a CAS already
+in flight can finish on the hidden block and is never authority to show it.
+The reader, permission presentation and task action authority are unchanged.
+
+Run `bun test test/native/native-switch.test.ts` and
+`bun test test/native/task-mode-switch.test.ts` in separate processes for
+exact header/controller replays, retained Task entities, weighted/mixed-axis
+layouts, draft flushes, delayed placements, stale events, rejected receipts
+and burst metrics. Copy `test/fixtures/native-switch-geometry-native.js` as
+`main.js` in a scratch copy of `mods/tabs-tasks` for an inert
+`herdr-app check --print-spec`: this checks native interpretation and eager
+description only, not live initialization. No provider, live pane switch or
+permission helper is used. Model clocks and Bun timings are not native paint
+or pointer latency. An atomic one-transition main-pane replacement still
+requires a host API; this implementation uses two structural transitions.
 
 ### Local Feature Terminal opening
 

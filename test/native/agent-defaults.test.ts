@@ -1,3 +1,4 @@
+import { soleGeometry } from "../fixtures/native-switch-geometry";
 import {beforeEach,expect,mock,test} from 'bun:test';
 import {taskProjection} from '../fixtures/task-projection';
 import {fakeHerdr} from '../../service/fake-herdr';
@@ -501,7 +502,7 @@ function switchOwner(record:any,owner:any,pane:string){
  focus={space:'space',tab:'actual-tab',pane};
  let tick:any,work:Promise<any>[]=[];
  const cx:any={notify(){},timer:{every(_ms:number,f:any){tick=()=>f(cx);}},sleep:async()=>{},spawn:(fn:any)=>{const job=Promise.resolve(fn(cx));work.push(job);return job;}};
- S.watchNativeSwitches(cx,(e:any)=>{throw e;},{workspaceCall,tabOrder:async()=>ps.filter(p=>p.tab===focus.tab).map(p=>p.pane)});
+ S.watchNativeSwitches(cx,(e:any)=>{throw e;},{workspaceCall,tabGeometry:async()=>soleGeometry(ps.filter(p=>p.tab===focus.tab).map(p=>p.pane))});
  return {cx,drain:async()=>{tick();await Promise.all(work.splice(0));}};
 }
 

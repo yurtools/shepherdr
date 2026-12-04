@@ -1,0 +1,107 @@
+// Actual retained Task mode and PanelHost pointer controller; an inert host
+// applies layout selections and CAS reloads. No task store, provider or app IO.
+import { beforeEach, expect, mock, test } from "bun:test";
+import { fakeHerdr } from "../../service/fake-herdr";
+import { fakeGpuiBase, fakeGpuiKit, element } from "../../service/fake-gpui";
+const clone=<T>(v:T):T=>structuredClone(v);
+const BODY="tasks-thread-body", CHAT="tasks-thread-chat", TERM="tasks-thread-term";
+const view=(id:number,space="space",address=`worker-${id}`,pid=40+id)=>({
+  key:{machine:null,slug:"fixture",folder:"/fixture",id},space,terminal:address,task:`FIX-${id}`,
+  feature:null,historical:false,open:true,at:id,mode:"chat",workerStamp:{created_ms:20+id,pid},
+});
+const core=(v:any)=>({address:v.terminal,state:"live",created_ms:v.workerStamp.created_ms,pid:v.workerStamp.pid,
+  program:{key:"codex"},foreground:{name:"codex",pid:v.workerStamp.pid+100},
+  labels:{"herdr.task":`fixture#${v.key.id}`,"herdr.task.space":v.space,"herdr.role":"worker"}});
+const tree=(address="worker-1")=>({id:BODY,type:"stack",active:CHAT,children:[
+  {id:CHAT,type:"block",content:{mod:"chat"}}, {id:TERM,type:"block",content:{terminal:address},size:{weight:1}},
+  {id:"tasks-thread-artifacts",type:"block",content:{mod:"task-artifacts"}},
+]});
+let h:any;
+function setup() {
+  const first=view(1), second=view(2,"space-b");
+  h={first,second,spaces:[{id:"space",machine:null,active:true},{id:"space-b",machine:null,active:false}],terms:[core(first),core(second)],
+    state:new Map([["layout","fixture"],["tasks.thread.bySpace",{[JSON.stringify([null,"space"])]:first,[JSON.stringify([null,"space-b"])]:second}]] as any),
+    layout:tree(),file:tree(),pending:null,trace:[],jobs:[],clock:0,readGate:null,writeGate:null,getGate:null,reloadDelay:0,notify:0,refuse:false,casFailures:0};
+  h.cx={notify(){h.notify++},spawn(fn:any){const p=Promise.resolve(fn(h.cx));h.jobs.push(p);return p;},timer:{after(ms:number,fn:any){h.clock+=ms;if(h.pending&&h.clock>=h.reloadAt){h.layout=clone(h.pending);h.pending=null;}fn(h.cx);}}};
+}
+mock.module("gpui-kit",()=>fakeGpuiKit());
+mock.module("gpui-base",()=>fakeGpuiBase());
+mock.module("herdr",()=>fakeHerdr({
+  spaces:()=>clone(h?.spaces??[]), terminals:()=>clone(h?.terms??[]), layout:()=>clone(h?.layout), agents:()=>[],
+  appHome:()=>"/fixture",home:()=>"/fixture",theme:()=>new Proxy({},{get:()=>"#777777"}),
+  shared:(k:string)=>clone(h?.state.get(k)),setShared:(k:string,v:any)=>{h.trace.push(["shared",k]);h.state.set(k,clone(v));},
+  run:(name:string,p:any)=>{h.trace.push([name,p]);if(name==="layout.select"&&p.stack===BODY)h.layout.active=p.child;
+    else if(name!=="pane.focus")throw Error("Unexpected host mutation");},
+  hc:async (args:string[])=>{expect(args[0]).toBe("get");h.trace.push(["get",args[1]]);await h.getGate?.();return {code:0,stdout:JSON.stringify(h.terms.find((t:any)=>t.address===args[1]))};},
+  exec:async()=>{throw Error("No shell/task/agent command")},notify:(x:any)=>h.trace.push(["toast",x.title]),
+  readTextFile:async (path:string)=>{expect(path).toBe("/fixture/layouts/fixture.json");h.trace.push(["read"]);const sample=JSON.stringify(h.file);await h.readGate?.();return sample;},
+  writeTextFile:async (path:string,next:string,old:string)=>{
+    expect(path).toBe("/fixture/layouts/fixture.json");expect(h.layout.active).not.toBe(TERM);
+    h.trace.push(["write"]);await h.writeGate?.();if(h.refuse||h.casFailures-->0||old!==JSON.stringify(h.file))throw Error("CAS refused");
+    h.file=JSON.parse(next);const updated=clone(h.file);updated.active=h.layout.active;
+    if(h.reloadDelay){h.pending=updated;h.reloadAt=h.clock+h.reloadDelay;}else h.layout=updated;
+  },
+}));
+const { showTaskMode }=await import("../../mods/chat/task-view.js");
+const { activeTaskThread, threadIdentity }=await import("../../mods/chat/task-thread-state.js");
+const { PanelHost, inner }=await import("../../mods/chat/panel.js");
+const count=(op:string)=>h.trace.filter((x:any)=>x[0]===op).length;
+const drain=async()=>{await Promise.all(h.jobs.splice(0));};
+const select=(v:any)=>{const views=h.state.get("tasks.thread.bySpace");h.state.set("tasks.thread.bySpace",{...views,[JSON.stringify([null,v.space])]:v});h.spaces.forEach((s:any)=>s.active=s.id===v.space);};
+const terminal=async(head:any)=>{showTaskMode(activeTaskThread(),"terminal");head.toTerminal(activeTaskThread().terminal,h.cx);await drain();};
+beforeEach(()=>{setup();inner.chat=null;});
+test("one retained Task stack change each direction; exact pointer never rewritten; repeated mode is quiet",async()=>{
+  const head=new PanelHost(null,true), body:any=new PanelHost(null,false), chat={taskView:h.first, pinned:false, scrollTop:42,draft:{text:"Synthetic unsent draft"}};
+  body.cur=h.first;body.entity=element("retained entity");inner.chat=chat;const entity=body.entity,draft=chat.draft;
+  await terminal(head);
+  expect(h.layout.active).toBe(TERM);expect(count("layout.select")).toBe(1);expect(count("pane.focus")).toBe(1);expect(count("write")).toBe(0);expect(count("get")).toBe(1);
+  h.trace=[];await terminal(head);expect(h.trace).toEqual([]);
+  h.trace=[];showTaskMode(activeTaskThread(),"chat");expect(h.layout.active).toBe(CHAT);expect(count("layout.select")).toBe(1);expect(count("pane.focus")).toBe(0);
+  expect(body.renderBody(h.cx).kids[0]).toBe(entity);expect(chat.draft).toBe(draft);expect(chat.pinned).toBe(false);expect(chat.scrollTop).toBe(42);
+  h.trace=[];showTaskMode(activeTaskThread(),"chat");expect(h.trace).toEqual([]);
+  h.trace=[];await terminal(head);expect(count("layout.select")).toBe(1);expect(count("write")).toBe(0);
+});
+test("different worker/space hides raw pointer, one CAS and exact post-reload core verification",async()=>{
+  const head=new PanelHost(null,true);await terminal(head);select(h.second);h.trace=[];h.reloadDelay=250;
+  showTaskMode(activeTaskThread(),"terminal");expect(h.layout.active).toBe(CHAT);
+  head.toTerminal(h.second.terminal,h.cx);await drain();
+  expect(h.layout.active).toBe(TERM);expect(h.layout.children[1].content.terminal).toBe(h.second.terminal);
+  expect(h.layout.children[1].size).toEqual({weight:1});expect(count("write")).toBe(1);expect(count("get")).toBe(2);
+  expect(h.trace.filter((x:any)=>x[0]==="layout.select").map((x:any)=>x[1].child)).toEqual([CHAT,TERM]);
+  expect(h.trace.filter((x:any)=>x[0]==="pane.focus")).toEqual([["pane.focus",{terminal:h.second.terminal}]]);
+});
+test("stale read, rejected CAS, stale header and replaced worker never reveal another terminal",async()=>{
+  const head=new PanelHost(null,true);await terminal(head);select(h.second);h.trace=[];let release!:()=>void;
+  h.readGate=()=>new Promise<void>(r=>release=r);showTaskMode(activeTaskThread(),"terminal");head.toTerminal(h.second.terminal,h.cx);
+  for(let i=0;i<50&&!release;i++)await Promise.resolve();expect(release).toBeDefined();
+  showTaskMode(activeTaskThread(),"chat");release();await drain();expect(count("write")).toBe(0);expect(h.layout.active).toBe(CHAT);
+  h.readGate=null;h.refuse=true;await terminal(head);expect(count("write")).toBe(3);expect(h.layout.active).toBe(CHAT);expect(count("pane.focus")).toBe(0);
+  h.refuse=false;h.trace=[];h.writeGate=async()=>{h.terms[1].pid++};await terminal(head);expect(count("write")).toBe(1);expect(h.layout.active).toBe(CHAT);expect(count("pane.focus")).toBe(0);
+});
+test("same address reused by a new worker lifetime must reverify; no old nested entity",async()=>{
+  const head=new PanelHost(null,true);await terminal(head);
+  const other={...h.first,at:10,workerStamp:{created_ms:90,pid:91},mode:"terminal"};h.terms[0]=core(other);select(other);h.trace=[];
+  showTaskMode(activeTaskThread(),"terminal");expect(h.layout.active).toBe(CHAT);head.toTerminal(other.terminal,h.cx);await drain();
+  expect(h.layout.active).toBe(TERM);expect(count("write")).toBe(0);expect(count("get")).toBe(1);
+  const body:any=new PanelHost(null,false);body.cur=h.first;body.entity=element("old");inner.chat={taskView:h.first};
+  showTaskMode(activeTaskThread(),"chat");let scheduled=0;const desc=body.renderBody({timer:{after(){scheduled++}}});
+  expect(desc.kids).not.toContain(body.entity);expect(scheduled).toBe(1);
+});
+test("Task model trace: 20 round trips each load, one transition per direction",async()=>{
+  const results:any[]=[];
+  for(const busy of [false,true]){
+    const virtual:number[]=[],wall:number[]=[],selects:number[]=[],writes:number[]=[],focus:number[]=[],sharedWrites:number[]=[],gets:number[]=[],notifies:number[]=[];
+    let failures=0;
+    for(let i=0;i<20;i++){
+      setup();const head=new PanelHost(null,true);await terminal(head);showTaskMode(activeTaskThread(),"chat");h.trace=[];h.notify=0;
+      if(busy)h.getGate=async()=>{h.clock+=20+i;for(let n=0;n<50;n++)await Promise.resolve();};
+      const t0=performance.now();for(let n=0;n<(busy?12:1);n++)showTaskMode(activeTaskThread(),"terminal");head.toTerminal(h.first.terminal,h.cx);await drain();
+      showTaskMode(activeTaskThread(),"chat");wall.push(performance.now()-t0);virtual.push(h.clock);selects.push(count("layout.select"));writes.push(count("write"));focus.push(count("pane.focus"));sharedWrites.push(count("shared"));gets.push(count("get"));notifies.push(h.notify);
+      if(h.layout.active!==CHAT||count("toast"))failures++;
+    }
+    const metric=(a:number[])=>{a.sort((a,b)=>a-b);return [a[9],a[18],a[19]].map(n=>+n.toFixed(3));};
+    console.log("TASK_SWITCH_METRIC "+JSON.stringify({load:busy?"delay/burst":"idle",n:20,virtualMs:metric(virtual),bunWallMs:metric(wall),stack:metric(selects),pointerWrites:metric(writes),focus:metric(focus),sharedWrites:metric(sharedWrites),gets:metric(gets),notify:metric(notifies),failures}));
+    results.push({failures,selects:metric(selects),writes:metric(writes)});
+  }
+  for(const r of results){expect(r.failures).toBe(0);expect(r.selects).toEqual([2,2,2]);expect(r.writes).toEqual([0,0,0]);}
+});

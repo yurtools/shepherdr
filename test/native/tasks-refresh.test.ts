@@ -733,6 +733,13 @@ test("static/live overlay preserves exact counts, order, owner groups and archiv
       const statics=P.finish(P.preparePlan({...input,staticOnly:true,live:new Map([...live].filter(([t]:any)=>t.archived)),liveMatches:new Set()}));
       const merged=P.combinePlans(statics,current,index);
       expect(digest(merged)).toEqual(digest(full));
+      const status=P.combinePlans(statics,current,index,{by:"status",grouped:true});
+      expect(status.groups).toBe(statics.groups);expect(status.workGroups).toBe(statics.workGroups);
+      expect(digest(status).sections).toEqual(digest(full).sections);expect(digest(status).rest).toEqual(digest(full).rest);
+      const space=P.combinePlans(statics,current,index,{by:"space",grouped:true});
+      expect(digest(space).groups).toEqual(digest(full).groups);expect(space.workGroups).toBe(statics.workGroups);
+      const you=P.combinePlans(statics,current,index,{by:"you",grouped:true});
+      expect(digest(you).work).toEqual(digest(full).work);expect(you.groups).toBe(statics.groups);
       if(!q&&!here){const rows=Object.values(merged.tasksOf).flat();expect(rows.length+merged.extra.length+merged.archived.length+1).toBe(n);expect(new Set(ids(rows)).size).toBe(rows.length);}
     }
     expect(P.dueCount(index.scheduled,wall)).toBe(0);expect(P.dueCount(index.scheduled,wall+1000)).toBe(index.scheduled.length);

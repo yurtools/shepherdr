@@ -559,7 +559,8 @@ export default class Tasks extends View {
     // Current live rows are never part of a retained plan. Overlay them in
     // the same exact order, including during a pending static preparation.
     const current = finish(preparePlan({ ...input, partial: true }));
-    const plan = combinePlans(complete, current, input.index);
+    const by = groupNow(shared);
+    const plan = combinePlans(complete, current, input.index, { by, grouped: !selected.length && !this.archivedOpen });
     const { tasksOf, restOf, pinned, pinsForYou, groups, workGroups, doneToday, pinNamed, pinLive, archived, found } = plan;
     const fresh = p => live.get(p.task) ?? p;
     const needList = [...inbox.filter(x => ["ask", "blocked", "provider", "check", "waiting", "stopped", "auto"].includes(x.kind))
@@ -567,7 +568,6 @@ export default class Tasks extends View {
     const renderNeed = n => n.x ? this.needRow(n.x, t) : this.row(fresh(n.p), t);
     const lists = [...visibleLists].sort((a, b) => spaceOf(a).at - spaceOf(b).at);
     this.multi = new Set(this.lists.filter(l => l.tasks.length || l.automations?.length).map(l => l.machine ?? "")).size > 1;
-    const by = groupNow(shared);
     const autos = lists.flatMap(l => (l.automations ?? []).filter(a => !q || matches(q, a.title, placeName(l), l.name, l.machine))
       .filter(a => !here || inSpace(here, { machine: l.machine ?? null, folder: l.folder, space: a.space })).map(a => [l, a]));
     // The filter row: All, then a chip for each status that holds something now.

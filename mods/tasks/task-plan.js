@@ -241,7 +241,7 @@ function combineRows(base, added, compare) {
   }
   return result;
 }
-export function combinePlans(base, current, index) {
+export function combinePlans(base, current, index, view = null) {
   if (!base) return current;
   const sourceOrder = (a, b) => index.listOrder.get(a.list) - index.listOrder.get(b.list) ||
     index.records.get(a.list).ids.get(a.task.id).index - index.records.get(b.list).ids.get(b.task.id).index;
@@ -267,9 +267,15 @@ export function combinePlans(base, current, index) {
     groups.sort((a, b) => sourceOrder(a.first, b.first));
     return groups;
   };
+  // Status/filtered/archived frames do not consume either owner grouping.
+  // Even a few live workers otherwise copy large sorted static group arrays
+  // twice per draw. Only overlay the grouping this frame actually displays.
+  const space = !view || view.grouped && view.by === 'space';
+  const you = !view || view.grouped && view.by === 'you';
   return { tasksOf: sectionsOf('tasksOf'), restOf: sectionsOf('restOf'), extra: current.extra,
     pinned: combineRows(base.pinned, current.pinned, compare), pinsForYou: combineRows(base.pinsForYou, current.pinsForYou, compare),
-    groups: mergeGroups('groups', 'groupNames'), workGroups: mergeGroups('workGroups', 'workNames'), doneToday: base.doneToday && current.doneToday,
+    groups: space ? mergeGroups('groups', 'groupNames') : base.groups,
+    workGroups: you ? mergeGroups('workGroups', 'workNames') : base.workGroups, doneToday: base.doneToday && current.doneToday,
     pinNamed: { has: key => base.pinNamed.has(key) || current.pinNamed.has(key) }, pinLive: current.pinLive,
     archived: base.archived, found: base.found };
 }

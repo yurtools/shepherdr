@@ -125,6 +125,13 @@ export default class Spaces extends View {
       return;
     }
     cx.spawn(async cx=>{await readRecordedPreparation();cx.notify();});
+    // If startup initially found a busy owner or lost connection, the
+    // local scheduler may reconcile later. Read the local controller's
+    // durable revision; never refresh/discover a linked owner here.
+    cx.timer.every(15000,cx=>{
+      if(localStorage.getItem('reboot.recorded')==='yes')
+        cx.spawn(async cx=>{await readRecordedPreparation();cx.notify();});
+    });
     this.git = {}; // where() -> { name, branch, repo, linked }, null: not a repo
     this.checked = {}; // where() -> when it was last looked at
     this.unsure = new Set(); // where()s git couldn't answer for (a machine away)

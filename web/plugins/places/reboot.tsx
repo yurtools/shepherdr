@@ -20,11 +20,20 @@ export function RebootButton({ machines, top = false }: { machines: Machine[]; t
   const name = top ? 'Spaces' : machines[0]?.name ?? 'This computer'
   useEffect(() => {
     if (!top) return
-    let live=true
-    void request({op:'open'}).then(v=> {
-      if(live&&!scope){recorded=!!v.state&&!['preview','released'].includes(v.state.phase);notify()}
-    }).catch(()=>undefined)
-    return ()=>{live=false}
+    let live=true, reading=false
+    const read=async()=>{
+      if(reading||scope||!live)return
+      reading=true
+      try{
+        const v=await request({op:'open'})
+        if(live&&!scope){recorded=!!v.state&&!['preview','released'].includes(v.state.phase);notify()}
+      }catch{}finally{reading=false}
+    }
+    void read()
+    // A late owner-local startup receipt can retire a recorded hold while
+    // this page is open. Read only the persisted controller, not its peers.
+    const timer=setInterval(()=>{if(recorded)void read()},15000)
+    return ()=>{live=false;clearInterval(timer)}
   }, [top])
   return <button type="button" aria-label={`Managed agent controls for ${name}${active && top ? ", recorded preparation; open to verify" : ""}`} aria-haspopup="dialog"
     className={clsx('hit relative z-1 flex shrink-0 items-center justify-center rounded-md text-fg3 hover:bg-sel hover:text-fg',top?'h-6 gap-1 px-2 phone:h-8':'size-6 phone:size-8')}

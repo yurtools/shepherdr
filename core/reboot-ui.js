@@ -143,6 +143,8 @@ async function putStore(io,record,value) {
   return result;
 }
 const activeHold = (d,s) => d.admission?.hold?.operation===s.operation;
+const recovered = (d,s) => d.admission?.startupRecovery?.operation===s.operation;
+const startupClaim = (d,s) => d.admission?.claim?.startupInvalidated===s.operation;
 const released = (d,s) => !d.admission?.hold && d.admission?.last?.operation===s.operation;
 const frozen = (s,o) => s.plan?.owners.find(x=>x.owner===o.owner)?.frozen;
 const invalidate = s => { if(s.plan)s.plan.invalidated=true; s.confirmation=null; };
@@ -210,7 +212,7 @@ export async function rebootUiAction(io,request) {
   must(s && request.revision===record.revision,'The preparation changed. Reopen before acting.');
   const op=request.op;
   if(op==='discard'){
-    must(!s.pending&&['preview','released'].includes(s.phase),'Cancel and release the exact holds before closing this preparation.');
+    must(!s.pending&&['preview','released'].includes(s.phase)&&!(s.phase==='released'&&s.owners.some(o=>startupClaim(s.details[o.owner],s))),'Cancel and release the exact holds, and inspect any outstanding startup claim before closing.');
     return stateView(await putStore(io,record,null));
   }
   must(['hold','freeze','refresh','confirm','stop','checkpoint','cancel','release','resume','resume-reconcile','rearm','abandon','resume-abandon','cancel-existing','release-existing'].includes(op),'Unknown preparation action.');
@@ -244,9 +246,9 @@ export async function rebootUiAction(io,request) {
   if(['release','rearm','resume','resume-reconcile','abandon','resume-abandon'].includes(op))must(selected&&d&&d.holdAttempted,'Select an owner in this preparation.');
   if(op==='release')must(activeHold(d,s)&&!d.admission.claim,'The exact owner hold has not drained.');
   if(op==='rearm')must(released(d,s)&&LANES.includes(request.lane)&&d.admission.automaticPending?.includes(request.lane),'Release first; select an unrearmed automatic lane.');
-  if(op==='resume')must(released(d,s)&&t?.state==='verified-stopped'&&t.resume==='pending','Only a verified stopped session can be deliberately resumed.');
+  if(op==='resume')must(released(d,s)&&!d.admission.claim&&t?.state==='verified-stopped'&&t.resume==='pending','Only a verified stopped session can be deliberately resumed.');
   if(op==='resume-reconcile'||op==='resume-abandon')must(t&&typeof t.resume==='object'&&['dispatching','unknown'].includes(t.resume.state),'No unresolved resume to inspect.');
-  if(op==='abandon')must(t&&d.admission?.hold?.cancelled&&d.admission.claim?.kind==='reboot-stop'&&d.admission.claim.token===t.identity&&d.admission.claim.phase==='uncertain'&&request.inspected===true,'Cancel and inspect the exact unresolved stop first.');
+  if(op==='abandon')must(t&&(d.admission?.hold?.cancelled||recovered(d,s))&&d.admission.claim?.kind==='reboot-stop'&&d.admission.claim.token===t.identity&&d.admission.claim.phase==='uncertain'&&request.inspected===true,'Cancel or verify startup retirement, then inspect the exact unresolved stop.');
   if(op==='resume-abandon')must(request.inspected===true,'Inspect the exact unresolved resume first.');
   if(op==='cancel')must(s.phase!=='preview'&&s.phase!=='released'||s.pending,'There is no preparation to cancel.');
   // Preallocate all plan IDs and hold attempts before mutation. A lost freeze
@@ -337,7 +339,8 @@ export const nextStage = t => ({requested:'checkpointing',checkpointing:'acknowl
 export function ownerState(s,o){
   const d=s.details[o.owner];
   if(d.issue)return d.issue;
-  if(released(d,s))return 'Released · automatic lanes require separate rearm';
+  if(recovered(d,s)&&released(d,s))return startupClaim(d,s)?'Reboot hold cleared · outstanding claim needs inspection':'Reboot hold cleared · automatic lanes restored';
+  if(released(d,s))return d.admission.automaticPending?.length?'Released · automatic lanes require separate rearm':'Released · automatic lanes armed';
   if(d.admission?.hold?.cancelled)return 'Cancelled · starts still held';
   if(activeHold(d,s)&&d.admission.claim)return 'Draining / unresolved claim';
   if(activeHold(d,s))return d.reply?.plan.drift?'Held · changed, reconfirm':d.fresh&&d.reply?.ready?'Held · verified stopped':'Held · not yet verified';
@@ -370,19 +373,19 @@ export function preparationScreen(view, scope) {
       if(!d.admission.claim)actions.push(make('release-existing','Release existing owner hold',{owner,operation:existing.operation}));
     }
     if(!s.pending&&activeHold(d,s)&&!d.admission.claim)actions.push(make('release','Release hold',{owner}));
-    if(available&&released(d,s))for(const lane of d.admission.automaticPending??[])if(LANES.includes(lane))actions.push(make('rearm','Rearm '+lane,{owner,lane}));
+    if(available&&released(d,s)&&!d.admission.claim)for(const lane of d.admission.automaticPending??[])if(LANES.includes(lane))actions.push(make('rearm','Rearm '+lane,{owner,lane}));
     for(const t of plan?.targets??[]){
       const a=[],target=t.identity,extra={owner,target};
       if(available&&s.phase==='prepared'&&s.plan&&!s.plan.invalidated&&verifiedFrozen?.targets.includes(target)&&activeHold(d,s)&&!d.admission.claim&&!d.admission.hold.cancelled){
         if(s.mode===CHECKPOINT&&nextStage(t))a.push(make('checkpoint','Report '+nextStage(t),{...extra,stage:nextStage(t)},'yellow'));
         if(s.mode===STOP_NOW&&s.confirmation&&t.state==='requested'&&t.dispatch==='none')a.push(make('stop','Stop '+roleName(t.info.role)+' '+t.info.address+' · best effort',{...extra,confirmation:s.confirmation},'red'));
       }
-      if(available&&released(d,s)&&t.state==='verified-stopped'&&t.resume==='pending')a.push(make('resume','Resume saved session',extra));
+      if(available&&released(d,s)&&!d.admission.claim&&t.state==='verified-stopped'&&t.resume==='pending')a.push(make('resume','Resume saved session',extra));
       if(available&&typeof t.resume==='object'&&['dispatching','unknown'].includes(t.resume.state)){
         a.push(make('resume-reconcile','Inspect resume outcome',extra));
         a.push(make('resume-abandon','Mark inspected resume unknown',{...extra,inspected:true},'yellow'));
       }
-      if(available&&d.admission?.hold?.cancelled&&d.admission.claim?.kind==='reboot-stop'&&d.admission.claim.token===target&&d.admission.claim.phase==='uncertain')
+      if(available&&(d.admission?.hold?.cancelled||recovered(d,s))&&d.admission.claim?.kind==='reboot-stop'&&d.admission.claim.token===target&&d.admission.claim.phase==='uncertain')
         a.push(make('abandon','Mark inspected stop unknown',{...extra,inspected:true},'yellow'));
       targets.push({name:targetName(t),identity:t.identity,stage:stageName(t.state),detail:[
         t.agentStatus?'At freeze: '+t.agentStatus:null,
@@ -393,7 +396,7 @@ export function preparationScreen(view, scope) {
     }
     const uncertain=plan?.uncertain??d.inventory?.rows.filter(r=>r.state==='uncertain')??[];
     return {name:namesOf(o),status:ownerState(s,o),counts:c?((s.plan&&!verifiedFrozen||d.unsupported||d.issue)?'Eligible count unknown · observed: ':'')+roles.map(r=>roleName(r)+': '+c[r]).join(' · ')+' · Uncertain: '+c.uncertain+' · Excluded: '+c.excluded:'Agent count unknown',
-      detail:[existing?'Existing hold '+existing.operation+'. Recovery affects this owner only; no other controller plan is adopted.':null,o.aliases.length>1?'Aliases deduplicated by verified owner ID.':null,plan?.reason,reply?.priorUnknown?.length?'Earlier stop outcomes unknown: '+reply.priorUnknown.length:null,reply?.priorUncertain?.length?'Earlier uncertain candidates: '+reply.priorUncertain.length:null, d.admission?.claim?'Outstanding claim: '+d.admission.claim.kind+' / '+d.admission.claim.phase:null,plan?.capability?.available===false&&s.mode===STOP_NOW?'Compatible best-effort stop unavailable.':null].filter(Boolean).join(' '),
+      detail:[existing?'Existing hold '+existing.operation+'. Recovery affects this owner only; no other controller plan is adopted.':null,o.aliases.length>1?'Aliases deduplicated by verified owner ID.':null,plan?.reason,reply?.priorUnknown?.length?'Earlier stop outcomes unknown: '+reply.priorUnknown.length:null,reply?.priorUncertain?.length?'Earlier uncertain candidates: '+reply.priorUncertain.length:null, d.admission?.claim?'Outstanding claim: '+d.admission.claim.kind+' / '+d.admission.claim.phase+(d.admission.claim.startupInvalidated?' · predates this core; inspect its exact outcome, never replay.':''):null,plan?.capability?.available===false&&s.mode===STOP_NOW?'Compatible best-effort stop unavailable.':null].filter(Boolean).join(' '),
       targets,uncertain:uncertain.map(r=>[r.address,roleName(r.role),(r.reasons??[]).map(x=>typeof x==='string'?x:x.reason??x.message??x.code??'uncertain').join('; ')].filter(Boolean).join(' · ')),
       actions};
   });
@@ -411,7 +414,7 @@ export function preparationScreen(view, scope) {
       actions.push(make('freeze',s.plan?'Freeze changed scope again':'Freeze exact target preview',{},'yellow'));
     if(!s.pending&&s.phase==='prepared'&&s.mode===STOP_NOW&&s.plan&&!s.plan.invalidated&&!s.confirmation&&!s.missing.length&&s.plan.owners.some(o=>o.frozen))
       actions.push(make('confirm','Confirm '+s.plan.verifiedCount+' verified target'+(s.plan.verifiedCount===1?'':'s')+' · best effort',{confirmation:stopConfirmation(s.plan)},'red'));
-    if(!s.pending&&s.phase==='released')actions.push(make('discard','Finish / choose new scope'));
+    if(!s.pending&&s.phase==='released'&&!s.owners.some(o=>startupClaim(s.details[o.owner],s)))actions.push(make('discard','Finish / choose new scope'));
   }
   const unknown=(s.plan?s.owners.filter(o=>!frozen(s,o)||!s.details[o.owner].admission||s.details[o.owner].issue).length:s.owners.filter(o=>!s.details[o.owner].inventory).length)+s.missing.length;
   const currentCount=s.plan?s.plan.verifiedCount:sumTargets(s);
@@ -420,12 +423,13 @@ export function preparationScreen(view, scope) {
     currentCount+' '+(s.plan?'frozen verified target(s)':'observed managed agent(s)')+' · '+unknown+' owner(s) with unknown counts. '+(unknown?'Unknown is not zero. ':'')+'Aliases are counted once.',
     s.mode===STOP_NOW?RED_GUIDANCE:MANUAL_GUIDANCE,
     EXCLUSIONS,
-    s.ready?'At this verification, all selected managed agents were confirmed stopped and admission held. Refresh before rebooting. This is not whole-computer readiness.':s.phase==='released'?'Holds released. Nothing was replayed or automatically rearmed.':'Not all selected owners are verified stopped and held.',
+    s.ready?'At this verification, all selected managed agents were confirmed stopped and admission held. Refresh before rebooting. This is not whole-computer readiness.':s.phase==='released'?((s.startupRecovery||s.owners.some(o=>recovered(s.details[o.owner],s)))?'Obsolete reboot hold cleared after verifying the new owner core. No operation was replayed.':'Holds released. Nothing was replayed by release.'):'Not all selected owners are verified stopped and held.',
     s.phase==='preview'?'Hold managed starts before freezing the exact target set. This disarms automatic lanes; release and rearm are separate.':null,
     s.mode===STOP_NOW&&s.phase==='prepared'&&!s.confirmation?'Review the full frozen identity set below. Confirming does not stop anything; each subsequent stop is a separate deliberate step.':null,
     s.confirmation?'Scope confirmed. Each per-terminal Stop action can abruptly end work. Observed drift requires a new freeze and confirmation.':null,
+    s.previousPending?'Previous controller action outcome remains unknown: '+s.previousPending.op+'. Inspect the owner receipt; never replay it.':null,
     s.pending?'An action may still be in flight or have an unknown outcome. Never replay it. Inspect or cancel; cancellation cannot undo an admitted call.':null,
-    s.plan?.invalidated?'Confirmation is invalidated. Observe and freeze again before any further stop.':null,
+    s.plan?.invalidated?(s.phase==='released'?'The old frozen plan is no longer a preparation. Its target history is retained.':'Confirmation is invalidated. Observe and freeze again before any further stop.'):null,
     s.error?'Action refused or outcome unknown: '+s.error:null,
     s.phase!=='preview'&&s.phase!=='released'?'Closing this dialog does not release any hold. Cancel prevents further steps; release only after claims settle.':null,
   ].filter(Boolean);

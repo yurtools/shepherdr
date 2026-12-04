@@ -31,7 +31,11 @@ export function rebootButton(id, scope, t, collapsed=false, top=false) {
 const nativeIo={hc,invoke:(argv,on)=>exec(argv[0],argv.slice(1),{on,timeout:45_000})};
 
 const noteRecorded = view => localStorage.setItem('reboot.recorded',view.state&&!['preview','released'].includes(view.state.phase)?'yes':'no');
-export async function readRecordedPreparation(){try{noteRecorded(await rebootUiAction(nativeIo,{op:'open'}));}catch{}}
+let recordedRead=null;
+export async function readRecordedPreparation(){
+  if(!recordedRead)recordedRead=(async()=>{try{noteRecorded(await rebootUiAction(nativeIo,{op:'open'}));}catch{}})().finally(()=>{recordedRead=null;});
+  return recordedRead;
+}
 export class RebootDialog {
   init(cx) {
     this.p=props()??{};

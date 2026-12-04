@@ -32,7 +32,12 @@ export async function withOwnerAdmission(io,spec,work) {
       throw new Error(ADMISSION_UNAVAILABLE);
     return admissionCall(io.invoke,machine,owner,fields);
   };
-  const state=await call({op:'status'});
+  let state=await call({op:'status'});
+  // Only the local owner may reconcile startup. A linked caller never
+  // requests a gate change on its peer, even when the peer is offline/held.
+  // The owner independently verifies its existing core generation.
+  if(!machine&&(state.hold||spec.lane&&state.automaticPending?.length))
+    state=await call({op:'startup'},state.owner);
   if(!Number.isInteger(state.epoch)||state.epoch<0)throw new Error(ADMISSION_UNAVAILABLE);
   if(state.hold)throw new Error('This machine is preparing for reboot. Managed starts are held.');
   if(spec.epoch!==undefined&&spec.epoch!==state.epoch)throw new Error('This pending managed intent predates preparation. Retry it deliberately.');

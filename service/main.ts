@@ -25,6 +25,7 @@ import { Host } from "./host.ts";
 import { Sync } from "./sync.ts";
 import { Live } from "./live.ts";
 import { Model } from "./model.ts";
+import { admissionCall } from "../core/managed-admission.js";
 import { checkEvery, runPilot } from "./autopilot.ts";
 import { windowSection, setWindow, offList, offPlugins } from "./window.ts";
 import { record, deleteAll, note as noteUsage, followSwitch, isOn as insightsOn, logLines } from "./usage.ts";
@@ -120,6 +121,10 @@ const SERVICE_FILE = join(DATA, "service.json");
 const hub = new Hub();
 const host = new Host(hub, VERSION);
 await Promise.race([host.start(), Bun.sleep(10_000)]);
+// Owner-local only, before Model, Advice and other automatic service work.
+// The scheduler and native admission edge also reconcile independently if
+// the local core was not yet available; no linked helper is invoked here.
+await admissionCall((argv,on)=>exec(hub,argv,on,15),null,null,{op:"startup"}).catch(()=>{});
 const store = new Store(hub, host);
 new Sync(hub, host).start();
 let me: Me | null = await whoami();

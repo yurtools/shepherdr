@@ -525,7 +525,9 @@ def owner_call(core, owner, root, payload):
         elif action == 'abandon':
             t = target(p, payload)
             c = d['claim']
-            require(d['hold'] and d['hold']['operation'] == p['operation'] and d['hold']['cancelled'] and
+            recovered = d.get('startupRecoveries', {}).get(p['operation'])
+            cancelled = d['hold'] and d['hold']['operation'] == p['operation'] and d['hold']['cancelled']
+            require((cancelled or recovered and c and c.get('startupInvalidated') == p['operation']) and
                     c and c['kind'] == 'reboot-stop' and c['token'] == t['identity'] and c['plan'] == p['plan']
                     and c['phase'] == 'uncertain' and payload.get('inspected') is True,
                     'Cancel and inspect the exact unresolved stop before releasing it. This is not proof of exit.')

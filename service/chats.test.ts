@@ -207,3 +207,65 @@ test("three web Refresh requests after one sample coalesce one trailing reconcil
     expect(r.conv!.items.filter(i=>i.text==="Trailing sample recorded reply")).toHaveLength(1);
   }finally{chats.unwatch(term.address,watch);}
 });
+
+test("last watch closes during a sampled tail: reopened watch retains last good until a new verified read",async()=>{
+  const h=hub(),term={address:"t131",state:"live",pid:4000,created_ms:1,cwd:"/work/demo",labels:{},foreground:{name:"claude",pid:process.pid,cwd:"/work/demo"}};
+  feed(h,"restarted",term.address,term);
+  const chats=new Chats(h),old:any[]=[],fresh:any[]=[];
+  const first=(r:any)=>old.push(r.conv),second=(r:any)=>fresh.push(r.conv);
+  chats.watch(term.address,first);
+  try{
+    for(let i=0;i<100&&chats.reader(term.address)?.state!=="ready";i++)await Bun.sleep(20);
+    const r=chats.reader(term.address)!,good=r.conv;
+    const f=(chats as any).followed.get(term.address);if(f.reading)await f.reading;
+    const original=r.log.bind(r);
+    let release!:()=>void, sampled!:()=>void, blocked=true;
+    const seen=new Promise<void>(resolve=>sampled=resolve);
+    r.log=async(args:string[])=>{
+      const result=await original(args);
+      if(blocked){blocked=false;sampled();await new Promise<void>(resolve=>release=resolve);}
+      return result;
+    };
+    appendFileSync(log,JSON.stringify({isSidechain:false,type:"assistant",uuid:"closed-watch",timestamp:"2026-01-01T12:00:00Z",message:{role:"assistant",content:[{type:"text",text:"Newly verified after reconnect"}]}})+"\n");
+    const read=(chats as any).tick(term.address);await seen;
+    const n=old.length;chats.unwatch(term.address,first);
+    chats.watch(term.address,second);expect(fresh).toEqual([good]);
+    release();await read;
+    expect(r.conv).toBe(good);expect(old).toHaveLength(n);expect(fresh).toEqual([good]);
+    await (chats as any).tick(term.address);
+    expect(r.conv!.items.filter(i=>i.text==="Newly verified after reconnect")).toHaveLength(1);
+    expect(fresh.at(-1)).toBe(r.conv);
+  }finally{chats.unwatch(term.address,first);chats.unwatch(term.address,second);}
+});
+
+test("multi-page publication yields and retains only the newest trailing view, including forced resend",async()=>{
+  const h=hub();
+  const chats:any=new Chats(h);
+  // Exercise the real service fanout without a terminal or any transport.
+  chats.tick=()=>Promise.resolve();
+  const reader:any={historyKey:"fictional-history",path:"/fixture",sourceReceipt:[],records:[],conv:{items:[]},byteReceipt:{},resultRevision:0};
+  const events:Array<[string,number,boolean]>=[];
+  const watcher=(label:string)=>(r:any,_t:any,force:boolean)=>events.push([label,r.resultRevision,force]);
+  const a=watcher("a"),b=watcher("b"),c=watcher("c");
+  const f={reader,pages:new Set([a,b,c]),ready:true,watchEpoch:1};
+  chats.followed.set("fixture",f);
+  let release!:()=>void, yielded!:()=>void, first=true;
+  const blocked=new Promise<void>(resolve=>yielded=resolve);
+  chats.yieldPage=()=>first?(first=false,yielded(),new Promise<void>(resolve=>release=resolve)):Promise.resolve();
+  const initial=chats.publish("fixture",f,true);
+  await blocked;
+  expect(events).toEqual([["a",0,true]]);
+  // A newer complete view wins; no queue growth or re-projection of old
+  // pages, even if several status observations arrive during the yield.
+  for(let i=1;i<=8;i++){
+    reader.resultRevision=i;reader.records=[i];reader.conv={items:[i]};
+    expect(chats.publish("fixture",f)).toBe(initial);
+  }
+  chats.unwatch("fixture",b);
+  release();await initial;
+  expect(events).toEqual([["a",0,true],["a",8,true],["c",8,true]]);
+  expect(f.pages.size).toBe(2);
+  chats.unwatch("fixture",a);chats.unwatch("fixture",c);
+  expect(chats.addresses()).toEqual([]);
+  chats.followed.clear();
+});

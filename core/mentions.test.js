@@ -158,3 +158,17 @@ test('explicit picks with colliding visible refs keep both canonical folders', (
   expect(mentionedIn(taskToken(a), tasks)).toEqual([tasks[0]]);
   expect(mentionedIn(taskToken({ ...a, route: 'vm' }), tasks)).toEqual([]);
 });
+
+test("prepared mention matching retains exact boundaries, source order and folder-qualified ambiguity", async () => {
+  const { mentionMatcher } = await import("./send.js");
+  const a={ref:"APP-1",id:1,folder:"/fixture/a"}, b={ref:"APP-12",id:12,folder:"/fixture/a"};
+  const twins=[{ref:"DUP-2",id:2,folder:"/first"},{ref:"dup-2",id:2,folder:"/second"}];
+  const numeric={id:3,folder:"/fixture/a"}, custom={ref:"APP-1.extra",id:4,folder:"/fixture/a"};
+  const empty={ref:"",id:5,folder:"/fixture/a"};
+  const match=mentionMatcher([a,b,...twins,numeric,custom,empty]);
+  expect(match("APP-12, [@app-1] #3; APP-1.extra #5")).toEqual([a,b,numeric,custom,empty]);
+  expect(match("mail@APP-1 APP-12x XAPP-1 #33 DUP-2")).toEqual([]);
+  expect(match("[@DUP-2](task:DUP-2?folder=/second) [@DUP-2](task:vm/DUP-2?folder=/first)")).toEqual([twins[1]]);
+  expect(match("APP-1-x [APP-12]")).toEqual([a,b]);
+  expect(match("APP-1 APP-1 APP-12 APP-12")).toEqual([a,b]);
+});

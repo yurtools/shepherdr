@@ -363,6 +363,61 @@ description construction, not layout, paint, pointer, live store or fleet proof.
 No change to the host deadline, live Tasks init, installation or second window
 is involved.
 
+### Bun Chat replay and projection
+
+The service's ChatReader prepares a separate Conversation for a verified
+append: immutable prefix items are retained, while tool calls, questions,
+the mutable tail and other replay state are copied before applying the
+suffix. A rewritten/dropped prefix or an earlier page rebuilds from the
+retained records. Long reconstruction yields after bounded record batches;
+a yielded read rechecks the retained byte receipt before committing.
+Native sub-readers keep their original scheduling. The existing per-reader
+read lane, source/session fences and page record budgets still apply.
+
+Compat indexes the current task snapshot by exact recorded owner,
+machine/folder and task ID, including ambiguous ref handling. Its prepared
+news and mention indexes contain only the metadata for their existing
+scope; no permission card or complete chat payload is shared between
+routes or sockets. Each page is projected against current presentation
+state. Local publication yields between pages; linked fanout stays within the
+existing verified observation. The reader retains at most one newest
+trailing observation (including a pending explicit resend); retired
+readers/watches and slow sockets cannot send a late projection.
+
+From a task worktree with the frozen dependencies installed, archive the
+accepted comparison revision in scratch and run the same fictional
+benchmark against it and the candidate, sequentially:
+
+```sh
+bun test/fixtures/bun-chat-benchmark.ts <accepted-archive> projection
+bun test/fixtures/bun-chat-benchmark.ts "$PWD" projection
+# Repeat the pair for replay, fanout, idle and model.
+```
+
+The benchmark uses no live agent or store. It measures 25 jobs per
+condition (median, nearest-rank p95, max and sample count), 5 ms timer
+overshoot, process CPU time and sampled RSS. Replay measures the pure
+preparation stage, not the shell collector/receipt transport. Fanout
+exercises the actual service publication and Live with three fictional
+sockets; equal-snapshot timing includes Compat.snapshot itself. Idle runs
+can be repeated in alternate fresh processes to distinguish small CPU
+differences from timer noise. Busy conditions add 1 ms of finite CPU work
+before each job; neither mode represents production load.
+
+`core/chat-replay-transaction.test.js`, `service/chats.test.ts` and
+`service/chat-stability.test.ts` cover replay parity at each cut, prior
+state immutability, verified bytes/cursors, close/reconnect, coalescing and
+backpressure. For a separate unchanged-frontend measurement, the inert
+`chat-stability-web.ts web/dist <port> 600 500` fixture can be run with a
+single built dist against the accepted and candidate service sources.
+Open the loopback fixture in the task browser; then run
+`bun test/fixtures/bun-chat-browser-benchmark.ts <task-browser-cdp-url>
+http://127.0.0.1:<port> <scratch-shots-dir>`. It checks actual DOM tail
+updates, retained rows/selection/draft/scroll, rAF gaps and Long Task
+observations at desktop and phone viewports. Neither synthetic Bun timing
+nor Chromium DOM timing measures native pixels, pointer latency or live
+provider/permission processing.
+
 ### Permission-card interaction checks
 
 Use the inert fixtures, not a live request. The native preparation tests in

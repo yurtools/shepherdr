@@ -27,25 +27,55 @@ export function taskTag(x, ref) {
 // The tasks a message mentions: HAT-1 as written (or #HAT-1, @HAT-1 and a picked [@HAT-1](task:…), core/mentions.js); a
 // task without a prefix only as #4, never a bare number.
 // tasks: [{ ref, id, ... }] (the chat's folder's).
+// Prepare once for all the messages projected with the same exact task scope.
+export function mentionMatcher(tasks) {
+  const rows = tasks ?? [], byRef = new Map();
+  const entries = rows.map((row, i) => {
+    const shown = String(row.ref ?? `#${row.id}`).toLowerCase();
+    const entry = { row, i, shown, regex: null };
+    const group = byRef.get(shown);
+    if (group) group.push(entry); else byRef.set(shown, [entry]);
+    return entry;
+  });
+  const unique = entries.filter(e => byRef.get(e.shown).length === 1);
+  // Ordinary generated refs have a single word-boundary match. Scan those
+  // once, rather than scan every known task for every message. Custom refs
+  // retain the exact original escaped-regex and literal-substring checks.
+  const plain = new Map(), custom = [];
+  for (const e of unique) {
+    const x = e.row;
+    if (typeof x.ref === "string" && /^[a-z]+-\d+$/i.test(x.ref) ||
+        x.ref == null && /^\d+$/.test(String(x.id))) plain.set(e.shown, e);
+    else custom.push(e);
+  }
+  return (text, parts = split(text)) => {
+    const t = parts.map(p => p.text ?? " ").join(""), low = t.toLowerCase();
+    const matched = new Set();
+    for (const p of parts) {
+      if (!p.task || p.task.route) continue;
+      const candidates = (byRef.get(p.task.ref.toLowerCase()) ?? []).filter(e => !p.task.folder || e.row.folder === p.task.folder);
+      if (candidates.length === 1) matched.add(candidates[0]);
+    }
+    if (plain.size) for (const m of t.matchAll(/(?:^|[\s([])(?:[#@]?([a-z]+-\d+)|(#\d+))\b/gi)) {
+      const e = plain.get((m[1] ?? m[2]).toLowerCase());
+      if (e) matched.add(e);
+    }
+    for (const e of custom) {
+      if (!low.includes(e.shown)) continue;
+      if (!e.regex) {
+        const x = e.row;
+        const ref = x.ref ? `[#@]?${String(x.ref).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}` : `#${x.id}`;
+        e.regex = new RegExp(`(^|[\\s([])${ref}\\b`, "i");
+      }
+      if (e.regex.test(t)) matched.add(e);
+    }
+    // Match order is the source list order, not the order of tokens in text.
+    return [...matched].sort((a, b) => a.i - b.i).map(e => e.row);
+  };
+}
+
 export function mentionedIn(text, tasks) {
-  const parts = split(text);
-  const t = parts.map(p => p.text ?? " ").join(""), low = t.toLowerCase();
-  const rows = tasks ?? [], matched = new Set();
-  for (const p of parts) {
-    // These rows are from the sender's own machine. A remote token is not the
-    // same task just because it shares the visible ref.
-    if (!p.task || p.task.route) continue;
-    const candidates = rows.filter(x => String(x.ref ?? `#${x.id}`).toLowerCase() === p.task.ref.toLowerCase() && (!p.task.folder || x.folder === p.task.folder));
-    if (candidates.length === 1) matched.add(candidates[0]);
-  }
-  for (const x of rows) {
-    const shown = String(x.ref ?? `#${x.id}`);
-    if (!low.includes(shown.toLowerCase())) continue;
-    const ref = x.ref ? `[#@]?${String(x.ref).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}` : `#${x.id}`;
-    if (new RegExp(`(^|[\\s([])${ref}\\b`, "i").test(t) &&
-        rows.filter(y => String(y.ref ?? `#${y.id}`).toLowerCase() === shown.toLowerCase()).length === 1) matched.add(x);
-  }
-  return rows.filter(x => matched.has(x));
+  return mentionMatcher(tasks)(text);
 }
 
 // The words as the agent gets them: the reply tag, the task tags, then the person's text.

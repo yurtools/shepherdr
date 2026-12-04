@@ -19,7 +19,7 @@ import * as CV from "../core/chat-view.js";
 import { taskArtifacts } from "../core/task-artifacts.js";
 const { summary, names, pilotLine } = CL as any;
 const { senderName, briefLabel, firstUser, firstKeys, newsTimeline, resolveArtifacts, unsigned, fromName, sentTo, selfName, subagentsOf, isHelper } = CV as any;
-import { mentionedIn } from "../core/send.js";
+import { mentionMatcher } from "../core/send.js";
 import * as MEc from "../core/mentions.js";
 import * as SCc from "../core/screens.js";
 import { codexChoice, permissionStatus, requestHash } from "../core/asks.js";
@@ -207,6 +207,84 @@ export function codexQuestion(x: any, key: string): Question {
   return { id: `cq:${x.id}`, title: qs[0].text, kind: "Question", to: key, other: true, noNote: true, choices: choices(qs[0]) };
 }
 
+// A snapshot is a complete task/space observation. Index its rows, never
+// request/card data or a projection shared between routes. Ambiguous recorded
+// owners continue to resolve through taskOwner, exactly as before.
+class ChatTasks {
+  readonly bySpace = new Map<string, Row[]>();
+  readonly byFolder = new Map<string | null, Map<unknown, Row[]>>();
+  readonly byId = new Map<string, Row>();
+  readonly byPlace = new Map<string, Space>();
+  readonly workerOf = new Map<string, string>();
+  readonly workerKey: string;
+  private newsKeys = new WeakMap<Row[], string>();
+  private newsIndexes = new WeakMap<Row[], ReturnType<typeof CV.newsTaskIndex>>();
+  private mentionIndexes = new WeakMap<Row[], { key: string; match: ReturnType<typeof mentionMatcher> }>();
+  constructor(readonly rows: Row[], readonly spaces: Space[]) {
+    const owners = new Map<string, string | null>(), workers: [string, string][] = [];
+    const add = <K>(map: Map<K, Row[]>, key: K, r: Row) => {
+      const group = map.get(key);
+      if (group) group.push(r); else map.set(key, [r]);
+    };
+    for (const s of spaces) if (!this.byPlace.has(placeKey(s.id))) this.byPlace.set(placeKey(s.id), s);
+    for (const r of rows) {
+      const id = taskId(r);
+      if (!this.byId.has(id)) this.byId.set(id, r);
+      const machine = r.machine ?? null;
+      let folders = this.byFolder.get(machine);
+      if (!folders) this.byFolder.set(machine, folders = new Map());
+      add(folders, r.folder, r);
+      const ownerKey = JSON.stringify([machine, r.space]);
+      if (!owners.has(ownerKey)) owners.set(ownerKey, taskOwner(spaces, machine, r.space)?.id ?? null);
+      const owner = owners.get(ownerKey);
+      if (owner && r.ref) add(this.bySpace, owner, r);
+      if (r.worker) {
+        workers.push([r.worker, r.ref]);
+        this.workerOf.set(r.worker, r.ref);
+      }
+    }
+    this.workerKey = JSON.stringify(workers);
+  }
+
+  newsKey(rows: Row[]) {
+    let key = this.newsKeys.get(rows);
+    if (key === undefined) {
+      key = JSON.stringify(newsKey(rows));
+      this.newsKeys.set(rows, key);
+    }
+    return key;
+  }
+
+  newsIndex(rows: Row[]) {
+    let index = this.newsIndexes.get(rows);
+    if (!index) {
+      // Only news fields, no task prompts, requests or action receipts.
+      index = CV.newsTaskIndex(rows.map(r => [r.ref, {
+        ref: r.ref, folder: r.folder, id: r.id, slug: r.slug, key: r.key,
+        title: r.title, summary: r.summary, status: r.section,
+        started: r.started, ready_at: r.ready_at, done_at: r.done_at,
+        machine: r.machine, duplicate: r.duplicate, folderCollision: r.folderCollision,
+      }]));
+      this.newsIndexes.set(rows, index);
+    }
+    return index;
+  }
+
+  mentions(rows: Row[]) {
+    let index = this.mentionIndexes.get(rows);
+    if (!index) {
+      const tasks = rows.map(r => ({ref:r.ref,id:r.id,taskId:taskId(r),title:r.title,folder:r.folder}));
+      index = { key: JSON.stringify(tasks.map(r => [r.ref,r.id,r.taskId,r.title,r.folder])), match: mentionMatcher(tasks) };
+      this.mentionIndexes.set(rows, index);
+    }
+    return index;
+  }
+
+  folder(machine: string | null, folder: string | undefined) {
+    return this.byFolder.get(machine)?.get(folder) ?? [];
+  }
+}
+
 export class Compat {
   /** another machine's key -> the name people read for it (who sent a message: core/chat-view.js fromName) */
   machineNames = new Map<string, string>();
@@ -227,6 +305,12 @@ export class Compat {
   }
 
   private rows: Row[] = [];
+  private indexedTasks: ChatTasks | null = null;
+  private chatTasks() {
+    if (!this.indexedTasks || this.indexedTasks.rows !== this.rows || this.indexedTasks.spaces !== this.spaceList)
+      this.indexedTasks = new ChatTasks(this.rows, this.spaceList);
+    return this.indexedTasks;
+  }
   /** the artifacts' registries as herdr-artifact lists them (versions with who published them), for a chat's publishes */
   private rawArts: any[] = [];
   /** the artifact ids each chat log says were published (service/task-logs.ts), set by main */
@@ -254,7 +338,8 @@ export class Compat {
     if (feature && labels["herdr.feature.start"]) return { space: null, spaceRows: [] };
     const owner = feature ? labels["herdr.coordinator.space"] ?? labels["herdr.space"] : null;
     const space = key.startsWith("p:") ? key.slice(2).replace(":", "/") : taskOwner(this.spaceList, machine, owner)?.id ?? null;
-    const spaceRows = space ? this.rows.filter(r => taskOwner(this.spaceList, r.machine, r.space)?.id === space && r.ref && (!feature || scopedTask({kind:"feature",machine,space,feature},r))) : [];
+    const rows = space ? this.chatTasks().bySpace.get(space) ?? [] : [];
+    const spaceRows = feature ? rows.filter(r => scopedTask({kind:"feature",machine,space,feature},r)) : rows;
     return { space, spaceRows };
   }
 
@@ -278,22 +363,29 @@ export class Compat {
   taskChatKey(key: string, reader: any, t: any) {
     const { spaceRows } = this.chatScope(key, t, reader.machine ?? null);
     const addresses = new Set([this.addrOf(key), ...spaceRows.map(r => r.worker)]);
-    return JSON.stringify([
-      newsKey(spaceRows),
-      this.tasksFor(key).map(r => [r.ref, r.id, r.taskId, r.title, r.folder]),
-      this.rows.filter(r => r.worker).map(r => [r.worker, r.ref]),
-      (this.helperTaskOf(this.addrOf(key), t)?.subagents ?? []).map((h: any) => [h.address, h.status, h.ended]),
-      this.activeSecrets().filter(a => addresses.has(a.address)),
-    ]);
+    const index = this.chatTasks();
+    // These are the same serialized fields as before. Snapshot-local task
+    // metadata can be prepared once; dynamic helpers/secrets are read afresh.
+    const helpers = (this.helperTaskOf(this.addrOf(key), t)?.subagents ?? []).map((h: any) => [h.address, h.status, h.ended]);
+    const secrets = this.activeSecrets().filter(a => addresses.has(a.address));
+    const fields = [index.newsKey(spaceRows), index.mentions(this.mentionRows(key)).key, index.workerKey,
+      JSON.stringify(helpers), JSON.stringify(secrets)];
+    return `[${fields.join(",")}]`;
   }
 
   /** The tasks a chat's messages can mention (#HAT-1): its folder's, on its machine, as the window's chat has them. */
+  private mentionRows(chatKey: string) {
+    if (featureChat(chatKey)) return this.featureRows(this.features?.taskScope(chatKey));
+    const index = this.chatTasks();
+    const t = chatKey.endsWith("/worker") ? index.byId.get(chatKey.slice(0, -7)) : null;
+    const s = !t ? index.byPlace.get(chatKey) : null;
+    return index.folder(t ? t.machine ?? null : s?.machine ?? null, t ? t.folder : s?.folder);
+  }
+
   tasksFor(chatKey: string) {
-    if(featureChat(chatKey)) return this.featureRows(this.features?.taskScope(chatKey)).map(r=>({ref:r.ref,id:r.id,taskId:taskId(r),title:r.title,folder:r.folder,state:r.section}));
-    const t = chatKey.endsWith("/worker") ? this.rows.find((r) => taskId(r) === chatKey.slice(0, -7)) : null;
-    const s = !t ? this.spaceList.find((x) => placeKey(x.id) === chatKey) : null;
-    const machine = t ? t.machine ?? null : s?.machine ?? null, folder = t ? t.folder : s?.folder;
-    return this.rows.filter((r) => (r.machine ?? null) === machine && r.folder === folder)
+    const rows = this.mentionRows(chatKey);
+    if (featureChat(chatKey)) return rows.map(r=>({ref:r.ref,id:r.id,taskId:taskId(r),title:r.title,folder:r.folder,state:r.section}));
+    return rows
       .map((r) => ({ ref: r.ref, id: r.id, taskId: taskId(r), title: r.title, status_text: r.sub ?? r.section, why: r.why, folder: r.folder, prompt: r.prompt, state: r.section }));
   }
 
@@ -392,6 +484,7 @@ export class Compat {
     for (const s of spaces) this.worktreeScopes.set(`space:${s.id}`, spaceScope(s));
     this.host = host;
     this.rows = rows;
+    this.indexedTasks = null;
     this.rawArts = input.artifacts ?? [];
     this.spaceList = spaces;
     this.features?.observe(spaces,input.machines);
@@ -405,7 +498,14 @@ export class Compat {
     });
     // The list's canonical folder and the owning space are independent.
     // A deleted recorded owner is not replaced by a space working in that folder.
-    const placeOf = (r: Row) => taskOwner(spaces, r.machine, r.space)?.id ?? "";
+    const ownerOfRow = new Map<Row, string>();
+    const placeOf = (r: Row): string => {
+      const owner = ownerOfRow.get(r);
+      if (owner !== undefined) return owner;
+      const resolved = taskOwner(spaces, r.machine, r.space)?.id ?? "";
+      ownerOfRow.set(r, resolved);
+      return resolved;
+    };
     const placeName = (r: Row) => places.find(p => p.id === placeOf(r))?.name ?? r.list ?? "";
 
     const places: Place[] = spaces.map((s) => {
@@ -471,6 +571,7 @@ export class Compat {
       r.duplicate = (refs.get(`${r.machine ?? ""}:${r.ref}`) ?? 0) > 1;
       r.folderCollision = !!r.folderCollision || folders.get(JSON.stringify([r.machine ?? null, r.folder]))!.size > 1;
     }
+    this.indexedTasks = null;
     this.tasks = new Map(rows.map((r) => [taskId(r), { ref: r.ref, folder: r.folder, machine: r.machine ?? null, key: `${r.slug}#${r.id}`, pin: r.pinKey ?? r.key,
       actionError: r.folderCollision ? "Multiple task lists use this folder. Task actions are unavailable." : undefined, featureOwner:r.featureOwner??undefined,
       where: { folder: r.worktree, machine: r.machine ?? null, base: r.base, start: r.start, branch: r.branch, pr: r.pr } }]));
@@ -676,7 +777,7 @@ export class Compat {
     // Feature Assistants are terminal chats (t:…), not the space's p: chat.
     // Resolve their recorded owner with the same machine/space rules as tasks.
     const { space, spaceRows } = this.chatScope(key, t, machine);
-    const workerOf = new Map<string, string>(this.rows.filter((r) => r.worker).map((r) => [r.worker, r.ref]));
+    const workerOf = this.chatTasks().workerOf;
     // here: this machine's name in herdr-core (another machine's agent writes ours as "<here>/t75")
     const here = (this as any).coreName?.() ?? null;
     const sender = (from: string, text: string) => senderName(from, text, { find: term, machine, taskOf: (a: string) => workerOf.get(a) ?? null, here, machineName: (m: string) => this.machineNames.get(m) ?? null });
@@ -685,7 +786,7 @@ export class Compat {
     const taskLabel = String(t?.labels?.["herdr.task"] ?? "");
     const peers = { machineName: (m: string) => this.machineNames.get(m) ?? null, here: machine ?? here };
     const self = selfName({ assistant: key.startsWith("p:"), task: taskLabel ? workerOf.get(this.chats.get(key) ?? "") ?? (/^[a-z]+-\d+$/i.test(taskLabel) ? taskLabel.toUpperCase() : null) : null, kind: reader.kind });
-    const news = space ? newsTimeline(items, spaceRows.map((r) => [r.ref, { ...r, status: r.section }]), { start: reader.start }) : [];
+    const news = space ? newsTimeline(items, [], { start: reader.start, taskIndex: this.chatTasks().newsIndex(spaceRows) }) : [];
     const linkedLegacyFeature = !!machine && key.startsWith("t:") && t?.labels?.["herdr.role"] === "feature";
     const newsLine = (e: any): Message => {
       // A legacy event with colliding refs is still history, but cannot open
@@ -699,7 +800,7 @@ export class Compat {
     // which artifact each publish made (core/chat-view.js resolveArtifacts, as the window's chat)
     const arts = resolveArtifacts(items, this.rawArts.filter((a: any) => (a.machine ?? null) === machine), String(reader.addr ?? "").split("/").pop());
     const template = t?.template ?? null, task = Boolean(t?.labels?.["herdr.task"]);
-    const mentionable = this.tasksFor(key);
+    const mentionsIn = this.chatTasks().mentions(this.mentionRows(key)).match;
     const own = this.chats.get(key);
     // what pages sent it, known again in the log: the page's id comes back on it
     const sends = (own && this.sends.get(featureChat(key)?key:own)) || [], takenSends = new Set<string>();
@@ -735,8 +836,9 @@ export class Compat {
         const cid = sentCid ? { cid: sentCid } : {};
         // the tasks it mentions, as chips under it (core/send.js: the same matching as the window's)
         // one picked with @ already draws as a chip in its words (core/mentions.js): not again under them
-        const inline = new Set((MEc as any).split(x.text ?? "").filter((p: any) => p.task).map((p: any) => p.task.ref.toLowerCase()));
-        const chips = x.text ? mentionedIn(x.text, mentionable).filter((r: any) => !inline.has(String(r.ref ?? "").toLowerCase())) : [];
+        const parts = MEc.split(x.text ?? "");
+        const inline = new Set(parts.filter((p: any) => p.task).map((p: any) => p.task.ref.toLowerCase()));
+        const chips = x.text ? mentionsIn(x.text, parts).filter((r: any) => !inline.has(String(r.ref ?? "").toLowerCase())) : [];
         const mentions = chips.length ? { mentions: chips.map((r: any) => ({ task: r.taskId, ref: r.ref ?? `#${r.id}`, title: r.title })) } : {};
         // what it replies to: the message it names, which a press on its line brings into view (the window's goTo)
         const to = x.replyTo ? items.slice(0, i).reverse().find((y: any) => (y.kind === "user" || y.kind === "agent") && y.text && names(y.text, String(x.replyTo).slice(0, 60))) : null;

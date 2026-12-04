@@ -903,7 +903,9 @@ export default class Chat extends View {
     this.draftRevision = (this.draftRevision ?? 0) + 1;
     this.saveAt = Date.now();
     cx.timer.after(400, (cx) => {
-      if (!this.draftClosing && Date.now() - this.saveAt >= 380) cx.spawn(async () => this.saveDraft());
+      if (!this.draftClosing && Date.now() - this.saveAt >= 380) cx.spawn(async () => {
+        if (!this.draftClosing) await this.saveDraft();
+      });
     });
   }
 

@@ -557,6 +557,11 @@ test("local switch close flushes an edit inside the debounce before handle relea
   const n=d.trace.length;for(const f of d.timers)f(d.cx);await Promise.all(d.jobs);expect(d.trace.length).toBe(n);
   const other=draftHarness();other.chat.rememberSwitchView=()=>false;other.edit("Other view");await other.chat.close(other.cx);expect(other.files.size).toBe(0);
 });
+test("a debounce spawned just before disposal cannot read a released textarea",async()=>{
+  const d=draftHarness(),queued:Function[]=[];d.cx.spawn=(fn:Function)=>{queued.push(fn);return Promise.resolve();};
+  d.edit("Fictional queued draft");d.chat.saveAt=Date.now()-400;d.timers[0](d.cx);expect(queued).toHaveLength(1);
+  await d.chat.close(d.cx);const n=d.trace.length;await queued[0](d.cx);expect(d.trace).toHaveLength(n);expect(d.released()).toBe(true);
+});
 test("a delayed older draft write never replaces the latest dirty snapshot on verified disposal",async()=>{
   const d=draftHarness();let release!:()=>void;let calls=0;
   d.delay(()=>++calls===1?new Promise<void>(r=>release=r):Promise.resolve());

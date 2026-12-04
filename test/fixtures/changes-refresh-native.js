@@ -6,6 +6,7 @@ import { v_flex, InputState } from 'gpui-base';
 import { theme } from 'herdr';
 import Changes from './changes.js';
 import { RefreshLane } from './core/pane-refresh.js';
+import { DiffPreparation } from './core/changes-diff.js';
 
 function lane(scope, data, error = null) {
   const result = new RefreshLane(scope);
@@ -22,10 +23,13 @@ const repo = {
   ],
 };
 const lines = ['@@ -1 +1 @@', '-previous text', '+retained preview'];
+const preparation = new DiffPreparation(lines);
+while (!preparation.step()) {} // deliberately tiny fixture only
+const prepared = Object.freeze({ prepared: preparation.result, receipt: 'a'.repeat(64) });
 function panel(state, cx) {
   const p = Object.create(Changes.prototype), error = state === 'error', stale = state === 'stale';
   const context = { key: state, snapshot: lane(state, error ? null : { repos: [repo] }, error ? 'Git status could not be read' : null),
-    diff: error ? null : lane(state + ':diff', lines, stale ? 'Diff could not be read' : null),
+    diff: error ? null : lane(state + ':diff', prepared, stale ? 'Diff could not be read' : null),
     refreshClick: noop, refreshKey: noop };
   Object.assign(p, {
     context, repos: error ? [] : [repo], open: error ? null : { root: repo.root, path: 'example.txt' },
@@ -34,11 +38,12 @@ function panel(state, cx) {
     // Every event remains inert. Do not resolve real spaces or invoke I/O.
     valid: () => false, commit: noop, select: noop, activate: noop,
   });
-  p.prepareList(); p.setLines(error ? [] : lines);
+  if (state === 'preparing') context.diff.manual = true;
+  p.prepareList();
   return p;
 }
 export default class Fixture extends View {
-  init(_props, cx) { this.panels = ['ready','stale','error'].map(state => panel(state, cx)); }
+  init(_props, cx) { this.panels = ['ready','preparing','stale','error'].map(state => panel(state, cx)); }
   render(cx) { return v_flex().w(340).gap(8).bg(theme().background)
     .children(this.panels.map(p => p.view(cx).id(p.context.key).h(310).flex_none())); }
 }

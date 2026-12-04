@@ -5,7 +5,7 @@ import { div, svg } from 'gpui-kit';
 import { h_flex, v_flex, v_virtual_list, Scrollbar, Input, InputState, VirtualListScrollHandle, ScrollHandle } from 'gpui-base';
 import { settings } from 'herdr';
 import { FIND, findRanges, findPattern, findCount, markedParts, pageRanges, cellExcerpt } from './core/document-find.js';
-import { PREVIEW, canEdit, delimiterFor, visitCSV, markdownExcerpt } from './core/documents.js';
+import { PREVIEW, stepPreview, finishPreview, markdownExcerpt } from './core/documents.js';
 import { lexer } from './core/vendor/marked.js';
 import { syntaxTokens, HIGHLIGHT_LANGUAGES } from './core/syntax.js';
 import { language } from './core/documents.js';
@@ -77,12 +77,13 @@ export function renderedText(markdown) {
   return { text, runs, htmlLimited };
 }
 
-export function tableMatches(rows, query, limit = FIND.hits) {
+function* tableMatchSteps(rows, query, limit = FIND.hits) {
   const hits = []; if (!query) return {hits, limited:false};
   const pattern = findPattern(query);
-  for (const { row, cells, sheet } of rows) {
-    for (let col = 0; col < cells.length; col++) {
-      const value = String(cells[col] ?? '');
+  for (const { row, cells, sheet, from = 0, to = cells.length } of rows) {
+    for (let col = 0; col < to - from; col++) {
+      yield;
+      const value = String(cells[from+col] ?? '');
       if (!value) continue;
       pattern.lastIndex = 0;
       let match;
@@ -90,21 +91,22 @@ export function tableMatches(rows, query, limit = FIND.hits) {
         if (hits.length >= limit) return { hits, limited: true };
         const start = match.index, end = start + match[0].length;
         hits.push({ start, end, row, col, sheet, ...cellExcerpt(value, start, end) });
+        yield;
       }
     }
   }
   return { hits, limited: false };
 }
 
-function bufferTable(doc, query) {
-  if (!canEdit(doc.text)) throw Error('Table preview exceeds the edit buffer limit. Choose Source.');
-  const hits = []; let row = 0, limited = false;
-  visitCSV(doc.text, doc.delimiter ?? delimiterFor(doc.text, doc.path), cells => {
-    const found = tableMatches([{row: row++, cells}], query, FIND.hits - hits.length);
-    hits.push(...found.hits);
-    if (found.limited) { limited = true; return false; }
-  });
-  return { hits, limited };
+export function tableMatches(rows, query, limit = FIND.hits) {
+  return finishPreview(tableMatchSteps(rows, query, limit));
+}
+
+// Use the exact already prepared editable snapshot. Full cells (not their
+// clipped page labels) remain searchable, with the same row/column addresses.
+function* bufferTable(index, query) {
+  function* rows() { for (let row=0; row<index.total; row++) yield {row,cells:index.cells,from:index.offsets[row],to:index.offsets[row+1]}; }
+  return yield* tableMatchSteps(rows(), query);
 }
 
 export function findMode(doc) {
@@ -113,7 +115,7 @@ export function findMode(doc) {
 }
 
 export function findSignature(doc) {
-  return [findMode(doc), doc.text, doc.sourceVersion, doc.office, doc.delimiter, doc.pdf?.result?.version, doc.stale, doc.loading, doc.error];
+  return [findMode(doc), doc.text, doc.sourceVersion, doc.office, doc.delimiter, doc.pdf?.result?.version, doc.stale, doc.loading, doc.error, doc.generation, doc.revision];
 }
 const same = (a,b) => a.length === b.length && a.every((v,i) => v === b[i]);
 
@@ -131,7 +133,7 @@ export class DocumentFind {
     this.detail = null; this.noText = false; this.cells = null; this.sourceText = null; this.rows = null; this.rowsText = null; this.pdfTarget = null; this.revealPending = false; this.busy = false; this.limited = false; this.rendered = null; this.version = null; this.jump = false;
   }
   release() { this.cancel(); this.closed = true; this.input.release(); this.scroll.release(); this.pdfScroll?.release(); }
-  async scan(query, serial, signature, reader) {
+  async scan(query, serial, signature, reader, yieldToHost) {
     const doc = this.doc, mode = signature[0];
     const alive = () => !this.closed && !doc.closed && !doc.closing && doc.find === this &&
       this.serial === serial && same(signature, findSignature(doc));
@@ -178,7 +180,19 @@ export class DocumentFind {
       }
       else if (mode === 'pdf') result.detail ??= 'Search covers extracted PDF text; highlights follow word boxes. Image-only text is not searched.';
       if (mode === 'table' && doc.table.limited) { result.limited = true; result.detail ??= 'Only indexed records are searchable. Choose Source for the rest.'; }
-    } else if (mode === 'table') Object.assign(result, bufferTable(doc, query));
+    } else if (mode === 'table') {
+      const entry = doc.bufferIndex, index = entry?.data;
+      if (!index || entry.key.text !== doc.text || entry.key.generation !== doc.generation || entry.key.revision !== doc.revision || entry.key.path !== doc.path || entry.key.on !== doc.on || entry.key.option !== (doc.delimiter ?? null))
+        throw Error('Table is still preparing.');
+      if (index.error) throw Error(index.error);
+      const work = bufferTable(index, query);
+      while (alive() && doc.bufferIndex === entry) {
+        const next = stepPreview(work);
+        if (next.done) { Object.assign(result, next.value); break; }
+        await yieldToHost();
+      }
+      if (!alive() || doc.bufferIndex !== entry) return null;
+    }
     else if (mode === 'excel') {
       function* rows() { for (let sheet = 0; sheet < doc.office.sheets.length; sheet++) for (let row = 0; row < doc.office.sheets[sheet].rows.length; row++) yield {sheet, row, cells: doc.office.sheets[sheet].rows[row]}; }
       Object.assign(result, tableMatches(rows(), query));
@@ -312,9 +326,9 @@ export function searchTextView(doc, t, id) {
         .child(Scrollbar.vertical(list).absolute().inset_0())));
 }
 
-export function findCell(doc, row, col, sheet, value, t) {
+export function findCell(doc, row, col, sheet, value, t, currentPreview = true) {
   const f = doc.find, mode = findMode(doc);
-  const hits = f && !f.busy && !f.error && ['table','excel'].includes(mode) ? f.cells?.get(`${sheet ?? ''}:${row}:${col}`) ?? [] : [];
+  const hits = currentPreview && f && !f.busy && !f.error && ['table','excel'].includes(mode) ? f.cells?.get(`${sheet ?? ''}:${row}:${col}`) ?? [] : [];
   const current = hits.find(h => h.index === f.index);
   const shown = String(current?.excerpt ?? value ?? '');
   const cell = h_flex().w(160).flex_none().px(9).py(6).border_r(1).border_color(t.border).text_size(12).overflow_hidden().items_center()

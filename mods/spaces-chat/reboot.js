@@ -26,7 +26,9 @@ export function rebootButton(id, scope, t, collapsed=false, top=false) {
     .child(top&&!collapsed?(recorded?'⏻ Prep':'⏻ Reboot'):'⏻')
     .when(recorded,el=>el.text_color(amber()).accessibility_label('Managed agent controls for Spaces, recorded preparation; open to verify')),action);
 }
-const nativeIo={hc,invoke:(argv,on)=>exec(argv[0],argv.slice(1),{on,timeout:45})};
+// Native herdr.exec takes milliseconds; match the service adapter’s 45-second
+// per-helper deadline, not a deadline for the whole multi-owner action.
+const nativeIo={hc,invoke:(argv,on)=>exec(argv[0],argv.slice(1),{on,timeout:45_000})};
 
 const noteRecorded = view => localStorage.setItem('reboot.recorded',view.state&&!['preview','released'].includes(view.state.phase)?'yes':'no');
 export async function readRecordedPreparation(){try{noteRecorded(await rebootUiAction(nativeIo,{op:'open'}));}catch{}}

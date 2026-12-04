@@ -95,6 +95,8 @@ jobs:
           bun web/build-plugins.ts   # web/generated/ (not in git): the plugin list the app imports
           bunx tsc --noEmit -p .
           bun test service core web
+          # Native mod mocks are process-local; keep this controller replay separate.
+          bun test test/native/native-switch.test.ts
           bun run build
       - name: tests (repo rules, installer, herdr-task)
         if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level != 'targeted'

@@ -21,8 +21,12 @@ const subscribe = (fn: () => void) => { listeners.add(fn); return () => { listen
 if (typeof window !== 'undefined') window.addEventListener('storage',e=>{if(e.key===STORE)signal()})
 
 const probing = new Set<string>()
-async function reconcile(key: string, q: Question) {
-  if (!permissionPending(journal.get(key)) || probing.has(key) || !q.requestHash) return
+const trailing = new Set<string>()
+async function reconcile(key: string, q: Question, afterReceipt = false) {
+  if (!permissionPending(journal.get(key)) || !q.requestHash) return
+  // A receipt that arrives during an older probe must trigger a new probe,
+  // started against the new journal revision, instead of waiting for a poll.
+  if (probing.has(key)) { if (afterReceipt) trailing.add(key); return }
   journal.expire(key)
   const probe = journal.observation(key)
   probing.add(key)
@@ -30,7 +34,7 @@ async function reconcile(key: string, q: Question) {
     const value = await act({type:'permission-state',question:q.id,hash:q.requestHash},AbortSignal.timeout(16_000))
     journal.reconcile(probe,value)
   } catch { journal.reconcile(probe,{state:'unknown'}) }
-  finally { probing.delete(key) }
+  finally { probing.delete(key); if (trailing.delete(key)) void reconcile(key,q) }
 }
 
 type PermissionAction = 'allow' | 'deny' | 'dismiss' | 'terminal' | 'review' | 'advice'
@@ -46,10 +50,10 @@ export function usePermissionProgress(q: Question) {
     return ()=>clearInterval(timer)
   },[key,pending])
   const start = async (action: PermissionAction, body: Action) => {
-    if (!key) return false
+    if (!key || q.inventoryStale || q.approval?.state === 'checking') return false
     const s=getState()
     const matches=(candidate?:Question)=>candidate?.id===q.id && candidate?.requestHash===q.requestHash &&
-      candidate?.to===q.to && !candidate?.closed && candidate?.sent===undefined
+      candidate?.to===q.to && candidate?.inventoryRevision===q.inventoryRevision && !candidate?.inventoryStale && candidate?.approval?.state !== 'checking' && !candidate?.closed && candidate?.sent===undefined
     if(!s.snapshotFresh || !(s.snap?.needs?.some(n=>matches(n.question)) ||
         Object.entries(s.chats).some(([chat,c])=>s.chatFresh[chat] && !c.readError && c.messages.some(m=>matches(m.question))))) return false
     const attempt = journal.begin(key,action,q.approval)
@@ -62,7 +66,7 @@ export function usePermissionProgress(q: Question) {
     } catch(e) {
       journal.finish(attempt, e instanceof Error && ['TimeoutError','AbortError'].includes(e.name) ? 'timeout' : e instanceof HttpError && e.status===400 && q.permissionLocal === true ? 'failed' : 'uncertain')
       return false
-    } finally { void reconcile(key,q) }
+    } finally { void reconcile(key,q,true) }
   }
   return {key,entry,start,blocked:(action: PermissionAction)=>permissionBlocked(entry,action),
     decision:permissionFeedback(entry,'decision'), advice:permissionFeedback(entry,'advice'),

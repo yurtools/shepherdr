@@ -5,6 +5,7 @@ import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
 import {element,byId,handler,built} from './fake-gpui';
 import {RefreshLane} from '../core/pane-refresh.js';
+import {DiffPreparation, EMPTY_DIFF} from '../core/changes-diff.js';
 import {remoteConnection} from '../core/remote-session.js';
 const refreshView=readFileSync(new URL('../lib/pane-refresh-view.js',import.meta.url),'utf8').replace(/^import[^\n]+\n/gm,'').replaceAll('export function','function');
 const stamp=(root:string,ino='1')=>[root,'1',ino];
@@ -22,23 +23,24 @@ const deferred=()=>{let resolve:any;const promise=new Promise<any>(r=>resolve=r)
 const repo=(root:string,path='same.txt')=>({root,name:root.split('/').pop(),branch:'main',identity:identity(root),head:HEAD,hasHead:true,receipt:'b'.repeat(64),count:1,files:[{path,status:'M',fresh:false,add:1,del:1}]});
 function harness(){
  let space:any={active:true,id:'space-a',folder:'/projects',machine:null},roots:any={},storage=new Map<string,string>(),link='machine-1',connected=true,notifications=0;
- const timers:number[]=[];
+ const timers:number[]=[],virtualLists:any[]=[];
+ let sleep=(ms:number)=>new Promise<void>(r=>setTimeout(r,ms)), sleeps=0;
  const tasks:Promise<any>[]=[];const calls:any[]=[];let backend:any=async(p:any)=>response(p.folder,[repo(p.folder+'/a'),repo(p.folder+'/b')]);
- const cx:any={notify(){notifications++},stop_propagation(){},focus_handle:()=>({}),spawn:(f:any)=>{const p=Promise.resolve(f(cx));tasks.push(p);return p},timer:{every(ms:number){timers.push(ms)}}};
+ let view:any, lastRows:any, diffPreparations=0;
+ const cx:any={notify(){notifications++;if(view?.rows!==lastRows){lastRows=view?.rows;diffPreparations++}},sleep:(ms:number)=>{sleeps++;expect(ms).toBe(0);return sleep(ms)},stop_propagation(){},focus_handle:()=>({}),spawn:(f:any)=>{const p=Promise.resolve(f(cx));tasks.push(p);return p},timer:{every(ms:number){timers.push(ms)}}};
  const factory=()=>element('div');
- const Class=new Function('api',`const {View,div,v_flex,h_flex,InputState,Input,Scrollbar,v_virtual_list,spaces,shared,exec,readTextFile,appHome,theme,settings,projectFolder,localStorage,hc,RefreshLane,remoteConnection}=api;const TEXT={label:12},RADIUS={control:6,card:8},red=()=> '#f00';${refreshView};${source};return WorkspaceChanges;`)({
-  View:class{},div:factory,v_flex:factory,h_flex:factory,v_virtual_list:factory,Input:{new:factory},Scrollbar:{vertical:factory},
+ const Class=new Function('api',`const {View,div,v_flex,h_flex,InputState,Input,Scrollbar,v_virtual_list,spaces,shared,exec,readTextFile,appHome,theme,settings,projectFolder,localStorage,hc,RefreshLane,DiffPreparation,EMPTY_DIFF,remoteConnection}=api;const TEXT={label:12},RADIUS={control:6,card:8},red=()=> '#f00';${refreshView};${source};return WorkspaceChanges;`)({
+  View:class{},div:factory,v_flex:factory,h_flex:factory,v_virtual_list:(id:any,count:any,height:any,key:any,render:any)=>{virtualLists.push({id,count,height,key,render});return factory()},Input:{new:factory},Scrollbar:{vertical:factory},
   InputState:{new:()=>{let value='',handlers:any={}; return {release(){},value:()=>value,set_value:(s:string)=>{value=s;handlers.change?.({},cx)},on:(event:string,f:any)=>{handlers[event]=f},handlers}}},
   spaces:()=>[space],shared:()=>roots,exec:async(...args:any[])=>{calls.push(args);const payload=JSON.parse(args[1][2]);const value=await backend(payload,args[2]);return value?.stdout!==undefined?value:wire(value)},
-  RefreshLane,remoteConnection,hc:async()=>wire({machines:[{name:space.machine,state:connected?'connected':'disconnected',id:link,session:'fixture'}]}),
+  RefreshLane,DiffPreparation,EMPTY_DIFF,remoteConnection,hc:async()=>wire({machines:[{name:space.machine,state:connected?'connected':'disconnected',id:link,session:'fixture'}]}),
   readTextFile:async()=> '# Python source',appHome:()=>'/app',theme:()=>({}),settings:()=>({}),projectFolder:async()=>roots[space.id]||space.folder,
   localStorage:{getItem:(k:string)=>storage.get(k),setItem:(k:string,v:string)=>storage.set(k,v)}});
- const view=new Class();let preparations=0,diffPreparations=0;
+ view=new Class();let preparations=0;lastRows=view.rows;
  if(view.prepareList){const prepare=view.prepareList;view.prepareList=()=>{preparations++;return prepare.call(view)}}
- const setLines=view.setLines;view.setLines=(lines:any)=>{diffPreparations++;return setLines.call(view,lines)};
  view.init({},cx);
  const settle=async()=>{for(let n=0;n<tasks.length;n++)await tasks[n]};
- return {view,cx,calls,settle,setSpace:(s:any)=>space={active:true,...s},setRoots:(r:any)=>roots=r,setBackend:(f:any)=>backend=f,type:(s:string)=>view.input.set_value(s),get value(){return view.input.value()},setLink:(s:string)=>link=s,setConnected:(b:boolean)=>connected=b,metrics:()=>({notifications,preparations,diffPreparations,reads:calls.length}),timers,storage};
+ return {view,cx,calls,settle,virtualLists,setSleep:(f:typeof sleep)=>sleep=f,get sleeps(){return sleeps},setSpace:(s:any)=>space={active:true,...s},setRoots:(r:any)=>roots=r,setBackend:(f:any)=>backend=f,type:(s:string)=>view.input.set_value(s),get value(){return view.input.value()},setLink:(s:string)=>link=s,setConnected:(b:boolean)=>connected=b,metrics:()=>({notifications,preparations,diffPreparations,reads:calls.length}),timers,storage};
 }
 test('the Changes panel uses space roots rather than focused terminal cwd and preserves machine in backend calls',async()=>{
  const h=harness();await h.settle();expect(h.calls[0][2].on).toBe(null);expect(JSON.parse(h.calls[0][1][2]).folder).toBe('/projects');
@@ -355,4 +357,159 @@ test('large verified preview sends only bounded owner receipts in the explicit c
  const call=h.calls.find(c=>JSON.parse(c[1][2]).command==='commit');expect(call).toBeDefined();
  expect(call[1][2].length).toBeLessThan(1024);expect(JSON.parse(call[1][2]).expected.diff).toEqual({path:'same.txt',receipt:'c'.repeat(64)});
  expect(h.value).toBe('Large preview');
+});
+
+// One real pending promise per synthetic sleep, controlled by the test. After
+// the pause, subsequent sleep calls use timers (not resolved microtasks).
+function pausePreparation(h:ReturnType<typeof harness>){
+ const gate=deferred(),entered=deferred();
+ let first=true;
+ h.setSleep((ms:number)=>{
+  if(first){first=false;entered.resolve(true);return gate.promise}
+  return new Promise<void>(r=>setTimeout(r,ms));
+ });
+ return {entered:entered.promise,resume:()=>gate.resolve()};
+}
+const dense=(label:string,count=1500,width=1000)=>Array.from({length:count},(_,i)=>'+'+label+String(i).padEnd(width-label.length-1,'\t'));
+const selected=()=>({root:'/projects/a',path:'same.txt',folder:'/projects'});
+const snapshot=(p:any,a=repo('/projects/a'))=>response(p.folder,[a,repo('/projects/b')]);
+const commits=(h:ReturnType<typeof harness>)=>h.calls.filter(c=>JSON.parse(c[1][2]).command==='commit');
+
+test('large same-scope preparation retains the whole old diff and draft; one newest trailing read wins atomically',async()=>{
+ const h=harness();await h.settle();h.view.select('/projects/a',h.cx);h.type('Keep draft');
+ let lines=['+before'],digest='c'.repeat(64),reads=0;
+ h.setBackend((p:any)=>p.command==='snapshot'?snapshot(p):p.command==='diff'?(reads++,preview(p,lines,{receipt:digest})):{error:'No write expected'});
+ h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+ const old=h.view.rows,width=h.view.diffWidth,open=h.view.open,input=h.view.input,guard=h.view.commitGuard();
+ const lane=h.view.context.diff,rev=lane.contentRevision;
+ const first=pausePreparation(h);lines=dense('not latest');digest='d'.repeat(64);
+ h.view.pick('/projects/a','same.txt',h.cx);await first.entered;
+ expect(h.view.rows).toBe(old);expect(h.view.diffWidth).toBe(width);expect(lane.contentRevision).toBe(rev);
+ expect(lane.good.data.receipt).toBe('c'.repeat(64));expect(lane.phase).toBe('refreshing');expect(h.view.permitsCommit(guard)).toBe(false);
+ reset();h.view.render(h.cx);expect(byId('changes-repo-diff-x')).toBeDefined();
+ expect(built.some(e=>e.calls.some(([n,a]:any)=>n==='child'&&String(a[0]).includes('Refreshing')))).toBe(true);
+ const oldVirtual=h.virtualLists.filter(l=>l.id==='changes-repo-diff').at(-1);
+ expect(oldVirtual.count).toBe(1);expect(oldVirtual.key(0)).toBe('0');
+ h.type('New draft during preparation');h.view.commit(h.cx,guard);
+ for(let i=0;i<10;i++)h.view.pick('/projects/a','same.txt',h.cx);
+ await flush();expect(reads).toBe(2);expect(lane.dirty).toBe(true);
+ lines=dense('latest',1500);digest='e'.repeat(64);
+ first.resume();await h.settle();
+ expect(reads).toBe(3);expect(lane.contentRevision).toBe(rev+1);expect(lane.good.data.receipt).toBe(digest);
+ expect(h.view.rows).toHaveLength(1500);expect(h.view.rows.every((r:any)=>r.text.startsWith('latest'))).toBe(true);
+ expect(h.view.diffWidth).toBe(lane.good.data.prepared.width);expect(h.view.diffWidth).toBeGreaterThan(width);
+ expect(h.view.open).toBe(open);expect(h.view.input).toBe(input);expect(h.value).toBe('New draft during preparation');
+ expect(lane.phase).toBe('ready');expect(commits(h)).toHaveLength(0);expect(h.view.permitsCommit(guard)).toBe(false);
+ // A deferred old range still owns its original text; new ranges have the
+ // same index keys, heights and scroll IDs. No eager handler registration.
+ reset();oldVirtual.render({start:0,end:1});
+ expect(built.some(e=>e.calls.some(([n,a]:any)=>n==='child'&&a[0]==='before'))).toBe(true);
+ expect(built.flatMap(e=>e.calls.filter(([n]:any)=>String(n).startsWith('on_')))).toEqual([]);
+ reset();h.view.render(h.cx);
+ const nextVirtual=h.virtualLists.filter(l=>l.id==='changes-repo-diff').at(-1);
+ expect(nextVirtual.height).toBe(oldVirtual.height);expect(nextVirtual.key(0)).toBe(oldVirtual.key(0));expect(nextVirtual.count).toBe(1500);
+ reset();nextVirtual.render({start:1499,end:1500});
+ expect(built.some(e=>e.calls.some(([n,a]:any)=>n==='child'&&a[0]===h.view.rows[1499].text))).toBe(true);
+ expect(h.sleeps).toBeGreaterThan(20);
+ // Authority-only change reuses rows/width but revokes the old receipt.
+ const rows=h.view.rows,guard2=h.view.commitGuard(),prepared=lane.good.data.prepared;
+ digest='f'.repeat(64);h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+ expect(h.view.rows).toBe(rows);expect(lane.good.data.prepared).toBe(prepared);expect(lane.contentRevision).toBe(rev+1);
+ expect(lane.good.data.receipt).toBe(digest);expect(h.view.permitsCommit(guard2)).toBe(false);
+});
+test('superseded preparation followed by failure retains last verified rows and equal recovery reuses them',async()=>{
+ const h=harness();await h.settle();h.view.select('/projects/a',h.cx);h.type('Retain draft');
+ let lines:any[]=['+verified'],failure=false;
+ h.setBackend((p:any)=>p.command==='snapshot'?snapshot(p):failure?{error:'Synthetic read failed'}:preview(p,lines));
+ h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+ const old=h.view.rows,width=h.view.diffWidth,guard=h.view.commitGuard(),lane=h.view.context.diff,checked=lane.checkedAt;
+ lines=dense('superseded',128);const gate=pausePreparation(h);
+ h.view.pick('/projects/a','same.txt',h.cx);await gate.entered;
+ failure=true;h.view.pick('/projects/a','same.txt',h.cx);await flush();gate.resume();await h.settle();
+ expect(lane.phase).toBe('stale');expect(lane.checkedAt).toBe(checked);
+ expect(h.view.rows).toBe(old);expect(h.view.diffWidth).toBe(width);expect(h.value).toBe('Retain draft');expect(h.view.permitsCommit(guard)).toBe(false);
+ failure=false;lines=['+verified'];h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+ expect(h.view.rows).toBe(old);expect(lane.phase).toBe('ready');expect(h.view.permitsCommit(guard)).toBe(false);
+ lines=[...dense('valid prefix',128),null];h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+ expect(lane.phase).toBe('stale');expect(h.view.rows).toBe(old);
+ lines=[...dense('valid prefix',128),'+'+'x'.repeat(4000)];h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+ expect(lane.phase).toBe('stale');expect(h.view.rows).toBe(old);
+});
+test('selected repository receipt change during preparation retires its attempt, then recaptures current authority',async()=>{
+ const h=harness();await h.settle();h.view.select('/projects/a',h.cx);h.type('Keep draft');
+ let lines=['+old'],a=repo('/projects/a'),diffReceipt='c'.repeat(64);let reads=0;
+ h.setBackend((p:any)=>p.command==='snapshot'?snapshot(p,a):(reads++,preview(p,lines,{receipt:diffReceipt})));
+ h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+ const old=h.view.rows,guard=h.view.commitGuard(),lane=h.view.context.diff;
+ const gate=pausePreparation(h);lines=dense('old receipt',200);diffReceipt='d'.repeat(64);
+ h.view.pick('/projects/a','same.txt',h.cx);await gate.entered;
+ a={...a,receipt:'e'.repeat(64)};lines=['+new receipt'];diffReceipt='f'.repeat(64);h.view.refresh(h.cx);
+ await flush();expect(lane.phase).toBe('stale');expect(lane.dirty).toBe(true);expect(h.view.rows).toBe(old);
+ gate.resume();await h.settle();
+ expect(reads).toBe(3);expect(h.view.rows.map((r:any)=>r.text)).toEqual(['new receipt']);
+ expect(lane.good.data.receipt).toBe(diffReceipt);expect(h.view.permitsCommit(guard)).toBe(false);expect(h.value).toBe('Keep draft');
+});
+test('file, space root, repository HEAD, disconnect, link and close retire pending preparation without stale overwrite',async()=>{
+ for(const variant of ['file','root','head','disconnect','link','close']){
+  const h=harness();await h.settle();
+  if(variant==='link'||variant==='disconnect'){h.setSpace({id:'remote/s',machine:'remote',folder:'/projects'});h.view.refresh(h.cx);await h.settle()}
+  let a=repo('/projects/a'),lines=['+old'],head=HEAD;
+  h.setBackend((p:any)=>p.command==='snapshot'?snapshot(p,a):preview(p,lines,{head:p.root.endsWith('/a')?head:HEAD}));
+  h.view.select('/projects/a',h.cx);h.type('Draft');h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+  const old=h.view.context.diff,rows=h.view.rows,revision=old.contentRevision;
+  lines=dense('discard me',128);const gate=pausePreparation(h);h.view.pick('/projects/a','same.txt',h.cx);await gate.entered;
+  lines=['+replacement'];
+  if(variant==='file'){h.view.pick('/projects/b','same.txt',h.cx)}
+  if(variant==='root'){h.setRoots({'space-a':'/new-root'});h.setBackend((p:any)=>p.command==='snapshot'?response(p.folder,[]):preview(p,lines));h.view.refresh(h.cx)}
+  if(variant==='head'){head='1'.repeat(40);a={...a,head};h.view.refresh(h.cx)}
+  if(variant==='disconnect'){h.setConnected(false);h.view.refresh(h.cx)}
+  if(variant==='link'){h.setLink('machine-2');h.view.refresh(h.cx)}
+  if(variant==='close')h.view.close();
+  await flush();gate.resume();await h.settle();
+  expect(old.contentRevision).toBe(revision);
+  if(variant==='disconnect'){expect(old.disposed).toBe(false);expect(old.phase).toBe('stale');expect(h.view.rows).toBe(rows)}
+  else {
+   expect(old.disposed).toBe(true);
+   expect(h.view.rows.map((r:any)=>r.text)).toEqual(['file','head'].includes(variant)?['replacement']:[]);
+  }
+  expect(commits(h)).toHaveLength(0);
+ }
+});
+test('a linked connection changed only during slicing cannot publish its earlier read',async()=>{
+ const h=harness();await h.settle();h.setSpace({id:'remote/s',machine:'remote',folder:'/projects'});h.view.refresh(h.cx);await h.settle();
+ let lines=['+old'];
+ h.setBackend((p:any)=>p.command==='snapshot'?snapshot(p):preview(p,lines));
+ h.view.pick('/projects/a','same.txt',h.cx);await h.settle();const old=h.view.context.diff;
+ lines=dense('old link',128);const gate=pausePreparation(h);h.view.pick('/projects/a','same.txt',h.cx);await gate.entered;
+ h.setLink('replacement-link');gate.resume();await h.settle();
+ expect(old.disposed).toBe(true);expect(h.view.rows).toEqual([]);expect(h.view.open).toBeNull();expect(h.view.context.snapshot.phase).toBe('error');
+});
+
+test('first legal capped preview stays pending, then publishes every row and width together',async()=>{
+ const h=harness();await h.settle();
+ const lines=['@@ -1,1500 +1,1500 @@',...Array.from({length:1500},(_,i)=>'+'+String(i).padEnd(3999,'x'))];
+ h.setBackend((p:any)=>p.command==='snapshot'?snapshot(p):preview(p,lines));
+ const gate=pausePreparation(h);h.view.pick('/projects/a','same.txt',h.cx);await gate.entered;
+ const lane=h.view.context.diff;expect(lane.phase).toBe('pending');expect(lane.good).toBeNull();
+ expect(h.view.rows).toBe(EMPTY_DIFF.rows);expect(h.view.diffWidth).toBe(300);
+ reset();h.view.render(h.cx);expect(built.some(e=>e.calls.some(([n,a]:any)=>n==='child'&&a[0]==='Diff: Reading…'))).toBe(true);
+ gate.resume();await h.settle();expect(lane.phase).toBe('ready');expect(h.view.rows).toHaveLength(1501);
+ expect(h.view.diffWidth).toBe(28050);expect(h.view.rows[1500].text).toBe(lines[1500].slice(1));
+});
+test('the synchronous publication fence rejects a scope replaced after the reader finished',async()=>{
+ const h=harness();await h.settle();let lines=['+old'];
+ h.setBackend((p:any)=>p.command==='snapshot'?snapshot(p):preview(p,lines));
+ h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+ const lane=h.view.context.diff,old=h.view.rows,rev=lane.contentRevision,change=lane.change;
+ let changes=0;
+ // Interpose exactly at the lane's final change transaction, after the
+ // async reader's own last check. No actual host or Git access.
+ lane.change=function(onChange:any,update:any){
+  if(++changes===2)h.setRoots({'space-a':'/new-root'});
+  return change.call(this,onChange,update);
+ };
+ lines=['+never publish'];h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+ expect(changes).toBe(2);expect(lane.contentRevision).toBe(rev);expect(h.view.rows).toBe(old);
+ h.setBackend((p:any)=>response(p.folder,[]));h.view.refresh(h.cx);await h.settle();
+ expect(lane.disposed).toBe(true);expect(h.view.rows).toEqual([]);
 });

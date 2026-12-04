@@ -44,6 +44,44 @@ coalescing, presentation and dispatch authority. The accepted native and web
 consumers, targeted Chat/Tasks presentation work, unchanged readers and measured
 limits are documented there.
 
+## Native Chat / Terminal switching
+
+The pane header posts an exact, nonce-bound view intent. The persistent
+`tabs-tasks` controller owns it through source-header disposal. It checks live
+space/tab/pane inventories, terminal lifetime and foreground, known account/session
+metadata and local Feature binding, not the rendered header's cached lists.
+A retained shell is not a running agent. Only one structural admission runs
+at once; repeated presses do not queue another swap.
+
+Herdr App 0.1.20 reports `terminal.keep` and `terminal.park` admission before
+model completion. The controller waits for the exact mounted replacement in the
+original tab (including the relative leaf order after implicit-target keep)
+before relabeling or retiring the source. It checks the label and Feature
+receipts and observes removal, ownership and core keep afterward. An uncertain
+receipt leaves the surviving views in place. Retry from an exact surviving
+view reconciles the original transaction; a lost placement receipt cannot
+authorize a second placement. A controller reload does not replay commands.
+The legacy Feature catalog has no atomic view CAS, and the host has no
+conditional, atomic pane replacement or keep target; the checks are refusal
+fences, not guarantees against a simultaneous external host mutation.
+Account/session metadata may be absent for an ordinary newly started agent;
+the switch never resumes or launches it to infer a session.
+
+Companion Terminal views need Herdr's usual display shell. The controller
+confirms the parked agent projection before retiring its Chat; an already
+mounted owner cannot be projected into another leaf by this host. The primary
+owner remains untouched. Linked/native Feature gates and the existing
+not-yet-started Assistant action remain separate.
+
+Run `bun test test/native/native-switch.test.ts` in its own process for the
+exact header and controller replay with inert host tripwires, including
+delayed placements, stale events, reconnect, rejected receipts and burst
+metrics. Its model clock and Bun timings are not native frame or input latency.
+No provider, live Herdr command, permission or policy helper is used.
+Atomic replacement, pane geometry/zoom, draft persistence at disposal and
+actual paint/input latency require independent P2/host work; this switch does
+not change the reader, retained Task panel or permission presentation.
+
 ## Native multi-repository Changes
 
 `mods/workspace-changes/main.js` owns the panel; `repositories.py` provides bounded
@@ -72,6 +110,36 @@ diff again before staging, using SHA-256 receipts over complete canonical read
 results to keep the command arguments bounded. The lane uses exact full
 equality keys. This is a refusal fence, not an atomic Git
 transaction or a review of every file byte.
+
+Native diff presentation is prepared by `core/changes-diff.js` (copied into
+the mod by `bin/sync-shared`). The old tab expansion's whitespace and UTF-16
+widths are preserved; a no-tab line no longer scans every suffix. Preparation
+runs within the selected diff read transaction, at most 64 rows or 64 KiB
+of input UTF-16 units per step, with a 2 ms cooperative target checked
+between lines (one line is bounded to 4,000 units). The caller yields through
+`await cx.sleep(0)` between steps, not a resolved-promise loop or a worker.
+Equal full line strings reuse the immutable presentation reference as the
+lane-local content key; a changed receipt still revokes old authority. New
+rows, width and receipt are published in the same transaction only after the
+current scope, repository receipt, link, lane epoch and revisions match.
+A newer request coalesces to one trailing read; cancellation/retirement
+prevents a deferred result from publishing. A changed large diff shows
+quiet progress over the last complete same-source rows. No Git command,
+write operation, collector limit or polling interval has changed.
+
+For bounded, fictional preparation timing, extract the accepted base's
+Changes `main.js` with `git show <base>:mods/workspace-changes/main.js`
+into a scratch file, then run
+`node test/fixtures/changes-diff-benchmark.mjs <scratch/main.js> native 20`
+or use `node` instead of `native` for the real timer-loop proxy.
+The native runner uses only inert, sequential scratch `herdr-app check`
+processes without changing HOME or initializing Changes. It compares the
+original actual setter and the current pure slices in the interpreter,
+including cold and warmed operations and finite competing work between
+slices. It stops after three consecutive interrupted trials without a
+success. Its synchronous native checks do not exercise actual continuations,
+layout, paint, scroll, pointer or clipboard events. The Node proxy exercises
+timer continuations with the same inputs, not GPUI.
 
 Run `node test/fixtures/changes-refresh-replay.mjs "$PWD" --assert-resilient`
 for the SHEP-107 Changes schedule (synthetic transport/frame proxy). Pass an
@@ -151,6 +219,39 @@ Manual dispatch defaults to targeted. Unknown scope never silently selects a ful
 `herdr-app check <mod folder>`
 needs the window's runtime and runs a mod's `init()` for real (it can reach the live app): only on a person's
 machine, and never for `shepherdr-settings` (its init pushes settings to other machines).
+
+### Native Files row budget
+
+Run the isolated `bun test test/native/files-refresh.test.ts` (or the root
+service suite, which runs its wrapper). For an inert native description check,
+copy `mods/workspace-files` to scratch, rename its `main.js` to `files.js`,
+copy `test/fixtures/files-refresh-native.js` as `main.js`, and run
+`herdr-app check <scratch> --print-spec`. This materializes ready, stale and
+missing descriptions with no real Files init or action.
+
+For the SHEP-128 before/after row budget, archive the accepted SHA into a
+scratch directory, then run:
+
+```bash
+python3 test/fixtures/files-row-benchmark.py <accepted archive> "$PWD" <scratch results.json>
+```
+
+The driver runs sequential hidden checks with fictional rows: flat 50/200/500,
+three folders of 500 files (1,503 rows), and 5,000 admitted nested rows. Each
+folder stays within its 500-entry limit. Twenty fresh check processes per
+condition, stopping after two failed checks per version/condition; failures
+are censored, never treated as a timing. It records cold row-only descriptions
+(the SHEP-125 boundary), then whole Files eager views, with/without a 40-row
+builder warm-up and with/without 20,000 bounded adjacent foreground arithmetic
+iterations. The latter is a modest synthetic busy callback, not sustained
+system load. Median, nearest-rank p95, max, successful sample count, failures
+and actual eager row counts are recorded. The changed fixture also times each
+data-generator step and final publication separately; the sum excludes
+cooperative waits. It does not execute the live scan, timers, scope lookup,
+or pointer/keyboard events. Do not run other heavy work during these checks.
+Keep HOME and HERDR_APP_HOME unchanged for the inert native runtime; do not
+start a normal Herdr window, install the branch or check the real mod init.
+The check cannot establish actual layout/paint latency or scroll/focus pixels.
 
 ### Permission-card interaction checks
 

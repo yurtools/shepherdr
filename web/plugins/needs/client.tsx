@@ -44,7 +44,7 @@ function Slot({ held, snap }: { held: HeldNeed; snap: Snapshot }) {
         <span data-need-where className="min-w-0 truncate">{[machine, place?.name].filter(Boolean).join(' · ')}{off ? " · can't reach it now" : ''}</span>
         <LinkButton onClick={() => (need.task ? openTask(need.task) : goChat(need.chat))}>Open chat</LinkButton>
       </div>
-      {gone ? <CardShell title={need.question?.title ?? (need.secret ? `Secret: ${need.secret.name}` : `${need.task ?? 'Agent'} waited for a reply`)}><span className="text-fg2">No longer waiting</span></CardShell> : <NeedCard need={need} snap={snap} />}
+      {gone ? <CardShell title={need.question?.title ?? (need.secret ? `Secret: ${need.secret.name}` : `${need.task ?? 'Agent'} waited for a reply`)}><span className="text-fg2">{need.question?.requestHash ? "No longer listed here. Check the original chat for its status." : "No longer waiting"}</span></CardShell> : <NeedCard need={need} snap={snap} />}
     </div>
   )
 }

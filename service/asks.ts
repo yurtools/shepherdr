@@ -4,11 +4,12 @@
 // whichever answers first wins (the hook reads one answer, then the card closes everywhere). Another machine's agents
 // (the web served from a machine other than theirs) ask in that machine's data/chat-asks: read and answered through
 // herdr-core's link.
-import { watch, readdirSync, readFileSync, writeFileSync, renameSync, existsSync, statSync, linkSync, unlinkSync } from "node:fs";
+import { watch, readdirSync, readFileSync, writeFileSync, renameSync, existsSync, statSync, linkSync, unlinkSync, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import { DATA, appHome, writable } from "./paths.ts";
 import * as A from "../core/asks.js";
-import { PERMISSION_OBSERVE, permissionObservation, permissionKey, permissionLane } from "../core/permission-presentation.js";
+import { permissionKey, permissionLane } from "../core/permission-presentation.js";
+import { RefreshLane } from "../core/pane-refresh.js";
 import type { Hub } from "./hub.ts";
 import { note as noteUsage } from "./usage.ts";
 
@@ -16,15 +17,146 @@ const { words, permissionStatus, requestHash, allow, deny, answers, annotationsO
 const dir = () => join(appHome(), "data", "chat-asks");
 const ID = /^[\w.-]+$/;
 const MACHINE = /^[\w.-]+$/;
-// On another machine (its folder by its own home): each request still waiting, one line each ("req", its id, its JSON),
-// then how each id given has ended ("end", its id, the hook's or a card's words).
+// Read-only, framed inventory. Unlike a glob/line stream, a failed list,
+// vanished row, truncated output or missing receipt slot cannot look empty.
+// Keep the hook's existing req/ans/end formats on both machines.
 const THERE = 'd="${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/chat-asks"';
-const LIST = `${THERE}
-for f in "$d"/req/*.json; do [ -f "$f" ] || continue; n=\${f##*/}; n=\${n%.json}; [ -f "$d/ans/$n.json" ] && continue
-  printf 'req\\t%s\\t' "$n"; tr '\\n\\t' '  ' < "$f"; echo
-  if [ -f "$d/req/$n.status" ]; then printf 'status\\t%s\\t' "$n"; tr '\\n\\t' '  ' < "$d/req/$n.status"; echo; fi
-  if [ -f "$d/req/$n.advice" ]; then printf 'advice\\t%s\\t' "$n"; tr '\\n\\t' '  ' < "$d/req/$n.advice"; echo; fi; done
-for n in "$@"; do [ -f "$d/end/$n" ] && printf 'end\\t%s\\t%s\\n' "$n" "$(head -n 1 "$d/end/$n")"; done; exit 0`;
+const INVENTORY = String.raw`
+import json, os, re, sys
+root, *ended = sys.argv[1:]
+def optional(path):
+    try:
+        if not os.path.isfile(path):
+            os.stat(path)
+            raise ValueError("Not a regular file")
+        with open(path, encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        return None
+def stamp(path):
+    s = os.stat(path)
+    return [s.st_dev, s.st_ino]
+def sample():
+    req = os.path.join(root, "req")
+    ans = os.path.join(root, "ans")
+    end = os.path.join(root, "end")
+    scope = [stamp(p) for p in (req, ans, end)]
+    names = sorted(n for n in os.listdir(req) if n.endswith(".json"))
+    answered = set(os.listdir(ans))
+    os.listdir(end)
+    rows = []
+    for name in names:
+        ident = name[:-5]
+        if not re.fullmatch(r"[\w.-]+", ident):
+            raise ValueError("Invalid request identity")
+        base = os.path.join(req, ident)
+        if not os.path.isfile(base + ".json"):
+            raise ValueError("Invalid request record")
+        with open(base + ".json", encoding="utf-8") as f:
+            at = os.fstat(f.fileno()).st_mtime * 1000
+            text = f.read()
+        if name in answered and not os.path.isfile(os.path.join(ans, name)):
+            raise ValueError("Invalid answer record")
+        rows.append([ident, text, at, name in answered, optional(base + ".status"), optional(base + ".advice")])
+    receipts = []
+    for ident in ended:
+        if not re.fullmatch(r"[\w.-]+", ident):
+            raise ValueError("Invalid receipt identity")
+        try:
+            path = os.path.join(end, ident)
+            if not os.path.isfile(path):
+                os.stat(path)
+                raise ValueError("Invalid end record")
+            with open(path, encoding="utf-8") as f:
+                receipts.append([ident, f.readline().strip(), os.fstat(f.fileno()).st_mtime * 1000])
+        except FileNotFoundError:
+            receipts.append([ident, None, None])
+    return [scope, names, rows, receipts]
+before = sample()
+if before != sample():
+    raise ValueError("Requests changed during read")
+print(json.dumps({"complete": True, "names": before[1], "rows": before[2], "ends": before[3]}))
+`;
+const LIST = `${THERE}; script=$1; shift; exec python3 -c "$script" "$d" "$@"`;
+const UNAVAILABLE = "Current requests could not be verified.";
+const UNKNOWN_END = "No longer waiting";
+const LATE_MS = 120_000;
+const LIMIT = 200;
+// A very new request can appear before its request-bound status sidecar.
+// This is a bounded observation grace, not an inferred policy decision.
+const CHECK_GRACE_MS = 300;
+type Receipt = { how: string; at: number };
+const utf8 = new TextDecoder("utf-8", {fatal:true});
+const readText = (path:string) => utf8.decode(readFileSync(path));
+type Sample = { source?: string; rows: Ask[]; answered: Set<string>; receipts: Map<string, Receipt> };
+const optional = (path: string) => {
+  try { if(!statSync(path).isFile())throw Error(UNAVAILABLE); return readText(path); }
+  catch (e: any) { if (e?.code === 'ENOENT') return null; throw e; }
+};
+function localSample(ended: string[]) {
+  const root = dir(), req = join(root,"req"), ans = join(root,"ans"), end = join(root,"end");
+  const sample = () => {
+    const scope = [req,ans,end].map(p => { const st=statSync(p); if (!st.isDirectory()) throw Error(UNAVAILABLE); return [st.dev,st.ino]; });
+    const names = readdirSync(req).filter(n=>n.endsWith('.json')).sort();
+    const answered = new Set(readdirSync(ans));
+    readdirSync(end);
+    const rows = names.map(n => {
+      const id=n.slice(0,-5), base=join(req,id), path=join(req,n);
+      const st=statSync(path);
+      if (!st.isFile() || answered.has(n) && !statSync(join(ans,n)).isFile()) throw Error(UNAVAILABLE);
+      return [id,readText(path),st.mtimeMs,answered.has(n),optional(base+'.status'),optional(base+'.advice')];
+    });
+    const ends = ended.map(id => {
+      const path=join(end,id), text=optional(path);
+      return text===null?[id,null,null]:[id,text.split('\n')[0].trim(),statSync(path).mtimeMs];
+    });
+    return {scope,names,rows,ends};
+  };
+  const first=sample();
+  if(JSON.stringify(first)!==JSON.stringify(sample())) throw Error(UNAVAILABLE);
+  return {complete:true,names:first.names,rows:first.rows,ends:first.ends};
+}
+function decodeSample(value: any, ended: string[], machine?: string, source?: string, settle=true): Sample {
+  if(value?.complete!==true || !Array.isArray(value.names) || !Array.isArray(value.rows) || !Array.isArray(value.ends)) throw Error(UNAVAILABLE);
+  const names=new Set<string>();
+  for(const name of value.names){
+    if(typeof name!=='string'||!name.endsWith('.json')||!ID.test(name.slice(0,-5))||names.has(name))throw Error(UNAVAILABLE);
+    names.add(name);
+  }
+  const rows: Ask[]=[], answered=new Set<string>(), ids=new Set<string>(), receipts=new Map<string,Receipt>(), slots=new Set<string>();
+  for(const row of value.rows) {
+    if(!Array.isArray(row)||row.length!==6)throw Error(UNAVAILABLE);
+    const [local,text,fileAt,closed,status,advice]=row;
+    if(typeof local!=='string'||!ID.test(local)||!names.has(local+'.json')||ids.has(local)||typeof text!=='string'||!Number.isFinite(fileAt)||typeof closed!=='boolean'||
+       [status,advice].some(x=>x!==null&&typeof x!=='string'))throw Error(UNAVAILABLE);
+    const req=JSON.parse(text);
+    if(!req||typeof req!=='object'||Array.isArray(req)||typeof req.tool_name!=='string'||!req.tool_name.trim())throw Error(UNAVAILABLE);
+    const w=words(req);
+    if(w.kind==='questions'&&!w.questions?.length)throw Error(UNAVAILABLE);
+    ids.add(local);
+    const id=machine?`${machine}/${local}`:local;
+    if(closed)answered.add(id);
+    let approval=permissionStatus(req,status??undefined,advice??undefined,local);
+    // Absence of a sidecar is briefly neutral ONLY for newly published
+    // permissions. Bad or mismatched metadata already reports unknown.
+    const age=Date.now()-fileAt;
+    const settling=settle&&approval?.state==='unknown'&&status===null&&age>=0&&age<CHECK_GRACE_MS;
+    if(settling)approval={state:'checking',text:'Checking permission status…',attention:false};
+    rows.push({id,terminal:machine?`${machine}/${local.split('.')[0]}`:local.split('.')[0],at:machine?askAt(local):fileAt,fileAt,req,words:w,approval,source,
+      ...(settling?{settlingUntil:fileAt+CHECK_GRACE_MS}:{}),...(machine?{machine,local}:{})});
+  }
+  if(ids.size!==names.size)throw Error(UNAVAILABLE);
+  for(const row of value.ends) {
+    if(!Array.isArray(row)||row.length!==3)throw Error(UNAVAILABLE);
+    const [id,how,at]=row;
+    if(!ended.includes(id)||slots.has(id)||!(how===null&&at===null||typeof how==='string'&&Number.isFinite(at)))throw Error(UNAVAILABLE);
+    slots.add(id);
+    if(how?.trim())receipts.set(machine?`${machine}/${id}`:id,{how:how.trim(),at});
+  }
+  if(slots.size!==new Set(ended).size)throw Error(UNAVAILABLE);
+  return {source,rows,answered,receipts};
+}
+function sampleKey(s: Sample) {return JSON.stringify([s.source,s.rows,[...s.answered],[...s.receipts]]);}
 // An answer there, as answer() writes one here: how it went (end/<id>), then the answer (stdin) in place at once.
 const ANSWER = `${THERE}; mkdir -p "$d/ans" "$d/end"; [ -f "$d/req/$1.json" ] || exit 3
 python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])) == json.loads(sys.argv[2]) else 3)' "$d/req/$1.json" "$3" || exit 3
@@ -33,27 +165,37 @@ ln "$tmp" "$d/ans/$1.json"; result=$?; rm -f "$tmp"; [ "$result" = 0 ] || exit 3
 [ -z "$2" ] || printf '%s\\n' "$2" > "$d/end/$1"`;
 
 /** machine and local: another machine's ask, by that machine's name and its own id there (its id here: <machine>/<local>) */
-export type Ask = { id: string; terminal: string; at: number; req: any; words: any; approval?: any; machine?: string; local?: string };
+export type Ask = { id: string; terminal: string; at: number; req: any; words: any; approval?: any; machine?: string; local?: string;
+  fileAt?: number; source?: string; stale?: boolean; inventoryRevision?: string; settlingUntil?: number };
 
-/** An ask that closed, as the window's chat keeps it for its quiet line ("✓ Run: npm test · Allowed in the chat"):
- *  what it asked and how it went (the hook's end/<id>, else "No longer waiting"), at its moment. */
-export type AskEnd = { id: string; terminal: string; title: string; how: string; at: number; kind: string };
+/** Creation order and observed closure are different clocks. The latter
+ * bounds late receipt reads even for a request that waited half an hour. */
+export type AskEnd = { id: string; terminal: string; title: string; how: string; at: number; kind: string;
+  endedAt?: number; requestHash?: string; fileAt?: number; source?: string; ambiguous?: boolean };
 const ENDS = join(DATA, "ask-ends.json");
-// When an ask was made: its id is <terminal>.<seconds>.<pid> (ask-hook.sh), at the end of that second (the window's askAt)
 const askAt = (id: string) => { const p = id.split("."); const s = Number(p[p.length - 2]); return Number.isFinite(s) && s > 1e9 ? s * 1000 + 999 : Date.now(); };
+const identity = (a: Ask, e: AskEnd) => e.id===a.id && e.requestHash===requestHash(a.req) && e.source===a.source;
 
 export class Asks {
   open = new Map<string, Ask>();
-  /** closed asks, newest last, the last 200 (kept across restarts in the service's data) */
-  ends: AskEnd[] = (() => { try { return JSON.parse(readFileSync(ENDS, "utf8")) ?? []; } catch { return []; } })();
+  /** The last 200 verified closures, including receipt reconciliation across service restart. */
+  ends: AskEnd[] = (() => { try { const rows=JSON.parse(readFileSync(ENDS, "utf8")); return Array.isArray(rows)?rows.filter(e=>e&&typeof e.id==="string"&&typeof e.terminal==="string"&&typeof e.how==="string"&&Number.isFinite(e.at)).slice(-LIMIT):[]; } catch { return []; } })();
   private listeners = new Set<() => void>();
   private hub: Hub | null = null;
   private watched: () => string[] = () => [];
-  private polling = false;
   private operations = new Set<string>();
-  // A remote listing that started before delivery may arrive after the
-  // answer receipt. Do not re-open that exact hook from its old listing.
-  private remoteClosed = new Map<string, number>();
+  private lanes = new Map<string, RefreshLane>();
+  private publication = crypto.randomUUID();
+  private owners = new Map<string,string>();
+  private watches = new Map<string,{stamp:string;watcher:FSWatcher}>();
+  private running = false;
+  private localTimer?: ReturnType<typeof setInterval>;
+  private remoteTimer?: ReturnType<typeof setInterval>;
+  private unlisten?: () => void;
+  private remoteEpoch=0;
+  private soon: ReturnType<typeof setTimeout> | null = null;
+  private due = Infinity;
+  private grace = new Map<string,ReturnType<typeof setTimeout>>();
 
   async permissionOperation<T>(id: string, hash: string, action: string, run: () => Promise<T>) {
     const key = `${permissionKey(id,hash)}:${permissionLane(action)}`;
@@ -62,154 +204,258 @@ export class Asks {
     try { return await run(); } finally { this.operations.delete(key); }
   }
 
-  /** A fresh, read-only reconciliation of the original hook. A cached open
-   * card or failed remote transport never counts as a fresh observation. */
+  /** A fresh exact read, independent of the projected card. Never interpret
+   * a transport failure, invalid inventory or changed link as closure. */
   async observe(id: string, hash: string) {
     if (!/^[a-f0-9]{64}$/.test(hash)) return {state:'unknown'};
     const [machine,local,...rest] = id.includes('/') ? id.split('/') : ['',id];
     if (rest.length || !ID.test(local) || machine && !MACHINE.test(machine)) return {state:'unknown'};
     const key = permissionKey(id,hash), active = this.operations.has(`${key}:decision`) || this.operations.has(`${key}:advice`);
-    if (machine) {
-      if (!this.hub) return {state:'unknown'};
-      const r = await this.hub.call<{code:number;stdout:string}>('machine.exec',{on:machine,argv:['sh','-c',`${THERE}; set -- "$d" "$1"\n${PERMISSION_OBSERVE}`,'observe',local],timeout:10},15_000).catch(()=>null);
-      return r?.code === 0 ? {...permissionObservation(Buffer.from(r.stdout,'base64').toString('utf8'),hash,local),active} : {state:'unknown'};
-    }
-    const path = join(dir(),'req',`${local}.json`), ans = join(dir(),'ans',`${local}.json`);
     try {
-      if (!statSync(join(dir(),'req')).isDirectory()) return {state:'unknown'};
-      if (existsSync(ans) || !existsSync(path)) return {state:'closed'};
-      const text = readFileSync(path,'utf8'), req = JSON.parse(text);
-      if (requestHash(req) !== hash) return {state:'replaced'};
-      const sidecar = (kind:string) => { try {return readFileSync(join(dir(),'req',`${local}.${kind}`),'utf8');} catch {return undefined;} };
-      const approval = permissionStatus(req,sidecar('status'),sidecar('advice'),local);
-      if (existsSync(ans) || !existsSync(path)) return {state:'closed'};
-      if (readFileSync(path,'utf8') !== text) return {state:'unknown'};
-      return {state:'open',approval,active};
+      const sample = machine ? await this.remoteSample(machine,[],false,this.owners.get(machine)) : decodeSample(localSample([]),[],undefined,undefined,false);
+      const a=sample.rows.find(a=>a.id===id);
+      const state=!a?'closed':requestHash(a.req)!==hash?'replaced':sample.answered.has(id)?'closed':'open';
+      // A confirmed closure from this independent read warrants a new
+      // inventory observation now, not a four/three-second timer wait.
+      if(state!=='open') {
+        if(machine)void this.pollMachine(machine);else void this.read();
+        return {state};
+      }
+      return {state:'open',approval:a?.approval,active};
     } catch { return {state:'unknown'}; }
   }
 
-  /** The closed asks of an agent, for its chat's quiet lines. */
-  endsOf(terminal: string) { return this.ends.filter((e) => e.terminal === terminal); }
+  of(terminal: string) { return [...this.open.values()].filter(a=>a.terminal===terminal); }
 
-  private ended(a: Ask, known?: string) {
-    if (this.ends.some((e) => e.id === a.id)) return;
-    let how = known ?? "";
-    if (!a.machine) try { how = readFileSync(join(dir(), "end", a.id), "utf8").trim(); } catch {}
-    this.ends = [...this.ends, { id: a.id, terminal: a.terminal, title: a.words?.title ?? "", how: how || "No longer waiting", at: askAt(a.id), kind: a.words?.kind ?? "" }].slice(-200);
-    // Usage insights (service/usage.ts): how long it waited, and whether it was answered in the agent's terminal
-    noteUsage("ask", { type: a.words?.kind || undefined, ms: Math.max(0, Date.now() - askAt(a.id) + 999), ...(/terminal/i.test(how) ? { from: "terminal" } : {}) });
-    try { writeFileSync(`${ENDS}.tmp`, JSON.stringify(this.ends)); renameSync(`${ENDS}.tmp`, ENDS); } catch {}
+  endsOf(terminal: string) {
+    const machine=terminal.includes('/')?terminal.split('/')[0]:null;
+    return this.ends.filter(e=>e.terminal===terminal && (!machine || !e.source || this.owners.get(machine)===e.source));
+  }
+
+  private changed() { for(const fn of this.listeners)fn(); }
+  private saveEnds() {
+    try {writeFileSync(writable(`${ENDS}.tmp`),JSON.stringify(this.ends));renameSync(writable(`${ENDS}.tmp`),writable(ENDS));}catch{}
+  }
+  private recent(e: AskEnd) {
+    return e.how===UNKNOWN_END && !e.ambiguous && !!e.requestHash && Number.isFinite(e.endedAt) &&
+      Date.now()-e.endedAt!>=0 && Date.now()-e.endedAt!<LATE_MS;
+  }
+  private receiptIds(machine: string) {
+    return [...new Set([...this.open.values()].filter(a=>(a.machine??'')===machine).map(a=>a.local??a.id)
+      .concat(this.ends.filter(e=>this.recent(e)&&(machine?e.id.startsWith(machine+'/') : !e.id.includes('/'))).map(e=>machine?e.id.slice(machine.length+1):e.id)))].filter(id=>ID.test(id));
+  }
+  private receiptFor(a: {fileAt?:number}, receipt?: Receipt) {
+    // The original hook publishes the end at the original unique ID.
+    // Do not adopt a receipt older than the sampled creation file.
+    return receipt && a.fileAt!==undefined && receipt.at>=a.fileAt ? receipt.how : undefined;
+  }
+  private ended(a: Ask, known?: string, ambiguous=false) {
+    if (this.ends.some(e=>identity(a,e))) return false;
+    const how=known||UNKNOWN_END, endedAt=Date.now();
+    this.ends=[...this.ends,{id:a.id,terminal:a.terminal,title:a.words?.title??"",kind:a.words?.kind??"",how,at:a.at,endedAt,
+      requestHash:requestHash(a.req),fileAt:a.fileAt,source:a.source,...(ambiguous?{ambiguous:true}:{})}].slice(-LIMIT);
+    this.saveEnds();
+    noteUsage("ask",{type:a.words?.kind||undefined,ms:Math.max(0,endedAt-a.at),...(/terminal/i.test(how)?{from:"terminal"}:{})});
+    return true;
   }
 
   on(fn: () => void) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
 
+  // Watch all three hook surfaces: ending via an answer or a late receipt
+  // need not change req/ immediately. Periodic double reads recover missed
+  // watches and re-arm replaced/missing directories without inventing ends.
   start() {
-    const req = join(dir(), "req");
-    if (existsSync(req)) watch(req, () => this.read());
-    setInterval(() => this.read(), 4000);
-    this.read();
+    this.running=true;
+    this.localTimer??=setInterval(()=>void this.read(),4000);
+    return this.read();
   }
-
-  /** Also another machine's asks: of the agents whose chats pages show (watched: their addresses), every 3 s. */
-  remote(hub: Hub, watched: () => string[]) {
-    this.hub = hub;
-    this.watched = watched;
-    setInterval(() => void this.poll().catch(() => {}), 3000);
-  }
-
-  private async poll() {
-    if (!this.hub || this.polling) return;
-    this.polling = true;
-    try {
-      for (const [k,at] of this.remoteClosed) if (Date.now()-at>60_000) this.remoteClosed.delete(k);
-      const recent = (e: AskEnd) => e.how === "No longer waiting" && e.id.includes("/") && Date.now() - e.at < 120_000;
-      const machines = new Set(this.watched().filter((a) => a.includes("/")).map((a) => a.split("/")[0]));
-      // one open from a machine no page shows any more still closes once it says so
-      for (const a of this.open.values()) if (a.machine) machines.add(a.machine);
-      for (const e of this.ends) if (recent(e)) machines.add(e.id.split("/")[0]);
-      let changed = false;
-      for (const m of machines) {
-        if (!MACHINE.test(m)) continue;
-        const asked = [...this.open.values()].filter((a) => a.machine === m).map((a) => a.local!);
-        const late = this.ends.filter((e) => recent(e) && e.id.startsWith(`${m}/`)).map((e) => e.id.slice(m.length + 1));
-        const r = await this.hub.call<{ code: number; stdout: string }>("machine.exec", { on: m, argv: ["sh", "-c", LIST, "sh", ...asked, ...late], timeout: 10 }, 15_000).catch(() => null);
-        // out of reach: what is open stays as it was
-        if (r?.code !== 0) continue;
-        const reqs = new Map<string, string>(), ends = new Map<string, string>(), statuses = new Map<string, string>(), advice = new Map<string, string>();
-        for (const line of Buffer.from(r.stdout, "base64").toString("utf8").split("\n")) {
-          const [kind, id, ...rest] = line.split("\t");
-          if (!id || !ID.test(id)) continue;
-          if (kind === "req") reqs.set(id, rest.join("\t"));
-          else if (kind === "status") statuses.set(id, rest.join("\t"));
-          else if (kind === "advice") advice.set(id, rest.join("\t"));
-          else if (kind === "end" && rest.join("\t").trim()) ends.set(id, rest.join("\t").trim());
-        }
-        for (const [local, body] of reqs) {
-          const id = `${m}/${local}`;
-          try {
-            const req = JSON.parse(body);
-            if (this.remoteClosed.has(permissionKey(id,requestHash(req))!)) continue;
-            const old = this.open.get(id), approval = permissionStatus(req, statuses.get(local), advice.get(local), local);
-            const next = { id, terminal: `${m}/${local.split(".")[0]}`, at: old?.at ?? askAt(local), req, words: words(req), approval, machine: m, local };
-            if (JSON.stringify(old) !== JSON.stringify(next)) { this.open.set(id, next); changed = true; }
-          } catch {}
-        }
-        for (const local of asked) if (!reqs.has(local)) {
-          const a = this.open.get(`${m}/${local}`);
-          if (!a) continue;
-          this.open.delete(a.id);
-          this.ended(a, ends.get(local));
-          changed = true;
-        }
-        for (const e of this.ends) if (recent(e) && e.id.startsWith(`${m}/`) && ends.get(e.id.slice(m.length + 1))) { e.how = ends.get(e.id.slice(m.length + 1))!; changed = true; }
-      }
-      if (changed) for (const fn of this.listeners) fn();
-    } finally {
-      this.polling = false;
-    }
-  }
-
-  /** What waits now. The id is <terminal>.<seconds>.<pid> (ask-hook.sh). */
-  private read() {
-    // another machine's are poll()'s
-    const next = new Map<string, Ask>([...this.open].filter(([, a]) => a.machine));
-    let names: string[] = [];
-    try { names = readdirSync(join(dir(), "req")).filter((n) => n.endsWith(".json")); } catch {}
-    for (const n of names) {
-      const id = n.slice(0, -5);
-      if (!ID.test(id) || existsSync(join(dir(), "ans", n))) continue;
+  private ensureWatches() {
+    if(!this.running)return;
+    for(const path of [dir(),join(dir(),'req'),join(dir(),'ans'),join(dir(),'end')]) {
+      let stamp='';
+      try{const st=statSync(path);if(st.isDirectory())stamp=`${st.dev}:${st.ino}`;}catch{}
+      const old=this.watches.get(path);
+      if(old?.stamp===stamp)continue;
+      old?.watcher.close();this.watches.delete(path);
+      if(!stamp)continue;
       try {
-        const req = JSON.parse(readFileSync(join(dir(), "req", n), "utf8"));
-        let metadata; try { metadata = readFileSync(join(dir(), "req", `${id}.status`), "utf8"); } catch {}
-        let advice; try { advice = readFileSync(join(dir(), "req", `${id}.advice`), "utf8"); } catch {}
-        if (existsSync(join(dir(), "ans", n)) || !existsSync(join(dir(), "req", n))) continue;
-        next.set(id, { id, terminal: id.split(".")[0], at: this.open.get(id)?.at ?? statSync(join(dir(), "req", n)).mtimeMs, req, words: words(req), approval: permissionStatus(req, metadata, advice, id) });
-      } catch {}
+        const watcher=watch(path,()=>this.scheduleLocal(20));
+        watcher.on('error',()=>{watcher.close();if(this.watches.get(path)?.watcher===watcher)this.watches.delete(path);this.scheduleLocal(20);});
+        this.watches.set(path,{stamp,watcher});
+      }catch{}
     }
-    let changed = next.size !== this.open.size || [...next].some(([k, v]) => JSON.stringify(this.open.get(k)) !== JSON.stringify(v));
-    // gone: its quiet line, with how it went
-    for (const [id, a] of this.open) if (!next.has(id)) this.ended(a);
-    // the hook writes how a moment after the request goes: a line still saying "No longer waiting" learns it
-    for (const e of this.ends) if (e.how === "No longer waiting" && Date.now() - e.at < 120_000) {
-      try { const how = readFileSync(join(dir(), "end", e.id), "utf8").trim(); if (how) { e.how = how; changed = true; } } catch {}
-    }
-    this.open = next;
-    if (changed) for (const fn of this.listeners) fn();
+  }
+  private scheduleLocal(delay: number) {
+    if(!this.running)return;
+    const due=Date.now()+delay;
+    if(this.soon&&this.due<=due)return;
+    if(this.soon)clearTimeout(this.soon);
+    this.due=due;
+    this.soon=setTimeout(()=>{this.soon=null;this.due=Infinity;void this.read();},delay);
   }
 
-  of(terminal: string) { return [...this.open.values()].filter((a) => a.terminal === terminal); }
+  remote(hub: Hub, watched: () => string[]) {
+    this.hub=hub;this.watched=watched;
+    this.unlisten=hub.on?.(e=>{
+      if(e.type!=='reset')return;
+      this.remoteEpoch++;
+      for(const [m,lane] of this.lanes)if(m)lane.unavailable(UNAVAILABLE,()=>this.publish(m,lane));
+      if(hub.up)void this.poll();
+    });
+    this.remoteTimer=setInterval(()=>void this.poll(),3000);
+  }
 
+  /** Retire read lanes/watches (also used by inert fixtures). */
+  stop() {
+    this.running=false;
+    if(this.localTimer)clearInterval(this.localTimer);
+    if(this.remoteTimer)clearInterval(this.remoteTimer);
+    if(this.soon)clearTimeout(this.soon);
+    this.unlisten?.();
+    for(const {watcher} of this.watches.values())watcher.close();
+    this.watches.clear();
+    for(const timer of this.grace.values())clearTimeout(timer);
+    this.grace.clear();
+    for(const lane of this.lanes.values())lane.dispose();
+    this.lanes.clear();
+    this.owners.clear();
+    this.localTimer=this.remoteTimer=undefined;this.soon=null;this.due=Infinity;
+    this.remoteEpoch++;
+  }
+
+  private async ownerOf(machine: string) {
+    if(!this.hub||this.hub.up===false)throw Error(UNAVAILABLE);
+    const list=await this.hub.call<{machines:any[]}>('machine.list',{},5000);
+    const matches=list.machines.filter(m=>m.name===machine&&m.state==='connected'&&m.id);
+    if(matches.length!==1)throw Error(UNAVAILABLE);
+    return JSON.stringify([matches[0].id,matches[0].session??null]);
+  }
+  private async remoteSample(machine: string, ended: string[], settle=true, expectedOwner?: string) {
+    if(!this.hub||!MACHINE.test(machine))throw Error(UNAVAILABLE);
+    const epoch=this.hub.connectionEpoch, generation=this.remoteEpoch, source=await this.ownerOf(machine);
+    // A retained row/receipt is bound to the machine owner, not just its
+    // displayed link name. No absence from a replacement link closes it.
+    if(expectedOwner!==undefined&&expectedOwner!==source)throw Error(UNAVAILABLE);
+    const r=await this.hub.call<{code:number;stdout:string}>('machine.exec',{on:machine,argv:['sh','-c',LIST,'inventory',INVENTORY,...ended],timeout:10},15_000);
+    if(r?.code!==0||typeof r.stdout!=='string'||source!==await this.ownerOf(machine)||epoch!==this.hub.connectionEpoch||generation!==this.remoteEpoch)throw Error(UNAVAILABLE);
+    const sample=decodeSample(JSON.parse(utf8.decode(Buffer.from(r.stdout,'base64'))),ended,machine,source,settle);
+    return sample;
+  }
+  private lane(machine: string) {
+    let lane=this.lanes.get(machine);
+    if(!lane)this.lanes.set(machine,lane=new RefreshLane(machine||dir()));
+    return lane;
+  }
+  private async poll() {
+    const machines=new Set(this.watched().filter(a=>a.includes('/')).map(a=>a.split('/')[0]));
+    for(const a of this.open.values())if(a.machine)machines.add(a.machine);
+    for(const e of this.ends)if(this.recent(e)&&e.id.includes('/'))machines.add(e.id.split('/')[0]);
+    for(const [m,lane] of this.lanes)if(m&&!machines.has(m)){lane.dispose();this.lanes.delete(m);this.owners.delete(m);}
+    await Promise.all([...machines].filter(m=>MACHINE.test(m)).map(m=>this.pollMachine(m)));
+  }
+  private async pollMachine(machine: string) {
+    const lane=this.lane(machine);
+    await lane.request(async (ticket: {valid:boolean})=>{
+      const sample=await this.remoteSample(machine,this.receiptIds(machine));
+      if(!lane.current(ticket))return {ok:false,error:UNAVAILABLE};
+      const source=sample.source;
+      if(source) {
+        // A verified new owner retires the old scope, not its requests.
+        // Never turn a source replacement into a closure/history event.
+        lane.rebase(ticket,JSON.stringify([machine,source]),()=>{});
+      }
+      return {ok:true,data:sample,contentKey:sampleKey(sample),authorityKey:JSON.stringify([sample.source,sample.rows,[...sample.answered]])};
+    },()=>this.publish(machine,lane));
+  }
+
+  /** An explicit Chat refresh only observes its existing request sources.
+   * A copied worker uses the same machine inventory as its original Chat.
+   * No delivery, rule helper, or provider command is reachable here. */
+  async refreshFor(addresses: string[]) {
+    const machines=new Set(addresses.filter(a=>!a.startsWith('log:')).map(a=>a.includes('/')?a.split('/')[0]:''));
+    await Promise.all([...machines].filter(m=>!m||MACHINE.test(m)).map(m=>m?this.pollMachine(m):this.read()));
+  }
+
+  private async read() {
+    this.ensureWatches();
+    const lane=this.lane('');
+    await lane.request(async()=>{
+      const ended=this.receiptIds('');
+      const sample=decodeSample(localSample(ended),ended);
+      return {ok:true,data:sample,contentKey:sampleKey(sample),authorityKey:JSON.stringify([sample.source,sample.rows,[...sample.answered]])};
+    },()=>this.publish('',lane));
+  }
+
+  private publish(machine: string, lane: RefreshLane) {
+    if(this.lanes.get(machine)!==lane)return;
+    const inventoryRevision=`${this.publication}:${lane.epoch}:${lane.authorityRevision}`;
+    const previous=[...this.open.values()].filter(a=>(a.machine??'')===machine);
+    if(lane.phase!=='ready'||!lane.good) {
+      let changed=false;
+      for(const a of previous)if(!a.stale){this.open.set(a.id,{...a,stale:true,inventoryRevision});changed=true;}
+      if(changed)this.changed();
+      return;
+    }
+    const sample=lane.good.data as Sample;
+    const kept=new Map<string,Ask>();
+    let changed=!!machine&&this.owners.get(machine)!==sample.source&&this.ends.some(e=>e.id.startsWith(machine+'/')),journalChanged=false;
+    if(machine&&sample.source)this.owners.set(machine,sample.source);
+    const rows=new Map(sample.rows.map(a=>[a.id,a]));
+    // A reused ID with a different request hash invalidates late receipt
+    // attribution for both generations. Never let the filename alone
+    // attach a receipt to a different request/account/session.
+    for(const e of this.ends) {
+      const a=rows.get(e.id);
+      if(a&&e.source===a.source&&e.requestHash&&e.requestHash!==requestHash(a.req)&&!e.ambiguous){e.ambiguous=true;journalChanged=true;}
+    }
+    for(const a of sample.rows) {
+      if(sample.answered.has(a.id)||this.ends.some(e=>identity(a,e)))continue;
+      const old=this.open.get(a.id);
+      kept.set(a.id,old&&requestHash(old.req)===requestHash(a.req)&&old.source===a.source?{...a,at:old.at,fileAt:old.fileAt,inventoryRevision}:{...a,inventoryRevision});
+    }
+    for(const a of previous) {
+      if(machine&&a.source!==sample.source) {
+        this.open.delete(a.id);changed=true;continue;
+      }
+      const candidate=rows.get(a.id), next=kept.get(a.id);
+      if(next&&requestHash(a.req)===requestHash(next.req)&&a.source===next.source)continue;
+      const ambiguous=!!candidate&&requestHash(candidate.req)!==requestHash(a.req)||this.ends.some(e=>e.id===a.id&&e.source===a.source&&e.requestHash&&e.requestHash!==requestHash(a.req));
+      this.ended(a,ambiguous?undefined:this.receiptFor(a,sample.receipts.get(a.id)),ambiguous);
+      this.open.delete(a.id);changed=true;
+    }
+    for(const e of this.ends) {
+      if(!this.recent(e)||(machine? !e.id.startsWith(machine+'/') : e.id.includes('/')))continue;
+      // A remote receipt must come from the exact recorded machine owner,
+      // including after a service restart (not merely the same link name).
+      if(machine && (!e.source||e.source!==this.owners.get(machine)))continue;
+      if(kept.has(e.id))continue;
+      const how=this.receiptFor(e,sample.receipts.get(e.id));
+      if(how){e.how=how;changed=journalChanged=true;}
+    }
+    if(journalChanged)this.saveEnds();
+    for(const [id,a] of kept) {
+      if(JSON.stringify(this.open.get(id))!==JSON.stringify(a)){this.open.set(id,a);changed=true;}
+    }
+    if(changed)this.changed();
+    const deadline=Math.min(...[...kept.values()].map(a=>a.settlingUntil??Infinity));
+    if(Number.isFinite(deadline)){
+      const delay=Math.max(1,deadline-Date.now()+1);
+      if(!machine)this.scheduleLocal(delay);
+      else if(!this.grace.has(machine))this.grace.set(machine,setTimeout(()=>{this.grace.delete(machine);void this.pollMachine(machine);},delay));
+    }
+  }
   /** Informational requests never go through answer(), nor remove a pending card. */
   async information(id: string, hash: string, command: 'advice' | 'review' | 'cancel-advice', run: (argv: string[]) => Promise<{code: number}>, attempt?: string) {
     const ask = this.open.get(id);
     if (!ask || ask.machine || ask.words?.kind !== 'permission') throw new Error('Use the original local execution permission card.');
+    if(ask.stale)throw new Error('Current requests could not be verified. Refresh the card.');
     const path = join(dir(), 'req', `${id}.json`);
     let fresh; try { fresh = JSON.parse(readFileSync(path, 'utf8')); } catch {}
     if (!fresh || hash !== requestHash(ask.req) || hash !== requestHash(fresh) || existsSync(join(dir(), 'ans', `${id}.json`))) throw new Error('That request changed or closed. Refresh the card.');
     if (command === 'cancel-advice' && (!attempt || !/^[a-f0-9]{32}$/.test(attempt))) throw new Error('Refresh the advice attempt before cancelling.');
     const result = await run(['python3', join(appHome(), 'mods/chat/approval-policy.py'), command, '--request', path, '--terminal', ask.terminal, '--hash', hash,
       ...(command === 'cancel-advice' ? ['--attempt',attempt!] : [])]);
-    this.read();
+    await this.read();
     if (result.code !== 0) throw new Error('The information request could not be confirmed. Refresh the card and try again.');
   }
 
@@ -217,6 +463,7 @@ export class Asks {
   async answer(id: string, a: { choice?: number; choices?: number[]; note?: string; other?: string; answers?: string[]; terminal?: boolean; talk?: boolean; dismiss?: boolean; hash?: string }) {
     const ask = this.open.get(id);
     if (!ask) throw new Error("That question was answered already.");
+    if(ask.stale)throw new Error("Current requests could not be verified. Refresh the card.");
     const w = ask.words;
     if (w.kind === "permission" && a.hash !== undefined && a.hash !== requestHash(ask.req)) throw new Error("That request changed. Refresh before deciding.");
     let out: string;
@@ -251,10 +498,9 @@ export class Asks {
       const r = await this.hub?.call<{ code: number }>("machine.exec", { on: ask.machine, argv: ["sh", "-c", ANSWER, "sh", ask.local!, how ?? "", JSON.stringify(ask.req)], input: Buffer.from(out).toString("base64"), timeout: 10 }, 15_000).catch(() => null);
       if (r?.code === 3) throw new Error("That request may have changed or been answered already. Refresh before deciding.");
       if (r?.code !== 0) throw new Error(`Delivery to ${ask.machine} was not confirmed.`);
-      this.remoteClosed.set(permissionKey(id,requestHash(ask.req))!,Date.now());
       const current = this.open.get(id);
       if (current && requestHash(current.req) === requestHash(ask.req)) {
-        this.open.delete(id); this.ended(ask, how || undefined);
+        this.open.delete(id); this.ended(ask, how || (a.terminal ? "Handed back to the terminal · final result not reported" : undefined));
         for (const fn of this.listeners) fn();
       }
       return;
@@ -267,7 +513,7 @@ export class Asks {
     finally { if (existsSync(tmp)) unlinkSync(tmp); }
     if (how) writeFileSync(writable(join(dir(), "end", id)), `${how}\n`);
     this.open.delete(id);
-    this.ended(ask);
+    this.ended(ask,how || (a.terminal ? "Handed back to the terminal · final result not reported" : undefined));
     for (const fn of this.listeners) fn();
   }
 }

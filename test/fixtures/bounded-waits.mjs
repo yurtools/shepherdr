@@ -61,8 +61,8 @@ for(const file of ['mods/chat/main.js','mods/pane-chat/main.js','mods/tabs-tasks
   for(const [index,body] of commands(file).entries()) test(`${file} command loop ${index}: quiet ticks, then exactly one command`,async()=>{
     const c=clock(),d=deferred();let delivered=0,reads=0;
     const hit=()=>{delivered++;};
-    const self={box:{focus:hit},listFocus:{focus:hit},me:()=>({focused:true}),myPane:()=>null};
-    const env={nextCommand:()=>{reads++;return reads===1?d.promise:Promise.reject(STOP);},run:hit,spaces:()=>[],openHistory:hit,setShared:hit,holdKeys(){}};
+    const self={box:{focus:hit},listFocus:{focus:hit},me:()=>({focused:true,pane:"fixture-pane"}),myPane:()=>null};
+    const env={nextCommand:()=>{reads++;return reads===1?d.promise:Promise.reject(STOP);},run:hit,spaces:()=>[],focused:()=>({pane:"fixture-pane"}),openHistory:hit,setShared:hit,holdKeys(){}};
     const job=new AsyncFunction('cx',...Object.keys(env),body).call(self,c.cx,...Object.values(env)).catch(e=>{if(e!==STOP)throw e;});
     await flush();
     for(let i=0;i<3000;i++)await c.tick();

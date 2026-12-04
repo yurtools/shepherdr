@@ -287,10 +287,13 @@ export function NewsRow({ msg }: { msg: Message }) {
 
 /** an ask or start screen that closed: what it asked and how it went, quiet (the card itself is gone) */
 export function EndedRow({ msg }: { msg: Message }) {
+  // A permission hook closing (even with a recorded decision or terminal
+  // handoff) is not evidence that the requested operation succeeded.
+  const hook = msg.id.startsWith('ae:')
   return (
-    <div className={clsx('flex w-full min-w-0 items-center gap-1.5 px-1.5 py-px', quiet)}>
-      <CheckIcon className="size-3 shrink-0" />
-      <span data-text className="min-w-0 truncate">{msg.ended}</span>
+    <div className={clsx('flex w-full min-w-0 gap-1.5 px-1.5 py-px', hook ? 'items-start' : 'items-center', quiet)}>
+      {hook ? <span aria-hidden="true" className="mx-0.5 mt-1 size-2 shrink-0 rounded-full border border-current" /> : <CheckIcon className="size-3 shrink-0" />}
+      <span data-text className={clsx('min-w-0', hook ? 'break-words' : 'truncate')}>{msg.ended}</span>
     </div>
   )
 }

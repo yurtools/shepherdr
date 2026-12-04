@@ -1431,7 +1431,7 @@ export function CardShell({ title, plan, icon, action, source, head, neutral, ch
  *  in the CLI's prompt; the agent hears it was declined and carries on). A CLI's start screen has no Dismiss. */
 function questionCurrent(chat: Chat, q: Question) {
   const s = getState(), current = s.chats[chat.key]
-  if (!s.snapshotFresh) return false
+  if (!s.snapshotFresh || q.inventoryStale || q.approval?.state === 'checking') return false
   const matches = (candidate?: Question) => !!candidate && sameJson(candidate,q) && !candidate.closed && candidate.sent === undefined
   // Needs has its own independently observed request, not retained log
   // authority. A history card must still bind to the current history.
@@ -1636,10 +1636,12 @@ function StepsCard({ q, chat, source, steady }: { q: Question & { parts: NonNull
 /** steady: in Needs you, the card keeps its height while it sends */
 export function QuestionCard(props: { q: Question; chat: Chat; msg: string; from: string; source?: CardSource; steady?: boolean }) {
   const { q, chat } = props
-  const stale = useStore(s => !s.snapshotFresh || (chat.historyKey ? !!s.chats[chat.key]?.readError || !s.chatFresh[chat.key] : false))
+  const stale = useStore(s => !s.snapshotFresh || (chat.historyKey ? !!s.chats[chat.key]?.readError || !s.chatFresh[chat.key] : false)) || !!q.inventoryStale
+  const checking = q.approval?.state === 'checking' && !q.closed && q.sent === undefined
+  if (checking && !stale) return <CardShell title={q.title} source={props.source} neutral head={q.by ? {who:q.by.ref,links:[{label:"Open chat",fn:()=>goChat(q.by!.chat)}]} : undefined}><PermissionStatus status={q.approval!} /></CardShell>
   const card = q.parts && q.parts.length > 1 ? <StepsCard {...props} q={{ ...q, parts: q.parts }} /> : <OneQuestionCard key={q.requestHash ?? q.id} {...props} />
   return <div className="min-w-0 max-w-full">{stale && !q.closed && q.sent === undefined && <p role="status" className="py-1 text-xs text-need-fg">Decision not verified. Refresh the conversation.</p>}
-    <fieldset className="w-full min-w-0 max-w-full border-0 p-0" disabled={stale && !q.closed && q.sent === undefined}>{card}</fieldset></div>
+    <fieldset className="w-full min-w-0 max-w-full border-0 p-0 [&_button:disabled]:opacity-50" disabled={(stale || checking) && !q.closed && q.sent === undefined}>{card}</fieldset></div>
 }
 
 function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; chat: Chat; msg: string; from: string; source?: CardSource; steady?: boolean }) {
@@ -1703,7 +1705,7 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
   }, [composing])
   return (
     <CardShell title={q.title} plan={q.kind === 'Plan'} source={source} neutral={!!q.approval} head={sent ? undefined : askHead(q, chat, progress, ()=>mounted.current)}>
-      {q.approval && !sent ? <PermissionStatus status={q.approval} /> : null}
+      {q.approval && !sent ? <PermissionStatus status={q.inventoryStale ? {...q.approval,state:"unknown",text:"Request status unavailable",detail:"Last verified request. Decisions are disabled until a fresh read.",attention:true} : q.approval} /> : null}
       {permission ? <PermissionFeedback progress={progress} lane="decision" /> : null}
       {q.screen ? <pre className="max-h-64 overflow-auto whitespace-pre-wrap break-words text-xs text-fg2">{q.press ? q.screen.split(/(https?:\/\/\S+)/).map((part, j) => j % 2 ? <a key={j} href={part} target="_blank" rel="noreferrer" className="text-accent">{part}</a> : part) : q.screen}</pre> : null}
       {q.terminal && !sent && has('terminal') ? <button type="button" className="text-left text-accent" onClick={() => openTerminal(chat.key)}>{WORDS.openTerminal}</button> : null}
@@ -1857,7 +1859,7 @@ export function PermissionInformation({ q, progress }: { q: Question; progress: 
     void progress.start(command,{type:'permission-info',question:q.id,hash:q.requestHash!,command})
   }
   const cancel = async () => {
-    if (!canCancel || !attempt || !q.requestHash) return
+    if (!canCancel || !attempt || !q.requestHash || q.inventoryStale || q.approval?.state === 'checking') return
     setCancelState({attempt,phase:'sending'})
     try {
       const result = await act({type:'permission-info',question:q.id,hash:q.requestHash,command:'cancel-advice',attempt},AbortSignal.timeout(25_000))

@@ -369,9 +369,66 @@ and connection-row helpers. Use a new scratch directory then
 This checks eager descriptions/materialization, not layout pixels,
 real input or pointer interaction.
 
+## Bounded native Files presentation (SHEP-128)
+
+The Files consumer retains the existing per-directory and independent Git
+lanes, exact connection/scope checks, coalesced watch, ten-second fallback and
+manual Refresh. The SHEP-125 audit (accepted base
+`091e9feb2b7a811c7671af212e606aa9929c4b01`, proof
+`measure-ui-thread-work-a-e207`) measured eager Files row builders at 1.75,
+5.90 and 18.72 ms median for 50, 200 and 500 entries. Its valid 1,500 files
+plus three directories interrupted twice in native eager construction, without
+file I/O or full-view rendering.
+
+- Accepted directory revision, admission-limit or expansion changes request
+  a new data-only projection. Admission uses the scan's existing depth/name
+  ordering and limits (500 per folder, 5,000 total); depth-first display
+  order, directory-first sibling ordering and depth 40 are unchanged.
+  Preparation advances at most 64 directory, row or stack-pop units per
+  slice, using `cx.sleep(0)` between slices. This is cooperative foreground
+  work, not a worker thread. A directory slice may copy up to 500 admitted
+  references. The latest request replaces unfinished work; no old scope or
+  partially prepared projection publishes.
+- The row/path index and frozen descriptors contain data, not GPUI elements
+  or cached callbacks. Equal reads, equal stale recovery, status/progress,
+  Git-only changes and page turns do not re-flatten the tree. Only a complete
+  projection replaces the retained one; a failed preparation can be retried
+  on the next verified read. Git decorations still use their own latest
+  verified payload and stale state.
+- Native eager rows are limited to 40 per description. Folder status details
+  are also page-bounded; root/Git status and a count of off-page folder errors
+  remain visible. The installed native virtual-list primary callback supplies
+  only a key, not modifiers. Ordinary row click and secondary-press handlers
+  preserve Shift+open and the exact right-click location. No virtual-layout
+  handler registration or host API/budget change.
+- The retained scroll handle keeps ordinary in-page scroll. Page navigation
+  resets/reveals by direct child index; on publication the controller
+  anchors the top visible path and in-page row offset where possible, then
+  a surviving ancestor or neighbour. The host can reveal a row but does not
+  provide an absolute pixel scroll setter. Selection persists independently;
+  **+ Pane** can verify a selected file on another page, or in a collapsed
+  folder using the existing read-only parent verification.
+- Each rendered row must match its immutable descriptor, accepted directory
+  payload, page revision and active scope/tab; ancestor directories must
+  still match the source and be expanded. Actions additionally need the
+  current lane authority and existing remote-link recheck. An old row
+  cannot borrow newer authority while the replacement is prepared. Git
+  freshness is not file navigation authority.
+
+Reproduction: the guarded `test/native/files-refresh.test.ts` controller
+fixture (also run by `service/files-refresh.test.ts`) walks every page at
+50/200/500/1,503/5,000 entries, checks depth/admission, page/selection/scroll
+intent and retained callbacks, and covers the existing refresh schedules,
+watch disposal, external/partial changes and scope/link replacement. Copy the
+same test into an archive of the accepted base: the five bounded eager-row
+assertions fail there. The native description fixture and benchmark are
+described in [Development](develop.md#native-files-row-budget). Neither a
+mocked controller nor hidden eager check establishes native paint, scroll
+pixels, keyboard focus or pointer latency.
+
 ## Next consumers (separate feature tasks)
 
-1. **Files**: add lane for machine + exact project root + generation, with
+1. **Files** (implemented; see [bounded native Files presentation](#bounded-native-files-presentation-shep-128)): add lane for machine + exact project root + generation, with
    independent directory/Git-mark completeness. Replace its busy-drop with
    the trailing latch. Strict read failure retains only that root's tree.
    Keep expansion, selected path, scroll and open-document/draft state;

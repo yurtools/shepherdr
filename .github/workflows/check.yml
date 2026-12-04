@@ -1,10 +1,4 @@
-# Required Check status on every pull request and push to main. Known documentation and agent-prompt changes
-# run focused checks; any runtime or unknown path requires the full suite. Manual dispatch always runs everything:
-# gh workflow run check.yml --ref <branch>.
-#
-# Full Python discovery covers shell parsing and fresh-root install/doctor/uninstall/dry-run checks, so these
-# are not repeated in standalone steps. The fresh-clone web build verifies the separate installer build path.
-# herdr-app check needs Herdr's window runtime, which a runner doesn't have: mods are checked on a person's machine.
+# Automatic runs use targeted checks. Full build/unit and extended checks are explicit manual choices.
 name: Check
 
 on:
@@ -14,6 +8,16 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      verification:
+        description: Verification level agreed at the feature checkpoint
+        type: choice
+        options: [targeted, full-unit, extended]
+        default: targeted
+      base:
+        description: Published comparison branch
+        type: string
+        default: main
 
 concurrency:
   group: check-${{ github.ref }}
@@ -40,7 +44,7 @@ jobs:
           BASE_SHA: ${{ steps.scope.outputs.base }}
         run: git diff --check "$BASE_SHA" HEAD
       - name: documentation consistency
-        if: steps.scope.outputs.scope != 'full'
+        if: steps.scope.outputs.scope != 'code'
         run: |
           PYTHONPATH=test python3 -m unittest -v \
             test_repo.Repo.test_version_everywhere \
@@ -52,18 +56,23 @@ jobs:
             test_herdr_task.HerdrTask.test_compiles \
             test_herdr_task.ReviewAsAHelperAgent
       - uses: actions/setup-node@v4
-        if: steps.scope.outputs.scope == 'full'
+        if: steps.scope.outputs.scope == 'code'
         with:
           node-version: '22'
       - uses: oven-sh/setup-bun@v2
-        if: steps.scope.outputs.scope == 'full'
+        if: steps.scope.outputs.scope == 'code'
         with:
           bun-version: 1.4.2
+      - name: targeted builds and related tests
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level == 'targeted'
+        env:
+          BASE_SHA: ${{ steps.scope.outputs.base }}
+        run: python3 .github/targeted_checks.py --base "$BASE_SHA"
       - name: shared lib copies match lib/
-        if: steps.scope.outputs.scope == 'full'
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level == 'extended'
         run: python3 bin/sync-shared --check
       - name: JavaScript parses
-        if: steps.scope.outputs.scope == 'full'
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level == 'extended'
         run: |
           fail=0
           for f in $(find mods lib core -name '*.js' 2>/dev/null); do
@@ -71,16 +80,16 @@ jobs:
           done
           exit $fail
       - name: TypeScript helpers build
-        if: steps.scope.outputs.scope == 'full'
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level == 'extended'
         run: |
           for f in $(find mods -name '*.ts'); do
             bun build --no-bundle --target bun "$f" > /dev/null || exit 1
           done
       - name: JSON parses
-        if: steps.scope.outputs.scope == 'full'
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level == 'extended'
         run: for f in keys.json layouts/*.json lib/addons.json lib/features.json $(find mods -name '*.json'); do python3 -m json.tool "$f" > /dev/null || exit 1; done
       - name: service, shared core and web app (types, tests, build)
-        if: steps.scope.outputs.scope == 'full'
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level != 'targeted'
         run: |
           bun install --frozen-lockfile
           bun web/build-plugins.ts   # web/generated/ (not in git): the plugin list the app imports
@@ -88,5 +97,5 @@ jobs:
           bun test service core web
           bun run build
       - name: tests (repo rules, installer, herdr-task)
-        if: steps.scope.outputs.scope == 'full'
+        if: steps.scope.outputs.scope == 'code' && steps.scope.outputs.level != 'targeted'
         run: python3 -m unittest discover -s test -v

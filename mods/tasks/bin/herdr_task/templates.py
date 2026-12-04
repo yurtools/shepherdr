@@ -160,6 +160,10 @@ SCOPED_CHECK_RULE = (
 )
 WORKER_MD = WORKER_MD.replace("- Run the project's checks before you say you're done.", SCOPED_CHECK_RULE)
 
+WORKER_MD_BEFORE_FEATURE_VERIFICATION = WORKER_MD
+FEATURE_VERIFICATION_RULE = "- For code changes, build affected components and run targeted unit tests against accepted prerequisites, using the configured build service when available. Follow the space's branch-push permissions for offload. Documentation-only changes need document checks without a runtime rebuild. Full builds, all-unit-test runs and extended CI are separate checkpoint choices; do not add them automatically to every task. Record the tested commit, comparison base, prerequisite/dependency identities, commands, scope and result."
+WORKER_MD = WORKER_MD.replace(SCOPED_CHECK_RULE, SCOPED_CHECK_RULE + "\n" + FEATURE_VERIFICATION_RULE)
+
 REVIEWER_MD_BEFORE_SUBAGENT = """You review one Herdr task's work before it can merge. Read only: never edit files, commit or push.
 - Read the task, then the diff of its branch against its base, and run the project's checks.
 - Report each finding with a level: blocker (wrong, breaks something, or unsafe), major (should be fixed before merging), minor (a nit or a later improvement).
@@ -197,7 +201,9 @@ REVIEWER_SANDBOX_RULE = (
 REVIEWER_MD = REVIEWER_MD.replace(
     "- Read the task, then the diff of its branch against its base, and run the project's checks.",
     REVIEWER_CHECK_RULE).replace(REVIEWER_SANDBOX.strip(), REVIEWER_SANDBOX_RULE)
-OLD_REVIEWERS = (REVIEWER_MD_BEFORE_SCOPED_CHECKS, REVIEWER_MD_BEFORE_SUBAGENT,
+REVIEWER_MD_BEFORE_FEATURE_VERIFICATION = REVIEWER_MD
+REVIEWER_MD = REVIEWER_MD.replace(REVIEWER_CHECK_RULE, REVIEWER_CHECK_RULE + "\n" + '- Assess evidence against the chosen verification scope and accepted prerequisites. Documentation-only changes do not require runtime builds. Missing targeted evidence justifies a focused request; a review or pull request does not itself require full builds or extended CI.')
+OLD_REVIEWERS = (REVIEWER_MD_BEFORE_FEATURE_VERIFICATION, REVIEWER_MD_BEFORE_SCOPED_CHECKS, REVIEWER_MD_BEFORE_SUBAGENT,
                  REVIEWER_MD_BEFORE_FEEDBACK, REVIEWER_MD_BEFORE_SANDBOX)
 
 
@@ -211,7 +217,7 @@ OLD_WORKER_READY = """You work on one Herdr task. Stay within the task's scope a
 - When the work is finished, run the `herdr-task ready` command given at the end of your brief, with a short summary. That puts the task in Ready for the person, who accepts it. Never mark a task done yourself.
 """
 OLD_WORKER_MD = OLD_WORKER_READY.split("- When the work is finished")[0]
-OLD_WORKERS = (WORKER_MD_BEFORE_SCOPED_CHECKS, WORKER_MD_BEFORE_MEMORY, WORKER_MD_BEFORE_RECEIPTS, WORKER_MD_BEFORE_ACCOUNTS, WORKER_MD_BEFORE_ASK, WORKER_MD_BEFORE_OFTEN, WORKER_MD_BEFORE_SUGGEST, WORKER_MD_BEFORE_COMMAND, WORKER_MD_BEFORE_FEEDBACK, WORKER_MD_BEFORE_SUBAGENTS, WORKER_MD_BEFORE_LEFT, WORKER_MD_BEFORE_DETAILS, WORKER_MD_BEFORE_CUT, WORKER_MD_BEFORE_ESTIMATE, WORKER_MD_BEFORE_SUMMARY, WORKER_MD_BEFORE_GATE, WORKER_MD_BEFORE_TEMPLATES, WORKER_MD_BEFORE_NEWS, OLD_WORKER_READY, OLD_WORKER_MD, OLD_WORKER_MD.replace(OLD_WORKER_MD.split("\n")[0], OLD_WORKER_FIRST), OLD_WORKER_REVIEW)
+OLD_WORKERS = (WORKER_MD_BEFORE_FEATURE_VERIFICATION, WORKER_MD_BEFORE_SCOPED_CHECKS, WORKER_MD_BEFORE_MEMORY, WORKER_MD_BEFORE_RECEIPTS, WORKER_MD_BEFORE_ACCOUNTS, WORKER_MD_BEFORE_ASK, WORKER_MD_BEFORE_OFTEN, WORKER_MD_BEFORE_SUGGEST, WORKER_MD_BEFORE_COMMAND, WORKER_MD_BEFORE_FEEDBACK, WORKER_MD_BEFORE_SUBAGENTS, WORKER_MD_BEFORE_LEFT, WORKER_MD_BEFORE_DETAILS, WORKER_MD_BEFORE_CUT, WORKER_MD_BEFORE_ESTIMATE, WORKER_MD_BEFORE_SUMMARY, WORKER_MD_BEFORE_GATE, WORKER_MD_BEFORE_TEMPLATES, WORKER_MD_BEFORE_NEWS, OLD_WORKER_READY, OLD_WORKER_MD, OLD_WORKER_MD.replace(OLD_WORKER_MD.split("\n")[0], OLD_WORKER_FIRST), OLD_WORKER_REVIEW)
 
 # Fingerprints recognize earlier unedited defaults without embedding their integration-specific guidance.
 OLD_WORKER_DIGESTS = {

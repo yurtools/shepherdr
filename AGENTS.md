@@ -75,13 +75,18 @@ How to run, build and lay out the code: [docs/develop.md](docs/develop.md).
 - Header layout checks: the web app keeps its pinned-lists and sidebar state across page loads, so a stub page can
   start with leftovers; set localStorage then reload, or use a new port. Never `pkill -f` a stub: it matches your own
   shell.
-- GitHub reports the required Check result on every pull request to main and every push to main
-  (`.github/workflows/check.yml`). Known documentation changes run consistency checks; agent-prompt changes also
-  run focused template checks. Any runtime or unknown path, and manual dispatches, require the full suite.
-  `.github/check_scope.py` selects the scope. Merging waits for Check; a failure's log is `gh run view <run> --log-failed`.
-- If a PR has no visible Check run after the normal trigger delay, inspect the exact task head with
-  `gh api repos/<repo>/commits/<sha>/check-runs`; the PR rollup can be empty. If no Check is queued or running
-  for that head, dispatch the existing workflow with `gh workflow run check.yml --ref <branch>` and verify its head SHA.
+- Ordinary code tasks build the affected components and run targeted unit tests against accepted prerequisites.
+  Reuse valid results for unchanged inputs. Documentation-only changes need document checks without runtime builds.
+- GitHub reports the required Check status on pull requests and pushes to main (`.github/workflows/check.yml`).
+  Automatic runs select targeted checks; they do not certify the full suite. At a feature push/PR checkpoint,
+  offer existing targeted evidence, `full-unit` (full build and automated tests), or `extended` (also all syntax,
+  shared-copy and configuration checks). Record the choice, tested head/base, dependency identities and result.
+  Do not repeat the question or checks for unchanged tested inputs.
+- `.github/check_scope.py` selects changed scope; `.github/targeted_checks.py` builds changed components and runs
+  identifiable related tests. Missing scope/evidence requires a focused follow-up, never an implicit full run.
+  If a Check is missing, inspect the exact head's check runs and trigger configuration. Dispatch only the chosen
+  level: `gh workflow run check.yml --ref <branch> -f verification=<level> -f base=<comparison-branch>`.
+  Merging still waits for required checks. A failed log is `gh run view <run> --log-failed`.
 - Add or update tests when changed behavior or regression risk is not adequately covered by existing tests.
   The installer's in `test/test_install.py`, the repo's rules in
   `test/test_repo.py`, herdr-task's in `test/test_herdr_task.py`. herdr-task's can use a real throwaway git repo

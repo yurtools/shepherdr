@@ -131,10 +131,22 @@ The web app against your live data: `bun service/main.ts` (stop the installed se
 then open the tailnet link. Never on a changed `HOME` or `HERDR_APP_HOME`.
 
 GitHub always reports Check on pull requests and pushes to main (`.github/workflows/check.yml`).
-Known documentation changes run version and parity consistency checks; agent-prompt changes add focused template
-checks. Runtime changes, mixed changes containing runtime files, unknown paths and manual dispatches run the full
-suite above, including installer and shell checks through Python discovery. Scope selection lives in
-`.github/check_scope.py`; whole workflows are not skipped by Markdown path filters.
+Automatic runs use changed-file syntax checks, identifiable related tests and affected web/service builds.
+Known documentation changes run version/parity checks without runtime builds; prompt changes add template checks.
+Targeted success describes that scope only; the task's evidence records other required checks and accepted prerequisites.
+
+At a feature push/PR checkpoint, choose existing targeted evidence, a full build with automated tests (`full-unit`),
+or those checks plus all syntax/shared-copy/configuration checks (`extended`). The full test choice includes the
+repository's Python installer fixtures and Bun tests. Record head/base, dependency identities, chosen scope and result;
+reuse them while covered inputs remain unchanged. A worker's build-offload push is an ordinary task step.
+
+```sh
+gh workflow run check.yml --ref <feature-branch> -f verification=full-unit -f base=<published-base>
+gh workflow run check.yml --ref <feature-branch> -f verification=extended -f base=<published-base>
+```
+
+Manual dispatch defaults to targeted. Unknown scope never silently selects a full suite.
+`.github/check_scope.py` selects change scope and `.github/targeted_checks.py` runs targeted checks.
 
 `herdr-app check <mod folder>`
 needs the window's runtime and runs a mod's `init()` for real (it can reach the live app): only on a person's

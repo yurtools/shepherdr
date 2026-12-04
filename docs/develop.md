@@ -265,6 +265,27 @@ native runtime check, copy `mods/chat` to a scratch directory and replace its
 `herdr-app check <scratch> --print-spec`. This materializes eager controls with
 inert callbacks; it does not measure native layout, paint or pointer events.
 
+Native Inbox refresh collects a complete stable request inventory independently
+of hook-flag maintenance and Terminal hand-back. `lib/native-requests.js` binds
+rows to the observed terminal generation, task/Feature and request hash. A failed
+read retains the last complete rows, marks them unavailable, and revokes
+retained controls; equal recovery restores only newly verified controls. The
+copied Chat closes on the Inbox's exact close journal, not on a filtered list
+or a terminal switch. Unknown outcomes stay neutral; the bounded two-minute
+late-receipt window starts at observed close time, not request creation. An
+empty response alone identifies a CLI hand-back, not the final decision.
+
+Checking displays status without decision buttons. A newly published request
+with no status has a 300 ms observation grace; an old or persistently unknown
+request still gets attention. Short polling while a new check/close is settling
+and a read-only receipt signal reduce fallback latency without replaying an
+action or removing any exact dispatch checks. Run `cd test && python3 -m
+unittest test_native_inbox` for the guarded actual controller and clock replays;
+`node test/fixtures/native-inbox-replay.mjs <base-archive> --before` and
+`node test/fixtures/native-request-timing.mjs <base-archive> --before` reproduce
+the baseline using inert transports. The timings measure scheduled observation,
+not a live rule evaluation, native pointer event or paint. Run `bun test test/native/tasks-refresh.test.ts` separately for the inert Needs row callbacks.
+
 `test/test_independent_advice.py` exercises the Advice broker with a simulated
 normal worker start, transcript, core status and cleanup. It also checks the
 real worker argument builder against throwaway account settings. The actual

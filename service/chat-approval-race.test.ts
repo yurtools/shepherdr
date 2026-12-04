@@ -1,6 +1,7 @@
 import {expect,test} from 'bun:test';
 import {mkdtempSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
 import {permissionStatus,requestHash,words} from '../core/asks.js';
+import * as nativeRequests from '../mods/chat/native-requests.js';
 import {RefreshLane} from '../core/pane-refresh.js';
 import {terminalStamp} from '../core/remote-session.js';
 import {permissionTaskKey} from '../mods/chat/permission-interaction.js';
@@ -15,7 +16,7 @@ const row=(value:any=req,status:any=null,advice:any=null)=>[id,typeof value==='s
 function fixture(){
  let response:any=snapshot([row()]),attempts=0,alerts=0,notifications=0,done:Promise<any>|undefined,deliveries=0,lookups=0,linkId='owner',switchOnLookup=0;
  const outcomes:any[]=[], terminal={address:'fixture',state:'live',created_ms:1,pid:2,foreground:{pid:3,name:'claude'},status:{app:'claude'},labels:{}};
- const dependencies={RefreshLane,words,permissionStatus,requestHash,terminalStamp,permissionTaskKey,ASK_SNAPSHOT:'synthetic only',REMOTE_LIST:'synthetic only',remoteConnection:async()=>({machine:'peer',id:linkId,session:'fixture'}),
+ const dependencies={...nativeRequests,RefreshLane,words,permissionStatus,requestHash,terminalStamp,permissionTaskKey,ASK_SNAPSHOT:'synthetic only',REMOTE_LIST:'synthetic only',remoteConnection:async()=>({machine:'peer',id:linkId,session:'fixture'}),
   exec:async()=>typeof response==='function'?response():response,
   hc:async()=>{if(++lookups===switchOnLookup)linkId='replacement';return{code:0,stdout:JSON.stringify(terminal)}},
   startNativePermission:(_a:any,_m:any,_action:any,_cx:any,run:any)=>{attempts++;done=run().catch(()=>{});return true;},
@@ -72,12 +73,20 @@ test('real scratch request collector distinguishes complete, absent and incomple
   rmSync(join(dir,'req'),{recursive:true});expect(run().exitCode).not.toBe(0);
  }finally{rmSync(dir,{recursive:true,force:true});}
 });
+function workerFixture(read:()=>Promise<string|null>=async()=>JSON.stringify(req)) {
+ const task={id:1,key:'repo#1',ref:'TASK-1',folder:'/fixture',space:'space',feature:'feature',title:'Task',live:[{address:'worker'}]};
+ const terminal={address:'worker',state:'live',created_ms:1,pid:2,labels:{'herdr.task':task.key,'herdr.task.space':task.space,'herdr.feature':task.feature}};
+ const id='worker.123.456',hash=requestHash(req),owner=nativeRequests.requestOwner(terminal);
+ let state:any={phase:'ready',revision:1,rows:[{id,terminal:'worker',requestHash:hash,owner,receiptKey:'receipt',approval:{state:'assistant',text:'Waiting for Feature Assistant review',attention:false}}],closed:[]};
+ let pending=Promise.resolve(),ends:any[]=[];
+ const deps={...nativeRequests,shared:()=>state,terminals:()=>[terminal],requestHash,words,readTextFile:read,askAt:()=>123000};
+ const C=new Function(...Object.keys(deps),`return class {${['copiedAskScope','workerAsks'].map(method).join('\n')}}`)(...Object.values(deps));
+ const v:any=Object.assign(new C(),{addr:'assistant',readEpoch:1,feature:'feature',assistant:()=> 'space',workerTasks:()=>new Map([['worker',task]]),spaceTasks:[task],answeredAsks:new Set(),shownAsks:new Map(),readingAsks:new Set(),workerCards:{keep(){}},secretCards:{items:()=>[]},askDir:'/synthetic',loadAskEnds(){},askEnds:ends,workerAskEnded(a:any,how:string,at:number){ends.push({a,how,at});}});
+ const cx={notify(){},timer:{after:(_n:number,fn:any)=>fn({...cx,spawn:(f:any)=>{pending=f(cx)}})}};
+ return {v,task,terminal,id,hash,get state(){return state;},set state(value){state=value;},ends,project:()=>v.workerAsks(cx),done:()=>pending};
+}
 test('worker approval reads also ignore a request removed after the inbox listed it',async()=>{
- let pending=Promise.resolve();
- const C=new Function('shared','readTextFile','words',`${constants};return class {${method('workerAsks')}}`)(()=>[{id:'request',terminal:'worker'}],async()=>null,()=>{throw Error('no request to parse')});
- const v:any=new C();v.workerTasks=()=>new Map([['worker',{ref:'TASK-1',title:'Task'}]]);v.answeredAsks=new Set();v.shownAsks=new Map();v.readingAsks=new Set();v.workerCards={keep(){}};v.secretCards={items:()=>[]};v.askDir='/synthetic';v.workerAskEnded=()=>{throw Error('no card should end')};
- const inner={notify(){}};v.workerAsks({timer:{after:(_n:number,fn:any)=>fn({spawn:(f:any)=>{pending=f(inner)}})}});await pending;
- expect(v.shownAsks.size).toBe(0);expect(v.readingAsks.size).toBe(0);
+ const h=workerFixture(async()=>null);h.project();await h.done();expect(h.v.shownAsks.size).toBe(0);expect(h.v.readingAsks.size).toBe(0);expect(h.ends).toEqual([]);
 });
 test('old persisted fallback titles become neutral without dropping approval outcomes',()=>{
  const C=new Function('localStorage',`${constants};return class {${method('loadAskEnds')}}`)({getItem:()=>JSON.stringify([{id:'old',title:"Claude asks for something the chat can't read",how:'Sent to Codex Auto-review'},{id:'real',title:'Run: git status',how:'Allowed'}])});
@@ -96,14 +105,10 @@ test('a visible native card refreshes status without re-alerting while the Assis
  h.set(snapshot([],[[id,null]]));await h.read();expect(h.v.asks).toEqual([]);
 });
 
-test('a worker card in its Feature Assistant chat refreshes from the inbox status',()=>{
- const req={tool_name:'Bash',tool_input:{command:'git status'}},hash=requestHash(req),id='worker.123.456';
- let listed:any=[{id,terminal:'worker',requestHash:hash,approval:{state:'assistant',text:'Waiting for Feature Assistant review',attention:false}}];
- const C=new Function('shared','requestHash','permissionStatus',`return class {${method('workerAsks')}}`)(()=>listed,requestHash,permissionStatus);
- const v:any=new C();v.workerTasks=()=>new Map([['worker',{ref:'TASK-1'}]]);v.shownAsks=new Map([[id,{id,req,requestHash:hash,ref:'TASK-1'}]]);v.answeredAsks=new Set();v.readingAsks=new Set();v.workerCards={keep(){}};v.secretCards={items:()=>[]};
- expect(v.workerAsks({})[0].approval.state).toBe('assistant');
- listed=[{...listed[0],approval:{state:'person',text:'Waiting for your decision',attention:true}}];
- expect(v.workerAsks({})[0].approval.state).toBe('person');
+test('a worker card in its Feature Assistant chat refreshes from the inbox status',async()=>{
+ const h=workerFixture();h.project();await h.done();expect(h.project()[0].approval.state).toBe('assistant');
+ h.state={...h.state,revision:2,rows:[{...h.state.rows[0],approval:{state:'person',text:'Waiting for your decision',attention:true}}]};
+ expect(h.project()[0].approval.state).toBe('person');
 });
 
 test('a late native transport error cannot invent an outcome; the reader reports the handoff',async()=>{

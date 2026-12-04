@@ -32,14 +32,17 @@ function example(width, column, stale, action=null, result=null, ownerState=null
     // The real styling and layout are exercised; *every* action callback,
     // even Advice or Create rule, is replaced with an inert tripwire.
     s.ctls?{...s,ctls:s.ctls.map(c=>({...c,fn:c.fn?inert:null}))}:s);
-  const visible = stale ? rows.map(unavailablePermissionStrip) : rows.map(s=>presentPermissionStrip(s,journal.get(key)));
+  const visible = stale ? rows.map(s=>unavailablePermissionStrip(s,true)) : rows.map(s=>presentPermissionStrip(s,journal.get(key)));
   const controls = visible.flatMap(s=>s.ctls??[]);
-  if(!controls.length || stale && !controls.every(c=>c.disabled))throw Error("Unexpected fixture control state");
+  const checking=ownerState?.review?.state==='checking';
+  if(checking?controls.length!==0:!controls.length||stale&&!controls.every(c=>c.disabled))throw Error("Unexpected fixture control state");
   return {visible,width,column,stale,label:ownerState?.label??(action?`${action} · ${result??"sending"}`:"Ready")};
 }
 
 export default class Fixture extends View {
-  init(){this.examples=[example(640,604,false),example(300,264,false,"advice"),example(640,604,false,"allow","delivered"),example(300,264,false,"deny","uncertain"),example(640,604,true),
+  init(){this.examples=[example(640,604,false),example(300,264,false,"advice"),example(640,604,false,"allow","delivered"),example(300,264,false,"deny","uncertain"),example(640,604,true),example(300,264,true),
+    example(640,604,false,null,null,{label:"Verified rule check",review:{state:"checking"}}),
+    example(300,264,false,null,null,{label:"Verified rule check",review:{state:"checking"}}),
     example(640,604,false,null,null,{label:'Distinct busy owner',review:{state:'assistant',reviewer:'feature',delivery:'sent',owner_availability:'busy'},advice:{state:'busy',delivery:'not-sent',owner_availability:'busy'}}),
     example(300,264,false,null,null,{label:'Delivery failed',review:{state:'person',reason:'review-unavailable',delivery:'failed'},advice:{state:'unavailable',delivery:'failed'}}),
     example(640,604,false,null,null,{label:'Advice worker pending',review:{state:'person',reason:'manual'},advice:{source:'worker',request_id:'synthetic.1.1',attempt:'1'.repeat(32),state:'pending',expires:Date.now()/1000+14}}),
@@ -51,7 +54,7 @@ export default class Fixture extends View {
     return v_flex().gap(12).children(this.examples.map(({visible,width,column,stale,label},i)=>{
       const rows = visible.map((s,j)=>h_flex().w_full().justify_center().child(div().w_full().max_w(column+2*COLUMN_PAD).px(COLUMN_PAD)
         .child(strip(t,s,j===0,j===visible.length-1,`fixture-${i}-`))));
-      return div().w(width).child(v_flex().child(stale?"Retained / updating":`Synthetic: ${label}`).children(rows));
+      return div().w(width).child(v_flex().child(stale?"Retained / unavailable":`Synthetic: ${label}`).children(rows));
     }));
   }
 }

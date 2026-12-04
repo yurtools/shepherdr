@@ -1,3 +1,4 @@
+import { approvalChecking } from "./native-requests.js";
 import { permissionFeedback } from "./core/permission-presentation.js";
 import { rememberedControls, adviceControl, cancelAdviceControl } from "./approval-cards.js";
 // The card that answers what Claude asks through the PermissionRequest hook (asks.js): a
@@ -53,6 +54,10 @@ export class AskCards {
       ...(long ? [linkCtl(`ask-all-${id}`, open ? "Show less" : "Show all", () => { this.revision++; if (open) this.open.delete(id); else this.open.add(id); })] : []),
       ...(opts.terminal !== false ? [this.terminalLink(ask)] : []), this.dismissLink(ask)];
     const status = w.kind === "permission" ? ask.approval ?? permissionStatus(ask.req ?? {tool_name:'unknown'}, undefined) : null;
+    if(w.kind==="permission"&&!(ask.machine??this.host.machine?.())&&approvalChecking(status))return [
+      headStrip({who:opts.who,neutral:true,links:[]}),{key:"title",kind:"title",text:w.title},
+      {key:"status",kind:"status",text:status.text,state:status.state,attention:false}
+    ];
     const out = [headStrip({ who: opts.who, links, ...(status ? { neutral: true } : {}) }), { key: "title", kind: "title", text: w.title }];
     if (status) {
       out.push({ key: "status", kind: "status", text: status.text, state: status.state, attention: status.attention });

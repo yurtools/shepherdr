@@ -104,12 +104,13 @@ function manualFixture(dir:string) {
       return{code:r.exitCode,stdout:r.stdout.toString()};
     }
   });
-  Object.assign(v,{kind:'claude',gatedFeature:()=>false,pinned:false,scrollTop:42,draft:{text:'Unsent draft'},asks:[{id:'inert-card'}],
+  let askRefreshes=0;
+  Object.assign(v,{kind:'claude',assistant:()=>null,readRequests:async(_cx:any,manual:boolean)=>{expect(manual).toBe(true);askRefreshes++;},gatedFeature:()=>false,pinned:false,scrollTop:42,draft:{text:'Unsent draft'},asks:[{id:'inert-card'}],
     reset(){throw Error('same session must not reset');},
     follow(){throw Error('manual must not call follow');},drainQueue(){throw Error('manual must not drain');},flag(){throw Error('manual must not flag');}});
   const spawned:Promise<void>[]=[];
   Object.assign(cx,{spawn(fn:Function){spawned.push(fn(cx));}});
-  return{v,cx,path,terminal,spawned,registry,project,counts:()=>({lookups,finds}),fail:()=>{failFind=true},recover:()=>{failFind=false}};
+  return{v,cx,path,terminal,spawned,registry,project,askRefreshes:()=>askRefreshes,counts:()=>({lookups,finds}),fail:()=>{failFind=true},recover:()=>{failFind=false}};
 }
 
 test('native Refresh queues behind an older sample, coalesces clicks, and merges the newly recorded reply once',async()=>{
@@ -128,7 +129,7 @@ test('native Refresh queues behind an older sample, coalesces clicks, and merges
     appendFileSync(path,claudeUser('Recorded Terminal prompt','prompt')+claudeLine('Latest message after Terminal use','two'));
     v.refreshChat(cx);v.refreshChat(cx);
     expect(v.chatRead.status.manual).toBe(true);
-    expect(h.spawned).toHaveLength(1);
+    expect(h.spawned).toHaveLength(1);expect(h.askRefreshes()).toBe(1);
     expect(h.counts()).toEqual({lookups:0,finds:0});
     release();await auto;await h.spawned[0];
     expect(h.counts()).toEqual({lookups:1,finds:1});

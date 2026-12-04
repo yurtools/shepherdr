@@ -27,7 +27,8 @@ import { spaces, panes, agents, terminals, inRender } from "./live.js";
 // What needs the person, from every space and machine (lib/inbox.js, shared; the tab
 // bar runs its engine): agents asking or waiting, task problems, failed automations, merges.
 import { items as needs, ASKS, toAgent, reasonOf, reqReason, REASONS, fit, countInSpace } from "./inbox.js";
-import { words } from "./core/asks.js";
+import { requestHash } from "./core/asks.js";
+import { INBOX_REFRESH, inboxSnapshot, ownerMatches, requestIdentity } from "./native-requests.js";
 import { taskDot, ownProgress } from "./dot.js";
 import { taskMenu } from "./core/menus.js";
 import { machinesInOrder, machineOrderOf, chatPane } from "./core/spaces.js";
@@ -93,6 +94,7 @@ export default class Tasks extends View {
     this.source(null);
     this.closed = false;
     this.reviewSequence = 0;
+    this.asks=new Map();this.reading=new Set();
     this.refreshClick = (_e, cx) => { cx.stop_propagation(); this.refresh(cx); };
     this.refreshKey = (e, cx) => { if (["enter", "space", " "].includes(e.key)) this.refreshClick(e, cx); };
     // Folded headings and groups showing all their Done rows, by group key: remembered.
@@ -106,8 +108,6 @@ export default class Tasks extends View {
     this.searchAt = shared("tasks.searchreq")?.at ?? 0;
     if (shared("tasks.menuopen")) setShared("tasks.menuopen", null); // left over if the app quit with More open
     this.allDone = saved("alldone");
-    this.asks = new Map(); // an ask's id -> its words (asks.js), read from the hook's request
-    this.reading = new Set();
     this.prefixes = new Map(); // another folder's list (not loaded here): "<machine> <slug>" -> its prefix (null: none found)
     // A toast asks for Needs you (shared "tasks.show"): only asks made from now on.
     this.shownAt = shared("tasks.show")?.at ?? 0;
@@ -236,7 +236,10 @@ export default class Tasks extends View {
     if (this.closed) return;
     const ms = this.reconcileSources(cx);
     const here = this.hereScope();
-    if (!here || !here.machine) cx.spawn(async cx => this.load(cx, null, true));
+    if (!here || !here.machine) {
+      setShared(INBOX_REFRESH,{at:Date.now()});
+      cx.spawn(async cx => this.load(cx, null, true));
+    }
     for (const m of ms) if ((!here || here.machine === m.name) && m.layout !== "unavailable")
       cx.spawn(async cx => this.load(cx, m.name, true));
   }
@@ -415,6 +418,8 @@ export default class Tasks extends View {
     // This space: the shown space's only; not for Ctrl+K's jump while its words are still in the search field.
     const here = this.hereScope();
     const statuses = this.refreshStatuses(here);
+    const inboxRead=inboxSnapshot(shared);
+    if((!here||!here.machine)&&["stale","error","refreshing"].includes(inboxRead.phase))statuses.push({key:"requests",label:"Permission requests",phase:inboxRead.phase,hasGood:inboxRead.rows.length>0,error:inboxRead.phase==="refreshing"?null:"Request inventory unavailable"});
     const verified = statuses.every(s => s.hasGood && !s.error);
     const detail = refreshDetail("task-refresh-detail", statuses, t);
     const registered = new Set(machines().map(m => m.name));
@@ -448,7 +453,7 @@ export default class Tasks extends View {
     // Needs you: asks, stuck agents, problems, failed automations (a task ready to merge is in Ready).
     let inbox = holdingItems(needs(), truth);
     if (here) inbox = inbox.filter((x) => this.needHere(here, x));
-    this.readAsks(inbox, cx);
+    this.readAsks(inbox,cx);
     this.readPrefixes(inbox, cx);
     // What the search field holds: only what matches it shows, in its group, every Done one too.
     const q = this.query.value().trim();
@@ -713,7 +718,7 @@ export default class Tasks extends View {
     const ref = x.ref ?? (x.terminal ? this.taskRef(x.terminal) : null);
     const title = x.title ?? (x.terminal ? this.taskTitle(x.terminal) ?? agentName(x.terminal) : null);
     const space = x.terminal ? agents().find((a) => a.address === x.terminal)?.space_name : null;
-    return matches(q, ref, title, reasonOf(x), x.kind === "ask" ? this.asks.get(x.id)?.reason : null,
+    return matches(q, ref, title, reasonOf(x), x.kind==="ask"&&!x.stale?this.asks.get(requestIdentity(x)):null,
       x.name, space, machineName(x.machine ?? machineOf(x.terminal)));
   }
 
@@ -897,8 +902,11 @@ export default class Tasks extends View {
     const who = (address) => this.taskTitle(address) ?? agentName(address);
     switch (x.kind) {
       case "ask": {
-        const w = this.asks.get(x.id);
-        return v(needDot(), who(x.terminal), () => this.toWorker(x.terminal), this.taskRef(x.terminal), w?.reason ?? reasonOf(x));
+        const go=()=>{
+          const state=inboxSnapshot(shared),row=state.rows.find(a=>a.id===x.id&&a.requestHash===x.requestHash);
+          if(state.phase==="ready"&&state.revision===x.inboxRevision&&row&&requestIdentity(row)===requestIdentity(x)&&!row.unverified&&!row.hidden&&ownerMatches(x,terminals().find(t=>t.address===x.terminal)))this.toWorker(x.terminal,x);
+        };
+        return v(needDot(),who(x.terminal),x.stale?null:go,this.taskRef(x.terminal),x.stale?reasonOf(x):this.asks.get(requestIdentity(x))??reasonOf(x));
       }
       case "blocked": return v(needDot(), who(x.terminal), () => this.toWorker(x.terminal), this.taskRef(x.terminal));
       case "provider": return v(needDot(), who(x.terminal), () => this.toWorker(x.terminal), this.taskRef(x.terminal));
@@ -993,21 +1001,26 @@ export default class Tasks extends View {
     return (key && this.listOf(slug, machineOf(address))?.tasks.find((x) => String(x.id) === id)?.title) || null;
   }
 
-  // Reads what each ask asks, once (the hook's request file; the chat shows the same card).
-  readAsks(list, cx) {
-    for (const it of list) {
-      if (it.kind !== "ask" || this.asks.has(it.id) || this.reading.has(it.id)) continue;
-      this.reading.add(it.id);
-      cx.spawn(async (cx) => {
-        const text = await readTextFile(`${ASKS()}/req/${it.id}.json`).catch(() => null);
-        let req = null;
-        try { req = JSON.parse(text ?? ""); } catch {}
-        this.asks.set(it.id, req ? { ...words(req), reason: reqReason(req) } : null);
-        this.reading.delete(it.id);
-        cx.notify();
+  // Cache the display reason only for the exact verified row. Do not put
+  // a command/question's private text into persisted shared Inbox metadata.
+  readAsks(list,cx) {
+    const keys=new Set(list.filter(x=>x.kind==="ask").map(requestIdentity));
+    for(const key of this.asks.keys())if(!keys.has(key))this.asks.delete(key);
+    for(const it of list){
+      if(it.kind!=="ask"||it.stale)continue;
+      const key=requestIdentity(it);
+      if(this.asks.has(key)||this.reading.has(key))continue;
+      this.reading.add(key);
+      cx.spawn(async cx=>{
+        let req;try{req=JSON.parse(await readTextFile(`${ASKS()}/req/${it.id}.json`));}catch{}
+        this.reading.delete(key);
+        const snap=inboxSnapshot(shared);
+        if(this.closed||!req||requestHash(req)!==it.requestHash||snap.phase!=="ready"||
+          !snap.rows.some(r=>requestIdentity(r)===key&&!r.hidden&&!r.unverified)||
+          !ownerMatches(it,terminals().find(t=>t.address===it.terminal)))return;
+        this.asks.set(key,reqReason(req));cx.notify();
       });
     }
-    for (const id of [...this.asks.keys()]) if (!list.some((x) => x.id === id)) this.asks.delete(id);
   }
 
   // Where a click on a task goes: always into it, inside this panel (drill in; never a tab, a

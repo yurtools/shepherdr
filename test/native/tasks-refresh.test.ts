@@ -102,6 +102,7 @@ mock.module("herdr", () => fakeHerdr({
 const { default: Tasks } = await import("../../mods/tasks/main.js");
 const { default: TasksMenu } = await import("../../mods/tasks-menu/main.js");
 const baseline = typeof (Tasks.prototype as any).source !== "function";
+const requests = await import("../../mods/tasks/native-requests.js").catch(()=>null);
 
 beforeEach(() => {
   c = new Clock(16); wait = 30; ms = [{ name: null, layout: "ready" }];
@@ -441,4 +442,20 @@ test("same-folder moved-list aliases stay visible, open by slug, and refuse stal
   // Genuine malformed row in one list still fails the complete snapshot.
   files.get("")![1][1].tasks.push(task(1)); await once(p);
   expect(p.sources.get("").lane.phase).toBe("stale"); expect(p.lists).toHaveLength(3);
+});
+
+// Verify the actual Needs row's retained callback, not a permission delivery.
+test.skipIf(baseline||!requests)("Needs retains a disabled exact request on failure, renews only on verified recovery",async()=>{
+  const {requestOwner,INBOX_REQUESTS,INBOX_REFRESH}=requests!;
+  const p=panel(),owner={address:"worker",state:"live",status:"blocked",created_ms:wall-500000,pid:30,labels:{"herdr.task":"fixture#1","herdr.task.space":"owner","herdr.role":"worker"}};
+  terms=[owner];shown=terms;put([task(1,"running",{started:wall-500000})]);await once(p);
+  const id="worker.1779999000.30",row={id,terminal:"worker",owner:requestOwner(owner),requestHash:"synthetic-hash",reason:"Asks permission",approval:{state:"person",attention:true}};
+  const snap=(phase:string,revision:number,rows:any[]=[row])=>shared.set(INBOX_REQUESTS,{phase,revision,rows,closed:[]});
+  const rowId=`need-ask:${id}`,opens:any[]=[];p.toWorker=(...a:any[])=>opens.push(a);
+  snap("ready",1);render(p);const original=handler(byId(rowId),"on_click")!;expect(original).toBeDefined();
+  snap("stale",2);const stale=words(render(p));expect(stale).toContain("Request unavailable");expect(handler(byId(rowId),"on_click")).toBeUndefined();
+  original({},c.cx);expect(opens).toEqual([]);
+  snap("ready",3);render(p);original({},c.cx);expect(opens).toEqual([]);click(rowId);expect(opens).toHaveLength(1);
+  const fresh=handler(byId(rowId),"on_click")!;terms=[{...owner,created_ms:wall,pid:31,labels:{...owner.labels,"herdr.task":"fixture#2"}}];fresh({},c.cx);expect(opens).toHaveLength(1);
+  const before=commands.length;p.refresh(c.cx);await c.run(c.t+150);expect(shared.get(INBOX_REFRESH)).toBeDefined();expect(commands.length).toBe(before);
 });

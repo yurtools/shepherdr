@@ -11,7 +11,7 @@ test('an own and copied native permission card remain visible until an authorita
   Object.assign(v,{asks:[ask],wasks:[ask],shownAsks:new Map([[ask.id,ask]]),answeredAsks:new Set(),
     // A hanging, inert transport. Old and new method names are stubs so the
     // same test can reproduce the removal on the accepted base.
-    replyPermission:()=>{},submitPermission:()=>{scheduled++;return true;}});
+    askDecisionCurrent:()=>true,replyPermission:()=>{},submitPermission:()=>{scheduled++;return true;}});
   const cx={notify(){},spawn(){scheduled++;}};
   if(worker)v.replyWorker(ask,'deny',cx);else v.reply(ask,'deny',cx);
   expect(v.asks).toEqual([ask]);expect(v.wasks).toEqual([ask]);

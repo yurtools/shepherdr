@@ -193,23 +193,25 @@ if(helper) {
   });
 
   test('actual Inbox: bounded quiet polling, disposal/reopen, old cleanup cannot release the new guard',async()=>{
-    const c=clock(),watches=[],jobs=[];let reads=0;
+    const c=clock(),watches=[],jobs=[];let reads=0,laneDisposals=0,inventory={phase:"ready",revision:0,engine:0,rows:[],closed:[]};
+    class TrackedLane extends RefreshLane {dispose(){if(!this.disposed)laneDisposals++;super.dispose();}}
     const text=source('lib/inbox.js'),body=text.slice(text.indexOf('export function startInbox'),text.indexOf('\n// Touches the hook'));
-    const env={...helper,exec:async()=>({}),flags:async()=>{},readAsks:async()=>{reads++;},readTasks:async()=>{},ASKS:()=>'/asks',watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;},agentAlerts(){},shared:()=>null,toAgent(){}};
+    const env={...helper,RefreshLane:TrackedLane,exec:async()=>({}),flags:async()=>{},maintainAsks:async()=>{},readAsks:async()=>{reads++;},readTasks:async()=>{},ASKS:()=>'/asks',watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;},agentAlerts(){},shared:()=>null,toAgent(){},
+      INBOX_REFRESH:'refresh',INBOX_REQUESTS:'requests',UNKNOWN_END:'unknown',inboxSnapshot:()=>inventory,put(_k,v){inventory=v;},same:()=>true,approvalChecking:()=>false,requestPollMs:(_r,_c,regular)=>regular};
     const start=new Function(...Object.keys(env),`let started=null;${body.replace('export ','')};return startInbox;`)(...Object.values(env));
     c.cx.spawn=fn=>{const p=fn(c.cx);jobs.push(p);return p;};
-    const first=start(c.cx);await flush();assert.equal(start(c.cx),undefined);assert.deepEqual([...c.intervals].map(t=>t.ms),[1000,20000,500]);
+    const first=start(c.cx);await flush();assert.equal(start(c.cx),undefined);assert.deepEqual([...c.intervals].map(t=>t.ms),body.includes("maintainAsks")?[1000,4000,20000,500]:[1000,20000,500]);
     for(let i=0;i<3000;i++)await c.tick();
     assert.equal(reads,3001);assert.equal(watches.length,1);assert.equal(watches[0].subscriptions,1);
     watches[0].resolve([]);await flush();assert.equal(reads,3002);assert.equal(watches.length,2);
     first.dispose();await flush();assert.equal(watches[1].cancellations,1);assert.equal(c.timers.size,0);assert.equal(c.intervals.size,0);
     const second=start(c.cx);await flush();first.dispose();assert.equal(start(c.cx),undefined);
-    assert.equal(watches.length,3);second.dispose();await Promise.all(jobs);assert.equal(c.intervals.size,0);
+    assert.equal(watches.length,3);second.dispose();await Promise.all(jobs);assert.equal(c.intervals.size,0);if(body.includes("maintainAsks"))assert.equal(laneDisposals,2);
   });
 
   test('actual Chat permission watcher: quiet ticks, local event, remote replacement, close',async()=>{
     const c=clock(),watches=[];let reads=0,remote=0;
-    const proto=makeMethod(method('mods/chat/main.js','async watchAsks','\n  async readRemoteAsks'),{...helper,exec:async()=>({}),watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
+    const proto=makeMethod(method('mods/chat/main.js','async watchAsks','\n  async readRemoteAsks'),{...helper,UNKNOWN_END:"unknown",approvalChecking:()=>false,requestPollMs:(_r,_c,regular)=>regular,exec:async()=>({}),watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
     const self={addr:'agent',askDir:'/asks',readAsks:async()=>{reads++;},readRemoteAsks:async()=>{remote++;}};
     const job=proto.watchAsks.call(self,c.cx);await flush();for(let i=0;i<3000;i++)await c.tick();
     assert.equal(reads,3001);assert.equal(watches[0].subscriptions,1);assert.equal([...c.timers][0].ms,5000);

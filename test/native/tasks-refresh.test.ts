@@ -417,7 +417,7 @@ for (const lag of [false, true]) test(`folded Tasks and cut-off Done: no discard
   const beforeMore = rows; click("more-done"); await c.run(c.t + c.delay + 1); const expanded = rows - beforeMore;
   expect(expanded).toBeLessThanOrEqual(TASK_PAGE_ITEMS);
   const seen = new Set<string>();
-  for (let page = 0; page < 5; page++) {
+  for (let page = 0; page < 7; page++) {
     p.pageStart = page * TASK_PAGE_ITEMS; render(p);
     for (const id of visibleTaskIds()) seen.add(id);
     if (!handlerIfPresent("task-page-next")) break;

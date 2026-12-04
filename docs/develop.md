@@ -321,7 +321,7 @@ The check cannot establish actual layout/paint latency or scroll/focus pixels.
 
 ### Native Tasks row budget
 
-The Tasks list retains the verified snapshot and builds at most 30 logical
+The Tasks list retains the verified snapshot and builds at most 24 logical
 list items (rows, headings and controls) per page. A heading is repeated
 when a page starts inside a group; archive navigation also has bounded
 header/footer overhead. The page controls reach every item, including

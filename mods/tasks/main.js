@@ -44,7 +44,7 @@ import { dirs } from "./dirs.js";
 import { TEXT, H, RADIUS, red, amber } from "./ui.js";
 import { buildIndex, preparePlan, combinePlans, finish, LARGE_LIST, terminalKey as terminalTaskKey, route as taskRoute, exactRoute, inboxKey, searchWords, searchFields, dueCount } from "./task-plan.js";
 
-export const TASK_PAGE_ITEMS = 30; // bounded eager descriptions (rows, headings, controls)
+export const TASK_PAGE_ITEMS = 24; // bounded eager descriptions (rows, headings, controls)
 const LONG_REPORT = 4096, REPORT_PENDING = "Reading permission…";
 const DONE_SHOWN = 5; // Done rows a group shows before "Show N more"
 // Task ids in monospace, small and dim at the start of a row's second line (Herdr ships JetBrains Mono).

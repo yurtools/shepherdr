@@ -631,6 +631,56 @@ observations at desktop and phone viewports. Neither synthetic Bun timing
 nor Chromium DOM timing measures native pixels, pointer latency or live
 provider/permission processing.
 
+### Web Chat history budget
+
+The browser's history planner retains exact source-message references. For an
+ordered history without pending sends, it keeps the unchanged planned prefix
+and rebuilds from the last group that could absorb a changed tail (quiet
+lines, albums or attachments). Earlier/reordered data and pending sends fall
+back to the same stable sort and outbox placement. Row memoization still
+passes current Chat context to cards, artifacts and waiting-message controls.
+
+In a long history, only simple historical text and inactive quiet news may
+skip offscreen layout. A measured height is required; current rows, cards,
+media, pending sends and complex content remain in normal layout. Every row
+remains mounted. A single size/vicinity observer pair per long Chat invalidates
+measurements on width/font changes; Find and selection reveal the complete
+history, and an existing jump reveals its exact target. Unsupported browsers
+use normal layout. No new timers, transport or action authority are involved.
+
+For SHEP-130, build the baseline and candidate with the same frozen dependency
+lock into separate scratch `dist` directories. Against each, run only the
+synthetic loopback server and task browser, sequentially:
+
+```sh
+bun test/fixtures/chat-history-budget-web.ts <dist> 19586
+# Open http://127.0.0.1:19586/?place=fixture in the task browser.
+bun test/fixtures/chat-history-budget-browser.ts <task-browser-cdp-url> http://127.0.0.1:19586 <results.json> 4
+bun test/fixtures/chat-history-budget-interactions.ts <task-browser-cdp-url> http://127.0.0.1:19586 <shots-dir>
+```
+
+The timing driver covers 60/600 messages plus 50/500 fictional tasks at desktop
+and 390-pixel widths, 1.6 seconds idle and 12 exact tail replacements interleaved
+with six task-progress snapshots per trial. It reports nearest-rank p50/p95/max,
+counts and accumulated long-task time; its DOM delay is first rAF observing the
+exact text after the fixture POST, with server-handler, HTTP receipt and settled
+frame durations separately. It checks complete message order and retained tail
+nodes, not physical pixels or real provider latency. The interaction driver
+checks real DOM selection/copy, jump, earlier-page anchor, draft/focus, Latest,
+resize, unskipped Find geometry, media and quote navigation, separately from timing.
+
+For optional stage attribution, build a scratch-only instrumented web bundle
+with `CHAT_PROFILE_DIST=<scratch-dir> bunx vite build --config
+test/fixtures/chat-history-budget-profile.ts` on each revision (copy the fixture
+into an accepted-base archive). Run the same timing driver with `2 600-500-1280
+profile` after its normal output path. Marks separate JSON parse, retention,
+planning and the Messages render-to-layout-effect boundary; Chromium CDP
+reports aggregate script/layout/style time. Do not ship the instrumented build.
+The existing `chat-permission-web.ts` fixture accepts an optional count of
+`0`–`600` synthetic history rows after the port, so the same inert
+permission and Advice browser regressions can exercise long histories without
+contacting a real worker or policy helper.
+
 ## Parity check (a machine that runs these mods by hand)
 
 ```bash

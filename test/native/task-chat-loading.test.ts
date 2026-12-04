@@ -2,7 +2,7 @@
 // with its actual init, but only the transcript/controller work is driven.
 // No live host, task helper, provider, permission, or agent action.
 import { afterEach, expect, mock, test } from "bun:test";
-import { appendFileSync, closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeHerdr } from "../../service/fake-herdr";
@@ -19,7 +19,7 @@ const record = (id: number, path: string, historical = false) => ({
   space: "fixture-space", feature: "fixture-feature", session: "synthetic-session-" + id,
   historical, log: path ? { path, kind: "codex" } : null, mode: "chat", open: true, at: id,
 });
-const freshTerminal = (want: any) => ({ address: want.terminal, state: "live", keep: false, cwd: "/fixture", foreground: { pid: process.pid, name: "codex", cwd: "/fixture", argv: ["codex"] },
+const freshTerminal = (want: any) => ({ address: want.terminal, state: "live", keep: false, cwd: "/fixture", foreground: { pid: fixture.writer.pid, name: "codex", cwd: "/fixture", argv: ["codex"] },
   status: { state: "idle", app: "codex" }, labels: { "herdr.task": `fixture#${want.key.id}`, "herdr.task.space": want.space, "herdr.feature": want.feature, "herdr.role": "worker" } });
 let fixture: any = null;
 const values = new Map<string, any>();
@@ -40,7 +40,7 @@ mock.module("herdr", () => fakeHerdr({
   },
   exec: async (_cmd: string, args: string[]) => {
     if (args[1] === FIND) {
-      expect(args.slice(2,5)).toEqual(["chat", "codex", String(process.pid)]);
+      expect(args.slice(2,5)).toEqual(["chat", "codex", String(fixture.writer.pid)]);
       if(!fixture.benchmark)expect(args[5]).toBe("receipt");fixture.finds++;
       if(fixture.findFail)return empty;
       const start=performance.now(),r=Bun.spawnSync(["sh",...args],{env:{PATH:process.env.PATH!,HOME:fixture.dir}});
@@ -131,25 +131,61 @@ async function open(want: any, existingBody?: any) {
   expect(chat.presentationMount ?? null).toEqual(body.presentationMount ?? null);
   return { ...h, body, chat, visibleRows: () => prepare(chat, h)?.filter((r: any) => r.kind === "agent").map((r: any) => r.text) };
 }
-function setup() {
+// Like core/chat-receipts.test.js, use a separate synthetic provider
+// process. The test runner's own children/descriptors are not the provider's
+// writer inventory (particularly when CI launches other helper processes).
+function providerWriter(dir: string) {
+  const p=Bun.spawn(["python3","-u","-c",`
+import json, sys
+stream = None
+for raw in sys.stdin:
+    if stream:
+        stream.close()
+    stream = open(json.loads(raw), "a")
+    print("ok", flush=True)
+`],{env:{PATH:process.env.PATH!,HOME:dir},stdin:"pipe",stdout:"pipe",stderr:"inherit"});
+  const reader=p.stdout.getReader();
+  return {
+    pid:p.pid,
+    async select(path:string) {
+      p.stdin.write(JSON.stringify(path)+"\n");p.stdin.flush();
+      let timer:ReturnType<typeof setTimeout>|undefined;
+      try {
+        const ack=async()=>{
+          let text="";
+          while(text.length<3){const r=await reader.read();if(r.done)break;text+=Buffer.from(r.value).toString();}
+          return text;
+        };
+        const seen=await Promise.race([ack(),new Promise((_,reject)=>{timer=setTimeout(()=>reject(Error("Synthetic writer did not acknowledge")),2000);})]);
+        if(seen!=="ok\n")throw Error("Synthetic writer failed");
+      }finally{clearTimeout(timer);}
+    },
+    async dispose(){p.stdin.end();await p.exited;await reader.cancel();},
+  };
+}
+async function setup() {
   const dir = mkdtempSync(join(tmpdir(), "task-chat-load-")), root=join(dir,"account","sessions"), sid="00000000-0000-0000-0000-000000000001";
   mkdirSync(root,{recursive:true});
   const path=join(root,"rollout-2026-01-01-"+sid+".jsonl");
   writeFileSync(path,JSON.stringify({type:"session_meta",payload:{source:"cli",id:sid,history_mode:"legacy"}})+"\n"+message("Synthetic worker reply"));
-  const fd=openSync(path,"a");
+  const writer=providerWriter(dir);
   const layout = tree();
   node(layout, "panel-body").active = "tasks"; node(layout, "tasks").active = "tasks-thread";
   node(layout, "tasks-thread-body").active = "tasks-thread-chat"; node(layout, "panel").hidden = false;
   values.clear(); values.set("chat.threads.v", 1); values.set("addons", {});
-  fixture = { dir, path, fd, tree: layout, terminal: null, reads: 0, checks:0, finds: 0, lookups: 0,
+  fixture = { dir, path, writer, tree: layout, terminal: null, reads: 0, checks:0, finds: 0, lookups: 0,
     spaces: [{ id: "fixture-space", machine: null, active: true, tabs: [{ id: "feature-tab", active: true, zoomed: false, panes: 1 }] }],
     panes: [{ pane: "feature-pane", tab: "feature-tab", mod: "chat", terminal: null, zoomed: false, focused: true }] };
+  await writer.select(path);
   return fixture;
 }
-afterEach(() => { if (fixture) {closeSync(fixture.fd);rmSync(fixture.dir, { recursive: true, force: true });} fixture = null; inner.chat = null; values.clear(); });
+afterEach(async () => {
+  if (fixture) { await fixture.writer.dispose(); rmSync(fixture.dir, { recursive:true, force:true }); }
+  fixture=null; inner.chat=null; values.clear();
+});
 
 test("live-to-ended task keeps its exact saved transcript after a failed live locate", async () => {
-  const f = setup(), { chat, cx, visibleRows } = await open(record(1, f.path));
+  const f = await setup(), { chat, cx, visibleRows } = await open(record(1, f.path));
   f.findFail = true;
   try { await chat.readLatest(cx, true); } catch {} // older follower reported the same failed locate via its catch
   expect(chat.logUnverified).toBe(true); expect(chat.path).toBeNull(); expect(chat.conv).toBeNull();
@@ -167,7 +203,7 @@ test("live-to-ended task keeps its exact saved transcript after a failed live lo
 });
 
 test("historical task Chat pages a multi-megabyte provider log without a whole-file read", async () => {
-  const f=setup(), count=900;
+  const f=await setup(), count=900;
   f.measureBytes=true;
   const prefix=readFileSync(f.path,"utf8").split("\n")[0]+"\n";
   writeFileSync(f.path,prefix+Array.from({length:count},(_,i)=>message("Synthetic reply "+i+" "+"x".repeat(8000))).join(""));
@@ -190,7 +226,7 @@ test("historical task Chat pages a multi-megabyte provider log without a whole-f
 });
 
 test("the visible unfocused nested Chat reads, publishes and refreshes only its worker while Feature Chat has rows", async () => {
-  const f = setup();
+  const f = await setup();
   const featurePath = join(f.dir, "feature.jsonl");
   writeFileSync(featurePath, message("Feature's own reply"));
   f.paths = [f.path, featurePath];
@@ -258,7 +294,7 @@ test("the visible unfocused nested Chat reads, publishes and refreshes only its 
 });
 
 test("historical saved, no saved log, inaccessible and recovered are different visible states", async () => {
-  const f = setup();
+  const f = await setup();
   const saved = await open(record(1, f.path, true));
   await saved.chat.follow(saved.cx);
   expect(saved.chat.chatRead.phase).toBe("ready"); expect(saved.visibleRows()).toEqual(["Synthetic worker reply"]);
@@ -282,7 +318,7 @@ test("historical saved, no saved log, inaccessible and recovered are different v
 });
 
 test("a retained worker log survives a failed live lookup and exact end, but old action context does not", async () => {
-  const f = setup(), { chat, cx, visibleRows, spawned } = await open(record(1, f.path));
+  const f = await setup(), { chat, cx, visibleRows, spawned } = await open(record(1, f.path));
   await chat.readLatest(cx, true);
   expect(visibleRows()).toEqual(["Synthetic worker reply"]);
   const old = chat.conv, oldPlan = chat.history.snapshot;
@@ -310,7 +346,7 @@ test("a retained worker log survives a failed live lookup and exact end, but old
 });
 
 test("a proven hidden task body suspends unfinished preparation, and reveal uses the latest read without polling", async () => {
-  const f = setup();
+  const f = await setup();
   // Establish the root's unique layout identity before the Feature pane opens.
   f.panes[0].mod = null; f.panes[0].terminal = "model-terminal";
   const { chat, cx, body, drain, visibleRows } = await open(record(1, f.path, true));
@@ -336,7 +372,7 @@ test("a proven hidden task body suspends unfinished preparation, and reveal uses
 });
 
 test("a reused address is not a live worker; the saved task path is the only read", async () => {
-  const f = setup(), { chat, cx, visibleRows } = await open(record(1, f.path));
+  const f = await setup(), { chat, cx, visibleRows } = await open(record(1, f.path));
   f.findFail = true; await chat.readLatest(cx, true);
   f.terminal = { ...freshTerminal(f.want), labels: { "herdr.task": "different#1", "herdr.role": "worker" } };
   // No FIND is allowed for the other agent.
@@ -347,7 +383,7 @@ test("a reused address is not a live worker; the saved task path is the only rea
 });
 
 test("a delayed retired nested reader cannot publish into a different task body or act through its old Refresh", async () => {
-  const f = setup(), first = await open(record(1, f.path, true));
+  const f = await setup(), first = await open(record(1, f.path, true));
   let release!: () => void;
   f.delayRead = () => new Promise<void>(r => { release = r; });
   const old = first.chat.follow(first.cx);
@@ -383,7 +419,7 @@ async function verifyTerminal(h: any, f: any) {
 }
 for(const fault of ["read", "parse", "prepare", "render"]) {
   test(`a Chat ${fault} failure leaves the exact existing task terminal available`,async()=>{
-    const f=setup(), h=await open(record(1,f.path));
+    const f=await setup(), h=await open(record(1,f.path));
     f.allowTerminal=true; f.actions=[];
     if(fault==="read"||fault==="parse"){
       f.readFail=fault==="read"; f.readMalformed=fault==="parse";
@@ -413,7 +449,7 @@ for(const fault of ["read", "parse", "prepare", "render"]) {
 }
 
 test("reconciling a retained worker rewrites one row, keeps verified row refs and leaves the same body and draft",async()=>{
-  const f=setup(),h=await open(record(1,f.path));const {chat,cx,body,visibleRows}=h;
+  const f=await setup(),h=await open(record(1,f.path));const {chat,cx,body,visibleRows}=h;
   appendFileSync(f.path,message("Second retained reply"));
   await chat.readLatest(cx,true);expect(visibleRows()).toEqual(["Synthetic worker reply","Second retained reply"]);
   const before=chat.history.snapshot, old=chat.conv, entity=body.entity, first=before.rows.find((r:any)=>r.kind==="agent");
@@ -441,7 +477,7 @@ test("reconciling a retained worker rewrites one row, keeps verified row refs an
 if(process.env.SHEP_RECONCILE_BENCH==="1")test("matched recorded read and row-plan benchmark",async()=>{
   const n=20;
   for(const busy of [false,true])for(const retained of [200,1000,2100]){
-    const f=setup(),prefix=readFileSync(f.path,"utf8").split("\n")[0]+"\n";
+    const f=await setup(),prefix=readFileSync(f.path,"utf8").split("\n")[0]+"\n";
     f.benchmark=true;f.delayMs=busy?12:0;f.events=[];
     const anchor=(i:number)=>"Synthetic anchor revision "+String(i).padStart(2,"0");
     writeFileSync(f.path,prefix+message(anchor(0))+Array.from({length:retained-1},(_,i)=>message("Synthetic reply "+i)).join(""));
@@ -498,12 +534,12 @@ if(process.env.SHEP_RECONCILE_BENCH==="1")test("matched recorded read and row-pl
       warm=cold;warm.chat.finding=true;warm.chat.findQuery=()=>"";warm.chat.keepHistory=true;
       prepare(warm.chat,warm);
     }
-    await warm.chat.close(warm.cx);closeSync(f.fd);rmSync(f.dir,{recursive:true,force:true});fixture=null;inner.chat=null;values.clear();
+    await warm.chat.close(warm.cx);await f.writer.dispose();rmSync(f.dir,{recursive:true,force:true});fixture=null;inner.chat=null;values.clear();
   }
 },600000);
 
 test("shifted exact records preserve the selected anchor; a different provider record at the same offset gets a new key",async()=>{
-  const f=setup(),prefix=readFileSync(f.path,"utf8").split("\n")[0]+"\n";
+  const f=await setup(),prefix=readFileSync(f.path,"utf8").split("\n")[0]+"\n";
   const item=(id:string,text:string)=>JSON.stringify({type:"response_item",payload:{type:"message",id,role:"assistant",content:[{type:"output_text",text}]}})+"\n";
   writeFileSync(f.path,prefix+item("first","First reply")+item("second","Keep this selected reply"));
   const h=await open(record(1,f.path));await h.chat.readLatest(h.cx,true);h.visibleRows();
@@ -525,7 +561,7 @@ test("shifted exact records preserve the selected anchor; a different provider r
 });
 
 test("a new physical Codex generation retires old authority until the retained lineage is verified",async()=>{
-  const f=setup(),sid="00000000-0000-0000-0000-000000000001",gen="00000000-0000-0000-0000-000000000002";
+  const f=await setup(),sid="00000000-0000-0000-0000-000000000001",gen="00000000-0000-0000-0000-000000000002";
   const line=(ordinal:number,type:string,payload:any)=>JSON.stringify({ordinal,type,payload})+"\n";
   const meta=(ordinal:number,base?:any)=>line(ordinal,"session_meta",{source:"cli",id:sid,history_mode:"paginated",...(base?{history_base:base}:{})});
   const msg=(ordinal:number,text:string)=>line(ordinal,"response_item",{type:"message",role:"assistant",content:[{type:"output_text",text}]});
@@ -538,7 +574,7 @@ test("a new physical Codex generation retires old authority until the retained l
   const next=f.path.replace(".jsonl","_"+gen+".jsonl");
   const cut={thread_id:sid,end_byte_offset:Buffer.byteLength(prefix),end_ordinal_exclusive:2};
   writeFileSync(next,meta(2,{...cut,end_byte_offset:7})+msg(3,"Latest generation"));
-  closeSync(f.fd);f.fd=openSync(next,"a");f.paths=[f.path,next];f.path=next;
+  await f.writer.select(next);f.paths=[f.path,next];f.path=next;
   await h.chat.readLatest(h.cx,true,true);
   expect(h.chat.chatRead.phase).not.toBe("ready");expect(h.chat.decisionsReady()).toBe(false);
   expect(h.chat.historyCurrent(old)).toBe(false);expect(h.chat.prepareHistory(t,h.cx)).toBe(old);

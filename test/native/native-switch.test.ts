@@ -27,6 +27,9 @@ class Host {
   beforeExec: ((cmd: string) => void) | null = null; afterLabel: (() => void) | null = null;
   holdGet: (() => Promise<void>) | null = null;
   commands: string[] = []; reusedReceipt = "";
+  // The installed host maintains herdr.space for mounted terminals; parking
+  // removes it. Keep/park may change that label before the next full hc get.
+  mountLabels = false;
   constructor(mode = "chat", feature = false, companion = false) {
     this.mode = mode;
     this.agent = { address: "agent", state: "live", created_ms: 21, pid: 41, keep: true,
@@ -139,7 +142,10 @@ class Host {
       if (!dest) throw Error("TRIPWIRE: missing source");
       const target=cmd==="terminal.keep"?(this.wrongSibling?"sibling":this.focus):d.pane;
       const mount = () => {
-        if (cmd === "terminal.keep") this.agent.keep = true;
+        if (cmd === "terminal.keep") {
+          this.agent.keep = true;
+          if (this.mountLabels) this.agent.labels["herdr.space"] = this.space;
+        }
         if (!p.mod && cmd === "pane.split") this.shell(p.terminal!);
         this.mount(p,target);
       };
@@ -150,7 +156,11 @@ class Host {
     if (cmd === "terminal.park") {
       const p = this.ps.find(p=>p.terminal===d.terminal)!;
       this.guardRetire(p?.pane,true);
-      if (cmd !== this.neverApply) this.later(this.parkDelay,()=>{this.ps=this.ps.filter(x=>x!==p);this.agent.keep=false;this.note("parked");});
+      if (cmd !== this.neverApply) this.later(this.parkDelay,()=>{
+        this.ps=this.ps.filter(x=>x!==p);this.agent.keep=false;
+        if (this.mountLabels) delete this.agent.labels["herdr.space"];
+        this.note("parked");
+      });
       return this.missingReceipt === cmd ? lost() : ok({ pending: true });
     }
     if (cmd === "terminal.show") {
@@ -229,6 +239,70 @@ function success(mode:string, feature=false) {
   expect(h.peakActive).toBe(1);untouched();
 }
 beforeEach(()=>{built.length=0;setup();});
+function managedMountLabels(feature=false) {
+  h.mountLabels=true;
+  Object.assign(h.agent.labels, {"herdr.space": "space", "herdr.coordinator.space": "space",
+    "herdr.role": feature?"feature":"coordinator", "herdr.chat.slot": feature?"feature-f":"coord-slot",
+    "herdr.chat.origin": feature?"slot:feature-f":"slot:coord-slot"});
+}
+test("host mount labels change on park and keep: Assistant and Feature round trip preserves exact conversation", async()=>{
+  for(const feature of [false,true]){
+    setup("terminal",feature);managedMountLabels(feature);
+    h.placementDelay=130;h.parkDelay=210;
+    const old=clone(h.agent);
+    press();await h.drain();success("chat",feature);
+    expect(h.agent.labels["herdr.space"]).toBeUndefined();
+    const pane=h.ps.find(p=>p.tab==="tab")!.pane;
+    // A retained Chat detail can still have the last mounted label. Its
+    // exact address, durable role, account and session remain unchanged.
+    S.requestPaneSwitch(pane,"terminal","agent",old);
+    await h.drain();success("terminal",feature);
+    expect(h.agent.labels["herdr.space"]).toBe("space");
+    expect(count("terminal.keep")).toBe(1);expect(count("terminal.park")).toBe(1);
+    expect(count("pane.split")).toBe(1);expect(count("pane.close")).toBe(1);
+    press("terminal",h.ps.find(p=>p.tab==="tab")!.pane);await h.drain();success("chat",feature);
+    expect(count("terminal.park")).toBe(2);expect(count("pane.split")).toBe(2);
+  }
+});
+test("already parked receipt from installed controller reconciles without another placement or retirement",async()=>{
+  setup("terminal");managedMountLabels();
+  // Interrupt the old controller after it received park admission but before
+  // the mounted/parked observation. Persist exactly the old journal shape.
+  h.parkDelay=200;h.beforeExec=cmd=>{if(cmd==="terminal.park")h.later(100,()=>h.close?.());};
+  press();await h.drain();h.advance(300);
+  expect(h.getRecord()?.retirement).toBe("ack");
+  expect(h.agent.labels["herdr.space"]).toBeUndefined();
+  h.agent.keep=true; // the mounted Chat already restored core keep
+  h.close=S.watchNativeSwitches(h.cx,e=>h.errors.push(String(e)),{workspaceCall:(c:string,p:any)=>h.call(c,p)});
+  const pane=h.ps.find(p=>p.tab==="tab")!.pane;h.select(pane);
+  h.errors=[];press("chat",pane);await h.drain();success("chat");
+  expect(count("terminal.park")).toBe(1);expect(count("pane.split")).toBe(1);expect(count("terminal.keep")).toBe(0);
+  press("chat",pane);await h.drain();success("terminal");
+});
+test("foreign mount labels and durable role changes never authorize retirement",async()=>{
+  for(const change of ["foreign-mount","durable-role","slot","session"]){
+    setup("chat");delete h.agent.labels["herdr.space"];
+    Object.assign(h.agent.labels,{"herdr.role":"coordinator","herdr.coordinator.space":"space","herdr.chat.slot":"coord-slot"});
+    h.mountLabels=true;h.placementDelay=130;
+    h.selectionChange=()=>h.later(135,()=>{
+      if(change==="foreign-mount")h.agent.labels["herdr.space"]="another-space";
+      if(change==="durable-role")h.agent.labels["herdr.coordinator.space"]="another-space";
+      if(change==="slot")h.agent.labels["herdr.chat.slot"]="another-slot";
+      if(change==="session")h.agent.report.session_id="another-session";
+    });
+    press();await h.drain();expect(h.errors).not.toEqual([]);
+    expect(count("pane.close")).toBe(0);expect(count("label")).toBe(0);untouched();
+  }
+});
+test("a retained shell or an unfinished Feature placement cannot be claimed by switching",async()=>{
+  setup("terminal");managedMountLabels();h.agent.foreground={name:"bash",pid:41};
+  press();await h.drain();expect(h.errors[0]).toContain("foreground agent");expect(count("pane.split")).toBe(0);
+  expect(count("terminal.park")).toBe(0);expect(h.getRecord()).toBeUndefined();
+  setup("terminal",true);managedMountLabels(true);
+  h.state.set("workspace.feature.placements",{f:{id:"f",space:"space",terminal:"agent"}});
+  expect(S.switchSource("old")).toBeNull();press();await h.drain();
+  expect(count("pane.split")).toBe(0);expect(count("terminal.park")).toBe(0);untouched();
+});
 test("exact headers wait for pending keep and park, ordinary and legacy Feature", async()=>{
   for (const feat of [false,true]) for (const from of ["chat","terminal"]) {
     setup(from,feat);h.placementDelay=230;h.parkDelay=320;h.bindDelay=180;h.labelDelay=160;

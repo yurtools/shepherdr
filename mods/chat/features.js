@@ -1,7 +1,7 @@
-import { randomUUID } from 'crypto';
+import { randomUUID, createHash } from 'crypto';
 import {projectFolder} from './project-folder.js';
 // Feature Assistants have durable IDs; a view, terminal address or tab is not their identity.
-import { appHome, exec, hc, run, shared, setShared, openOverlay } from 'herdr';
+import { appHome, exec, hc, run, shared, setShared, openOverlay, focused } from 'herdr';
 import { spaces, panes, terminals } from './live.js';
 import { readShepherdr, shepherdrFor } from './coordinator.js';
 import { featureViews, isFeatureAssistant, featureOwner, runningFeatureAssistant, chatPane, chatLabel } from './core/spaces.js';
@@ -14,6 +14,7 @@ import { FeatureListReader, featureListRequest, featureRowCurrent, verifyFeature
 import { linkedFeatureListing, queueNativeFeature, selectionStamp } from './native-feature-routing.js';
 export { REMOTE_FEATURES_ENABLED, REMOTE_FEATURES_GATED, linkedFeatureScope };
 import { startRole, withRoleView } from './role-launch.js';
+import { foregroundKind } from './core/remote-session.js';
 export { workspaceCall } from './workspace-store.js';
 export function featureSettings(cfg) {
  const base=cfg.coordinator??{}, role=cfg.feature;
@@ -86,12 +87,151 @@ async function app(command,args) {
  const r=await exec('herdr-app',['do',command,JSON.stringify(args)]);let out;try{out=JSON.parse(r.stdout);}catch{throw new Error(r.stderr||'Herdr did not answer.');}
  if(r.code||out.error)throw new Error(out.error||r.stderr);return out;
 }
+// App 0.1.20 acknowledges terminal.keep before its new tab is mounted and
+// may return only the pane. Keep the admission even when completion is lost:
+// reopening the Feature must observe the original keep, not issue another.
+const PLACEMENTS='workspace.feature.placements';
+const placement=id=>shared(PLACEMENTS)?.[id];
+const digest=value=>typeof value==='string'&&value?createHash('sha256').update(value).digest('hex'):null;
+function savePlacement(r) {
+ setShared(PLACEMENTS,{...(shared(PLACEMENTS)??{}),[r.id]:r});
+ const saved=placement(r.id);
+ if(saved?.nonce!==r.nonce||saved?.pane!==r.pane||saved?.tab!==r.tab)
+  throw new Error('The Feature view request changed.');
+}
+function clearPlacement(r) {
+ const all=shared(PLACEMENTS)??{};
+ if(all[r.id]?.nonce!==r.nonce)return;
+ const next={...all};delete next[r.id];setShared(PLACEMENTS,next);
+}
+async function placementOwner(record,address,view=null) {
+ const result=await hc(['get',address,'--json']);let owner;
+ try{owner=JSON.parse(result.stdout);}catch{}
+ const labels=owner?.labels??{},slot=labels['herdr.chat.slot'];
+ if(result.code||owner?.address!==address||!featureOwner(owner,record)||
+    labels['herdr.coordinator.space']!==record.space||(slot&&slot!==`feature-${record.id}`)||
+    (labels['herdr.space']&&labels['herdr.space']!==record.space)||
+    !Number.isInteger(owner.created_ms)||owner.created_ms<=0||!Number.isInteger(owner.pid)||owner.pid<=0)
+  throw new Error('The exact Feature Assistant is unavailable. Its view was not changed.');
+ if(terminals().some(t=>t.address!==address&&runningFeatureAssistant(t,record)))
+  throw new Error('More than one agent owns this Feature. Its view was not changed.');
+ if(view&&(slot!==`feature-${record.id}`||labels['herdr.coordinator.tab']!==view.tab||chatPane(owner)))
+  throw new Error('The Feature view labels were not confirmed. Reopen this feature to check it.');
+ // A fresh launch can still be entering its CLI, but never follow a changed
+ // known foreground, account or session while waiting for the view.
+ const kind=foregroundKind(owner);
+ const account=(Array.isArray(owner.argv)?owner.argv:[]).find(a=>typeof a==='string'&&/^(CODEX_HOME|CLAUDE_CONFIG_DIR)=/.test(a));
+ return {created:owner.created_ms,pid:owner.pid,foreground:kind?owner.foreground.pid:null,kind,
+  account:digest(account),session:owner.status?.session_id??owner.report?.session_id??labels['herdr.session']??null};
+}
+// A pane ID by itself (and certainly an implicit focus) is not a view
+// receipt. Verify the new tab in the intended space, with the exact owner as
+// its single leaf. An unknown receipt may only be recovered from that same
+// terminal lifetime's unique mounted view, never by a second placement.
+async function finishPlacement(record,r,candidates) {
+ const verify=async(view=null)=>{
+  if(placement(r.id)?.nonce!==r.nonce||r.id!==record.id||r.space!==record.space)
+   throw new Error('The Feature view request changed.');
+  const owner=await placementOwner(record,r.terminal,view);
+  if(placement(r.id)?.nonce!==r.nonce||
+     ['created','pid','foreground','kind','account','session'].some(k=>r[k]!=null&&r[k]!==owner[k]))
+   throw new Error('The Feature Assistant changed. Its view was not changed.');
+ };
+ const currentRecord=async()=>{
+  const row=await workspaceCall('feature-get',{id:r.id,space:r.space});
+  if(row?.id!==r.id||row.space!==r.space||row.creation||row.misplaced||
+     (row.created??null)!==r.recordCreated||
+     ![r.previousTerminal,r.terminal].includes(row.terminal??null)||
+     (r.savedSession&&row.session!==r.savedSession)||(r.savedHome&&digest(row.home)!==r.savedHome))
+   throw new Error('The Feature record changed. Its view was not changed.');
+  return row;
+ };
+ const mounted=()=>{
+  const all=panes(),owners=all.filter(p=>p.terminal===r.terminal);
+  const received=r.pane?all.filter(p=>p.pane===r.pane):owners;
+  if(owners.length>1||received.length>1||
+     (owners.length&&r.pane&&owners[0].pane!==r.pane)||
+     (received.length&&(received[0].terminal!==r.terminal||received[0].mod)))
+   throw new Error('Herdr placed the Feature Assistant in a different view. Nothing was changed.');
+  if(!received.length)return null;
+  const p=received[0],ss=spaces(),locations=ss.filter(s=>s.tabs.some(t=>t.id===p.tab));
+  if(!locations.length)return null; // independent native lists may arrive in either order
+  const space=locations[0],tab=space.tabs.find(t=>t.id===p.tab);
+  if(locations.length!==1||space.id!==r.space||space.machine||r.beforeTabs.includes(p.tab)||
+     (r.tab&&r.tab!==p.tab)||all.filter(x=>x.tab===p.tab).length!==1||
+     tab.panes>1)
+   throw new Error('Herdr placed the Feature Assistant in a different tab. Nothing was changed.');
+  if(tab.panes!==1)return null;
+  return {pane:p.pane,tab:p.tab};
+ };
+ await verify();
+ for(let i=0;i<=30;i++){
+  const view=mounted();
+  if(view){
+   const row=await currentRecord();
+   await verify();
+   const ready=mounted();
+   if(!ready||ready.pane!==view.pane||ready.tab!==view.tab)
+    throw new Error('The Feature Assistant view changed. Reopen the feature to check it.');
+   await app('tab.rename',{id:view.tab,name:row.name});
+   const binding=await currentRecord();
+   await verify();
+   const renamed=mounted();
+   if(!renamed||renamed.pane!==view.pane||renamed.tab!==view.tab)
+    throw new Error('The Feature Assistant view changed. Reopen the feature to check it.');
+   await bindFeature(binding,r.terminal,`feature-${record.id}`,view,false,candidates);
+   const saved=await currentRecord();
+   const slot=shared('coordinator.slots')?.[`feature-${record.id}`];
+   if(saved.started!==true||saved.terminal!==r.terminal||saved.pane!==view.pane||saved.tab!==view.tab||saved.view!=='terminal'||
+      slot?.feature!==r.id||slot.space!==r.space||slot.pane!==view.pane||slot.tab!==view.tab)
+    throw new Error('The Feature view binding was not confirmed. Reopen this feature to check it.');
+   await verify(view);
+   const bound=mounted();
+   if(!bound||bound.pane!==view.pane||bound.tab!==view.tab)
+    throw new Error('The Feature Assistant view changed. Reopen the feature to check it.');
+   clearPlacement(r);
+   return true;
+  }
+  if(i<30)await exec('sleep',['0.1']);
+ }
+ throw new Error('Herdr has not confirmed the Feature Assistant view. Reopen this feature to check the same placement.');
+}
+async function placeFeatureTerminal(record,terminal,candidates) {
+ const owner=await placementOwner(record,terminal);
+ const space=spaces().find(s=>s.id===record.space&&!s.machine);
+ if(!space||focused()?.space!==record.space||panes().some(p=>p.terminal===terminal))
+  throw new Error('The Feature Assistant placement changed. Reopen the feature to check its view.');
+ if(Object.keys(shared(PLACEMENTS)??{}).length>=16)
+  throw new Error('Too many unresolved Feature views. Reopen an existing feature first.');
+ const beforeTabs=space.tabs.map(t=>t.id);
+ if(beforeTabs.length>512)throw new Error('The Feature destination is too large to verify.');
+ let r={id:record.id,space:record.space,terminal,...owner,beforeTabs,nonce:randomUUID(),
+  recordCreated:record.created??null,previousTerminal:record.terminal??null,savedSession:record.session??null,savedHome:digest(record.home)};
+ savePlacement(r); // before dispatch, including a lost receipt or controller disposal
+ const result=await exec('herdr-app',['do','terminal.keep',JSON.stringify({terminal,place:'tab'})]);
+ let out;try{out=JSON.parse(result.stdout);}catch{}
+ if(out?.error&&!out.pending&&!out.pane&&!out.tab){
+  clearPlacement(r);throw new Error('Herdr refused the Feature Assistant view. Reopen the feature to try again.');
+ }
+ if(placement(r.id)?.nonce!==r.nonce)throw new Error('The Feature view request changed.');
+ r={...r,...(typeof out?.pane==='string'&&out.pane?{pane:out.pane}:{}),
+  ...(typeof out?.tab==='string'&&out.tab?{tab:out.tab}:{})};
+ savePlacement(r);
+ if(result.code||out?.error||!r.pane)
+  throw new Error('The Feature Assistant placement receipt is uncertain. Reopen this feature to check its view.');
+ return finishPlacement(record,r,candidates);
+}
 export async function openFeature(record, restore = null, born = null) {
  const space=spaces().find(s=>s.id===record.space);
  if(!space)throw new Error('The feature’s space is not open.');
  if(space.machine||record.creation||record.misplaced||record.space.includes('/'))throw new Error(REMOTE_FEATURES_GATED);
  const snapshot=featureViewState([...featureRecords().filter(r=>r.id!==record.id),record]);
  const candidates=snapshot.terminals.filter(k=>featureOwner(k,record));
+ const pending=placement(record.id);
+ if(pending){
+  if(restore)return false; // only deliberate reopen reconciles an uncertain placement
+  return withRoleView(()=>finishPlacement(record,pending,candidates));
+ }
  const live=candidates.find(k=>runningFeatureAssistant(k,record));
  const views=featureViews(snapshot);
  const extras=new Set(Object.values(snapshot.companions).map(r=>r.pane));
@@ -129,12 +269,14 @@ export async function openFeature(record, restore = null, born = null) {
  }
  if(restore)return false;
  await withRoleView(async()=>{
+ const pending=placement(record.id);
+ if(pending)return finishPlacement(record,pending,candidates);
  await app('space.select',{id:space.id});
  // Older records did not save the view mode. A retained Chat label is evidence
  // of its last view, even if the corresponding pane vanished in the reboot.
  const chat=record.view==='chat'||(!record.view&&candidates.some(k=>chatPane(k)));
- const out=chat?await app('tab.new',{space:space.id,name:record.name,mod:'chat',props:{terminal,role:'feature',template:'feature',feature:record.id,slot,space:record.space,folder:record.folder,settings:record.settings,featureRecord:record}})
-  :await app('terminal.keep',{terminal,place:'tab'});
+ if(!chat)return placeFeatureTerminal(record,terminal,candidates);
+ const out=await app('tab.new',{space:space.id,name:record.name,mod:'chat',props:{terminal,role:'feature',template:'feature',feature:record.id,slot,space:record.space,folder:record.folder,settings:record.settings,featureRecord:record}});
  if(!out.pane||!out.tab)throw new Error('Herdr did not return the Feature Assistant view. Reopen the feature to try again.');
  await app('tab.rename',{id:out.tab,name:record.name});
  await bindFeature(record,terminal,slot,out,chat,candidates);

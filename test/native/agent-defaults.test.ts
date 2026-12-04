@@ -4,6 +4,7 @@ import {fakeGpuiKit,fakeGpuiBase,byId,handler,built} from '../../service/fake-gp
 let state:Map<string,any>,ps:any[],ts:any[],ss:any[],core:Map<string,any>,calls:any[],files:string[],cfg:any,focus:any,tree:any;
 let props:any,holdRun:any,runRelease:any,failKeep=false,sent=false,runTimeout=false,serial=0;
 let getResults:Map<string,any>,screen:string,lookups:any[],featureRows:any[],unavailableHomes:Set<string>;
+let featureKeep: ""|"pending"|"pending-with-tab"|"lost"|"wrong-space"|"wrong-owner"|"changed-owner"|"never-mount", pendingMount: (()=>void)|null, mountAfter:number, failFeatureLabel:boolean;
 const ok=(value:any={})=>({code:0,stdout:typeof value==='string'?value:JSON.stringify(value),stderr:''});
 const savedSession='00000000-0000-0000-0000-000000000001';
 const savedLog=`/account-two/sessions/rollout-${savedSession}.jsonl`;
@@ -15,7 +16,7 @@ async function fakeHc(args:string[]){
   calls.push(['hc',args]);
   if(args[0]==='run'){
    const address=`t${++serial}`,labels=Object.fromEntries(args.flatMap((a,i)=>a==='--label'?[args[i+1].split(/=(.*)/s).slice(0,2)]:[]));
-   core.set(address,{address,state:'live',labels,status:{app:'codex',state:'blocked'},turn:0,foreground:{pid:100+serial,name:'codex',argv:['codex','--no-daemon']}});
+   core.set(address,{address,state:'live',created_ms:10+serial,pid:20+serial,keep:true,labels,status:{app:'codex',state:'blocked'},turn:0,foreground:{pid:100+serial,name:'codex',argv:['codex','--no-daemon']}});
    if(holdRun)await holdRun;
    return runTimeout?{code:1,stdout:"",stderr:"trust timeout"}:ok({address,first_message:{sent}});
   }
@@ -23,7 +24,7 @@ async function fakeHc(args:string[]){
   if(args[0]==='read')return ok(screen);
   if(args[0]==='ls'){const [key,value]=args[args.indexOf('--label')+1]?.split('=')??[];return ok({terminals:[...core.values()].filter(t=>(args.includes('--all')||t.state==='live')&&(!args.includes('--label')||t.labels?.[key]===value))});}
   if(args[0]==='keep'&&switchFixture)core.get(args[1]).keep=true;
-  if(args[0]==='label'){const t=core.get(args[1]);if(t)for(const label of args.slice(2)){const at=label.indexOf('=');t.labels[label.slice(0,at)]=label.slice(at+1);}}
+  if(args[0]==='label'){const t=core.get(args[1]);if(t&&!failFeatureLabel)for(const label of args.slice(2)){const at=label.indexOf('=');t.labels[label.slice(0,at)]=label.slice(at+1);}}
   return ok();
  }
 let admissionActive=false, switchFixture=false;
@@ -37,7 +38,7 @@ mock.module('herdr',()=>fakeHerdr({
  run:(name:string,data:any)=>{calls.push([name,data]);if(name==='space.select')focus.space=data.id;if(name==='pane.focus')focus.pane=data.pane;},
  hc:fakeHc,
  exec:async(bin:string,args:string[])=>{
-  if(bin==='sleep'){await Bun.sleep(1);return ok();}
+  if(bin==='sleep'){if(pendingMount&&--mountAfter<=0){const mount=pendingMount;pendingMount=null;mount();}await Bun.sleep(1);return ok();}
   if(bin==='sh'&&args[2]==='managed-admission'){
    const req=JSON.parse(args[3]),owner='fixture-owner';
    if(req.op==='claim'){if(admissionActive)return {code:1,stdout:JSON.stringify({version:1,error:'Another managed operation is unresolved on this owner.'}),stderr:''};admissionActive=true;return ok({version:1,owner,epoch:0,token:'fixture'});}
@@ -58,6 +59,11 @@ mock.module('herdr',()=>fakeHerdr({
    if(args[1]==='launch'){calls.push(['approval',args]);return ok({argv:JSON.parse(args[args.indexOf('--argv')+1])});}
    calls.push(['workspace',args]);
    if(args[1]==='features')return ok({features:featureRows});
+   if(args[1]==='feature-create'){
+    const payload=JSON.parse(args[2]);
+    const r={...payload,id:'created-feature',created:123,status:'active',started:false,name:payload.name??'New feature'};
+    featureRows.push(r);return ok(r);
+   }
    if(args[1]==='feature-get')return ok(featureRows.find(r=>r.id===JSON.parse(args[2]).id));
    if(args[1]==='feature-update'){const update=JSON.parse(args[2]);featureRows=featureRows.map(r=>r.id===update.id?{...r,...update}:r);if(switchFixture)return ok(featureRows.find(r=>r.id===update.id));}
    return ok();
@@ -70,10 +76,26 @@ mock.module('herdr',()=>fakeHerdr({
   if(name==='pane.focus')focus.pane=data.pane;
   if(name==='terminal.keep'){
    if(failKeep)return {code:1,stdout:'{}',stderr:'fixture refusal'};
+   if(featureKeep){
+    const owner=core.get(data.terminal);
+    pendingMount=()=>{
+     const space=featureKeep==='wrong-space'?ss[1]:ss[0];
+     space.tabs.push({id:'role-tab',name:'Codex',panes:1});
+     ps.push({pane:'role-pane',tab:'role-tab',terminal:featureKeep==='wrong-owner'?'unrelated':data.terminal});
+     if(featureKeep==='changed-owner')owner.foreground.pid++;
+     ts.push(owner);
+     focus={space:space.id,pane:'role-pane',tab:'role-tab'};
+    };
+    if(featureKeep==='never-mount')mountAfter=1000;
+    if(featureKeep==='lost')return {code:1,stdout:'',stderr:'lost receipt'};
+    return ok({pane:'role-pane',pending:true,...(featureKeep==='pending-with-tab'?{tab:'role-tab'}:{})});
+   }
    if(switchFixture){ps.push({pane:'role-pane',tab:focus.tab,terminal:data.terminal});focus.pane='role-pane';core.get(data.terminal).keep=true;}
    return ok({tab:'role-tab',pane:'role-pane',terminal:data.terminal});
   }
   if(name==='tab.new'&&data.mod==='chat')return ok({tab:'role-tab',pane:'role-pane'});
+  if(name==='tab.rename'&&featureKeep&&!ps.some(p=>p.pane==='role-pane'&&p.tab===data.id))
+   return {code:1,stdout:JSON.stringify({error:'The fixture tab is not mounted yet.'}),stderr:''};
   if(name==='space.new')return ok({space:'new-space'});
   if(name==='pane.split'){if(switchFixture){ps.push({pane:'extra-pane',tab:focus.tab,mod:data.mod});focus.pane='extra-pane';}return ok({pane:'extra-pane'});}
   if(switchFixture&&name==='terminal.park'){ps=ps.filter(p=>p.terminal!==data.terminal);core.get(data.terminal).keep=false;}
@@ -95,7 +117,7 @@ const {openTaskThread}=await import('../../mods/chat/panel.js');
 const spec=()=>({slot:'slot',space:ss[0],folder:'/project',role:'coordinator',template:'assistant',settings:cfg.everywhere.coordinator});
 const launches=()=>calls.filter(c=>c[0]==='hc'&&c[1][0]==='run');
 beforeEach(()=>{
- admissionActive=false;switchFixture=false;serial=0;state=new Map();ps=[];ts=[];core=new Map();calls=[];files=[];props={};holdRun=null;runRelease=null;sent=true;failKeep=false;runTimeout=false;
+ admissionActive=false;switchFixture=false;serial=0;state=new Map();ps=[];ts=[];core=new Map();calls=[];files=[];props={};holdRun=null;runRelease=null;sent=true;failKeep=false;runTimeout=false;featureKeep="";pendingMount=null;mountAfter=2;failFeatureLabel=false;
  getResults=new Map();screen='';lookups=[];featureRows=[];unavailableHomes=new Set();
  ss=[{id:'space',folder:'/project',machine:null,active:true,tabs:[]}];focus={space:'original-space',pane:'original-pane'};
  tree={id:'tasks-thread-body',active:'tasks-thread-chat'};
@@ -231,6 +253,81 @@ async function featureWatcher(){
  await settle();
  return {errors,settle,poll(ms=150){timers.get(ms)(cx);},async tick(ms=150){timers.get(ms)(cx);await settle();}};
 }
+test('Feature creation from an Assistant reply binds a delayed pane-only keep receipt to the exact new tab',async()=>{
+ featureKeep='pending';
+ const w=await featureWatcher();
+ F.startFeature(ss[0],'Context from the Assistant',{session:'parent-session',message:'reply'});
+ await w.tick();
+ expect(w.errors).toEqual([]);
+ expect(launches()).toHaveLength(1);
+ expect(launches()[0][1]).toContain('herdr.feature=created-feature');
+ expect(launches()[0][1].at(-1)).toContain('Context from the Assistant');
+ expect(files[0]).toContain('CODEX_HOME=/account-two');
+ expect(featureRows[0]).toMatchObject({id:'created-feature',started:true,terminal:'t1',tab:'role-tab',pane:'role-pane',view:'terminal'});
+ expect(core.get('t1').labels).toMatchObject({'herdr.role':'feature','herdr.feature':'created-feature','herdr.coordinator.space':'space','herdr.coordinator.tab':'role-tab'});
+ expect(state.get('coordinator.slots')['feature-created-feature']).toMatchObject({pane:'role-pane',tab:'role-tab',feature:'created-feature'});
+ expect(calls.filter(c=>c[0]==='terminal.keep')).toHaveLength(1);
+ // Selecting it again uses the same role and mounted pane.
+ state.set('workspace.feature.request',{id:'created-feature',nonce:'retry',at:Date.now()});await w.tick();
+ expect(w.errors).toEqual([]);expect(launches()).toHaveLength(1);
+ expect(calls.filter(c=>c[0]==='terminal.keep')).toHaveLength(1);
+});
+test('Feature creation waits even when keep returns both IDs before the new tab mounts',async()=>{
+ featureKeep='pending-with-tab';
+ const w=await featureWatcher();
+ // This is exactly the request produced by the local New Feature dialog.
+ const {default:Launchers}=await import('../../mods/workspace-launchers/main.js');
+ props={overlay:'form'};
+ const form:any=Object.create(Launchers.prototype);
+ Object.assign(form,{mode:'feature',space:'space',fields:{name:{value:()=> 'Named Feature'}}});
+ form.save({notify(){}});
+ await w.tick();
+ expect(w.errors).toEqual([]);expect(launches()).toHaveLength(1);
+ expect(featureRows[0]).toMatchObject({started:true,terminal:'t1',tab:'role-tab',pane:'role-pane',view:'terminal'});
+ expect(calls.filter(c=>c[0]==='terminal.keep')).toHaveLength(1);
+ expect(calls).toContainEqual(['tab.rename',{id:'role-tab',name:'Named Feature'}]);
+});
+test('a pending or lost Feature placement is never repeated on an early reopen',async()=>{
+ for(const mode of ['never-mount','lost'] as const){
+  featureKeep=mode;state.clear();core.clear();ts=[];ps=[];ss[0].tabs=[];serial=0;calls=[];featureRows=[];
+  const r={id:'receipt',space:'space',name:'Receipt',folder:'/project',settings:cfg.everywhere.coordinator,started:false};
+  featureRows.push(r);
+  await expect(F.openFeature(r)).rejects.toThrow();
+  state=new Map(JSON.parse(JSON.stringify([...state]))); // saved receipt survives controller disposal
+  await expect(F.openFeature(r)).rejects.toThrow();
+  expect(launches()).toHaveLength(1);expect(calls.filter(c=>c[0]==='terminal.keep')).toHaveLength(1);
+  expect(state.get('coordinator.slots')).toBeUndefined();
+  expect(calls.filter(c=>c[0]==='hc'&&['kill','rm','label'].includes(c[1][0]))).toEqual([]);
+  const mount=pendingMount!;pendingMount=null;mount();
+  await F.openFeature(r);
+  expect(launches()).toHaveLength(1);expect(calls.filter(c=>c[0]==='terminal.keep')).toHaveLength(1);
+  expect(featureRows[0]).toMatchObject({started:true,terminal:'t1',pane:'role-pane',tab:'role-tab'});
+ }
+});
+test('a Feature keep receipt at another space or terminal or replaced foreground is not named or bound',async()=>{
+ for(const mode of ['wrong-space','wrong-owner','changed-owner'] as const){
+  featureKeep=mode;state.clear();core.clear();ts=[];ps=[];ss[0].tabs=[];ss.push({id:'other',tabs:[]});serial=0;calls=[];featureRows=[];
+  mountAfter=1;
+  const row={id:'exact',space:'space',name:'Exact',folder:'/project',settings:cfg.everywhere.coordinator,started:false};featureRows.push(row);
+  await expect(F.openFeature(row)).rejects.toThrow();
+  expect(launches()).toHaveLength(1);expect(state.get('coordinator.slots')).toBeUndefined();
+  expect(calls.some(c=>c[0]==='tab.rename'||c[0]==='hc'&&['label','kill'].includes(c[1][0]))).toBe(false);
+  ss.pop();
+ }
+});
+test('an unconfirmed Feature label is retryable without another view or agent',async()=>{
+ featureKeep='pending';failFeatureLabel=true;
+ const row={id:'label-retry',space:'space',name:'Label retry',folder:'/project',settings:cfg.everywhere.coordinator,started:false};
+ featureRows.push(row);
+ await expect(F.openFeature(row)).rejects.toThrow('view labels were not confirmed');
+ expect(state.get('workspace.feature.placements')['label-retry']).toMatchObject({terminal:'t1',pane:'role-pane'});
+ expect(core.get('t1').labels['herdr.coordinator.tab']).toBeUndefined();
+ failFeatureLabel=false;
+ await F.openFeature(featureRows[0]);
+ expect(core.get('t1').labels['herdr.coordinator.tab']).toBe('role-tab');
+ expect(state.get('workspace.feature.placements')).toEqual({});
+ expect(launches()).toHaveLength(1);expect(calls.filter(c=>c[0]==='terminal.keep')).toHaveLength(1);
+});
 function assertRestored(f:ReturnType<typeof restoredFeature>,address='t1'){
  expect(core.get(address).labels).toMatchObject({'herdr.feature':f.record.id,'herdr.chat':f.pane,'herdr.coordinator.tab':f.tab});
  expect(state.get('coordinator.slots')[f.slot]).toMatchObject({feature:f.record.id,tab:f.tab,pane:f.pane});

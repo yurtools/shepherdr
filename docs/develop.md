@@ -61,6 +61,14 @@ receipts and observes removal, ownership and core keep afterward. An uncertain
 receipt leaves the surviving views in place. Retry from an exact surviving
 view reconciles the original transaction; a lost placement receipt cannot
 authorize a second placement. A controller reload does not replay commands.
+The host's `herdr.space` label describes a terminal's mounted space; keep
+can add it and park can remove it. The switch accepts that one field changing
+only within its exact space and mount/park receipt, never a foreign space
+or a change to the durable role, coordinator/task space, slot, account or
+known session. A Chat's retained observation can still have the previous
+mount label. On the first click from a surviving Chat with an older completed
+but unresolved park receipt, the controller verifies completion and clears
+the receipt; the next click requests the reverse switch normally.
 The legacy Feature catalog has no atomic view CAS, and the host has no
 conditional, atomic pane replacement or keep target; the checks are refusal
 fences, not guarantees against a simultaneous external host mutation.
@@ -81,6 +89,23 @@ No provider, live Herdr command, permission or policy helper is used.
 Atomic replacement, pane geometry/zoom, draft persistence at disposal and
 actual paint/input latency require independent P2/host work; this switch does
 not change the reader, retained Task panel or permission presentation.
+
+### Local Feature Terminal opening
+
+An owner role-start receipt is not a view receipt. A first open (or reattach)
+of a local Feature in Terminal persists its exact terminal lifetime and keep
+admission before asking Herdr to place it. The host may acknowledge only a
+pane ID, or return both IDs before the tab mounts. The view owner uses 30
+bounded 100 ms waits for that pane to be the
+single terminal leaf of a new tab in the intended space, then checks its
+durable Feature, label, slot and record binding. A lost or delayed admission
+is reconciled on an explicit reopen of that Feature, without a second keep
+or a new agent. If no matching mounted view can be verified, the admission
+remains unresolved; no view is closed, renamed or rebound speculatively.
+The ordinary local + dialog and reply handoff use the same role start and
+view path. The linked Feature gate and the owner-managed start authority
+are unchanged. Run `bun test test/native/agent-defaults.test.ts` separately
+for the synthetic launch/placement and retained session cases.
 
 ## Native multi-repository Changes
 

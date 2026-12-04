@@ -54,6 +54,21 @@ function agrees(expected, actual) {
   return Object.keys(expected).every(k => (["foreground", "kind", "account", "session"].includes(k) && expected[k] == null) ||
     same(expected[k], actual[k]));
 }
+// herdr.space is the host's current terminal *mount* label, unlike the
+// durable coordinator/task space and slot labels. App keep/park adds/removes
+// it. Retain the existing journal field (including older uncertain receipts),
+// but permit this one transition against the exact source/destination space.
+// All other identity fields, including the durable space, remain fenced.
+const mountIndex = ownerKeys.indexOf("herdr.space");
+const inMountSpace = (identity, space) =>
+  identity.binding[mountIndex] == null || identity.binding[mountIndex] === "" ||
+  identity.binding[mountIndex] === String(space).split("/").pop();
+function ownerMatches(expected, actual, space, mountChange, compare = agrees) {
+  if (!inMountSpace(expected, space) || !inMountSpace(actual, space)) return false;
+  if (!mountChange) return compare(expected, actual);
+  const withoutMount = t => ({ ...t, binding: t.binding.map((v,i) => i === mountIndex ? null : v) });
+  return compare(withoutMount(expected), withoutMount(actual));
+}
 const positive = n => Number.isInteger(n) && n > 0;
 const lifetime = t => t && positive(t.created) && positive(t.pid);
 const shape = p => p && { pane: p.pane, tab: p.tab, terminal: p.terminal ?? null, mod: p.mod ?? null };
@@ -106,7 +121,11 @@ export function switchSource(pane, ps = panes(), ts = terminals(), ss = spaces()
   let feature = null;
   try { if (!extra) feature = featureFor(t, s.id, features); } catch { return null; }
   const identity = stamp(t);
-  if (!lifetime(identity)) return null;
+  if (!lifetime(identity) || (!extra && !inMountSpace(identity, s.id))) return null;
+  // Parking removes the mount label; a Feature needs its durable space label
+  // to remain an exact Feature owner on either side of that operation.
+  if (feature && (t.labels?.["herdr.coordinator.space"] !== s.id ||
+      shared("workspace.feature.placements")?.[feature.id])) return null;
   return { space: s.id, tab: p.tab, pane, mode, source: shape(p), owner: identity,
     chat: chatPane(t), extra: extraStamp(extra),
     shell: shell && stamp(shell), feature: featureStamp(feature),
@@ -159,7 +178,8 @@ export function requestPaneSwitch(pane, mode, terminal = null, observed = null) 
   const source = switchSource(pane);
   const fence = observed ? stamp(observed) : null;
   if (!source || (terminal && source.owner.address !== terminal) ||
-      (fence && (!lifetime(fence) || !agrees(source.owner, fence))))
+      (fence && (!lifetime(fence) || !(source.extra ? agrees(source.owner, fence) :
+        ownerMatches(source.owner, fence, source.space, source.mode === "chat")))))
     fail("That agent view is no longer verified.");
   // A Chat has a full hc get, while the pane summary may omit foreground.
   // Carry its known identity into the controller, not a weakened summary.
@@ -173,5 +193,5 @@ export function switchPending(pane) {
 // Controller-only helpers. Keep host IO and the completion loop in the
 // persistent mod, so a recreated pane header does not load that machinery.
 export const switchState = { same, unique, fail, journal, active, location, selection,
-  companionRows, stamp, agrees, lifetime, ownerKeys, shape, featureStamp, position,
+  companionRows, stamp, agrees, ownerMatches, lifetime, ownerKeys, shape, featureStamp, position,
   slotStamp, extraStamp, extraOwner, featureFor, write, remove };

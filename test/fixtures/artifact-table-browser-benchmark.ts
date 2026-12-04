@@ -2,8 +2,8 @@
 // Only the existing task browser on the synthetic loopback fixture.
 import { chromium } from 'playwright-core';
 import assert from 'node:assert/strict';
-import { writeFileSync } from "node:fs";
-const [cdp, url, mode, output, samplesArg] = process.argv.slice(2), samples = Number(samplesArg || 20);
+import { readFileSync, writeFileSync } from "node:fs";
+const [cdp, url, mode, output, samplesArg, resume] = process.argv.slice(2), samples = Number(samplesArg || 20);
 assert(Number.isInteger(samples) && samples > 0 && samples <= 20);
 assert(/^http:\/\/127\.0\.0\.1:\d+$/.test(url) && ["before", "after"].includes(mode));
 const browser = await chromium.connectOverCDP(cdp);
@@ -57,11 +57,18 @@ try {
    a.sort((x,y)=>x-y);const half=a.length>>1;
    return {n:a.length,p50:a.length%2?a[half]:(a[half-1]+a[half])/2,p95:a[Math.ceil(a.length*.95)-1],max:a.at(-1)};
   }
-  const results:any[]=[];
+  // Resume only after verifying the built viewer, inputs and fixture are
+  // unchanged. A completed condition has all its exact validated samples.
+  const results:any[]=resume === '--resume' ? JSON.parse(readFileSync(output, 'utf8')) : [];
+  for (const r of results) {
+    assert(r.raw?.length === samples && (!r.mode || r.mode === mode));
+    assert(r.raw.every((s: any) => s.rows === (mode === 'before' ? r.n : Math.min(r.n, 40)) && s.cells === s.rows * 8));
+  }
   for(const [width,height] of [[1280,800],[390,844]]) {
    await page.setViewportSize({width,height});
    for(const n of [20,100,250,1000]) {
     for(const busy of [false,true]) {
+        if (results.some(r => r.width === width && r.height === height && r.n === n && r.busy === busy)) continue;
       const raw=[];
       for(let i=0;i<samples;i++) {
         await page.goto(url+"/"+mode+"?artifact=fixture-"+n+"&v=1&busy="+(busy?1:0),{waitUntil:"domcontentloaded"});

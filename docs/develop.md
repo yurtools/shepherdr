@@ -423,6 +423,11 @@ bun test/fixtures/artifact-table-browser-benchmark.ts <cdp-url> http://127.0.0.1
 bun test/fixtures/artifact-table-browser.ts <cdp-url> http://127.0.0.1:19734 <scratch-screenshot-dir>
 ```
 
+On Linux, keep the synthetic server in a detached session for the duration
+of the run. If a run is interrupted, `--resume` after the sample count
+reuses completed conditions only when the exact inputs, fixture and built
+viewer have been verified unchanged.
+
 The browser benchmark times the recipe-JSON resolution to DOM commit and two
 animation frames, records actual rAF intervals and LongTask entries overlapping
 that window, with and without a finite adjacent arithmetic callback. Every

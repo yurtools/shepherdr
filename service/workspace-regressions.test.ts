@@ -12,9 +12,9 @@ test('configured account launchers appear first even when not returned by knownA
  expect(launcherAgents([],{agents:[configured]})).toEqual([configured]);
 });
 test('skill suggestions execute for $, /$, and filtered /$ without a missing local match import',()=>{
- const skills=[{name:'persistent-context',about:'Remember'},{name:'review',about:'Review'}];
+ const skills=[{name:'example-skill',about:'Example'},{name:'review',about:'Review'}];
  expect(skillSuggestions('$',skills)).toHaveLength(2);expect(skillSuggestions('/$',skills)).toHaveLength(2);
- expect(skillSuggestions('/$pers',skills)?.map(s=>s.name)).toEqual(['persistent-context']);
+ expect(skillSuggestions('/$exam',skills)?.map(s=>s.name)).toEqual(['example-skill']);
  expect(match(commandList('codex'),'').map(c=>c.name)).toContain('skills');
 });
 test('terminal Paste focuses the original pane before using the argument-free native command',async()=>{

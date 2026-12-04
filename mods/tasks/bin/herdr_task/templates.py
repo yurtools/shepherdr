@@ -1,5 +1,6 @@
 """The instructions agents start with: ~/.config/herdr-core/templates, and the built-in ones."""
 
+import hashlib
 import os
 import re
 
@@ -138,12 +139,12 @@ MANAGED_REVIEW_RULE = (
 )
 WORKER_MD = WORKER_MD.replace(next(x for x in WORKER_MD.splitlines() if x.startswith("- Review,")), MANAGED_REVIEW_RULE)
 
-# Retain old defaults for migration; new prompts suggest scoped persistent memory.
+# Retain old defaults for migration; retention follows the space's additional instructions.
 WORKER_MD_BEFORE_MEMORY = WORKER_MD
 MEMORY_RULE = (
-    "- If you learn a verified, durable lesson, decision or recurring project convention, suggest retaining it through "
-    "the `persistent-context` skill in the relevant project scope, following that skill's memory, duplicate-checking "
-    "and provenance rules. You may include the suggestion with `--agents-md \"<one line>\"` in your ready command "
+    "- If you learn a verified, durable lesson, decision or recurring project convention, suggest retaining it "
+    "according to this space's additional instructions. You may include the suggestion with `--agents-md "
+    "\"<one line>\"` in your ready command "
     "for your Assistant to consider. Keep temporary task details in the existing task evidence."
 )
 WORKER_MD = WORKER_MD.replace(
@@ -212,6 +213,12 @@ OLD_WORKER_READY = """You work on one Herdr task. Stay within the task's scope a
 OLD_WORKER_MD = OLD_WORKER_READY.split("- When the work is finished")[0]
 OLD_WORKERS = (WORKER_MD_BEFORE_SCOPED_CHECKS, WORKER_MD_BEFORE_MEMORY, WORKER_MD_BEFORE_RECEIPTS, WORKER_MD_BEFORE_ACCOUNTS, WORKER_MD_BEFORE_ASK, WORKER_MD_BEFORE_OFTEN, WORKER_MD_BEFORE_SUGGEST, WORKER_MD_BEFORE_COMMAND, WORKER_MD_BEFORE_FEEDBACK, WORKER_MD_BEFORE_SUBAGENTS, WORKER_MD_BEFORE_LEFT, WORKER_MD_BEFORE_DETAILS, WORKER_MD_BEFORE_CUT, WORKER_MD_BEFORE_ESTIMATE, WORKER_MD_BEFORE_SUMMARY, WORKER_MD_BEFORE_GATE, WORKER_MD_BEFORE_TEMPLATES, WORKER_MD_BEFORE_NEWS, OLD_WORKER_READY, OLD_WORKER_MD, OLD_WORKER_MD.replace(OLD_WORKER_MD.split("\n")[0], OLD_WORKER_FIRST), OLD_WORKER_REVIEW)
 
+# Fingerprints recognize earlier unedited defaults without embedding their integration-specific guidance.
+OLD_WORKER_DIGESTS = {
+    "c1a5d333ba8bacb3877e5c0e4a18f865974cfd5867b96ca6bf2b2b33e90a6549",
+    "f658a95f6133d2a0f1443f58971b79e1223bf0150f74454a30e32d291cf41adc",
+}
+
 
 TEMPLATE_HEADS = {
     "worker": "---\nname: worker\ndescription: Works on one Herdr task in its folder or its own git worktree: commits as it goes, "
@@ -242,7 +249,8 @@ def instructions(role):
         except OSError:
             body = None
         text = None
-    if body is None or (role == "worker" and body.strip() in [x.strip() for x in OLD_WORKERS]) \
+    if body is None or (role == "worker" and (body.strip() in [x.strip() for x in OLD_WORKERS]
+            or hashlib.sha256(body.strip().encode("utf8")).hexdigest() in OLD_WORKER_DIGESTS)) \
             or (role == "reviewer" and body.strip() in [x.strip() for x in OLD_REVIEWERS]):
         body = WORKER_MD if role == "worker" else REVIEWER_MD
     new = head + body.strip() + "\n"

@@ -44,7 +44,7 @@ test('Skills in the slash menu opens the picker directly without sending a slash
  const v:any=new Picking();let value='/';v.box={set_value:(s:string)=>{value=s},focus(){}};v.pick({name:'skills',skillPicker:true},{notify(){}});expect(value).toBe('$');expect(v.slashOff).toBe(null);
 });
 test('choosing a /$ suggestion inserts a normal $skill reference',()=>{
- const v:any=new Picking();let value='/$pers';v.box={value:()=>value,set_value:(s:string)=>{value=s},focus(){}};v.pick({name:'persistent-context',skill:true},{notify(){}});expect(value).toBe('$persistent-context ');
+ const v:any=new Picking();let value='/$exam';v.box={value:()=>value,set_value:(s:string)=>{value=s},focus(){}};v.pick({name:'example-skill',skill:true},{notify(){}});expect(value).toBe('$example-skill ');
 });
 // The native SDK dispatches ShellAction, not Rust's shell_root::Copy. Opening
 // a menu must never pretend that the existing clipboard is a reply selection.

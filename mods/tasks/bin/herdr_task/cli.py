@@ -310,7 +310,7 @@ def main():
                                      "paragraph. Folded under Details in the Accept card")
     c.add_argument("--proof", help="its proof artifact's id (herdr-artifact publish prints it); default: its newest artifact titled \"... · Proof\"")
     c.add_argument("--agents-md", help="optional: one verified, durable lesson, decision or project convention to suggest "
-                                       "retaining through persistent-context in the relevant project scope")
+                                       "retaining according to the space's additional instructions")
     c = cmd("reviewed", cmd_reviewed, "a task's agent records one review round of its current commit (Review: on): ready then "
                                       "accepts that commit; uses one of its Review rounds")
     c.add_argument("--report", help="the round's findings in a line (levels, what was fixed)")

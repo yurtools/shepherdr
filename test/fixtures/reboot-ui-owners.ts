@@ -20,7 +20,7 @@ export const fixtureMachines = [
 ] as const
 export const fixtureScope=fixtureMachines.map(m=>({machine:'here' in m?null:m.machine,name:m.name,coreId:m.coreId}))
 export function fakeOwners(){
-  let revision=0, value:any=null, nonce=0, routeDrift=false, aliasDrift=false, loseStop=false, stale=false
+  let revision=0, value:any=null, nonce=0, routeDrift=false, aliasDrift=false, loseStop=false, stale=false, loseCleanup=false, refuseCleanup=false
   const calls:{op:string,owner:string,target?:string}[]=[]
   const state:any=Object.fromEntries(Object.entries(owners).map(([id,o])=>[id,{...copy(o),epoch:0,revision:0,hold:null,last:null,claim:null,lanes:Object.fromEntries(lanes.map(l=>[l,0])),plans:{},plan:null,drift:false}]))
   const links=()=>({machines:[
@@ -33,7 +33,12 @@ export function fakeOwners(){
   const core=(id:string)=>({core:id,session:'default',coreVersion:id==='core-old'?'0.1.20':'0.1.21',protocolGeneration:1,process:{pid:42,start:['boot','100']}})
   const counts=(o:any)=>({assistant:o.targets.filter((t:any)=>t.info.role==='assistant'&&t.state!=='verified-stopped').length,feature:o.targets.filter((t:any)=>t.info.role==='feature'&&t.state!=='verified-stopped').length,worker:o.targets.filter((t:any)=>t.info.role==='worker'&&t.state!=='verified-stopped').length,uncertain:o.unknown.length,excluded:o.excluded})
   const observation=(id:string,o:any)=>({version:1,owner:core(id),complete:!o.unknown.length,counts:counts(o),rows:[...o.targets.filter((t:any)=>t.state!=='verified-stopped').map((t:any)=>({...t.info,state:'managed',reasons:[]})),...o.unknown],capability:{available:false,code:'no-verified-exact-instance-contract'}})
-  const admission=(id:string,o:any)=>({version:1,owner:id,epoch:o.epoch,revision:o.revision,hold:o.hold,claim:o.claim,last:o.last,startupRecovery:o.startupRecovery,automaticPending:lanes.filter(l=>o.lanes[l]===null)})
+  const candidate=(o:any)=>{
+    const pending=lanes.filter(l=>o.lanes[l]===null)
+    return {operation:o.hold||pending.length?(o.hold??o.last)?.operation:null,held:!!o.hold,cancelled:!!o.hold?.cancelled,lanes:pending,
+      blocked:o.claim&&(o.hold||pending.length||o.claim.startupInvalidated)?'Outstanding '+o.claim.kind+' claim ('+o.claim.phase+'). Inspect its exact outcome.':o.cleanupBlocked??null}
+  }
+  const admission=(id:string,o:any)=>({version:1,owner:id,epoch:o.epoch,revision:o.revision,hold:o.hold,claim:o.claim,last:o.last,startupRecovery:o.startupRecovery,automaticPending:lanes.filter(l=>o.lanes[l]===null),...(o.oldHelper?{}:{cleanup:candidate(o)})})
   const reply=(id:string,o:any,p:any,fresh=false)=>({version:1,owner:id,epoch:o.epoch,plan:copy(p),hold:o.hold,claim:o.claim,
     observation:fresh?observation(id,o):null,ready:fresh&&!!o.hold&&!o.hold.cancelled&&!o.claim&&!p.drift&&!o.unknown.length&&o.targets.every((t:any)=>t.state==='verified-stopped')&&(p.mode===CHECKPOINT||!!p.confirmation),priorUnknown:[],priorUncertain:[]})
   const result=(v:any,code=0)=>({code,stdout:JSON.stringify(v),stderr:''})
@@ -66,6 +71,13 @@ export function fakeOwners(){
           if(o.hold?.operation!==p.operation||o.claim)return refuse('Wrong hold or claim');o.last={operation:p.operation};o.hold=null;o.revision++
         } else if(p.op==='rearm'){
           if(o.hold||o.last?.operation!==p.operation||o.claim)return refuse('Wrong release');o.lanes[p.lane]=1;o.revision++
+        } else if(p.op==='cleanup'){
+          const c=candidate(o)
+          const reason=refuseCleanup?'Live execution lock is busy.':c.blocked|| (p.operation!==c.operation||p.revision!==o.revision||p.held!==c.held||JSON.stringify(p.lanes)!==JSON.stringify(c.lanes)?'The exact hold changed.':null)
+          if(reason)return result({version:1,owner:id,cleanupRefused:reason})
+          o.last={...(o.last??{}),operation:p.operation,cleanup:{operation:p.operation,revision:p.revision,held:p.held,lanes:p.lanes}}
+          o.hold=null;for(const l of p.lanes)o.lanes[l]=1;o.revision++
+          if(loseCleanup)throw Error('Lost cleanup reply')
         } else if(p.op!=='status')throw Error('Unexpected fake admission op')
         return result(admission(id,o))
       }
@@ -127,5 +139,5 @@ export function fakeOwners(){
     if(value.plan)value.plan.invalidated=true;
     value.confirmation=null;value.phase='released';value.startupRecovery=o.startupRecovery.at;revision++;
   }
-  return {io,hub,calls,state,recoveredLocal,stored:()=>copy(value),routeDrift:()=>{routeDrift=true},aliasDrift:()=>{aliasDrift=true},loseStop:()=>{loseStop=true},drift:(id='core-peer')=>{state[id].drift=true},stale:()=>{stale=true}}
+  return {io,hub,calls,state,recoveredLocal,stored:()=>copy(value),routeDrift:()=>{routeDrift=true},aliasDrift:()=>{aliasDrift=true},loseStop:()=>{loseStop=true},loseCleanup:()=>{loseCleanup=true},refuseCleanup:()=>{refuseCleanup=true},drift:(id='core-peer')=>{state[id].drift=true},stale:()=>{stale=true}}
 }

@@ -1434,6 +1434,21 @@ export interface RebootConfirmation {
   count: number
   risk: 'abrupt-work-loss-and-non-atomic-terminal-stop'
 }
+export interface RebootCleanupCandidate {
+  operation: string; revision: number; held: boolean; cancelled: boolean; lanes: string[]
+}
+export interface RebootCleanupView {
+  revision: number
+  rows: {
+    owner: string | null; name: string; machine: string | null; aliases: (string | null)[];
+    reachableAliases: (string | null)[]; session: string | null;
+    state: 'pending' | 'clean' | 'unknown'; candidate: RebootCleanupCandidate | null; reason: string | null
+  }[]
+  error?: string | null
+}
+export type RebootCleanupRequest =
+  | { op: 'cleanup-status'; scope: RebootScopeEntry[] }
+  | { op: 'cleanup'; scope: RebootScopeEntry[]; confirmation: RebootCleanupView }
 export type RebootRequest =
   | { op: 'open' }
   | { op: 'preview'; revision: number; mode: RebootMode; scope: RebootScopeEntry[] }

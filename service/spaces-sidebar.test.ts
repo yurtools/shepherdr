@@ -135,6 +135,23 @@ describe("Machine status and reconnect in the left sidebar", () => {
   };
   const text = (node: any): string[] => typeof node === "string" ? [node] : (node?.kids ?? []).flatMap(text);
   const render = (s: any, narrow = false) => { built.length = 0; return s.grouped(theme, narrow); };
+  test("cleanup stays adjacent to power in wide headings and the collapsed rail",()=>{
+    const s=make()
+    for(const width of [260,44]){
+      sidebarPx=width
+      const selection=s.cleanupScope()
+      s.cleanupView={revision:1,rows:[{owner:'a',aliases:['remote-a'],reachableAliases:[],state:'unknown',candidate:null},{owner:'c',aliases:['healthy'],reachableAliases:['healthy'],state:'pending',candidate:{operation:'p'}}]}
+      s.cleanupReadKey=s.cleanupKey(selection)
+      built.length=0;s.render(cx)
+      for(const id of ['spaces-cleanup','machine-cleanup-local','machine-cleanup-remote-a','machine-cleanup-healthy']){
+        const el=byId(id)
+        expect(el).toBeDefined()
+        expect(el.calls.some(([n,a]:any)=>n==='accessibility_label'&&a[0].startsWith('Release reboot hold'))).toBe(true)
+      }
+      expect(handler(byId('machine-cleanup-remote-a'),'on_key_down')).toBeUndefined()
+      expect(handler(byId('machine-cleanup-healthy'),'on_key_down')).toBeDefined()
+    }
+  })
   test("machine rows expose exact actions and accessible labels without changing selection or folding", () => {
     const s = make(); render(s);
     expect(text(byId("machine-remote-a"))).not.toContain("Offline");

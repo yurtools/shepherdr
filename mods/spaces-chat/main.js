@@ -36,9 +36,9 @@ import { dirsReady } from "./dirs.js";
 import { MachineLinks } from "./machine-links.js";
 import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { connectionRow, LoginBar, openLoginTerminal } from "./machine-connection-row.js";
-import { RebootDialog, rebootButton, rebootScope, readRecordedPreparation } from "./reboot.js";
+import { RebootDialog, rebootButton, rebootScope, readRecordedPreparation, CleanupDialog, cleanupButton, readCleanup, cleanupChange } from "./reboot.js";
 
-const POPUPS = { add: Menu, space: Menu, section: Menu, icon: IconPicker, rename: Rename, machine: MachinePopup, "login-bar": LoginBar, reboot: RebootDialog };
+const POPUPS = { add: Menu, space: Menu, section: Menu, icon: IconPicker, rename: Rename, machine: MachinePopup, "login-bar": LoginBar, reboot: RebootDialog, "reboot-cleanup": CleanupDialog };
 
 // Spaces with agents showing as a chat counted in their status.
 const spaces = spacesWithChats;
@@ -154,7 +154,9 @@ export default class Spaces extends View {
     this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]"));
     this.openOffline = new Set(); // offline machines opened anyway (they start folded)
     this.refreshMachines(cx);
-    cx.timer.every(15000, cx => this.refreshMachines(cx));
+    cx.timer.every(15000, cx => { this.refreshMachines(cx); this.refreshCleanup(cx,true); });
+    // React to changed displayed routes and dialog effects, not renders.
+    cx.timer.every(1000,cx=>this.refreshCleanup(cx));
     // Only status reads, not retries. Catch the end of a login promptly.
     cx.timer.every(3000, cx => { if (this.links.pending) this.refreshMachines(cx); });
     // Each space on Autopilot, this computer's and linked machines' (herdr-task's ~/.local/share/shepherdr/tasks/.autopilot.json): "on", or "waking"
@@ -310,6 +312,37 @@ export default class Spaces extends View {
     return due;
   }
 
+  addSpaceButton(sp,t,collapsed) {
+    return div().id("space-new").size(collapsed ? 18 : H.sm).flex_none().flex().items_center().justify_center().rounded(RADIUS.control).cursor_pointer()
+      .hover(s => s.bg(t.hover).text_color(t.foreground))
+      .on_mouse_down("left", (e) => { this.addAt = rectOf(e); })
+      .on_click(() => this.addMenu(sp.find(s => s.active)?.machine ?? null))
+      .child(svg("mods/workspace-chrome/plus.svg").size(14));
+  }
+
+  cleanupScope(sp=spaces()) {
+    return rebootScope([null,...new Set([...this.links.machines.map(m=>m.name),...sp.map(r=>r.machine).filter(Boolean)])],machineLook,this.links.machines);
+  }
+
+  cleanupKey(scope) {
+    return JSON.stringify([scope,this.links.machines.map(m=>[m.name,m.id,m.state]),this.links.lane.phase,cleanupChange()]);
+  }
+
+  cleanupStatus(scope=this.cleanupScope()) {
+    return this.cleanupReadKey===this.cleanupKey(scope)?this.cleanupView:null;
+  }
+
+  refreshCleanup(cx, periodic=false) {
+    const scope=this.cleanupScope(), key=this.cleanupKey(scope);
+    if(this.cleanupReading||!periodic&&key===this.cleanupReadKey)return;
+    this.cleanupReading=true;this.cleanupReadKey=key;this.cleanupView=null;cx.notify();
+    cx.spawn(async cx=>{
+      try{this.cleanupView=await readCleanup(scope);}
+      catch{this.cleanupView={rows:[]};}
+      finally{this.cleanupReading=false;cx.notify();}
+    });
+  }
+
   refreshMachines(cx, manual = false) {
     cx.spawn(async cx => { await this.links.refresh(() => cx.notify(), manual); });
   }
@@ -441,7 +474,7 @@ export default class Spaces extends View {
 
   // The rows, under a header per machine once one isn't this computer.
   // Pinned spaces (sections.js) sit in Pinned at the top instead (not on the rail).
-  grouped(t, collapsed) {
+  grouped(t, collapsed, cleanupView=this.cleanupStatus()) {
     const visible = this.visible();
     // Names two spaces on one machine share (a worktree under its repo aside: its branch shows).
     this.dup = sharedNames(visible.map((r) => ({ id: r.w.id, machine: r.w.machine, name: r.name, linked: Boolean(r.g?.linked) })));
@@ -480,6 +513,7 @@ export default class Spaces extends View {
       // The machine's header: its group's title (12, medium, the text color), above its sections
       // and spaces. Connected: its + (New space, New section) and its meter; a red dot only when its
       // health couldn't be read. Offline: its status and action directly below.
+      const machineScope=rebootScope([m],machineLook,this.links.machines);
       const head = h_flex().relative().id(`machine-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 2 : 8).gap(7).items_center()
         .rounded(RADIUS.card).text_size(TEXT.label).font_medium().text_color(offline ? t.dim : t.foreground)
         .when(collapsed, el => el.accessibility_label(`${machineLook(m).name}${connection ? ` · ${connection.label}: ${connection.reason}` : ""}`))
@@ -506,7 +540,9 @@ export default class Spaces extends View {
           : svg(`mods/workspace-chrome/${m ? "server" : "monitor"}.svg`).size(14).flex_none().text_color(offline ? t.dim : t.muted))
         .when(!collapsed, el => el.child(div().flex_1().min_w(0).truncate().child(machineLook(m).name))
           // + (New space or New section, there) hugging its one meter. HERD-70.
-          .when(!collapsed, el => el.child(rebootButton(`machine-reboot-${m ?? "local"}`, rebootScope([m],machineLook,this.links.machines),t)))
+          .child(h_flex().items_center().gap(2).flex_none()
+            .child(rebootButton(`machine-reboot-${m ?? "local"}`,machineScope,t))
+            .child(cleanupButton(`machine-cleanup-${m ?? "local"}`,machineScope,t,cleanupView)))
           .when(connected, el => el.child(h_flex().flex_none().gap(2).items_center()
             .child(div().id(`machine-add-${m ?? "local"}`).size(20).flex_none().flex().items_center().justify_center().rounded(RADIUS.control)
               .text_color(t.muted).cursor_pointer().hover(s => s.bg(t.raised).text_color(t.foreground))
@@ -518,7 +554,7 @@ export default class Spaces extends View {
           .child(svg(`mods/workspace-chrome/chevron-${folded ? "right" : "down"}.svg`).size(12).flex_none().text_color(t.dim)));
       const own = !collapsed && sectionsOf(m).length;
       // An empty machine is just its header: its + makes a space.
-      return [head, ...(collapsed ? [rebootButton(`machine-reboot-${m ?? "local"}`,rebootScope([m],machineLook,this.links.machines),t,true)] : []), ...(connection ? [connectionRow(t, m, connection, collapsed, (intent, cx) => this.reconnectMachine(machine, intent, cx))] : []),
+      return [head, ...(collapsed ? [v_flex().items_center().gap(2).child(rebootButton(`machine-reboot-${m ?? "local"}`,machineScope,t,true)).child(cleanupButton(`machine-cleanup-${m ?? "local"}`,machineScope,t,cleanupView,true))] : []), ...(connection ? [connectionRow(t, m, connection, collapsed, (intent, cx) => this.reconnectMachine(machine, intent, cx))] : []),
         ...(folded ? [] : mine.length || own ? body(m, mine) : loading(m) ? [loadingRow(m)] : [])];
     })];
   }
@@ -841,7 +877,7 @@ export default class Spaces extends View {
     this.stats = collapsed ? null : allStats();
     prune();
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
-    const sp = spaces();
+    const sp = spaces(), cleanupScope=this.cleanupScope(sp), cleanupView=this.cleanupStatus(cleanupScope);
     // Assistants with something new; any on screen is read now.
     readShown();
     // Shepherdr settings' "Bold unread spaces" off (shared "sidebar.unread" false): none.
@@ -863,15 +899,14 @@ export default class Spaces extends View {
     const retry = (_e, cx) => { cx.stop_propagation(); this.refreshMachines(cx, true); };
     return v_flex().size_full().min_h(0).bg(t.chrome).text_size(13)
       .when(Boolean(voice), (el) => el.child(voice))
-      .child(h_flex().h(31).pl(collapsed ? 2 : 16).pr(collapsed ? 2 : 10).items_center().justify_between().text_size(TEXT.label).font_medium().text_color(t.dim)
-        .when(!collapsed, el => el.child("Spaces"))
-        .child(rebootButton("spaces-reboot",rebootScope([null,...new Set([...this.links.machines.map(m=>m.name),...sp.map(r=>r.machine).filter(Boolean)])],machineLook,this.links.machines),t,collapsed,true))
-        // As a machine's +: New space, New section, on the shown space's machine.
-        .child(div().id("space-new").size(collapsed ? 18 : H.sm).flex_none().flex().items_center().justify_center().rounded(RADIUS.control).cursor_pointer()
-          .hover(s => s.bg(t.hover).text_color(t.foreground))
-          .on_mouse_down("left", (e) => { this.addAt = rectOf(e); })
-          .on_click(() => this.addMenu(sp.find(s => s.active)?.machine ?? null))
-          .child(svg("mods/workspace-chrome/plus.svg").size(14))))
+      .child(v_flex().flex_none()
+        .child(h_flex().h(31).pl(collapsed ? 2 : 16).pr(collapsed ? 2 : 10).items_center().justify_between().text_size(TEXT.label).font_medium().text_color(t.dim)
+          .when(!collapsed, el => el.child(div().flex_1().min_w(0).truncate().child("Spaces")))
+          .child(h_flex().items_center().gap(2).flex_none()
+            .child(rebootButton("spaces-reboot",cleanupScope,t,collapsed,true))
+            .child(cleanupButton("spaces-cleanup",cleanupScope,t,cleanupView,collapsed,true,!collapsed&&(find(layout(),"sidebar")?.size?.px??268)>=240)))
+          .when(!collapsed,el=>el.child(this.addSpaceButton(sp,t,collapsed))))
+        .when(collapsed,el=>el.child(h_flex().justify_center().child(this.addSpaceButton(sp,t,collapsed)))))
       .when(!!linkDetail && !collapsed, el => el.child(linkDetail))
       .when(!!linkStatus.error, el => el.child(collapsed
         ? div().id("spaces-links-refresh").h(24).text_center().text_color(t.blocked).cursor_pointer().tab_stop(true)
@@ -881,6 +916,6 @@ export default class Spaces extends View {
           (e,cx)=>{if(["enter","space"," "].includes(e.key)){cx.stop_propagation();retry(e,cx);}})))
       .child(v_flex().flex_1().min_h(0).px(8).pb(14).overflow_y_scrollbar().mode("always")
         .on_mouse_up("left", (_e, cx) => this.release(cx))
-        .children(this.grouped(t, collapsed)));
+        .children(this.grouped(t, collapsed, cleanupView)));
   }
 }

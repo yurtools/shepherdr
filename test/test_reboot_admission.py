@@ -163,6 +163,94 @@ with A.admitted('start-crash',owner='fixture-owner'):
             self.op("claim",kind="worker")
 
 
+class Cleanup(unittest.TestCase):
+    setUp, op, hold, spawn = Journal.setUp, Journal.op, Journal.hold, Journal.spawn
+
+    def cleanup(self, state):
+        candidate = state['cleanup']
+        return self.op('cleanup', operation=candidate['operation'], revision=state['revision'],
+                       held=candidate['held'], lanes=candidate['lanes'])
+
+    def test_same_core_released_cleanup_reproduction(self):
+        self.hold()
+        released=self.op('release',operation='prepare-1')
+        self.assertIsNone(released['hold'])
+        self.assertEqual(released['automaticPending'],list(A.LANES))
+        with self.assertRaises(A.Refused):
+            self.op('claim',kind='scheduler-pass',lane='scheduler')
+        result=self.op('cleanup',operation='prepare-1',revision=released['revision'],held=False,lanes=list(A.LANES))
+        self.assertEqual(result['automaticPending'],[])
+        token=self.op('claim',kind='scheduler-pass',lane='scheduler')['token']
+        self.op('finish',token=token,outcome='settled')
+        print('Same-core manual release left scheduler disarmed; explicit cleanup restored admission without dispatch.')
+
+    def test_same_core_held_and_released_disarmed_cleanup(self):
+        # Reproduce the original same-core condition, including partial rearm.
+        self.assertEqual(self.op('status')['cleanup']['lanes'], [])
+        held = self.hold()
+        self.assertTrue(held['cleanup']['held'])
+        cancelled = self.op('cancel', operation='prepare-1')
+        self.assertTrue(cancelled['cleanup']['cancelled'])
+        self.assertIn('changed', self.cleanup(held)['cleanupRefused'])
+        released = self.op('release', operation='prepare-1')
+        self.assertFalse(released['cleanup']['held'])
+        self.op('rearm', operation='prepare-1', lane='native')
+        partial = self.op('status')
+        self.assertEqual(partial['cleanup']['lanes'], [lane for lane in A.LANES if lane!='native'])
+        result = self.cleanup(partial)
+        self.assertIsNone(result['hold'])
+        self.assertEqual(result['automaticPending'], [])
+        self.assertEqual(result['lanes']['native'], partial['lanes']['native'])
+        self.assertEqual(result['last']['cleanup']['revision'], partial['revision'])
+        self.assertEqual(self.op('status')['last']['cleanup'], result['last']['cleanup'])
+        self.assertIn('changed', self.cleanup(partial)['cleanupRefused'])
+        # All old pending work remains fenced; newly admitted work is allowed.
+        for lane in A.LANES:
+            with self.assertRaises(A.Refused):
+                self.op('claim', kind='old-intent', lane=lane, born=0)
+        h = self.op('hold', operation='prepare-2', revision=result['revision'])
+        result = self.cleanup(h)
+        self.assertIsNone(result['hold'])
+        self.assertEqual(result['automaticPending'], [])
+        self.assertEqual(result['revision'], h['revision']+1)
+        self.assertEqual(result['last']['cleanup']['operation'], 'prepare-2')
+        print('Verified same-core hold and released/disarmed cleanup; only pending lanes restored, exact receipt retained, old intents refused.')
+
+    def test_claim_and_live_execution_lock_refuse_without_mutation(self):
+        h = self.hold()
+        with A.executing():
+            self.assertIn('unresolved',self.cleanup(h)['cleanupRefused'])
+        self.assertEqual(self.op('status'), h)
+        self.op('release', operation='prepare-1')
+        token = self.op('claim', kind='manual-resume')['token']
+        pending = self.op('status')
+        self.assertIn('Outstanding manual-resume', pending['cleanup']['blocked'])
+        self.assertIn('Outstanding manual-resume', self.cleanup(pending)['cleanupRefused'])
+        self.assertEqual(self.op('status'), pending)
+        self.op('finish', token=token, outcome='settled')
+        self.assertIn('changed', self.cleanup(pending)['cleanupRefused'])
+        self.assertEqual(self.cleanup(self.op('status'))['automaticPending'], [])
+
+    def test_corrupt_cleanup_receipt_is_not_authority(self):
+        clean = self.cleanup(self.hold())
+        path = A.directory()/'journal.json'
+        disk = json.loads(path.read_text())
+        disk['last']['cleanup']['revision'] = clean['revision']
+        path.write_text(json.dumps(disk))
+        with self.assertRaisesRegex(A.Refused,'invalid'):
+            self.op('status')
+
+    def test_owner_and_concurrent_successor_are_fenced(self):
+        held = self.hold()
+        with self.assertRaises(A.Refused):
+            A.owner_call(dict(version=1, owner=OWNER, op='cleanup', operation='prepare-1',
+                              revision=held['revision'], held=True, lanes=list(A.LANES)), 'other-owner')
+        self.op('release', operation='prepare-1')
+        new = self.op('hold', operation='prepare-2', revision=self.op('status')['revision'])
+        self.assertIn('changed', self.cleanup(held)['cleanupRefused'])
+        self.assertEqual(self.op('status'), new)
+
+
 class HeldTasks(unittest.TestCase):
     run_cmd, add, tick_at, task = TH.Scheduled.run_cmd, TH.Scheduled.add, TH.Scheduled.tick_at, TH.Scheduled.task
 
@@ -174,6 +262,22 @@ class HeldTasks(unittest.TestCase):
 
     def hold(self):
         return A.control("hold","prepare",revision=A.status()["revision"])
+
+    def test_cleanup_leaves_pauses_queue_and_settings_untouched(self):
+        self.add("Existing task")
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+            s.data['automations']=[dict(id=1,title='Paused',paused=True)]
+            s.dirty=True
+        settings=Path(self.tmp,"settings.json")
+        settings.write_text('{"everywhere":{"automations":{"enabled":false},"tasks":{"max_running":1}}}')
+        pressure=Path(self.tmp,"machine-hold.json")
+        pressure.write_text('{"user":"unchanged"}')
+        files=[next(Path(self.tmp,"tasks").glob("*.json")),settings,pressure]
+        before=[p.read_bytes() for p in files]
+        held=self.hold()
+        r=A.cleanup(None,dict(operation='prepare',revision=held['revision'],held=True,lanes=list(A.LANES)))
+        self.assertEqual(r['automaticPending'],[])
+        self.assertEqual([p.read_bytes() for p in files],before)
 
     def test_no_mutation_on_denied_start_now_resume_switch_fix_tell_and_tick(self):
         self.add("Waiting")

@@ -21,8 +21,9 @@ const snapshot=()=>{
 }
 const chat=()=>compat.chat(key,{conv,machine:null,start:0,addr:term.address,kind:'codex',historyKey:key},term)
 const sockets=new Set<any>()
+let connections=0
 const send=(ws:any,obj:any)=>ws.send(JSON.stringify(obj))
-const state=()=>({requests,calls:f.calls,controller:f.stored(),owners:Object.fromEntries(Object.entries(f.state).map(([id,o]:any)=>[id,{hold:o.hold,claim:o.claim,lanes:o.lanes,targets:o.targets.map((t:any)=>({identity:t.identity,state:t.state}))}]))})
+const state=()=>({connections,requests,calls:f.calls,controller:f.stored(),owners:Object.fromEntries(Object.entries(f.state).map(([id,o]:any)=>[id,{hold:o.hold,claim:o.claim,lanes:o.lanes,targets:o.targets.map((t:any)=>({identity:t.identity,state:t.state}))}]))})
 Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
   const path=new URL(req.url).pathname
   if(path==='/api/ws')return server.upgrade(req)?undefined:new Response('upgrade failed',{status:400})
@@ -34,12 +35,23 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
   if(path==='/fixture/state')return Response.json(state())
   if(path==='/fixture/control'&&req.method==='POST'){
     const {kind}=await req.json() as {kind:string}
-    if(kind==='drift')f.drift()
+    if(kind==='disconnect'){for(const ws of sockets)ws.close()}
+    else if(kind==='drift')f.drift()
     else if(kind==='startup')f.recoveredLocal()
     else if(kind==='startup-uncertain')f.recoveredLocal(true)
     else if(kind==='stale'){
       const get=JSON.parse((await f.io.invoke(['sh','-c','exec "$HOME/.local/bin/herdr-task" reboot-ui-state "$1"','state',JSON.stringify({version:1,owner:'core-local',op:'get'})],null)).stdout)
       await f.io.invoke(['sh','-c','exec "$HOME/.local/bin/herdr-task" reboot-ui-state "$1"','state',JSON.stringify({version:1,owner:'core-local',op:'put',revision:get.revision,value:get.value})],null)
+    }
+    else if(['released','held','blocked','released-local'].includes(kind)){
+      onlyLocal=kind==='released-local';f=fakeOwners();requests=[]
+      const owner=f.state['core-local']
+      owner.revision=2;owner.epoch=1
+      owner.hold=['held','blocked'].includes(kind)?{operation:'fixture-same-core',cancelled:false}:null
+      owner.last=owner.hold?null:{operation:'fixture-same-core'}
+      owner.lanes=Object.fromEntries(Object.keys(owner.lanes).map(l=>[l,null]))
+      if(kind==='blocked')owner.claim={kind:'reboot-stop',phase:'uncertain',token:'fixture-claim'}
+      for(const ws of sockets)send(ws,{type:'snapshot',snapshot:snapshot()})
     }
     else if(kind==='local'||kind==='reset'){onlyLocal=kind==='local';f=fakeOwners();requests=[];for(const ws of sockets)send(ws,{type:'snapshot',snapshot:snapshot()})}
     else return new Response('Unknown fixture control',{status:400})
@@ -48,7 +60,7 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
   if(path.startsWith('/api/'))return new Response('Inert fixture: only preparation is accepted',{status:404})
   const file=Bun.file(join(dist,path==='/'?'index.html':path));return await file.exists()?new Response(file):new Response(Bun.file(join(dist,'index.html')))
 },websocket:{
-  open(ws){sockets.add(ws);send(ws,{type:'snapshot',snapshot:snapshot()})},
+  open(ws){connections++;sockets.add(ws);send(ws,{type:'snapshot',snapshot:snapshot()})},
   message(ws,raw){const m=JSON.parse(String(raw));if(m.type==='watch')send(ws,{type:'chat',chat:chat()});if(m.type==='ping')send(ws,{type:'pong'})},
   close(ws){sockets.delete(ws)},
 }})

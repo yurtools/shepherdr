@@ -63,6 +63,35 @@ unchanged. The separate linked Feature enablement gate is unchanged.
 
 ## Cancel, release and deliberate recovery
 
+Beside **Reboot**, **Release reboot hold** (open-lock icon) offers a shorter
+cleanup for an obsolete or deliberately cancelled preparation, including in
+the same core. Its scope is exactly the Spaces heading or selected machine
+heading. A verified hold **or** released preparation with reboot-disarmed
+automatic lanes enables it. A clean or unverified scope is disabled; a small
+question mark identifies unknown status (including a mixed scope). The read
+is refreshed with the displayed machine links, after managed control actions,
+and on web reconnect; it is not an inventory or a readiness assertion.
+
+The confirmation identifies each verified owner, operation and exact
+remaining lanes. Unknown owners are listed and excluded, not silently treated
+as clean. A blocked verified owner prevents confirmation; inspect the reason
+in **Managed agent controls**, or select a smaller scope. Cancel leaves the
+journal untouched. Confirm cancels/releases only those exact holds and
+restores only those still-disarmed reboot lanes. It never touches a user's
+automation pause, queue limits, resource settings, saved session, or work.
+Existing starts subsequently follow their normal settings and admission rules;
+old deliveries are not replayed. An owner with a hold from another controller
+can be deliberately cleaned without adopting that controller's frozen plan.
+
+An owner revision change, unresolved claim, unverified stop/resume receipt,
+live execution lock or changed route refuses cleanup. A missing transport
+receipt leaves the controller's exact pending cleanup recorded; inspect it in
+the original managed controls dialog. Only an exact durable owner receipt
+settles it; it is never automatically replayed. If the receipt cannot be
+verified, use the owner journal inspection workflow. Scope cleanup is not
+atomic across computers: a prior verified owner may already have been
+cleaned when a later one refuses. Fresh status shows what remains.
+
 Close only closes the dialog. **Cancel preparation** invalidates the plan and
 prevents future owner claims; it cannot undo an already admitted or in-flight
 call. The owner keeps its hold. **Release hold** on each owner requires the
@@ -126,3 +155,16 @@ per dialog action. The native materialization fixture separately checks the
 dialog description with inert synthetic state. None of these proves native
 pixels/pointer interaction, actual core/provider stop or resume, a machine
 reboot, fleet-wide readiness, or absence of the non-atomic race.
+
+
+The cleanup regressions are in `service/reboot-cleanup.test.ts`,
+`test/native/reboot-ui.test.ts`, and the guarded admission/control tests.
+For browser proof, serve the accepted and candidate web builds on separate
+loopback ports with `test/fixtures/reboot-ui-web.ts`. Open each origin in the
+task browser, then run `bun test/fixtures/reboot-cleanup-browser.ts <task CDP URL>
+<baseline origin> <candidate origin> <screenshots dir> baseline` (or
+`candidate`, after opening that origin). The fixture uses synthetic
+same-core released/disarmed records for the before/after, exercises actual
+confirmation, cancellation, duplicate activation, refusal, and reconnect in
+Chromium. The native fixture materializes the heading/confirmation without
+real owner actions; native pointer events and pixels are not certified.

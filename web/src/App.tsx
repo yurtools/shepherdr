@@ -1,6 +1,7 @@
 import { SourceRefresh } from './SourceRefresh.tsx'
 import { agentTabChat, featureChat, parseFeatureRoute } from "@shared/feature-route.ts"
 import { taskRoute } from "./task-route.ts";
+import { TaskChatBoundary } from './task-chat-boundary.tsx'
 import { artifactKey, findArtifact } from "@core/artifact-owner.js"
 import { attentionCounts } from './attention.ts'
 // The layout: places | coordinator chat | tasks or artifacts on a desktop (sidebars resize, places hides), and an open
@@ -15,6 +16,8 @@ import {
   focusPane,
   onlyPane,
   openArtifact,
+  openItem,
+  paneToPanel,
   openSplit,
   panesHere,
   placesDocked,
@@ -500,7 +503,12 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
   // menu pins it
   const sheet = useUI(u => u.sheet)
   const review = ['ready', 'deferred'].includes(task.status) && !task.archived ? <HeadButton disabled={accepting || stale || !!task.actionError} onClick={() => openAccept(task.id)}>{task.actionError ? 'List ambiguous' : accepting ? 'Accepting…' : 'Review'}</HeadButton> : null
-  const search = g && !gone && (!sheet || pane !== undefined) ? registry.agentHeader.map(({View},i)=><View key={i} chatKey={g.chat}/>) : null
+  const openTerminal = g?.running && registry.taskPanel.some(item => item.id === 'terminal') ? () => {
+    if (pane !== undefined) paneToPanel(pane, 'terminal')
+    openItem('terminal')
+  } : undefined
+  const search = g && !gone && (!sheet || pane !== undefined) ? registry.agentHeader.map(({View},i)=>
+    <TaskChatBoundary key={g.chat + ':' + i} compact><View chatKey={g.chat}/></TaskChatBoundary>) : null
   const tools = review || search?.length ? <>{review}{search}</> : null
   // its title alone on the first line, so it keeps the room; under it, quieter, its id in the list's monospace, then what
   // its agent is doing (working with no % yet, or a provider retry's line: its row's words, as the window's header says
@@ -528,7 +536,7 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
   // split, a click on the open task on the right gives it the focus (the keys work on its chat)
   const split = useUI((u) => panesHere(u).length > 0)
   const body = g && !gone ? (
-    Chat ? <Chat chatKey={g.chat} placeholder={agentPlaceholder(task, g.status === 'done' || finished)} /> : null
+    Chat ? <TaskChatBoundary key={g.chat} terminal={openTerminal}><Chat chatKey={g.chat} placeholder={agentPlaceholder(task, g.status === 'done' || finished)} /></TaskChatBoundary> : null
   ) : g || task.started || task.summary ? (
     // it ran, but no log of its chat is left (its terminal and log are gone): its summary, and why there's no chat
     <ChatGone task={task} />

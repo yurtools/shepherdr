@@ -48,6 +48,10 @@ mock.module('herdr',()=>fakeHerdr({
   }
   if(bin==='test')return unavailableHomes.has(args[1])?{code:1,stdout:'',stderr:''}:ok();
   if(bin==='sh'){
+   if(args[2]==='task-list'){
+    const text=JSON.stringify({folder:'/project',prefix:'T',tasks:[{id:1,title:'One',space:'space',state:'running'},{id:2,title:'Two',space:'space',state:'running'}]});
+    return ok({stamp:['1','2','3','4','5'],size:Buffer.byteLength(text),offset:0,end:Buffer.byteLength(text),text});
+   }
    if(args[1].includes('agent-profiles.json'))return ok({profiles:[{id:'account-two',name:'Second',agent:'codex',home:'/account-two'}]});
    if(args[1].includes('cat "$dir/$1.md"'))return ok('---\ncommand: codex --no-daemon\n---\nGlobal '+args[3]+' instructions.');
    if(args[1].includes('printf "%s" "$2"')){files.push(args[4]);return ok();}

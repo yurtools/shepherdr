@@ -1,5 +1,6 @@
 import { BoundedWait, TIMEOUT, DISPOSED } from "./bounded-wait.js";
 import { openWorkerView } from './task-view.js';
+import { readTaskList } from './task-list-read.js';
 import { taskOwner, liveTaskTerminal } from "./core/task-owner.js";
 import { taskHelpers } from "./core/task-helpers.js";
 // Tasks: named pieces of work with a prompt, one list per folder (the repo root in git, worktrees
@@ -39,7 +40,6 @@ import { loadFilters, saveFilters, normalizeFilters, toggleFilter, filterLabel, 
 import { RefreshLane } from "./core/pane-refresh.js";
 import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { readTaskSnapshot, machineAvailable, sourceIdentity, taskActionEligible, taskActionStamp, verifyTaskAction, ROW_LEASE } from "./task-snapshot.js";
-import { SH } from "./core/paths.js";
 import { dirs } from "./dirs.js";
 import { TEXT, H, RADIUS, red, amber } from "./ui.js";
 
@@ -321,7 +321,7 @@ export default class Tasks extends View {
   }
 
   guardedTarget(p, token = this.authority(p.list)) {
-    const go = this.target(p);
+    const go = this.target(p, () => this.permits(token));
     return go && token ? () => { if (this.permits(token)) return go(); } : null;
   }
 
@@ -972,10 +972,7 @@ export default class Tasks extends View {
       if (!slug || this.prefixes.has(at) || this.listOf(slug, m)) continue;
       this.prefixes.set(at, null);
       cx.spawn(async (cx) => {
-        const text = m ? (await exec("sh", ["-c", SH + 'cat "$SHEP_TASKS/$1.json"', "sh", slug], { on: m }).catch(() => null))?.stdout ?? null
-          : await readTextFile(`${dirs().tasks}/${slug}.json`).catch(() => null);
-        let d = null;
-        try { d = JSON.parse(text || "null"); } catch {}
+        const d = await readTaskList(m, slug).catch(() => null);
         if (d?.folder) { this.prefixes.set(at, d.prefix || autoPrefix(d.folder)); cx.notify(); }
       });
     }
@@ -1027,12 +1024,12 @@ export default class Tasks extends View {
   // peek or the Assistant's box). Its worker while one runs (the one asking first; a reviewer
   // alone too); else its last agent's conversation, read from that agent's own log, with Resume
   // (mods/chat); a task that never started says why it waits. Nowhere in a layout without the view.
-  target(p) {
+  target(p, current = () => true) {
     if (!threads()) return null;
     const { list, task } = p;
     const m = list.machine ?? null;
     const key = { machine: m, folder: list.folder, slug: list.slug, id: task.id };
-    const open = (terminal, more = {}) => () => openThread({ terminal, task: refOf(list, task), title: task.title, key, space: task.space, feature: task.feature, featureOwner:task.featureOwner, folderCollision: !!list.folderCollision, ...more });
+    const open = (terminal, more = {}) => () => openThread({ terminal, task: refOf(list, task), title: task.title, key, space: task.space, feature: task.feature, featureOwner:task.featureOwner, folderCollision: !!list.folderCollision, ...more }, worker && terminal === worker.address ? { list, task, current } : null);
     const worker = p.live.find((x) => x.role !== "reviewer" && x.status === "blocked") ?? p.live.find((x) => x.role !== "reviewer") ?? p.live[0];
     if (worker) return open(worker.address);
     const last = task.agents?.[task.agents.length - 1];
@@ -1255,8 +1252,8 @@ function agentName(address) {
 // ({ path, kind }: an ended agent's own log), note (why one never started waits), at }.
 const hasNode = (n, id) => Boolean(n && typeof n === "object") && (n.id === id || (n.children ?? []).some((c) => hasNode(c, id)));
 const threads = () => hasNode(layout(), "tasks-thread");
-function openThread(want) {
-  return openWorkerView(want);
+function openThread(want, fallback = null) {
+  return openWorkerView(want, { fallback });
 }
 
 // The Accept card's accept under way (shared "tasks.accepting" = { "<machine>:<folder>:<ref>": at },

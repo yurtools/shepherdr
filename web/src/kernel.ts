@@ -1485,14 +1485,19 @@ export function panelHere(ui: UI, snap: Snapshot) {
 
 /** the side panel item on screen now, if any: the open panel's tab on a desktop, the sheet on a phone or tablet */
 export function shownItem(ui: UI, snap: Snapshot): string | null {
-  if (!agentChat(ui, snap)) return null
+  const agent = agentChat(ui, snap)
+  if (!agent) return null
+  // TaskTabs and the Chat error boundary select an in-place body on every
+  // device. Prefer that body's terminal over a hidden desktop side panel.
+  if (ui.sheet) return ui.sheet === 'terminal' && !agent.running ? null : ui.sheet
   if (ui.device === 'desktop') return panelHere(ui, snap) && ui.sidebars.panelOpen ? ui.sidebars.item : null
-  return ui.sheet
+  return null
 }
 
 /** the task's terminal is on screen in its side panel: the server sends its screen while it is */
 function panelTerm(ui: UI, snap: Snapshot) {
-  return shownItem(ui, snap) === 'terminal' ? (agentChat(ui, snap)?.chat ?? null) : null
+  const agent = agentChat(ui, snap)
+  return agent?.running && shownItem(ui, snap) === 'terminal' ? agent.chat : null
 }
 
 /** an open task in focus: it has the whole window, its coordinator chat and places hidden (desktop and tablet) */

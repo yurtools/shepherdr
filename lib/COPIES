@@ -110,6 +110,7 @@ core/chat-preparation.js: chat
 
 role-launch.js: chat coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks workspace-sessions workspace-launchers pane-chat workspace-agents
 task-view.js: chat tasks jump spaces-chat tabs-tasks workspace-status-chat
+task-list-read.js: chat tasks jump spaces-chat tabs-tasks workspace-status-chat
 task-thread-state.js: chat tasks jump spaces-chat tabs-tasks workspace-status-chat task-pr task-browser task-artifacts
 core/task-owner.js: chat tasks jump spaces-chat tabs-tasks workspace-status-chat task-pr task-browser task-artifacts accept-card tasks-menu
 core/task-helpers.js: chat tasks

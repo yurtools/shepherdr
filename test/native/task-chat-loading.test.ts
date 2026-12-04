@@ -48,7 +48,7 @@ mock.module("herdr", () => fakeHerdr({
       expect(fixture.paths ?? [fixture.path]).toContain(args[4]);
       fixture.reads++;
       const r = Bun.spawnSync(["sh", ...args]);
-      const result = fixture.readFail ? empty : { code: r.exitCode, stdout: r.stdout.toString() };
+      const result = fixture.readFail ? empty : fixture.readMalformed ? { code: 0, stdout: "malformed LOG response" } : { code: r.exitCode, stdout: r.stdout.toString() };
       if (fixture.delayRead) await fixture.delayRead();
       return result;
     }
@@ -56,7 +56,12 @@ mock.module("herdr", () => fakeHerdr({
     if (!fixture) return empty;
     throw new Error("Unexpected host command");
   },
-  run: () => { throw new Error("Unexpected action"); },
+  run: (name: string, args: any) => {
+    if (!fixture?.allowTerminal || !["layout.select","pane.focus"].includes(name)) throw new Error("Unexpected action");
+    fixture.actions.push([name,args]);
+    if(name==="layout.select"&&args.stack==="tasks-thread-body")node(fixture.tree,"tasks-thread-body").active=args.child;
+  },
+  notify: (v: any) => { if(fixture?.allowTerminal) fixture.actions.push(["notify",v]); },
   openOverlay: () => { throw new Error("Unexpected overlay"); },
 }));
 mock.module("gpui-kit", () => fakeGpuiKit());
@@ -324,3 +329,46 @@ test("a delayed retired nested reader cannot publish into a different task body 
   expect(first.spawned).toHaveLength(n); expect(f.reads).toBe(reads);
   expect(second.visibleRows()).toEqual(["Other task's recorded reply"]);
 });
+
+const { activeTaskThread } = await import("../../mods/chat/task-thread-state.js");
+const { showTaskMode } = await import("../../mods/chat/task-view.js");
+async function verifyTerminal(h: any, f: any) {
+  expect(activeTaskThread()?.mode).toBe("terminal");
+  expect(f.actions).toContainEqual(["notify",expect.objectContaining({title:"Task Chat unavailable"})]);
+  node(f.tree,"tasks-thread-term").content={terminal:f.want.terminal};
+  const head:any=new PanelHost(Chat,true);
+  head.toTerminal(f.want.terminal,h.cx);
+  await h.spawned.at(-1)(h.cx);
+  expect(f.actions).toContainEqual(["pane.focus",{terminal:f.want.terminal}]);
+  expect(node(f.tree,"tasks-thread-body").active).toBe("tasks-thread-term");
+}
+for(const fault of ["read", "parse", "prepare", "render"]) {
+  test(`a Chat ${fault} failure leaves the exact existing task terminal available`,async()=>{
+    const f=setup(), h=await open(record(1,f.path));
+    f.allowTerminal=true; f.actions=[];
+    if(fault==="read"||fault==="parse"){
+      f.readFail=fault==="read"; f.readMalformed=fault==="parse";
+      await h.chat.readLatest(h.cx,true);
+      expect(h.chat.chatRead.phase).toBe("error");
+    }else{
+      await h.chat.readLatest(h.cx,true);
+      if(fault==="prepare"){
+        h.chat.historyPlan=function*(){throw Error("synthetic preparation failure")};
+        h.chat.prepareHistory(t,h.cx); h.drain();
+        expect(h.chat.preparationError.error).toContain("preparation failure");
+      }else h.chat.draw=()=>{throw Error("synthetic render failure")};
+    }
+    h.chat.render(h.cx);h.drain();
+    await verifyTerminal(h,f);
+    if(fault==="read"||fault==="parse"){
+      // The stale error must not immediately bounce back on explicit Chat.
+      showTaskMode(activeTaskThread(),"chat");
+      h.chat.render(h.cx);h.drain();
+      expect(activeTaskThread()?.mode).toBe("chat");
+      f.readFail=f.readMalformed=false;
+      await h.chat.readLatest(h.cx,true,true);
+      expect(h.chat.chatRead.phase).toBe("ready");
+      expect(h.visibleRows()).toEqual(["Synthetic worker reply"]);
+    }
+  });
+}

@@ -15,6 +15,10 @@ mock.module("herdr", () => fakeHerdr({
   layout: () => tree,
   exec: async (bin: string, args: string[]) => {
     if (bin === 'herdr-app') for (const s of spaces) s.active = s.id === args[3];
+    if (bin === 'sh' && args[2] === 'task-list') {
+      const text = JSON.stringify({ ...list, tasks: [record] });
+      return {code:0, stdout:JSON.stringify({stamp:['1','2','3','4','5'],size:Buffer.byteLength(text),offset:0,end:Buffer.byteLength(text),text}),stderr:""};
+    }
     return { code: 0, stdout: "{}", stderr: "" };
   },
   hc: async (args: string[]) => ({ code: 0, stdout: JSON.stringify(terminals.find(t => t.address === args[1]) ?? {}), stderr: "" }), home: () => '/tmp', appHome: () => '/tmp/app',

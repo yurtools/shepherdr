@@ -24,8 +24,11 @@ mock.module('herdr', () => fakeHerdr({
   exec: async (bin: string, args: string[], options: any) => {
     if (bin === 'herdr-app') { calls.push(['select', args[3]]); await selectGate?.(); select(args[3]); return ok({}); }
     if (bin === 'sleep') { await Bun.sleep(1); return ok({}); }
-    if (bin === 'sh' && args[1].includes('@@herdr-task-list@@')) return ok(lists.map(l => l.slug + '.json\n' + JSON.stringify(l) + '\n@@herdr-task-list@@\n').join(''));
-    if (bin === 'sh' && args[1].includes('cat "$SHEP_TASKS/')) return ok(lists.find(l => l.slug === args[3]));
+    if (bin === 'sh' && args[2] === 'task-list-find') return ok({matches: lists.filter(l => l.folder === args[4] && (l.machine ?? null) === (options?.on ?? null)).map(l => l.slug)});
+    if (bin === 'sh' && args[2] === 'task-list') {
+      const text = JSON.stringify(lists.find(l => l.slug === args[4] && (l.machine ?? null) === (options?.on ?? null)));
+      return text ? ok({stamp: ['1','2','3','4','5'],size:Buffer.byteLength(text),offset:0,end:Buffer.byteLength(text),text}) : ok({error:"The task list could not be read."});
+    }
     return ok({});
   },
   run: (name: string, args: any) => {

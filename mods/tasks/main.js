@@ -21,13 +21,13 @@ import { taskHelpers } from "./core/task-helpers.js";
 // Needs you (core/tasks.js inSpace); it follows the space picked. The tab bar's counts still cover every space.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, InputState, Input } from "gpui-base";
+import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
 import { machines, exec, readTextFile, watchFolder, run, theme, nextCommand, shared, setShared, openOverlay, layout, notify, agents as currentAgents, terminals as currentTerminals, panes as currentPanes } from "herdr";
 import { holdKeys } from "./keyholder.js";
 import { spaces, panes, agents, terminals, inRender } from "./live.js";
 // What needs the person, from every space and machine (lib/inbox.js, shared; the tab
 // bar runs its engine): agents asking or waiting, task problems, failed automations, merges.
-import { items as needs, ASKS, toAgent, reasonOf, reqReason, REASONS, fit, countInSpace } from "./inbox.js";
+import { items as needs, ASKS, toAgent, reasonOf, reqReason, REASONS, fit, reportReason, countInSpace } from "./inbox.js";
 import { requestHash } from "./core/asks.js";
 import { INBOX_REFRESH, inboxSnapshot, ownerMatches, requestIdentity } from "./native-requests.js";
 import { taskDot, ownProgress } from "./dot.js";
@@ -43,6 +43,8 @@ import { readTaskSnapshot, machineAvailable, sourceIdentity, taskActionEligible,
 import { dirs } from "./dirs.js";
 import { TEXT, H, RADIUS, red, amber } from "./ui.js";
 
+export const TASK_PAGE_ITEMS = 40; // bounded eager descriptions (rows, headings, controls)
+const LONG_REPORT = 4096, REPORT_PENDING = "Reading permission…";
 const DONE_SHOWN = 5; // Done rows a group shows before "Show N more"
 // Task ids in monospace, small and dim at the start of a row's second line (Herdr ships JetBrains Mono).
 const ID_FONT = "JetBrains Mono", ID_SIZE = TEXT.id;
@@ -57,7 +59,7 @@ const pinnedKeys = () => { const v = shared(PINS); return Array.isArray(v) ? v :
 // The space a list's folder is (a space on its machine working there), and its place in the
 // sidebar's order: the list goes by that space's name, else its folder's.
 // spaces() is read once a render (render() fills this), not once a row.
-let spaceAt = null;
+let spaceAt = null, ownerAt = null;
 // the machines in the sidebar's order (shared "spaces-chat".machineOrder, SHEP-153): "" this computer, else names
 const machineRank = () => {
   const keys = machinesInOrder([null, ...machines().map((m) => m.name).filter(Boolean)], machineOrderOf(shared("spaces-chat")));
@@ -69,17 +71,78 @@ function spaceOf(list) {
   if (!spaceAt) { spaceAt = new Map(); const rank = machineRank(), n = spaces().length + 1; for (const [j, s] of spaces().entries()) { const i = rank(s.machine) * n + j; const k = `${s.machine ?? ""}:${s.folder}`; if (!spaceAt.has(k)) spaceAt.set(k, { id: s.id, name: s.name, at: i, active: Boolean(s.active) }); } }
   return spaceAt.get(`${list.machine ?? ""}:${list.folder}`) ?? { name: list.name, at: Infinity };
 }
-const placeName = (list, task = null) => task ? taskOwner(spaces(), list.machine, task.space)?.name ?? list.name : spaceOf(list).name;
+function ownerOf(list, task) {
+  if (!ownerAt) return taskOwner(spaces(), list.machine, task.space);
+  const key = JSON.stringify([list.machine ?? null, task.space ?? null]);
+  if (!ownerAt.has(key)) ownerAt.set(key, taskOwner(spaces(), list.machine, task.space));
+  return ownerAt.get(key);
+}
+const placeName = (list, task = null) => task ? ownerOf(list, task)?.name ?? list.name : spaceOf(list).name;
 
 function ownerGroups(placed) {
-  const groups = new Map();
+  const groups = new Map(), names = new Map();
   for (const p of placed) {
-    const owner = taskOwner(spaces(), p.list.machine, p.task.space);
+    const owner = ownerOf(p.list, p.task);
     const key = JSON.stringify([p.list.machine, p.list.folder, owner?.id ?? null]);
     if (!groups.has(key)) groups.set(key, { list: p.list, owner, items: [] });
     groups.get(key).items.push(p);
+    const name = owner?.name ?? p.list.name;
+    if (!names.has(name)) names.set(name, new Set());
+    names.get(name).add(p.list.machine ?? null);
   }
-  return [...groups.values()];
+  const result = [...groups.values()];
+  for (const g of result) g.twin = names.get(g.owner?.name ?? g.list.name).size > 1;
+  return result;
+}
+
+const taskRoute = p => `${p.list.machine ?? ""}:${p.list.folder}:${refOf(p.list, p.task)}`;
+const terminalTaskKey = (machine, label) => JSON.stringify([machine ?? null, label]);
+
+// Snapshot-only archive index. Build when verified list content is published,
+// not on focus/hover/host progress redraws. It contains no live verdicts or
+// authority tokens. Revived archive workers are checked against current
+// terminal identity and foreground on every draw.
+function archiveIndex(lists) {
+  const archived = [], byList = new Map(), bySlug = new Map(), byPrefix = new Map();
+  const add = (map, key, value) => {
+    if (!map.has(key)) map.set(key, []);
+    map.get(key).push(value);
+  };
+  // Index per-list numeric IDs rather than constructing several long string
+  // keys per archived record (particularly costly in the native interpreter).
+  for (const list of lists) {
+    const active = [], history = new Map();
+    byList.set(list, active);
+    for (const [index, task] of list.tasks.entries()) {
+      if (task.state !== "done" || !task.archived) { active.push({ task, index }); continue; }
+      const p = place(list, task);
+      archived.push(p);
+      history.set(task.id, { p, index });
+    }
+    if (history.size) {
+      add(bySlug, terminalTaskKey(list.machine, list.slug), history);
+      add(byPrefix, `${list.machine ?? ""}:${list.folder}:${list.prefix}-`, history);
+    }
+  }
+  archived.sort((a, b) => (b.task.archived ?? 0) - (a.task.archived ?? 0));
+  return { lists, archived, byList, bySlug, byPrefix };
+}
+
+// Search the complete immutable archive without building rows or holding a
+// render callback across the scan. Scope/revival filtering happens on publish.
+export function* archiveMatches(ticket) {
+  const found = [], owners = new Map();
+  let count = 0, started = performance.now();
+  for (const p of ticket.index.archived) {
+    const { list, task } = p, key = JSON.stringify([list.machine ?? null, task.space ?? null]);
+    if (!owners.has(key)) owners.set(key, taskOwner(ticket.spaces, list.machine, task.space));
+    if (matches(ticket.q, refOf(list, task), task.title, task.summary, task.pr?.number ? `#${task.pr.number}` : null,
+      owners.get(key)?.name ?? list.name, list.name, machineName(list.machine))) found.push(p);
+    if (++count >= 64 || performance.now() - started >= 2) {
+      yield; count = 0; started = performance.now();
+    }
+  }
+  return found;
 }
 
 export { GROUP_BY };
@@ -119,6 +182,7 @@ export default class Tasks extends View {
     this.query.on("focus", (_e, cx) => { this.searching = true; holdKeys("tasks"); cx.notify(); });
     this.query.on("blur", (_e, cx) => { this.searching = false; cx.notify(); });
     this.listFocus = cx.focus_handle();
+    this.listScroll = ScrollHandle.new();
     bindSearchKeys(cx, "tasks_search");
     // The Archived view (the "Archived" row at the bottom): this list's archived tasks instead.
     this.archivedOpen = false;
@@ -285,10 +349,11 @@ export default class Tasks extends View {
     const rank = machineRank();
     this.lists = [...this.sources.values()].sort((a, b) => rank(a.machine) - rank(b.machine))
       .flatMap(s => s.lane.good?.data ?? []);
+    this.archiveIndex = archiveIndex(this.lists);
   }
 
   refreshStatuses(here) {
-    const known = new Map(machines().filter(m => m.name).map(m => [m.name, m]));
+    const known = new Map(this.machineList().filter(m => m.name).map(m => [m.name, m]));
     const keys = here ? [here.machine ?? null] : [null, ...known.keys()];
     return keys.map(machine => {
       const lane = this.sources.get(machine ?? "")?.lane;
@@ -304,7 +369,7 @@ export default class Tasks extends View {
   authority(list) {
     const lane = this.sources.get(list.machine ?? "")?.lane;
     const available = !list.machine || (this.frame
-      ? (this.frame.availableMachines ??= new Set(machines().filter(m => m.layout === "ready").map(m => m.name))).has(list.machine)
+      ? (this.frame.availableMachines ??= new Set(this.machineList().filter(m => m.layout === "ready").map(m => m.name))).has(list.machine)
       : machineAvailable(list.machine));
     return available && lane?.good?.data.includes(list) ? lane.authority() : null;
   }
@@ -320,8 +385,8 @@ export default class Tasks extends View {
       id: p.task.id, stamp } : null;
   }
 
-  guardedTarget(p, token = this.authority(p.list)) {
-    const go = this.target(p, () => this.permits(token));
+  guardedTarget(p, token = this.authority(p.list), available = undefined) {
+    const go = this.target(p, () => this.permits(token), available);
     return go && token ? () => { if (this.permits(token)) return go(); } : null;
   }
 
@@ -344,12 +409,38 @@ export default class Tasks extends View {
     if (this.menuLease && !this.permits(this.menuLease.token)) this.revokeMenu();
   }
 
+  machineList() {
+    return this.frame ? (this.frame.machines ??= machines()) : machines();
+  }
+
+  // Index candidates by machine-qualified task label once per frame. Still
+  // check every candidate with the existing exact owner and foreground rules.
+  taskTerminals(list, task, f) {
+    if (!f.termsByTask) {
+      f.termsByTask = new Map();
+      for (const k of f.terminals ??= terminals()) {
+        const label = k.labels?.["herdr.task"];
+        if (!label) continue;
+        const key = terminalTaskKey(machineOf(k.address), label);
+        if (!f.termsByTask.has(key)) f.termsByTask.set(key, []);
+        f.termsByTask.get(key).push(k);
+      }
+    }
+    return f.termsByTask.size ? f.termsByTask.get(terminalTaskKey(list.machine, `${list.slug}#${task.id}`)) ?? [] : [];
+  }
+
+  rowThreadAvailable() {
+    return this.frame ? (this.frame.threadAvailable ??= threads()) : threads();
+  }
+
   // A task's agents now: live terminals labelled with its key, on the folder's machine.
   live(list, task) {
     const m = list.machine ?? null;
     const f = this.frame ?? {};
+    const candidates = this.taskTerminals(list, task, f);
+    if (!candidates.length) return [];
     const shown = f.agents ??= new Map(agents().map((a) => [a.address, a]));
-    return (f.terminals ??= terminals()).filter((k) => liveTaskTerminal(k, { machine: m, slug: list.slug, id: task.id }, task) && !helper(k))
+    return candidates.filter((k) => liveTaskTerminal(k, { machine: m, slug: list.slug, id: task.id }, task) && !helper(k))
       .map((k) => {
         // agents() knows when someone looked at a finished agent (done -> idle), as Herdr shows it.
         const a = shown.get(k.address);
@@ -357,7 +448,11 @@ export default class Tasks extends View {
         const st = a?.status ?? (RANK[k.status] ? k.status : null);
         const tab = k.labels?.["herdr.tab"];
         // Where it shows: its own pane, else the chat pane it's parked behind (mods/chat).
-        const pane = (f.panes ??= panes()).find((p) => p.terminal === k.address)?.pane ?? chatPane(k);
+        if (!f.panesByTerminal) {
+          f.panesByTerminal = new Map();
+          for (const p of f.panes ??= panes()) if (!f.panesByTerminal.has(p.terminal)) f.panesByTerminal.set(p.terminal, p);
+        }
+        const pane = f.panesByTerminal.get(k.address)?.pane ?? chatPane(k);
         return { address: k.address, status: st, program: a?.program ?? k.program, tab: tab && m ? `${m}/${tab}` : tab, pane,
           role: k.labels?.["herdr.role"] ?? "worker", turn: k.turn, created: k.created_ms,
           // when its status last changed: a quiet agent needs the person only after core/tasks.js GRACE_MS
@@ -369,8 +464,9 @@ export default class Tasks extends View {
   // place(), with what Herdr knows live (its agents now, whether its machine has loaded).
   place(list, task) {
     const st = task.state;
-    const live = st === "running" || st === "ready" ? this.live(list, task) : [];
-    const loaded = machines().find((m) => (m.name ?? null) === (list.machine ?? null))?.layout !== "loading";
+    if (st !== "running" && st !== "ready") return place(list, task);
+    const live = this.live(list, task);
+    const loaded = this.machineList().find((m) => (m.name ?? null) === (list.machine ?? null))?.layout !== "loading";
     return place(list, task, { live, loaded, helpers: live.length ? this.helpers(list, task, live) : [] });
   }
 
@@ -380,25 +476,33 @@ export default class Tasks extends View {
     const m = list.machine ?? null;
     const f = this.frame ?? {};
     const shown = f.agents ??= new Map(agents().map((a) => [a.address, a]));
-    const layout = machines().find(x => (x.name ?? null) === m)?.layout;
+    const layout = this.machineList().find(x => (x.name ?? null) === m)?.layout;
     const available = m == null || (layout != null && !["loading", "unavailable"].includes(layout));
-    return taskHelpers(f.terminals ??= terminals(), { machine: m, slug: list.slug, id: task.id }, task, live, { shown, available });
+    return taskHelpers(this.taskTerminals(list, task, f), { machine: m, slug: list.slug, id: task.id }, task, live, { shown, available });
   }
 
   // Why a queued task waits (core/tasks.js): the tasks it comes after, else the folder is full.
   queueReason(list, task) {
-    return queueReason(list, task, list.tasks.filter((x) => x.state === "running" && this.live(list, x).length).length);
+    const f = this.frame ?? {};
+    const queues = f.queues ??= new Map();
+    if (!queues.has(list)) queues.set(list, {
+      running: list.tasks.filter(x => x.state === "running" && this.live(list, x).length).length,
+      byId: new Map(list.tasks.map(x => [x.id, x])), reasons: new Map(),
+    });
+    const { running, byId, reasons } = queues.get(list);
+    if (!reasons.has(task)) reasons.set(task, queueReason(list, task, running, byId));
+    return reasons.get(task);
   }
 
   // Herdr cuts off a render that takes too long ("interrupted"): one render reads terminals(),
   // agents(), panes() and each space's coordinator tab once (this.frame, live.js), not once per row.
   render(cx) {
     this.frame = {};
-    try { return inRender(() => this.draw(cx)); } finally { this.frame = null; }
+    try { return inRender(() => this.draw(cx)); } finally { this.frame = null; ownerAt = null; }
   }
 
   draw(cx) {
-    spaceAt = null;
+    spaceAt = null; ownerAt = new Map();
     const t = theme();
     // A toast's "needs you" (inbox.js showInbox): Needs you opens.
     const show = shared("tasks.show");
@@ -422,46 +526,104 @@ export default class Tasks extends View {
     if((!here||!here.machine)&&["stale","error","refreshing"].includes(inboxRead.phase))statuses.push({key:"requests",label:"Permission requests",phase:inboxRead.phase,hasGood:inboxRead.rows.length>0,error:inboxRead.phase==="refreshing"?null:"Request inventory unavailable"});
     const verified = statuses.every(s => s.hasGood && !s.error);
     const detail = refreshDetail("task-refresh-detail", statuses, t);
-    const registered = new Set(machines().map(m => m.name));
+    const registered = new Set(this.machineList().map(m => m.name));
     const visibleLists = this.lists.filter(l => !l.machine || registered.has(l.machine));
-    let placed = visibleLists.flatMap((l) => l.tasks.map((task) => this.place(l, task)));
-    // Each task's status as its list says it now, archived ones too: a Needs-you item the list has moved past is stale.
-    const refKey = p => `${p.list.machine ?? ""}:${p.list.folder}:${refOf(p.list, p.task)}`;
+    let placed = [], archived = [];
+    // Use exact identities for stale and ambiguous legacy inbox references.
+    const refKey = taskRoute;
     const exactRefKey = p => `${refKey(p)}|${p.list.slug}#${p.task.id}`;
     const itemKey = x => `${x.machine ?? ""}:${x.folder}:${x.ref}${x.taskKey ? "|" + x.taskKey : ""}`;
+    const rawInbox = needs();
+    const namedRoutes = new Set(rawInbox.filter(x => x.ref && x.folder).map(x => `${x.machine ?? ""}:${x.folder}:${x.ref}`));
     const truth = new Map(), routes = new Map();
-    for (const p of placed) {
+    const noteTruth = (p, token) => {
       const key = refKey(p);
+      if (!namedRoutes.has(key)) return;
       routes.set(key, (routes.get(key) ?? 0) + 1);
-      if (this.authority(p.list)) { truth.set(key, p); truth.set(exactRefKey(p), p); }
+      if (token) { truth.set(key, p); truth.set(exactRefKey(p), p); }
+    };
+    // Immutable checked lists already have their archive history indexed.
+    // Without a published snapshot (e.g. a fixture), the same logic can
+    // operate directly on the supplied lists.
+    const index = this.archiveIndex?.lists === this.lists ? this.archiveIndex : null;
+    const visible = new Set(visibleLists), woke = new Set(), revived = new Map();
+    if (index) {
+      const checked = new Set();
+      for (const k of this.frame.terminals ??= terminals()) {
+        const label = k.labels?.["herdr.task"];
+        if (!label) continue;
+        const machine = machineOf(k.address), key = terminalTaskKey(machine, label);
+        if (checked.has(key)) continue;
+        checked.add(key);
+        const cut = label.lastIndexOf("#"), id = Number(label.slice(cut + 1));
+        if (cut < 0 || String(id) !== label.slice(cut + 1)) continue;
+        for (const history of index.bySlug.get(terminalTaskKey(machine, label.slice(0, cut))) ?? []) {
+          const entry = history.get(id), p = entry?.p;
+          if (!p || woke.has(p) || !visible.has(p.list) || this.shelved(p)) continue;
+          woke.add(p);
+          if (!revived.has(p.list)) revived.set(p.list, []);
+          revived.get(p.list).push({ task: p.task, index: entry.index });
+        }
+      }
+      archived = !woke.size && visibleLists.length === this.lists.length ? index.archived
+        : index.archived.filter(p => visible.has(p.list) && !woke.has(p));
+      // Only archive references that can participate in inbox suppression
+      // need inspecting on a redraw. Revived ones are counted below.
+      for (const key of namedRoutes) {
+        const cut = key.lastIndexOf("-");
+        if (cut < 0) continue;
+        for (const history of index.byPrefix.get(key.slice(0, cut + 1)) ?? []) {
+          const p = history.get(Number(key.slice(cut + 1)))?.p;
+          if (p && refKey(p) === key && visible.has(p.list) && !woke.has(p)) noteTruth(p, this.authority(p.list));
+        }
+      }
     }
-    // A legacy inbox reference does not contain a list slug. It cannot
-    // hide a different list's row or choose one of two matching records.
+    for (const list of visibleLists) {
+      const token = namedRoutes.size && this.authority(list);
+      if (index) {
+        const ordinary = index.byList.get(list);
+        const again = revived.get(list);
+        const entries = again ? [...ordinary, ...again].sort((a, b) => a.index - b.index) : ordinary;
+        for (const { task } of entries) {
+          const p = this.place(list, task);
+          if (namedRoutes.size) noteTruth(p, token);
+          placed.push(p);
+        }
+      } else for (const task of list.tasks) {
+        const p = this.place(list, task);
+        if (namedRoutes.size) noteTruth(p, token);
+        (this.shelved(p) ? archived : placed).push(p);
+      }
+    }
     for (const [key, count] of routes) if (count > 1) truth.delete(key);
     const uniqueRef = key => routes.get(key) === 1;
-    // Archived tasks (herdr-task: Done ones archive themselves after a while) leave every list and
-    // count: only the Archived view and a search show them, the latest archived first.
-    let archived = placed.filter((p) => this.shelved(p)).sort((a, b) => (b.task.archived ?? 0) - (a.task.archived ?? 0));
-    placed = placed.filter((p) => !archived.includes(p));
+    const q = this.query.value().trim();
+    if (!index && (q || this.archivedOpen)) archived.sort((a, b) => (b.task.archived ?? 0) - (a.task.archived ?? 0));
     // Prune against every loaded folder, not the tasks in the current filter/scope.
     this.prunePins(placed, cx);
+    const belongs = p => !here || inSpace(here, { machine: p.list.machine ?? null, folder: p.list.folder, space: p.task.space });
     if (here) {
-      const belongs = (p) => inSpace(here, { machine: p.list.machine ?? null, folder: p.list.folder, space: p.task.space });
       placed = placed.filter(belongs);
       archived = archived.filter(belongs);
     }
     // Needs you: asks, stuck agents, problems, failed automations (a task ready to merge is in Ready).
-    let inbox = holdingItems(needs(), truth);
+    let inbox = holdingItems(rawInbox, truth);
     if (here) inbox = inbox.filter((x) => this.needHere(here, x));
     this.readAsks(inbox,cx);
     this.readPrefixes(inbox, cx);
+    this.readReports(inbox, cx);
     // What the search field holds: only what matches it shows, in its group, every Done one too.
-    const q = this.query.value().trim();
     if (q) {
       placed = placed.filter((p) => this.found(p, q));
       inbox = inbox.filter((x) => this.needFound(x, q));
     }
-    const found = q ? archived.filter((p) => this.found(p, q)) : archived;
+    const selected = filters ? this.filters : [];
+    const searchHistory = q && index && index.archived.length > 200 && (this.archivedOpen || !selected.length);
+    const historyMatches = this.searchArchive(searchHistory ? index : null, q, cx);
+    const archivePending = Boolean(searchHistory && historyMatches == null);
+    const found = !q ? archived : searchHistory
+      ? (historyMatches ?? []).filter(p => visible.has(p.list) && !woke.has(p) && belongs(p))
+      : this.archivedOpen || !selected.length ? archived.filter(p => this.found(p, q)) : [];
     // Pinned (the person's pins, shared "tasks.pinned"): at the top of the grouped list, and in no
     // other group there, Needs you included (its item for a pinned task shows as that task's row).
     const pinSet = this.pins();
@@ -472,7 +634,7 @@ export default class Tasks extends View {
     const pinNeed = (x) => pinNamed.has(itemKey(x)) || Boolean(x.terminal && pinLive.has(x.terminal));
     // In the sidebar's order: each list as its space, a list no space works in after its machine's
     // spaces, by name.
-    const lists = [...visibleLists].sort((a, b) => spaceOf(a).at - spaceOf(b).at || this.lists.indexOf(a) - this.lists.indexOf(b));
+    const lists = [...visibleLists].sort((a, b) => spaceOf(a).at - spaceOf(b).at);
     // More than one machine has tasks: automations' rows say theirs.
     const multi = new Set(this.lists.filter((l) => l.tasks.length || l.automations?.length).map((l) => l.machine ?? "")).size > 1;
     this.multi = multi;
@@ -488,99 +650,111 @@ export default class Tasks extends View {
     // A task Herdr saw go wrong that the list hasn't caught up with yet shows as itself.
     const extra = placed.filter((p) => p.section === "needs" && !inNeeds(p)).sort(order("needs"));
     placed = placed.filter((p) => p.section !== "needs" && !inNeeds(p));
-    const sorted = (ps) => [...ps].sort((a, b) => RANK_OF[a.section] - RANK_OF[b.section] || order(a.section)(a, b));
+    const orders = Object.fromEntries(ORDER.map(s => [s, order(s)]));
+    const sorted = ps => [...ps].sort((a, b) => RANK_OF[a.section] - RANK_OF[b.section] || orders[a.section](a, b));
 
-    const needList = [...inbox.map((x) => ({ row: this.needRow(x, t), pin: pinNeed(x) })),
-      ...extra.map((p) => ({ row: this.row(p, t), pin: isPin(p) }))].filter((n) => n.row);
-    const needRows = needList.map((n) => n.row);
+    // These are records, not GPUI elements. Unknown inbox kinds have
+    // never produced a row; keep the same count without building any.
+    const needList = [...inbox.filter(x => ["ask", "blocked", "provider", "check", "waiting", "stopped", "auto"].includes(x.kind))
+      .map(x => ({ x, pin: pinNeed(x) })), ...extra.map(p => ({ p, pin: isPin(p) }))];
+    const renderNeed = n => n.x ? this.needRow(n.x, t) : this.row(n.p, t);
     // Each status's tasks, in its order (Done newest first), and the automations.
-    const tasksOf = {};
-    for (const s of ORDER.slice(1, -1)) tasksOf[s] = sorted(placed.filter((p) => p.section === s));
+    const tasksOf = Object.fromEntries(ORDER.slice(1, -1).map(s => [s, []]));
+    for (const p of placed) tasksOf[p.section]?.push(p);
+    for (const s of ORDER.slice(1, -1)) tasksOf[s].sort(orders[s]);
     const autos = lists.flatMap((l) => (l.automations ?? []).filter((a) => !q || matches(q, a.title, placeName(l), l.name, l.machine))
       .filter((a) => !here || inSpace(here, { machine: l.machine ?? null, folder: l.folder, space: a.space }))
       .map((a) => [l, a]));
     // The filter row: All, then a chip for each status that holds something now.
-    const count = (k) => (k === "needs" ? needRows.length : k === "automations" ? autos.length : tasksOf[k].length);
+    const count = (k) => (k === "needs" ? needList.length : k === "automations" ? autos.length : tasksOf[k].length);
     // A selected category stays selected even with no rows (scope, search or a task's status changed).
-    const selected = filters ? this.filters : [];
     const chips = filterChoices(selected, count);
     // What rows say of where they are: their space, never their machine (SHEP-98: a quiet detail);
     // by space, nothing (the headings say it). For you's space rows sit under their heading (bare).
     this.names = !selected.length && by === "space" ? { machine: false, space: false } : { machine: false, space: true };
     // Shepherdr settings' "Where on task rows" off (shared "tasks.place" false): rows say none.
     if (shared("tasks.place") === false) this.names = { machine: false, space: false };
-    // A status's rows, made only when shown (by status, or its chip).
-    const rowsOf = { needs: needRows, automations: autos.map(([l, a]) => this.autoRow(l, a, placed, t)) };
-    const rowsFor = (s) => (rowsOf[s] ??= tasksOf[s].map((p) => this.row(p, t)));
-    // Searching, every group shows whole and open (folded or not).
+    // Plan the entire logical list, but construct native elements only for
+    // one explicit page. GPUI's lazy row renderers prohibit nested callbacks
+    // (Review, right-click, and group controls), so keep eager rows bounded.
     const open = Boolean(q);
-    const note = (text) => div().px(18).py(28).text_center().text_size(TEXT.label).text_color(t.dim).child(text);
+    const note = text => div().px(18).py(28).text_center().text_size(TEXT.label).text_color(t.dim).child(text);
     const body = [];
-    if (this.archivedOpen) { this.names = { machine: true, space: true }; body.push(this.archivedView(found, q, t)); }
-    else if (selected.length) {
-      const taskRows = selected.filter((k) => k !== "automations").flatMap(rowsFor);
-      const autoRows = selected.includes("automations") ? rowsFor("automations") : [];
-      if (taskRows.length) body.push(v_flex().flex_none().gap(1).children(taskRows));
-      if (autoRows.length) body.push(selected.length === 1 ? v_flex().flex_none().gap(1).children(autoRows)
-        : this.group("automations", "Automations", autoRows, t, { open: true }));
+    const span = (length, render) => {
+      if (length) body.push({ length, render, names: this.names });
+    };
+    const single = render => span(1, render);
+    const flat = (rows, render) => span(rows.length, (start, end) =>
+      v_flex().flex_none().gap(1).children(rows.slice(start, end).map(render)));
+    const group = (key, label, rows, renderRow, opts = {}) => {
+      const options = { open, ...opts, renderRow };
+      const { shown, shut, more } = this.groupWindow(key, rows, options);
+      span(1 + (shut ? 0 : shown.length + Number(more)), (start, end) =>
+        this.group(key, label, rows, t, { ...options, window: [start, end] }));
+    };
+    const renderTask = p => this.row(p, t);
+    const renderAuto = ([l, a]) => this.autoRow(l, a, placed, t);
+    if (this.archivedOpen) {
+      this.names = { machine: true, space: true };
+      span(Math.max(1, found.length), (start, end) => this.archivedView(found.slice(start, end), q, t, found.length, archivePending));
+    } else if (selected.length) {
+      for (const k of selected.filter(k => k !== "automations"))
+        flat(k === "needs" ? needList : tasksOf[k], k === "needs" ? renderNeed : renderTask);
+      if (selected.includes("automations")) {
+        if (selected.length === 1) flat(autos, renderAuto);
+        else if (autos.length) group("automations", "Automations", autos, renderAuto, { open: true });
+      }
       if (!body.length && verified) {
         const what = selected.length === 1 ? (selected[0] === "needs" ? "tasks that need you" : selected[0] === "automations" ? "automations" : `${filterLabel(selected[0])} tasks`) : "tasks in the selected statuses";
-        body.push(note(q ? `No ${what} match “${q}”.` : `No ${what} to show.`));
+        single(() => note(q ? `No ${what} match “${q}”.` : `No ${what} to show.`));
       }
-    }
-    else {
-      const rest = placed.filter((p) => !isPin(p));
+    } else {
+      const rest = placed.filter(p => !isPin(p));
       if (by === "you") {
-        // For you: everything that needs the person (pinned or not), then Ready; each row says its space.
-        const mine = [...needRows, ...tasksOf.ready.map((p) => this.row(p, t))];
-        if (mine.length) body.push(this.group("you", "For you", mine, t, { open, top: true }));
-        // Pinned: the rest of them, in status order; every one shows (Done ones too).
-        const pins = pinned.filter((p) => placed.includes(p) && p.section !== "ready" && p.section !== "deferred");
-        if (pins.length) body.push(this.group("pinned", "Pinned", sorted(pins), t, { open, renderRow: p => this.row(p, t) }));
-        // Each space's other work, in status order, under its name: the machine only when two machines have a space
-        // of that name.
-        const work = rest.filter((p) => p.section !== "ready" && p.section !== "deferred" && p.section !== "done");
-        for (const group of ownerGroups(work)) {
-          const { list, owner, items } = group;
-          const label = owner?.name ?? list.name;
-          const twin = work.some(p => (p.list.machine ?? null) !== (list.machine ?? null) && placeName(p.list, p.task) === label);
-          body.push(this.spaceGroup({ ...list, owner }, sorted(items).map(p => this.row(p, t, true)), t, twin ? machineName(list.machine) : null));
+        // For you includes all Needs and Ready (even pinned ones).
+        const mine = [...needList, ...tasksOf.ready.map(p => ({ p }))];
+        if (mine.length) group("you", "For you", mine, renderNeed, { top: true });
+        const present = new Set(placed);
+        const pins = pinned.filter(p => present.has(p) && p.section !== "ready" && p.section !== "deferred");
+        if (pins.length) group("pinned", "Pinned", sorted(pins), renderTask);
+        const work = rest.filter(p => p.section !== "ready" && p.section !== "deferred" && p.section !== "done");
+        for (const { list, owner, items, twin } of ownerGroups(work)) {
+          const ps = sorted(items);
+          span(1 + ps.length, (start, end) => this.spaceGroup({ ...list, owner },
+            ps.slice(Math.max(0, start - 1), end - 1).map(p => this.row(p, t, true)), t, twin ? machineName(list.machine) : null, ps.length));
         }
-        if (tasksOf.deferred.length) body.push(this.group("deferred", "Deferred · still Ready", tasksOf.deferred, t, { open, renderRow: p => this.row(p, t) }));
-        // Done: only its count, a quiet line, until opened (then a group that folds it away again).
-        const done = tasksOf.done.filter((p) => !isPin(p));
-        if (done.length) body.push(open || this.shut("done:open") ? this.group("done", STATUS.done, done, t, { open, done: done.length, renderRow: p => this.row(p, t), onFold: () => this.fold("done:open", false) })
-          : this.doneLine(done, t));
+        if (tasksOf.deferred.length) group("deferred", "Deferred · still Ready", tasksOf.deferred, renderTask);
+        const done = tasksOf.done.filter(p => !isPin(p));
+        if (done.length) {
+          if (open || this.shut("done:open")) group("done", STATUS.done, done, renderTask, { done: done.length, onFold: () => this.fold("done:open", false) });
+          else single(() => this.doneLine(done, t));
+        }
       } else {
-        // Pinned first, in status order; every one shows (Done ones too).
-        if (pinned.length) body.push(this.group("pinned", "Pinned", sorted(pinned), t, { open, renderRow: p => this.row(p, t) }));
-        const ownNeeds = needList.filter((n) => !n.pin).map((n) => n.row);
-        if (ownNeeds.length) body.push(this.group("needs", STATUS.needs, ownNeeds, t, { open }));
+        if (pinned.length) group("pinned", "Pinned", sorted(pinned), renderTask);
+        const ownNeeds = needList.filter(n => !n.pin);
+        if (ownNeeds.length) group("needs", STATUS.needs, ownNeeds, renderNeed);
         if (by === "status") {
           for (const s of ORDER.slice(1, -1)) {
-            const ps = tasksOf[s].filter((p) => !isPin(p));
-            // A group shows only when it holds something (To do too).
-            if (ps.length) body.push(this.group(s, STATUS[s], ps, t, { open, done: s === "done" ? ps.length : 0, renderRow: p => this.row(p, t) }));
+            const ps = tasksOf[s].filter(p => !isPin(p));
+            if (ps.length) group(s, STATUS[s], ps, renderTask, { done: s === "done" ? ps.length : 0 });
           }
         } else {
-          // A space's group: its tasks in status order, the machine quiet after its name when two machines have a
-          // space of that name.
-          for (const { list, owner, items } of ownerGroups(rest)) {
+          for (const { list, owner, items, twin } of ownerGroups(rest)) {
             const ps = sorted(items), name = owner?.name ?? list.name;
-            const twin = rest.some(p => (p.list.machine ?? null) !== (list.machine ?? null) && placeName(p.list, p.task) === name);
-            body.push(this.group(`folder:${list.machine ?? ""}:${list.folder}:${owner?.id ?? ""}`, name, ps, t, { open, note: twin ? machineName(list.machine) : null, done: ps.filter(p => p.section === "done").length, renderRow: p => this.row(p, t) }));
+            group(`folder:${list.machine ?? ""}:${list.folder}:${owner?.id ?? ""}`, name, ps, renderTask,
+              { note: twin ? machineName(list.machine) : null, done: ps.filter(p => p.section === "done").length });
           }
         }
       }
-      // Automations: their own group, last.
-      if (rowsOf.automations.length) body.push(this.group("automations", "Automations", rowsOf.automations, t, { open }));
-      // Nothing at all to show: say so once (never "yet").
-      if (!body.length && verified && !q) body.push(note(here ? `Nothing in ${here.name}.` : this.emptyLine()));
-      // Searching, the archived tasks that match come last, as a group; else a row opens them.
-      if (q && found.length) { this.names = { machine: true, space: true }; body.push(this.group("archived", "Archived", found.map((p) => this.row(p, t)), t, { open })); }
-      else if (!q && archived.length) body.push(this.archivedLink(archived.length, t));
-      if (q && !body.length && verified) body.push(note(`No tasks match “${q}”.`));
+      if (autos.length) group("automations", "Automations", autos, renderAuto);
+      if (!body.length && verified && !q) single(() => note(here ? `Nothing in ${here.name}.` : this.emptyLine()));
+      if (q && found.length) {
+        this.names = { machine: true, space: true };
+        group("archived", "Archived", found, renderTask);
+      } else if (!q && archived.length) single(() => this.archivedLink(archived.length, t));
+      if (q && !body.length && verified && !archivePending) single(() => note(`No tasks match “${q}”.`));
     }
+    const page = this.pageBody(body, JSON.stringify([q, selected, by, here?.id, here?.machine, here?.folder, this.archivedOpen]), t);
 
     return v_flex().id("tasks").size_full().min_h(0).on_size_change((size, cx) => { if (size.width !== this.width) { this.width = size.width; cx.notify(); } }).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
       .child(h_flex().h(42).flex_none().pl(14).pr(8).gap(6).items_center().border_b(1).border_color(t.border)
@@ -595,15 +769,65 @@ export default class Tasks extends View {
       .child(this.searchField(t))
       .when(!this.archivedOpen && filters, (el) => el.child(this.filterRow(chips, selected, t, here)))
       .when(Boolean(detail), el => el.child(detail))
+      .when(archivePending, el => el.child(div().px(8).py(2).text_size(TEXT.label).text_color(t.dim)
+        .child("Searching archived tasks…")))
+      .when(Boolean(this.frame.pendingSearch), el => el.child(div().px(8).py(2).text_size(TEXT.label).text_color(t.dim)
+        .child("Reading permission details · search results pending")))
+      .when(Boolean(page.pager), el => el.child(page.pager))
       // A press in the list gives it the keyboard: F then goes to the search field.
       .child(v_flex().id("task-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(6)
         .track_focus(this.listFocus)
+        .when(!!this.listScroll, el => el.track_scroll(this.listScroll))
         .on_mouse_down("left", () => { holdKeys("tasks"); this.listFocus.focus(); })
         .on_key_down((e, cx) => {
           if (e.keystroke === "f" && !this.searching) { cx.stop_propagation(); this.query.focus(); cx.notify(); }
           else if (e.keystroke === "escape" && this.archivedOpen) { cx.stop_propagation(); this.archivedOpen = false; cx.notify(); }
         })
-        .children(body));
+        .children(page.rows));
+  }
+
+  // Pages include headings and controls as well as rows; the first heading
+  // is repeated when a page starts inside a group. Counts are always global.
+  // Reset for an intentional view change, clamp on a shrinking refresh.
+  pageBody(body, scope, t) {
+    if (scope !== this.pageScope) {
+      this.pageScope = scope; this.pageStart = 0;
+      this.listScroll?.scroll_to_item(0);
+    }
+    const total = body.reduce((n, x) => n + x.length, 0);
+    const last = Math.max(0, Math.floor((total - 1) / TASK_PAGE_ITEMS) * TASK_PAGE_ITEMS);
+    const start = Math.min(this.pageStart ?? 0, last);
+    if (start !== this.pageStart) { this.pageStart = start; this.listScroll?.scroll_to_item(0); }
+    const end = Math.min(start + TASK_PAGE_ITEMS, total);
+    const rows = [], names = this.names;
+    let at = 0;
+    for (const part of body) {
+      if (at >= end) break;
+      if (at + part.length > start) {
+        this.names = part.names;
+        rows.push(part.render(Math.max(0, start - at), Math.min(part.length, end - at)));
+      }
+      at += part.length;
+    }
+    this.names = names;
+    const button = (key, label, name, enabled, to) => h_flex().id(`task-page-${key}`).h(H.sm).px(8).items_center()
+      .rounded(RADIUS.control).text_color(enabled ? t.foreground : t.dim)
+      .accessibility_label(name + " tasks page")
+      .when(enabled, el => {
+        const go = (_e, cx) => {
+          if (this.closed || this.pageScope !== scope || this.pageStart !== start) return;
+          this.pageStart = to; this.listScroll?.scroll_to_item(0); cx.notify();
+        };
+        return el.cursor_pointer().hover(s => s.bg(t.hover)).tab_stop(true).on_click(go)
+          .on_key_down((e, cx) => { if (["enter", "space", " "].includes(e.key)) { cx.stop_propagation(); go(e, cx); } });
+      }).child(label);
+    const pager = total > TASK_PAGE_ITEMS ? h_flex().id("task-pager").flex_none().px(6).gap(2).items_center().text_size(TEXT.label)
+      .child(button("first", "«", "First", start > 0, 0))
+      .child(button("prev", "‹", "Previous", start > 0, Math.max(0, start - TASK_PAGE_ITEMS)))
+      .child(div().flex_1().text_center().min_w(0).truncate().text_color(t.dim).child(`Items ${start + 1}–${end} of ${total}`))
+      .child(button("next", "›", "Next", end < total, end))
+      .child(button("last", "»", "Last", end < total, last)) : null;
+    return { rows, pager };
   }
 
   // The filter row: All statuses (not the header's All, which is folders), a chip for each status that wants a look (Needs you, Working, Ready) as
@@ -705,11 +929,126 @@ export default class Tasks extends View {
     return !this.live(p.list, p.task).some((a) => a.status === "working" || a.status === "blocked");
   }
 
-  // A task the search finds: by its id, title, status line or summary (and its pull request's
-  // number), or where it is: its space, folder and machine.
+  archiveTicket(index, q) {
+    const owners = spaces().map(s => ({ id: s.id, machine: s.machine ?? null, name: s.name }));
+    return { index, q, spaces: owners, ownerKey: JSON.stringify(owners) };
+  }
+
+  searchArchive(index, q, cx) {
+    if (!index) { this.archiveWanted = null; this.archiveResult = null; return null; }
+    const next = this.archiveTicket(index, q), previous = this.archiveWanted;
+    if (previous?.index !== index || previous.q !== q || previous.ownerKey !== next.ownerKey) {
+      this.archiveWanted = next;
+      this.archiveResult = null;
+    }
+    const wanted = this.archiveWanted;
+    if (this.archiveResult?.ticket === wanted) return this.archiveResult.rows;
+    if (!this.archiveReading) {
+      this.archiveReading = true;
+      cx.spawn(async cx => {
+        try {
+          while (!this.closed && this.archiveWanted && this.archiveResult?.ticket !== this.archiveWanted) {
+            const ticket = this.archiveWanted, work = archiveMatches(ticket);
+            await cx.sleep(0);
+            while (!this.closed && this.archiveWanted === ticket) {
+              const step = work.next();
+              if (step.done) {
+                this.archiveResult = { ticket, rows: step.value };
+                cx.notify();
+                break;
+              }
+              await cx.sleep(0);
+            }
+          }
+        } finally { this.archiveReading = false; }
+      });
+    }
+    return null;
+  }
+
+  // Search words never cross the spaces separating fields. Lowercase
+  // only fields that are needed, and reuse exact long strings within this
+  // frame (e.g. a shared provider/queue report). Search still sees every
+  // character, including the tail that isn't displayed.
+  searchMatches(q, fields, status = null) {
+    const f = this.frame ?? {};
+    const search = f.search ??= { words: String(q).toLowerCase().split(/\s+/).filter(Boolean), long: new Map() };
+    let remaining = search.words;
+    const consume = value => {
+      const raw = String(value ?? "");
+      if (raw.length < 256) {
+        const text = raw.toLowerCase();
+        remaining = remaining.filter(word => !text.includes(word));
+      } else {
+        if (!search.long.has(raw)) {
+          const text = raw.toLowerCase();
+          search.long.set(raw, new Set(search.words.filter(word => text.includes(word))));
+        }
+        const found = search.long.get(raw);
+        remaining = remaining.filter(word => !found.has(word));
+      }
+    };
+    for (const field of fields) {
+      if (!remaining.length) return true;
+      if (field != null && field !== "") consume(field);
+    }
+    if (remaining.length && status) consume(status());
+    return !remaining.length;
+  }
+
+  // A task the search finds: by its id, title, full status line or summary
+  // (and its pull request's number), or its space, folder and machine.
   found(p, q) {
-    return matches(q, refOf(p.list, p.task), p.task.title, this.statusLine(p), p.task.summary, p.task.pr?.number ? `#${p.task.pr.number}` : null,
-      placeName(p.list, p.task), p.list.name, machineName(p.list.machine));
+    return this.searchMatches(q, [refOf(p.list, p.task), p.task.title, p.task.summary,
+      p.task.pr?.number ? `#${p.task.pr.number}` : null,
+      placeName(p.list, p.task), p.list.name, machineName(p.list.machine)], () => this.statusLine(p));
+  }
+
+  // A raw permission report must be checked for embedded newlines before
+  // inferring a tool reason. That necessarily examines the complete body.
+  // Do it outside render, one long report per cooperative turn; keep exact
+  // message identity and never publish a superseded result.
+  readReports(inbox, cx) {
+    const wanted = new Map(), cache = this.reportReasons ??= new Map();
+    const blocked = new Set(inbox.filter(x => x.kind === "blocked").map(x => x.terminal));
+    if (blocked.size) for (const term of this.frame?.terminals ?? terminals()) {
+      const r = term.report;
+      if (blocked.has(term.address) && r?.kind === "permission" && typeof r.msg === "string" && r.msg.length > LONG_REPORT)
+        wanted.set(term.address, r.msg);
+    }
+    this.reportWanted = wanted;
+    for (const [address, v] of cache) if (wanted.get(address) !== v.msg) cache.delete(address);
+    if (this.reportReading || ![...wanted.keys()].some(a => !cache.has(a))) return;
+    this.reportReading = true;
+    cx.spawn(async cx => {
+      let changed = false;
+      const parsed = new Map();
+      try {
+        while (!this.closed) {
+          const pending = [...this.reportWanted].filter(([address]) => !cache.has(address));
+          if (!pending.length) break;
+          for (const [address, msg] of pending) {
+            await cx.sleep(0);
+            if (this.closed) return;
+            if (this.reportWanted.get(address) !== msg || cache.has(address)) continue;
+            if (!parsed.has(msg)) parsed.set(msg, reportReason(msg));
+            cache.set(address, { msg, reason: parsed.get(msg) });
+            changed = true;
+          }
+        }
+      } finally {
+        this.reportReading = false;
+        if (changed && !this.closed) cx.notify();
+      }
+    });
+  }
+
+  needReason(item) {
+    return reasonOf(item, null, (msg, address) => {
+      if (typeof msg !== "string" || msg.length <= LONG_REPORT) return reportReason(msg);
+      const cached = this.reportReasons?.get(address);
+      return cached?.msg === msg ? cached.reason : REPORT_PENDING;
+    });
   }
 
   // A Needs-you item the search finds: its task's id and title (or the agent's name) and why, or
@@ -718,7 +1057,13 @@ export default class Tasks extends View {
     const ref = x.ref ?? (x.terminal ? this.taskRef(x.terminal) : null);
     const title = x.title ?? (x.terminal ? this.taskTitle(x.terminal) ?? agentName(x.terminal) : null);
     const space = x.terminal ? agents().find((a) => a.address === x.terminal)?.space_name : null;
-    return matches(q, ref, title, reasonOf(x), x.kind==="ask"&&!x.stale?this.asks.get(requestIdentity(x)):null,
+    const reason = this.needReason(x);
+    if (reason === REPORT_PENDING) {
+      if (this.frame) this.frame.pendingSearch = true;
+      // Do not silently discard a possible match before its reason is read.
+      return true;
+    }
+    return matches(q, ref, title, reason, x.kind==="ask"&&!x.stale?this.asks.get(requestIdentity(x)):null,
       x.name, space, machineName(x.machine ?? machineOf(x.terminal)));
   }
 
@@ -763,7 +1108,7 @@ export default class Tasks extends View {
 
   // The Archived view: back to the tasks, its heading and count, then the archived tasks, the
   // latest archived first (the search narrows them too).
-  archivedView(ps, q, t) {
+  archivedView(ps, q, t, total = ps.length, pending = false) {
     const note = (text) => div().px(8).py(8).text_size(TEXT.label).text_color(t.dim).child(text);
     return v_flex().flex_none().gap(1)
       .child(h_flex().h(30).pl(2).pr(8).gap(6).items_center().text_size(TEXT.label)
@@ -772,9 +1117,9 @@ export default class Tasks extends View {
           .on_click((_e, cx) => { this.archivedOpen = false; cx.notify(); })
           .child(svg("mods/workspace-chrome/chevron-left.svg").size(14).flex_none()))
         .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.dim).child("Archived"))
-        .child(div().flex_none().text_color(t.dim).child(ps.length ? String(ps.length) : "")))
+        .child(div().flex_none().text_color(t.dim).child(total ? String(total) : "")))
       .children(ps.map((p) => this.row(p, t)))
-      .when(!ps.length, (el) => el.child(note(q ? `No archived tasks match “${q}”.` : "No archived tasks. Done tasks come here on their own.")))
+      .when(!ps.length && !pending, (el) => el.child(note(q ? `No archived tasks match “${q}”.` : "No archived tasks. Done tasks come here on their own.")))
       .child(note("Archived tasks keep their chat and summary. Search finds them too."));
   }
 
@@ -800,11 +1145,18 @@ export default class Tasks extends View {
   // name). top: For you's heading, a step above the others (its label brighter and larger: the
   // list's first thing to read). onFold: what a click on the heading does instead of folding it
   // (For you's opened Done goes back to its count).
-  group(key, label, rows, t, { done = 0, open = false, note = null, top = false, count = rows.length, onFold = null, renderRow = null } = {}) {
+  groupWindow(key, rows, { done = 0, open = false, onFold = null } = {}) {
     const shut = !open && !onFold && this.shut(key);
     const all = open || this.allDone.has(key);
     const cut = !all && done > DONE_SHOWN ? done - DONE_SHOWN : 0;
-    const shown = cut ? rows.slice(0, rows.length - cut) : rows;
+    return { shut, all, cut, shown: cut ? rows.slice(0, rows.length - cut) : rows,
+      more: cut > 0 || (!open && all && done > DONE_SHOWN) };
+  }
+
+  group(key, label, rows, t, { done = 0, open = false, note = null, top = false, count = rows.length, onFold = null, renderRow = null, window = null } = {}) {
+    const { shut, all, cut, shown, more } = this.groupWindow(key, rows, { done, open, onFold });
+    const visible = window ? shown.slice(Math.max(0, window[0] - 1), Math.max(0, window[1] - 1)) : shown;
+    const showMore = more && (!window || window[1] > shown.length + 1);
     return v_flex().flex_none().gap(1)
       // a step of room over each group, so groups read as sections (as the web's)
       .pt(6)
@@ -822,8 +1174,8 @@ export default class Tasks extends View {
             .when(!top, (el) => el.font_medium().text_color(t.muted)).child(label))
           .when(Boolean(note), (el) => el.child(div().flex_none().text_color(t.dim).child(`· ${note}`)))
           .when(Boolean(count), (el) => el.child(div().flex_none().text_color(t.dim).child(String(count))))))
-      .when(!shut, (el) => el.children(renderRow ? shown.map(renderRow) : shown)
-        .when(cut > 0 || (!open && all && done > DONE_SHOWN), (el) => el.child(h_flex().id(`more-${key}`).h(28).pl(32).pr(8).items_center().rounded(RADIUS.card).cursor_pointer()
+      .when(!shut, (el) => el.children(renderRow ? visible.map(renderRow) : visible)
+        .when(showMore, (el) => el.child(h_flex().id(`more-${key}`).h(28).pl(32).pr(8).items_center().rounded(RADIUS.card).cursor_pointer()
           .text_size(TEXT.label).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
           .on_click((_e, cx) => {
             if (all) this.allDone.delete(key); else this.allDone.add(key);
@@ -836,7 +1188,7 @@ export default class Tasks extends View {
   // For you: a space's name over its other work (Shepherdr's SpaceHeading): its emoji (else #) where
   // the rows' dots are, its name, its machine quieter (note), its count. A click opens the space
   // (its chat); a list no space works in is just its name.
-  spaceGroup(list, rows, t, note) {
+  spaceGroup(list, rows, t, note, count = rows.length) {
     const sp = list.owner !== undefined ? list.owner ?? { name: list.name } : spaceOf(list);
     const icon = shared("spaces-chat")?.icons?.[sp.id] ?? null;
     const key = `space-${list.machine ?? ""}:${list.folder}:${sp.id ?? ""}`;
@@ -849,7 +1201,7 @@ export default class Tasks extends View {
         .child(h_flex().flex_1().min_w(0).gap(6).items_center()
           .child(div().min_w(0).truncate().font_medium().text_color(t.muted).child(sp.name))
           .when(Boolean(note), (el) => el.child(div().flex_none().text_color(t.dim).child(`· ${note}`)))
-          .child(div().flex_none().text_color(t.dim).child(String(rows.length)))))
+          .child(div().flex_none().text_color(t.dim).child(String(count)))))
       .children(rows);
   }
 
@@ -875,7 +1227,7 @@ export default class Tasks extends View {
   autoRow(list, a, placed, t, bare = false) {
     const last = list.tasks.find((x) => `${list.prefix}-${x.id}` === a.last_task);
     const p = last && (placed.find((q) => q.task === last) ?? this.place(list, last));
-    const go = p ? this.guardedTarget(p) : null;
+    const go = p ? this.guardedTarget(p, this.authority(p.list), this.rowThreadAvailable()) : null;
     const err = a.last_error?.message;
     // Why it won't run as planned goes on the second line, as every reason does; when it runs next stays on the right.
     // One set off by another folder's task events (--from) says by what and where, unless something is wrong.
@@ -897,7 +1249,7 @@ export default class Tasks extends View {
   needRow(x, t) {
     // Where it is: a task's folder, an agent's space (and its machine, when not this computer).
     const at = this.whereOf(x.machine ?? machineOf(x.terminal), x.name ?? (x.terminal ? agents().find((a) => a.address === x.terminal)?.space_name : null), true);
-    const v = (glyph, title, go, ref = x.ref, sub = reasonOf(x)) => this.line(`need-${x.key}`, { glyph, ref, title, go, where: at, sub }, t);
+    const v = (glyph, title, go, ref = x.ref, sub = this.needReason(x)) => this.line(`need-${x.key}`, { glyph, ref, title, go, where: at, sub }, t);
     // An agent's item: its task's title when it works on one, else its name.
     const who = (address) => this.taskTitle(address) ?? agentName(address);
     switch (x.kind) {
@@ -965,11 +1317,14 @@ export default class Tasks extends View {
   // The prefix of each list an agent's task (its herdr.task label) is in, when that list isn't
   // loaded here (another folder's, without All): read once from its file, so its row has its id.
   readPrefixes(list, cx) {
+    if (!list.length) return;
+    const byAddress = new Map(terminals().map(k => [k.address, k]));
+    const loaded = new Set(this.lists.map(l => terminalTaskKey(l.machine, l.slug)));
     for (const it of list) {
-      const key = it.terminal && terminals().find((k) => k.address === it.terminal)?.labels?.["herdr.task"];
+      const key = it.terminal && byAddress.get(it.terminal)?.labels?.["herdr.task"];
       const slug = String(key ?? "").split("#")[0];
       const m = machineOf(it.terminal), at = `${m ?? ""} ${slug}`;
-      if (!slug || this.prefixes.has(at) || this.listOf(slug, m)) continue;
+      if (!slug || this.prefixes.has(at) || loaded.has(terminalTaskKey(m, slug))) continue;
       this.prefixes.set(at, null);
       cx.spawn(async (cx) => {
         const d = await readTaskList(m, slug).catch(() => null);
@@ -1024,8 +1379,8 @@ export default class Tasks extends View {
   // peek or the Assistant's box). Its worker while one runs (the one asking first; a reviewer
   // alone too); else its last agent's conversation, read from that agent's own log, with Resume
   // (mods/chat); a task that never started says why it waits. Nowhere in a layout without the view.
-  target(p, current = () => true) {
-    if (!threads()) return null;
+  target(p, current = () => true, available = threads()) {
+    if (!available) return null;
     const { list, task } = p;
     const m = list.machine ?? null;
     const key = { machine: m, folder: list.folder, slug: list.slug, id: task.id };
@@ -1054,7 +1409,7 @@ export default class Tasks extends View {
     const key = taskKey(list, task), pins = this.pins(), pinKey = taskPinKey(list, task, pins);
     const token = this.authority(list);
     return this.line(`task-${key}`, {
-      go: this.guardedTarget(p, token), glyph: this.glyph(p, w), ref: refOf(list, task), title: task.title,
+      go: this.guardedTarget(p, token, this.rowThreadAvailable()), glyph: this.glyph(p, w), ref: refOf(list, task), title: task.title,
       sub: list.folderCollision ? ["Multiple lists for this folder", token ? sub : "Last verified"].filter(Boolean).join(" · ") : token ? sub : "Last verified" + (sub ? ` · ${sub}` : ""), usage, left, leftColor: section === "scheduled" ? t.dim : null,
       dim: section === "done", selected: focused, where: bare ? null : this.whereOf(list.machine, placeName(list, task)),
       action: ["ready", "deferred"].includes(section) ? this.acceptButton(p, t, token) : null,
@@ -1199,8 +1554,10 @@ export default class Tasks extends View {
   line(id, { go, glyph, ref, title, sub, usage, left, leftColor, dim, selected, meta, metaColor, where, action, pin }, t) {
     // Every second line is at most 40 characters (herdr-task cuts an agent's own; this catches the
     // derived ones: a long queue, a check's message).
-    const said = sub ? capital(sub) : null;
-    const shown = said ? fit(said) : null;
+    // Capitalizing the original label would copy a potentially huge tail.
+    // Test the same two raw units, then capitalize only the fitted prefix.
+    let shown = sub ? fit(sub) : null;
+    if (shown && /^[a-z](?![A-Z])/.test(String(sub).slice(0, 2))) shown = shown[0].toUpperCase() + shown.slice(1);
     const two = Boolean(ref) || Boolean(shown) || Boolean(where);
     const end = action ?? (meta ? div().flex_none().whitespace_nowrap().text_size(TEXT.label).text_color(metaColor ?? t.dim).child(meta) : null);
     const row = h_flex().id(id).relative().flex_none().px(8).gap(12).items_center().rounded(RADIUS.card)

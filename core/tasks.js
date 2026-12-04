@@ -140,13 +140,16 @@ export function place(list, task, { live = [], helpers = [], loaded = true, now 
     return { ...p, task, settles: (task.attention_at ?? 0) + GRACE_MS };
   }
   const st = task.state;
+  // Most history is static. No terminal/status arrays or reductions for
+  // records whose section is already determined by the stored state.
+  if (["todo", "queued", "scheduled", "done"].includes(st))
+    return { list, task, live: [], status: null, section: st, needs: null, why: null };
   if (!(st === "running" || st === "ready")) live = [];
   const status = live.reduce((s, a) => ((RANK[a.status] ?? 0) > (RANK[s] ?? 0) ? a.status : s), null);
   const busy = live.length && helpers.some((a) => a.status === "working" || a.status === "blocked");
   const states = [...live.map((a) => a.status), ...(busy ? ["working"] : [])];
-  let section = ["todo", "queued", "scheduled", "done"].includes(st) ? st : null, needs = null, why = null, settles = 0;
+  let section = null, needs = null, why = null, settles = 0;
   const need = (kind, text) => { section = "needs"; needs = kind; why = text; };
-  if (section) return { list, task, live, status, section, needs, why };
   // Cut off by its model's provider (herdr-task tick): Working while Herdr waits to tell it to
   // carry on ("Provider overloaded · Retry in 2m"); Needs you once the tries are used up.
   const retry = st === "running" && task.retry && live.some((a) => a.address === task.retry.address) && !states.includes("blocked") ? task.retry : null;
@@ -216,8 +219,7 @@ export function holdingItems(items, truth) {
 
 // Why a queued task waits: the tasks it comes after that aren't done, else the folder is full.
 // running: how many of the list's tasks run with a live agent now.
-export function queueReason(list, task, running) {
-  const byId = new Map(list.tasks.map((x) => [x.id, x]));
+export function queueReason(list, task, running, byId = new Map(list.tasks.map((x) => [x.id, x]))) {
   const wait = (task.after ?? []).filter((i) => byId.has(i) && byId.get(i).state !== "done");
   // Another folder's or machine's task (herdr-task --after WEB-2, vm-b:HAT-12): its state as
   // herdr-task last read it ("gone": removed, it holds nothing up).
@@ -286,7 +288,7 @@ export function ago(ms, suffix = true, now = Date.now()) {
 
 // Every second line starts with a capital ("After HERD-14"), an agent's own words too; a word
 // already in mixed case ("iOS") is left as it is.
-export const capital = (s) => (/^[a-z](?![A-Z])/.test(String(s)) ? s[0].toUpperCase() + s.slice(1) : s);
+export const capital = (s) => (/^[a-z](?![A-Z])/.test(String(s).slice(0, 2)) ? s[0].toUpperCase() + s.slice(1) : s);
 
 // Time left, as Shepherdr writes it short under a working row's glyph: "6m", "<1m", "2h".
 export const short = (n) => (n < 1 ? "<1m" : n < 60 ? `${n}m` : `${Math.round(n / 60)}h`);

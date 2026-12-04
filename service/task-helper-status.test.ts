@@ -19,13 +19,15 @@ const record = (c: any) => ({ address: c.address ?? "t2", state: c.state ?? "liv
 
 // Run the actual Tasks methods in an inert fixture; no native window, init or I/O.
 const source = readFileSync(new URL("../mods/tasks/main.js", import.meta.url), "utf8");
-const methods = source.slice(source.indexOf("  live(list, task)"), source.indexOf("  // Why a queued task waits"));
+const start = source.includes("  machineList()") ? "  machineList()" : "  live(list, task)";
+const methods = source.slice(source.indexOf(start), source.indexOf("  // Why a queued task waits"));
+const taskKeySource = source.match(/^const terminalTaskKey = .*;$/m)?.[0] ?? "";
 function native(terms: any[], observed: any = {}) {
   const rows = terms.map(k => ({ ...k, status: k.status?.state ?? null }));
   const deps = { ...T, ...Owner, ...CV, ...Helpers, helper: CV.isHelper,
     terminals: () => rows, agents: () => rows.map(k => ({ address: k.address, status: k.status })),
     panes: () => [], chatPane: () => null, machines: () => [{ name: null, layout: "loaded" }, { name: "peer", layout: "loaded" }], ...observed };
-  return new (new Function(...Object.keys(deps), `return class { ${methods} }`)(...Object.values(deps)))();
+  return new (new Function(...Object.keys(deps), `${taskKeySource} return class { ${methods} }`)(...Object.values(deps)))();
 }
 function web(terms: any[]) {
   const hub = new Hub("no-live-hc");

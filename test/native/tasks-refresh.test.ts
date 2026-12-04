@@ -46,6 +46,7 @@ class Clock {
 const wall = 1780000000000, oldNow = Date.now;
 const t = new Proxy({}, { get: (_, key) => String(key) });
 const rootLayout = { id: "root", children: [{ id: "tasks-thread" }] };
+let machineReads = 0;
 let c: Clock, wait: number, ms: any[], spaces: any[], terms: any[], shown: any[], props: any, shared: Map<string, any>, saved: Map<string, string>;
 let files: Map<string, any[]>, stores: Map<string, any[]>, links: Map<string, string>, failures: Map<string, any>;
 let reads: any[], overlays: any[], notices: any[], commands: any[], closed: any[], prepares: number, rows: number, draws: number;
@@ -71,7 +72,7 @@ mock.module("gpui-base", () => fakeGpuiBase());
 mock.module("herdr", () => fakeHerdr({
   home: () => "/fixture", appHome: () => "/fixture/app", theme: () => t, props: () => props,
   shared: (k: string) => shared.get(k), setShared: (k: string, v: any) => { shared.set(k, v); },
-  layout: () => rootLayout, machines: () => ms, spaces: () => spaces, agents: () => shown, terminals: () => terms, panes: () => [],
+  layout: () => rootLayout, machines: () => { machineReads++; return ms; }, spaces: () => spaces, agents: () => shown, terminals: () => terms, panes: () => [],
   nextCommand: () => new Promise(() => {}),
   watchFolder: () => { watches++; const p: any = new Promise(r => { nextWatch = r; }); p.cancel = () => nextWatch?.([]); return p; },
   readTextFile: async (path: string) => {
@@ -104,7 +105,8 @@ mock.module("herdr", () => fakeHerdr({
   run: (cmd: string, data: any) => commands.push({ cmd, data }),
   openOverlay: (p: any) => overlays.push(p), closeOverlay: (id: any) => closed.push(id), notify: (n: any) => notices.push(n),
 }));
-const { default: Tasks } = await import("../../mods/tasks/main.js");
+const taskModule = await import("../../mods/tasks/main.js");
+const Tasks = taskModule.default, TASK_PAGE_ITEMS = taskModule.TASK_PAGE_ITEMS ?? 40;
 const { default: TasksMenu } = await import("../../mods/tasks-menu/main.js");
 const baseline = typeof (Tasks.prototype as any).source !== "function";
 const requests = await import("../../mods/tasks/native-requests.js").catch(()=>null);
@@ -115,7 +117,7 @@ beforeEach(() => {
   terms = []; shown = []; props = null; shared = new Map(); saved = new Map();
   files = new Map(); stores = new Map(); links = new Map(); failures = new Map();
   reads = []; overlays = []; commands = []; notices = []; closed = [];
-  prepares = rows = draws = watches = 0; nextWatch = null;
+  prepares = rows = draws = watches = machineReads = 0; nextWatch = null;
   Date.now = () => wall + c.t;
   globalThis.localStorage = { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => saved.set(k, v) } as Storage;
 });
@@ -169,7 +171,8 @@ for (const lag of [false, true]) test(`100 identical healthy reads on 120 rows: 
   c = new Clock(lag ? 250 : 16); wait = lag ? 750 : 30;
   const p = panel(); put(Array.from({ length: 120 }, (_, i) => task(i + 1, "todo")));
   await once(p); const firstRows = rows, originalList = p.lists[0], originalTask = originalList.tasks[0];
-  expect(firstRows).toBe(120);
+  expect(firstRows).toBe(TASK_PAGE_ITEMS - 1);
+  const originalArchiveIndex = p.archiveIndex;
   reads.length = 0; prepares = rows = draws = c.notifications = c.frames = 0;
   const start = c.t;
   for (let i = 0; i < 100; i++) c.after(i * 1000, () => load(p));
@@ -177,7 +180,7 @@ for (const lag of [false, true]) test(`100 identical healthy reads on 120 rows: 
   console.log(JSON.stringify({ case: "100 equal", mode: lag ? "delayed" : "idle", rows: 120, durationMs: c.t - start, ...stats(),
     sameList: p.lists[0] === originalList, sameTask: p.lists[0].tasks[0] === originalTask, intervals: c.intervals.map(x => x.ms) }));
   expect(reads).toHaveLength(100); expect(prepares).toBe(0); expect(c.notifications).toBe(0); expect(c.frames).toBe(0);
-  expect(rows).toBe(0); expect(p.lists[0]).toBe(originalList); expect(p.lists[0].tasks[0]).toBe(originalTask);
+  expect(rows).toBe(0); expect(p.lists[0]).toBe(originalList); expect(p.lists[0].tasks[0]).toBe(originalTask); expect(p.archiveIndex).toBe(originalArchiveIndex);
 });
 
 test.skipIf(baseline)("manual burst, watchdog registration, equal recovery, real focus/search/filter/pin state", async () => {
@@ -406,11 +409,21 @@ for (const lag of [false, true]) test(`folded Tasks and cut-off Done: no discard
   const readyLatencyMs = visible! - eventAt, beforeReveal = stats();
   click("head-todo"); await c.run(c.t + c.delay + 1); const unfolded = rows - beforeReveal.rowBuilds;
   expect(byId("task-:/synthetic#2")).toBeDefined(); expect(byId("task-:/synthetic#1")).toBeDefined();
+  // Unfolding still exposes the entire group via explicit pages. The Done
+  // expand control is on page two, after the remaining To do rows.
+  click("task-page-next"); await c.run(c.t + c.delay + 1);
   const beforeMore = rows; click("more-done"); await c.run(c.t + c.delay + 1); const expanded = rows - beforeMore;
-  expect(expanded).toBe(120); expect(p.listFocus).toBe(focus); expect(p.query).toBe(query); expect(query.focuses).toBe(0);
+  expect(expanded).toBeLessThanOrEqual(TASK_PAGE_ITEMS);
+  const seen = new Set<string>();
+  for (let page = 0; page < 5; page++) {
+    p.pageStart = page * TASK_PAGE_ITEMS; render(p);
+    for (const id of visibleTaskIds()) seen.add(id);
+    if (!handlerIfPresent("task-page-next")) break;
+  }
+  expect(seen.size).toBe(120); expect(p.listFocus).toBe(focus); expect(p.query).toBe(query); expect(query.focuses).toBe(0);
   expect(commands).toEqual([]); expect(overlays).toEqual([]); expect(c.intervals.map(x => x.ms)).toEqual([10000, 10000, 60000]);
   console.log(JSON.stringify({ case: "folded task builders", mode: lag ? "delayed" : "idle", initial, first, builtFoldedRow, readyLatencyMs, unfolded, expanded, ...stats() }));
-  expect(builtFoldedRow).toBe(false); expect(first).toBe(5); expect(readyLatencyMs).toBe(wait + c.delay); expect(unfolded).toBe(65);
+  expect(builtFoldedRow).toBe(false); expect(first).toBe(5); expect(readyLatencyMs).toBe(wait + c.delay); expect(unfolded).toBeLessThanOrEqual(TASK_PAGE_ITEMS);
 });
 
 test("same-folder moved-list aliases stay visible, open by slug, and refuse stale or ambiguous decisions", async () => {
@@ -451,16 +464,157 @@ test("same-folder moved-list aliases stay visible, open by slug, and refuse stal
 
 // Verify the actual Needs row's retained callback, not a permission delivery.
 test.skipIf(baseline||!requests)("Needs retains a disabled exact request on failure, renews only on verified recovery",async()=>{
-  const {requestOwner,INBOX_REQUESTS,INBOX_REFRESH}=requests!;
+  const {requestOwner,requestIdentity,INBOX_REQUESTS,INBOX_REFRESH}=requests!;
   const p=panel(),owner={address:"worker",state:"live",status:"blocked",created_ms:wall-500000,pid:30,labels:{"herdr.task":"fixture#1","herdr.task.space":"owner","herdr.role":"worker"}};
   terms=[owner];shown=terms;put([task(1,"running",{started:wall-500000})]);await once(p);
   const id="worker.1779999000.30",row={id,terminal:"worker",owner:requestOwner(owner),requestHash:"synthetic-hash",reason:"Asks permission",approval:{state:"person",attention:true}};
   const snap=(phase:string,revision:number,rows:any[]=[row])=>shared.set(INBOX_REQUESTS,{phase,revision,rows,closed:[]});
   const rowId=`need-ask:${id}`,opens:any[]=[];p.toWorker=(...a:any[])=>opens.push(a);
   snap("ready",1);render(p);const original=handler(byId(rowId),"on_click")!;expect(original).toBeDefined();
-  snap("stale",2);const stale=words(render(p));expect(stale).toContain("Request unavailable");expect(handler(byId(rowId),"on_click")).toBeUndefined();
+  // Paging/search must not turn a verified request reason into an
+  // unqualified ID cache, or match that reason after its inventory goes stale.
+  p.asks.set(requestIdentity(row),"Synthetic private reason");
+  p.query.set_value("private reason");render(p);expect(byId(rowId)).toBeDefined();
+  snap("stale",2);render(p);expect(byId(rowId)).toBeUndefined();
+  p.query.set_value("");const stale=words(render(p));expect(stale).toContain("Request unavailable");expect(handler(byId(rowId),"on_click")).toBeUndefined();
   original({},c.cx);expect(opens).toEqual([]);
   snap("ready",3);render(p);original({},c.cx);expect(opens).toEqual([]);click(rowId);expect(opens).toHaveLength(1);
   const fresh=handler(byId(rowId),"on_click")!;terms=[{...owner,created_ms:wall,pid:31,labels:{...owner.labels,"herdr.task":"fixture#2"}}];fresh({},c.cx);expect(opens).toHaveLength(1);
   const before=commands.length;p.refresh(c.cx);await c.run(c.t+150);expect(shared.get(INBOX_REFRESH)).toBeDefined();expect(commands.length).toBe(before);
+});
+
+// Collect exact displayed task IDs and reject duplicate rows within a page.
+function visibleTaskIds() {
+  const ids: string[] = [];
+  const visit = (e: any) => {
+    const id = e?.calls?.find(([name]: any) => name === "id")?.[1]?.[0];
+    if (typeof id === "string" && /^task-:.*#\d+(?:@[^-]+)?$/.test(id)) ids.push(id);
+    for (const kid of e?.kids ?? []) visit(kid);
+  };
+  visit(byId("task-list"));
+  expect(new Set(ids).size).toBe(ids.length);
+  return ids;
+}
+const handlerIfPresent = (id: string) => byId(id) ? handler(byId(id), "on_click") : undefined;
+
+test("large For you, Space and Status lists: complete pages, chip totals, pins and bounded native builders", async () => {
+  const p = panel(), n = 240; p.width = 2000;
+  const records = Array.from({ length: n }, (_, i) => task(i + 1, i % 6 === 0 ? "ready" : i % 6 === 1 ? "queued" : "todo",
+    { ready_at: wall - i * 1000, title: "Synthetic row " + (i + 1), held: "synthetic " + "long ".repeat(40_000) }));
+  // Use one long queue string, not a separate multi-megabyte store per row.
+  records.forEach((t, i) => { if (i !== 1) delete t.held; });
+  put(records); await once(p);
+  shared.set("tasks.pinned", [":/synthetic#3", ":/synthetic#4"]);
+  for (const by of ["you", "space", "status"]) {
+    shared.set("tasks.group", by);
+    let before = rows; machineReads = 0; render(p);
+    expect(rows - before).toBeLessThanOrEqual(TASK_PAGE_ITEMS);
+    expect(machineReads).toBeLessThanOrEqual(2);
+    expect(words(byId("chip-ready"))).toContain("40");
+    click("chip-more");
+    expect(overlays.pop().props.items.find((x: any) => x.key === "queued").count).toBe(40);
+    const seen = new Set<string>();
+    let pages = 0;
+    for (;;) {
+      for (const id of visibleTaskIds()) { expect(seen.has(id)).toBe(false); seen.add(id); }
+      if (!handlerIfPresent("task-page-next")) break;
+      click("task-page-next"); before = rows; machineReads = 0; render(p);
+      expect(rows - before).toBeLessThanOrEqual(TASK_PAGE_ITEMS);
+      expect(machineReads).toBeLessThanOrEqual(2);
+      expect(++pages).toBeLessThan(12);
+    }
+    expect(seen.size).toBe(n);
+  }
+  // Search resets the page and uses the full, not clipped, status.
+  p.query.set_value("synthetic row 240"); render(p);
+  expect(p.pageStart).toBe(0);
+  expect(visibleTaskIds()).toContain("task-:/synthetic#240");
+  p.query.set_value("long long"); render(p);
+  expect(visibleTaskIds()).toEqual(["task-:/synthetic#2"]);
+  p.query.set_value(""); p.setFilters(["queued"]); render(p);
+  expect(visibleTaskIds().length).toBe(40);
+  expect(p.filters).toEqual(["queued"]);
+  expect(commands).toEqual([]); expect(overlays).toEqual([]);
+});
+
+test("archive projection uses verified content and rechecks revived exact workers, search and stale inbox", async () => {
+  const p = panel(), n = 500;
+  put(Array.from({ length: n }, (_, i) => task(i + 1, "done", {
+    archived: wall - i * 1000, done_at: wall - i * 1000, title: "History " + (i + 1),
+  })));
+  await once(p);
+  const index = p.archiveIndex;
+  shared.set("inbox.tasks", [{ kind: "waiting", folder: "/synthetic", ref: "FIX-500", title: "Old inbox" }]);
+  p.archivedOpen = true;
+  let before = rows; render(p);
+  expect(rows - before).toBe(TASK_PAGE_ITEMS);
+  expect(words(byId("task-list"))).toContain("Archived 500");
+  expect(visibleTaskIds()[0]).toBe("task-:/synthetic#1");
+  click("task-page-next"); render(p);
+  expect(visibleTaskIds()[0]).toBe("task-:/synthetic#41");
+  p.query.set_value("History 500"); render(p);
+  expect(words(byId("tasks"))).toContain("Searching archived tasks");
+  // Replacing the search before its first continuation cannot publish the
+  // old query. The full result is then used without repeating the search.
+  p.query.set_value("History 499"); render(p);
+  p.query.set_value("History 500"); render(p);
+  await c.run(c.t + c.delay + 5);
+  expect(visibleTaskIds()).toEqual(["task-:/synthetic#500"]);
+  expect(p.pageStart).toBe(0);
+  // A current exact active worker revives an archived record, no file read.
+  terms = [{ address: "revived", state: "live", status: "working", program: { key: "codex" },
+    labels: { "herdr.task": "fixture#500" } }];
+  shown = [{ address: "revived", status: "working", focused: true }];
+  render(p); expect(visibleTaskIds()).toEqual([]);
+  p.archivedOpen = false; render(p);
+  expect(visibleTaskIds()).toEqual(["task-:/synthetic#500"]);
+  expect(words(byId("task-list"))).not.toContain("Old inbox");
+  // A retained shell is not a revival. Same history index, fresh live verdict.
+  terms[0].program = { key: "shell" };
+  p.archivedOpen = true; render(p);
+  expect(visibleTaskIds()).toEqual(["task-:/synthetic#500"]);
+  expect(p.archiveIndex).toBe(index);
+  const previousSearch = p.archiveResult;
+  spaces[0].name = "Renamed history";
+  p.query.set_value("Renamed history"); render(p);
+  await c.run(c.t + c.delay + 5);
+  expect(p.archiveResult).not.toBe(previousSearch);
+  expect(p.archiveResult.rows.length).toBe(n);
+  p.query.set_value("History 500"); render(p); await c.run(c.t + c.delay + 5);
+  // Verified replacement retires that history even if the query is unchanged.
+  put([task(1, "todo")]); await once(p);
+  expect(p.archiveIndex).not.toBe(index); expect(visibleTaskIds()).toEqual([]);
+  expect(commands).toEqual([]); expect(overlays).toEqual([]);
+});
+
+test("long blocked reasons are prepared outside draw, and a superseded report never decides the search", async () => {
+  const p = panel();
+  const msg = (word: string) => "approve Bash: " + word + " " + "payload ".repeat(32_000);
+  put([task(1, "running")]); await once(p);
+  terms = [{ address: "worker", state: "live", status: "blocked", program: { key: "codex" },
+    labels: { "herdr.task": "fixture#1" }, report: { kind: "permission", msg: msg("oldword") } }];
+  shown = [{ address: "worker", status: "blocked", focused: true }];
+  p.query.set_value("oldword");
+  render(p);
+  expect(words(byId("task-list"))).toContain("Reading permission…");
+  expect(words(byId("tasks"))).toContain("search results pending");
+  expect(p.reportReasons.size).toBe(0);
+  // The report changes before the scheduled continuation gets a turn.
+  terms[0].report.msg = msg("newword"); render(p);
+  await c.run(c.t + c.delay + 5);
+  expect(p.reportReasons.get("worker").msg).toBe(msg("newword"));
+  expect(words(render(p))).toContain("No tasks match");
+  p.query.set_value("newword"); render(p);
+  expect(words(byId("task-list"))).toContain("Run: newword");
+  expect(words(byId("tasks"))).not.toContain("search results pending");
+  // Same address with a multiline report falls back exactly as before.
+  terms[0].report.msg = msg("newword") + "\nsecond line";
+  render(p); await c.run(c.t + c.delay + 5);
+  expect(p.reportReasons.get("worker").reason).toBeNull();
+  p.query.set_value(""); render(p);
+  expect(words(byId("task-list"))).toContain("Asks permission");
+  terms[0].report.msg = msg("later"); render(p); p.close();
+  await c.run(c.t + c.delay + 5);
+  expect(p.reportReasons.has("worker")).toBe(false);
+  expect(commands).toEqual([]); expect(overlays).toEqual([]);
 });

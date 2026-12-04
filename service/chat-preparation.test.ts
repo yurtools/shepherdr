@@ -8,7 +8,7 @@ import * as markdown from '../core/chat-find-markdown.js';
 import * as preparation from '../core/chat-preparation.js';
 import * as geometry from '../core/chat-layout.js';
 import { dayLabel, dayOf } from '../mods/chat/days.js';
-import { Conversation, pilotLine, records, verifiedRecords } from '../core/chat-log.js';
+import { Conversation, pilotLine, records, verifiedRecords, recordedSample, recordedCheck } from '../core/chat-log.js';
 import { requestHash } from '../core/asks.js';
 import { element } from './fake-gpui';
 import * as permissionLayout from '../mods/chat/permission-layout.js';
@@ -32,14 +32,14 @@ export function historyHost(items: any[], sharedRead: (key: string) => any = () 
   const dependencies: any = { ...fences, ...flow, ...view, ...geometry, ...preparation, ...find, ...markdown, ...permissionLayout, ...permissionInteraction, ...taskTimeline, ...nativeRequests, terminals:()=>[], permissionInner: permissionLayout.innerOf, typed: view.literal,
     // Pending/reply rows belong to "now". Keep calendar arithmetic real and the fixture clock fixed.
     Date: class extends Date { static now() { return 1795132800000; } },
-    dayLabel: (at: number) => `Day ${Math.floor(at / 86400000)}`, dayOf: (at: number) => Math.floor(at / 86400000) * 86400000, pilotLine, records, verifiedRecords, requestHash,
+    dayLabel: (at: number) => `Day ${Math.floor(at / 86400000)}`, dayOf: (at: number) => Math.floor(at / 86400000) * 86400000, pilotLine, records, verifiedRecords, recordedSample, recordedCheck, requestHash,
     askAt: () => 1772946000000, openCard: () => null, assistant: () => false,
     linkCtl: (id: string, label: string, fn: any) => ({id,label,fn}),
     KEY_HOLDER: "keyboard.holder", dialogHolds: () => false, keysElsewhere: () => false, liveHolder: (x: any) => x,
     inRender: (fn: any) => fn(), home: () => '/test-home', cardsOf: () => [], shared: sharedRead, zoomOf: zoom, unzoom: (n: any) => n == null ? n : n / zoom(), strips: { sig: () => '' },
     div: () => element('div'), h_flex: () => element('h_flex'), v_flex: () => element('v_flex'), svg: (path: string) => element(path), addonOn: () => true, ...native };
   const C = new Function(...Object.keys(dependencies), `
-    const ACT=22,ACT_GAP=2,BAND_IN=4,ACT_ROW=26,GAP=16,QUIET_IN={top:5,bottom:6},FOLD=20,FOLD_TALL=28,LINE_H=21,PEEK_W=420;
+    const PAGE=200,KEEP=2000,ACT=22,ACT_GAP=2,BAND_IN=4,ACT_ROW=26,GAP=16,QUIET_IN={top:5,bottom:6},FOLD=20,FOLD_TALL=28,LINE_H=21,PEEK_W=420;
     ${source.slice(source.indexOf('const ICONS ='), source.indexOf('// A task\'s id as shown'))}
     const norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),taskRef=x=>x.ref;
     ${source.slice(source.indexOf('const wrapLines ='), source.indexOf('const ICONS ='))}

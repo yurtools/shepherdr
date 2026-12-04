@@ -916,3 +916,84 @@ The web equivalent uses the real Model and Compat with synthetic lists
 and no action endpoint: build the web app and run
 `bun test/fixtures/task-alias-web.ts web/dist 19689` on loopback.
 The web fixture does not exercise the native reader or provider.
+
+## Recorded Chat byte reconciliation (SHEP-137)
+
+Manual Refresh is a read of the provider's recording, not a repaint, Terminal
+capture or request to the agent. The native reader and service ChatReader use the
+same opt-in receipt protocol in `core/session-find.js` and `core/chat-log.js`.
+Independent action/history callers retain their existing path and projection
+interfaces. Refresh still respects the selected live owner, machine/link,
+historical path, task/Feature binding and read-only request guards.
+
+Live discovery records the foreground and actual writer PID generations, exact
+provider/account root, logical thread UUID, canonical path and device/inode.
+Claude uses the current supported default-account session registry; a malformed
+registration, contradictory process generation, duplicate project log, or
+multiple possible owners refuses. Codex requires one writable main rollout
+with matching logical UUID metadata; a read-only parent or internal
+guardian/subagent is not a writer. A paginated generation's filename suffix is
+not its resume identity. Its lineage is checked within the same account
+inventory, using each physical ancestor's retained byte and ordinal cut.
+Fixed historical paths do not discover another live writer.
+
+The log reader opens the sampled physical files and makes a bounded snapshot of
+the requested logical ranges. Each receipt binds path, device/inode, metadata
+and lineage cuts, sampled size, and SHA-256 hashes of contiguous complete-record
+chunks, including bytes omitted from display (such as tool results and
+bookkeeping). The healthy automatic tail verifies its last consumed chunk and
+the complete added records; a same-size file change or failed boundary triggers
+bounded reconciliation. On Linux, an exact unchanged observation uses a
+boundary-hash-only equal shortcut. A machine with an already installed Bun can
+validate small plain appended records without Python startup; any unsupported
+event/host goes through the same bounded Python receipt reader with the
+established projection filter. Bun is not a new requirement. That tail check alone does **not** prove arbitrary
+earlier bytes still match.
+
+Manual Refresh verifies all retained chunks, even if size and inode are
+unchanged. It sends only the projected records in a changed suffix or new
+append, preserves exact unchanged record references, and keeps the immutable
+conversation on an equal projection. A new physical generation reads a bounded
+page of its validated lineage, never a concatenation with the discarded tail
+of the old generation. An unchanged logical thread keeps valid earlier pages
+and presentation state; another owner/thread retires the previous authority.
+The native row revisions distinguish changed records at reused offsets.
+Exact unchanged message rows can retain their prepared references; shifted,
+uniquely identical records can preserve a Find or scroll anchor, but their
+physical offsets/action IDs are new. Expanded tool output verifies the
+containing receipt range instead of reading blindly at a previously used offset.
+
+The receipt path limits retained raw bytes to 16 MiB, projected output to 8 MiB,
+and a full verification to 10,000 retained provider records, in at most 512
+receipt chunks (ordinary chunks finish after 256 KiB or 128 complete records).
+Discovery and lineage inventories are bounded too. If a range, line, inventory,
+or output cannot be verified within these bounds, the last good same-scope data
+remains nonfresh with a visible read error; a successful boundary-only tail
+must not clear a failed full verification. Explicit earlier pages use the same
+receipt and cap. The manual publication boundary rechecks retained sampled bytes
+and writer discovery, plus the exact core terminal/link before publishing the
+cursor and reconstructed conversation together. The normal follower keeps its
+existing automatic read and watch/fallback cadence, using its last verified
+source and a fresh scope/inventory fence. No additional poll or timeout is
+introduced. A click after a manual sample starts latches one trailing forced
+read, while clicks before the sample and further overlapping clicks coalesce.
+
+This verifies the provider's committed JSONL data, not unrecorded output.
+Separate core, file and view operations do not create an atomic transaction
+with the provider. A registry still naming an older valid recording with no
+contradictory evidence cannot be repaired by guessing another account or log.
+An incomplete record, ambiguous writer or changed receipt is not a successful
+Refresh. A later sample can recover through the existing follower or Refresh.
+
+Reproduce the synthetic overwrite before and after using
+`node test/fixtures/chat-reconcile-replay.mjs <tree> --assert-fixed` (omit the
+assertion flag on an accepted-base archive). The real receipt tests are
+`bun test core/chat-receipts.test.js service/chat-refresh.test.ts service/chats.test.ts`.
+Run the actual task-body and prepared-row tests separately with
+`bun test test/native/task-chat-loading.test.ts`. An opt-in matched benchmark
+uses `SHEP_RECONCILE_BENCH=1 bun test test/native/task-chat-loading.test.ts -t
+"matched recorded read"`; copy the same fixture into a clean accepted archive
+to repeat the baseline. Its numeric-only trace records synthetic provider
+commit, request, sample, data and prepared-plan boundaries; receipt checks
+are counted separately from data samples. These are controller and description
+preparation measurements, not native input, paint or real provider timing.

@@ -4,7 +4,7 @@
 // script on the agent's machine (null: here).
 // Shared core: the source is core/chat-reader.js.
 
-import { FIND, LOG, Conversation, records, verifiedRecords, resultText } from "./chat-log.js";
+import { FIND, LOG, Conversation, foundLog, logOwner, sameLogThread, recordedSample, recordedCheck, recordedOutput, resultText } from "./chat-log.js";
 import { BgJobs } from "./bg-jobs.js";
 import { FIND_LIMITS } from "./chat-find.js";
 import { foregroundKind } from "./remote-session.js";
@@ -39,6 +39,8 @@ export class ChatReader {
     this.historyMode = null;
     this.logIdentity = null;
     this.logUnverified = false;
+    this.byteReceipt = null;this.sourceReceipt=null;this.logOwnerStamp=null;this.resultRevision=0;
+    this.reconcileNeeded=false;this.replacement=false;this.retainStart=null;
     this.bg = new BgJobs(); // what it left running in the background
     this.state = "finding"; // finding | pending (no log yet) | ready | none (not a chat agent) | missing
   }
@@ -57,40 +59,45 @@ export class ChatReader {
 
   // Finds the log of the agent this terminal runs now (t: its herdr-core record). -> true when it changed.
   async locate(t, force = false) {
+    if (force) this.reconcileNeeded=true;
     if (this.pinned) return false;
     const kind = this.machine ? foregroundKind(t) : kindOf(t);
-    const pid = t?.foreground?.pid;
+    const pid = t?.foreground?.pid, owner=logOwner(t);
     if (force && (t?.state!=="live" || !kind || !Number.isInteger(pid) || pid<=0)) throw new Error("Cannot verify the current agent. Try again.");
     if (!kind || !pid) { const was = this.state; if (was !== "none") { this.reset(); this.state = "none"; } return was !== "none"; }
-    const same = this.path && this.kind === kind && this.pid === pid;
-    // Rewind, /clear and /resume can change the rollout *without* replacing
-    // the CLI process. Re-resolve the live writer, as the native chat does.
+    const same = this.path && this.kind === kind && this.pid === pid && this.logOwnerStamp===owner;
+    // Rewind, /clear and /resume can change the rollout without replacing the
+    // CLI. No age/last-file guessing; the next existing locate verifies it.
     if (!force && !this.logUnverified && same && Date.now() - (this.locatedAt ?? 0) < 4000) return false;
     const epoch=this.epoch;
-    const f = await this.io.sh(FIND, ["chat", kind, String(pid)], this.machine);
+    const f = await this.io.sh(FIND, ["chat", kind, String(pid), "receipt"], this.machine);
     if(epoch!==this.epoch){if(force)throw new Error("Conversation changed. Try again.");return false;}
-    if(f.code){this.logUnverified=true;throw new Error("Cannot locate the current session log.");}
     this.locatedAt = Date.now();
-    const path = String(f.stdout ?? "").trim().split("\n").pop() ?? "";
-    if (path === "pending" || !path) {
+    if (f.code===0&&["null",'"pending"'].includes(String(f.stdout).trim())) {
       this.logUnverified=true;
       if(force)throw new Error("Cannot read the current session log yet.");
-      if (same) return false; // a writer can briefly close during a native rewind
-      const was = this.state;
-      this.reset();
-      this.kind = kind;
-      this.pid = pid;
-      this.state = path === "pending" ? "pending" : "none";
-      if (this.state === "pending") { this.conv = new Conversation(kind); this.start = 0; }
-      return was !== this.state;
+      if(same)return false;
+      const was=this.state;
+      this.reset();this.kind=kind;this.pid=pid;this.state="pending";this.logUnverified=true;
+      this.conv=new Conversation(kind);this.start=0;
+      return was!==this.state;
     }
-    this.logUnverified=false;
-    if (path === this.path && kind === this.kind) { this.pid = pid; return false; }
-    this.reset();
-    this.path = path;
-    this.kind = kind;
-    this.pid = pid;
-    this.locatedAt = Date.now();
+    let source;
+    try{source=foundLog(f);}catch(e){this.logUnverified=true;throw e;}
+    if(source[0]!==pid||source[2]!==kind){this.logUnverified=true;throw Error("Cannot verify the current session log.");}
+    const previous=this.sourceReceipt,path=source[5];
+    if (path===this.path&&kind===this.kind&&same&&JSON.stringify(previous)===JSON.stringify(source)){
+      this.logUnverified=false;return false;
+    }
+    const retain=!!this.conv&&this.logOwnerStamp===owner&&sameLogThread(previous,source);
+    if(retain){
+      // Retire the physical authority but keep the last good projection
+      // until a bounded page of the verified new lineage is assembled.
+      this.epoch++;
+      this.historyKey=`${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+      this.replacement=true;this.retainStart=this.start;this.bg=new BgJobs();
+    }else this.reset();
+    Object.assign(this,{path,kind,pid,sourceReceipt:source,logOwnerStamp:owner,locatedAt:Date.now(),logUnverified:false,reconcileNeeded:force});
     return true;
   }
 
@@ -125,70 +132,46 @@ export class ChatReader {
   }
 
   // The newest page first; after that, what the log gained since. -> true when there's something new.
-  async pull(strict = false, replace = false) {
-    if (this.logUnverified) {
-      if(strict)throw new Error("Cannot verify the current session log.");
+  /** @param {boolean} [strict] @param {boolean} [replace] @param {(() => void)|null} [onSample] */
+  async pull(strict = false, replace = false, onSample = null) {
+    const fail=message=>{if(strict)throw Error(message);return false;};
+    if(this.logUnverified)return fail("Cannot verify the current session log.");
+    if(!this.path)return fail("No recorded session log is available yet.");
+    const path=this.path,epoch=this.epoch,previous=this.records,end=this.end,source=this.sourceReceipt,receipt=this.byteReceipt;
+    const current=()=>path===this.path&&epoch===this.epoch&&previous===this.records&&end===this.end&&source===this.sourceReceipt&&receipt===this.byteReceipt;
+    let sample;
+    try{
+      onSample?.();
+      sample=await recordedSample(args=>this.log(args),this,{manual:this.reconcileNeeded,replace:replace||this.replacement,keep:this.keep,want:PAGE});
+      if(!current())return fail("Conversation changed. Try again.");
+      if(sample.retire){
+        if(source&&source[6]!==sample.retire){this.logUnverified=true;return fail("Cannot verify the current session log.");}
+        if(this.conv&&(source||sample.retire===this.logIdentity)){
+          this.epoch++;this.historyKey=`${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+          this.replacement=true;this.retainStart=this.start;
+        }else{
+          const {kind,pid,pinned,locatedAt,logOwnerStamp}=this;
+          this.reset();Object.assign(this,{path,kind,pid,pinned,locatedAt,sourceReceipt:source,logOwnerStamp,logIdentity:sample.retire});
+        }
+        return this.pull(strict,true,onSample);
+      }
+      const conv=sample.changed?new Conversation(this.kind):this.conv;
+      if(sample.changed)conv.feed(sample.records);
+      if(this.reconcileNeeded||sample.rewritten||this.replacement){
+        await recordedCheck(args=>this.log(args),this,sample);
+        if(!current())return fail("Conversation changed. Try again.");
+      }
+      if(replace&&!this.replacement&&this.logIdentity&&this.logIdentity!==sample.logIdentity)return fail("Recording changed during the read.");
+      const changed=sample.changed||sample.rewritten||this.replacement||this.state!=="ready";
+      if(sample.rewritten||this.replacement)this.resultRevision++;
+      Object.assign(this,{records:sample.records,start:sample.start,end:sample.end,byteReceipt:sample.byteReceipt,
+        logIdentity:sample.logIdentity,historyMode:sample.historyMode,conv,state:"ready",reconcileNeeded:false,replacement:false,retainStart:null});
+      return changed;
+    }catch(e){
+      if(current()&&(this.reconcileNeeded||sample?.rewritten||this.replacement||e?.reconcile))this.reconcileNeeded=true;
+      if(strict)throw e;
       return false;
     }
-    if (!this.path) {
-      if(strict)throw new Error("No recorded session log is available yet.");
-      return false;
-    }
-    const path=this.path,epoch=this.epoch,previous=this.records,end=this.end;
-    const current=()=>path===this.path&&epoch===this.epoch&&previous===this.records&&end===this.end;
-    const fail=(message)=>{if(strict)throw new Error(message);return false;};
-    const page=this.start===null||replace;
-    const r=await this.log(page?["page",path,"999999999999999",String(PAGE)]:["tail",path,String(end)]);
-    if(!current())return fail("Conversation changed. Try again.");
-    if(String(r.stdout).startsWith("lineage")){
-      if(strict)throw new Error("Retained conversation unavailable.");
-      if(this.state==="lineage")return false;
-      this.conv=null;this.records=[];this.start=null;this.end=0;this.state="lineage";return true;
-    }
-    if(r.code)return fail("Cannot read the recorded conversation. Try again.");
-    if(String(r.stdout).startsWith("missing")){
-      if(strict)throw new Error("Cannot read the recorded conversation. Try again.");
-      if(this.state==="missing")return false;
-      // Keep the exact path and cursor so a transient missing file can recover
-      // (including fixed history); never publish another log's bytes into it.
-      this.state="missing";return true;
-    }
-    const {head,records:recs}=strict ? verifiedRecords(r,page) : records(r.stdout);
-    const offsets=head.slice(1,page?3:4).map(Number);
-    if(offsets.length!==(page?2:3)||offsets.some(n=>!Number.isSafeInteger(n)||n<0))return fail("Cannot read the recorded conversation. Try again.");
-    if(page){
-      if(head[0]!=="P"||offsets[0]>offsets[1])return fail("Cannot read the recorded conversation. Try again.");
-      const conv=new Conversation(this.kind);conv.feed(recs);
-      if(replace && strict && this.logIdentity && this.logIdentity!==head[4]) return fail("Conversation changed during the read.");
-      if(replace && !strict){
-        const {kind,pid,pinned,locatedAt}=this;
-        this.reset();Object.assign(this,{path,kind,pid,pinned,locatedAt});
-      }
-      Object.assign(this,{start:Number(head[1]),end:Number(head[2]),records:recs,historyMode:head[3]??null,logIdentity:head[4]??null,conv,state:"ready"});
-      return true;
-    }
-    if(head[0]!=="T"||offsets[1]>offsets[2]||offsets[2]>offsets[0])return fail("Cannot read the recorded conversation. Try again.");
-    if(Number(head[2])<end||(this.logIdentity&&head[4]&&head[4]!==this.logIdentity)){
-      if(strict){
-        // Same rule as native: a verified new inode/shortened log retires
-        // this history even if reading its first replacement page fails.
-        const {kind,pid,pinned,locatedAt}=this;
-        this.reset();Object.assign(this,{path,kind,pid,pinned,locatedAt,logIdentity:head[4]});
-      }
-      return this.pull(strict,true);
-    }
-    if(strict && (Number(head[2])!==end || !this.logIdentity))return fail("Conversation changed during the read.");
-    const recovered=this.state!=="ready";
-    if(!recs.length){this.end=Number(head[3]);this.state="ready";return recovered;}
-    let all=[...previous,...recs],start=this.start;
-    if(all.length>this.keep){
-      all=all.slice(-Math.floor(this.keep*0.75));start=all[0].off;
-    }
-    // Publish data and cursor together. A decode failure cannot consume
-    // unrendered bytes or mutate the currently published conversation.
-    const conv=new Conversation(this.kind);conv.feed(all);
-    Object.assign(this,{records:all,start,end:Number(head[3]),conv,state:"ready"});
-    return true;
   }
 
   // What a tools row's calls printed, read from the log only when the row opens (as the window's chat
@@ -198,10 +181,10 @@ export class ChatReader {
     const want = (steps ?? []).filter((s) => s.out !== undefined);
     if (!want.length || !this.path) return out;
     const offs = [...new Set(want.map((s) => s.out))].slice(0, 40);
-    const epoch=this.epoch;
-    const r = await this.log(["results", this.path, ...offs.map(String)]);
-    if (r.code||epoch!==this.epoch) throw new Error("Recorded activity is not available.");
-    for (const part of String(r.stdout ?? "").split("\x1e").slice(1)) {
+    const epoch=this.epoch,revision=this.resultRevision;
+    const output=await recordedOutput(args=>this.log(args),this,offs);
+    if (epoch!==this.epoch||revision!==this.resultRevision) throw new Error("Recorded activity is not available.");
+    for (const part of output.split("\x1e").slice(1)) {
       const nl = part.indexOf("\n");
       const off = Number(part.slice(0, nl));
       const line = part.slice(nl + 1).replace(/\n$/, "");
@@ -213,17 +196,17 @@ export class ChatReader {
 
   // The page before what is read. -> true when there was one.
   async earlier(strict = false) {
-    if (!this.start || !this.path || this.records.length >= FIND_LIMITS.pageRecords) return false;
-    const path = this.path, before = this.start, epoch = this.epoch;
-    const r = await this.log(["page", path, String(before), String(Math.min(PAGE,FIND_LIMITS.pageRecords-this.records.length))]);
-    if (epoch !== this.epoch || path !== this.path || this.start !== before) return false;
-    if (r.code && !strict) return false;
-    const { head, records: recs } = strict ? verifiedRecords(r,true,before) : records(r.stdout);
-    if (head[0] !== "P" || (this.logIdentity&&head[4]&&head[4]!==this.logIdentity) || this.records.length + recs.length > FIND_LIMITS.pageRecords) return false;
-    const all = [...recs, ...this.records], conv = new Conversation(this.kind);
-    conv.feed(all);
-    // Explicitly loaded history should not vanish on the next streamed reply.
-    Object.assign(this,{start:Number(head[1]),records:all,keep:FIND_LIMITS.pageRecords,conv});
-    return true;
+    if(!this.start||!this.path||!this.byteReceipt||this.records.length>=FIND_LIMITS.pageRecords)return false;
+    const path=this.path,before=this.start,epoch=this.epoch,previous=this.records,receipt=this.byteReceipt;
+    const current=()=>epoch===this.epoch&&path===this.path&&this.start===before&&previous===this.records&&receipt===this.byteReceipt;
+    try{
+      const sample=await recordedSample(args=>this.log(args),this,{earlier:true,want:Math.min(PAGE,FIND_LIMITS.pageRecords-this.records.length)});
+      if(!current())return false;
+      const conv=new Conversation(this.kind);conv.feed(sample.records);
+      await recordedCheck(args=>this.log(args),this,sample,true);
+      if(!current())return false;
+      Object.assign(this,{start:sample.start,records:sample.records,byteReceipt:sample.byteReceipt,keep:FIND_LIMITS.pageRecords,conv});
+      return true;
+    }catch(e){if(strict)throw e;return false;}
   }
 }

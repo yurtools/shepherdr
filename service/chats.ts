@@ -12,7 +12,7 @@ import { reportMsg, subagentsOf } from "../core/chat-view.js";
 /** A page following a chat: told the reader (and the terminal now) each time the conversation changes. */
 export type Watcher = (reader: ChatReader, terminal: any, force?: boolean) => void;
 
-type Followed = { reader: ChatReader; pages: Set<Watcher>; reading?: Promise<void>; refresh?: Promise<void>; earlier?: Promise<void>; idleSince: number | null; ready: boolean;
+type Followed = { reader: ChatReader; pages: Set<Watcher>; reading?: Promise<void>; refresh?: Promise<void>; refreshSampling?: boolean; refreshAgain?: boolean; earlier?: Promise<void>; idleSince: number | null; ready: boolean;
   /** a change came while it was being read: read once more after */
   again?: boolean;
   /** its terminal's watch-only stream, and a read it asked for soon */
@@ -132,12 +132,17 @@ export class Chats {
     const f=this.followed.get(addr);
     if(!f||!f.pages.size)throw new Error("Chat is not open. Try again.");
     if(historyKey&&historyKey!==f.reader.historyKey)throw new Error("Conversation changed. Try again.");
-    if(f.refresh)return f.refresh;
+    if(f.refresh){if(f.refreshSampling)f.refreshAgain=true;return f.refresh;}
     const work=(async()=>{
-      while(f.reading)try{await f.reading;}catch{}
-      if(this.followed.get(addr)!==f||!f.pages.size||(historyKey&&historyKey!==f.reader.historyKey))
-        throw new Error("Conversation changed. Try again.");
-      await this.tick(addr,true);
+      do {
+        f.refreshAgain=false;
+        while(f.reading)try{await f.reading;}catch{}
+        if(this.followed.get(addr)!==f||!f.pages.size||(historyKey&&historyKey!==f.reader.historyKey))
+          throw new Error("Conversation changed. Try again.");
+        try{await this.tick(addr,true);}
+        catch(e){if(!f.refreshAgain)throw e;}
+        finally{f.refreshSampling=false;}
+      }while(f.refreshAgain);
     })();
     f.refresh=work;
     const clear=()=>{if(f.refresh===work)f.refresh=undefined;};
@@ -178,6 +183,7 @@ export class Chats {
     f.last = Date.now();
     const historyBefore=f.reader.historyKey;
     const epoch=this.hub.connectionEpoch;
+    let candidate:ChatReader|undefined;
     try {
       const remote=addr.includes('/')&&!addr.startsWith('log:');
       const link=await this.linkOf(f.reader.machine ?? null);
@@ -196,10 +202,10 @@ export class Chats {
         throw new Error("Cannot verify the current agent. Try again.");
       // Prepare against a candidate reader, keeping the published reader's
       // immutable conversation/cursor untouched until this scope is verified.
-      const candidate:ChatReader=Object.assign(Object.create(Object.getPrototypeOf(f.reader)),f.reader);
+      candidate=Object.assign(Object.create(Object.getPrototypeOf(f.reader)),f.reader) as ChatReader;
       let changed = await candidate.locate(t,force);
       let failure:unknown;
-      try { if (candidate.path && await candidate.pull(true)) changed=true;
+      try { if (candidate.path && await candidate.pull(true,false,force?()=>{f.refreshSampling=true;}:null)) changed=true;
         else if (force && !candidate.path) throw new Error("No recorded session log is available yet.");
       } catch(e) { failure=e; }
       if (link!==await this.linkOf(candidate.machine ?? null) || this.followed.get(addr)!==f || epoch!==this.hub.connectionEpoch || !f.pages.size && force)
@@ -207,7 +213,11 @@ export class Chats {
       // When the terminal inventory knows a replacement foreground, the
       // prior candidate cannot publish for it. Status/report changes alone
       // remain independent of history.
-      const latest:any=this.hub.terminals.get(addr);
+      const latest:any=force&&!candidate.pinned?await this.hub.call('terminal.get',{terminal:addr}).catch(()=>null):this.hub.terminals.get(addr);
+      if(force&&!candidate.pinned&&(!latest||latest.state!=="live"||JSON.stringify(terminalStamp(latest))!==JSON.stringify(terminalStamp(t))))
+        throw new Error("Conversation changed during the read.");
+      if(force&&remote&&link!==await this.linkOf(candidate.machine??null))throw new Error("Conversation changed during the read.");
+      if(this.followed.get(addr)!==f||epoch!==this.hub.connectionEpoch||force&&!f.pages.size)throw new Error("Conversation changed during the read.");
       if (!candidate.pinned && latest && t && (latest.created_ms != null && latest.created_ms!==t.created_ms || latest.pid != null && latest.pid!==t.pid ||
           latest.foreground?.pid && latest.foreground.pid!==t.foreground?.pid))
         throw new Error("Conversation changed during the read.");
@@ -234,6 +244,7 @@ export class Chats {
       if (force || changed || !f.ready) this.publish(addr, f, force, force ? t : this.hub.terminals.get(addr));
     } catch (err) {
       if (!f.reader.pinned && f.reader.path) f.reader.logUnverified=true;
+      if(force||candidate?.reconcileNeeded)f.reader.reconcileNeeded=true;
       const reason="Could not verify recorded messages. Try Refresh.";
       if (this.followed.get(addr) === f && ((f.reader as any).refreshError !== reason || f.reader.historyKey!==historyBefore)) {
         (f.reader as any).refreshError = reason;

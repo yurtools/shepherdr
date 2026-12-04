@@ -5,12 +5,12 @@ import { tmpdir } from "node:os";
 import { Hub } from "./hub.ts";
 import { Chats } from "./chats.ts";
 
-// A throwaway home with one Claude session: the agent with pid 4242 writes to its log.
+// A throwaway home with one Claude session: the agent with the fixture process PID writes to its log.
 const home = mkdtempSync(join(tmpdir(), "chats-test-"));
 afterAll(() => rmSync(home, { recursive: true, force: true }));
 mkdirSync(join(home, ".claude", "sessions"), { recursive: true });
 mkdirSync(join(home, ".claude", "projects", "-work-demo"), { recursive: true });
-writeFileSync(join(home, ".claude", "sessions", "4242.json"), JSON.stringify({ pid: 4242, sessionId: "0000aaaa-1111-2222-3333-444455556666" }));
+writeFileSync(join(home, ".claude", "sessions", process.pid+".json"), JSON.stringify({ pid: process.pid, sessionId: "0000aaaa-1111-2222-3333-444455556666" }));
 const log = join(home, ".claude", "projects", "-work-demo", "0000aaaa-1111-2222-3333-444455556666.jsonl");
 writeFileSync(log, JSON.stringify({ type: "user", uuid: "u1", timestamp: "2026-01-01T00:00:00Z", message: { role: "user", content: "hello there" } }) + "\n");
 
@@ -35,8 +35,8 @@ const feed = (h: Hub, type: string, terminal: string, data: any) =>
 test("a terminal's new program reaches its record (the core's foreground event)", () => {
   const h = hub();
   feed(h, "restarted", "t7", { address: "t7", state: "live", argv: ["bash"], cwd: "/work/demo", labels: {}, foreground: null });
-  feed(h, "foreground", "t7", { name: "claude", pid: 4242, argv: ["claude"], cwd: "/work/demo" });
-  expect((h.terminals.get("t7") as any).foreground).toEqual({ name: "claude", pid: 4242, argv: ["claude"], cwd: "/work/demo" });
+  feed(h, "foreground", "t7", { name: "claude", pid: process.pid, argv: ["claude"], cwd: "/work/demo" });
+  expect((h.terminals.get("t7") as any).foreground).toEqual({ name: "claude", pid: process.pid, argv: ["claude"], cwd: "/work/demo" });
 });
 
 // SHEP-87: an Assistant relaunched in its terminal showed "not a chat agent" until the service restarted.
@@ -48,7 +48,7 @@ test("a followed chat finds the log of an agent that starts in its terminal late
   chats.watch("t7", (r) => seen.push(String(r.state)));
   await Bun.sleep(300);
   expect(chats.reader("t7")!.state).toBe("none");
-  feed(h, "foreground", "t7", { name: "claude", pid: 4242, argv: ["claude"], cwd: "/work/demo" });
+  feed(h, "foreground", "t7", { name: "claude", pid: process.pid, argv: ["claude"], cwd: "/work/demo" });
   for (let i = 0; i < 30 && chats.reader("t7")!.state !== "ready"; i++) await Bun.sleep(100);
   const r = chats.reader("t7")!;
   expect(r.state).toBe("ready");
@@ -74,7 +74,7 @@ test("a followed task chat moves to its worker's new terminal by itself", async 
   expect(got.at(-1)?.state).toBe("none");
   // herdr-task restarts the worker as a new terminal running the agent; the next snapshot maps the key there
   feed(h, "lost", "t1y", { state: "ended" });
-  feed(h, "restarted", "t1z", { address: "t1z", state: "live", argv: ["claude"], cwd: "/work/demo", labels: {}, foreground: { name: "claude", pid: 4242, argv: ["claude"], cwd: "/work/demo" } });
+  feed(h, "restarted", "t1z", { address: "t1z", state: "live", argv: ["claude"], cwd: "/work/demo", labels: {}, foreground: { name: "claude", pid: process.pid, argv: ["claude"], cwd: "/work/demo" } });
   map.set("DEMO-1/worker", "t1z");
   live.setSnapshot({ tasks: [{ id: "DEMO-1" }] });
   for (let i = 0; i < 30 && got.at(-1)?.state !== "ready"; i++) await Bun.sleep(100);
@@ -86,7 +86,7 @@ test("a followed task chat moves to its worker's new terminal by itself", async 
 test("a local agent's chat is found when the live list lacks its foreground", async () => {
   const dir = mkdtempSync(join(tmpdir(), "chats-hc-"));
   const fake = join(dir, "hc");
-  writeFileSync(fake, `#!/bin/sh\necho '{"foreground":{"name":"claude","pid":4242,"argv":["claude"],"cwd":"/work/demo"}}'\n`, { mode: 0o755 });
+  writeFileSync(fake, `#!/bin/sh\necho '{"foreground":{"name":"claude","pid":${process.pid},"argv":["claude"],"cwd":"/work/demo"}}'\n`, { mode: 0o755 });
   const was = process.env.SHEPHERDR_HC;
   process.env.SHEPHERDR_HC = fake;
   try {
@@ -108,7 +108,7 @@ test("web Refresh resolves the exact foreground, queues behind a sampled tail, a
   const { act } = await import("./actions.ts");
   const { appendFileSync } = await import("node:fs");
   const h=hub();
-  const term={address:"t92",state:"live",pid:4000,created_ms:1,argv:["claude"],cwd:"/work/demo",labels:{},foreground:{name:"claude",pid:4242,argv:["claude"],cwd:"/work/demo"}};
+  const term={address:"t92",state:"live",pid:4000,created_ms:1,argv:["claude"],cwd:"/work/demo",labels:{},foreground:{name:"claude",pid:process.pid,argv:["claude"],cwd:"/work/demo"}};
   feed(h,"restarted","t92",term);
   const client=(h as any).client,call=client.call;
   let lookups=0,fail=false;
@@ -144,7 +144,7 @@ test("web Refresh resolves the exact foreground, queues behind a sampled tail, a
   const one=chats.refresh("t92",historyKey),two=chats.refresh("t92",historyKey);
   expect(one).toBe(two);expect(lookups).toBe(0);
   release();await auto;await one;
-  expect(lookups).toBe(1);expect(reader.historyKey).toBe(historyKey);
+  expect(lookups).toBe(2);expect(reader.historyKey).toBe(historyKey);
   expect(events.at(-1).messages.filter((x:string)=>x==="Latest reply recorded from Terminal")).toHaveLength(1);
   const n=events.length;
   await act(h,{type:"chat-refresh",chat:"fixture/chat",historyKey},compat);
@@ -159,7 +159,7 @@ test("web Refresh resolves the exact foreground, queues behind a sampled tail, a
 });
 
 test("automatic web Chat failure and equal recovery retain immutable history, then a genuine append arrives",async()=>{
-  const h=hub(), term={address:"t93",state:"live",pid:4000,created_ms:1,argv:["claude"],cwd:"/work/demo",labels:{},foreground:{name:"claude",pid:4242,argv:["claude"],cwd:"/work/demo"}};
+  const h=hub(), term={address:"t93",state:"live",pid:4000,created_ms:1,argv:["claude"],cwd:"/work/demo",labels:{},foreground:{name:"claude",pid:process.pid,argv:["claude"],cwd:"/work/demo"}};
   feed(h,"restarted","t93",term);
   const chats=new Chats(h), seen:any[]=[];
   const watch=(r:any)=>seen.push({conv:r.conv,history:r.historyKey,error:r.refreshError});
@@ -177,4 +177,33 @@ test("automatic web Chat failure and equal recovery retain immutable history, th
   appendFileSync(log,JSON.stringify({isSidechain:false,type:"assistant",uuid:"new-web-observation",message:{role:"assistant",content:[{type:"text",text:"New verified web observation"}]}})+"\n");
   await (chats as any).tick("t93");expect(reader.conv.items.some((i:any)=>i.text==="New verified web observation")).toBe(true);expect(seen.length).toBe(n+1);
   chats.unwatch("t93",watch);
+});
+
+test("three web Refresh requests after one sample coalesce one trailing reconciliation",async()=>{
+  const h=hub(),term={address:"t137",state:"live",pid:4000,created_ms:1,cwd:"/work/demo",labels:{},foreground:{name:"claude",pid:process.pid,cwd:"/work/demo"}};
+  feed(h,"restarted",term.address,term);
+  const client=(h as any).client,call=client.call;
+  let gets=0;
+  client.call=async(method:string,p:any)=>{if(method==="terminal.get"){gets++;return term;}return call(method,p);};
+  const chats=new Chats(h),watch=()=>{};
+  chats.watch(term.address,watch);
+  try{
+    for(let i=0;i<100&&chats.reader(term.address)?.state!=="ready";i++)await Bun.sleep(20);
+    const r=chats.reader(term.address)!,key=r.historyKey,original=r.log.bind(r);
+    let release!:()=>void,reads=0,checks=0,sampled!:()=>void;
+    const ready=new Promise<void>(resolve=>{sampled=resolve});
+    r.log=async(args:string[])=>{
+      const result=await original(args),op=JSON.parse(args[2]).op;
+      if(op==="check")checks++;
+      else if(++reads===1){sampled();await new Promise<void>(resolve=>{release=resolve});}
+      return result;
+    };
+    const first=chats.refresh(term.address,key);await ready;
+    appendFileSync(log,JSON.stringify({isSidechain:false,type:"assistant",uuid:"trailing-fixture",message:{role:"assistant",content:[{type:"text",text:"Trailing sample recorded reply"}]}})+"\n");
+    const second=chats.refresh(term.address,key),third=chats.refresh(term.address,key);
+    expect(second).toBe(first);expect(third).toBe(first);
+    release();await first;
+    expect(reads).toBe(2);expect(checks).toBe(2);expect(gets).toBe(4);
+    expect(r.conv!.items.filter(i=>i.text==="Trailing sample recorded reply")).toHaveLength(1);
+  }finally{chats.unwatch(term.address,watch);}
 });

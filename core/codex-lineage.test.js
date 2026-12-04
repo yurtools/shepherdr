@@ -80,7 +80,7 @@ test("same-PID provider revert makes the web reader re-resolve the active rollou
   const paths = ["/rollout-old.jsonl", "/rollout-new.jsonl"];
   let generation = 0, lookups = 0;
   const io = { sh: async (_script, args) => {
-    if (args[0] === "chat") { lookups++; return { code: 0, stdout: paths[generation] }; }
+    if (args[0] === "chat") { lookups++; return { code: 0, stdout: JSON.stringify([123,"start","codex","/account",id(1),paths[generation],"1:"+generation,123,"start"]) }; }
     throw Error("unexpected log read");
   }};
   const reader = new ChatReader(io, "t1");

@@ -56,7 +56,7 @@ mock.module('herdr',()=>fakeHerdr({
    if(args[1].includes('cat "$dir/$1.md"'))return ok('---\ncommand: codex --no-daemon\n---\nGlobal '+args[3]+' instructions.');
    if(args[1].includes('printf "%s" "$2"')){files.push(args[4]);return ok();}
    if(args[2]==='defaults'){lookups.push(['defaults',args[3],args[5]]);return ok('home\t/account-two\n');}
-   if(args[2]==='chat'){lookups.push(['chat',...args.slice(3)]);return ok(savedLog);}
+   if(args[2]==='chat'){lookups.push(['chat',...args.slice(3)]);return ok(args[5]==='receipt'?[Number(args[4]),'fixture-generation',args[3],'/account-two',savedSession,savedLog,'1:2',Number(args[4]),'fixture-generation']:savedLog);}
    return ok();
   }
   if(bin==='python3'){
@@ -566,7 +566,7 @@ test('SHEP-42: switched YUR-011 follows the live process even when successful ar
  await locate();
  expect(chat.phase).toBe('finding');expect(chat.path).toBe(savedLog);
  expect(chat.addr).toBe(split.terminal);expect(chat.kind).toBe('codex');
- expect(lookups).toContainEqual(['chat','codex','52']);
+ expect(lookups).toContainEqual(['chat','codex','52','receipt']);
  expect(lookups).toContainEqual(['defaults','codex','52']);
  expect(calls).toContainEqual(['hc',['keep',owner.address]]);
  await locate(); // the process account has now resolved; capture the same session.

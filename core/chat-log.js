@@ -11,14 +11,15 @@
 // time).
 import { codexQuestions } from "./asks.js";
 
-export { FIND, CODEX_LOG_PICKER } from './session-find.js';
+import { FIND_RECEIPT } from './session-find.js';
+export { FIND, CODEX_LOG_PICKER, foundLog } from './session-find.js';
 
 // Paginated Codex reverts and forks create a new physical rollout which references
 // an exclusive prefix of an earlier physical file. Map logical offsets to the
 // retained byte ranges without rewriting, copying, or reading a discarded tail.
 // The filename's final UUID is the physical generation ID, not necessarily
 // the logical conversation ID. Unknown/missing lineage fails closed.
-const CODEX_LINEAGE = String.raw`
+const LINEAGE_FUNCTIONS = String.raw`
 import json, os, re, sys, subprocess
 from pathlib import Path
 
@@ -121,6 +122,9 @@ def chunks(segments, lo, hi):
         if hi <= 0:
             break
 
+`;
+
+const CODEX_LINEAGE = LINEAGE_FUNCTIONS + String.raw`
 try:
     mode = sys.argv[1]
     if mode == "plan":
@@ -153,6 +157,569 @@ except (OSError, ValueError, KeyError, TypeError) as e:
     sys.exit(1)
 `;
 
+// Bounded raw-byte receipts for the interactive readers. A chunk hash covers
+// *all* provider bytes (including projected-away events and tool results).
+// The old LOG wire remains available for independent history/action readers.
+const LOG_RECEIPTS = String.raw`
+import hashlib
+LIMIT = 16 * 1024 * 1024
+WIRE = 8 * 1024 * 1024
+ROWS = 10000
+CHUNK = 256 * 1024
+MAX_CHUNKS = 512
+
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+
+def bounded_plan(path, first):
+    from pathlib import Path
+    root = next((p.parent for p in path.parents if p.name in ("sessions", "archived_sessions")), None)
+    if not root:
+        raise ValueError("not an account session directory")
+    segments, seen, budget, stamps = [], set(), LIMIT, {}
+    length = path.stat().st_size
+    record = first
+    inventory = None
+    for _ in range(128):
+        if path in seen:
+            raise ValueError("cyclic history")
+        seen.add(path)
+        p = record.get("payload", {})
+        match = ROLLOUT.fullmatch(os.path.basename(path))
+        if not match or record.get("type") != "session_meta" or p.get("id") != match[1] or p.get("history_mode") != "paginated" or internal_source(p.get("source")):
+            raise ValueError("invalid lineage metadata")
+        segments.append([str(path), length])
+        base = p.get("history_base")
+        if base is None:
+            return list(reversed(segments)), stamps
+        ident, length, ordinal = base["thread_id"], base["end_byte_offset"], base["end_ordinal_exclusive"]
+        if not isinstance(ident, str) or not re.fullmatch(ID, ident) or type(length) != int or type(ordinal) != int or length < 0 or ordinal < 0 or record.get("ordinal") != ordinal:
+            raise ValueError("invalid lineage cut")
+        if inventory is None:
+            inventory, visited = {}, 0
+            for directory in ("sessions", "archived_sessions"):
+                for current, dirs, files in os.walk(root / directory):
+                    visited += len(dirs) + len(files)
+                    if visited > 32768:
+                        raise ValueError("lineage inventory budget")
+                    for name in files:
+                        found = ROLLOUT.fullmatch(name)
+                        if found:
+                            inventory.setdefault(found[2] or found[1], []).append(Path(current) / name)
+        matches = []
+        for candidate in inventory.get(ident, []):
+            candidate = candidate.resolve(strict=True)
+            if os.path.commonpath([candidate, root]) != str(root):
+                raise ValueError("lineage outside account")
+            matches.append(candidate)
+        matches = list(dict.fromkeys(matches))
+        if len(matches) != 1:
+            raise ValueError("missing or ambiguous parent")
+        path = matches[0]
+        with path.open("rb") as f:
+            parent_observation = observation(path, os.fstat(f.fileno()))
+            raw = f.readline(min(budget, 1024*1024)+1)
+            if not raw.endswith(b"\n") or len(raw)>budget:
+                raise ValueError("lineage metadata budget")
+            budget -= len(raw)
+            record = decode_json(raw)
+            size = f.seek(0, 2)
+            if length > size:
+                raise ValueError("cut beyond parent")
+            if length:
+                f.seek(length-1)
+                if f.read(1) != b"\n":
+                    raise ValueError("cut not a line boundary")
+            if length < size:
+                f.seek(length)
+                raw = f.readline(min(budget, 1024*1024)+1)
+                if not raw.endswith(b"\n") or len(raw)>budget:
+                    raise ValueError("unverified cut ordinal")
+                cut_ordinal = decode_json(raw).get("ordinal")
+            else:
+                # EOF cut: inspect only the last bounded complete record.
+                floor = max(0, length-min(budget,1024*1024))
+                f.seek(floor)
+                raw = f.read(length-floor)
+                pos = raw[:-1].rfind(b"\n")
+                if pos < 0 and floor:
+                    raise ValueError("unverified EOF cut")
+                cut_ordinal = decode_json(raw[pos+1:]).get("ordinal")
+                if type(cut_ordinal)==int:
+                    cut_ordinal += 1
+            budget -= len(raw)
+            if budget < 0 or type(cut_ordinal)!=int or cut_ordinal!=ordinal or observation(path, os.fstat(f.fileno())) != parent_observation:
+                raise ValueError("parent ordinal mismatch")
+            stamps[str(path)] = parent_observation
+    raise ValueError("history chain too deep")
+
+def observation(path, st):
+    return [str(path), file_id(st), st.st_size, str(st.st_mtime_ns), str(st.st_ctime_ns)]
+
+def same_processes(source):
+    return proc(source[0]) == source[1] and ((source[0],source[1]) == (source[7],source[8]) or proc(source[7]) == source[8])
+
+def snapshot_plan(file, source):
+    path = os.path.realpath(file)
+    if source and path != file:
+        raise ValueError("recording moved")
+    file = path
+    st = os.stat(path)
+    if source and (source[5] != file or source[6] != file_id(st) or not same_processes(source)):
+        raise ValueError("writer changed")
+    segments = [[file, st.st_size]]
+    history, stamps, leaf_hash = "unknown", {}, ""
+    # Live Codex has verified session_meta; fixed historical paths with a
+    # rollout name must have it too. Do not mistake a generation for a thread.
+    if source and source[2] == "codex" or ROLLOUT.fullmatch(os.path.basename(path)):
+        with open(path,"rb") as stream:
+            raw = stream.readline(1024*1024+1)
+        if len(raw)>1024*1024 or not raw.endswith(b"\n"):
+            raise ValueError("incomplete metadata")
+        record,leaf_hash=decode_json(raw),digest(raw)
+        p = record.get("payload", {})
+        m = ROLLOUT.fullmatch(os.path.basename(path))
+        if not m or record.get("type") != "session_meta" or p.get("id") != m[1] or internal_source(p.get("source")) or (source and m[1] != source[4]):
+            raise ValueError("logical thread mismatch")
+        history = p.get("history_mode", "unknown")
+        if history not in ("legacy", "paginated"):
+            history = "unknown"
+        if p.get("history_base") is not None:
+            from pathlib import Path
+            segments, stamps = bounded_plan(Path(path), record)
+    identity, observations = [], []
+    for i, (p, length) in enumerate(segments):
+        stat = os.stat(p)
+        if length > stat.st_size:
+            raise ValueError("lineage shortened")
+        # Bind every physical generation and retained cut, including the
+        # metadata bytes defining the lineage (not the discarded parent tail).
+        metadata = ""
+        if p==file and leaf_hash:
+            metadata=leaf_hash
+        elif ROLLOUT.fullmatch(os.path.basename(p)):
+            with open(p,"rb") as stream:
+                raw = stream.readline(1024 * 1024 + 1)
+            if len(raw) > 1024 * 1024 or not raw.endswith(b"\n"):
+                raise ValueError("incomplete lineage metadata")
+            m = ROLLOUT.fullmatch(os.path.basename(p))
+            parsed = decode_json(raw)
+            if parsed.get("type") != "session_meta" or parsed.get("payload", {}).get("id") != m[1]:
+                raise ValueError("invalid lineage thread")
+            metadata = digest(raw)
+        identity.append([p, file_id(stat), length if i < len(segments)-1 else None, metadata])
+        observed=observation(p, stat)
+        if p in stamps and observed!=stamps[p]:
+            raise ValueError("parent changed during discovery")
+        observations.append(observed)
+    # The leaf metadata and logical length must come from the same physical
+    # observation. A changed cut or inode cannot be disguised as an append.
+    if observations[-1] != observation(file, st):
+        raise ValueError("recording changed during discovery")
+    return segments, identity, observations, history
+
+streams = {}
+def open_snapshot(observed):
+    for obs in observed:
+        stream = open(obs[0], "rb")
+        if observation(obs[0], os.fstat(stream.fileno())) != obs:
+            stream.close()
+            raise ValueError("recording changed before sample")
+        streams[obs[0]] = stream
+
+def unchanged(observed, file):
+    return os.path.realpath(file) == observed[-1][0] and all(observation(obs[0], os.fstat(streams[obs[0]].fileno())) == obs and observation(obs[0], os.stat(obs[0])) == obs for obs in observed)
+
+
+def raw_range(segments, lo, hi):
+    if not 0 <= lo <= hi or hi-lo > LIMIT:
+        raise ValueError("retained byte budget")
+    length, data = hi-lo, []
+    for path, n in segments:
+        if lo < n and hi > 0:
+            start, end = max(0, lo), min(hi, n)
+            stream = streams[path]
+            stream.seek(start)
+            data.append(stream.read(end-start))
+        lo -= n
+        hi -= n
+        if hi <= 0:
+            break
+    data = b"".join(data)
+    if trace is not None:
+        trace["rawRangeBytes"] += len(data)
+    if len(data) != length:
+        raise ValueError("short read")
+    return data
+
+def boundary(segments, off):
+    return off == 0 or raw_range(segments, off-1, off) == b"\n"
+
+def align_before(segments, off):
+    if boundary(segments,off):
+        return off
+    floor=max(0,off-CHUNK)
+    raw=raw_range(segments,floor,off)
+    pos=raw.rfind(b"\n")
+    if pos>=0:
+        return floor+pos+1
+    if floor==0:
+        return 0
+    raise ValueError("retained boundary exceeds read budget")
+
+def spans(data, lo):
+    # Split only on record boundaries. Large individual records are bounded
+    # by LIMIT; ordinary appends merge the final short chunk.
+    if not data:
+        return []
+    result, start, count = [], 0, 0
+    pos = 0
+    while pos < len(data):
+        end = data.find(b"\n", pos) + 1
+        if end <= pos:
+            raise ValueError("incomplete record")
+        count += 1
+        if end-start >= CHUNK or count >= 128 or end == len(data):
+            result.append([lo+start, lo+end, digest(data[start:end]), count])
+            start, count = end, 0
+        pos = end
+    return result
+
+def valid_spans(old):
+    last = old["start"]
+    if len(old["spans"]) > MAX_CHUNKS or old["end"]-last > LIMIT:
+        raise ValueError("retained receipt budget")
+    for lo, hi, h, n in old["spans"]:
+        if lo != last or not lo < hi <= old["end"] or not re.fullmatch("[0-9a-f]{64}", h) or not 0 < n <= 128:
+            raise ValueError("invalid receipt range")
+        last = hi
+    if last != old["end"]:
+        raise ValueError("incomplete receipt")
+
+last_verified = None
+def verify_spans(segments, old, all_ranges):
+    global last_verified
+    valid_spans(old)
+    wanted = old["spans"] if all_ranges else old["spans"][-1:]
+    if all_ranges and sum(s[3] for s in wanted) > ROWS:
+        raise ValueError("retained record budget")
+    for i,(lo, hi, h, n) in enumerate(wanted):
+        if trace is not None:
+            trace["hashedRecords"] += n
+        raw=raw_range(segments,lo,hi)
+        if (i==0 and not boundary(segments,lo)) or digest(raw)!=h:
+            return lo
+        last_verified=(lo,hi,h,raw)
+    return None
+
+def page_start(segments, end, want):
+    import subprocess
+    # Match the old newest-page policy (at least one 1MB window, then
+    # increasing windows until enough messages). Never scan unbounded history.
+    start, width, count = end, 1000000, 0
+    while start > 0 and count < want:
+        lo = max(0, start-width)
+        if end-lo > LIMIT:
+            raise ValueError("page byte budget")
+        data = raw_range(segments, lo, start)
+        if lo:
+            first = data.find(b"\n")
+            if first < 0 or first+1 == len(data):
+                width *= 2
+                continue
+            lo += first+1
+            data = data[first+1:]
+        p = subprocess.run(["awk", "-v", "base="+str(lo), "-v", "limit="+str(start), "-v", "skip=0", "-v", "count=1", sys.argv[1]], input=data, stdout=subprocess.PIPE, check=True, env={**os.environ, "LC_ALL":"C"})
+        count += int(p.stdout.split(b"\t")[2])
+        start = lo
+        width = min(width*2, LIMIT)
+    return start
+
+def projection(data, lo, hi, source):
+    if not data:
+        return b""
+    if not data.endswith(b"\n") or data.count(b"\n") > ROWS:
+        raise ValueError("record budget or incomplete record")
+    # Validate even dropped JSON, then project the *same* sampled bytes.
+    # Plain small text messages have an exact J-record projection without
+    # starting another interpreter/process. Complex events (tool results,
+    # media, queues, large calls, etc.) use the existing AWK filter unchanged.
+    simple, pieces, pos, messages = True, [], lo, 0
+    if trace is not None:
+        trace["parsedRecords"] += data.count(b"\n")
+    for line in data.split(b"\n")[:-1]:
+        record = decode_json(line)
+        if not isinstance(record, dict) or not isinstance(record.get("type"), str):
+            raise ValueError("malformed provider record")
+        if source and source[2] == "claude" and record.get("sessionId", source[4]) != source[4] and not record.get("isSidechain"):
+            raise ValueError("Claude session mismatch")
+        if simple:
+            head = line[:400]
+            # These are the existing filter's literal keep/count predicates.
+            # Restrict the shortcut to unmodified J output; any ambiguity
+            # about AWK's earlier branches or substitutions uses that filter.
+            codex = b'"isSidechain":false' not in head and b'"type":"response_item"' in head and b'"type":"message"' in head and record.get("type")=="response_item" and isinstance(record.get("payload"),dict) and record["payload"].get("type")=="message"
+            claude = b'"isSidechain":false' in head and record.get("type") in ("assistant","user") and (b'"type":"assistant","uuid"' in line or b'"type":"user","message"' in line)
+            simple = (codex or claude) and b'"type":"queue-operation"' not in head and b'"tool_result"' not in line and b'"tool_use"' not in line and b'_call"' not in head and b'"function_call_output"' not in head and b'"custom_tool_call_output"' not in head and b'"data":' not in line and b'"image_url":' not in line and len(line)<=262144
+            if simple:
+                pieces.append(str(pos).encode()+b"\tJ\t"+line+b"\n")
+                messages += int(b'"type":"text"' in line or b'"role":"user","content":"' in line or b'"type":"message"' in head)
+        pos += len(line)+1
+    if simple:
+        out=b"".join(pieces)+("#\t%d\t%d\t%d\n" % (lo,messages,len(pieces))).encode()
+    else:
+        import subprocess
+        p = subprocess.run(["awk", "-v", "base="+str(lo), "-v", "limit="+str(hi), "-v", "skip=0", "-v", "count=0", sys.argv[1]], input=data, stdout=subprocess.PIPE, check=True, env={**os.environ,"LC_ALL":"C"})
+        out=p.stdout
+    if len(out) > WIRE or out.count(b"\n") > ROWS+1:
+        raise ValueError("projection budget")
+    return out
+
+def read_sample(file, options):
+    global reconciling
+    op, old, source = options["op"], options.get("old"), options.get("source")
+    reconciling = op == "reconcile"
+    segments, identity, observed, history = snapshot_plan(file, source)
+    open_snapshot(observed)
+    for path, _, _, meta_hash in identity:
+        if meta_hash:
+            stream = streams[path]
+            if digest(stream.readline(1024*1024+1)) != meta_hash:
+                raise ValueError("lineage metadata changed before sample")
+    size = sum(n for _, n in segments)
+    ident = identity[-1][1]
+    if op == "results":
+        if identity != old["identity"] or size < old["end"]:
+            raise ValueError("result recording changed")
+        valid_spans(old)
+        offsets = options["offsets"]
+        if not isinstance(offsets, list) or len(offsets)>40 or len(offsets)!=len(set(offsets)):
+            raise ValueError("result count budget")
+        verified, output = set(), []
+        for off in offsets:
+            if type(off)!=int or not old["start"]<=off<old["end"] or not boundary(segments, off):
+                raise ValueError("unverified result offset")
+            span = next((s for s in old["spans"] if s[0]<=off<s[1]), None)
+            if span is None:
+                raise ValueError("unverified result range")
+            lo, hi, h, _ = span
+            if lo not in verified:
+                if digest(raw_range(segments, lo, hi)) != h:
+                    raise ValueError("result range changed")
+                verified.add(lo)
+            raw = raw_range(segments, off, min(off+65536, old["end"], hi))
+            line = raw.split(b"\n", 1)[0]
+            output.append(b"\x1e"+str(off).encode()+b"\n"+line+b"\n")
+        if not unchanged(observed, file):
+            raise ValueError("result recording changed")
+        sys.stdout.buffer.write(b"".join(output)+b"#done\n")
+        return
+    if op == "check":
+        if identity != old["identity"] or size < old["end"] or not boundary(segments,size) or verify_spans(segments, old, options.get("full", False)) is not None:
+            raise ValueError("sample changed")
+        if source and (not same_processes(source) or options.get("full", False) and discover(source[2], source[0]) != source):
+            raise ValueError("writer changed")
+        # Verify that the observations did not change during the verification.
+        if not unchanged(observed, file):
+            raise ValueError("sample changed during verification")
+        print("#verified")
+        return
+    before = options.get("before")
+    if op == "earlier":
+        if not old or old["identity"] != identity or before != old["start"] or verify_spans(segments, old, True) is not None:
+            raise ValueError("earlier history changed")
+        end = before
+    else:
+        end = size
+    if old and (old["identity"] != identity or size < old["end"]):
+        # A verified replacement is a page, never an append. For a fixed path
+        # identity retirement is explicit even if the following page fails.
+        if not unchanged(observed, file):
+            raise ValueError("recording changed during sample")
+        print("retire "+ident+"\n#done")
+        return
+    if op in ("page", "earlier"):
+        if not boundary(segments,end):
+            raise ValueError("incomplete recording")
+        start = page_start(segments, end, options["want"])
+        retain = options.get("retainStart")
+        if retain is not None and 0 <= retain < start:
+            start=align_before(segments,retain)
+            if end-start>LIMIT:
+                raise ValueError("retained replacement budget")
+        prefix = []
+        page = True
+    else:
+        valid_spans(old)
+        if size-old["start"] > LIMIT:
+            raise ValueError("retained byte budget")
+        full = op == "reconcile" or size == old["size"] and observed != old.get("observed")
+        if full:
+            reconciling = True
+        mismatch = verify_spans(segments, old, full)
+        if mismatch is not None:
+            reconciling = True
+            # Full reconciliation of the affected suffix. If an auto boundary
+            # changed, check *every* retained chunk before keeping a prefix.
+            if not full:
+                mismatch = verify_spans(segments, old, True)
+            start = mismatch
+            # An overwritten newline can straddle a receipt boundary. Re-read
+            # from a known retained boundary, never parse a record fragment.
+            while start > old["start"] and not boundary(segments, start):
+                start = next(lo for lo, hi, *_ in old["spans"] if hi == start)
+            if not boundary(segments,start):
+                start=align_before(segments,start)
+            if end-start>LIMIT:
+                raise ValueError("retained byte budget")
+            prefix = [s for s in old["spans"] if s[1] <= start]
+            page = False
+        else:
+            start = old["end"]
+            prefix = old["spans"]
+            page = False
+    raw = raw_range(segments, start, end)
+    out = projection(raw, start, end, source)
+    new_spans = spans(raw, start)
+    if not page and prefix and new_spans and prefix[-1][1]-prefix[-1][0] + len(raw) <= CHUNK and prefix[-1][3] + raw.count(b"\n") <= 128:
+        # Coalesce a succession of small appends into a bounded receipt.
+        lo, hi, h, _ = prefix[-1]
+        if last_verified and last_verified[:3]==(lo,hi,h):
+            prev=last_verified[3]
+        else:
+            prev=raw_range(segments,lo,hi)
+            if digest(prev)!=h:
+                raise ValueError("boundary changed")
+        new_spans = spans(prev+raw, lo)
+        prefix = prefix[:-1]
+    combined = prefix + new_spans
+    if op == "earlier":
+        combined += old["spans"]
+    receipt = {"path":file, "identity":identity, "start":combined[0][0] if combined else end, "end":old["end"] if op=="earlier" else end,
+               "size":size, "spans":combined, "observed":observed}
+    valid_spans(receipt)
+    if op in ("reconcile", "earlier") and sum(s[3] for s in combined) > ROWS:
+        raise ValueError("retained record budget")
+    # Same stat observations around the bounded sample. Do not accept a mixed
+    # read if the file changed while we parsed it. A later append is handled by
+    # the existing follower; no extra polls.
+    if not unchanged(observed, file) or source and (not same_processes(source)):
+        raise ValueError("recording changed during sample")
+    if page:
+        header = "P %d %d %s %s %d" % (start, end, history, ident, size)
+    else:
+        header = "T %d %d %d %s" % (size, start, end, ident)
+    wire = header.encode()+b"\n"+out+b"#receipt\t"+json.dumps(receipt,separators=(",",":")).encode()+b"\n#done\n"
+    if len(wire)>WIRE:
+        raise ValueError("output budget")
+    sys.stdout.buffer.write(wire)
+
+reconciling = False
+trace = None
+try:
+    options = json.loads(sys.argv[3])
+    if options.get("trace") is True:
+        trace = {"producer":"python","rawRangeBytes":0,"hashedRecords":0,"parsedRecords":0}
+    read_sample(sys.argv[2], options)
+except Exception:
+    print("partial reconcile" if reconciling else "partial")
+    sys.exit(1)
+finally:
+    if trace is not None:
+        print(json.dumps(trace,separators=(",",":")),file=sys.stderr)
+`;
+
+// Optional stdlib fast path on a machine already running Bun. Only simple,
+// complete small appended records in a single physical file qualify. The
+// exact same receipt schema/boundary and observation fences apply. Any
+// unsupported event or changed identity falls through to the general reader.
+const FAST_APPEND = String.raw`
+import {openSync,closeSync,readSync,writeSync,fstatSync,statSync,realpathSync,readFileSync} from "node:fs";
+import {createHash} from "node:crypto";
+const LIMIT=16*1024*1024, CHUNK=256*1024;
+const hash=raw=>createHash("sha256").update(raw).digest("hex");
+const [file,request]=process.argv.slice(-2);
+let fd;
+function require(ok){if(!ok)throw Error("not a healthy small append");}
+function observe(path,stat){
+    require(typeof stat.mtimeNs==="bigint"&&typeof stat.ctimeNs==="bigint");
+    const size=Number(stat.size);
+    require(Number.isSafeInteger(size));
+    return [path,String(stat.dev)+":"+String(stat.ino),size,String(stat.mtimeNs),String(stat.ctimeNs)];
+}
+function generation(pid){
+    return readFileSync("/proc/"+pid+"/stat","utf8").split(")").at(-1).trim().split(/\s+/)[19];
+}
+function current(source){
+    if(!source)return true;
+    return source[5]===file&&generation(source[0])===source[1]&&
+      (source[0]===source[7]&&source[1]===source[8]||generation(source[7])===source[8]);
+}
+function raw(lo,hi){
+    require(0<=lo&&lo<=hi&&hi-lo<=LIMIT);
+    const bytes=Buffer.alloc(hi-lo);
+    require(readSync(fd,bytes,0,bytes.length,lo)===bytes.length);
+    return bytes;
+}
+function plain(line,source){
+    const record=JSON.parse(line);
+    require(record&&typeof record==="object"&&typeof record.type==="string"&&!Array.isArray(record));
+    const head=Buffer.from(line).subarray(0,400).toString();
+    const has=(s,b)=>s.includes(b);
+    const codex=!has(head,'"isSidechain":false')&&has(head,'"type":"response_item"')&&has(head,'"type":"message"')&&record.type==="response_item"&&record.payload?.type==="message";
+    const claude=has(head,'"isSidechain":false')&&["assistant","user"].includes(record.type)&&(has(line,'"type":"assistant","uuid"')||has(line,'"type":"user","message"'));
+    require((codex||claude)&&!has(head,'"type":"queue-operation"')&&!has(line,'"tool_result"')&&!has(line,'"tool_use"')&&!has(head,'_call"')&&!has(head,'"function_call_output"')&&!has(head,'"custom_tool_call_output"')&&!has(line,'"data":')&&!has(line,'"image_url":')&&Buffer.byteLength(line)<=262144);
+    if(source?.[2]==="claude")require(("sessionId" in record?record.sessionId:source[4])===source[4]);
+    return Number(has(line,'"type":"text"')||has(line,'"role":"user","content":"')||has(head,'"type":"message"'));
+}
+try{
+    const options=JSON.parse(request),old=options.old,source=options.source;
+    require(options.op==="tail"&&old&&old.path===file&&old.identity.length===1&&old.identity[0][0]===file&&old.size===old.end&&realpathSync(file)===file&&current(source));
+    fd=openSync(file,"r");
+    const observed=observe(file,fstatSync(fd,{bigint:true})),id=observed[1],size=observed[2];
+    require(id===old.identity[0][1]&&(!source||source[6]===id)&&size>old.end&&size-old.end<=65536&&size-old.start<=LIMIT);
+    const metadata=old.identity[0][3];
+    if(metadata){
+        let bytes=raw(0,Math.min(size,4096)),nl=bytes.indexOf(10);
+        if(nl<0){bytes=raw(0,Math.min(size,1024*1024+1));nl=bytes.indexOf(10);}
+        require(nl>=0&&hash(bytes.subarray(0,nl+1))===metadata);
+    }
+    const spans=old.spans.slice(),last=spans.at(-1);
+    let previous=Buffer.alloc(0),checked=0;
+    if(last){
+        require(last[1]===old.end&&last[1]-last[0]<=CHUNK);
+        if(last[0]){require(raw(last[0]-1,last[0])[0]===10);checked++;}
+        previous=raw(last[0],last[1]);checked+=previous.length;
+        require(hash(previous)===last[2]);
+    }else require(old.end===0&&old.start===0);
+    const added=raw(old.end,size);checked+=added.length;
+    require(added.at(-1)===10);
+    const decoded=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true}).decode(added);
+    require(Buffer.byteLength(decoded)===added.length);
+    const lines=decoded.slice(0,-1).split("\n");
+    require(lines.length<=128);
+    let pos=old.end, msgs=0, projected=[];
+    for(const line of lines){
+        msgs+=plain(line,source);
+        projected.push(String(pos)+"\tJ\t"+line+"\n");
+        pos+=Buffer.byteLength(line)+1;
+    }
+    require(pos===size);
+    if(last&&previous.length+added.length<=CHUNK&&last[3]+lines.length<=128){
+        spans[spans.length-1]=[last[0],size,hash(Buffer.concat([previous,added])),last[3]+lines.length];
+    }else spans.push([old.end,size,hash(added),lines.length]);
+    require(spans.length<=512);
+    require(JSON.stringify(observed)===JSON.stringify(observe(file,fstatSync(fd,{bigint:true})))&&
+        JSON.stringify(observed)===JSON.stringify(observe(file,statSync(file,{bigint:true})))&&realpathSync(file)===file&&current(source));
+    const receipt={path:file,identity:old.identity,start:old.start,end:size,size,spans,observed:[observed]};
+    const out="T "+size+" "+old.end+" "+size+" "+id+"\n"+projected.join("")+"#\t"+old.end+"\t"+msgs+"\t"+lines.length+"\n#receipt\t"+JSON.stringify(receipt)+"\n#done\n";
+    if(options.trace)writeSync(2,JSON.stringify({producer:"bun-append",rawRangeBytes:checked,hashedRecords:last?.[3]??0,parsedRecords:lines.length})+"\n");
+    const wire=Buffer.from(out);
+    for(let at=0;at<wire.length;){const n=writeSync(1,wire,at,wire.length-at);require(n>0);at+=n;}
+}catch{process.exitCode=75;}
+finally{if(fd!==undefined)closeSync(fd);}
+`;
+
 // Reads a log on the agent's machine, sending back only what the chat shows. Each kept line
 // comes back as "<offset>\t<kind>\t<data>": J a JSON line (images emptied), R a tool result's
 // ids only (outputs stay in the file, fetched when a row is opened; "TASK=<id>" when the call
@@ -168,28 +735,6 @@ export const LOG = String.raw`
 mode="$1"; f="$2"
 [ -f "$f" ] || { echo "missing"; exit 0; }
 [ -r "$f" ] || exit 1
-snapshot() { stat -Lc '%d:%i %s' "$f" 2>/dev/null || stat -Lf '%d:%i %z' "$f" 2>/dev/null; }
-info=$(snapshot) || exit 1
-id=$(printf '%s' "$info" | cut -d ' ' -f1)
-physical=$(printf '%s' "$info" | cut -d ' ' -f2)
-s="$physical"
-layout=""
-if head -n 1 "$f" | grep -q '"history_base"[[:space:]]*:[[:space:]]*{'; then
-  lineage_code=$(cat <<'SHEP_LINEAGE'
-${CODEX_LINEAGE}
-SHEP_LINEAGE
-)
-  spec=$(python3 -c "$lineage_code" plan "$f") || { echo "lineage"; exit 1; }
-  s=$(printf '%s' "$spec" | cut -d : -f1)
-  layout=$(printf '%s' "$spec" | cut -d : -f2-)
-fi
-bytes() {
-  if [ -n "$layout" ]; then
-    python3 -c "$lineage_code" raw "$layout" "$1" "$2"
-  else
-    tail -c +$(($1 + 1)) "$f" | head -c $(($2 - $1))
-  fi
-}
 X='
 BEGIN { pos = base; first = base; msgs = 0 }
 {
@@ -263,6 +808,73 @@ BEGIN { pos = base; first = base; msgs = 0 }
   rows++; print off "\tJ\t" line
 }
 END { if (pos != limit) exit 1; if (first > pos) first = pos; print "#\t" first "\t" msgs "\t" rows+0 }'
+# Interactive reader protocol, separate from the established projection wire.
+if [ "$mode" = receipt ]; then
+  generation() {
+    [ -z "$1" ] && return 0
+    expected="$2"
+    IFS= read -r proc_line < "/proc/$1/stat" || return 1
+    proc_line=${"$"}{proc_line##*) }
+    set -- $proc_line
+    [ "$#" -ge 20 ] || return 1
+    shift 19
+    [ "$1" = "$expected" ]
+  }
+  if [ "$4" = equal ] && [ -r /proc/self/stat ] && command -v sha256sum >/dev/null 2>&1 &&
+     [ "$(TZ=UTC0 stat -Lc '%d:%i %s %y %z' "$f" 2>/dev/null)" = "$5" ] &&
+     [ "$(readlink -f "$f")" = "$f" ] && generation "$9" "${"$"}{10}" && generation "${"$"}{11}" "${"$"}{12}"; then
+    # Equal only: hash the previous complete tail chunk. No old record is
+    # replaced, no new byte is consumed, and this never serves manual Refresh.
+    hash=""
+    [ "$7" -gt "$6" ] && hash=$(tail -c +$(($6 + 1)) "$f" | head -c $(($7 - $6)) | sha256sum)
+    if [ "${"$"}{hash%% *}" = "$8" ] &&
+       [ "$(TZ=UTC0 stat -Lc '%d:%i %s %y %z' "$f" 2>/dev/null)" = "$5" ] &&
+       generation "$9" "${"$"}{10}" && generation "${"$"}{11}" "${"$"}{12}"; then
+      printf 'T %s %s %s %s\n#receipt\t%s\n#done\n' "$7" "$7" "$7" "${"$"}{13}" "${"$"}{14}"
+      case "$3" in *'"trace":true'*) printf '{"producer":"shell-equal","rawRangeBytes":%s,"hashedRecords":%s,"parsedRecords":0}\n' "$(($7 - $6))" "${"$"}{15}" >&2;; esac
+      exit 0
+    fi
+  fi
+  # An existing Bun runtime can validate/project a simple small append
+  # without Python startup. On any refusal, use the same general receipt
+  # producer below, inside this single LOG request.
+  if [ "$4" = equal ] && [ -r /proc/self/stat ] && command -v bun >/dev/null 2>&1; then
+    bun --no-env-file -e "$(cat <<'SHEP_FAST_APPEND'
+${FAST_APPEND}
+SHEP_FAST_APPEND
+)" -- "$f" "$3" && exit 0
+  fi
+  py=python3
+  [ -r /proc/self/stat ] && [ -x /usr/bin/python3 ] && py=/usr/bin/python3
+  exec "$py" -S - "$X" "$f" "$3" <<'SHEP_READ_RECEIPT'
+${FIND_RECEIPT}
+${LOG_RECEIPTS}
+SHEP_READ_RECEIPT
+  exit $?
+fi
+snapshot() { stat -Lc '%d:%i %s' "$f" 2>/dev/null || stat -Lf '%d:%i %z' "$f" 2>/dev/null; }
+info=$(snapshot) || exit 1
+id=$(printf '%s' "$info" | cut -d ' ' -f1)
+physical=$(printf '%s' "$info" | cut -d ' ' -f2)
+s="$physical"
+layout=""
+if head -n 1 "$f" | grep -q '"history_base"[[:space:]]*:[[:space:]]*{'; then
+  lineage_code=$(cat <<'SHEP_LINEAGE'
+${CODEX_LINEAGE}
+SHEP_LINEAGE
+)
+  spec=$(python3 -c "$lineage_code" plan "$f") || { echo "lineage"; exit 1; }
+  s=$(printf '%s' "$spec" | cut -d : -f1)
+  layout=$(printf '%s' "$spec" | cut -d : -f2-)
+fi
+bytes() {
+  if [ -n "$layout" ]; then
+    python3 -c "$lineage_code" raw "$layout" "$1" "$2"
+  else
+    tail -c +$(($1 + 1)) "$f" | head -c $(($2 - $1))
+  fi
+}
+
 range() {
   if [ -n "$layout" ]; then
     LC_ALL=C python3 -c "$lineage_code" awk "$layout" "$1" "$2" awk -v base="$1" -v limit="$2" -v skip="$3" -v count="$4" "$X"
@@ -1239,12 +1851,17 @@ export function records(stdout) {
 // not the tolerant projection used for backwards-compatible web history.
 // Byte offsets are from the producer; multiple records at one offset are
 // intentional (tool output or queue notifications + a JSON record).
-export function verifiedRecords(result, page, before = null) {
+export function verifiedRecords(result, page, before = null, requireReceipt = false) {
   const fail = (message = "Cannot read the recorded conversation. Try again.") => { throw new Error(message); };
   if (String(result?.stdout).startsWith("lineage")) fail("Retained conversation unavailable.");
-  if (result?.code !== 0 || typeof result.stdout !== "string") fail();
+  if (result?.code !== 0 || typeof result.stdout !== "string" || requireReceipt&&result.stdout.length>8*1024*1024) fail();
   const lines = result.stdout.split("\n");
   if (lines.pop() !== "" || lines.pop() !== "#done") fail();
+  let receipt = null;
+  if (lines.at(-1)?.startsWith("#receipt\t")) {
+    try { receipt = JSON.parse(lines.pop().slice(9)); } catch { fail(); }
+  }
+  if (requireReceipt && !receipt) fail();
   const head = lines.shift()?.split(" ") ?? [];
   const number = value => /^\d+$/.test(value ?? "") && Number.isSafeInteger(Number(value));
   if (head.length !== (page ? 6 : 5) || head[0] !== (page ? "P" : "T") ||
@@ -1255,6 +1872,33 @@ export function verifiedRecords(result, page, before = null) {
   // An unfinished provider record is not evidence that the latest read
   // succeeded. Do not consume it, nor lose the last verified cursor.
   if (before === null && end !== size) fail("Recorded conversation is incomplete. Try again.");
+  if (receipt) {
+    const safe = n => Number.isSafeInteger(n) && n >= 0;
+    if (typeof receipt.path!=="string"||!receipt.path.startsWith("/")||![receipt.start,receipt.end,receipt.size].every(safe) || receipt.start > start ||
+        receipt.end < end || receipt.size !== size || receipt.start > receipt.end || receipt.end > size ||
+        receipt.end-receipt.start > 16*1024*1024 || !Array.isArray(receipt.identity) || !receipt.identity.length ||
+        receipt.identity.length > 128 || receipt.identity.at(-1)?.[1] !== head[4] ||
+        !Array.isArray(receipt.spans) || receipt.spans.length > 512 ||
+        !Array.isArray(receipt.observed) || receipt.observed.length !== receipt.identity.length) fail();
+    const paths=new Set();
+    for(let i=0;i<receipt.identity.length;i++){
+      const gen=receipt.identity[i],obs=receipt.observed[i],leaf=i===receipt.identity.length-1;
+      if(!Array.isArray(gen)||gen.length!==4||typeof gen[0]!=="string"||!gen[0].startsWith("/")||paths.has(gen[0])||
+          !/^\d+:\d+$/.test(gen[1])||(leaf?gen[2]!==null:!safe(gen[2]))||
+          typeof gen[3]!=="string"||gen[3]&&!/^[0-9a-f]{64}$/.test(gen[3])||
+          !Array.isArray(obs)||obs.length!==5||obs[0]!==gen[0]||obs[1]!==gen[1]||!safe(obs[2])||
+          !/^\d+$/.test(obs[3])||!/^\d+$/.test(obs[4])||!leaf&&gen[2]>obs[2])fail();
+      paths.add(gen[0]);
+    }
+    if(receipt.identity.reduce((n,g,i)=>n+(g[2]??receipt.observed[i][2]),0)!==size)fail();
+    let last = receipt.start;
+    for (const span of receipt.spans) {
+      if (!Array.isArray(span) || span.length!==4 || span[0]!==last || !safe(span[1]) || span[1]<=last ||
+          !/^[0-9a-f]{64}$/.test(span[2]) || !Number.isInteger(span[3]) || span[3]<1 || span[3]>128) fail();
+      last=span[1];
+    }
+    if (last!==receipt.end || before===null && receipt.end!==end) fail();
+  }
   let count = 0, prev = start;
   if (end > start) {
     const footer = lines.pop()?.split("\t") ?? [];
@@ -1276,7 +1920,7 @@ export function verifiedRecords(result, page, before = null) {
     }
     out.push({off,kind,data}); prev = off;
   }
-  return {head,records:out};
+  return {head,records:out,receipt};
 }
 
 // A current Codex turn's exact, sole user prompt. An offset alone is not
@@ -1360,3 +2004,118 @@ export function summary(steps) {
   return s ? s[0].toUpperCase() + s.slice(1) : "Worked";
 }
 
+
+// Exact raw receipts are private to a reader; only projected records reach
+// presentation. Identity uses terminal/foreground generation plus the provider
+// account, logical thread and actual writer, never path/offset alone.
+export const logOwner = t => JSON.stringify([t?.address,t?.created_ms,t?.pid,t?.foreground?.pid,t?.foreground?.name]);
+export const sameLogThread = (a,b) => !!a && !!b && [0,1,2,3,4,7,8].every(i=>a[i]===b[i]);
+
+// Request a bounded snapshot, compare exact overlap, and retain only the
+// affected suffix of the projection. Caller still owns the publication fence.
+export async function recordedSample(log,state,{manual=false,replace=false,earlier=false,want=200,keep=2000}={}) {
+  // Capture only immutable reader fields before yielding to transport. A
+  // close/route change must not mix its new arrays into a late old sample.
+  const {path,start,end,records,conv,historyMode,byteReceipt,sourceReceipt,reconcileNeeded,retainStart}=state;
+  state={path,start,end,records,conv,historyMode,byteReceipt,sourceReceipt,reconcileNeeded,retainStart};
+  const old = state.byteReceipt;
+  const source = state.sourceReceipt ?? null;
+  const page = replace || state.start===null || !old;
+  const op = earlier ? "earlier" : page ? "page" : manual || state.reconcileNeeded ? "reconcile" : "tail";
+  const options = {op,source,old:page&&!earlier?null:old,want,
+    ...(earlier?{before:state.start}:{}),
+    ...(replace&&state.retainStart!=null?{retainStart:state.retainStart}:{})};
+  const args=["receipt",state.path,JSON.stringify(options)];
+  if(op==="tail"&&old.identity.length===1&&old.identity[0][0]===path&&old.end===old.size){
+    const observation=old.observed[0],span=old.spans.at(-1)??[old.end,old.end,"",0];
+    const unixTime=ns=>{
+      const v=String(ns).padStart(10,"0"),iso=new Date(Number(v.slice(0,-9))*1000).toISOString();
+      return iso.slice(0,10)+" "+iso.slice(11,19)+"."+v.slice(-9)+" +0000";
+    };
+    // POSIX hosts without GNU stat/readlink or a Linux PID generation use
+    // the normal bounded receipt path automatically.
+    if(span[1]-span[0]<=256*1024&&old.spans.length<=128&&(!source||/^\d+$/.test(source[1])&&/^\d+$/.test(source[8]))){
+      const stamp=[observation[1],observation[2],unixTime(observation[3]),unixTime(observation[4])].join(" ");
+      args.push("equal",stamp,String(span[0]),String(old.end),span[2],String(source?.[0]??""),String(source?.[1]??""),
+        String(source?.[7]??""),String(source?.[8]??""),observation[1],JSON.stringify(old),String(span[3]));
+    }
+  }
+  const response=await log(args);
+  if (response?.code===0 && /^retire \d+:\d+\n#done\n$/.test(response.stdout)) {
+    if (page || earlier) throw Error("Recording changed. Refresh recorded messages.");
+    return {retire:response.stdout.split(" ")[1].split("\n")[0]};
+  }
+  if (String(response?.stdout).startsWith("partial")) {
+    const error=Error("Recorded conversation could not be fully verified (changed, incomplete, or over the read budget). Try again.");
+    error.reconcile=String(response.stdout).startsWith("partial reconcile");
+    throw error;
+  }
+  const decoded=verifiedRecords(response,page||earlier,earlier?state.start:null,true);
+  const {head,receipt}=decoded;
+  const from=Number(head[page||earlier?1:2]);
+  if (receipt.path!==state.path || source && (receipt.identity.at(-1)?.[0]!==state.path||receipt.identity.at(-1)?.[1]!==source[6])) throw Error("Recording changed during the read.");
+  const rewritten=!page&&!earlier&&from<state.end;
+  if (!page&&!earlier && (!old || from>state.end ||
+      from<old.start&&(receipt.start!==from||old.start-from>256*1024) ||
+      JSON.stringify(receipt.identity)!==JSON.stringify(old.identity))) throw Error("Recorded conversation changed during the read.");
+  if (earlier && (!old || JSON.stringify(receipt.identity)!==JSON.stringify(old.identity))) throw Error("Earlier history changed.");
+  let all=page&&!earlier?decoded.records:earlier?[...decoded.records,...state.records]:
+    rewritten?[...state.records.filter(r=>r.off<from),...decoded.records]:
+    decoded.records.length?[...state.records,...decoded.records]:state.records;
+  // Drop whole verified chunks, never the middle of a record or hash range.
+  // Explicitly loaded history uses a different cap and isn't discarded on an
+  // ordinary small append.
+  let retained=receipt;
+  if ((manual||earlier)&&all.length>10000) throw Error("Retained message budget exceeded; recorded conversation is incomplete.");
+  if (!manual && !state.reconcileNeeded && !earlier && !page && all.length>keep && all.length>state.records.length && all!==state.records) {
+    const target=all[all.length-Math.floor(keep*.75)].off;
+    const at=receipt.spans.findIndex(s=>s[0]<=target&&target<s[1]);
+    if (at>0) {
+      const start=receipt.spans[at][0];
+      retained={...receipt,start,spans:receipt.spans.slice(at)};
+      all=all.filter(r=>r.off>=start);
+    }
+  }
+  if (all.length>10000) throw Error("Retained message budget exceeded; recorded conversation is incomplete.");
+  // Exact record equality, not a reused offset or a file timestamp. Keep the
+  // immutable array/Conversation on equal projection (including hidden events).
+  const before=state.records;
+  if(all!==before){
+    let i=0,equal=all.length===before.length;
+    for(let n=0;n<all.length;n++){
+      const r=all[n];
+      while(i<before.length&&before[i].off<r.off)i++;
+      let j=i;
+      while(j<before.length&&before[j].off===r.off){
+        if(before[j].kind===r.kind&&before[j].data===r.data){all[n]=before[j];i=j+1;break;}
+        j++;
+      }
+      equal&&=all[n]===before[n];
+    }
+    if(equal)all=before;
+  }
+  return {records:all,changed:all!==before||!state.conv,
+    rewritten,from,byteReceipt:retained,start:retained.start,end:retained.end,
+    logIdentity:head[4],historyMode:page&&!earlier?head[3]:state.historyMode,
+    verifyFull:manual||op==="reconcile"||earlier||page||rewritten};
+}
+
+// Recheck the sampled bytes after cooperative reconstruction, not merely the
+// file's mtime or inode. A later complete append is allowed: it was not part of
+// this sample and the follower/trailing manual sample will read it separately.
+export async function recordedCheck(log,state,sample,full=sample.verifyFull) {
+  const result=await log(["receipt",state.path,JSON.stringify({op:"check",old:sample.byteReceipt,source:state.sourceReceipt??null,full})]);
+  if (result?.code!==0 || result.stdout!=="#verified\n") throw Error("Recorded conversation changed during the read. Try again.");
+}
+
+// An expanded tool row reads only offsets in the currently retained receipt.
+// A rewritten result must first be reconciled; the old row cannot read bytes
+// from a different tool call occupying the former offset.
+export async function recordedOutput(log,state,offsets) {
+  if(!state.byteReceipt||state.replacement||state.reconcileNeeded||state.logUnverified)
+    throw Error("Recorded activity is not available.");
+  const result=await log(["receipt",state.path,JSON.stringify({op:"results",old:state.byteReceipt,source:state.sourceReceipt??null,offsets})]);
+  if(result?.code!==0||typeof result.stdout!=="string"||!result.stdout.endsWith("#done\n"))
+    throw Error("Recorded activity is not available.");
+  return result.stdout.slice(0,-6);
+}

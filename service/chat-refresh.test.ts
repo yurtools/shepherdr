@@ -3,7 +3,8 @@ import { appendFileSync, mkdtempSync, mkdirSync, readFileSync, renameSync, rmSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { BoundedWait, DISPOSED } from '../lib/bounded-wait.js';
-import { Conversation, FIND, LOG, records, verifiedRecords } from '../core/chat-log.js';
+import { Conversation, FIND, LOG, records, verifiedRecords, foundLog, recordedSample, recordedCheck, logOwner, sameLogThread } from '../core/chat-log.js';
+import { FIND_LIMITS } from '../core/chat-find.js';
 import { ownWords } from '../core/chat-view.js';
 import { BgJobs } from '../core/bg-jobs.js';
 import { RefreshLane } from '../core/pane-refresh.js';
@@ -16,15 +17,15 @@ const method = (name: string) => {
   return source.slice(match.index, source.indexOf('\n  }', match.index) + 4);
 };
 const line = (text: string) => JSON.stringify({type:'response_item',payload:{type:'message',role:'assistant',content:[{type:'output_text',text}]}})+'\n';
-const log = (args: string[]) => {
-  const r = Bun.spawnSync(['sh','-c',LOG,'log',...args]);
+const log = (args: string[],home?:string) => {
+  const r = Bun.spawnSync(['sh','-c',LOG,'log',...args],home?{env:{PATH:process.env.PATH!,HOME:home}}:{});
   return {code:r.exitCode,stdout:r.stdout.toString()};
 };
 function host(path: string, watchFolder: () => Promise<unknown>, io?: {hc:Function;exec:Function;remoteConnection?:Function}) {
-  const C = new Function('BoundedWait','DISPOSED','Conversation','records','verifiedRecords','RefreshLane','BgJobs','remoteConnection','ownWords','watchFolder','starting','openCard','hc','exec','FIND','foregroundKind','terminalStamp','runningFeatureAssistant','liveTaskTerminal',`
+  const C = new Function('BoundedWait','DISPOSED','Conversation','records','verifiedRecords','RefreshLane','BgJobs','remoteConnection','ownWords','watchFolder','starting','openCard','hc','exec','FIND','foregroundKind','terminalStamp','runningFeatureAssistant','liveTaskTerminal','foundLog','recordedSample','recordedCheck','logOwner','sameLogThread','FIND_LIMITS','terminals',`
     const PAGE=200,KEEP=2000,KINDS={claude:'claude','claude-code':'claude',codex:'codex'},norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),same=(a,b)=>norm(a)===norm(b);
     return class {${[...(io?['locate','locateRecordedTask','acceptLog','refreshChat']:[]),'follow','readScope','readLatest','reset','set','pull','rebuild','commitConversation','historyRecords','settlePending'].filter(n=>source.includes(' '+n+'(')).map(method).join('\n')}}
-  `)(BoundedWait,DISPOSED,Conversation,records,verifiedRecords,RefreshLane,BgJobs,io?.remoteConnection,ownWords,watchFolder,()=>false,()=>false,io?.hc,io?.exec,FIND,foregroundKind,terminalStamp,()=>true,()=>true);
+  `)(BoundedWait,DISPOSED,Conversation,records,verifiedRecords,RefreshLane,BgJobs,io?.remoteConnection,ownWords,watchFolder,()=>false,()=>false,io?.hc,io?.exec,FIND,foregroundKind,terminalStamp,()=>true,()=>true,foundLog,recordedSample,recordedCheck,logOwner,sameLogThread,FIND_LIMITS,()=>[]);
   const v: any = new C();
   Object.assign(v,{path,kind:'codex',addr:'fixture',readEpoch:0,start:null,end:0,records:[],pending:[],replied:[],myReacts:new Map(),phase:'finding',
     log:async(args:string[])=>log(args),...(!io?{locate:async()=>{}}:{}),retryPreparation:()=>{},clearHistory(){},clearLinkedMarkdown(){},lookJobs:async()=>{},flag:async()=>{},status:()=>null,ownTerminal:()=>null,alerts:()=>{},drainQueue:()=>{},range:{start:9}});
@@ -98,14 +99,16 @@ function manualFixture(dir:string) {
   const {v,cx}=host(path,()=>Promise.resolve(null),{
     hc:async(args:string[])=>{expect(args).toEqual(['get','fixture','--json']);lookups++;return{code:0,stdout:JSON.stringify(terminal)}},
     exec:async(cmd:string,args:string[])=>{
-      expect(cmd).toBe('sh');expect(args).toEqual(['-c',FIND,'chat','claude',String(pid)]);finds++;
+      expect(cmd).toBe('sh');expect(args).toEqual(['-c',FIND,'chat','claude',String(pid),'receipt']);finds++;
       if(failFind)return{code:1,stdout:''};
       const r=Bun.spawnSync([cmd,...args],{env:{PATH:process.env.PATH!,HOME:dir}});
       return{code:r.exitCode,stdout:r.stdout.toString()};
     }
   });
+  const r=Bun.spawnSync(['sh','-c',FIND,'chat','claude',String(pid),'receipt'],{env:{PATH:process.env.PATH!,HOME:dir}});
+  const sourceReceipt=foundLog({code:r.exitCode,stdout:r.stdout.toString()});
   let askRefreshes=0;
-  Object.assign(v,{kind:'claude',assistant:()=>null,readRequests:async(_cx:any,manual:boolean)=>{expect(manual).toBe(true);askRefreshes++;},gatedFeature:()=>false,pinned:false,scrollTop:42,draft:{text:'Unsent draft'},asks:[{id:'inert-card'}],
+  Object.assign(v,{sourceReceipt,logOwnerStamp:logOwner(terminal),log:(args:string[])=>log(args,dir),kind:'claude',assistant:()=>null,readRequests:async(_cx:any,manual:boolean)=>{expect(manual).toBe(true);askRefreshes++;},gatedFeature:()=>false,pinned:false,scrollTop:42,draft:{text:'Unsent draft'},asks:[{id:'inert-card'}],
     reset(){throw Error('same session must not reset');},
     follow(){throw Error('manual must not call follow');},drainQueue(){throw Error('manual must not drain');},flag(){throw Error('manual must not flag');}});
   const spawned:Promise<void>[]=[];
@@ -121,7 +124,7 @@ test('native Refresh queues behind an older sample, coalesces clicks, and merges
     const old=v.conv, draft=v.draft, asks=v.asks;
     let release!:()=>void, reads=0;
     v.log=async(args:string[])=>{
-      const sample=log(args);reads++;
+      const sample=log(args,dir);if(JSON.parse(args[2]).op==="check")return sample;reads++;
       if(reads===1)await new Promise<void>(r=>{release=r;});
       return sample;
     };
@@ -132,7 +135,7 @@ test('native Refresh queues behind an older sample, coalesces clicks, and merges
     expect(h.spawned).toHaveLength(1);expect(h.askRefreshes()).toBe(1);
     expect(h.counts()).toEqual({lookups:0,finds:0});
     release();await auto;await h.spawned[0];
-    expect(h.counts()).toEqual({lookups:1,finds:1});
+    expect(h.counts()).toEqual({lookups:2,finds:1});
     expect(reads).toBe(2);
     expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Already recorded','Recorded Terminal prompt','Latest message after Terminal use']);
     expect(v.chatRead.phase).toBe('ready');
@@ -142,6 +145,38 @@ test('native Refresh queues behind an older sample, coalesces clicks, and merges
     v.refreshChat(cx);await h.spawned.at(-1);
     expect(v.conv).toBe(published);
   }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+// SHEP-123's independent request refresh must survive SHEP-137's manual
+// trailing read. Only the recorded bytes are sampled again; an unrelated
+// delayed request inventory must not hold the final conversation commit.
+test('a delayed request inventory does not block the coalesced transcript Refresh',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'chat-refresh-independent-'));
+  let releaseAsk=()=>{},releaseSample=()=>{};
+  try{
+    const h=manualFixture(dir),{v,cx,path}=h;await v.readLatest(cx,false);
+    let asks=0,reads=0,checks=0,askFinished=false,signalSample!:()=>void;
+    const sampled=new Promise<void>(r=>{signalSample=r;});
+    v.readRequests=async(_cx:any,manual:boolean)=>{
+      expect(manual).toBe(true);asks++;
+      await new Promise<void>(r=>{releaseAsk=r;});askFinished=true;
+    };
+    v.log=async(args:string[])=>{
+      const sample=log(args,dir);
+      if(JSON.parse(args[2]).op==='check'){checks++;return sample;}
+      if(++reads===1)await new Promise<void>(r=>{releaseSample=r;signalSample();});
+      return sample;
+    };
+    v.refreshChat(cx);await sampled;
+    expect(asks).toBe(1);expect(askFinished).toBe(false);
+    appendFileSync(path,claudeLine('Newest while inventory waits','two'));
+    v.refreshChat(cx);v.refreshChat(cx);
+    expect(h.spawned).toHaveLength(1);expect(v.chatRead.status.manual).toBe(true);
+    const read=v.logRead;releaseSample();await read;
+    expect(v.chatRead.phase).toBe('ready');expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Already recorded','Newest while inventory waits']);
+    expect({asks,reads,checks,askFinished}).toEqual({asks:1,reads:2,checks:2,askFinished:false});
+    releaseAsk();await h.spawned[0];expect(askFinished).toBe(true);
+  }finally{releaseSample();releaseAsk();rmSync(dir,{recursive:true,force:true});}
 });
 
 test('native Refresh failures preserve a ready conversation and are retryable; closing invalidates a late result',async()=>{
@@ -155,7 +190,7 @@ test('native Refresh failures preserve a ready conversation and are retryable; c
     h.recover();v.log=async()=>({code:1,stdout:'T 999 0 999\n'});
     v.refreshChat(cx);await h.spawned.at(-1);
     expect(v.chatRead.error).toContain('Try again');expect(v.conv).toBe(old);expect(v.end).toBe(end);
-    v.log=async(args:string[])=>log(args);
+    v.log=async(args:string[])=>log(args,dir);
     v.refreshChat(cx);await h.spawned.at(-1);
     expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Already recorded','Late reply']);
     appendFileSync(path,claudeLine('Must not publish after closing','three'));
@@ -203,7 +238,7 @@ test('native Refresh re-resolves a provider-created session path without restart
   const dir=mkdtempSync(join(tmpdir(),'chat-refresh-new-session-'));
   try{
     const h=manualFixture(dir),{v,cx,registry,project}=h;
-    h.terminal.foreground.name='wrapper'; // status + exact process-tree FIND, as automatic follows locally
+    h.terminal.foreground.name='wrapper';v.logOwnerStamp=logOwner(h.terminal); // status + exact process-tree FIND, as automatic follows locally
     await v.readLatest(cx,false);const old=v.conv,epoch=v.readEpoch;
     const id='99992222-3333-4444-5555-666677778888',next=join(project,id+'.jsonl');
     writeFileSync(next,claudeLine('The new recorded conversation','new'));
@@ -215,7 +250,7 @@ test('native Refresh re-resolves a provider-created session path without restart
     expect(v.conv.items.map((i:any)=>i.text)).toEqual(['The new recorded conversation']);
     expect(old.items.map((i:any)=>i.text)).toEqual(['Already recorded']);
     expect(v.chatRead.phase).toBe('ready');
-    expect(h.counts()).toEqual({lookups:1,finds:1});
+    expect(h.counts()).toEqual({lookups:2,finds:1});
   }finally{rmSync(dir,{recursive:true,force:true});}
 });
 
@@ -264,7 +299,7 @@ test('a complete empty log is a verified empty snapshot; an old delayed scope ca
     const oldLane=v.chatRead,oldConv=v.conv;let release!:()=>void;
     v.log=async(args:string[])=>{const r=log(args);await new Promise<void>(resolve=>{release=resolve;});return r;};
     appendFileSync(path,line('Late old reply'));const inflight=v.readLatest(cx,false);
-    v.path=next;v.addr='new';v.readEpoch++;v.conv=null;v.start=null;v.end=0;v.records=[];v.logIdentity=null;
+    v.path=next;v.addr='new';v.readEpoch++;v.conv=null;v.start=null;v.end=0;v.records=[];v.logIdentity=null;v.byteReceipt=null;
     v.log=async(args:string[])=>log(args);
     await v.readLatest(cx,false);const empty=v.conv,scope=v.chatRead.scope;
     release();await inflight;
@@ -280,7 +315,7 @@ test('a confirmed new inode retires old history even when its first replacement 
   writeFileSync(path,line('Old generation'));const {v,cx}=host(path,()=>Promise.resolve(null));
   await v.readLatest(cx,false);const old=v.conv,epoch=v.readEpoch;
   renameSync(path,path+'.old');writeFileSync(path,line('New generation'));
-  v.log=async(args:string[])=>args[0]==='page'?{code:1,stdout:''}:log(args);
+  v.log=async(args:string[])=>args[0]==='receipt'&&JSON.parse(args[2]).op==='page'?{code:1,stdout:''}:log(args);
   await v.readLatest(cx,false);
   expect(v.readEpoch).toBe(epoch+1);expect(v.conv).toBeNull();expect(v.chatRead.phase).toBe('error');
   expect(old.items[0].text).toBe('Old generation');
@@ -323,7 +358,7 @@ test('ended task reads its recorded log even after live session lookup failed', 
           {code:0,stdout:JSON.stringify({address:'fixture',state:'live',foreground:{pid:123,name:'codex'},status:{app:'codex'},labels:{}})};
       },
       exec:async(cmd:string,args:string[])=>{
-        expect([cmd,...args]).toEqual(['sh','-c',FIND,'chat','codex','123']);finds++;return {code:1,stdout:''};
+        expect([cmd,...args]).toEqual(['sh','-c',FIND,'chat','codex','123','receipt']);finds++;return {code:1,stdout:''};
       }
     });
     Object.assign(v,{path:null,thread:true,taskView:{},taskKey:{},endedLog:{path,kind:'codex'},
@@ -335,5 +370,25 @@ test('ended task reads its recorded log even after live session lookup failed', 
     expect(v.historical).toBe(true);expect(v.logWait.disposed).toBe(true);
     expect(v.chatRead.phase).toBe('ready');expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Saved worker reply']);
     expect({lookups,finds,reads}).toEqual({lookups:2,finds:1,reads:1});
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+test('a terminal generation changed after the log sample cannot publish old authority',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'chat-refresh-terminal-generation-'));
+  try{
+    const h=manualFixture(dir),{v,cx,path}=h;await v.readLatest(cx,false);
+    const old=v.conv,end=v.end,real=v.log;
+    appendFileSync(path,claudeLine('Uncommitted candidate','new'));
+    let changed=false;
+    v.log=async(args:string[])=>{
+      const r=await real(args);
+      if(!changed&&JSON.parse(args[2]).op==="reconcile"){changed=true;h.terminal.created_ms++;}
+      return r;
+    };
+    v.refreshChat(cx);await h.spawned.at(-1);
+    expect(v.chatRead.phase).toBe('stale');expect(v.conv).toBe(old);expect(v.end).toBe(end);
+    delete v.reset;v.log=real;
+    v.refreshChat(cx);await h.spawned.at(-1);
+    expect(v.chatRead.phase).toBe('ready');expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Already recorded','Uncommitted candidate']);
   }finally{rmSync(dir,{recursive:true,force:true});}
 });

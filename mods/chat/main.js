@@ -91,7 +91,7 @@ import { Dictation, BUN_PATH, warmAudio } from "./dictate.js";
 const DICT_SLOW = 5000;
 const UNREAD_APPROVAL = "Approval request details unavailable";
 const approvalTitle = title => title === "Claude asks for something the chat can't read" ? UNREAD_APPROVAL : title;
-import { openWorkerView, checkedTaskCore } from "./task-view.js";
+import { openWorkerView, checkedTaskCore, taskChatFailed } from "./task-view.js";
 import { activeTaskThread, updateTaskThread, threadIdentity } from "./task-thread-state.js";
 import { liveTaskTerminal } from "./core/task-owner.js";
 import { PanelHost, inner, openTaskThread, backToTasks, requestWorkerTerminal, THREAD, STACK as TASKS_STACK, BODY as THREAD_BODY, CHAT as THREAD_CHAT, TERM as THREAD_TERM, PR as THREAD_PR, BROWSER as THREAD_BROWSER } from "./panel.js";
@@ -6512,7 +6512,31 @@ export default class Chat extends View {
       }catch{}
       if(this.host)this.host.presentationMount=this.presentationMount;
     }
-    return inRender(() => this.draw(cx));
+    if (!this.inner || !this.thread) return inRender(() => this.draw(cx));
+    try {
+      const view = inRender(() => this.draw(cx));
+      const error = this.preparationError?.error ? "Chat messages could not be prepared." :
+        this.chatRead?.error && !this.logPending ? "Recorded messages could not be read." : null;
+      if (error) this.reportTaskChatFailure(error, cx);
+      else this.reportedTaskFailure = null;
+      return view;
+    } catch {
+      this.reportTaskChatFailure("Chat could not be displayed.", cx);
+      const t = theme();
+      return v_flex().size_full().items_center().justify_center().px(18).gap(8).text_color(t.foreground)
+        .child("Chat could not be displayed. Retry Chat or use Terminal.")
+        .child(button("task-chat-retry-render", "Retry Chat", { onClick: (_e, cx) => { this.refreshChat(cx); cx.notify(); } }));
+    }
+  }
+
+  reportTaskChatFailure(reason, cx) {
+    const want = activeTaskThread();
+    if (threadIdentity(want) !== threadIdentity(this.taskView) || want?.at !== this.taskView?.at ||
+        want?.mode !== "chat" || want.chatError || this.reportedTaskFailure === reason) return;
+    // Returning to Chat shows the failure/Refresh instead of immediately
+    // bouncing back to Terminal on the same cached error.
+    this.reportedTaskFailure = reason;
+    cx.timer.after(0, () => taskChatFailed(want, reason));
   }
 
   draw(cx) {
@@ -6812,25 +6836,31 @@ export default class Chat extends View {
             if ((this.scrollTop ?? 0) < top || (this.scrollTop ?? 0) >= top + (sizes[range.start] ?? 0)) this.scrollTop = top;
           }
           return rows.slice(range.start, range.end).map((x, j) => {
-            const flash = this.flash && (x.id === this.flash.id || String(x.id).startsWith(`${this.flash.id}:`));
-            const presented = this.permissionPresentation(prepared,x,permissionCurrent);
-            if (x.permission) {
-              // Row eligibility is for a mouse press; the most recent paint
-              // of any strip in the same card is for its keyboard sink.
-              const live = !!this.currentPermissionRow(prepared,x,permissionCurrent);
-              paintedPermissions.set(x.id,live);
-              paintedPermissions.set(x.blk,live);
-              if (presented.s.ctls) paintedPermissions.set(`${x.id}:actions`,presented.s.ctls.filter(c=>!c.disabled&&c.fn).map(c=>c.id));
+            try {
+              const flash = this.flash && (x.id === this.flash.id || String(x.id).startsWith(`${this.flash.id}:`));
+              const presented = this.permissionPresentation(prepared,x,permissionCurrent);
+              if (x.permission) {
+                // Row eligibility is for a mouse press; the most recent paint
+                // of any strip in the same card is for its keyboard sink.
+                const live = !!this.currentPermissionRow(prepared,x,permissionCurrent);
+                paintedPermissions.set(x.id,live);
+                paintedPermissions.set(x.blk,live);
+                if (presented.s.ctls) paintedPermissions.set(`${x.id}:actions`,presented.s.ctls.filter(c=>!c.disabled&&c.fn).map(c=>c.id));
+              }
+              return div().relative().w_full().h(sizes[range.start + j]).overflow_hidden()
+                // Find: rows with matches tinted, the current one more.
+                .when(lit.has(x.id), (el) => el.child(div().absolute().inset_0().rounded(10).bg(t.accent + (current?.id === x.id ? "38" : "14"))))
+                // Ids carry the width's generation, as the measurer's do: a reply's words keep the
+                // width they were first laid out at, so after a resize (a restart's first narrow
+                // frames) they'd stay narrow and tall, spilling under the next row.
+                .child(this.row(presented, t, `v${prepared.generation}-${prepared.revisions?.get(x.id)?.revision??0}-`))
+                .when(Boolean(flash), (el) => el.child(div().id(`flash-${x.id}`).absolute().inset_0().rounded(10).bg(t.accent + "26")
+                  .opacity(this.flash.on ? 1 : 0).transition("opacity", { duration: 1100, easing: "ease-out" })));
+            } catch (e) {
+              if (!this.inner || !this.thread) throw e;
+              this.reportTaskChatFailure("A Chat message could not be displayed.", cx);
+              return div().w_full().h(sizes[range.start + j]).overflow_hidden().child("Chat message unavailable.");
             }
-            return div().relative().w_full().h(sizes[range.start + j]).overflow_hidden()
-              // Find: rows with matches tinted, the current one more.
-              .when(lit.has(x.id), (el) => el.child(div().absolute().inset_0().rounded(10).bg(t.accent + (current?.id === x.id ? "38" : "14"))))
-              // Ids carry the width's generation, as the measurer's do: a reply's words keep the
-              // width they were first laid out at, so after a resize (a restart's first narrow
-              // frames) they'd stay narrow and tall, spilling under the next row.
-              .child(this.row(presented, t, `v${prepared.generation}-${prepared.revisions?.get(x.id)?.revision??0}-`))
-              .when(Boolean(flash), (el) => el.child(div().id(`flash-${x.id}`).absolute().inset_0().rounded(10).bg(t.accent + "26")
-                .opacity(this.flash.on ? 1 : 0).transition("opacity", { duration: 1100, easing: "ease-out" })));
           });
         })
           .track_scroll(this.scroll).size_full()

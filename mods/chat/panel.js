@@ -28,7 +28,7 @@ import { taskDot, ownProgress, estimated } from "./dot.js";
 import { busyAgain, onIt, readyWait, place, usageOf, usageLabel } from "./core/tasks.js";
 import { button, segmented, TEXT, RADIUS, toast, plainError } from "./ui.js";
 import { on as addonOn } from "./addons.js";
-import { openWorkerView, showTaskMode, reconcileTaskPanel } from './task-view.js';
+import { openWorkerView, showTaskMode, reconcileTaskPanel, taskChatFailed, checkedTaskCore } from './task-view.js';
 import { activeTaskThread, threadIdentity, updateTaskThread } from './task-thread-state.js';
 import { liveTaskTerminal } from './core/task-owner.js';
 import { taskHelpers } from './core/task-helpers.js';
@@ -114,6 +114,13 @@ async function pointTerm(addr, cx) {
   if (find(layout(), TERM)?.content?.terminal !== addr) throw new Error("Herdr didn't load the layout with this terminal.");
 }
 
+// Shared by the actual body and the inert materialization fixture.
+export function taskChatProblem(t, text, retry = null) {
+  const root = v_flex().id("task-thread").size_full().items_center().justify_center().px(18)
+    .gap(8).bg(t.background).text_size(TEXT.label).text_color(t.dim).child(text);
+  return retry ? root.child(button("task-chat-retry", "Retry Chat", { onClick: retry })) : root;
+}
+
 export class PanelHost {
   // Two copies: the header (head: true) and the body, which holds the nested chat.
   constructor(Chat, head) {
@@ -144,7 +151,7 @@ export class PanelHost {
     this.artsLane?.dispose();
     this.cur = want;
     this.selection = selection;
-    this.recordLane = want?.key ? new RefreshLane(selection) : null;
+    this.recordLane = want?.key && !want.metadataError ? new RefreshLane(selection) : null;
     this.artsLane = null;
     this.artsInput = null;
     this.artsAt = null;
@@ -361,17 +368,26 @@ export class PanelHost {
     const old = this.entity, oldChat = inner.chat;
     this.entity = null;
     inner.chat = null;
-    if (old) {
-      try { await oldChat?.close(cx); } catch {}
-      old.release();
+    try {
+      if (old) {
+        try { await oldChat?.close(cx); } catch {}
+        old.release();
+      }
+      const active = activeTaskThread();
+      if (selectionKey(active) !== selectionKey(want) || active?.mode === "terminal") { this.cur = null; return; }
+      this.cur = want;
+      this.rec = null;
+      this.swapError = null;
+      if (want?.terminal && !want.metadataError) this.entity = cx.new(this.Chat, { inner: true, thread: true, terminal: want.terminal, task: want.task, title: want.title,
+        log: want.log ?? null, key: want.key ?? null, historical: want.historical, feature: want.feature, taskView: want, presentationMount: this.presentationMount });
+    } catch {
+      this.cur = want;
+      this.swapError = "Chat could not be prepared.";
+      taskChatFailed(want, this.swapError);
+    } finally {
+      this.swapping = false;
+      cx.notify();
     }
-    if (wantId(activeTaskThread()) !== wantId(want)) { this.cur = null; this.swapping = false; cx.notify(); return; }
-    this.cur = want;
-    this.rec = null;
-    if (want?.terminal) this.entity = cx.new(this.Chat, { inner: true, thread: true, terminal: want.terminal, task: want.task, title: want.title,
-      log: want.log ?? null, key: want.key ?? null, historical: want.historical, feature: want.feature, taskView: want, presentationMount: this.presentationMount });
-    this.swapping = false;
-    cx.notify();
   }
 
   async close(cx) {
@@ -416,7 +432,7 @@ export class PanelHost {
   toTerminal(addr, cx) {
     const want = activeTaskThread();
     const selection = selectionKey(want);
-    if (this.busy || !want || want.historical || want.terminal !== addr) return;
+    if (this.busy || !want || want.historical || want.terminal !== addr || want.mode !== "terminal") return;
     updateTaskThread(want, { mode: "terminal" });
     this.busy = true;
     cx.notify();
@@ -424,16 +440,30 @@ export class PanelHost {
       try {
         if (find(layout(), TERM)?.content?.terminal !== addr) await pointTerm(addr, cx);
         if (selectionKey(activeTaskThread()) === selection && activeTaskThread()?.mode === "terminal") {
+          await checkedTaskCore(want.key.machine, want.featureOwner);
+          const result = await hc(["get", addr, "--json"]);
+          const actual = JSON.parse(result.stdout || "null");
+          if (result.code !== 0 || actual?.address !== addr || !liveTaskTerminal(actual, want.key, want) ||
+              want.workerStamp?.created_ms != null && actual.created_ms !== want.workerStamp.created_ms ||
+              want.workerStamp?.pid != null && actual.pid !== want.workerStamp.pid)
+            throw new Error("The selected task terminal is no longer live.");
+          await checkedTaskCore(want.key.machine, want.featureOwner);
+          if (selectionKey(activeTaskThread()) !== selection || activeTaskThread()?.mode !== "terminal") return;
+
           setShared("tasks.thread.termreq", null);
           updateTaskThread(want, { mode: 'terminal' });
           run("layout.select", { stack: BODY, child: TERM });
           run("pane.focus", { terminal: addr });
         }
       } catch (e) {
-        toast({ title: "Terminal didn't open", body: plainError(e), level: "error" });
+        if (selectionKey(activeTaskThread()) === selection) {
+          setShared("tasks.thread.termreq", null);
+          toast({ title: "Terminal didn't open", body: plainError(e), level: "error" });
+        }
+      } finally {
+        this.busy = false;
+        cx.notify();
       }
-      this.busy = false;
-      cx.notify();
     });
   }
 
@@ -451,10 +481,30 @@ export class PanelHost {
   // The body: the worker's chat (its terminal is the layout's own block beside it).
   renderBody(cx) {
     const want = activeTaskThread();
-    if (wantId(want) !== wantId(this.cur) && !this.swapping) {
+    // The temporary Chat block while the raw terminal pointer changes is
+    // only a placeholder. Do not start, parse or render a nested Chat here.
+    const t = theme();
+    const status = (text, retry) => taskChatProblem(t, text, retry);
+    if (want?.mode === "terminal" || want?.metadataError) {
+      // Retire a previous task's Chat even while this body is only a
+      // placeholder. Its cleanup is not awaited by the terminal controller.
+      if (this.entity && (wantId(want) !== wantId(this.cur) || want.metadataError) && !this.swapping) {
+        this.swapping = true;
+        cx.timer.after(0, cx => cx.spawn(async cx => this.swap(want, cx)));
+      }
+      if (want.mode === "terminal") return status(shared("tasks.thread.termreq") ? "Opening Terminal…" : "Terminal unavailable. Retry from the task header.");
+    }
+    if (want?.metadataError) return status("Task Chat unavailable: " + want.metadataError, (_e, cx) => cx.spawn(async () => {
+      await openWorkerView(want, { mode: "chat" });
+    }));
+    const retry = this.swapError && (want?.chatAttempt !== this.cur?.chatAttempt || want?.at !== this.cur?.at);
+    if ((wantId(want) !== wantId(this.cur) || retry || this.cur?.metadataError) && !this.swapping) {
       this.swapping = true;
       cx.timer.after(0, (cx) => cx.spawn(async (cx) => this.swap(want, cx)));
     }
+    if (this.entity && wantId(want) === wantId(this.cur) && inner.chat) inner.chat.taskView = want;
+    if (this.swapError && selectionKey(want) === selectionKey(this.cur) && !retry)
+      return status(this.swapError, () => showTaskMode(want, "chat"));
     // The model picker's Restart (shared "chat.restartreq"): a nested view isn't drawn again
     // when shared state changes, so the chat is asked to; it checks whether it's for it.
     const rr = shared("chat.restartreq");
@@ -463,11 +513,16 @@ export class PanelHost {
       const e = this.entity;
       cx.timer.after(0, (cx) => cx.notify(e));
     }
-    const t = theme();
-    return this.entity && wantId(want) === wantId(this.cur)
-      ? v_flex().id("task-thread").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13).child(this.entity)
-      : v_flex().id("task-thread").size_full().items_center().justify_center().px(18).bg(t.background).text_size(TEXT.label).text_color(t.dim)
-        .child(want?.note ?? (want ? "Opening…" : "Pick a task to see its chat."));
+    if (!this.entity || wantId(want) !== wantId(this.cur))
+      return status(want?.note ?? (want ? "Opening…" : "Pick a task to see its chat."));
+    try {
+      return v_flex().id("task-thread").size_full().min_h(0).bg(t.background).text_color(t.foreground).text_size(13).child(this.entity);
+    } catch {
+      this.cur = want;
+      this.swapError = "Chat could not be displayed.";
+      cx.timer.after(0, () => taskChatFailed(want, "Chat could not be displayed."));
+      return status(this.swapError, () => showTaskMode(want, "chat"));
+    }
   }
 
   // The worker's report (herdr-task status) or a provider retry's line, under the title (as its
@@ -536,10 +591,12 @@ export class PanelHost {
     if (term && (!live || find(layout(), TERM)?.content?.terminal !== addr) && !this.busy && !shared("tasks.thread.termreq")) cx.timer.after(0, () => { if (wantId(activeTaskThread()) === wantId(want)) showWorkerChat(); });
     // The chat's own way to the terminal (requestWorkerTerminal()).
     const rq = shared("tasks.thread.termreq");
-    if (rq?.identity === wantId(want) && !live) cx.timer.after(0, () => { if (wantId(activeTaskThread()) === wantId(want) && shared("tasks.thread.termreq")?.at === rq.at) showWorkerChat(); });
-    if (!this.busy && rq && rq.at !== this.termReqAt && rq.identity === wantId(want) && rq.terminal === addr && live) {
+    if (rq?.identity === wantId(want) && rq.selection === want?.at && !live) cx.timer.after(0, () => { if (wantId(activeTaskThread()) === wantId(want) && shared("tasks.thread.termreq")?.at === rq.at) showWorkerChat(); });
+    if (!this.busy && rq && rq.at !== this.termReqAt && rq.identity === wantId(want) && rq.selection === want?.at && rq.terminal === addr && live) {
       this.termReqAt = rq.at;
-      cx.timer.after(0, (cx) => this.toTerminal(addr, cx));
+      cx.timer.after(0, (cx) => {
+        if (shared("tasks.thread.termreq")?.at === rq.at) this.toTerminal(addr, cx);
+      });
     }
     // The second row, one switcher: Chat, Terminal (dim when the worker has ended), then the task's own views.
     const shownNow = this.busy ? TERM : find(layout(), BODY)?.active ?? CHAT;
@@ -552,7 +609,7 @@ export class PanelHost {
       cx.timer.after(0, () => { if (sameSelection()) showWorkerChat(); });
     const segs = [
       { key: "chat", label: "Chat", on: shownNow === CHAT, fn: () => { if (sameSelection()) showWorkerChat(); } },
-      { key: "term", label: "Terminal", on: shownNow === TERM, dead: !live, fn: (cx) => { if (sameSelection()) this.toTerminal(addr, cx); } },
+      { key: "term", label: "Terminal", on: shownNow === TERM, dead: !live, fn: () => { if (sameSelection()) showTaskMode(want, "terminal"); } },
       // No Files or Changes (SHEP-143): the space's side panels show those; a task's changes are its pull request's.
       ...(hasPr || shownNow === PR ? [{ key: "pr", label: "Pull request", on: shownNow === PR, fn: pick(PR) }] : []),
       // What its agent made (mods/task-artifacts): always there, counted once it has some.

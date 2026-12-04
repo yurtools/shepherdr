@@ -150,6 +150,36 @@ copy `test/fixtures/changes-refresh-native.js` as main.js before running
 `herdr-app check <scratch> --print-spec`. This check does not exercise
 deferred row rendering, real pointer/keyboard events, scroll or pixels.
 
+## Native task opening
+
+The keyed native drill-in re-reads its **task-list JSON**, not a provider
+transcript. Herdr App 0.1.20 declares a 1 MiB `readTextFile` ceiling and an
+8 MiB `exec` output ceiling. The task-opening reader in
+`lib/task-list-read.js` admits regular UTF-8 task lists up to 10 MiB
+(inclusive), checks a file identity/size receipt at each bounded chunk,
+and refuses incomplete, changed or malformed input. Ref-only lookup locates
+lists on the requested machine before the keyed read. This is not a change
+to the host, document editor, provider log paging, or aggregate inventory
+transport.
+
+A live task row can still open its exact existing terminal when that
+re-read fails, if the clicked row and the core's worker identity/owner are
+still verified. Cached metadata cannot enable Chat or task actions. The
+terminal request is owned by the task header; the body is an inert
+placeholder until it is safe to show Terminal. A failed nested Chat
+construction/read/preparation/render keeps the header usable and offers
+Terminal and an explicit Chat retry. An ambiguous, unverified or ended
+worker is never replaced or restarted by this fallback.
+
+`bun test service/task-open-limit.test.ts` runs the isolated native replays
+and executes the real bounded collector against synthetic files. The
+loopback-only `test/fixtures/task-open-web.ts` serves the built app with a
+synthetic task, Chat errors and a binary terminal stream bound to its exact
+chat key. `test/fixtures/task-open-native.js` (copied as `main.js` into a
+scratch Chat mod, `herdr-app check --print-spec` only) materializes the
+error/Retry and terminal placeholder descriptions, not native pixels or
+pointer events. No real task store, agent or terminal is required.
+
 ## Task helper activity
 
 A worker's own labelled reviewer/helper contributes to its task's Working state

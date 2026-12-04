@@ -81,6 +81,11 @@ mock.module("herdr", () => fakeHerdr({
   exec: async (bin: string, args: string[], opts: any) => {
     // Only the actual inspected read-only commands are accepted. Schedule
     // dispatch is recorded as a synthetic receipt, never a subprocess.
+    if (bin === "sh" && args[2] === "task-list") {
+      const hit = files.get(opts?.on ?? "")?.find(([name]) => name === args[4] + ".json");
+      const text = hit && JSON.stringify(hit[1]);
+      return c.read(wait,{code:0,stdout:JSON.stringify(text ? {stamp:["1","2","3","4","5"],size:Buffer.byteLength(text),offset:0,end:Buffer.byteLength(text),text} : {error:"The task list could not be read."}),stderr:""});
+    }
     if (bin === "sh" && args[0] === "-c" && args[1].includes("SHEP_TASKS") && /@@herdr-task-list@@|exec python3 -c/.test(args[1])) {
       const machine = opts?.on ?? "";
       reads.push({ at: c.t, machine });

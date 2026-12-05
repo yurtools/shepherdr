@@ -124,13 +124,19 @@ parsing and byte verification; switch milestones separate admission, placement,
 retirement and structural confirmation. `description-ready` is a JavaScript
 description milestone, not proof of a painted native frame. Healthy equal reads
 do not publish diagnostics; repeated identical failures are coalesced for one
-minute. Entries exclude commands, tool payloads and account credentials.
+minute. Switch observations also aggregate count, total duration and maximum
+duration for at most 16 fixed operation labels, separating core metadata,
+layout reads and Feature binding helpers. Durations include callback scheduling.
+Entries exclude command arguments, tool payloads and account credentials.
 
 An explicit switch retry can retire an obsolete receipt only when the host
 reported completed placement, the replacement is absent from both native and
 owner-document inventories, and the original sole pane, owner, geometry and
 Feature bindings still agree. Pending, lost and legacy unknown completions stay
 observation-only; a controller reload does not replay them automatically.
+An error-only structural response also remains uncertain: the host may have
+applied the command before reporting an error. It never authorizes another
+placement or retirement without an observed completion.
 
 Switching spaces retains the selected Task Chat's entity, prepared transcript,
 draft and viewport. The body keeps at most four Chats (one selected task per
@@ -619,8 +625,12 @@ the mutable tail and other replay state are copied before applying the
 suffix. A rewritten/dropped prefix or an earlier page rebuilds from the
 retained records. Long reconstruction yields after bounded record batches;
 a yielded read rechecks the retained byte receipt before committing.
-Native sub-readers keep their original scheduling. The existing per-reader
-read lane, source/session fences and page record budgets still apply.
+Native conversation replay yields after at most 64 records or a three-millisecond
+cooperative time target, checked after each record. This amortizes native wakeups
+for cheap records; expensive records still yield promptly. A single record can
+exceed the target. Each yield rechecks scope/closure before publication. The
+existing per-reader read lane, source/session fences and page record budgets
+still apply.
 
 Compat indexes the current task snapshot by exact recorded owner,
 machine/folder and task ID, including ambiguous ref handling. Its prepared

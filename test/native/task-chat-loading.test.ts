@@ -1,13 +1,13 @@
 // Run in its own preloaded Bun process. The actual PanelHost creates a Chat
 // with its actual init, but only the transcript/controller work is driven.
 // No live host, task helper, provider, permission, or agent action.
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeHerdr } from "../../service/fake-herdr";
 import { element, fakeGpuiBase, fakeGpuiKit, handler } from "../../service/fake-gpui";
-import { FIND, LOG, records } from "../../core/chat-log.js";
+import { Conversation, FIND, LOG, records } from "../../core/chat-log.js";
 import { bindChatMount, layoutMount } from "../../mods/chat/presentation.js";
 
 const t = { foreground: "#fff", background: "#111", dim: "#aaa", muted: "#aaa", border: "#444", surface: "#222", hover: "#333" };
@@ -82,6 +82,33 @@ mock.module("gpui-base", () => fakeGpuiBase());
 (globalThis as any).localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
 const { default: Chat } = await import("../../mods/chat/main.js");
 const { PanelHost, inner } = await import("../../mods/chat/panel.js");
+
+test('native replay batches cheap records while preserving the exact conversation and private publication',async()=>{
+ const input=Array.from({length:1000},(_,i)=>({kind:'J',off:i,data:message('Replay '+i).trim()}));
+ const expected=new Conversation('codex');expected.feed(input);
+ expect(expected.items.at(-1)?.text).toBe('Replay 999');
+ const chat:any=Object.create(Chat.prototype);Object.assign(chat,{kind:'codex',records:[],readEpoch:1,own:new Set(['own']),historyClosed:false});
+ const clock=spyOn(Date,'now').mockReturnValue(0);let wakeups=0;
+ try {
+  const next=await chat.rebuild(input,{sleep:async()=>{wakeups++;expect(chat.conv).toBeUndefined();}});
+  expect(next.conv.items).toEqual(expected.items);expect([...next.own]).toEqual(['own']);
+  expect(wakeups).toBeGreaterThan(0);expect(wakeups).toBeLessThan(20);expect(chat.conv).toBeUndefined();
+ }finally{clock.mockRestore();}
+});
+
+test('expensive replay records yield at the time target and retire before publication on scope change',async()=>{
+ let tick=0,feeds=0,wakeups=0;
+ const candidate=new Conversation('codex'),feed=candidate.feed.bind(candidate);
+ candidate.feed=(records:any)=>{feeds++;tick+=4;return feed(records);};
+ const original={fork:()=>candidate},chat:any=Object.create(Chat.prototype);
+ Object.assign(chat,{kind:'codex',conv:original,records:[],readEpoch:1,own:new Set(),historyClosed:false});
+ const input=Array.from({length:100},(_,i)=>({kind:'J',off:i,data:message('Costly '+i).trim()}));
+ const clock=spyOn(Date,'now').mockImplementation(()=>tick);
+ try {
+  const next=await chat.rebuild(input,{sleep:async()=>{wakeups++;expect(feeds).toBe(1);chat.readEpoch++;}});
+  expect(next).toBeNull();expect(wakeups).toBe(1);expect(chat.conv).toBe(original);expect(chat.records).toEqual([]);
+ }finally{clock.mockRestore();}
+});
 
 function cxFor() {
   const timers: any[] = [], spawned: any[] = [], notifications = { count: 0 };

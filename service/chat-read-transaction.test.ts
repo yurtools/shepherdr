@@ -67,7 +67,7 @@ test('native verified append replays the new suffix rather than the retained pre
 test('native rewrite, dropped prefix and earlier history reconstruct the exact supplied records', async () => {
   for (const mode of ['rewrite','drop','earlier']) {
     const h = host();
-    const original = records(wire('P',0,999,Array.from({length: 32}, (_, i) => record(i)).join('')).stdout).records;
+    const original = records(wire('P',0,999,Array.from({length: 128}, (_, i) => record(i)).join('')).stdout).records;
     h.v.records = original; h.v.conv = new Conversation('codex'); h.v.conv.feed(original);
     const replacement = records(wire('P',0,999,record(99,original[8].off)).stdout).records[0];
     const recs = mode === 'rewrite' ? original.map((r: any,i: number)=>i===8?replacement:r)

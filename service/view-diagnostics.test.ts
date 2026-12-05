@@ -17,3 +17,14 @@ test('failures preserve useful reason with redaction, bounded storage and quiet 
  clock+=60001;viewTrace('chat-read',{terminal:'worker',pid:39},()=>clock).finish('error','Read interrupted: Bearer PRIVATE password=PRIVATE');expect(writes).toBe(before+1);
  broken=true;expect(()=>viewTrace('chat-read',{},()=>clock).finish('ready')).not.toThrow();
 });
+test('operation timings aggregate bounded labels and preserve results and failures',async()=>{
+ const trace=viewTrace('native-switch',{},()=>clock);
+ expect(await trace.measure('core-get',async()=>{clock+=25;return 'verified';})).toBe('verified');
+ await expect(trace.measure('core-get',async()=>{clock+=10;throw Error('fixture refusal');})).rejects.toThrow('fixture refusal');
+ for(let i=0;i<25;i++)await trace.measure('operation-'+i,async()=>{clock++;});
+ expect(writes).toBe(0);trace.finish('error','fixture refusal');
+ const row=state.get(VIEW_DIAGNOSTICS)[0];expect(row.operations).toHaveLength(16);
+ expect(row.operations[0]).toEqual({operation:'core-get',count:2,ms:35,maxMs:25});
+ await trace.measure('core-get',async()=>{clock+=100;});
+ expect(row.operations[0].ms).toBe(35);expect(writes).toBe(1);
+});

@@ -1960,10 +1960,15 @@ export default class Chat extends View {
     // Native outbox settlement can remove `from` from an earlier user row.
     // Keep that presentation mutation private to the candidate as well.
     if(append)conv.items=conv.items.map(item=>item.kind==="user"&&Object.hasOwn(item,"from")?{...item}:item);
-    let n=0;
+    let n=0,slice=Date.now();
     for(let i=append?previous.length:0;i<recs.length;i++){
       conv.feed([recs[i]]);
-      if(++n%8===0){await cx.sleep(0);if(epoch!==this.readEpoch||this.historyClosed)return null;}
+      // Cheap records can share a wakeup; expensive records still yield at the
+      // cooperative time target. Bound both work and time between scope checks.
+      if(++n%64===0||Date.now()-slice>=3){
+        await cx.sleep(0);if(epoch!==this.readEpoch||this.historyClosed)return null;
+        slice=Date.now();
+      }
     }
     // Settle against the candidate before publishing either its data or offsets.
     // If decoding/settling throws, pull retries the same page/tail next time.

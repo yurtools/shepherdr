@@ -28,7 +28,7 @@ class Host {
   peakActive = 0; unsafe = 0; launches = 0; selectionChange: (() => void) | null = null;
   beforeExec: ((cmd: string) => void) | null = null; afterLabel: (() => void) | null = null;
   holdGet: (() => Promise<void>) | null = null;
-  commands: string[] = []; reusedReceipt = "";
+  commands: string[] = []; reusedReceipt = ""; errorAfterApply = "";
   // The installed host maintains herdr.space for mounted terminals; parking
   // removes it. Keep/park may change that label before the next full hc get.
   mountLabels = false;
@@ -162,7 +162,7 @@ class Host {
       };
       if (cmd !== this.neverApply) this.later(this.placementDelay,mount);
       this.selectionChange?.();
-      return this.missingReceipt === cmd ? lost() : ok({ pane:this.reusedReceipt||pane, pending: !!this.placementDelay });
+      return this.errorAfterApply===cmd?rejected():this.missingReceipt === cmd ? lost() : ok({ pane:this.reusedReceipt||pane, pending: !!this.placementDelay });
     }
     if (cmd === "terminal.park") {
       const p = this.ps.find(p=>p.terminal===d.terminal)!;
@@ -398,12 +398,13 @@ test("implicit keep placed beside the wrong sibling in the original tab is not r
   h.wrongSibling=true;press();await h.drain();
   expect(h.errors[0]).toMatch(/different pane|geometry changed/);expect(count("label")).toBe(0);expect(count("pane.close")).toBe(0);untouched();
 });
-test("rejected placement can retry; lost or unmounted pending placement never dispatches twice",async()=>{
+test("error-only, lost or unmounted pending placement never dispatches twice",async()=>{
   for (const from of ["chat","terminal"]){
     const placement=from==="chat"?"terminal.keep":"pane.split", retirement=from==="chat"?"pane.close":"terminal.park";
     setup(from);h.refusal=placement;press();await h.drain();
-    expect(h.getRecord()).toBeUndefined();expect(count(retirement)).toBe(0);
-    h.refusal="";h.errors=[];press();await h.drain();success(from==="chat"?"terminal":"chat");
+    expect(h.getRecord()?.phase).toBe('uncertain');expect(count(retirement)).toBe(0);
+    h.refusal="";h.errors=[];press();await h.drain();
+    expect(count(placement)).toBe(1);expect(count(retirement)).toBe(0);untouched();
     setup(from);h.missingReceipt=placement;h.neverApply=placement;press();await h.drain();
     expect(h.getRecord()?.phase).toBe("uncertain");press();await h.drain();
     expect(count(placement)).toBe(1);expect(count(retirement)).toBe(0);untouched();
@@ -412,10 +413,11 @@ test("rejected placement can retry; lost or unmounted pending placement never di
   expect(h.getRecord()?.phase).toBe("uncertain");expect(count("pane.close")).toBe(0);
   h.advance(5000);h.select("old");h.errors=[];press();await h.drain();success("terminal");expect(count("terminal.keep")).toBe(1);
 });
-test("rejected park, unknown park, delayed label and refused/false Feature receipt leave both safe views",async()=>{
+test("error-only park, unknown park, delayed label and refused/false Feature receipt leave both safe views",async()=>{
   setup("terminal");h.refusal="terminal.park";press();await h.drain();
-  expect(h.ps.filter(p=>p.tab==="tab")).toHaveLength(2);expect(h.getRecord()?.retirement).toBe("rejected");
-  h.refusal="";h.errors=[];h.select("old");press();await h.drain();success("chat");expect(count("pane.split")).toBe(1);
+  expect(h.ps.filter(p=>p.tab==="tab")).toHaveLength(2);expect(h.getRecord()?.retirement).toBe("issued");
+  h.refusal="";h.errors=[];h.select("old");press();await h.drain();
+  expect(h.getRecord()?.phase).toBe('uncertain');expect(count("pane.split")).toBe(1);expect(count('terminal.park')).toBe(1);untouched();
   setup("terminal");h.neverApply="terminal.park";press();await h.drain();
   h.select("old");press();await h.drain();expect(count("terminal.park")).toBe(1);expect(h.getRecord()?.phase).toBe("uncertain");
   for(const fault of ["label","labelNoop","feature-update","badBind","selection"]){
@@ -425,6 +427,24 @@ test("rejected park, unknown park, delayed label and refused/false Feature recei
     press();await h.drain();
     expect(count("pane.close")).toBe(0);expect(h.ps.some(p=>p.pane==="old")).toBe(true);expect(h.getRecord()?.phase).toBe("uncertain");untouched();
   }
+});
+test('an error response after creating the replacement preserves the issued intent and both views',async()=>{
+ for(const from of ['chat','terminal']){
+  setup(from);const command=from==='chat'?'terminal.keep':'pane.split';h.errorAfterApply=command;
+  press();await h.drain();expect(h.ps.filter(p=>p.tab==='tab')).toHaveLength(2);
+  expect(h.getRecord()?.phase).toBe('uncertain');expect(h.getRecord()?.placement).toBe('issued');
+  h.select('old');press();await h.drain();expect(count(command)).toBe(1);
+  expect(count('pane.close')).toBe(0);expect(count('terminal.park')).toBe(0);untouched();
+ }
+});
+test('legacy rejected receipts are unknown completions and cannot authorize another structural command',async()=>{
+ for(const stage of ['placement','retirement']){
+  setup('terminal');const command=stage==='placement'?'pane.split':'terminal.park';h.refusal=command;
+  press();await h.drain();h.set(KEY,{[h.agent.address]:{...h.getRecord(),[stage]:'rejected'}});
+  h.refusal='';h.errors=[];h.select('old');press();await h.drain();
+  expect(h.getRecord()?.phase).toBe('uncertain');expect(h.getRecord()?.[stage]).toBe('issued');
+  expect(count(command)).toBe(1);untouched();
+ }
 });
 test("source closes, connection unavailable, identity replaces, or controller reloads after admission",async()=>{
   for (const fault of ["close","disconnect","replace","reload"]){

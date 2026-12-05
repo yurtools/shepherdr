@@ -1,6 +1,7 @@
 // Native sidebar only. A reconnect is a local interactive hc login, not a
 // remove/add, SSH probe, update, or retry loop. The core owns authentication.
 import { RefreshLane } from "./core/pane-refresh.js";
+import { observeCore } from "./core/core-observation.js";
 
 const LOGIN_LABEL = "shepherdr.machine-login";
 const LINK_LABEL = "shepherdr.machine-link";
@@ -50,8 +51,8 @@ export class MachineLinks {
 
   get pending() { return this.active.size > 0 || this.busy.size > 0; }
 
-  async list(args, field) {
-    const r = await this.hc(args);
+  async list(args, field, current = () => false) {
+    const r = await observeCore(this.hc,args,current);
     if (r.code !== 0) throw Error("Core list unavailable");
     const rows = JSON.parse(r.stdout)?.[field];
     if (!Array.isArray(rows)) throw Error("Invalid core list");
@@ -64,13 +65,13 @@ export class MachineLinks {
     const lane = this.lane, flight = this.reading;
     const task = lane.request(async ticket => {
       try {
-        const machines = (await this.list(["machine", "ls", "--json"], "machines")).filter(m => !m?.temporary);
+        const machines = (await this.list(["machine", "ls", "--json"], "machines",()=>lane.current(ticket))).filter(m => !m?.temporary);
         if (machines.some(m => !m || typeof m.name !== "string" || !m.name ||
             typeof m.state !== "string" || m.id != null && typeof m.id !== "string" ||
             m.why != null && typeof m.why !== "string") ||
             new Set(machines.map(m => m.name)).size !== machines.length)
           throw Error("Invalid machine registry");
-        const terms = await this.list(["ls", "--label", `${LOGIN_LABEL}=1`, "--json"], "terminals");
+        const terms = await this.list(["ls", "--label", `${LOGIN_LABEL}=1`, "--json"], "terminals",()=>lane.current(ticket));
         if (terms.some(t => !t || typeof t.state !== "string" || typeof t.address !== "string" ||
             t.state === "live" && (typeof t.name !== "string" || !t.labels || typeof t.labels !== "object" || Array.isArray(t.labels))) ||
             new Set(terms.map(t => t.address)).size !== terms.length)

@@ -46,7 +46,14 @@ const chat = () => {
   c.row = () => el();
   return c;
 };
-const cx: any = { notify: () => {} };
+const measurementJobs: any[] = [];
+const cx: any = { notify: () => {}, timer: { after(_ms:number, fn:Function) {
+  const job: {fn:Function|null,cancel:()=>void}={fn,cancel(){job.fn=null;}};measurementJobs.push(job);return job;
+} } };
+function measured(fn:Function,size:any) {
+  fn(size,cx);
+  while(measurementJobs.length){const job=measurementJobs.shift();job.fn?.(cx);}
+}
 
 describe("the window's chat at Herdr's zoom (GitHub #759)", () => {
   beforeEach(() => { comfortable = false; for (const k of Object.keys(handlers)) delete handlers[k]; });
@@ -56,7 +63,7 @@ describe("the window's chat at Herdr's zoom (GitHub #759)", () => {
       zoom = z;
       const c = chat();
       c.measurer([{ id: "a", kind: "text" }], ["a"], theme);
-      handlers.size[0]({ width: 600 * z, height: 100 * z }, cx);
+      measured(handlers.size[0],{ width: 600 * z, height: 100 * z });
       expect(c.heights.get("a")).toBeCloseTo(100);
     });
 
@@ -150,8 +157,8 @@ test("an old-width measurement cannot overwrite the resized reply's height",()=>
  zoom=1;handlers.size=[];const c=chat();const row:any={id:'long',kind:'agent',text:'long reply'};
  c.measurer([row],['key'],theme);const old=handlers.size[0];
  c.measureGen++;c.width=400;c.heights.clear();c.measuredAt.clear();handlers.size=[];
- c.measurer([row],['key'],theme);handlers.size[0]({width:400,height:1800},cx);
- old({width:600,height:23},cx);expect(c.heights.get('key')).toBe(1800);
+ c.measurer([row],['key'],theme);measured(handlers.size[0],{width:400,height:1800});
+ measured(old,{width:600,height:23});expect(c.heights.get('key')).toBe(1800);
 });
 test("Show more after a preview resize remeasures the reply instead of restoring its cached placeholder",()=>{
  zoom=1;comfortable=false;handlers.size=[];const c=chat();c.findQuery=()=>'';c.opened=new Set();c.results=new Map();c.unfolded=new Set(['reply']);c.scroll={scroll_to_item(){}};
@@ -162,12 +169,12 @@ test("Show more after a preview resize remeasures the reply instead of restoring
  c.toggleFold(fold,[other,row,fold]);c.toggleFold({...fold,open:false},[other,{...row,clip:420},fold]);
  const freshKey=c.key(row);expect(freshKey).not.toBe(oldKey);expect(c.heights.has(oldKey)).toBe(false);expect(c.heights.get(otherKey)).toBe(90);
  c.width=400;c.measureGen++;c.measurer([row],[freshKey],theme);expect(handlers.size).toHaveLength(1);
- handlers.size[0]({width:400,height:2500},cx);expect(c.heights.get(freshKey)).toBe(2500);expect(c.unfolded.has('reply')).toBe(true);
+ measured(handlers.size[0],{width:400,height:2500});expect(c.heights.get(freshKey)).toBe(2500);expect(c.unfolded.has('reply')).toBe(true);
 });
 test("a delayed callback from before collapse cannot restore an obsolete expanded-row height",()=>{
  zoom=1;handlers.size=[];const c=chat();c.findQuery=()=>'';c.opened=new Set();c.results=new Map();c.unfolded=new Set(['reply']);c.scroll={scroll_to_item(){}};
  const row:any={id:'reply',blk:'reply',kind:'agent',text:'Long reply'},fold:any={id:'fold:reply',of:'reply',blk:'reply',kind:'fold'};const key=c.key(row);
- c.measurer([row],[key],theme);const old=handlers.size[0];c.toggleFold(fold,[row,fold]);old({width:600,height:23},cx);expect(c.heights.has(key)).toBe(false);expect(c.measuredAt.has(key)).toBe(false);
+ c.measurer([row],[key],theme);const old=handlers.size[0];c.toggleFold(fold,[row,fold]);measured(old,{width:600,height:23});expect(c.heights.has(key)).toBe(false);expect(c.measuredAt.has(key)).toBe(false);
 });
 
 test("expanded and folded replies leave wheel scrolling to the conversation list",()=>{
@@ -241,8 +248,8 @@ test("native expanded viewer owns wheel, keyboard, drag and zoom; resize clamps 
 
 test("a long reply keeps its estimated space until native Markdown finishes, even after the old settling deadline",()=>{
  zoom=1;comfortable=false;handlers.size=[];const c=chat(),row={id:'long',kind:'agent',text:'A paragraph with visible words. '.repeat(200)};
- c.measurer([row],['expanded'],theme);handlers.size[0]({width:600,height:23.2},cx);
+ c.measurer([row],['expanded'],theme);measured(handlers.size[0],{width:600,height:23.2});
  expect(c.heights.has('expanded')).toBe(false);expect(c.measuredAt.has('expanded')).toBe(false);
  handlers.size=[];c.measurer([row],['expanded'],theme);expect(handlers.size).toHaveLength(1);
- handlers.size[0]({width:600,height:1800},cx);expect(c.heights.get('expanded')).toBe(1800);expect(c.measuredAt.has('expanded')).toBe(true);
+ measured(handlers.size[0],{width:600,height:1800});expect(c.heights.get('expanded')).toBe(1800);expect(c.measuredAt.has('expanded')).toBe(true);
 });

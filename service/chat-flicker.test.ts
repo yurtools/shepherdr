@@ -1,10 +1,11 @@
 import { expect, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { historyHost } from './chat-preparation.test';
-import { element } from './fake-gpui';
+import { element, built, handler } from './fake-gpui';
 import * as mentions from '../core/mentions.js';
 import { equal } from '../core/chat-preparation.js';
 import { taskTimelineInputs } from '../mods/chat/task-timeline.js';
+import { nativeLiveBridge } from '../test/fixtures/native-live-bridge';
 
 const source = readFileSync(new URL('../mods/chat/main.js', import.meta.url), 'utf8');
 const items = () => Array.from({ length: 320 }, (_, i) => ({ id: `m${i}`, kind: i % 3 ? 'agent' : 'user',
@@ -12,13 +13,100 @@ const items = () => Array.from({ length: 320 }, (_, i) => ({ id: `m${i}`, kind: 
 
 // Run the actual deferred native list callback after render has returned. This
 // verifies the one-element-per-requested-row contract, not GPUI scheduling.
-export function deferred(h: any, prepared: any) {
+export function deferred(h: any, prepared: any, inRender: Function = (fn: Function) => fn()) {
   const at = source.indexOf('(range) => {', source.indexOf('v_virtual_list("chat-rows"'));
   const end = source.indexOf('\n        })', at);
   const callback = source.slice(at, end + 10).replace(/\)$/, '');
-  return new Function('prepared', 'rows', 'sizes', 'lit', 'current', 't', 'div', 'paintedPermissions',
-    `return (${callback});`).call(h.v, prepared, prepared.rows, prepared.sizes, new Set(), null, {}, () => element(),new Map([['authority',h.v.decisionRevision]]));
+  return new Function('prepared', 'rows', 'sizes', 'lit', 'current', 't', 'div', 'paintedPermissions','inRender',
+    `return (${callback});`).call(h.v, prepared, prepared.rows, prepared.sizes, new Set(), null, {}, () => element(),new Map([['authority',h.v.decisionRevision]]),inRender);
 }
+
+test('deferred row painting copies each live inventory once per synchronous callback', () => {
+  let reads=0;const bridge=nativeLiveBridge(()=>{reads++;return [];});
+  const h=historyHost(items());h.request();h.drain();
+  const plan=h.v.history.snapshot;
+  h.v.historyVisible=()=>{bridge.terminals();return true;};
+  h.v.historyCurrent=()=>{bridge.terminals();return true;};
+  h.v.permissionContextCurrent=()=>{bridge.terminals();return true;};
+  h.v.permissionPresentation=(_plan:any,row:any)=>{bridge.terminals();return row;};
+  h.v.row=()=>{bridge.terminals();return element();};
+  const paint=deferred(h,plan,bridge.inRender);
+  expect(paint({start:0,end:20})).toHaveLength(20);expect(reads).toBe(1);
+  expect(paint({start:0,end:20})).toHaveLength(20);expect(reads).toBe(2);
+  bridge.terminals();expect(reads).toBe(3); // no snapshot retained for a later action
+});
+
+test('deferred measurements skip equal heights and share fresh inventories before geometry writes', () => {
+  const reads:Record<string,number>={};
+  const bridge=nativeLiveBridge(name=>{reads[name]=(reads[name]??0)+1;return [];});
+  const h=historyHost(items(),undefined,undefined,{inRender:bridge.inRender});
+  h.request();h.drain();const plan=h.v.history.snapshot;
+  h.v.range={start:0,end:20};h.v.row=()=>element();
+  let current=true;
+  h.v.historyCurrent=()=>{bridge.terminals();bridge.terminals();bridge.panes();bridge.panes();return current;};
+  built.length=0;h.v.measurer(plan.rows,plan.keys,{});
+  const resize=built.map(e=>handler(e,'on_size_change')).find(Boolean)!;
+  const key=plan.keys[0];
+  resize({height:120},h.cx);
+  expect(reads).toEqual({});h.drain();
+  expect(reads).toEqual({terminals:1,panes:1});expect(h.v.heights.get(key)).toBe(120);
+  const notifications=h.stats.notifies;
+  resize({height:120},h.cx);
+  expect(reads).toEqual({terminals:1,panes:1});expect(h.stats.notifies).toBe(notifications);
+  current=false;resize({height:140},h.cx);h.drain();
+  expect(reads).toEqual({terminals:2,panes:2});expect(h.v.heights.get(key)).toBe(120);
+  current=true;h.v.measureGen=1;resize({height:160},h.cx);h.drain();
+  expect(h.v.heights.get(key)).toBe(120);expect(reads).toEqual({terminals:2,panes:2});
+});
+
+test('a row measurement burst validates inventories and notifies once per deferred batch', () => {
+  let reads=0,checks=0;const bridge=nativeLiveBridge(()=>{reads++;return [];});
+  const h=historyHost(items(),undefined,undefined,{inRender:bridge.inRender});h.request();h.drain();
+  const plan=h.v.history.snapshot;h.v.row=()=>element();
+  h.v.historyCurrent=()=>{checks++;bridge.terminals();bridge.terminals();return true;};
+  built.length=0;h.v.measurer(plan.rows,plan.keys,{});
+  const callbacks=built.map(e=>handler(e,'on_size_change')).filter(Boolean);
+  expect(callbacks).toHaveLength(8);const before=h.stats.notifies;
+  for(const resize of callbacks)resize!({height:137},h.cx);
+  expect(reads).toBe(0);expect(h.stats.notifies).toBe(before);
+  h.drain();expect(reads).toBe(1);expect(checks).toBe(1);expect(h.stats.notifies).toBe(before+1);
+  for(const resize of callbacks)resize!({height:137},h.cx);h.drain();
+  expect(reads).toBe(1);expect(h.stats.notifies).toBe(before+1);
+});
+
+test('measurement batches are bounded and discard superseded rows, widths and closed histories', () => {
+  const h=historyHost(items());h.request();h.drain();const plan=h.v.history.snapshot;
+  for(let i=0;i<130;i++)h.v.queueMeasurement({key:plan.keys[i],row:plan.rows[i],height:10000,prepared:plan,generation:h.v.measureGen,revision:0},h.cx);
+  h.one();expect(h.v.measurementPending.size).toBe(66);
+  h.one();expect(h.v.measurementPending.size).toBe(2);h.drain();expect(h.v.measurementPending.size).toBe(0);
+  const key=plan.keys[0],row=plan.rows[0];
+  h.v.queueMeasurement({key,row,height:9999,prepared:plan,generation:h.v.measureGen,revision:0},h.cx);
+  h.v.rowRevisions.set(row.id,{revision:1});h.drain();expect(h.v.heights.get(key)).toBe(10000);
+  h.v.queueMeasurement({key,row,height:9998,prepared:plan,generation:h.v.measureGen,revision:1},h.cx);
+  h.v.measureGen++;h.drain();expect(h.v.heights.get(key)).toBe(10000);
+  h.v.queueMeasurement({key,row,height:9997,prepared:plan,generation:h.v.measureGen,revision:1},h.cx);
+  h.v.clearHistory(true);h.drain();expect(h.v.heights.get(key)).toBe(10000);expect(h.v.measurementPending.size).toBe(0);
+});
+
+test('a newer measurement returning to the committed height cancels an unflushed change', () => {
+  const h=historyHost(items());h.request();h.drain();const plan=h.v.history.snapshot;h.v.row=()=>element();
+  built.length=0;h.v.measurer(plan.rows,plan.keys,{});
+  const resize=built.map(e=>handler(e,'on_size_change')).find(Boolean)!;const key=plan.keys[0];
+  h.v.heights.set(key,120);resize({height:140},h.cx);resize({height:120},h.cx);h.drain();
+  expect(h.v.heights.get(key)).toBe(120);
+});
+
+test('hidden measurement construction waits for the successor while preserving displayed geometry', () => {
+  const h=historyHost(items());h.request();h.drain();const old=h.v.history.snapshot;
+  old.measure(old.rows[0].id,old.keys[0],120,1);h.v.row=()=>element();
+  h.v.conv={items:[...h.v.conv.items,{id:'new',kind:'agent',text:'Latest words'}]};h.request();
+  built.length=0;h.v.measurer(old.rows,old.keys,{});
+  expect(built.some(e=>handler(e,'on_size_change'))).toBe(false);
+  expect(h.v.history.snapshot===old).toBe(true);expect(old.sizes[0]).toBe(120);
+  h.drain();const next=h.v.history.snapshot;
+  built.length=0;h.v.measurer(next.rows,next.keys,{});
+  expect(built.some(e=>handler(e,'on_size_change'))).toBe(true);
+});
 
 test('task and approval changes retain the displayed timeline while stale actions are refused', () => {
   const h = historyHost(items()); h.v.row = () => element(); h.request(); h.drain();
@@ -65,9 +153,18 @@ test('a deferred old frame cannot change scroll state, and genuine session chang
   Object.assign(h.v, { scrollTop: 900, range: { start: 40, end: 45 } });
   expect(render({ start: 1, end: 4 })).toHaveLength(3);
   expect(h.v.scrollTop).toBe(900); expect(h.v.range).toEqual({ start: 40, end: 45 });
-  h.v.path = 'different-session'; expect(render({ start: 1, end: 4 })).toEqual([]);
-  expect(h.request()).toBeNull(); h.drain(); expect(h.v.history.snapshot).not.toBe(plan);
-  h.v.path = 'fixture'; h.v.clearHistory(); expect(render({ start: 1, end: 4 })).toEqual([]);
+  const blanks=()=>{
+    const nodes=render({start:1,end:4});expect(nodes).toHaveLength(3);
+    nodes.forEach((node:any,i:number)=>{
+      expect(node.kids).toEqual([]);
+      expect(node.calls.find(([name]:any)=>name==='h')?.[1]).toEqual([plan.sizes[i+1]]);
+      expect(node.calls.some(([name]:any)=>String(name).startsWith('on_'))).toBe(false);
+    });
+    expect(h.v.scrollTop).toBe(900);expect(h.v.range).toEqual({start:40,end:45});
+  };
+  h.v.path='different-session';h.v.row=()=>{throw Error('stale content painted');};blanks();
+  expect(h.request()).toBeNull();h.drain();expect(h.v.history.snapshot).not.toBe(plan);
+  h.v.path='fixture';h.v.clearHistory();blanks();
 });
 
 test('updated project metadata preserves the same conversation; actual agent and pane changes discard it', () => {

@@ -33,7 +33,7 @@ DENIED = 'This machine is preparing for reboot. Managed starts are held.'
 DISARMED = 'Automatic managed work needs deliberate rearming after preparation.'
 BUSY = 'Another managed operation is unresolved on this owner. Inspect admission status before retrying.'
 SCHEDULER_PASSES = ('task-tick', 'scheduler-pass')
-TASK_HANDOFF = ('task-add', 'task-start')
+TASK_HANDOFF = ('task-add', 'task-start', 'task-merge', 'task-accept')
 # Owner task calls have a 30 s outer window budget (linked actions also
 # have a pending-job receipt). Allow a normal scheduler round to finish,
 # not an unbounded wait on a slow provider or an unresolved journal.

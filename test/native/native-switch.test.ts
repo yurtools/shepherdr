@@ -623,3 +623,35 @@ test("synthetic trace metrics: 20 each direction, idle and bounded-delay/burst",
     expect(structural).toBe(40);expect(peak).toBe(1);expect(failures).toBe(0);expect(unsafe).toBe(0);
   }
 });
+
+test('one unavailable metadata observation after placement does not strand the verified switch',async()=>{
+  for(const from of ['chat','terminal']){
+    setup(from);const hc=h.hc.bind(h);let failed=false;
+    h.hc=async args=>{
+      if(args[0]==='get'&&h.getRecord()?.placement==='ack'&&!failed){
+        failed=true;h.note('get-unavailable');return {code:5,stdout:'',stderr:JSON.stringify({error:{kind:'unavailable',message:'fixture transport unavailable'}})};
+      }
+      return hc(args);
+    };
+    press();await h.drain();
+    expect(failed).toBe(true);success(from==='chat'?'terminal':'chat');
+    expect(count('terminal.keep')+count('pane.split')).toBe(1);
+    expect(count('pane.close')+count('terminal.park')).toBe(1);untouched();
+  }
+});
+
+test('persistent unavailable reads are bounded and an owner change cannot authorize a retry',async()=>{
+  for(const changed of [false,true]){
+    setup();let calls=0;
+    h.hc=async args=>{
+      expect(args[0]).toBe('get');calls++;
+      if(changed)h.agent.pid++;
+      return {code:5,stdout:'',stderr:JSON.stringify({error:{kind:'unavailable',message:'fixture unavailable'}})};
+    };
+    press();await h.drain();
+    expect(h.errors.length).toBe(1);
+    expect(calls).toBe(changed?1:2);
+    expect(count('terminal.keep')+count('pane.split')).toBe(0);
+    expect(count('pane.close')+count('terminal.park')).toBe(0);
+  }
+});

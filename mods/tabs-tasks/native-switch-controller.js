@@ -6,6 +6,8 @@ import { foregroundKind, remoteConnection } from "./core/remote-session.js";
 import { switchState, authorizeSwitchViewport } from "./native-switch.js";
 import { nativeGeometry, replacementPlan, replacementMatches } from "./native-switch-geometry.js";
 
+import { observeCore } from "./core/core-observation.js";
+
 const LABEL = "herdr.chat";
 const { same, unique, fail, journal, active, location, selection, companionRows,
   stamp, agrees, ownerMatches, lifetime, ownerKeys, shape, featureStamp, position, slotStamp,
@@ -21,8 +23,8 @@ async function app(command, args) {
   if (result.code !== 0 || !out || typeof out !== "object") fail("Herdr's command completion was not verified.");
   return out;
 }
-async function get(address) {
-  const r = await hc(["get", address, "--json"]);
+async function get(address, current) {
+  const r = await observeCore(hc,["get", address, "--json"],current);
   if (r.code !== 0) fail("The running agent could not be verified.");
   let t; try { t = JSON.parse(r.stdout); } catch { fail("The agent metadata was not verified."); }
   if (t?.address !== address || t.state !== "live") fail("The running agent changed.");
@@ -148,7 +150,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
       if (link && !same(link, next)) fail("The agent's connection changed.");
       if (!link) { link = next; patch({ link }); }
     }
-    const t = await get(r.owner.address);
+    const t = await get(r.owner.address,()=>{model();return true;});
     model();
     const now = stamp(t);
     if (!foregroundKind(t) || !lifetime(now) || !matchesOwner(r.owner, now) ||
@@ -206,7 +208,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
     else if (r.keepOrder) await verifyLegacyOrder();
   };
   const verifyShell = async (address, expected = null) => {
-    const t = await get(address);
+    const t = await get(address,()=>{model();return true;});
     model();
     const now = stamp(t);
     if (!lifetime(now) || (expected && !agrees(expected, now)) ||

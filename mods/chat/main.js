@@ -1,5 +1,6 @@
 import { requestPaneSwitch, retiringChatSwitch, switchViewportScope, rememberSwitchViewport, switchViewportCandidate, switchViewportReady, takeSwitchViewport } from "./native-switch.js";
 import { RefreshLane } from "./core/pane-refresh.js";
+import { observeCore } from "./core/core-observation.js";
 import { INBOX_REFRESH, TERMINAL_END, UNKNOWN_END, END_WINDOW, pendingEnd, requestPollMs, inboxSnapshot, requestOwner, taskMatchesRequest, copiedTaskBinding, requestIdentity, receiptKey, displayApproval, approvalChecking } from "./native-requests.js";
 import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { BoundedWait, DISPOSED } from "./bounded-wait.js";
@@ -1678,7 +1679,7 @@ export default class Chat extends View {
     const current=()=>address===this.addr&&epoch===this.readEpoch&&!this.historyClosed&&!this.swapping;
     if(this.taskView?.featureOwner)try{await checkedTaskCore(this.taskKey.machine,this.taskView.featureOwner);}
     catch(e){if(!current())return false;if(readOnly)throw e;this.remoteUnavailable=true;this.set("unsupported",cx);return false;}
-    const r = await hc(["get", address, "--json"]);
+    const r = await observeCore(hc,["get", address, "--json"],current);
     if(this.taskView?.featureOwner)try{await checkedTaskCore(this.taskKey.machine,this.taskView.featureOwner);}
     catch(e){if(!current())return false;if(readOnly)throw e;this.remoteUnavailable=true;this.set("unsupported",cx);return false;}
     if(!current())return false;
@@ -1949,10 +1950,15 @@ export default class Chat extends View {
   }
 
   async rebuild(recs, cx) {
-    const conv = new Conversation(this.kind),epoch=this.readEpoch;
+    const previous=this.records,epoch=this.readEpoch;
+    const append=this.conv&&previous.length<=recs.length&&previous.every((record,i)=>record===recs[i]);
+    const conv=append?this.conv.fork():new Conversation(this.kind);
+    // Native outbox settlement can remove `from` from an earlier user row.
+    // Keep that presentation mutation private to the candidate as well.
+    if(append)conv.items=conv.items.map(item=>item.kind==="user"&&Object.hasOwn(item,"from")?{...item}:item);
     let n=0;
-    for(const record of recs){
-      conv.feed([record]);
+    for(let i=append?previous.length:0;i<recs.length;i++){
+      conv.feed([recs[i]]);
       if(++n%8===0){await cx.sleep(0);if(epoch!==this.readEpoch||this.historyClosed)return null;}
     }
     // Settle against the candidate before publishing either its data or offsets.
@@ -2203,7 +2209,7 @@ export default class Chat extends View {
           const verify=transaction.verify, stamp=terminalStamp(this.t);
           transaction.verify=async()=>{
             await verify?.();
-            const result=await hc(["get",address,"--json"]);
+            const result=await observeCore(hc,["get",address,"--json"],transaction.current);
             const actual=JSON.parse(result.stdout||"null");
             if(result.code!==0||actual?.state!=="live"||JSON.stringify(terminalStamp(actual))!==JSON.stringify(stamp))
               throw Error("Current agent changed during the read. Try again.");
@@ -4650,6 +4656,7 @@ export default class Chat extends View {
   clearHistory(closed=false) {
     this.permissionPress=null;
     this.historyTask?.cancel();this.historyTask=null;
+    this.measurementTask?.cancel();this.measurementTask=null;this.measurementPending?.clear();
     this.history?.close();this.history=null;this.preparingHistory=null;this.preparationError=null;
     if(closed){this.historyClosed=true;this.findProjectionCache=null;this.findSnapshot=null;}
   }
@@ -4709,7 +4716,9 @@ export default class Chat extends View {
       // even the first unit of work or exposing any row's controls.
       work.request(this.historyContext(),this.historyStamp(),()=>this.historyPlan(),this.historyIdentity());
       const attempted=work.running??work.pending;
-      const result=work.step(32);
+      // Amortize host wakeups and scope marshaling for cheap generator steps.
+      // Preparation still stops at its existing three-millisecond time target.
+      const result=work.step(4096);
       if(!equal(work.context,this.historyContext())){work.request(this.historyContext(),this.historyStamp(),()=>this.historyPlan(),this.historyIdentity());cx.notify();}
       if(result.error){
         this.preparingHistory=null;
@@ -5435,7 +5444,7 @@ export default class Chat extends View {
       work.scheduled=false;work.task=null;
       if(work.closed)return;
       work.cx=cx;
-      this.stepLinkedMarkdown(cx);
+      inRender(()=>this.stepLinkedMarkdown(cx));
     });
   }
 
@@ -5445,9 +5454,9 @@ export default class Chat extends View {
     // Reserve time for each queue so streaming and mass removal cannot starve it.
     let visits=this.drainLinkedMarkdown(work,8),chars=0,collectedRows=0,changed=false,paused=false;
     const absent=this.presentationAbsent();
-    if(absent||work.paused&&this.history?.busy){
-      // Only cleanup continues while absent or while the revealed history
-      // catches up. Keep handles; reconcile against the latest index.
+    if(absent||this.history?.busy){
+      // Only cleanup continues while absent or while a successor prepares.
+      // Keep handles; the commit redraw resumes against the latest index.
       if(absent&&!work.paused){work.paused=true;work.cursor=null;cx.notify();}
       if(work.retired.size||work.discarded.size)this.scheduleLinkedMarkdown(cx);
       return;
@@ -7119,43 +7128,46 @@ export default class Chat extends View {
           if (y > 0 && (this.range?.start ?? 9) <= 1) this.loadEarlier(cx);
         }))
         .child(v_virtual_list("chat-rows", rows.length, sizes, (i) => rows[i].id, (range) => {
-          // A deferred frame owes the host one element per requested row even
-          // after a newer snapshot commits. Painting is not an approval action.
-          if(!this.historyVisible(prepared))return [];
-          const permissionCurrent = paintedPermissions.get("authority")===this.decisionRevision&&this.permissionContextCurrent(prepared);
-          if(this.historyCurrent(prepared)){
-            this.range = range;
-            if (rows.length && !(range.end > range.start)) this.blank = true;
-            // Only the current layout may update the scroll estimate.
-            const top = prepared.geometry.sum(range.start);
-            if ((this.scrollTop ?? 0) < top || (this.scrollTop ?? 0) >= top + (sizes[range.start] ?? 0)) this.scrollTop = top;
-          }
-          return rows.slice(range.start, range.end).map((x, j) => {
-            try {
-              const flash = this.flash && (x.id === this.flash.id || String(x.id).startsWith(`${this.flash.id}:`));
-              const presented = this.permissionPresentation(prepared,x,permissionCurrent);
-              if (x.permission) {
-                // Row eligibility is for a mouse press; the most recent paint
-                // of any strip in the same card is for its keyboard sink.
-                const live = !!this.currentPermissionRow(prepared,x,permissionCurrent);
-                paintedPermissions.set(x.id,live);
-                paintedPermissions.set(x.blk,live);
-                if (presented.s.ctls) paintedPermissions.set(`${x.id}:actions`,presented.s.ctls.filter(c=>!c.disabled&&c.fn).map(c=>c.id));
-              }
-              return div().relative().w_full().h(sizes[range.start + j]).overflow_hidden()
-                // Find: rows with matches tinted, the current one more.
-                .when(lit.has(x.id), (el) => el.child(div().absolute().inset_0().rounded(10).bg(t.accent + (current?.id === x.id ? "38" : "14"))))
-                // Ids carry the width's generation, as the measurer's do: a reply's words keep the
-                // width they were first laid out at, so after a resize (a restart's first narrow
-                // frames) they'd stay narrow and tall, spilling under the next row.
-                .child(this.row(presented, t, `v${prepared.generation}-${prepared.revisions?.get(x.id)?.revision??0}-`))
-                .when(Boolean(flash), (el) => el.child(div().id(`flash-${x.id}`).absolute().inset_0().rounded(10).bg(t.accent + "26")
-                  .opacity(this.flash.on ? 1 : 0).transition("opacity", { duration: 1100, easing: "ease-out" })));
-            } catch (e) {
-              if (!this.inner || !this.thread) throw e;
-              this.reportTaskChatFailure("A Chat message could not be displayed.", cx);
-              return div().w_full().h(sizes[range.start + j]).overflow_hidden().child("Chat message unavailable.");
+          return inRender(()=>{
+            // A deferred frame owes the host one element per requested row even
+            // after a newer snapshot commits. Painting is not an approval action.
+            if(!this.historyVisible(prepared))return Array.from({length:range.end-range.start},(_,j)=>
+              div().w_full().h(sizes[range.start+j]).overflow_hidden());
+            const permissionCurrent = paintedPermissions.get("authority")===this.decisionRevision&&this.permissionContextCurrent(prepared);
+            if(this.historyCurrent(prepared)){
+              this.range = range;
+              if (rows.length && !(range.end > range.start)) this.blank = true;
+              // Only the current layout may update the scroll estimate.
+              const top = prepared.geometry.sum(range.start);
+              if ((this.scrollTop ?? 0) < top || (this.scrollTop ?? 0) >= top + (sizes[range.start] ?? 0)) this.scrollTop = top;
             }
+            return rows.slice(range.start, range.end).map((x, j) => {
+              try {
+                const flash = this.flash && (x.id === this.flash.id || String(x.id).startsWith(`${this.flash.id}:`));
+                const presented = this.permissionPresentation(prepared,x,permissionCurrent);
+                if (x.permission) {
+                  // Row eligibility is for a mouse press; the most recent paint
+                  // of any strip in the same card is for its keyboard sink.
+                  const live = !!this.currentPermissionRow(prepared,x,permissionCurrent);
+                  paintedPermissions.set(x.id,live);
+                  paintedPermissions.set(x.blk,live);
+                  if (presented.s.ctls) paintedPermissions.set(`${x.id}:actions`,presented.s.ctls.filter(c=>!c.disabled&&c.fn).map(c=>c.id));
+                }
+                return div().relative().w_full().h(sizes[range.start + j]).overflow_hidden()
+                  // Find: rows with matches tinted, the current one more.
+                  .when(lit.has(x.id), (el) => el.child(div().absolute().inset_0().rounded(10).bg(t.accent + (current?.id === x.id ? "38" : "14"))))
+                  // Ids carry the width's generation, as the measurer's do: a reply's words keep the
+                  // width they were first laid out at, so after a resize (a restart's first narrow
+                  // frames) they'd stay narrow and tall, spilling under the next row.
+                  .child(this.row(presented, t, `v${prepared.generation}-${prepared.revisions?.get(x.id)?.revision??0}-`))
+                  .when(Boolean(flash), (el) => el.child(div().id(`flash-${x.id}`).absolute().inset_0().rounded(10).bg(t.accent + "26")
+                    .opacity(this.flash.on ? 1 : 0).transition("opacity", { duration: 1100, easing: "ease-out" })));
+              } catch (e) {
+                if (!this.inner || !this.thread) throw e;
+                this.reportTaskChatFailure("A Chat message could not be displayed.", cx);
+                return div().w_full().h(sizes[range.start + j]).overflow_hidden().child("Chat message unavailable.");
+              }
+            });
           });
         })
           .track_scroll(this.scroll).size_full()
@@ -7198,9 +7210,58 @@ export default class Chat extends View {
       .child(div().flex_none().h(12));
   }
 
+  queueMeasurement(measurement, cx) {
+    if (this.historyClosed) return;
+    const pending = this.measurementPending ??= new Map();
+    pending.set(measurement.key, measurement);
+    this.scheduleMeasurements(cx);
+  }
+
+  scheduleMeasurements(cx) {
+    if (this.measurementTask || !this.measurementPending?.size || this.historyClosed) return;
+    this.measurementTask = cx.timer.after(0, cx => {
+      this.measurementTask = null;
+      inRender(() => this.flushMeasurements(cx));
+    });
+  }
+
+  flushMeasurements(cx) {
+    if (this.historyClosed) return;
+    const pending = this.measurementPending, checked = new Map();
+    const textWidth = Math.max(240, Math.floor(Math.min(this.width, this.column()) * 0.8)) - 24;
+    let visits = 0, changed = false;
+    for (const [key, m] of pending) {
+      if (visits++ === 64) break;
+      pending.delete(key);
+      if (m.generation !== this.measureGen || m.revision !== (this.rowRevisions?.get(m.row.id)?.revision ?? 0)) continue;
+      if (this.heights.get(key) === m.height) continue;
+      // Geometry only: fresh session checks are shared within this batch,
+      // never retained for a press or permission action after it returns.
+      if (m.prepared) {
+        if (!checked.has(m.prepared)) checked.set(m.prepared, this.historyCurrent(m.prepared));
+        if (!checked.get(m.prepared)) continue;
+      }
+      if (pendingMarkdownHeight(m.row, m.height, textWidth)) continue;
+      if (!this.measuredAt.has(key)) this.measuredAt.set(key, Date.now());
+      this.heights.set(key, m.height);
+      this.history?.snapshot?.measure(m.row.id, key, m.height, this.measuredAt.get(key));
+      this.preparingHistory?.measure(m.row.id, key, m.height, this.measuredAt.get(key));
+      changed = true;
+    }
+    if (changed) {
+      if (this.pinned) this.stick = true;
+      if (this.anchor && Date.now() < this.anchor.until) this.reanchor = true;
+      cx.notify();
+    }
+    this.scheduleMeasurements(cx);
+  }
+
   // Rows not measured yet, drawn once out of sight at the list's width; their heights go to
   // the list, which then places every row exactly. Those near what is shown go first.
   measurer(rows, keys, t) {
+    // Preserve the readable snapshot while its successor prepares. Hidden
+    // native layouts can wait for that commit instead of competing with it.
+    if(this.history?.busy)return div();
     const near = this.anchor && Date.now() < this.anchor.until
       ? Math.max(0, (this.history?.snapshot?.positions.get(this.anchor.id)??-1))
       : this.range ? this.range.start : rows.length - 1;
@@ -7219,19 +7280,14 @@ export default class Chat extends View {
         .on_size_change((size, cx) => {
           // Size callbacks can arrive after a pane resize or a fold toggle. They
           // belong to the layout that created them, never the current cache.
-          if(prepared&&!this.historyCurrent(prepared))return;
           if (generation !== this.measureGen || revisions.get(i) !== (this.rowRevisions?.get(rows[i].id)?.revision ?? 0)) return;
           const h = measuredHeight(this.heights.get(keys[i]), unzoom(size.height));
-          if (h === undefined || this.heights.get(keys[i]) === h) return;
-          const textWidth = Math.max(240, Math.floor(Math.min(this.width, this.column()) * 0.8)) - 24;
-          if (pendingMarkdownHeight(rows[i], h, textWidth)) return;
-          if (!this.measuredAt.has(keys[i])) this.measuredAt.set(keys[i], Date.now());
-          this.heights.set(keys[i], h);
-          this.history?.snapshot?.measure(rows[i].id,keys[i],h,this.measuredAt.get(keys[i]));
-          this.preparingHistory?.measure(rows[i].id,keys[i],h,this.measuredAt.get(keys[i]));
-          if (this.pinned) this.stick = true;
-          if (this.anchor && Date.now() < this.anchor.until) this.reanchor = true;
-          cx.notify();
+          if (h === undefined) return;
+          if (this.heights.get(keys[i]) === h) { this.measurementPending?.delete(keys[i]); return; }
+          // Native callbacks collect plain geometry. One deferred batch shares
+          // the expensive fresh context check and publishes one invalidation.
+          this.queueMeasurement({key: keys[i], row: rows[i], height: h, prepared,
+            generation, revision: revisions.get(i)}, cx);
         })
         // Its words' ids carry the width's generation too, as the list's rows do: kept from an older width, a
         // reply measured at the wrap it first had there (shorter or taller than drawn: the next row over it, #775).

@@ -42,12 +42,57 @@ test('tail failure preserves the previous immutable Conversation and retries the
   const h = host(); h.v.log = async () => (wire('P',0,99,record(1))); await h.v.pull(h.cx);
   const conv = h.v.conv, previous = h.v.records, rebuild = h.v.rebuild, calls: string[][] = [];
   h.v.log = async (args: string[]) => { calls.push(args); return wire('T',99,199,record(2,99),h.v.byteReceipt); };
-  h.v.conv.feed = () => { throw Error('tail failure'); };
   h.v.rebuild = () => { throw Error('tail failure'); };
   await expect(h.v.pull(h.cx)).rejects.toThrow('tail failure');
   expect(h.v.end).toBe(99); expect(h.v.records).toBe(previous); expect(h.v.conv).toBe(conv); expect(conv.items).toHaveLength(1);
   h.v.rebuild = rebuild; await h.v.pull(h.cx);
   expect(calls.map(c => JSON.parse(c[2]).old.end)).toEqual([99,99]); expect(h.v.conv).not.toBe(conv); expect(h.v.conv.items).toHaveLength(2); expect(conv.items).toHaveLength(1);
+});
+
+test('native verified append replays the new suffix rather than the retained prefix', async () => {
+  const h = host();
+  const original = records(wire('P',0,999,Array.from({length: 1600}, (_, i) => record(i)).join('')).stdout).records;
+  h.v.records = original;
+  h.v.conv = new Conversation('codex'); h.v.conv.feed(original);
+  const published = h.v.conv, before = structuredClone(published.items);
+  const added = records(wire('P',999,1099,record(1601,999)).stdout).records;
+  const next = await h.v.rebuild([...original,...added], h.cx);
+  const expected = new Conversation('codex'); expected.feed([...original,...added]);
+  expect(next.conv.items).toEqual(expected.items);
+  expect(published.items).toEqual(before);
+  expect(h.stats.sleeps).toBe(0);
+  console.log(`Native 1600-record prefix + 1-record append: ${h.stats.sleeps} reconstruction yields`);
+});
+
+test('native rewrite, dropped prefix and earlier history reconstruct the exact supplied records', async () => {
+  for (const mode of ['rewrite','drop','earlier']) {
+    const h = host();
+    const original = records(wire('P',0,999,Array.from({length: 32}, (_, i) => record(i)).join('')).stdout).records;
+    h.v.records = original; h.v.conv = new Conversation('codex'); h.v.conv.feed(original);
+    const replacement = records(wire('P',0,999,record(99,original[8].off)).stdout).records[0];
+    const recs = mode === 'rewrite' ? original.map((r: any,i: number)=>i===8?replacement:r)
+      : mode === 'drop' ? original.slice(8) : [replacement,...original];
+    const before = structuredClone(h.v.conv.items), next = await h.v.rebuild(recs,h.cx);
+    const expected = new Conversation('codex'); expected.feed(recs);
+    expect(next.conv.items).toEqual(expected.items);
+    expect(h.v.conv.items).toEqual(before);
+    expect(h.stats.sleeps).toBeGreaterThan(0);
+  }
+});
+
+test('settling own words in a native append leaves the published user messages immutable', async () => {
+  for (const from of ['other','',undefined]) {
+    const h = host();
+    const raw = records(wire('P',0,999,record(0)).stdout).records;
+    h.v.records = raw; h.v.conv = new Conversation('codex'); h.v.conv.feed(raw);
+    h.v.conv.items[0].from = from; h.v.own = new Set([h.v.conv.items[0].id]);
+    const published = h.v.conv, before = structuredClone(published.items);
+    const added = records(wire('P',999,1099,record(1,999)).stdout).records;
+    const next = await h.v.rebuild([...raw,...added],h.cx);
+    h.v.commitConversation(next,{});
+    expect(h.v.conv.items[0].from).toBeUndefined();
+    expect(published.items).toEqual(before);
+  }
 });
 
 test('real cold/fresh rebuild yields and an obsolete read cannot publish after reset or close', async () => {
@@ -58,8 +103,9 @@ test('real cold/fresh rebuild yields and an obsolete read cannot publish after r
     expect(h.stats.sleeps).toBeGreaterThan(0); expect(h.v.conv).toBeUndefined(); expect(h.v.end).toBe(0); expect(h.v.start).toBeNull();
   }
   const h = host(); h.v.log = async () => (wire('P',0,999,Array.from({ length: 240 }, (_, i) => record(i)).join('')));
-  await h.v.pull(h.cx); const first = structuredClone(h.v.conv.items);
-  const fresh = await h.v.rebuild(h.v.records, h.cx); expect(fresh.conv.items).toEqual(first); expect(h.stats.sleeps).toBeGreaterThanOrEqual(60);
+  await h.v.pull(h.cx); const first = structuredClone(h.v.conv.items), sleeps = h.stats.sleeps;
+  expect(sleeps).toBeGreaterThan(0);
+  const fresh = await h.v.rebuild(h.v.records, h.cx); expect(fresh.conv.items).toEqual(first); expect(h.stats.sleeps).toBe(sleeps);
 });
 
 test('new sends, delivery flags and written answers survive every asynchronous reconstruction yield', async () => {

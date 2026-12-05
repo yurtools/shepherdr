@@ -10,4 +10,4 @@ if [ "$mode" = stop ]; then
     hc kill "$w" >/dev/null 2>&1
   done
 fi
-herdr-app do tab.close --id "$tab" --confirmed true >/dev/null
+exec python3 "$(dirname "$0")/close-tab.py" "$tab"

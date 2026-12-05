@@ -14,7 +14,7 @@ const { typing: slashTyping, match: slashMatch } = SL as any
 import { openAccept } from '@client/screens/Accept.tsx'
 import { createContext, Fragment, memo, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ChangeEvent, type ComponentType, type CSSProperties, type KeyboardEvent, type MouseEvent, type PointerEvent, type ReactNode, type RefObject } from 'react'
 import { act, currentTask, chatName, definePlugin, getDraft, getState, goChat, has, holdReload, openArtifact, openItem, openNeeds, openTask, registry, setDraft, setOutbox, setUI, taskOf, useDraft, useSnap, useStore, useUI, type UI } from '@client/kernel.ts'
-import { anchorOf, keyOf, partsOf, placesOf, priorOf, reasonOf, retryCid, SEND_TIMEOUT, type Outgoing } from '@client/outbox.ts'
+import { anchorOf, priorOf, reasonOf, retryCid, SEND_TIMEOUT, type Outgoing } from '@client/outbox.ts'
 import { dropFiles, keepFile, keptFile, postFile, retrying, sweepFiles } from '@client/uploads.ts'
 import { AlertIcon, BackIcon, CameraIcon, CheckIcon, CopyIcon, Count, DeleteIcon, dimmed, Dot, DownIcon, DownloadIcon, Empty, field, FileIcon, ic, IconButton, KeyIcon, LinkButton, LiveWave, MachineIcon, Menu, MenuItem, MenuSeparator, MenuSetting, MicIcon, ModeIcon, MoreIcon, NextIcon, PageIcon, PlanIcon, PlusIcon, Primary, QuestionIcon, ReplyIcon, RestartIcon, roundBtn, SearchIcon, SecretField, Sent, SmileIcon, Tab, Tabs, TextBox, UpIcon, useElapsed, XIcon } from '@client/ui.tsx'
 import { canDictate, dictate, dictSample, type Dictation } from '@client/dictation.ts'
@@ -29,6 +29,9 @@ import { enterHint, sendsNow } from '@client/enter.ts'
 import { still, useArrive } from '@client/motion.ts'
 import { draggingFiles, dropped, named, pastedEvent } from './paste.ts'
 import { dayLabel } from './days.ts'
+import { isHeld, isPicture, needsChatContext, skippableHistoryRow, planMessages, samePlannedRow, type MessagePlan, type PlannedRow } from './plan.ts'
+export { isPicture } from './plan.ts'
+import { HistoryLayout, HISTORY_LAYOUT_MIN_ROWS } from './history-layout.ts'
 import { FindBar, openFind } from './find.tsx'
 import { FindQuery, FindActive, useFindQuery } from './find-scope.ts'
 import { containsFind } from '@core/chat-find.js'
@@ -250,11 +253,9 @@ const Bubble = memo(function Bubble({ msg, chat, from, out, last, pics, images, 
       a.chat.key !== b.chat.key || a.chat.cli !== b.chat.cli || a.chat.historyKey !== b.chat.historyKey || !sameRefs(a.pics ?? [], b.pics ?? [])) return false
   // These parts can consult the conversation (artifact supersession, a waiting
   // message's blocking question, card actions). Do not memoize away context.
-  return !(a.msg.card || a.msg.question || a.msg.secret || a.msg.artifact || a.msg.waitsFor === 'menu') || a.chat === b.chat
+  return !needsChatContext(a.msg) || a.chat === b.chat
 })
 
-/** held until the agent is free (Ctrl+Enter, a long press on Send): not in the conversation yet */
-const isHeld = (m: Message) => !!m.waiting && m.waitsFor === 'turn' && !!m.cid
 const heldOut = (o: Outgoing) => o.state === 'sending' ? !!o.hold : o.state === 'sent' && !!o.waiting && o.waitsFor === 'turn'
 
 /** the window's held messages (mods/chat queued()): a row each over the box, a clock, its words, "Queued · Sends when
@@ -649,9 +650,6 @@ const caption = (m: Message) => {
   const alt = m.file?.alt?.trim()
   return alt && m.who === 'agent' && alt !== m.file!.name && alt !== m.file!.name.replace(/\.[^.]+$/, '') ? alt : undefined
 }
-
-/** a picture on its own, with no words: it shows as a tile, and the viewer pages through every one in the chat */
-export const isPicture = (m: Message) => !!m.file && !m.text && !m.answered && isImage(m.file.name)
 
 /** a video an agent showed: a player in place, its still first, only what it plays loaded (a part at a time); one
  *  that can't play here (another machine's too big to bring, a kind the browser lacks) is a file tile to download */
@@ -1056,9 +1054,9 @@ function NewLine() {
 }
 
 /** one message (or album, or card) across the chat's width, its time just past the right edge for a slide to show */
-function Row({ at, arrive, children }: { at: number; arrive: string; children: ReactNode }) {
+function Row({ at, arrive, children, rowRef }: { at: number; arrive: string; children: ReactNode; rowRef?: RefObject<HTMLDivElement | null> }) {
   return (
-    <div data-arrive={arrive} className="relative flex flex-col gap-3.5">
+    <div ref={rowRef} data-arrive={arrive} className="relative flex flex-col gap-3.5">
       {children}
       {at ? (
         <time
@@ -1239,6 +1237,39 @@ const QuietLine = memo(function QuietLine({ msg: m, chat }: { msg: Message; chat
   </div>
 })
 
+const HistoryLayoutContext = createContext<HistoryLayout | null>(null)
+
+/** Retain the whole rendered row, not just its Bubble. This avoids rebuilding
+ * timestamps and quiet groups on a tail edit. Context-dependent messages
+ * keep the same full-current-Chat fence as Bubble, including copied cards. */
+const PlannedRowView = memo(function PlannedRowView({ row: it, chat, from, writing, current }: { row: PlannedRow; chat: Chat; from: string; writing: boolean; current: boolean }) {
+  const layout = useContext(HistoryLayoutContext)
+  const rowRef = useRef<HTMLDivElement>(null)
+  const eligible = !current && !writing && skippableHistoryRow(it)
+  useLayoutEffect(() => {
+    if (eligible && layout && rowRef.current) return layout.add(rowRef.current)
+  }, [eligible, layout, it])
+  return <Row at={it.at > 1e12 ? it.at : 0} arrive={it.key} rowRef={rowRef}>
+    {'quiet' in it ? (
+      <div data-quiet className="flex w-full flex-col">
+        {it.quiet.map(m => <QuietLine key={m.id} msg={m} chat={chat.key} />)}
+      </div>
+    ) : 'album' in it ? (
+      <Album msgs={it.album} chat={chat} from={from} out={it.out} last={it.last} />
+    ) : it.msg.error ? (
+      <div data-chat={chat.key} data-msg={it.msg.id}><ErrorRow msg={it.msg} /></div>
+    ) : it.msg.asked ? (
+      <div data-chat={chat.key} data-msg={it.msg.id}><AskedRow msg={it.msg} /></div>
+    ) : it.msg.images ? (
+      <ImagesLine n={it.msg.images} />
+    ) : (
+      <Bubble msg={it.msg} chat={chat} from={from} out={it.out} last={it.last} pics={it.pics} images={it.images} writing={writing} />
+    )}
+  </Row>
+}, (a, b) => a.from === b.from && a.writing === b.writing && a.current === b.current && a.chat.key === b.chat.key &&
+  a.chat.historyKey === b.chat.historyKey && a.chat.cli === b.chat.cli && samePlannedRow(a.row, b.row) &&
+  (!('msg' in a.row) || !needsChatContext(a.row.msg) || a.chat === b.chat))
+
 /** Footer reports and background jobs are not history. Keep their subscribers
  *  outside the list's memo boundary; the tail receives the full current Chat. */
 const Messages = memo(function Messages({ chat, from }: { chat: Chat; from: string }) {
@@ -1248,61 +1279,11 @@ const Messages = memo(function Messages({ chat, from }: { chat: Chat; from: stri
     if (!sameRefs(cached.current, next)) cached.current = next
     return cached.current
   })
-  const plan = useMemo(() => {
-    type Item = { at: number; msg: Message; out?: Outgoing; last?: boolean } | { at: number; album: Message[]; out?: Outgoing; last?: boolean }
-    // held messages aren't in the conversation yet: they are rows over the box (Held), as the window's
-    const shown: Item[] = chat.messages.filter((m) => !isHeld(m)).map((msg) => ({ at: msg.at ?? 0, msg }))
-    shown.sort((a, b) => a.at - b.at)
-    // what you just sent, in one list with the rest: right after what was last when you sent it, so newer messages come
-    // under it and the chat keeps the order things were sent in (SHEP-93: one stuck at the bottom under everything
-    // newer). When it comes back it keeps its place in the list, so nothing is drawn again (a picture doesn't load twice)
-    const places = placesOf(shown.map((it) => ('msg' in it ? { id: it.msg.id, cid: it.msg.cid } : { id: '' })), mine)
-    const extra = new Map<number, Item[]>()
-    for (const out of mine) {
-      const parts = partsOf(out, chat)
-      const at = places.get(out.cid)!
-      const list = extra.get(at) ?? extra.set(at, []).get(at)!
-      parts.forEach((msg, i) => list.push({ at: out.at, msg, out, last: i === parts.length - 1 }))
-    }
-    const items: Item[] = []
-    for (let i = 0; i <= shown.length; i++) {
-      items.push(...(extra.get(i) ?? []))
-      if (i < shown.length) items.push(shown[i])
-    }
-    // as the window's rows: images sent with words go under them (an album of their own when they came alone); the
-    // quiet lines (tools, a brief or another agent's message, task news, a publish on its way) sit tight together, one
-    // block; every block is the same gap from the next
-    type Quiet = { at: number; quiet: Message[] }
-    const rows: (Item | Quiet)[] = []
-    const pics = new Map<Message, Message[]>()
-    const imgLines = new Map<Message, number>()
-    const isQuiet = (m: Message) => !!(m.activity || m.brief || m.news || m.publishing || m.ended || m.pilot)
-    for (const it of items) {
-      const last = rows.at(-1)
-      if ('msg' in it && isQuiet(it.msg)) {
-        if (last && 'quiet' in last) last.quiet.push(it.msg)
-        else rows.push({ at: it.at, quiet: [it.msg] })
-        continue
-      }
-      const words = last && 'msg' in last && last.msg.text && !last.msg.card ? last.msg : null
-      const together = (m: Message) => !!words && words.who === m.who && words.at === m.at && words.cid === m.cid
-      // what goes under the words takes over their row's end: one on its way says how it goes under the last of it
-      // (SHEP-93: words with pictures that didn't go showed no Retry)
-      const under = () => { if (it.last) (last as Extract<Item, { msg: Message }>).last = true }
-      if ('msg' in it && it.msg.images && together(it.msg)) { imgLines.set(words!, it.msg.images); under(); continue }
-      if (!('msg' in it) || !isPicture(it.msg)) { rows.push(it); continue }
-      const m = it.msg
-      if (together(m)) { pics.set(words!, [...(pics.get(words!) ?? []), m]); under(); continue }
-      const prev = last && 'album' in last ? last.album.at(-1)! : null
-      if (prev && prev.who === m.who && !m.newSession && !!prev.waiting === !!m.waiting && m.at === prev.at && prev.cid === m.cid) {
-        const album = last as Extract<Item, { album: Message[] }>
-        album.album.push(m)
-        album.last = it.last
-      } else rows.push({ at: it.at, album: [m], out: it.out, last: it.last })
-    }
-    return { rows, pics, imgLines }
-  }, [chat.messages, mine])
-  const { rows, pics, imgLines } = plan
+  const committedPlan = useRef<MessagePlan | undefined>(undefined)
+  const plan = useMemo(() => planMessages(chat, mine, committedPlan.current), [chat.key, chat.historyKey, chat.messages, mine])
+  // A render that never commits must not become the prefix of a later plan.
+  useLayoutEffect(() => { committedPlan.current = plan }, [plan])
+  const { rows } = plan
   // the agent's newest reply while it works: it may still be writing it, so its band waits
   const tail = chat.messages.findLast((m) => !m.question && !m.secret)
   const writing = chat.working && tail?.who === 'agent' && tail.text && !tail.brief && !tail.news ? tail.id : null
@@ -1310,9 +1291,15 @@ const Messages = memo(function Messages({ chat, from }: { chat: Chat; from: stri
   // a message just sent, or just in, rises into place
   const list = useRef<HTMLDivElement>(null)
   useArrive(list, chat.key)
-  let day = ''
+  const historyLayout = useMemo(() => new HistoryLayout(), [chat.key, chat.historyKey])
+  // A quiet group can hold hundreds of rows with only one outer box.
+  const long = Math.max(rows.length, chat.messages.length) >= HISTORY_LAYOUT_MIN_ROWS
+  const finding = useUI(u => u.find?.chat === chat.key)
+  useLayoutEffect(() => { if (long && list.current) return historyLayout.attach(list.current) }, [historyLayout, long])
+  useLayoutEffect(() => historyLayout.setFinding(finding), [historyLayout, finding])
   return (
-    // a finger sliding a message left moves them all (--peek), and each one's time comes in at the right, like iMessage
+    <HistoryLayoutContext.Provider value={historyLayout}>
+    {/* A finger sliding a message left moves them all (--peek); each time comes in at the right. */}
     <div ref={list} data-messages className="mx-auto flex w-full max-w-read flex-1 flex-col gap-4 px-5 pt-5 pb-3 phone:px-4">
       <HeadRow chat={chat} />
       {!rows.length && !chat.top && !chat.earlier ? (
@@ -1329,43 +1316,17 @@ const Messages = memo(function Messages({ chat, from }: { chat: Chat; from: stri
           </Empty>
         )
       ) : null}
-      {rows.map((it) => {
-        const at = it.at > 1e12 ? it.at : 0
-        const d = at ? new Date(at).toDateString() : day
-        const dated = !!at && d !== day
-        day = d
-        const head = 'quiet' in it ? it.quiet[0] : 'album' in it ? it.album[0] : it.msg
-        const first = head.id
-        const key = keyOf(head)
-        return (
-          <Fragment key={key}>
-            {dated ? <DateLine at={at} /> : null}
-            {newAt === first ? <NewLine /> : null}
-            <Row at={at} arrive={key}>
-              {'quiet' in it ? (
-                <div data-quiet className="flex w-full flex-col">
-                  {it.quiet.map((m) => (
-                    <QuietLine key={m.id} msg={m} chat={chat.key} />
-                  ))}
-                </div>
-              ) : 'album' in it ? (
-                <Album msgs={it.album} chat={chat} from={from} out={it.out} last={it.last} />
-              ) : it.msg.error ? (
-                <div data-chat={chat.key} data-msg={it.msg.id}><ErrorRow msg={it.msg} /></div>
-              ) : it.msg.asked ? (
-                <div data-chat={chat.key} data-msg={it.msg.id}><AskedRow msg={it.msg} /></div>
-              ) : it.msg.images ? (
-                <ImagesLine n={it.msg.images} />
-              ) : (
-                <Bubble msg={it.msg} chat={chat} from={from} out={it.out} last={it.last} pics={pics.get(it.msg)} images={imgLines.get(it.msg)} writing={writing === it.msg.id} />
-              )}
-            </Row>
-          </Fragment>
-        )
-      })}
+      {rows.map(it => (
+        <Fragment key={it.key}>
+          {it.dated ? <DateLine at={it.at} /> : null}
+          {newAt === it.head.id ? <NewLine /> : null}
+          <PlannedRowView row={it} chat={chat} from={from} writing={writing === it.head.id} current={it === rows.at(-1) || it.head === tail} />
+        </Fragment>
+      ))}
       {chat.note ? <NoteRow text={chat.note} /> : null}
       <ChatTail chatKey={chat.key} from={from} />
     </div>
+    </HistoryLayoutContext.Provider>
   )
 }, (a, b) => a.from === b.from && a.chat.key === b.chat.key && a.chat.historyKey === b.chat.historyKey &&
   a.chat.messages === b.chat.messages && a.chat.cli === b.chat.cli && a.chat.working === b.chat.working &&
@@ -1843,28 +1804,21 @@ function PermissionFeedback({progress,lane}:{progress:PermissionProgress;lane:'d
 }
 
 export function PermissionInformation({ q, progress }: { q: Question; progress: PermissionProgress }) {
-  const [cancelState,setCancelState] = useState<{attempt:string;phase:'sending'|'failed'}|null>(null)
   const attempt = q.approval?.advice?.attempt
-  const cancelling = cancelState?.attempt === attempt && cancelState?.phase === 'sending'
-  const cancelError = cancelState?.attempt === attempt && cancelState?.phase === 'failed' && q.approval?.advice?.state==='pending'
   if (!q.approval) return null
   const local = q.permissionLocal === true && !!progress.key
   const adviceBusy = !local || progress.blocked('advice') || ['processing','pending','ready'].includes(q.approval.advice?.state ?? '')
   const reviewBusy = !local || progress.blocked('review') || ['processing','assistant'].includes(q.approval.state)
   const independent = ['worker','independent'].includes(q.approval.advice?.source ?? '')
-  const canCancel = local && independent && !!attempt && !cancelling && ['processing','pending'].includes(q.approval.advice?.state ?? '')
+  const canCancel = local && independent && !!attempt && !progress.cancelBlocked && !q.inventoryStale && q.approval.state !== 'checking'
   const canStop = !!progress.entry?.advice && progress.blocked('advice') && !progress.entry.advice.stopped && !progress.entry.closed && progress.entry.advice.statusState !== 'ready'
   const request = (command:'advice'|'review') => {
     if (!local || (command==='advice'?adviceBusy:reviewBusy)) return
     void progress.start(command,{type:'permission-info',question:q.id,hash:q.requestHash!,command})
   }
-  const cancel = async () => {
+  const cancel = () => {
     if (!canCancel || !attempt || !q.requestHash || q.inventoryStale || q.approval?.state === 'checking') return
-    setCancelState({attempt,phase:'sending'})
-    try {
-      const result = await act({type:'permission-info',question:q.id,hash:q.requestHash,command:'cancel-advice',attempt},AbortSignal.timeout(25_000))
-      setCancelState(current=>current?.attempt===attempt?(result?.ok===true?null:{attempt,phase:'failed'}):current)
-    } catch { setCancelState(current=>current?.attempt===attempt?{attempt,phase:'failed'}:current) }
+    void progress.start('cancel-advice',{type:'permission-info',question:q.id,hash:q.requestHash,command:'cancel-advice',attempt})
   }
   const style = 'press rounded-row border border-line2 px-3 py-2 text-accent aria-disabled:opacity-40'
   return <div className="flex flex-col gap-1">
@@ -1875,8 +1829,7 @@ export function PermissionInformation({ q, progress }: { q: Question; progress: 
     </div>
     {q.approval.advice && !independent
       ? <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canStop} onClick={()=>{if(canStop)progress.stopAdvice()}}>Stop waiting for advice</button>
-      : <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canCancel} onClick={()=>void cancel()}>{cancelling?'Cancelling advice…':'Cancel advice'}</button>}
-    {cancelError ? <p role="status" className="text-xs text-work">Cancellation not confirmed. Refresh or try again.</p> : null}
+      : <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canCancel} onClick={cancel}>Cancel advice</button>}
     <p className="text-xs text-fg3">{INFORMATION_NOTE}</p>
     {!local ? <p className="text-xs text-fg3">Advice and Assistant review require the original machine’s compatible permission card.</p> : null}
   </div>

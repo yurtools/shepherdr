@@ -29,6 +29,7 @@ State: ✓ matches, ◇ web-only form (why), ✗ still differs (why).
 | Esc in the filter | main.js:204-208 clears, then gives the list the keyboard | FilterBox: clears, then blurs | ✓ |
 | Enter in the filter opened the first | (none) | removed (2.1's) | ✓ |
 | Filter fields | main.js:190-194 title, task, maker, with All the folder name and path | A:646 | ✓ |
+| Large list presentation | At most 40 matching rows per native page; all verified matches are reachable | Existing web list | ◇ native row budget |
 | Row: icon, title | main.js:255-258, accent when shown or open | A:679-682 | ✓ |
 | Row second line | main.js:238-242 "v3 · Claude Code · 2h ago" | A:70 `detailOf` | ✓ |
 | "Open · " | main.js:248,260 open in a pane of this space | A:647,680 open in a split pane | ✓ |
@@ -92,7 +93,7 @@ State: ✓ matches, ◇ web-only form (why), ✗ still differs (why).
 | Block | Window | Web | State |
 |---|---|---|---|
 | heading, text, list | recipe-view.js:78-82 | R:124-126 | ✓ |
-| table (right-aligned columns) | :83-87 | R:127-134 | ✓ |
+| table (right-aligned columns) | 40 rows per page in newly generated recipe views | Same pages; Copy all rows retains full-table TSV copy | ✓ data and alignment; existing cached native versions retain their generated viewer |
 | chart: bar | :64-73 bars, labels, legend when >1 series | R:43-57 | ✓ |
 | chart: pie / line | :48-63 a bar of shares + legend / dots | R:24-48 an SVG pie / lines, same numbers (core/recipe.js `chartShapes`) | ◇ GPUI draws no arcs or lines; the web draws the shape the recipe names |
 | stats, image, pair (Before/After), code, callout | :89-102 | R:136-140 | ✓ |

@@ -24,7 +24,7 @@ function method(name: string) {
 }
 const names = ['rows', 'rowPlan', 'spaced', 'spacedPlan', 'foldOf', 'key', 'guess', 'guessBare', 'projectFind', 'findData', 'findMatches', 'findRow', 'findOccurrence', 'syncFind', 'findStep', 'refreshFindLink',
   'newsLines', 'newsPlan', 'resolveArts', 'resolveArtsPlan', 'timelineCards', 'timelinePlan', 'askTimelineCard',
-  'assistant', 'workerTasks', 'follow_bottom', 'measurer', 'refocus', 'pull', 'historyTaskInputs', 'patchTaskNews', 'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory', 'presentationAbsent', 'render',
+  'assistant', 'workerTasks', 'follow_bottom', 'measurer', 'queueMeasurement', 'scheduleMeasurements', 'flushMeasurements', 'refocus', 'pull', 'historyTaskInputs', 'patchTaskNews', 'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory', 'presentationAbsent', 'render',
   'askScope','copiedAskScope','decisionsReady','askDecisionCurrent','retryPreparation','permissionContextCurrent', 'permissionBindingCurrent', 'currentPermissionRow', 'permissionPresentation', 'noteHistoryPress', 'historyRowClick', 'historyKeyCurrent', 'notePress',
   'row', 'bar', 'barLayout', 'edges', 'hitBar', 'act'];
 export function historyHost(items: any[], sharedRead: (key: string) => any = () => null, zoom = () => 1, native: Record<string, any> = {}) {
@@ -366,8 +366,18 @@ test('every callback bounds all stages, and continuous fresh sources cannot star
     maxKeys = Math.max(maxKeys, h.stats.keys - keys); maxGuesses = Math.max(maxGuesses, h.stats.guesses - guesses);
     expect(h.jobs.length).toBeLessThanOrEqual(1);
   }
-  expect(h.v.history.snapshot).not.toBeNull(); expect(maxKeys).toBeLessThanOrEqual(32); expect(maxGuesses).toBeLessThanOrEqual(32);
+  expect(h.v.history.snapshot).not.toBeNull(); expect(maxKeys).toBeLessThanOrEqual(4096); expect(maxGuesses).toBeLessThanOrEqual(4096);
   h.drain(); expect(h.v.rows().find((r: any) => r.id === 'm0')).toBeDefined();
+});
+
+test('cheap long history preparation does not require hundreds of host scheduling transitions', () => {
+  const h = historyHost(Array.from({length:1600},(_,i)=>({id:`fast-${i}`,kind:'agent',text:`Synthetic reply ${i}`,at:1772946000000+i})));
+  h.request();let callbacks=0;
+  while(h.jobs.length&&callbacks<2000){h.one();callbacks++;}
+  expect(h.v.history.snapshot).not.toBeNull();
+  expect(h.v.history.snapshot.rows.some((r:any)=>r.id==='fast-1599')).toBe(true);
+  console.log(`Native 1600-message history preparation scheduling callbacks: ${callbacks}`);
+  expect(callbacks).toBeLessThanOrEqual(160);
 });
 
 test('presentation changes retain painted rows but invalidate actions and work before the next draw', () => {
@@ -466,7 +476,7 @@ test('old native event callbacks cannot act before redraw, after supersession, r
   h.v.clearHistory(true); final(); expect(calls).toBe(1);
   // Test the actual integration uses the guard, rather than only its helper.
   expect(source).toContain('.on_item_click((key,cx) => this.historyRowClick(prepared,key,cx,sizes,paintedPermissions))'); expect(source).toContain('.on_item_secondary_click(event(');
-  expect(source).toContain('if(prepared&&!this.historyCurrent(prepared))return;');
+  expect(source).toContain('checked.set(m.prepared, this.historyCurrent(m.prepared))');
 });
 
 

@@ -18,7 +18,6 @@ import { watchViews } from "./usage.js";
 import { tabName } from "./core/menus.js";
 import { inRender, panes } from "./live.js";
 import { dirsReady } from "./dirs.js";
-import { directionFor } from "./companions.js";
 import { watchNativeSwitches } from "./native-switch-controller.js";
 import { watchFeatures, startFeature, featureViewState } from "./features.js";
 import { featureViews } from "./core/spaces.js";
@@ -42,7 +41,7 @@ export default class Tabs extends View {
     this.closeFeatures = watchFeatures(cx, e => toast({ title: "Feature did not open", body: plainError(e), level: "error" }));
     watchSessionHistory(cx, e => toast({ title: "Session did not open", body: plainError(e), level: "error" }));
     watchArtifactTabNames(cx);
-    this.closeSwitches = watchNativeSwitches(cx, e => toast({ title: "View didn't switch", body: plainError(e), level: "error" }), { workspaceCall, directionFor });
+    this.closeSwitches = watchNativeSwitches(cx, e => toast({ title: "View didn't switch", body: plainError(e), level: "error" }), { workspaceCall });
     // Agents parked behind a chat whose tab or space closed end, as their pane would have (the
     // Agents list did this; the layout has none now).
     cx.timer.every(5000, () => sweep());

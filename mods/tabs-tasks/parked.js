@@ -78,8 +78,15 @@ export function sweep() {
     // As this window names the pane: a label written by another window (or machine) matches too (#761).
     const chat = chatPane(k);
     if (k.labels?.["herdr.feature"]) { missing.delete(k.address); continue; }
-    if (!chat || k.state !== "live") { kept.delete(k.address); continue; }
+    const hidden = k.labels?.["shepherdr.assistant.hidden"];
     const machine = k.address.includes("/") ? k.address.split("/")[0] : "";
+    const hiddenSpace = hidden && (machine ? `${machine}/${hidden}` : hidden);
+    if (hidden && k.state === "live" && (!ready.has(machine) || spaces().some(s => s.id === hiddenSpace))) {
+      missing.delete(k.address);
+      if(!kept.has(k.address)) keepOn(k.address);
+      continue;
+    }
+    if ((!chat && !hidden) || k.state !== "live") { kept.delete(k.address); continue; }
     if (!ready.has(machine) || have.has(chat) || own.has(k.address)) {
       missing.delete(k.address);
       // Parking turned core keep off: on again, so it survives a lost core like a pane's terminal.

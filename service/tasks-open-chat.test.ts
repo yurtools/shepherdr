@@ -1,6 +1,7 @@
 // Regression for the one task drill-in: it cannot show a worker in another
 // space or expose the terminal left behind by a different task.
 import { beforeEach, expect, mock, test } from "bun:test";
+import { taskProjection } from "../test/fixtures/task-projection";
 import { fakeHerdr } from "./fake-herdr";
 import { fakeGpuiBase, fakeGpuiKit } from "./fake-gpui";
 const ran: [string, any][] = [];
@@ -16,8 +17,7 @@ mock.module("herdr", () => fakeHerdr({
   exec: async (bin: string, args: string[]) => {
     if (bin === 'herdr-app') for (const s of spaces) s.active = s.id === args[3];
     if (bin === 'sh' && args[2] === 'task-list') {
-      const text = JSON.stringify({ ...list, tasks: [record] });
-      return {code:0, stdout:JSON.stringify({stamp:['1','2','3','4','5'],size:Buffer.byteLength(text),offset:0,end:Buffer.byteLength(text),text}),stderr:""};
+      return {code:0, stdout:JSON.stringify(taskProjection([{ ...list, tasks: [record] }], args[4], args[5], JSON.parse(args[6]))),stderr:""};
     }
     return { code: 0, stdout: "{}", stderr: "" };
   },

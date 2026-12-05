@@ -23,6 +23,10 @@ ACTIVE = ('processing', 'pending')
 # A normal interactive worker may need time to start and finish its first turn.
 # The scheduler watches it independently of the UI helper's delivery bound.
 EXPIRY = 180
+OBSERVATION_INTERVAL = 1
+PUBLIC_STAGES = ('queued', 'starting', 'waiting', 'attaching', 'observation-unavailable')
+PUBLIC_REASONS = ('capacity', 'reboot-preparation', 'admission-busy', 'admission-unavailable', 'worker-setup', 'launch-unconfirmed',
+                  'worker-blocked', 'worker-ended', 'invalid-result', 'observation-unavailable')
 
 
 def ticket_path(ident):
@@ -128,10 +132,16 @@ def public(path, req, ticket):
         return {'state': 'closed'}
     value = {'version': 1, 'request_hash': A.status_key(req), 'source': ticket['source'],
              'request_id': path.stem, 'attempt': ticket['attempt'], 'state': ticket['status'], 'expires': ticket['expires']}
-    for k in ('summary', 'detail', 'reason'):
+    for k in ('summary', 'detail'):
         if k in ticket:
             value[k] = ticket[k]
-    A.write(path.with_suffix('.advice'), value)
+    if ticket['status'] in ACTIVE and ticket.get('stage') in PUBLIC_STAGES:
+        value['stage'] = ticket['stage']
+    if ticket.get('reason') in PUBLIC_REASONS:
+        value['reason'] = ticket['reason']
+    sidecar = path.with_suffix('.advice')
+    if A.read(sidecar) != value:
+        A.write(sidecar, value)
     try:
         pending(path, req, ticket['identity'], ticket['context'])
     except (ValueError, OSError):
@@ -154,8 +164,10 @@ def finish(path, req, file, ticket, state, **extra):
             return {'state': 'closed'}
         if time.time() >= ticket['expires']:
             state, extra = 'expired', {}
-        latest.update(status=state, **extra)
-        A.write(file, latest)
+        update = dict(status=state, **extra)
+        if any(latest.get(k) != v for k, v in update.items()):
+            latest.update(update)
+            A.write(file, latest)
         return public(path, req, latest)
 
 
@@ -175,6 +187,13 @@ def jobs():
     return [p for p in jobs_dir().glob('*.json') if re.fullmatch(r'[a-f0-9]{32}', p.stem)]
 
 
+def admission_reason(error):
+    # Refusal does not necessarily mean the machine is preparing to reboot.
+    if str(error) in (admission.DENIED, admission.DISARMED):
+        return 'reboot-preparation'
+    return 'admission-busy' if str(error) == admission.BUSY else 'admission-unavailable'
+
+
 def request(path, expected_hash, terminal=None):
     path, req, ctx, identity = original(path, expected_hash, terminal)
     file = ticket_path(path.stem)
@@ -184,15 +203,17 @@ def request(path, expected_hash, terminal=None):
         try:
             gate = admission.status()
             deferred = bool(gate["hold"]) or gate["lanes"]["advice"] is None
-        except admission.Refused:
+            defer_reason = 'reboot-preparation'
+        except admission.Refused as error:
             gate, deferred = None, True
+            defer_reason = admission_reason(error)
         if same(old, identity, ctx, req) and (old.get('status') == 'ready' or
                 old.get('status') in ACTIVE and old.get('expires', 0) > time.time()):
             queued = A.read(job_path(old['attempt']))
             if not queued or queued.get('phase') != 'queued':
                 return public(path, req, old)
             if deferred:
-                return public(path, req, {**old, 'status':'busy', 'reason':'reboot-preparation'})
+                return public(path, req, {**old, 'status':'busy', 'reason':defer_reason})
             if not gate["epoch"] or queued.get("admissionEpoch",0) == gate["epoch"]:
                 return public(path, req, old)
             # The person explicitly retried an old never-dispatched job.
@@ -202,9 +223,9 @@ def request(path, expected_hash, terminal=None):
             A.write(file, old)
         ticket = {'source': 'worker', 'attempt': secrets.token_hex(16),
                   'key': A.request_key(req), 'identity': identity, 'context': ctx,
-                  'expires': time.time()+EXPIRY, 'status': 'processing'}
+                  'expires': time.time()+EXPIRY, 'status': 'processing', 'stage': 'queued'}
         if deferred:
-            ticket.update(status="busy", reason="reboot-preparation")
+            ticket.update(status="busy", reason=defer_reason)
         elif len(jobs()) >= SLOTS:
             ticket.update(status='busy', reason='capacity')
         else:
@@ -216,8 +237,8 @@ def request(path, expected_hash, terminal=None):
                               'phase': 'queued', 'created': int(time.time()*1000), 'admissionEpoch': admission.epoch(), 'expires': ticket['expires']})
                     A.write(file, ticket)
                     return public(path, req, ticket)
-            except admission.Refused:
-                ticket.update(status='busy', reason='reboot-preparation')
+            except admission.Refused as error:
+                ticket.update(status='busy', reason=admission_reason(error))
         A.write(file, ticket)
         return public(path, req, ticket)
 
@@ -270,9 +291,15 @@ def advance(file, job):
         if active and job['phase'] == 'queued' and time.time() < job['expires']:
             if admission.cutoff('advice') and job.get('admissionEpoch',0) != admission.epoch():
                 return  # Old request stays deferred; never launch it after rearm.
-            job['phase'] = 'launching'
-            A.write(file, job)
-            starting = True
+            path, req, ticket_file, ticket = active
+            ticket['stage'] = 'starting'
+            A.write(ticket_file, ticket)
+            starting = public(path, req, ticket)['state'] == 'processing'
+            if starting:
+                job['phase'] = 'launching'
+                A.write(file, job)
+            else:
+                active = None
         else:
             starting = False
     if not active:
@@ -289,35 +316,38 @@ def advance(file, job):
         except W.Unavailable:
             job['phase'] = 'queued'
             A.write(file, job)
-            finish(path, req, ticket_file, ticket, 'unavailable')
+            finish(path, req, ticket_file, ticket, 'unavailable', reason='worker-setup')
             cleanup(file, job)
             return
         except Exception:
             # An ambiguous launch receipt is never replayed. The durable
             # attempt label lets a later pass reap an orphan if one appeared.
-            finish(path, req, ticket_file, ticket, 'unavailable')
+            finish(path, req, ticket_file, ticket, 'unavailable', reason='launch-unconfirmed')
             cleanup(file, job)
             return
         job['phase'] = 'running'
         A.write(file, job)
-        state = finish(path, req, ticket_file, ticket, 'pending')['state']
+        state = finish(path, req, ticket_file, ticket, 'pending', stage='waiting')['state']
         if state != 'pending':
             cleanup(file, job)
         return
     if job['phase'] != 'running':
         # Scheduler restart after claiming launch but before receipt. No second
         # worker is started; reconcile the uncertainty and clean up that label.
-        finish(path, req, ticket_file, ticket, 'failed')
+        finish(path, req, ticket_file, ticket, 'failed', reason='launch-unconfirmed')
         cleanup(file, job)
         return
     meta = W.inspect(job)
     if meta is None:
+        finish(path, req, ticket_file, ticket, 'pending', stage='observation-unavailable')
         return  # core unavailable; expiry and cleanup still apply
     try:
         if not meta:
-            raise ValueError('Worker no longer running')
+            raise W.ObservationFailure('worker-ended')
         result = W.observe(job, meta)
         if result is None:
+            stage = 'attaching' if W.agents.status_word(meta) in ('idle', 'done') and meta.get('turn') == 1 else 'waiting'
+            finish(path, req, ticket_file, ticket, 'pending', stage=stage)
             return
         if set(result) != set(W.FIELDS) or any(not isinstance(result[k], str) for k in W.FIELDS):
             raise ValueError('Invalid advice')
@@ -327,8 +357,12 @@ def advance(file, job):
         detail = ' '.join(f'{label}: {fields[k]}' for k, label in (
             ('risks', 'Risks'), ('uncertainties', 'Unknowns'), ('recommendation', 'Recommendation')))
         finish(path, req, ticket_file, ticket, 'ready', summary=fields['explanation'], detail=detail)
+    except W.ObservationFailure as error:
+        finish(path, req, ticket_file, ticket, 'failed', reason=error.reason)
+    except ValueError:
+        finish(path, req, ticket_file, ticket, 'failed', reason='invalid-result')
     except Exception:
-        finish(path, req, ticket_file, ticket, 'failed')
+        finish(path, req, ticket_file, ticket, 'failed', reason='observation-unavailable')
     cleanup(file, job)
 
 
@@ -353,22 +387,40 @@ def worker_pass():
 
 
 _pass_thread = None
+_ordinary_round = threading.Event()
 
 
-def schedule_worker_pass():
+@contextlib.contextmanager
+def ordinary_round():
+    """Do not start another fast Advice pass during an ordinary task round.
+    An existing pass is never interrupted or awaited by the scheduler."""
+    _ordinary_round.set()
+    try:
+        yield
+    finally:
+        _ordinary_round.clear()
+
+
+def schedule_worker_pass(continuous=False, wait=time.sleep):
     """One bounded Advice pass at a time, outside the normal scheduler's
-    critical path. A slow core receipt must not delay other tasks' news or
-    merge checks. Durable jobs survive a scheduler re-exec.
+    critical path and, in the long-lived scheduler, its 15s task cadence.
+    Each pass still crosses the existing admission gate and pass lock.
+    Nothing is dispatched on the request helper's process or from a view.
+    Durable jobs survive a scheduler re-exec.
     """
     global _pass_thread
-    if not jobs() or _pass_thread is not None and _pass_thread.is_alive():
+    if _pass_thread is not None and _pass_thread.is_alive() or not continuous and not jobs():
         return
     def run():
-        try:
-            worker_pass()
-        except Exception:
-            # No provider, request or account details in scheduler output.
-            pass
+        while True:
+            try:
+                if (not continuous or not _ordinary_round.is_set()) and jobs():
+                    worker_pass()
+            except Exception:
+                # No provider, request or account details in scheduler output.
+                pass
+            if not continuous or wait(OBSERVATION_INTERVAL):
+                return
     _pass_thread = threading.Thread(target=run, name='advice-worker-pass', daemon=True)
     _pass_thread.start()
 

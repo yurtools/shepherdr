@@ -224,6 +224,7 @@ class ApprovalInformation(unittest.TestCase):
   A.review_input(review['id'],review['token'],'assistant');self.assertFalse(status().get('input_read'))
   spec=importlib.util.spec_from_file_location('owner_ui',ROOT/'mods/chat/approval-policy.py');ui=importlib.util.module_from_spec(spec);spec.loader.exec_module(ui)
   with mock.patch.dict(os.environ,{'HC_TERMINAL_ID':'assistant'}):ui.main(ui.parser().parse_args(['review-input','--id',review['id'],'--token',review['token']]))
+  self.assertTrue(status()['input_read'])  # no additional owner lookup or hook check
   A.review_status(self.path,self.req)
   self.assertTrue(status()['input_read'])
   self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())

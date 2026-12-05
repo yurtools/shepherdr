@@ -195,3 +195,58 @@ export function switchPending(pane) {
 export const switchState = { same, unique, fail, journal, active, location, selection,
   companionRows, stamp, agrees, ownerMatches, lifetime, ownerKeys, shape, featureStamp, position,
   slotStamp, extraStamp, extraOwner, featureFor, write, remove };
+
+// Small, data-only viewport handoff for a verified native round trip. It is
+// not a draft store, a retained entity, or evidence for any agent action.
+const VIEW_KEY = "workspace.native-switch-views";
+const viewKey = (address, companion) => JSON.stringify([address, companion ?? null]);
+const viewRows = () => shared(VIEW_KEY) ?? {};
+const viewOwner = (record, owner, compare = same) => record.companion
+  ? compare(record.owner, owner) : ownerMatches(record.owner, owner, record.space, true, compare);
+export const switchViewportScope = (log, timeline) => log && timeline ? digest(JSON.stringify([log, timeline])) : null;
+export function retiringChatSwitch(pane, address, companion, terminal) {
+  const r = journal()[address];
+  if (!r?.full || r.phase !== "running" || r.mode !== "chat" || r.modeTo !== "terminal" ||
+      !["issued", "ack"].includes(r.retirement) || r.pane !== pane || !r.replacement ||
+      (r.extra?.id ?? null) !== (companion ?? null)) return null;
+  if (terminal && !viewOwner({ owner: r.full, space: r.space, companion }, stamp(terminal))) return null;
+  return r;
+}
+export function rememberSwitchViewport(pane, terminal, companion, scope, pinned, anchor) {
+  if (!terminal || !scope || typeof pinned !== "boolean" ||
+      (!pinned && (typeof anchor !== "string" || anchor.length > 256))) return false;
+  const r = retiringChatSwitch(pane, terminal.address, companion, terminal);
+  if (!r) return false;
+  const record = { owner: r.full, space: r.space, tab: r.tab, terminalPane: r.replacement,
+    companion: companion ?? null, scope, pinned, anchor: pinned ? null : anchor, chatPane: null };
+  const key = viewKey(terminal.address, companion), rows = { ...viewRows() };
+  delete rows[key]; rows[key] = record;
+  setShared(VIEW_KEY, Object.fromEntries(Object.entries(rows).slice(-16)));
+  return true;
+}
+export function authorizeSwitchViewport(r) {
+  if (r.modeTo !== "chat" || !r.full) return;
+  const key = viewKey(r.owner.address, r.extra?.id), rows = viewRows(), record = rows[key];
+  if (!record || record.terminalPane !== r.pane || record.space !== r.space || record.tab !== r.tab ||
+      !viewOwner(record, r.full)) return;
+  const next = { ...record, chatPane: r.replacement };
+  if (!same(record, next)) setShared(VIEW_KEY, { ...rows, [key]: next });
+}
+export function switchViewportCandidate(address, companion) {
+  return !!address && !!viewRows()[viewKey(address, companion)];
+}
+export function switchViewportReady(pane, address, companion) {
+  return !!pane && viewRows()[viewKey(address, companion)]?.chatPane === pane;
+}
+export function takeSwitchViewport(pane, terminal, companion, scope) {
+  const key = viewKey(terminal?.address, companion), rows = viewRows(), record = rows[key];
+  if (!pane || record?.chatPane !== pane) return null;
+  const source = switchSource(pane);
+  if (!source || source.mode !== "chat" || source.space !== record.space || source.tab !== record.tab ||
+      source.owner.address !== terminal.address || (source.extra?.id ?? null) !== record.companion ||
+      !viewOwner(record, stamp(terminal)) || !viewOwner({ ...record, owner: source.owner }, record.owner, agrees)) return null;
+  // The exact replacement owns this one receipt. Never restore an anchor
+  // from a rewritten/replaced source. Consume even if its row isn't loaded.
+  const next = { ...rows }; delete next[key]; setShared(VIEW_KEY, next);
+  return record.scope === scope ? { pinned: record.pinned, anchor: record.anchor } : null;
+}

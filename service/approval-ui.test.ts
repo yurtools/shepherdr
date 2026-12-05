@@ -148,3 +148,44 @@ test('cancel independent Advice uses the original attempt even in another native
  expect(commands[0][1]).toEqual(['/test-app/mods/chat/approval-policy.py','cancel-advice','--request',`/test-app/data/chat-asks/req/${id}.json`,'--terminal','worker','--hash',hash,'--attempt',attempt]);
  expect(commands).toHaveLength(1);
 });
+
+test('native cancellation uses the shared presentation lane and one exact attempted helper dispatch',async()=>{
+ const {nativePermission,startNativePermission}=await import('../mods/chat/permission-progress.js');
+ const {cancelAdviceControl}=await import('../mods/chat/approval-cards.js');
+ const {presentPermissionStrip}=await import('../mods/chat/permission-interaction.js');
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},id='worker.1.2',hash=requestHash(req),attempt='a'.repeat(32);
+ const approval:any=permissionStatus(req,{version:1,request_hash:hash,state:'person',reason:'manual'},{version:1,request_hash:hash,source:'worker',request_id:id,attempt,state:'pending'},id)!;
+ const ask={id,req,approval,words:words(req)},copy={...ask};
+ const host={terminal:()=> 'worker',startPermission:(a:any,action:string,cx:any,run:any)=>startNativePermission(a,null,action,cx,run)};
+ const jobs:Function[]=[];
+ const cx={notify(){},spawn(fn:Function){jobs.push(fn);}};
+ const control=cancelAdviceControl(ask,host),copied=cancelAdviceControl(copy,host);
+ expect(control.fn(cx)).toBe(true);expect(copied.fn(cx)).toBe(false);
+ const progress=nativePermission(copy,null);
+ expect(presentPermissionStrip({kind:'permission-feedback',lane:'advice',advice:approval.advice},progress).text).toContain('Cancelling advice');
+ expect(presentPermissionStrip({kind:'permission-controls',ctls:[copied]},progress).ctls[0].disabled).toBe(true);
+ expect(commands).toHaveLength(0);expect(jobs).toHaveLength(1);
+ await jobs[0]({notify(){}});expect(commands).toHaveLength(1);
+ expect(commands[0][1]).toEqual(['/test-app/mods/chat/approval-policy.py','cancel-advice','--request',`/test-app/data/chat-asks/req/${id}.json`,'--terminal','worker','--hash',hash,'--attempt',attempt]);
+ expect(presentPermissionStrip({kind:'permission-feedback',lane:'advice',advice:approval.advice},nativePermission(copy,null)).text).toContain('checking advice status');
+ const next={...ask,approval:{...approval,advice:{...approval.advice!,attempt:'b'.repeat(32)}}};
+ const nextControl=cancelAdviceControl(next,host);
+ expect(presentPermissionStrip({kind:'permission-controls',ctls:[nextControl]},nativePermission(next,null)).ctls[0].disabled).toBe(false);
+});
+
+
+test('Allow once, Deny, Ask Assistant and Advice publish feedback before any helper work',async()=>{
+ const {nativePermission,startNativePermission}=await import('../mods/chat/permission-progress.js');
+ const {permissionFeedback}=await import('../core/permission-presentation.js');
+ for(const action of ['allow','deny','review','advice']){
+  state.clear();let notified=0,delivered=0;const jobs:Function[]=[];
+  const ask={id:'synthetic.'+action,req:{tool_name:'Read',tool_input:{file_path:'fixture.txt'}},approval:{state:'person'}};
+  const cx={notify(){notified++},spawn(fn:Function){jobs.push(fn)}};
+  expect(startNativePermission(ask,null,action,cx,async()=>{delivered++;return 'delivered'})).toBe(true);
+  expect(notified).toBe(1);expect(delivered).toBe(0);
+  const lane=action==='advice'?'advice':'decision';
+  expect(permissionFeedback(nativePermission(ask,null),lane)).toMatch(/Sending|Requesting/);
+  expect(startNativePermission({...ask},null,action,cx,async()=>{throw Error('duplicate')})).toBe(false);
+  await jobs[0](cx);expect(delivered).toBe(1);
+ }
+});

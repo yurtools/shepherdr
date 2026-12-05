@@ -54,6 +54,8 @@ export class Live {
     this.pages.delete(ws);
     this.visibleNow();
     for (const w of ws.data.chats?.values() ?? []) this.chats?.unwatch(w.addr, w.watcher);
+    ws.data.chats?.clear();
+    delete ws.data.keys;
   }
 
   /** 2.1's snapshot: everything the screen lists, whole, each time it changes. */
@@ -74,43 +76,58 @@ export class Live {
   /** The chats a page has open now (2.1 sends their keys): followed until it closes them. */
   private watch(ws: WS, keys: string[]) {
     const chats = this.chats, compat = this.compat;
-    if (!chats || !compat) return;
+    if (!chats || !compat || !this.pages.has(ws) || ws.readyState !== 1) return;
     ws.data.keys = keys;
     const want = new Map<string, string>();
     for (const k of keys.slice(0, 40)) { const a = compat.addrOf(k); if (a) want.set(k, a); else if(featureChat(k)) ws.send(JSON.stringify({type:"chat",chat:compat.features?.unavailable(k)??{key:k,cli:"",messages:[],remote:true,notice:"remote-unready",working:false}})); }
     ws.data.chats ??= new Map();
     for (const [k, w] of ws.data.chats) if (want.get(k) !== w.addr) { chats.unwatch(w.addr, w.watcher); ws.data.chats.delete(k); }
     for (const [k, addr] of want) {
+      if (!this.pages.has(ws)) break;
       if (ws.data.chats.has(k)) continue;
       let sent = "", inputs: string | undefined;
       let current: Parameters<Watcher>[0] | undefined;
       let generation=0;
+      const attached = () => this.pages.has(ws) && ws.readyState === 1 && ws.data.chats?.get(k)?.watcher === watcher;
+      const active = () => attached() && compat.addrOf(k) === addr;
+      const writable = (requireAddress = true) => {
+        if (!attached() || requireAddress && compat.addrOf(k) !== addr) return false;
+        // Match the service's existing slow-socket policy. Reconnect sends a
+        // freshly observed complete chat; do not build unbounded queued JSON.
+        if (ws.getBufferedAmount() >= 1 << 20) {
+          ws.close(1013, "too slow");
+          this.leave(ws);
+          return false;
+        }
+        return true;
+      };
       const watcher: Watcher = (reader, t, force) => {
+        if (!writable()) return;
         const worker=k.endsWith('/worker')&&compat.taskOf?.(k.slice(0,-7))?.featureOwner;
         if(worker){
           const mine=++generation;
           if(!compat.features){ws.send(JSON.stringify({type:'chat',chat:{key:k,cli:'',messages:[],remote:true,notice:'remote-unready',note:'The bound Feature worker route is unavailable.',working:false}}));return;}
           void compat.features.verifyWorker(k.slice(0,-7)).then(live=>{
-            if(mine!==generation||compat.addrOf(k)!==addr||live.address!==addr||reader.pid!==live.stamp.foreground||ws.data.chats?.get(k)?.watcher!==watcher)return;
+            if(mine!==generation||!active()||live.address!==addr||reader.pid!==live.stamp.foreground)return;
             publish(reader,live.terminal,force);
-          },()=>{if(mine===generation&&ws.data.chats?.get(k)?.watcher===watcher)ws.send(JSON.stringify({type:'chat',chat:{key:k,cli:'',messages:[],remote:true,notice:'remote-unready',note:'The bound Feature worker could not be verified.',working:false}}));});return;
+          },()=>{if(mine===generation&&writable(false))ws.send(JSON.stringify({type:'chat',chat:{key:k,cli:'',messages:[],remote:true,notice:'remote-unready',note:'The bound Feature worker could not be verified.',working:false}}));});return;
         }
         if(featureChat(k)){
           const mine=++generation;
-          void compat.features?.verify(k,reader).then(live=>{if(mine!==generation||compat.addrOf(k)!==addr||!ws.data.keys?.includes(k)||ws.data.chats?.get(k)?.watcher!==watcher)return;publish(reader,live.terminal,force);},()=>{if(mine===generation&&ws.data.keys?.includes(k)&&ws.data.chats?.get(k)?.watcher===watcher)ws.send(JSON.stringify({type:"chat",chat:compat.features!.unavailable(k)}));});
+          void compat.features?.verify(k,reader).then(live=>{if(mine!==generation||!active()||!ws.data.keys?.includes(k))return;publish(reader,live.terminal,force);},()=>{if(mine===generation&&ws.data.keys?.includes(k)&&writable(false))ws.send(JSON.stringify({type:"chat",chat:compat.features!.unavailable(k)}));});
           return;
         }
         publish(reader,t,force);
       };
       const publish: Watcher = (reader,t,force) => {
-        if (compat.addrOf(k) !== addr || ws.data.chats?.get(k)?.watcher !== watcher || !this.pages.has(ws)) return;
+        if (!writable()) return;
         current = reader;
         inputs = compat.taskChatKey?.(k, reader, t);
         const text = JSON.stringify({ type: "chat", chat: compat.chat(k, reader, t) });
         if ((force || text !== sent) && ws.readyState === 1) { sent = text; ws.send(text); }
       };
       const refresh = () => {
-        if (!current || !compat.taskChatKey) return;
+        if (!current || !compat.taskChatKey || !writable()) return;
         const t = this.hub.terminals.get(addr);
         if (inputs !== compat.taskChatKey(k, current, t)) watcher(current, t);
       };

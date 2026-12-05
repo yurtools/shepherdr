@@ -1,6 +1,8 @@
 // Exact header methods + real persistent controller, with an inert 0.1.20
 // host model. No real app, process, permission, task helper or terminal IO.
 import { beforeEach, expect, mock, test } from "bun:test";
+import { readFileSync } from "node:fs";
+import { branch, leaf, leaves, split, remove, type Node } from "../fixtures/native-switch-geometry";
 import { fakeHerdr } from "../../service/fake-herdr";
 import { fakeGpuiKit, fakeGpuiBase, byId, built, handler } from "../../service/fake-gpui";
 
@@ -30,6 +32,13 @@ class Host {
   // The installed host maintains herdr.space for mounted terminals; parking
   // removes it. Keep/park may change that label before the next full hc get.
   mountLabels = false;
+  roots = new Map<string,Node>();
+  zoom: string|null = null;
+  root(tab:string) {
+    const ps=this.ps.filter(p=>p.tab===tab).map(p=>p.pane), old=this.roots.get(tab);
+    if(old&&leaves(old).length===ps.length&&leaves(old).every(id=>ps.includes(id)))return old;
+    const n=branch(`${tab}-root`,"row",ps.map(id=>leaf(id)));this.roots.set(tab,n);return n;
+  }
   constructor(mode = "chat", feature = false, companion = false) {
     this.mode = mode;
     this.agent = { address: "agent", state: "live", created_ms: 21, pid: 41, keep: true,
@@ -75,8 +84,8 @@ class Host {
     this.focus = pane; this.tab = this.ps.find(p => p.pane === pane)?.tab ?? this.tab;
     this.shown = null;
   }
-  mount(p: Pane, after = this.focus) { const i=this.ps.findIndex(x=>x.pane===after);this.ps.splice(i<0?this.ps.length:i+1,0,p); this.select(p.pane); this.note("mounted", { pane:p.pane, tab:p.tab, owner:p.terminal ?? null }); }
-  inventory() { return clone(this.ps); }
+  mount(p: Pane, after = this.focus, direction = "right") { const root=this.root(p.tab); if(!split(root,after,p.pane,direction))root.children!.push(leaf(p.pane)); this.zoom=null; const i=this.ps.findIndex(x=>x.pane===after);this.ps.splice(i<0?this.ps.length:i+1,0,p); this.select(p.pane); this.note("mounted", { pane:p.pane, tab:p.tab, owner:p.terminal ?? null }); }
+  inventory() { return clone(this.ps).map(p=>({...p,zoomed:this.zoom===p.pane})); }
   summary() { return clone(this.ts).map(t=>{if(!this.summaryForeground)delete t.foreground;return t;}); }
   readShared(k:string) {
     const v=clone(this.state.get(k));
@@ -84,12 +93,13 @@ class Host {
     return this.sortedShared?sort(v):v;
   }
   spaces() { return [{ id: this.space, active: true, machine: null, tabs: ["tab","other"].map(id => ({
-    id, active: this.tab === id, panes: this.ps.filter(p => p.tab === id).length })) }]; }
+    id, active: this.tab === id, zoomed: this.ps.some(p=>p.tab===id&&p.pane===this.zoom), panes: this.ps.filter(p => p.tab === id).length })) }]; }
   focused() { return { space: this.space, tab: this.tab, pane: this.focus,
     terminal: this.ps.find(p => p.pane === this.focus)?.terminal ?? null, shown: this.shown }; }
   getRecord() { return this.state.get(KEY)?.[this.agent.address]; }
   set(k:string, v:any) {
     this.state.set(k, clone(v));
+    this.note("shared",{key:k});
     if (k === KEY) {
       const active = Object.values(v).filter((r:any) => ["queued","running"].includes(r.phase)).length;
       this.peakActive = Math.max(this.peakActive, active);
@@ -127,13 +137,14 @@ class Host {
   async exec(bin:string,a:string[]) {
     if (bin === "sh" && a[2] === "native-switch-layout") {
       this.advance(this.rpc);this.note("doc.get");
-      return ok({result:{value:{spaces:[{id:"space",tabs:["tab","other"].map(id=>({id,root:{children:this.ps.filter(p=>p.tab===id).map(p=>({id:p.pane}))}}))}]}}});
+      return ok({result:{value:{spaces:[{id:"space",tabs:["tab","other"].map(id=>({id,root:this.root(id),zoomed:this.ps.some(p=>p.tab===id&&p.pane===this.zoom)?this.zoom:null}))}]}}});
     }
     if (bin !== "herdr-app" || a[0] !== "do") { this.launches++; throw Error("TRIPWIRE: unexpected exec"); }
     const cmd=a[1], d=JSON.parse(a[2]); this.advance(this.rpc);
     this.note(cmd,d); this.beforeExec?.(cmd);
     if (this.refusal === cmd) return rejected();
     if (cmd === "pane.focus") { this.select(d.pane); return ok(); }
+    if (cmd === "pane.zoom") { this.zoom=this.zoom===d.pane?null:d.pane;return ok(); }
     if (cmd === "terminal.keep" || cmd === "pane.split") {
       const pane="made-"+(++this.serial);
       const dest = cmd === "terminal.keep" ? this.tab : this.ps.find(p=>p.pane===d.pane)?.tab;
@@ -147,7 +158,7 @@ class Host {
           if (this.mountLabels) this.agent.labels["herdr.space"] = this.space;
         }
         if (!p.mod && cmd === "pane.split") this.shell(p.terminal!);
-        this.mount(p,target);
+        this.mount(p,target,d.place??d.direction);
       };
       if (cmd !== this.neverApply) this.later(this.placementDelay,mount);
       this.selectionChange?.();
@@ -157,7 +168,7 @@ class Host {
       const p = this.ps.find(p=>p.terminal===d.terminal)!;
       this.guardRetire(p?.pane,true);
       if (cmd !== this.neverApply) this.later(this.parkDelay,()=>{
-        this.ps=this.ps.filter(x=>x!==p);this.agent.keep=false;
+        remove(this.root(p.tab),p.pane);this.ps=this.ps.filter(x=>x!==p);this.agent.keep=false;
         if (this.mountLabels) delete this.agent.labels["herdr.space"];
         this.note("parked");
       });
@@ -169,7 +180,7 @@ class Host {
     }
     if (cmd === "pane.close") {
       this.guardRetire(d.pane,!this.getRecord()?.extra);
-      this.ps=this.ps.filter(p=>p.pane!==d.pane);this.note("closed");return ok();
+      const old=this.ps.find(p=>p.pane===d.pane)!;remove(this.root(old.tab),old.pane);this.ps=this.ps.filter(p=>p.pane!==d.pane);this.note("closed");return ok();
     }
     this.launches++;throw Error("TRIPWIRE: unexpected command "+cmd);
   }
@@ -186,7 +197,7 @@ class Host {
     }
     throw Error("unexpected feature call");
   }
-  cx = { notify:()=>{}, timer:{every:(_ms:number,f:any)=>this.tick=()=>f(this.cx),after:()=>{}},
+  cx = { notify:()=>this.note("notify"), timer:{every:(_ms:number,f:any)=>this.tick=()=>f(this.cx),after:()=>{}},
     sleep:async(ms:number)=>{this.advance(ms);await Promise.resolve();},
     spawn:(fn:any)=>{const work=Promise.resolve(fn(this.cx));this.jobs.push(work);return work;},
     stop_propagation:()=>{} };
@@ -385,7 +396,7 @@ test("an acknowledgement naming a preexisting Chat is not a new replacement rece
 test("implicit keep placed beside the wrong sibling in the original tab is not retired",async()=>{
   h.ps.push({pane:"sibling",tab:"tab",terminal:"sibling-shell"});h.shell("sibling-shell");
   h.wrongSibling=true;press();await h.drain();
-  expect(h.errors[0]).toContain("different pane");expect(count("label")).toBe(0);expect(count("pane.close")).toBe(0);untouched();
+  expect(h.errors[0]).toMatch(/different pane|geometry changed/);expect(count("label")).toBe(0);expect(count("pane.close")).toBe(0);untouched();
 });
 test("rejected placement can retry; lost or unmounted pending placement never dispatches twice",async()=>{
   for (const from of ["chat","terminal"]){
@@ -461,12 +472,40 @@ test("already-owned same-tab Terminal needs no placement; a different tab and in
   setup();const original=h.spaces.bind(h);h.spaces=()=>{const s=original();s[0].tabs[0].panes=1;return s;};
   press();await h.drain();expect(count("pane.close")).toBe(0);expect(count("label")).toBe(0);
 });
-test("split and zoom retain unrelated panes: no focus/geometry commands added",async()=>{
+test("weighted first, middle, last and mixed-axis slots retain exact geometry, zoom and width",async()=>{
+  let geometryFailures=0,zoomFailures=0,selectionFailures=0,structural=0;
+  for(const from of ["chat","terminal"])for(const axis of ["row","column"])for(const index of [0,1,2])for(const zoomed of [false,true]) {
+    setup(from);h.state.set("chat.width",zoomed?"comfortable":"wide");
+    const old=h.ps[0],others=["sibling-a","sibling-b"].map(id=>({pane:id,tab:"tab",terminal:`${id}-shell`}));
+    for(const p of others)h.shell(p.terminal);
+    const ordered=[...others];ordered.splice(index,0,old as any);h.ps=[...ordered,...h.ps.slice(1)];
+    const siblings=ordered.map((p,i)=>leaf(p.pane,{weight:[.25,.5,.75][i]}));
+    const root=branch("tab-root",axis,siblings);
+    // A mixed-axis ancestor does not change the leaf's immediate split axis.
+    const mixed=branch("root",axis==="row"?"column":"row",[root,leaf("bottom",{weight:2})]);
+    root.size={weight:3};h.ps.splice(3,0,{pane:"bottom",tab:"tab",terminal:"bottom-shell"});h.shell("bottom-shell");
+    h.roots.set("tab",mixed);h.zoom=zoomed?"old":null;
+    const before=clone(mixed);press();await h.drain();
+    expect(h.errors).toEqual([]);expect(h.getRecord()).toBeUndefined();
+    const replace=(n:Node):Node=>n.id==="old"?{...n,id:"made-1"}:n.children?{...n,children:n.children.map(replace)}:n;
+    if(JSON.stringify(h.root("tab"))!==JSON.stringify(replace(before)))geometryFailures++;
+    if(h.zoom!==(zoomed?"made-1":null))zoomFailures++;
+    if(h.focus!=="made-1"||count("pane.focus"))selectionFailures++;
+    expect(h.state.get("chat.width")).toBe(zoomed?"comfortable":"wide");
+    structural+=count("pane.split")+count("terminal.keep")+count("terminal.park")+count("pane.close");untouched();
+  }
+  console.log("GEOMETRY_TRACE "+JSON.stringify({scenarios:24,geometryFailures,zoomFailures,selectionFailures,structural}));
+  expect(geometryFailures).toBe(0);expect(zoomFailures).toBe(0);expect(selectionFailures).toBe(0);expect(structural).toBe(48);
+});
+test("fixed slot geometry, unsupported layout, and changed sibling receipt are fenced",async()=>{
   for(const from of ["chat","terminal"]){
-    setup(from);h.ps[0].zoomed=true;h.ps.push({pane:"sibling",tab:"tab",terminal:"sibling-shell"});
-    h.shell("sibling-shell");const before=clone(h.ps[2]);
-    press();await h.drain();expect(h.errors).toEqual([]);expect(h.ps.filter(p=>p.tab==="tab")).toHaveLength(2);
-    expect(h.ps.find(p=>p.pane==="sibling")).toEqual(before);expect(count("pane.focus")).toBe(0);expect(count("pane.zoom")).toBe(0);untouched();
+    setup(from);h.ps.push({pane:"sibling",tab:"tab",terminal:"sibling-shell"});h.shell("sibling-shell");
+    const initial=branch("tab-root","row",[leaf("sibling",{weight:3}),leaf("old",{px:270})]);h.roots.set("tab",initial);
+    press();await h.drain();expect(h.errors).toEqual([]);expect(h.root("tab").children).toEqual([leaf("sibling",{weight:3}),leaf("made-1",{px:270})]);untouched();
+    setup(from);h.roots.set("tab",branch("tab-root","stack",[leaf("old")]));press();await h.drain();
+    expect(h.errors[0]).toContain("unsupported arrangement");expect(count("pane.split")+count("terminal.keep")).toBe(0);
+    setup(from);h.ps.push({pane:"sibling",tab:"tab",terminal:"sibling-shell"});h.shell("sibling-shell");h.afterLabel=()=>{h.root("tab").children!.find(c=>c.id==="sibling")!.size={weight:5};};
+    press();await h.drain();expect(h.errors[0]).toContain("geometry changed");expect(count("pane.close")+count("terminal.park")).toBe(0);expect(h.ps.some(p=>p.pane==="old")).toBe(true);untouched();
   }
 });
 test("companion swaps retain the parked owner; prove projection before retiring Chat; mounted owner refused",async()=>{
@@ -490,22 +529,129 @@ test("companion shell or binding changes; no speculative cleanup",async()=>{
   C.requestCompanionMode(C.companionFor("old"),"terminal");await h.drain();
   expect(count("pane.close")).toBe(0);expect(count("terminal.show")).toBe(0);untouched();
 });
+
+// Use the actual Chat close/debounce methods with a data-only file writer.
+// Provider content is fictional and the old hook handoff is an inert receipt.
+const chatSource=readFileSync(new URL("../../mods/chat/main.js",import.meta.url),"utf8");
+const method=(name:string)=>{
+  const start=new RegExp(`^  (?:async )?${name}\\(`,"m").exec(chatSource)?.index;
+  if(start==null)throw Error("Missing Chat method "+name);
+  const end=chatSource.indexOf("\n  }",start);return chatSource.slice(start,end+4);
+};
+function draftHarness() {
+  const trace:any[]=[],timers:Function[]=[],jobs:Promise<any>[]=[],files=new Map<string,string>();let value="";
+  let waitWrite:null|(()=>Promise<void>)=null, released=false;
+  const fs={exists:async(p:string)=>files.has(p),unlink:async(p:string)=>{files.delete(p);},mkdir:async()=>{},
+    writeFile:async(p:string,d:string)=>{trace.push(["write-start",JSON.parse(d).text]);if(waitWrite)await waitWrite();files.set(p,d);trace.push(["write-done",JSON.parse(d).text]);}};
+  const C=new Function("fs","appHome","exec",`return class {${["close","saveSoon","saveDraft"].map(method).join("\n")}}`)(fs,()=>"/fictional",async()=>{trace.push(["inert handback"]);});
+  const chat=new C();Object.assign(chat,{addr:"agent",machine:null,companion:null,historical:false,askDir:"/fixture",draftFile:"/fictional/draft.json",files:[],quote:null,queue:[],pending:[],
+    box:{value:()=>{if(released)throw Error("released textarea read");return value;},release:()=>{released=true;trace.push(["release"]);}},findBox:{release(){}},scroll:{release(){}},dict:{cancel(){}},
+    markTyping:()=>{},gatedFeature:()=>false,clearHistory:()=>{},clearLinkedMarkdown:async()=>{},rememberSwitchView:()=>true});
+  const cx={timer:{after(_ms:number,f:Function){timers.push(f);}},spawn(fn:Function){const p=Promise.resolve(fn(cx));jobs.push(p);return p;}};
+  return {chat,cx,trace,timers,files,jobs, edit(text:string){value=text;chat.saveSoon(cx);}, delay(f:()=>Promise<void>){waitWrite=f;}, released:()=>released};
+}
+test("local switch close flushes an edit inside the debounce before handle release",async()=>{
+  const d=draftHarness();d.edit("Fictional unsent text");await d.chat.close(d.cx);
+  expect(d.released()).toBe(true);expect(JSON.parse(d.files.get(d.chat.draftFile)??"null")?.text).toBe("Fictional unsent text");
+  expect(d.trace.findIndex(e=>e[0]==="write-done")).toBeLessThan(d.trace.findIndex(e=>e[0]==="release"));
+  const n=d.trace.length;for(const f of d.timers)f(d.cx);await Promise.all(d.jobs);expect(d.trace.length).toBe(n);
+  const other=draftHarness();other.chat.rememberSwitchView=()=>false;other.edit("Other view");await other.chat.close(other.cx);expect(other.files.size).toBe(0);
+});
+test("a debounce spawned just before disposal cannot read a released textarea",async()=>{
+  const d=draftHarness(),queued:Function[]=[];d.cx.spawn=(fn:Function)=>{queued.push(fn);return Promise.resolve();};
+  d.edit("Fictional queued draft");d.chat.saveAt=Date.now()-400;d.timers[0](d.cx);expect(queued).toHaveLength(1);
+  await d.chat.close(d.cx);const n=d.trace.length;await queued[0](d.cx);expect(d.trace).toHaveLength(n);expect(d.released()).toBe(true);
+});
+test("a delayed older draft write never replaces the latest dirty snapshot on verified disposal",async()=>{
+  const d=draftHarness();let release!:()=>void;let calls=0;
+  d.delay(()=>++calls===1?new Promise<void>(r=>release=r):Promise.resolve());
+  d.edit("First fictional draft");const first=d.chat.saveDraft();for(let i=0;i<30&&!release;i++)await Promise.resolve();expect(release).toBeDefined();
+  d.edit("Newest fictional draft");const close=d.chat.close(d.cx);await Promise.resolve();expect(d.released()).toBe(false);expect(d.trace).toContainEqual(["inert handback"]);
+  release();await Promise.all([first,close]);expect(JSON.parse(d.files.get(d.chat.draftFile)??"null").text).toBe("Newest fictional draft");
+  expect(d.trace.filter(e=>e[0]==="write-done").map(e=>e[1])).toEqual(["First fictional draft","Newest fictional draft"]);expect(d.trace.at(-1)).toEqual(["release"]);
+});
+function chatView(pane:string,companion:string|null=null){
+  const plan={rows:[{id:"row-a"},{id:"row-b"}],positions:new Map([["row-a",0],["row-b",1]])};
+  const v:any=Object.create(Chat.prototype);Object.assign(v,{addr:h.agent.address,t:clone(h.agent),lastPane:pane,companion,logIdentity:"synthetic-inode",timelineIdentity:"synthetic-thread",history:{snapshot:plan},
+    historyCurrent:()=>true,switchViewportPossible:true,pinned:false,range:{start:1},stick:false});return {v,plan};
+}
+test("plain data restores the anchor only after a verified same-owner round trip",async()=>{
+  for(const companion of [false,true]){
+    setup("chat",false,companion);const old=chatView("old",companion?"extra":null);
+    h.beforeExec=cmd=>{if(cmd==="pane.close")expect(old.v.rememberSwitchView()).toBe(true);};
+    if(companion)C.requestCompanionMode(C.companionFor("old"),"terminal");else press();await h.drain();
+    expect(h.errors).toEqual([]);h.beforeExec=null;
+    if(companion)C.requestCompanionMode(C.companionFor("made-1"),"chat");else press("terminal","made-1");await h.drain();
+    expect(h.errors).toEqual([]);const next=chatView("made-2",companion?"extra":null);next.v.pinned=true;next.v.stick=true;
+    const callbacks:Function[]=[];const cx={timer:{after(_ms:number,fn:Function){callbacks.push(fn);}},notify(){}};
+    next.v.restoreSwitchView("made-2",next.plan,cx);expect(callbacks).toHaveLength(1);callbacks[0](cx);
+    expect(next.v.pinned).toBe(false);expect(next.v.anchor.id).toBe("row-b");expect(next.v.reanchor).toBe(true);expect(next.v.stick).toBe(false);
+    expect(h.state.get("workspace.native-switch-views")).toEqual({});
+    if(companion)expect(h.agent.labels[LABEL]).toBe("primary");untouched();
+  }
+});
+test("a stale or unverified viewport, missing anchor, or user scroll cannot change the new view",async()=>{
+  for(const change of ["source","process","missing","user-scroll","wrong-pane","pin"]){
+    setup();const old=chatView("old");if(change==="pin")old.v.pinned=true;h.beforeExec=cmd=>{if(cmd==="pane.close")old.v.rememberSwitchView();};press();await h.drain();h.beforeExec=null;press("terminal","made-1");await h.drain();
+    expect(h.errors).toEqual([]);const next=chatView("made-2");next.v.pinned=true;
+    if(change==="source")next.v.timelineIdentity="different recording";
+    if(change==="process")next.v.t.pid++;
+    if(change==="missing")next.plan.positions.delete("row-b");
+    if(change==="user-scroll")next.v.pinned=false;
+    const cx={timer:{after(_ms:number,fn:Function){fn(cx);}},notify(){}};
+    next.v.restoreSwitchView(change==="wrong-pane"?"unrelated":"made-2",next.plan,cx);
+    expect(next.v.anchor).toBeUndefined();expect(next.v.pinned).toBe(change!=="user-scroll");untouched();
+  }
+});
+
 test("synthetic trace metrics: 20 each direction, idle and bounded-delay/burst",async()=>{
   for(const from of ["chat","terminal"])for(const busy of [false,true]){
-    const samples:number[]=[],wall:number[]=[],reads:number[]=[];let failures=0,unsafe=0,peak=0,structural=0;
+    const samples:number[]=[],wall:number[]=[],reads:number[]=[],docs:number[]=[],focus:number[]=[],binds:number[]=[],sharedWrites:number[]=[],notifies:number[]=[];let failures=0,unsafe=0,peak=0,structural=0;
     for(let i=0;i<20;i++){
       setup(from,i%2===0);h.rpc=busy?4:1;h.placementDelay=busy?90+i*11:0;h.parkDelay=busy?120+i*7:0;
       h.labelDelay=busy?37:0;h.bindDelay=busy?51:0;
       const start=performance.now();
       for(let j=0;j<(busy?12:1);j++)press();
-      await h.drain();wall.push(performance.now()-start);samples.push(h.clock);reads.push(count("get"));
+      await h.drain();wall.push(performance.now()-start);samples.push(h.clock);reads.push(count("get"));docs.push(count("doc.get"));focus.push(count("pane.focus"));binds.push(count("label")+count("feature-update"));sharedWrites.push(count("shared"));notifies.push(count("notify"));
       failures+=h.errors.length;unsafe+=h.unsafe;peak=Math.max(peak,h.peakActive);
       structural+=count("pane.split")+count("terminal.keep")+count("terminal.park")+count("pane.close");
       success(from==="chat"?"terminal":"chat",i%2===0);
     }
     const metric=(v:number[])=>{v.sort((a,b)=>a-b);return [v[9],v[18],v[19]].map(x=>+x.toFixed(3));};
     console.log("SWITCH_METRIC "+JSON.stringify({direction:from==="chat"?"Chat→Terminal":"Terminal→Chat",load:busy?"delay/burst":"idle",n:20,
-      virtualMs:metric(samples),bunWallMs:metric(wall),getCalls:metric(reads),structural,failures,unsafe,peak}));
+      virtualMs:metric(samples),bunWallMs:metric(wall),getCalls:metric(reads),docReads:metric(docs),focusCalls:metric(focus),bindings:metric(binds),sharedWrites:metric(sharedWrites),notify:metric(notifies),structural,failures,unsafe,peak}));
     expect(structural).toBe(40);expect(peak).toBe(1);expect(failures).toBe(0);expect(unsafe).toBe(0);
+  }
+});
+
+test('one unavailable metadata observation after placement does not strand the verified switch',async()=>{
+  for(const from of ['chat','terminal']){
+    setup(from);const hc=h.hc.bind(h);let failed=false;
+    h.hc=async args=>{
+      if(args[0]==='get'&&h.getRecord()?.placement==='ack'&&!failed){
+        failed=true;h.note('get-unavailable');return {code:5,stdout:'',stderr:JSON.stringify({error:{kind:'unavailable',message:'fixture transport unavailable'}})};
+      }
+      return hc(args);
+    };
+    press();await h.drain();
+    expect(failed).toBe(true);success(from==='chat'?'terminal':'chat');
+    expect(count('terminal.keep')+count('pane.split')).toBe(1);
+    expect(count('pane.close')+count('terminal.park')).toBe(1);untouched();
+  }
+});
+
+test('persistent unavailable reads are bounded and an owner change cannot authorize a retry',async()=>{
+  for(const changed of [false,true]){
+    setup();let calls=0;
+    h.hc=async args=>{
+      expect(args[0]).toBe('get');calls++;
+      if(changed)h.agent.pid++;
+      return {code:5,stdout:'',stderr:JSON.stringify({error:{kind:'unavailable',message:'fixture unavailable'}})};
+    };
+    press();await h.drain();
+    expect(h.errors.length).toBe(1);
+    expect(calls).toBe(changed?1:2);
+    expect(count('terminal.keep')+count('pane.split')).toBe(0);
+    expect(count('pane.close')+count('terminal.park')).toBe(0);
   }
 });

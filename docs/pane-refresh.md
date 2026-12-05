@@ -997,3 +997,17 @@ to repeat the baseline. Its numeric-only trace records synthetic provider
 commit, request, sample, data and prepared-plan boundaries; receipt checks
 are counted separately from data samples. These are controller and description
 preparation measurements, not native input, paint or real provider timing.
+
+### Unavailable native core metadata reads
+
+Native Chat owner reads, the persistent Chat/Terminal switch controller, and
+Machine links can repeat one metadata query when hc returns exit 5 with a
+structured `unavailable` error. `core/core-observation.js` restricts this to
+terminal get, machine list and labelled terminal list queries; the owning read
+lane or switch controller must still be current before that second observation.
+Callers retain their record validation and publication/identity guards. The
+second result is final, so persistent failures still produce stale/unavailable
+feedback with the last good content retained. Missing records, invalid data and
+other refusals do not retry. This helper does not admit a send, login, keep,
+placement, retirement, or any other mutation, and it cannot repeat a structural
+operation with a lost receipt.

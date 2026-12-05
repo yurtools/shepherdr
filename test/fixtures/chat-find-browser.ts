@@ -52,6 +52,9 @@ try {
   await query('Omega','1 of 1');assert((await expectActive('diagram','Omega')).insideSource);await shot('phone-diagram-source');
   const source=await page.locator('.flowchart-source code').textContent();assert(source?.endsWith('  '));
   await page.locator('.flowchart-card').getByRole('button',{name:'Copy code'}).click();
+  // Clipboard writes are asynchronous. Wait for the real copy receipt before
+  // pasting, not merely for the click to return.
+  await page.locator('.flowchart-card').getByRole('button',{name:'Copied',exact:true}).waitFor();
   await page.evaluate(()=>{const input=document.createElement('textarea');input.id='fixture-copy';input.style.cssText='position:fixed;left:8px;top:8px;z-index:1000';document.body.append(input);input.focus();});
   await page.keyboard.press('Control+v');assert.equal(await page.locator('#fixture-copy').inputValue(),source,'Copy must keep the original diagram source');
   await page.locator('#fixture-copy').evaluate(el=>el.remove());

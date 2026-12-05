@@ -366,7 +366,8 @@ class SchedulerHandoff(unittest.TestCase):
     def manual(self, *args, epoch=None, owner=OWNER):
         flags = [] if epoch is None else ["--admission-protocol", "1", "--admission-owner", owner,
                                          "--admission-epoch", str(epoch)]
-        return self.process(*args, "--here", "--space", "sp1", "--folder", str(self.folder), "--json", *flags)
+        start = ["--here", "--space", "sp1"] if args[0] in ("add", "start") else []
+        return self.process(*args, *start, "--folder", str(self.folder), "--json", *flags)
 
     def result(self, p, success=True):
         out, err = p.communicate(timeout=30)
@@ -444,6 +445,27 @@ class SchedulerHandoff(unittest.TestCase):
         poll, _ = self.poll()  # scheduler remains eligible after manual handoff
         self.end_poll(poll)
         print("One first-message invocation; duplicate start refused, queue limit retained; next scheduler poll admitted.")
+
+    def test_completion_commands_handoff_before_task_validation(self):
+        for kind, command in (("tick", "merge"), ("scheduler-pass", "accept")):
+            with self.subTest(command=command):
+                poll, claim = self.poll(kind)
+                try:
+                    manual = self.paused_manual(command, "1")
+                    self.assertIsNone(manual.poll())
+                    self.assertFalse((self.root/"completion-reads").exists())
+                    self.assertEqual(self.op("status")["claim"], claim)
+                finally:
+                    self.end_poll(poll)
+                result = self.result_after_pause(manual, False)
+                self.assertEqual(result["error"], "fixture completion reached task validation")
+                self.assertEqual((self.root/"completion-reads").read_text(), command + "\n")
+                (self.root/"completion-reads").unlink()
+                state = self.op("status")
+                self.assertIsNone(state["claim"])
+                self.assertEqual(state["recent"][-2]["token"], claim["token"])
+                self.assertEqual(state["recent"][-1]["kind"], "task-" + command)
+                self.assertEqual(state["recent"][-1]["outcome"], "settled")
 
     def tasks(self):
         return next((d["tasks"] for p in (self.root/"tasks").glob("*.json")

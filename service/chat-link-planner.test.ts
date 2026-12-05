@@ -9,6 +9,7 @@ import { equal } from '../core/chat-preparation.js';
 import { taskTimelineInputs } from '../mods/chat/task-timeline.js';
 import {element,built} from './fake-gpui';
 import {model} from '../test/fixtures/chat-presentation';
+import {nativeLiveBridge} from '../test/fixtures/native-live-bridge';
 
 // Exercise the actual window methods without Chat.init(), live APIs or a window.
 const source=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8');
@@ -27,7 +28,7 @@ function host(native: Record<string, any> = {}){
   LINE_H:21,QUIET_PY:1,BgJobs:class {},LinkedMarkdown:class {},zoomOf:()=>v.zoom,
   taskRef:(x:any)=>x?.ref??String(x?.id),TextView:{markdown:(id:string,text:string)=>{const el=element('markdown');el.id(id).child(text);return el;},html:(id:string,text:string)=>{const el=element('html');el.id(id).child(text);return el;}},
   scanChatLink:(scan:any,limit:number)=>{stats.scans++;const n=links.scanChatLink(scan,limit);stats.chars+=n;return n;},
-  ...native,
+  inRender:(fn:Function)=>fn(),...native,
  };
  const helpers=source.slice(source.indexOf('const wrapLines ='),source.indexOf('const ICONS ='))+'\n'+source.match(/^const typed = .*$/m)![0];
  const methods=['loadTasks','loadSpaceTasks','assistant','historyTaskInputs','taskSig','key','projectFind', 'findData','findFor','findActive','findColors','mentionsIn','mentionableTasks','rowBare','clearHistory','reset','close','linkedMarkdownStamp','linkedMarkdownInputs','linkedMarkdownCurrent','retireLinkedMarkdown','drainLinkedMarkdown','disposeLinkedMarkdown','reconcileLinkedMarkdown','clearLinkedMarkdown','prepareLinkedMarkdown','scheduleLinkedMarkdown','stepLinkedMarkdown','linkedMarkdownView','presentationAbsent'].map(method).join('\n');
@@ -64,6 +65,30 @@ function host(native: Record<string, any> = {}){
  const lookup=(row:any)=>{const p=entry(row.id)?.views?.values().next().value;return p?v.linkedMarkdownView(row,p.id,p.text,p.format):null;};
  return {execs,reload(value:any){reload=value;},v,stats,jobs,views,steps,cx,one,drain,prepare,entry,lookup,onCreate(fn:()=>void){duringCreate=fn;}};
 }
+
+test('one retained-Markdown preparation callback shares host inventories across its freshness checks',()=>{
+ const counts:Record<string,number>={};const bridge=nativeLiveBridge(name=>{counts[name]=(counts[name]??0)+1;return [];});
+ const h=host({inRender:bridge.inRender});
+ h.v.pickKey=()=>{bridge.terminals();bridge.panes();return 'pane';};
+ h.prepare(Array.from({length:20},(_,i)=>md('row-'+i)));
+ counts.terminals=counts.panes=0;h.one();
+ expect(counts.terminals).toBe(1);expect(counts.panes).toBe(1);
+ bridge.terminals();bridge.panes();expect(counts.terminals).toBe(2);expect(counts.panes).toBe(2);
+ h.drain();expect(h.views.length).toBe(20);
+});
+
+test('visible history catch-up retains linked children and drains cleanup before resuming reconciliation',()=>{
+ const h=host(),fixed=md('fixed'),removed=md('removed'),next=md('next');
+ h.prepare([fixed,removed]);h.drain();const kept=h.lookup(fixed),retired=h.lookup(removed);
+ h.v.history={busy:true};h.v.conv={items:[]};h.prepare([fixed,next]);
+ h.v.retireLinkedMarkdown(h.v.linkMarkdownWork,h.entry('removed'));
+ const scans=h.stats.scans,collects=h.stats.collects,reconciled=h.stats.reconciled;
+ h.drain();
+ expect(h.stats.scans).toBe(scans);expect(h.stats.collects).toBe(collects);expect(h.stats.reconciled).toBe(reconciled);
+ expect(retired.released).toBe(1);expect(kept.released).toBe(0);expect(h.lookup(fixed)).toBe(kept);
+ h.v.history.busy=false;h.prepare([fixed,next]);h.drain();
+ expect(h.lookup(fixed)).toBe(kept);expect(h.lookup(next)).toBeTruthy();expect(kept.released).toBe(0);
+});
 
 test('planning reads no row text and collects no Markdown on first, unchanged or edited render',()=>{
  const h=host();let text='[doc](/repo/a.md)';

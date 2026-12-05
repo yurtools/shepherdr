@@ -163,6 +163,7 @@ test("Claude registry parse is exact and ambiguity, stale generation and wrong r
 
 test("same logical Codex generation retains only validated lineage, and invalid cuts never mix histories",async()=>{
   const f=fixture(),w=writer(f),t=term("codex",w.pid);
+  f.io.yieldReplay=async()=>{await Bun.sleep(0);};
   try{
     const one=f.file("account",1),two=f.file("account",1,2);
     const prefix=meta()+reply("Retained prefix",1);
@@ -204,6 +205,7 @@ test("a rewrite after sampling but before commit is rejected and a fresh sample 
 
 test("cached tool offsets are refused until changed raw output is verified",async()=>{
   const f=fixture(),path=join(f.dir,"tool.jsonl");
+  f.io.yieldReplay=async()=>{await Bun.sleep(0);};
   const call=line(1,"response_item",{type:"function_call",name:"shell_command",call_id:"tool-id",arguments:'{"command":"fixture"}'});
   const result=text=>line(2,"response_item",{type:"function_call_output",call_id:"tool-id",output:text});
   try{

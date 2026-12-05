@@ -1,7 +1,7 @@
 // Scoped native index reads, with the same connection identity checks as
 // Tasks. These never call a task/artifact helper, sync, or tick.
 import { exec, hc, machines } from "herdr";
-import { READ_DETAIL, DETAIL_SCRIPT, detailEnvelope, artifactSnapshot } from "./core/detail-snapshot.js";
+import { READ_DETAIL, DETAIL_SCRIPT, detailEnvelope, artifactSnapshot, TASK_PROJECTION_LIMIT } from "./core/detail-snapshot.js";
 import { remoteConnection } from "./core/remote-session.js";
 
 const readable = machine => !machine || machines().some(m => m.name === machine && m.layout !== "unavailable");
@@ -16,7 +16,7 @@ export async function readDetail(machine, mode, arg, current, observe = () => {}
     const link = await detailLink(machine);
     if (!current()) return { ok: false, error: "Read replaced." };
     observe(link);
-    const r = await exec("sh", ["-c", READ_DETAIL, "sh", DETAIL_SCRIPT, mode, arg, JSON.stringify(extra)], { on: machine ?? undefined });
+    const r = await exec("sh", ["-c", READ_DETAIL, "sh", DETAIL_SCRIPT, mode, arg, JSON.stringify(extra)], { on: machine ?? undefined, ...(mode === "task-record" ? { timeout: 15000 } : {}) });
     if (!current()) return { ok: false, error: "Read replaced." };
     const after = await detailLink(machine);
     if (!current()) return { ok: false, error: "Read replaced." };
@@ -25,10 +25,12 @@ export async function readDetail(machine, mode, arg, current, observe = () => {}
       return { ok: false, error: "Machine connection changed during the read." };
     }
     if (!readable(machine)) throw new Error();
+    if (mode === "task-record" && (typeof r?.stdout !== "string" || r.stdout.length > TASK_PROJECTION_LIMIT))
+      return { ok: false, error: "The selected task output exceeds its read budget." };
     const result = detailEnvelope(r);
     if (result.source) observe(link, result.source);
     if (!result.ok) return result;
-    if (mode === "task") return { ...result, link };
+    if (mode === "task" || mode === "task-record") return { ...result, link };
     return { ...artifactSnapshot(result.envelope, mode, arg), link, source: result.source, said: result.envelope.said };
   } catch {
     return { ok: false, error: "The index or its machine could not be reached." };

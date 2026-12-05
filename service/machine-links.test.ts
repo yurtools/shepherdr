@@ -133,3 +133,15 @@ describe("Native machine reconnect lifecycle (synthetic core, no credential or r
     await s.refresh(); expect(status(s, a.name)?.action).toBe("login");
   });
 });
+
+test('unavailable registry/login reads retry once without launching or exposing a false failure',async()=>{
+  const f=fixture(link('fixture')),hc=f.hc;const failed=new Set<string>();
+  f.hc=async args=>{
+    const key=args[0];
+    if(!failed.has(key)){failed.add(key);return{code:5,stdout:'',stderr:JSON.stringify({error:{kind:'unavailable'}})};}
+    return hc(args);
+  };
+  const s=host(f);expect(await s.refresh()).toBe(true);
+  expect(s.lane.phase).toBe('ready');expect(s.machines).toHaveLength(1);
+  expect([...failed]).toEqual(['machine','ls']);expect(f.launches()).toEqual([]);
+});

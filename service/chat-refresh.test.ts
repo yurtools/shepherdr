@@ -8,6 +8,7 @@ import { FIND_LIMITS } from '../core/chat-find.js';
 import { ownWords } from '../core/chat-view.js';
 import { BgJobs } from '../core/bg-jobs.js';
 import { RefreshLane } from '../core/pane-refresh.js';
+import { observeCore } from '../core/core-observation.js';
 import { ChatReader } from '../core/chat-reader.js';
 import { foregroundKind, terminalStamp } from '../core/remote-session.js';
 
@@ -22,10 +23,10 @@ const log = (args: string[],home?:string) => {
   return {code:r.exitCode,stdout:r.stdout.toString()};
 };
 function host(path: string, watchFolder: () => Promise<unknown>, io?: {hc:Function;exec:Function;remoteConnection?:Function}) {
-  const C = new Function('BoundedWait','DISPOSED','Conversation','records','verifiedRecords','RefreshLane','BgJobs','remoteConnection','ownWords','watchFolder','starting','openCard','hc','exec','FIND','foregroundKind','terminalStamp','runningFeatureAssistant','liveTaskTerminal','foundLog','recordedSample','recordedCheck','logOwner','sameLogThread','FIND_LIMITS','terminals',`
+  const C = new Function('observeCore','BoundedWait','DISPOSED','Conversation','records','verifiedRecords','RefreshLane','BgJobs','remoteConnection','ownWords','watchFolder','starting','openCard','hc','exec','FIND','foregroundKind','terminalStamp','runningFeatureAssistant','liveTaskTerminal','foundLog','recordedSample','recordedCheck','logOwner','sameLogThread','FIND_LIMITS','terminals',`
     const PAGE=200,KEEP=2000,KINDS={claude:'claude','claude-code':'claude',codex:'codex'},norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),same=(a,b)=>norm(a)===norm(b);
     return class {${[...(io?['locate','locateRecordedTask','acceptLog','refreshChat']:[]),'follow','readScope','readLatest','reset','set','pull','rebuild','commitConversation','historyRecords','settlePending'].filter(n=>source.includes(' '+n+'(')).map(method).join('\n')}}
-  `)(BoundedWait,DISPOSED,Conversation,records,verifiedRecords,RefreshLane,BgJobs,io?.remoteConnection,ownWords,watchFolder,()=>false,()=>false,io?.hc,io?.exec,FIND,foregroundKind,terminalStamp,()=>true,()=>true,foundLog,recordedSample,recordedCheck,logOwner,sameLogThread,FIND_LIMITS,()=>[]);
+  `)(observeCore,BoundedWait,DISPOSED,Conversation,records,verifiedRecords,RefreshLane,BgJobs,io?.remoteConnection,ownWords,watchFolder,()=>false,()=>false,io?.hc,io?.exec,FIND,foregroundKind,terminalStamp,()=>true,()=>true,foundLog,recordedSample,recordedCheck,logOwner,sameLogThread,FIND_LIMITS,()=>[]);
   const v: any = new C();
   Object.assign(v,{path,kind:'codex',addr:'fixture',readEpoch:0,start:null,end:0,records:[],pending:[],replied:[],myReacts:new Map(),phase:'finding',
     log:async(args:string[])=>log(args),...(!io?{locate:async()=>{}}:{}),retryPreparation:()=>{},clearHistory(){},clearLinkedMarkdown(){},lookJobs:async()=>{},flag:async()=>{},status:()=>null,ownTerminal:()=>null,alerts:()=>{},drainQueue:()=>{},range:{start:9}});
@@ -95,9 +96,9 @@ function manualFixture(dir:string) {
   writeFileSync(join(registry,pid+'.json'),JSON.stringify({sessionId:id}));
   writeFileSync(path,claudeLine('Already recorded','one'));
   const terminal={address:'fixture',state:'live',pid:42,created_ms:100,foreground:{pid,name:'claude',cwd:'/fixture'},status:{app:'claude-code'},cwd:'/fixture',labels:{}};
-  let lookups=0,finds=0,failFind=false;
+  let lookups=0,finds=0,failFind=false;const coreFailures=new Set<number>();
   const {v,cx}=host(path,()=>Promise.resolve(null),{
-    hc:async(args:string[])=>{expect(args).toEqual(['get','fixture','--json']);lookups++;return{code:0,stdout:JSON.stringify(terminal)}},
+    hc:async(args:string[])=>{expect(args).toEqual(['get','fixture','--json']);lookups++;if(coreFailures.has(lookups))return{code:5,stdout:'',stderr:JSON.stringify({error:{kind:'unavailable'}})};return{code:0,stdout:JSON.stringify(terminal)}},
     exec:async(cmd:string,args:string[])=>{
       expect(cmd).toBe('sh');expect(args).toEqual(['-c',FIND,'chat','claude',String(pid),'receipt']);finds++;
       if(failFind)return{code:1,stdout:''};
@@ -113,7 +114,7 @@ function manualFixture(dir:string) {
     follow(){throw Error('manual must not call follow');},drainQueue(){throw Error('manual must not drain');},flag(){throw Error('manual must not flag');}});
   const spawned:Promise<void>[]=[];
   Object.assign(cx,{spawn(fn:Function){spawned.push(fn(cx));}});
-  return{v,cx,path,terminal,spawned,registry,project,askRefreshes:()=>askRefreshes,counts:()=>({lookups,finds}),fail:()=>{failFind=true},recover:()=>{failFind=false}};
+  return{v,cx,path,terminal,spawned,registry,project,failCoreAt:(...calls:number[])=>calls.forEach(n=>coreFailures.add(n)),askRefreshes:()=>askRefreshes,counts:()=>({lookups,finds}),fail:()=>{failFind=true},recover:()=>{failFind=false}};
 }
 
 test('native Refresh queues behind an older sample, coalesces clicks, and merges the newly recorded reply once',async()=>{
@@ -391,4 +392,27 @@ test('a terminal generation changed after the log sample cannot publish old auth
     v.refreshChat(cx);await h.spawned.at(-1);
     expect(v.chatRead.phase).toBe('ready');expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Already recorded','Uncommitted candidate']);
   }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+
+test('manual transcript refresh survives one unavailable metadata read and retains real failure',async()=>{
+  for(const stage of ['locate','publication','persistent']){
+    const dir=mkdtempSync(join(tmpdir(),'chat-read-unavailable-'));
+    try{
+      const h=manualFixture(dir);await h.v.readLatest(h.cx,false);
+      const prior=h.v.conv,draft=h.v.draft,asks=h.v.asks;
+      h.failCoreAt(...(stage==='persistent'?[1,2]:stage==='locate'?[1]:[2]));
+      appendFileSync(h.path,claudeLine('Recorded during transport interruption','next'));
+      await h.v.readLatest(h.cx,true,true);
+      expect(h.v.draft).toBe(draft);expect(h.v.asks).toBe(asks);
+      if(stage==='persistent'){
+        expect(h.v.chatRead.phase).toBe('stale');expect(h.v.conv).toBe(prior);
+        expect(h.counts().lookups).toBe(2);
+      }else{
+        expect(h.v.chatRead.phase).toBe('ready');
+        expect(h.v.conv.items.map((i:any)=>i.text)).toEqual(['Already recorded','Recorded during transport interruption']);
+        expect(h.counts().lookups).toBe(3);
+      }
+    }finally{rmSync(dir,{recursive:true,force:true});}
+  }
 });

@@ -3,7 +3,7 @@
 import { shared, setShared, run, layout, spaces, terminals, exec, hc, home, notify } from 'herdr';
 import { readTaskList, TaskListReadError, taskListsForFolder } from './task-list-read.js';
 import { remoteConnection } from "./core/remote-session.js";
-import { taskOwner, liveTaskTerminal, addressMachine, qualifyAddress, autoPrefix, sameFeatureBinding } from './core/task-owner.js';
+import { taskOwner, liveTaskTerminal, addressMachine, qualifyAddress, autoPrefix, sameFeatureBinding, bareSpace } from './core/task-owner.js';
 
 import { VIEWS, spaceKey, stored, threadIdentity, activeTaskThread, updateTaskThread } from './task-thread-state.js';
 
@@ -29,21 +29,27 @@ export async function checkedTaskCore(machine, binding) {
 export async function resolveTaskView(want, fallback = null) {
   const candidate = want.terminal && terminals().find(t => t.address === want.terminal);
   const label = candidate?.labels?.['herdr.task'];
-  const [slug, id] = String(label ?? '').split('#');
+  const parts = String(label ?? '').split('#');
+  const [slug, id] = parts.length === 2 && /^[1-9][0-9]*$/.test(parts[1]) ? parts : [];
   const explicit = want.key ?? null;
   const machine = explicit ? explicit.machine ?? null : want.machine !== undefined ? want.machine ?? null : addressMachine(want.terminal);
+  if (machine != null && (typeof machine !== 'string' || !machine || machine.includes('/') || machine.includes('\0')))
+    throw new Error('The task machine is invalid.');
   let list, task, readError = null, folderCollision = want.folderCollision === true;
   const refMatches = (a, b) => String(a).toLowerCase() === String(b).toLowerCase();
+  if (explicit && (!explicit.slug || !Number.isSafeInteger(explicit.id) || explicit.id <= 0))
+    throw new Error('The task key is invalid.');
   if (explicit?.slug || (!want.folder && slug && id)) {
     const k = explicit?.slug ? explicit : { slug, id: Number(id) };
-    try { list = await readTaskList(machine, k.slug, explicit?.folder); }
+    if (!Number.isSafeInteger(k.id) || k.id <= 0) throw new Error('The task key is invalid.');
+    try { list = await readTaskList(machine, k.slug, Number(k.id), explicit?.folder); }
     catch (e) {
       // Only a freshly clicked Tasks row may supply the already verified
       // record. It is routing evidence for Terminal, never Chat or actions.
       if (!(e instanceof TaskListReadError) || !explicit || !fallback || !fallback.current?.() || !want.terminal ||
           fallback.list.slug !== k.slug || fallback.list.folder !== explicit.folder ||
           (fallback.list.machine ?? null) !== machine || fallback.task.id !== Number(k.id)) throw e;
-      list = { ...fallback.list, tasks: [fallback.task] };
+      list = { ...fallback.list, tasks: [fallback.task], lookupLink: e.link };
       readError = e.message;
     }
     if (explicit?.folder && explicit.folder !== list.folder) throw new Error('The task list no longer matches the requested folder.');
@@ -55,12 +61,14 @@ export async function resolveTaskView(want, fallback = null) {
       if (!root) throw new Error('The requested folder could not be resolved on that machine.');
       folder = root + folder.slice(1);
     }
-    const lists = await taskListsForFolder(machine, folder, (l,t) => refMatches(refOf(l,t), want.task));
+    const lists = await taskListsForFolder(machine, folder, want.task, (l,t) => refMatches(refOf(l,t), want.task));
     folderCollision = lists.length > 1;
     const matches = lists.flatMap(l => l.tasks.filter(t => refMatches(refOf(l, t), want.task)).map(t => [l, t]));
     if (matches.length === 1) [list, task] = matches[0];
   }
   if (!task || (want.task && !refMatches(want.task, refOf(list, task)) && want.task !== String(task.id))) throw new Error('The exact task was not found. Open it from its task list.');
+  const expectedCreated = want.created ?? fallback?.task?.created;
+  if (expectedCreated != null && task.created !== expectedCreated) throw new Error('This task number now names a different task.');
   const key = { machine, folder: list.folder, slug: list.slug, id: Number(task.id) };
   const space = taskOwner(spaces(), machine, task.space);
   if (!task.space) throw new Error(`${refOf(list, task)} has no recorded owning space.`);
@@ -68,6 +76,9 @@ export async function resolveTaskView(want, fallback = null) {
   if (want.space && !taskOwner([space], machine, want.space)) throw new Error('The task no longer belongs to the requested space.');
   if (want.feature !== undefined && (want.feature ?? null) !== (task.feature ?? null)) throw new Error('The task no longer belongs to the requested Feature.');
   if (want.featureOwner !== undefined && !sameFeatureBinding(want.featureOwner, task.featureOwner)) throw new Error('The task no longer belongs to the requested Feature conversation.');
+  if (task.featureOwner && (!sameFeatureBinding(task.featureOwner, task.featureOwner) ||
+      task.featureOwner.feature !== task.feature || task.featureOwner.space !== bareSpace(task.space)))
+    throw new Error('The task has an invalid Feature conversation identity.');
   await checkedTaskCore(machine, task.featureOwner);
   const candidates = ["running", "ready"].includes(task.state) ? terminals().filter(t => liveTaskTerminal(t, key, task)) : [];
   // Native summaries can retain "live"/Codex after the process went back to
@@ -85,6 +96,8 @@ export async function resolveTaskView(want, fallback = null) {
     } catch { return null; }
   }));
   await checkedTaskCore(machine, task.featureOwner);
+  if (machine && JSON.stringify(await remoteConnection(hc, `${machine}/task`)) !== JSON.stringify(list.lookupLink))
+    throw new Error('Machine connection changed during the task opening.');
   const valid = checked.filter(Boolean);
   const ownAgents = valid.filter(t => !(['reviewer', 'helper'].includes(t.labels?.['herdr.role']) && t.parent));
 
@@ -101,7 +114,7 @@ export async function resolveTaskView(want, fallback = null) {
   const historical = !selected && !!last?.address;
   const saved = selected ? [...(task.agents ?? [])].reverse().find(a => qualifyAddress(machine, a.address) === selected.address) : last;
   return { terminal: selected?.address ?? qualifyAddress(machine, last?.address) ?? null,
-    task: refOf(list, task), title: task.title, key, space: space.id, feature: task.feature ?? null, featureOwner: task.featureOwner ?? null,
+    task: refOf(list, task), title: task.title, created: task.created ?? null, key, space: space.id, feature: task.feature ?? null, featureOwner: task.featureOwner ?? null,
     folderCollision, ...(readError ? { metadataError: readError } : {}),
     historical, ...(selected ? { workerStamp: { created_ms: selected.created_ms ?? null, pid: selected.pid ?? null } } : {}),
     log: saved?.log ? { path: saved.log, kind: saved.agent ?? null } : null,
@@ -150,10 +163,12 @@ export async function openWorkerView(want, { panel = true, mode = null, review =
     if (view.metadataError && !fallback?.current?.()) throw new Error('The task row is no longer verified. Refresh tasks and try again.');
     if (review) { review(view); return { ok: true, view }; }
     const previous = stored(space);
-    const changed = threadIdentity(view) !== threadIdentity(previous);
+    const changed = threadIdentity(view) !== threadIdentity(previous) || taskTerminalBinding(view) !== taskTerminalBinding(previous);
     const shown = shared('tasks.thread.displayed');
     const otherView = shown !== threadIdentity(view) || previous?.open === false;
     const next = { ...view, open: true, at: Math.max(Date.now(), (previous?.at ?? 0) + 1), mode: view.metadataError ? "terminal" : mode ?? (changed ? (view.terminal && !view.historical ? 'terminal' : 'chat') : previous?.mode ?? 'chat') };
+    if ((changed || otherView) && find(layout(), 'tasks-thread-body')?.active === 'tasks-thread-term' && !exactTaskTerminal(next))
+      run('layout.select', { stack: 'tasks-thread-body', child: 'tasks-thread-chat' });
     setShared(VIEWS, { ...shared(VIEWS), [spaceKey(space)]: next });
     setShared('tasks.thread', next);
     setShared('tasks.thread.displayed', threadIdentity(next));
@@ -166,7 +181,7 @@ export async function openWorkerView(want, { panel = true, mode = null, review =
       // terminal request across that refresh (the header may be busy).
       const pending = shared('tasks.thread.termreq');
       if (next.mode === 'terminal' && pending?.identity === threadIdentity(next))
-        setShared('tasks.thread.termreq', { ...pending, selection: next.at, at: Math.max(Date.now(), pending.at + 1) });
+        setShared('tasks.thread.termreq', { ...pending, selection: next.at, binding: taskTerminalBinding(next), at: Math.max(Date.now(), pending.at + 1) });
     }
     if (panel || !space.active) run('layout.show', { id: 'panel' });
     if (view.metadataError) notify({ title: 'Task Chat unavailable', body: view.metadataError + ' The existing Terminal is available; retry Chat when ready.', level: 'error' });
@@ -178,19 +193,44 @@ export async function openWorkerView(want, { panel = true, mode = null, review =
   }
 }
 
+// An address alone is not proof that the retained terminal block still
+// belongs to the same task generation. This receipt is only a layout hint;
+// every new Terminal request still verifies the live owner before exposing it.
+export function taskTerminalBinding(want) {
+  const stamp = want?.workerStamp;
+  return want?.terminal && !want.historical && Number.isInteger(stamp?.created_ms) && stamp.created_ms > 0 && Number.isInteger(stamp?.pid) && stamp.pid > 0
+    ? JSON.stringify([shared("layout") ?? null, threadIdentity(want), stamp.created_ms, stamp.pid]) : null;
+}
+export function exactTaskTerminal(want, tree = layout()) {
+  const bound = taskTerminalBinding(want);
+  return bound != null && shared('tasks.thread.termBound') === bound &&
+    find(tree, 'tasks-thread-term')?.content?.terminal === want.terminal;
+}
 export function showTaskMode(want, mode) {
-  if (!want || threadIdentity(activeTaskThread()) !== threadIdentity(want)) return;
   const active = activeTaskThread();
-  updateTaskThread(want, { mode, ...(mode === 'chat' ? { chatAttempt: (active.chatAttempt ?? 0) + 1, chatError: null } : {}) });
-  const previous = shared('tasks.thread.termreq')?.at ?? 0;
-  setShared('tasks.thread.termreq', null);
-  // Never expose the previous worker while the asynchronous terminal pointer catches up.
-  run('layout.select', { stack: 'tasks-thread-body', child: 'tasks-thread-chat' });
+  if (!want || threadIdentity(active) !== threadIdentity(want) || active.at !== want.at) return;
+  const body = find(layout(), 'tasks-thread-body');
+  const previous = shared('tasks.thread.termreq');
+  const select = child => { if (body?.active !== child) run('layout.select', { stack: 'tasks-thread-body', child }); };
   if (mode === 'terminal' && want.terminal && !want.historical) {
-    setShared('tasks.thread.termreq', { terminal: want.terminal, identity: threadIdentity(want), selection: active.at, at: Math.max(Date.now(), previous + 1) });
-  } else if (['pr', 'browser', 'artifacts'].includes(mode)) {
-    run('layout.select', { stack: 'tasks-thread-body', child: `tasks-thread-${mode}` });
+    const exact = exactTaskTerminal(active);
+    // Only hide a raw terminal which belongs to another/unverified worker.
+    // An already shown exact terminal needs neither a selection nor a write.
+    if (body?.active === 'tasks-thread-term') {
+      if (exact && active.mode === 'terminal' && !previous) return;
+      if (!exact) select('tasks-thread-chat');
+    }
+    if (active.mode !== mode) updateTaskThread(active, { mode });
+    if (previous?.identity === threadIdentity(active) && previous.selection === active.at &&
+        previous.terminal === active.terminal && previous.binding === taskTerminalBinding(active) && active.mode === mode) return;
+    setShared('tasks.thread.termreq', { terminal: active.terminal, identity: threadIdentity(active), selection: active.at,
+      binding: taskTerminalBinding(active), nonce: Math.random().toString(36), at: Math.max(Date.now(), (previous?.at ?? 0) + 1) });
+    return;
   }
+  const retry = mode === 'chat' && (active.mode !== 'chat' || active.chatError);
+  if (active.mode !== mode || retry) updateTaskThread(active, { mode, ...(retry ? { chatAttempt: (active.chatAttempt ?? 0) + 1, chatError: null } : {}) });
+  if (previous !== null) setShared('tasks.thread.termreq', null);
+  select(['pr', 'browser', 'artifacts'].includes(mode) ? `tasks-thread-${mode}` : 'tasks-thread-chat');
 }
 
 // Failure of a mounted Chat must not stop the independent terminal request.
@@ -255,6 +295,8 @@ export function reconcileTaskPanel() {
   if (shared('tasks.thread.selecting')) return;
   if (!shared(VIEWS) && shared('tasks.thread')?.key) { void restoreSavedTask(); return; }
   if (shared('tasks.thread.displayed') === threadIdentity(want)) return;
+  if (find(layout(), 'tasks-thread-body')?.active === 'tasks-thread-term' && !exactTaskTerminal(want))
+    run('layout.select', { stack: 'tasks-thread-body', child: 'tasks-thread-chat' });
   if(want?.featureOwner) {
     if(shared('tasks.thread.openingNative')===threadIdentity(want))return;
     const id=threadIdentity(want);
@@ -271,7 +313,8 @@ export function reconcileTaskPanel() {
   setShared('tasks.thread.displayed', threadIdentity(want));
   if (!want) {
     setShared('tasks.thread.termreq', null);
-    run('layout.select', { stack: 'tasks-thread-body', child: 'tasks-thread-chat' });
+    if (find(layout(), 'tasks-thread-body')?.active !== 'tasks-thread-chat')
+      run('layout.select', { stack: 'tasks-thread-body', child: 'tasks-thread-chat' });
     run('layout.select', { stack: 'tasks', child: 'tasks-list' });
   } else {
     setShared('tasks.thread', want);

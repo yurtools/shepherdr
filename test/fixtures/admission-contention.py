@@ -45,7 +45,19 @@ for mod, name, value in (
     # Process-local substitutes; base's real environment guard remains intact.
     setattr(mod, name, value)
 
-if sys.argv[2] in ("add", "start"):
+if sys.argv[2] in ("merge", "accept"):
+    # Exercise the real parser and decorated completion entry point. Stop at
+    # its first store read: this proves admission ordering without merging,
+    # accepting, contacting GitHub, or retiring any actual worker.
+    def completion_store(args):
+        claim = A.status()["claim"]
+        assert claim and claim["kind"] == "task-" + sys.argv[1]
+        with (root/"completion-reads").open("a") as f:
+            f.write(sys.argv[1] + "\n")
+        raise base.Fail("fixture completion reached task validation")
+    commands.open_store = completion_store
+
+if sys.argv[2] in ("add", "start", "merge", "accept"):
     if (root/"short-wait").exists():
         A.HANDOFF_WAIT = 0.25
     if (root/"pause-waiter").exists():

@@ -94,7 +94,7 @@ they keep the existing full claims. The service's 15-second polling interval
 and the scheduler's 15-second sleep after a round are not upper bounds on a
 round's duration.
 
-For ordinary manual `herdr-task add` and `start`, a busy **live scheduler
+For ordinary manual `herdr-task add`, `start`, `merge` and `accept`, a busy **live scheduler
 pass in the admitted phase** can now hand off admission. The owner pins the
 call's owner and preparation epoch before waiting. The short scheduler entry
 gate (`task-handoff.lock`) is held by the waiting manual call for at most a

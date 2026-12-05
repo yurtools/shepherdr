@@ -3,6 +3,14 @@ import { Preparation, PrefixIndex, PreparedHistory, RecentIndex, sortPlan } from
 import { resolveArtifacts, resolveArtifactPlan } from './chat-view.js';
 import { measureOrder } from './chat-layout.js';
 
+test('a larger preparation step ceiling still yields at the cooperative time target', () => {
+  const work=new Preparation();let tick=0,visits=0;
+  work.request(['context'],[1],function*(){for(let i=0;i<1000;i++){visits++;tick++;yield;}return 'complete';});
+  expect(work.step(4096,()=>tick)).toEqual({visits:3,changed:false});
+  expect(visits).toBe(3);expect(work.busy).toBe(true);expect(work.snapshot).toBeNull();
+  work.close();expect(work.busy).toBe(false);
+});
+
 test('prefix sums normalize fractions and nonfinite/out-of-range endpoints', () => {
   const index = new PrefixIndex(); [10, 20, 30].forEach(n => index.push(n));
   for (const [end, sum] of [[-10, 0], [NaN, 0], [-Infinity, 0], [Infinity, 60], [100, 60], [2.9, 30], [0.9, 0]]) expect(index.sum(end)).toBe(sum);

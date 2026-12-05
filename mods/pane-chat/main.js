@@ -27,6 +27,7 @@ import { companionFor, boundAgent, closeCompanion, requestCompanionMode, compani
 import { popupBounds, popupAt } from "./popup.js";
 import { switchSource, requestNativeSwitch, switchPending } from "./native-switch.js";
 import { nativeFeatureRef, queueNativeFeature } from "./native-feature-routing.js";
+import { closeAssistantPane } from "./coordinator.js";
 import { remoteMachine } from "./core/remote-session.js";
 
 const CHAT = "chat";
@@ -78,6 +79,7 @@ export default class Pane extends View {
         const c = await nextCommand();
         const self = this.me();
         if (!self || focused()?.pane !== self.pane) continue;
+        if (c === "close") { this.closePane(self.pane); continue; }
         if (c === "close-view") { if (companionFor(self.pane) && !switchPending(self.pane)) closeCompanion(self.pane); continue; }
         if (c === "wide" || c === "comfortable") { setShared("chat.width", c); continue; }
         if (c === "beside") { this.openBeside(self.pane); continue; }
@@ -164,6 +166,7 @@ export default class Pane extends View {
     const native=nativeFeatureRef(chat,agentOf(chat));
     if(native){try{queueNativeFeature({...native,type:'close'});}catch(e){toast({title:plainError(e),level:'info'});}return;}
     this.ending = false;
+    if (closeAssistantPane(chat)) return;
     const terminal = agentOf(chat);
     if (terminal && !terminals().find(k=>k.address===terminal)?.labels?.["herdr.feature"]) run("terminal.kill", { terminal });
     run("pane.close", { pane: chat });
@@ -173,7 +176,7 @@ export default class Pane extends View {
     if (switchPending(pane)) return;
     const native=nativeFeatureRef(pane);
     if(native){try{queueNativeFeature({...native,type:'close'});}catch(e){toast({title:plainError(e),level:'info'});}return;}
-    run('pane.close',{pane});
+    if (!closeAssistantPane(pane)) run('pane.close',{pane});
   }
 
   // Chat | Terminal: the shared switch (ui.js segmented), as the task view's header has it.
@@ -285,7 +288,7 @@ export default class Pane extends View {
         .child(this.button(t, `ph-d-${pane}`, "split-down", "pane.split", { direction: "down", pane }))
         .child(this.button(t, `ph-z-${pane}`, self.zoomed ? "unzoom" : "zoom", "pane.zoom", { pane }))
         .when(!entry && !extra, el => el.child(this.button(t, `ph-x-${pane}`, "close", null, null, () => this.closePane(pane))))
-        .when(Boolean(entry) && !extra, el => el.child(this.button(t, `ph-x-${pane}`, "close", null, null, () => { if(terminals().find(k=>k.address===entry?.terminal||k.address===entry?.address)?.labels?.["herdr.feature"])this.closeChat(pane);else this.ending = true; }))))
+        .when(Boolean(entry) && !extra, el => el.child(this.button(t, `ph-x-${pane}`, "close", null, null, () => { if(terminals().find(k=>k.address===entry?.terminal||k.address===entry?.address)?.labels?.["herdr.feature"])this.closeChat(pane);else if (!closeAssistantPane(pane)) this.ending = true; }))))
       .when(canSwitch, (el) => el.child(this.switcher(t, `ph-mode-${pane}`, chatMode,
         (cx) => extra ? this.extraMode(extra, "chat", cx, source) : this.toChat(self, cx, source),
         // No agent yet: the chat starts it (no first message) and then shows its terminal.

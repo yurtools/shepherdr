@@ -20,7 +20,11 @@ mock.module('herdr',()=>fakeHerdr({
       throw Error('unexpected structural command');
     }
     if(bin==='herdr-task')throw Error('switch must not reopen or launch');
-    if(bin==='sh'&&args[1].includes('hc connect')){sent.push(JSON.parse(args[3]));return {code:0,stdout:JSON.stringify({id:1,result:{started:true}}),stderr:''};}
+    if(bin==='sh'&&args[1].includes('hc connect')){
+      const request=JSON.parse(args[3]);
+      if(request.method==='doc.get')return ok({result:{value:{spaces:[{id:'s1',tabs:[{id:'tab1',root:{id:'tab1',type:'row',children:ps.map(p=>({id:p.pane.split('/').pop(),type:'block',size:{weight:1/ps.length}}))}}]}]}}});
+      sent.push(request);return {code:0,stdout:JSON.stringify({id:1,result:{started:true}}),stderr:''};
+    }
     return ok();
   }
 }));

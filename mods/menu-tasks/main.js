@@ -10,7 +10,7 @@ import { run, props, closeOverlay, openOverlay, theme, keys, exec, knownAgents, 
 import { terminals, spaces, panes, inRender } from "./live.js";
 import { TEXT, menuRow } from "./ui.js";
 import { tabMenu, appMenu } from "./core/menus.js";
-import { rectOf, besideRow, agentIn, coordinatorIn, isCoordinator, isCoordinatorTab, entryFor, restartAgent, closeTab, taskOf, switchTask, renameTab, renameSpace, closeSpace } from "./coordinator.js";
+import { rectOf, besideRow, agentIn, coordinatorIn, isCoordinator, isCoordinatorTab, entryFor, restartAgent, closeTab, closeAssistantPane, taskOf, switchTask, renameTab, renameSpace, closeSpace } from "./coordinator.js";
 
 // Where a space is now: its first terminal's live folder, else where it was made.
 function place(s) {
@@ -158,7 +158,7 @@ export default class Menu extends View {
     else if (it[1] === "space.rename") renameSpace(it[2].id);
     else if (it[1] === "space.close") closeSpace(it[2].id);
     else if (it[1] === "worktree") openOverlay({ mod: "worktree", kind: "dialog", ...(it[2].action === "open" ? { width: 560, height: 480 } : { width: 440, height: 260 }), props: it[2] });
-    else run(it[1], it[2]);
+    else if (it[1] !== "pane.close" || !closeAssistantPane(it[2].pane)) run(it[1], it[2]);
   }
 
   agentAction(command, args) {

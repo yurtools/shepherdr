@@ -3,7 +3,10 @@
 import { panes, terminals, spaces, machines, focused, shared, setShared, exec, hc } from "herdr";
 import { chatPane, chatLabel } from "./core/spaces.js";
 import { foregroundKind, remoteConnection } from "./core/remote-session.js";
-import { switchState } from "./native-switch.js";
+import { switchState, authorizeSwitchViewport } from "./native-switch.js";
+import { nativeGeometry, replacementPlan, replacementMatches } from "./native-switch-geometry.js";
+
+import { observeCore } from "./core/core-observation.js";
 
 const LABEL = "herdr.chat";
 const { same, unique, fail, journal, active, location, selection, companionRows,
@@ -20,8 +23,8 @@ async function app(command, args) {
   if (result.code !== 0 || !out || typeof out !== "object") fail("Herdr's command completion was not verified.");
   return out;
 }
-async function get(address) {
-  const r = await hc(["get", address, "--json"]);
+async function get(address, current) {
+  const r = await observeCore(hc,["get", address, "--json"],current);
   if (r.code !== 0) fail("The running agent could not be verified.");
   let t; try { t = JSON.parse(r.stdout); } catch { fail("The agent metadata was not verified."); }
   if (t?.address !== address || t.state !== "live") fail("The running agent changed.");
@@ -36,10 +39,10 @@ async function ensureKeep(address) {
   if (r.code !== 0) fail("The parked agent's keep was not confirmed.");
 }
 
-// Read only the tab's leaf order, not screen output. The implicit keep
-// target cannot be fenced atomically by 0.1.20; a wrong sibling in the SAME
-// tab must also be detected, before changing ownership or removing the Chat.
-export async function readNativeTabOrder(space, tab, machine) {
+// Read only the tab geometry, not screen output or mod/terminal content.
+// Implicit keep is not conditional in 0.1.20; detect a wrong sibling even
+// in the same tab before changing ownership or removing the Chat.
+export async function readNativeTabGeometry(space, tab, machine) {
   const local = id => String(id).split("/").pop();
   const request = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "doc.get", params: { name: "herdr-app" } }) + "\n";
   const result = await exec("sh", ["-c", 'printf "%s" "$1" | hc connect', "native-switch-layout", request],
@@ -48,28 +51,16 @@ export async function readNativeTabOrder(space, tab, machine) {
   try { doc = JSON.parse(result.stdout).result?.value; } catch {}
   if (result.code !== 0 || !doc) fail("The keep destination layout could not be verified.");
   const root = unique(doc.spaces?.filter(s => s.id === local(space)) ?? [])?.tabs;
-  const node = unique(root?.filter(t => t.id === local(tab)) ?? [])?.root;
-  const stack = node ? [node] : [], ids = [];
-  let nodes = 0;
-  while (stack.length) {
-    if (++nodes > 512) fail("The keep destination layout is too large to verify.");
-    const n = stack.pop();
-    if (Array.isArray(n.children) && n.children.length) {
-      if (n.children.length + stack.length + nodes > 512) fail("The keep destination layout is too large to verify.");
-      stack.push(...n.children.slice().reverse());
-    }
-    else if (typeof n.id === "string") ids.push(machine ? `${machine}/${n.id}` : n.id);
-    else fail("The keep destination layout could not be verified.");
-  }
-  if (!ids.length || new Set(ids).size !== ids.length) fail("The keep destination layout could not be verified.");
-  return ids;
+  const tabEntry = unique(root?.filter(t => t.id === local(tab)) ?? []);
+  if (!tabEntry) fail("The keep destination layout could not be verified.");
+  return nativeGeometry(tabEntry, machine);
 }
 
 // Persistent controller. Its only polling is a bounded receipt observation
 // while a switch is outstanding (same 3s observation window as Task detail).
 // No polling or controller spawn from render. Never repeat a structural call
 // with unknown completion, even after controller re-creation.
-export async function executeNativeSwitch(initial, { sleep, workspaceCall, directionFor, tabOrder = readNativeTabOrder, alive = () => true }) {
+export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGeometry = readNativeTabGeometry, alive = () => true }) {
   let r = initial, full = r.full ?? null, link = r.link ?? null;
   const movingMount = () => !r.extra && ["issued", "ack"].includes(
     r.modeTo === "terminal" ? r.placement : r.retirement);
@@ -159,7 +150,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, direc
       if (link && !same(link, next)) fail("The agent's connection changed.");
       if (!link) { link = next; patch({ link }); }
     }
-    const t = await get(r.owner.address);
+    const t = await get(r.owner.address,()=>{model();return true;});
     model();
     const now = stamp(t);
     if (!foregroundKind(t) || !lifetime(now) || !matchesOwner(r.owner, now) ||
@@ -174,24 +165,50 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, direc
     }
     return t;
   };
-  const verifyOrder = async (after) => {
-    const before = model();
-    if (after) safeRetire(before); else { source(before); checkSelection(before); }
+  const readGeometry = async (stage) => {
+    const check = m => {
+      if (stage === "mounted") safeRetire(m);
+      else if (stage === "before") { source(m); checkSelection(m); }
+      else destination(m);
+    };
+    check(model());
     const machine = r.owner.address.includes("/") ? r.owner.address.split("/")[0] : null;
-    const ids = await tabOrder(r.space, r.tab, machine);
-    const m = model();
-    if (after) safeRetire(m); else { source(m); checkSelection(m); }
+    const layout = await tabGeometry(r.space, r.tab, machine);
+    const m = model(); check(m);
+    // Zoom is screen-local, not a durable document field. The live pane and
+    // tab inventories must agree, including after a restoration request.
+    const zoomed = m.ps.filter(p => p.tab === r.tab && p.zoomed);
+    if (zoomed.length !== Number(Boolean(m.tab.zoomed))) fail("The zoomed pane could not be verified.");
+    const geometry = { ...layout, zoomed: zoomed[0]?.pane ?? null };
+    const ids = geometry.leaves;
     const live = m.ps.filter(p => p.tab === r.tab).map(p => p.pane);
-    if (!ids.includes(r.pane) || ids.length !== live.length || ids.some(id => !live.includes(id)))
+    if (!Array.isArray(ids) || ids.length !== live.length || ids.some(id => !live.includes(id)))
       fail("The keep destination layout changed.");
-    if (after) {
-      const expected = [...r.keepOrder];
-      expected.splice(expected.indexOf(r.pane) + 1, 0, r.replacement);
-      if (!same(ids, expected)) fail("The terminal was placed beside a different pane. Both views were left alone.");
-    } else patch({ keepOrder: ids });
+    if (stage === "before") {
+      if (!ids.includes(r.pane) || Boolean(geometry.zoomed) !== Boolean(m.tab.zoomed))
+        fail("The original pane or zoom changed.");
+      patch({ geometry: replacementPlan(geometry, r.pane) });
+    } else if (!replacementMatches(r.geometry, geometry, r.pane, r.replacement, stage === "retired"))
+      fail("The replacement geometry changed. No other pane was changed by the controller.");
+    return geometry;
+  };
+  // Existing P0 intents may have a keep-order receipt instead of a geometry
+  // receipt. Reconcile only that admitted placement; never infer an atomic API.
+  const verifyLegacyOrder = async () => {
+    safeRetire(model());
+    const machine = r.owner.address.includes("/") ? r.owner.address.split("/")[0] : null;
+    const { leaves: ids } = await tabGeometry(r.space, r.tab, machine);
+    safeRetire(model());
+    const expected = [...r.keepOrder];
+    expected.splice(expected.indexOf(r.pane) + 1, 0, r.replacement);
+    if (!same(ids, expected)) fail("The terminal was placed beside a different pane. Both views were left alone.");
+  };
+  const verifyPlacement = async () => {
+    if (r.geometry) await readGeometry("mounted");
+    else if (r.keepOrder) await verifyLegacyOrder();
   };
   const verifyShell = async (address, expected = null) => {
-    const t = await get(address);
+    const t = await get(address,()=>{model();return true;});
     model();
     const now = stamp(t);
     if (!lifetime(now) || (expected && !agrees(expected, now)) ||
@@ -281,6 +298,23 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, direc
       if (!complete(checked)) fail("The original pane removal was not confirmed.");
       destination(checked);
     }
+    if (r.geometry) {
+      const geometry = await readGeometry("retired");
+      const wantZoom = r.geometry.zoomed ? r.replacement : null;
+      if (geometry.zoomed !== wantZoom) {
+        // Split clears zoom in 0.1.20. Restore only the verified selected
+        // replacement, never a different user's selection/zoom. A lost
+        // toggle receipt is observation-only on retry.
+        const m = model();
+        if (!wantZoom || geometry.zoomed || r.zoomIssued ||
+            !same(selection(m.f), [r.space, r.tab, r.replacement]) || m.tab.zoomed)
+          fail("The replacement zoom could not be restored safely.");
+        patch({ zoomIssued: true });
+        await app("pane.zoom", { pane: r.replacement });
+        if ((await readGeometry("retired")).zoomed !== wantZoom) fail("The replacement zoom was not confirmed.");
+      }
+    }
+    authorizeSwitchViewport(r);
     return true;
   };
 
@@ -302,15 +336,13 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, direc
     } else {
       if (r.extra && r.modeTo === "terminal" && m.owners.length)
         fail("Herdr cannot project a mounted terminal into a companion. Its Chat was kept.");
-      let feature = null, dir = "right";
+      let feature = null;
       if (r.feature) {
         feature = await workspaceCall("feature-get", { id: r.feature[0], space: r.space });
         if (!same(featureStamp(feature), r.feature)) fail("The Feature owner changed.");
         patch({ featurePosition: position(feature) });
       }
       if (r.shell) await verifyShell(r.shell.address, r.shell);
-      if (r.extra && directionFor) dir = await directionFor(r.source);
-      if (!r.extra && r.modeTo === "terminal") await verifyOrder(false);
       await verify();
       m = model(); source(m); checkSelection(m);
       if (!same(selection(m.f), r.selection)) fail("Selection changed before placement.");
@@ -324,10 +356,13 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, direc
           m = model(); source(m);
         }
         if (!same(selection(m.f), [r.space, r.tab, r.pane])) fail("The original Chat is not focused.");
-        await mutate("terminal.keep", { terminal: r.owner.address, place: "right" }, "placement");
+        await readGeometry("before");
+        await mutate("terminal.keep", { terminal: r.owner.address, place: r.geometry.direction }, "placement");
       } else {
         if (r.extra && r.modeTo === "terminal" && m.owners.length) fail("The owner is no longer parked.");
-        await mutate("pane.split", { direction: dir, pane: r.pane, ...(r.modeTo === "chat" ? {
+        await readGeometry("before");
+        if (!same(selection(model().f), r.selection)) fail("Selection changed before placement.");
+        await mutate("pane.split", { direction: r.geometry.direction, pane: r.pane, ...(r.modeTo === "chat" ? {
           mod: "chat", props: { terminal: r.owner.address,
             ...(r.extra ? { companion: r.extra.id } : {}),
             ...(feature ? { role: "feature", template: "feature", slot: `feature-${feature.id}`,
@@ -338,7 +373,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, direc
   }
   if (!r.replacement) fail("The placement receipt was lost. No second placement was requested.");
   await wait(m => !!m.made);
-  if (r.keepOrder) await verifyOrder(true);
+  await verifyPlacement();
   let t = await verify();
   m = model(); safeRetire(m);
 
@@ -372,6 +407,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, direc
     const next = { ...old, pane: r.replacement, mode: r.modeTo, changing: null, pendingPane: r.pane };
     if (!same(old, next)) setShared("workspace.companions", { ...rows, [r.extra.id]: next });
     if (!same(companionRows()[r.extra.id], next)) fail("The companion binding was not confirmed.");
+    await verifyPlacement();
     safeRetire(model());
     await mutate("pane.close", { pane: r.pane }, "retirement");
     return done();
@@ -411,8 +447,8 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, direc
     if (!same(slots[slotKey], next)) setShared("coordinator.slots", { ...slots, [slotKey]: next });
     if (!same(shared("coordinator.slots")?.[slotKey], next)) fail("The Feature slot was not confirmed.");
   }
-  if (r.keepOrder) await verifyOrder(true);
   t = await verify(); m = model(); safeRetire(m);
+  await verifyPlacement();
   if (r.feature) {
     const slots = shared("coordinator.slots") ?? {}, slot = slots[`feature-${r.feature[0]}`];
     if (slot?.pane !== r.replacement || slot.tab !== r.tab || slot.space !== r.space)
@@ -426,7 +462,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, direc
 
 // Single owner which survives source header disposal. Do not auto-run
 // requests left by a previous window/controller; wait for explicit retry.
-export function watchNativeSwitches(cx, onError, { workspaceCall, directionFor, tabOrder } = {}) {
+export function watchNativeSwitches(cx, onError, { workspaceCall, tabGeometry } = {}) {
   let alive = true, running = false;
   for (const r of Object.values(journal())) {
     if (r.phase === "queued" && !r.retry) remove(r);
@@ -441,7 +477,7 @@ export function watchNativeSwitches(cx, onError, { workspaceCall, directionFor, 
     running = true;
     cx.spawn(async cx => {
       try {
-        await executeNativeSwitch(admission, { sleep: ms => cx.sleep(ms), workspaceCall, directionFor, tabOrder, alive: () => alive });
+        await executeNativeSwitch(admission, { sleep: ms => cx.sleep(ms), workspaceCall, tabGeometry, alive: () => alive });
         if (alive) remove(admission);
       } catch (e) {
         const last = journal()[r.owner.address];

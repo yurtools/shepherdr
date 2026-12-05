@@ -23,6 +23,7 @@ import { watchFeatures, startFeature, featureViewState } from "./features.js";
 import { featureViews } from "./core/spaces.js";
 import { watchSessionHistory, openHistory } from "./session-history.js";
 import { watchArtifactTabNames } from "./artifact-tabs.js";
+import { scheduleTaskPanelReconcile } from "./task-view.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -140,7 +141,10 @@ export default class Tabs extends View {
   close() { this.inboxWait?.dispose(); this.closeFeatures?.(); this.closeSwitches?.(); }
 
   render(cx) {
-    return inRender(() => this.draw(cx));
+    return inRender(() => {
+      scheduleTaskPanelReconcile(cx);
+      return this.draw(cx);
+    });
   }
 
   draw(cx) {

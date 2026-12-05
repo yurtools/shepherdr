@@ -33,7 +33,10 @@ mock.module('herdr', () => fakeHerdr({
   run: (name: string, args: any) => {
     calls.push([name, args]);
     if (name === 'space.select') select(args.id);
-    if (name === 'layout.select' && args.stack === 'tasks-thread-body') tree.children[0].active = args.child;
+    if (name === 'layout.select') {
+      const find = (n: any): any => n.id === args.stack ? n : (n.children ?? []).map(find).find(Boolean);
+      const stack = find(tree); if (stack) stack.active = args.child;
+    }
   },
   notify: (v: any) => calls.push(['error', v]),
 }));
@@ -47,7 +50,9 @@ beforeEach(() => {
     { id: 'remote/owner', machine, folder: '/scratch/project', active: false, tabs: [] }];
   lists = [list('nested', owner, '/scratch/project/ui', 't1'), list('other', other, '/scratch/sibling/ui', 't2', 'feature-b')];
   terms = lists.map(l => terminal(l)); coreTerms = null; selectGate = null; calls = []; state = new Map();
-  tree = { id: 'tasks-thread', children: [{ id: 'tasks-thread-body', active: 'tasks-thread-term', children: [] }] };
+  tree = { id: 'tasks', active: 'tasks-list', children: [
+    { id: 'tasks-list' }, { id: 'tasks-thread', children: [{ id: 'tasks-thread-body', active: 'tasks-thread-term', children: [] }] }
+  ] };
 });
 const openRow = (l: any, live: any[] = []) => {
   const panel: any = Object.create(Tasks.prototype);
@@ -175,4 +180,58 @@ test('a keyed legacy saved view is restored to its owner without switching the c
   expect(calls.filter(c => c[0] === 'select')).toEqual([]);
   select(owner); reconcileTaskPanel();
   expect(activeTaskThread()?.key.slug).toBe('nested');
+});
+
+test('returning from an empty space restores the open Task Chat, without reopening the worker', async () => {
+  await openTaskThread('t1', 'APP-5', null, 'chat');
+  const view = activeTaskThread();
+  expect(tree.active).toBe('tasks-thread');
+  select(other); reconcileTaskPanel();
+  expect(tree.active).toBe('tasks-list');
+  calls = [];
+  select(owner); reconcileTaskPanel();
+  expect(tree.active).toBe('tasks-thread');
+  expect(tree.children[1].children[0].active).toBe('tasks-thread-chat');
+  expect(activeTaskThread()).toBe(view);
+  expect(state.get('tasks.thread')).toBe(view);
+  expect(calls).toEqual([['layout.select', { stack: 'tasks', child: 'tasks-thread' }]]);
+  calls = []; reconcileTaskPanel();
+  expect(calls).toEqual([]);
+});
+
+test('a deliberately closed Task stays in the list after a space round trip', async () => {
+  await openTaskThread('t1', 'APP-5', null, 'chat');
+  const views = state.get('tasks.thread.bySpace');
+  const ownerKey = JSON.stringify([null, owner]);
+  state.set('tasks.thread.bySpace', { ...views, [ownerKey]: { ...views[ownerKey], open: false } });
+  reconcileTaskPanel();
+  expect(tree.active).toBe('tasks-list');
+  select(other); reconcileTaskPanel();
+  select(owner); reconcileTaskPanel();
+  expect(tree.active).toBe('tasks-list');
+  expect(activeTaskThread()).toBeNull();
+});
+
+
+test('persistent tab-bar render restores Task Chat when its header is hidden by the list', async () => {
+  const { default: Tabs } = await import('../../mods/tabs-tasks/main.js');
+  const tabs: any = Object.create(Tabs.prototype);
+  tabs.draw = () => 'tab bar';
+  const deferred: (() => void)[] = [];
+  const cx: any = { timer: { after: (_ms: number, fn: () => void) => deferred.push(fn) } };
+  await openTaskThread('t1', 'APP-5', null, 'chat');
+  const view = activeTaskThread();
+  select(other);
+  expect(tabs.render(cx)).toBe('tab bar');
+  expect(tree.active).toBe('tasks-thread'); // render only schedules; no mutations
+  deferred.splice(0).forEach(fn => fn());
+  expect(tree.active).toBe('tasks-list');
+  select(owner); tabs.render(cx);
+  expect(tree.active).toBe('tasks-list');
+  deferred.splice(0).forEach(fn => fn());
+  expect(tree.active).toBe('tasks-thread');
+  expect(activeTaskThread()).toBe(view);
+  calls = []; tabs.render(cx);
+  expect(deferred).toEqual([]);
+  expect(calls).toEqual([]);
 });

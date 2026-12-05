@@ -28,7 +28,7 @@ import { taskDot, ownProgress, estimated } from "./dot.js";
 import { busyAgain, onIt, readyWait, place, usageOf, usageLabel } from "./core/tasks.js";
 import { button, segmented, TEXT, RADIUS, toast, plainError } from "./ui.js";
 import { on as addonOn } from "./addons.js";
-import { openWorkerView, showTaskMode, reconcileTaskPanel, taskChatFailed, checkedTaskCore, taskTerminalBinding, exactTaskTerminal } from './task-view.js';
+import { openWorkerView, showTaskMode, scheduleTaskPanelReconcile, taskChatFailed, checkedTaskCore, taskTerminalBinding, exactTaskTerminal } from './task-view.js';
 import { activeTaskThread, threadIdentity, updateTaskThread, stored, spaceKey } from './task-thread-state.js';
 import { liveTaskTerminal } from './core/task-owner.js';
 import { taskHelpers } from './core/task-helpers.js';
@@ -650,7 +650,7 @@ export class PanelHost {
 
   renderHead(cx) {
     const want = activeTaskThread();
-    if (shared("tasks.thread.displayed") !== wantId(want) || (!shared("tasks.thread.bySpace") && shared("tasks.thread")?.key)) cx.timer.after(0, () => reconcileTaskPanel());
+    scheduleTaskPanelReconcile(cx);
     if (this.selectTask(want) && this.recordLane) {
       const lane = this.recordLane, selection = this.selection;
       cx.timer.after(0, (cx) => {

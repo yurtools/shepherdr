@@ -117,6 +117,10 @@ space); older entries are released. A closed task view, removed space, changed
 worker lifetime or explicit Chat retry retires the old entry. Inactive retained
 Chats pause their read loops and ignore commands and retained interaction
 handlers. Closing the body releases both the visible and cached Chats.
+The persistent tab bar reconciles the outer Tasks stack on a space change,
+including when the task header is hidden behind the list. Returning selects
+that space's open task without a new opening generation; an explicitly closed
+task stays closed. `test/native/task-routing.test.ts` covers this path.
 `test/native/task-chat-loading.test.ts` exercises the actual reader on a space
 round trip and checks that returning needs no extra transcript read. These
 fixtures do not establish native paint or real keyboard routing.

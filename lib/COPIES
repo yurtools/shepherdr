@@ -152,3 +152,5 @@ task-detail-read.js: chat task-artifacts task-pr
 feature-list-refresh.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks
 
 core/core-observation.js: chat tabs-tasks spaces-chat
+
+view-diagnostics.js: chat tabs-tasks

@@ -32,7 +32,7 @@ export function rememberedControls(ask,host){
   {id:`ask-task-${ask.id}`,label:'Allow for this task',permissionAction:'grant',look:'secondary',disabled:Boolean(bound.machine),fn:cx=>action('grant',['--task-grant','--respond'],cx)},
   // The authoritative inspector chooses shell stages, exact payload, or an
   // explicitly named tool. Never infer Bash from an arbitrary input.command.
-  {id:`ask-rule-${ask.id}`,label:'Create rule…',permissionAction:'grant',look:'secondary',disabled:Boolean(bound.machine),fn:()=>approvalDialog('grant',bound)},
+  {id:`ask-rule-${ask.id}`,label:'Create rule…',independent:true,look:'secondary',disabled:Boolean(bound.machine),fn:(_cx,current)=>approvalDialog('grant',bound,null,current)},
   {id:`ask-review-${ask.id}`,label:'Ask Assistant',permissionAction:'review',look:'secondary',disabled:Boolean(bound.machine)||['processing','assistant'].includes(ask.approval?.state),fn:cx=>action('review',[],cx)},
  ];
 }

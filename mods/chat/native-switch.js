@@ -161,13 +161,13 @@ export function requestNativeSwitch(expected, mode, { key = false, observed = nu
   if (old && same([old.owner.created, old.owner.pid], [expected.owner.created, expected.owner.pid])) {
     if (![old.pane, old.replacement].includes(expected.pane))
       fail("A switch of this agent is unresolved. Retry from one of its surviving views.");
-    write({ ...old, phase: "queued", retry: true, attempt: randomUUID(), selection: selection(f) });
+    write({ ...old, phase: "queued", retry: true, attempt: randomUUID(), queuedAt: Date.now(), selection: selection(f) });
     return true;
   }
   // An obsolete record cannot authorize work on a new terminal lifetime.
   if (!old && Object.keys(journal()).length >= 16)
     fail("Too many unresolved switches. Reconcile one of the surviving views first.");
-  write({ ...expected, modeTo: mode, nonce: randomUUID(), attempt: randomUUID(), phase: "queued",
+  write({ ...expected, modeTo: mode, nonce: randomUUID(), attempt: randomUUID(), phase: "queued", queuedAt: Date.now(),
     selection: selection(f), observed, placement: null, replacement: null, retirement: null });
   return true;
 }

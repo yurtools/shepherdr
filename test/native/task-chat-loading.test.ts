@@ -63,7 +63,7 @@ mock.module("herdr", () => fakeHerdr({
         if(fixture.delayMs)await Bun.sleep(fixture.delayMs);
       }
       if (fixture.delayRead&&!check) await fixture.delayRead();
-      return result;
+      return fixture.readerDiagnostic?{code:1,stdout:"partial\n",stderr:JSON.stringify({reader_error:fixture.readerDiagnostic})}:result;
     }
     // Only import-time dirs probe; never execute it, nor any other host command.
     if (!fixture) return empty;
@@ -617,4 +617,34 @@ test("space round trip retains the real Chat and prepared transcript without ano
   expect(h.visibleRows()).toEqual(["Synthetic worker reply"]);
   expect(f.reads).toBe(reads);
   await h.body.close(h.cx);
+});
+
+
+test('a failed refresh keeps verified Worker Chat readable and revokes decisions until equal recovery',async()=>{
+ const f=await setup(),h=await open(record(1,f.path));
+ await h.chat.readLatest(h.cx,true);
+ expect(h.visibleRows()).toEqual(['Synthetic worker reply']);
+ const entity=h.body.entity,conv=h.chat.conv,lane=h.chat.chatRead,oldAuthority=lane.authority();
+ const draft={text:'Keep my unsent message'};Object.assign(h.chat,{draft,pinned:false,scrollTop:42});
+ f.actions=[];f.readFail=true;
+ await h.chat.readLatest(h.cx,false);
+ expect(lane.phase).toBe('stale');expect(lane.permits(oldAuthority)).toBe(false);expect(h.chat.decisionsReady()).toBe(false);
+ h.chat.render(h.cx);h.drain();
+ expect(activeTaskThread()?.mode).toBe('chat');expect(activeTaskThread()?.chatError).toBeUndefined();
+ expect(h.body.entity).toBe(entity);expect(h.chat.conv).toBe(conv);expect(h.chat.draft).toBe(draft);expect(h.chat.scrollTop).toBe(42);
+ expect(h.visibleRows()).toEqual(['Synthetic worker reply']);expect(words(h.chat.refreshBar(t))).toContain('decisions unavailable');
+ const errors=values.get('workspace.view-diagnostics').filter((r:any)=>r.kind==='chat-read'&&r.outcome==='error');
+ expect(errors.at(-1).terminal).toBe(f.want.terminal);expect(errors.at(-1).error).toContain('Cannot read the recorded conversation');
+ expect(f.actions.some((a:any)=>a[0]==='layout.select')).toBe(false);
+ f.readFail=false;await h.chat.readLatest(h.cx,true,true);h.chat.render(h.cx);h.drain();
+ expect(lane.phase).toBe('ready');expect(lane.permits(oldAuthority)).toBe(false);expect(h.chat.decisionsReady()).toBe(true);
+ expect(h.visibleRows()).toEqual(['Synthetic worker reply']);expect(h.body.entity).toBe(entity);
+});
+
+
+test('the exact receipt helper failure reason reaches the refresh notice and bounded diagnostics',async()=>{
+ const f=await setup(),h=await open(record(1,f.path));await h.chat.readLatest(h.cx,true);h.visibleRows();
+ f.readerDiagnostic='ValueError: retained range budget';await h.chat.readLatest(h.cx,false);h.chat.render(h.cx);h.drain();
+ expect(h.chat.chatRead.error).toContain('retained range budget');expect(activeTaskThread()?.mode).toBe('chat');
+ expect(values.get('workspace.view-diagnostics').filter((r:any)=>r.kind==='chat-read').at(-1).error).toContain('retained range budget');
 });

@@ -621,7 +621,10 @@ try:
     if options.get("trace") is True:
         trace = {"producer":"python","rawRangeBytes":0,"hashedRecords":0,"parsedRecords":0}
     read_sample(sys.argv[2], options)
-except Exception:
+except Exception as error:
+    # Preserve the failure reason on stderr without changing the receipt wire.
+    # No provider record or tool output is included in this diagnostic.
+    print(json.dumps({"reader_error":type(error).__name__+": "+str(error)[:300]},separators=(",",":")),file=sys.stderr)
     print("partial reconcile" if reconciling else "partial")
     sys.exit(1)
 finally:

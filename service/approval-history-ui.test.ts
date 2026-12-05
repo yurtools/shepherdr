@@ -71,11 +71,11 @@ test('edited prefixes use real validation and save their actual tokens without r
   expect(f.calls.find(c=>c[0]==='history-grant')[1]).not.toContain('--respond');
   const pending=`import sys,json;sys.path.insert(0,${JSON.stringify(new URL('../mods/tasks/bin',import.meta.url).pathname)});from herdr_task import approvals as A;p=A.app_home()/'data/chat-asks/req/fixture.json';r={'tool_name':'Bash','tool_input':{'command':'tail "$(touch NEVER_RUN)"'}};A.write(p,r);A.write(p.with_suffix('.context'),{**${JSON.stringify(context)},'request_key':A.request_key(r)});print(p)`;
   const path=execFileSync('python3',['-c',pending],{env,encoding:'utf8'}).trim();
-  const p=fixture(undefined,backend),inspected=backend('inspect',['--request',path]);p.setDialog({mode:'grant',id:'fixture',terminal:context.terminal,requestHash:inspected.request_hash});Object.assign(p.v,{mode:'grant',info:inspected,stage:0,match:'prefix',scope:'space',hours:1,decision:'allow',args:()=>['--request',path,'--terminal',context.terminal,'--hash',inspected.request_hash]});
+  const p=fixture(undefined,backend),inspected=backend('rule-source',['--request',path,'--terminal',context.terminal,'--hash',backend('inspect',['--request',path]).request_hash]);p.setDialog({mode:'grant',id:'fixture',terminal:context.terminal,requestHash:inspected.request_hash});Object.assign(p.v,{mode:'grant',info:inspected,stage:0,match:'prefix',scope:'space',hours:1,decision:'allow',args:()=>['--request',path,'--terminal',context.terminal,'--hash',inspected.request_hash]});
   p.v.prefix.set_value('tail');await p.v.refreshPreview(p.cx);p.v.grantForm({},p.cx);
   const save=p.buttons.find(b=>b.id==='approval-save-rule');expect(save.label).toBe('Save rule for future requests');expect(save.opts.disabled).toBe(false);
   save.opts.onClick(null,p.cx);await p.wait();await p.wait();
-  expect(p.v.notice).toContain('still waiting');expect(p.calls.some(c=>c[0]==='close')).toBe(false);
+  expect(p.v.notice).toContain('future matching requests');expect(p.calls.some(c=>c[0]==='close')).toBe(false);
   expect(existsSync(path)).toBe(true);expect(existsSync(path.replace('/req/','/ans/'))).toBe(false);
   expect(JSON.parse(execFileSync('python3',['-c',raw],{env,encoding:'utf8'})).at(-1)).toMatchObject({pattern:['tail'],match:'prefix',scope:'space',tool:'Bash'});
  }finally{rmSync(root,{recursive:true,force:true});}

@@ -93,6 +93,7 @@ import { Dictation, BUN_PATH, warmAudio } from "./dictate.js";
 const DICT_SLOW = 5000;
 const UNREAD_APPROVAL = "Approval request details unavailable";
 const approvalTitle = title => title === "Claude asks for something the chat can't read" ? UNREAD_APPROVAL : title;
+import { viewTrace, diagnosticError } from "./view-diagnostics.js";
 import { openWorkerView, checkedTaskCore, taskChatFailed } from "./task-view.js";
 import { activeTaskThread, updateTaskThread, threadIdentity } from "./task-thread-state.js";
 import { liveTaskTerminal } from "./core/task-owner.js";
@@ -2024,8 +2025,18 @@ export default class Chat extends View {
     let sample;
     try {
       read?.sample?.();
-      sample=await recordedSample(args=>this.log(args),this,{manual:forced,replace:replace||this.replacement,
+      read?.mark?.("projection-start");
+      const log=async args=>{
+        const result=await this.log(args);
+        if(result?.code!==0||String(result?.stdout).startsWith('partial')){
+          let detail;try{detail=JSON.parse(result.stderr??'null')?.reader_error;}catch{}
+          if(read)read.readerError=diagnosticError(detail||result?.stderr||`Reader exit ${result?.code??'unknown'}`);
+        }
+        return result;
+      };
+      sample=await recordedSample(log,this,{manual:forced,replace:replace||this.replacement,
         want:PAGE,keep:this.finding||this.keepHistory?FIND_LIMITS.pageRecords:KEEP});
+      read?.mark?.("projection-read");
       if(!current())return false;
       if(sample.retire){
         // A changed physical identity is never an append. A live writer
@@ -2041,12 +2052,16 @@ export default class Chat extends View {
         this.set("finding",cx);
         return this.pull(cx,manual,true,read);
       }
+      read?.mark?.("parse-start");
       const next=sample.changed?await this.rebuild(sample.records,cx):null;
+      read?.mark?.("parsed");
       if(sample.changed&&!next||!current())return false;
       // Forced reconciliation (and an automatically detected rewrite) checks
       // the sampled retained bytes again at the publication boundary.
       if(forced||this.reconcileNeeded||sample.rewritten||this.replacement){
-        await recordedCheck(args=>this.log(args),this,sample);
+        read?.mark?.("byte-check-start");
+        await recordedCheck(log,this,sample);
+        read?.mark?.("bytes-verified");
         if(!current())return false;
       }
       await read?.verify?.();
@@ -2124,6 +2139,7 @@ export default class Chat extends View {
       if(changed&&!read)cx.notify();
       return true;
     } catch(e) {
+      if(read?.readerError&&e&&typeof e==="object")e.readerDiagnostic=read.readerError;
       if(current()){
         if(forced||this.reconcileNeeded||sample?.rewritten||this.replacement||e?.reconcile)this.reconcileNeeded=true;
         if(source&&String(e?.message??e).includes("session log"))this.logUnverified=true;
@@ -2158,11 +2174,15 @@ export default class Chat extends View {
     };
     const read=async ticket=>{
       const address=this.addr, epoch=this.readEpoch;
+      const identity={terminal:address,created:this.t?.created_ms??this.taskView?.workerStamp?.created_ms,pid:this.t?.pid??this.taskView?.workerStamp?.pid,epoch};
+      const profile=!lane.good||!!lane.error,trace=viewTrace('chat-read',identity);
+      if(!this.history?.snapshot&&!this.presentationTrace)this.presentationTrace=viewTrace('chat-description',identity);
+      const mark=stage=>{trace.mark(stage);this.presentationTrace?.mark(stage);};
       const locate=lane.locateDue, readOnly=lane.readOnly;
       lane.locateDue=lane.readOnly=false;
       lane.sampled=false;
       const transaction={
-        readOnly,
+        readOnly,mark,
         sample:()=>{lane.sampled=true;},
         current:()=>this.chatRead===lane&&lane.current(ticket)&&!this.historyClosed&&this.addr===address,
         rebase:()=>lane.rebase(ticket,this.readScope(),changed),
@@ -2192,8 +2212,11 @@ export default class Chat extends View {
         }
         if(locate||this.logUnverified){
           this.logPending=false;
+          mark("locate-start");
           const located=await this.locate(cx,readOnly,transaction);
+          mark("located");
           if(!transaction.current())return {ok:false,error:"Conversation changed. Try again."};
+          Object.assign(identity,{created:this.t?.created_ms??identity.created,pid:this.t?.pid??identity.pid});
           if(located===false && this.phase!=="ended")throw new Error(this.remoteUnavailable?"Remote conversation needs reopening.":"Cannot verify the current session log.");
         }
         if(this.swapping||this.phase==="ended"||this.phase==="unsupported")
@@ -2224,9 +2247,12 @@ export default class Chat extends View {
           return {ok:false,error:"Conversation changed. Try again."};
         transaction.rebase();
         this.retryPreparation(cx);
+        mark("verified");if(profile)trace.finish("ready");
         return {ok:true,data:this.conv,contentKey:this.conv,authorityKey:lane.scope};
       }catch(e){
-        return {ok:false,error:String(e?.message??e)};
+        const error=String(e?.message??e)+(e?.readerDiagnostic?` (${e.readerDiagnostic})`:"");
+        trace.finish("error",error);this.presentationTrace?.finish("error",error);this.presentationTrace=null;
+        return {ok:false,error};
       }
     };
     const pending=lane.flight;
@@ -4642,13 +4668,17 @@ export default class Chat extends View {
       if(this.permissionOpening?.has(current.ask))return;
       (this.permissionOpening??=new Set()).add(current.ask);
       cx.notify();
+      const rule=/^ask-rule-/.test(control.id);
+      const address=this.addr,epoch=this.readEpoch;
+      const ruleCurrent=()=>!this.historyClosed&&!this.taskPanelHidden&&this.addr===address&&this.readEpoch===epoch&&exactPayload(current.permission);
       const ask=current.ask,worker=current.owner===this.workerCards,revision=this.decisionRevision;
       const approval=JSON.stringify(ask.approval),hash=requestHash(ask.req);
       cx.spawn(async cx=>{
         try{
+          if(rule){if(ruleCurrent())await control.fn(cx,ruleCurrent);return;}
           await this.verifyAskDecision(ask,worker,revision,approval,hash);
           if(revision===this.decisionRevision&&this.currentPermissionRow(plan,row)===current&&exactPayload(current.permission))control.fn(cx);
-        }catch{toast({title:"Request no longer verified",body:"Refresh before deciding.",level:"info"});}
+        }catch(error){toast({title:rule?"Rule editor did not open":"Request no longer verified",body:rule?plainError(error):"Refresh before deciding.",level:"info"});}
         finally { this.permissionOpening.delete(current.ask); }
         cx.notify();
       });
@@ -4673,7 +4703,7 @@ export default class Chat extends View {
     this.historyTask?.cancel();this.historyTask=null;
     this.measurementTask?.cancel();this.measurementTask=null;this.measurementPending?.clear();
     this.history?.close();this.history=null;this.preparingHistory=null;this.preparationError=null;
-    if(closed){this.historyClosed=true;this.findProjectionCache=null;this.findSnapshot=null;}
+    if(closed){this.presentationTrace=null;this.historyClosed=true;this.findProjectionCache=null;this.findSnapshot=null;}
   }
 
   prepareHistory(t,cx) {
@@ -4740,6 +4770,8 @@ export default class Chat extends View {
         this.preparingHistory=null;
         const error=String(result.error.message??result.error), previous=this.preparationError;
         this.preparationError={work,context:attempted?.context,source:attempted?.source,error};
+        const trace=this.presentationTrace??viewTrace("chat-description",{terminal:this.addr,created:this.t?.created_ms,pid:this.t?.pid,epoch:this.readEpoch});
+        trace.mark("prepare-failed");trace.finish("error",error);this.presentationTrace=null;
         if(!previous||previous.error!==error){this.decisionRevision=(this.decisionRevision??0)+1;cx.notify();}
         return;
       }
@@ -6835,7 +6867,7 @@ export default class Chat extends View {
     try {
       const view = inRender(() => this.draw(cx));
       const error = this.preparationError?.error ? "Chat messages could not be prepared." :
-        this.chatRead?.error && !this.logPending ? "Recorded messages could not be read." : null;
+        this.chatRead?.error && !this.logPending && !this.chatRead.good ? `Recorded messages could not be read: ${diagnosticError(this.chatRead.error)}` : null;
       if (error) this.reportTaskChatFailure(error, cx);
       else this.reportedTaskFailure = null;
       return view;
@@ -7065,6 +7097,10 @@ export default class Chat extends View {
       this.heights.clear(); this.measuredAt.clear(); this.heightsFor = this.width; this.heightsColumn = this.column(); this.heightsZoom = zoomOf(); this.measureGen++;
     }
     const prepared=this.prepareHistory(t,cx);
+    if(prepared&&this.presentationTrace){
+      const trace=this.presentationTrace;this.presentationTrace=null;trace.mark("description-ready");
+      cx.timer.after(0,()=>{if(!this.historyClosed)trace.finish("ready");});
+    }
     if(!prepared)return root.when(this.finding,el=>el.child(this.findBar(t,[])))
       .child(this.notice(t, this.thread && this.preparationError ? "Could not prepare the conversation" : WORDS.opening, this.error??null)).child(this.composer(t,st));
     this.restoreSwitchView(mine, prepared, cx);

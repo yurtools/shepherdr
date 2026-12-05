@@ -2,7 +2,7 @@ import { beforeEach, expect, mock, test } from 'bun:test';
 import { fakeHerdr } from './fake-herdr';
 import { fakeGpuiBase, fakeGpuiKit, element, built, byId, handler } from './fake-gpui';
 const state=new Map();let writes:any[]=[],notices:any[]=[],approvalResult:any={rows:[]},commands:any[]=[];
-mock.module('herdr',()=>fakeHerdr({theme:()=>new Proxy({},{get:()=> '#111111'}),settings:()=>({}),shared:(k:string)=>state.get(k),setShared:(k:string,v:any)=>state.set(k,v),props:()=>({}),appHome:()=>'/test-app',notify:(n:any)=>notices.push(n),exec:async(...args:any[])=>{commands.push(args);return{code:0,stdout:JSON.stringify(approvalResult),stderr:''}}}));
+mock.module('herdr',()=>fakeHerdr({theme:()=>new Proxy({},{get:()=> '#111111'}),settings:()=>({}),shared:(k:string)=>state.get(k),setShared:(k:string,v:any)=>state.set(k,v),props:()=>({}),appHome:()=>'/test-app',openOverlay:(p:any)=>{commands.push(['overlay',p]);return 'fixture-overlay';},notify:(n:any)=>notices.push(n),exec:async(...args:any[])=>{commands.push(args);return{code:0,stdout:JSON.stringify(approvalResult),stderr:''}}}));
 mock.module('gpui-kit',()=>fakeGpuiKit());mock.module('gpui-base',()=>fakeGpuiBase());
 const { approvalsInit, approvalsSection, approvalsFlush }=await import('../mods/shepherdr-settings/approval-section.js');
 const { rememberedControls }=await import('../mods/chat/approval-cards.js');
@@ -188,4 +188,27 @@ test('Allow once, Deny, Ask Assistant and Advice publish feedback before any hel
   expect(startNativePermission({...ask},null,action,cx,async()=>{throw Error('duplicate')})).toBe(false);
   await jobs[0](cx);expect(delivered).toBe(1);
  }
+});
+
+
+test('Create rule captures the requesting worker before opening, independently of decision progress',async()=>{
+ const {presentPermissionStrip}=await import('../mods/chat/permission-interaction.js');
+ for(const copied of [false,true]){
+  commands=[];const req={tool_name:'Bash',tool_input:{command:'git status'}},ask:any={id:'worker.123.4',words:words(req),req,...(copied?{terminal:'worker'}:{})};
+  approvalResult={rule_source:'authenticated-source'};
+  const control=rememberedControls(ask,{terminal:()=>copied?'assistant':'worker'}).find((c:any)=>c.label==='Create rule…')!;
+  const strip:any=presentPermissionStrip({kind:'permission-controls',ctls:[control]},{closed:true,decision:{phase:'sending',action:'allow'}});
+  expect(strip.ctls[0].disabled).toBe(false);
+  await control.fn({},()=>true);
+  expect(commands[0][1]).toEqual(['/test-app/mods/chat/approval-policy.py','rule-source','--request','/test-app/data/chat-asks/req/worker.123.4.json','--terminal','worker','--hash',requestHash(req)]);
+  expect(commands[1][0]).toBe('overlay');expect(commands[1][1].props).toMatchObject({mode:'grant',terminal:'worker',ruleSource:'authenticated-source'});
+ }
+});
+
+test('leaving the source view while capture is pending cannot open a rule editor over another view',async()=>{
+ const req={tool_name:'Bash',tool_input:{command:'git status'}},ask={id:'worker.123.4',words:words(req),req};
+ approvalResult={rule_source:'authenticated-source'};let current=true;
+ const control=rememberedControls(ask,{terminal:()=> 'worker'}).find((c:any)=>c.label==='Create rule…')!;
+ const work=control.fn({},()=>current);current=false;await work;
+ expect(commands).toHaveLength(1);expect(commands[0][1][1]).toBe('rule-source');
 });

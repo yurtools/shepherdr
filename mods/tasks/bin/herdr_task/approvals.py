@@ -1,7 +1,7 @@
 """Shepherdr approval policy: explicit grants, bounded delegation and a local audit trail.
 The requesting CLI remains responsible for its sandbox and managed policy enforcement.
 """
-import contextlib, functools, hashlib, json, math, os, re, secrets, shlex, struct, subprocess, tempfile, time
+import base64, contextlib, functools, hashlib, hmac, json, math, os, re, secrets, shlex, struct, subprocess, tempfile, time
 from pathlib import Path
 MODES = ('manual','rules','assistant','codex-review')
 SHELL_TOOLS = ('Bash','shell','shell_command','local_shell','exec_command','container.exec','functions.exec_command')
@@ -585,11 +585,64 @@ def history_inspect(ident):
  if not seed or not seed.get('context',{}).get('cwd') or not seed.get('context',{}).get('account'):
   raise ValueError('This older or redacted entry has no reusable account/folder context. Create a rule from a new approval.')
  if not execution_tool(seed.get('tool')):raise ValueError('Plans and questions cannot receive execution approval rules.')
+ return inspect_rule_seed(seed,row.get('command',''))
+
+def inspect_rule_seed(seed,command,selected=0):
  parsed=seed.get('analysis')
  if not parsed:
   stages=seed.get('stages') or ([seed['words']] if seed.get('words') and seed['tool'] in SHELL_TOOLS else [])
   parsed={'stages':[{'argv':w,'words':w,'exact':True,'boundary':''} for w in stages],'complete':bool(stages),'boundary':'' if stages else 'The original shell syntax was not retained. Use a new request to select a prefix.'}
- return {**inspection(parsed,seed['tool'],seed['context'],row.get('command','')),'permission':True,'history':True,'seed':seed,'analysis':parsed}
+ return {**inspection(parsed,seed['tool'],seed['context'],command,selected),'permission':True,'history':True,'seed':seed,'analysis':parsed}
+
+def capture_rule_source(path,terminal,expected):
+ # Capture once from hook-owned context; request liveness is not rule authority.
+ # Retain the same bounded, redacted evidence used by history, never raw input.
+ req,ctx=request_context(path,terminal)
+ if not expected or status_key(req)!=expected or ctx.get('terminal')!=terminal:
+  raise ValueError('The original rule source or context changed. Reopen the editor.')
+ seed=rule_seed(req,ctx)
+ if not seed:raise ValueError('This redacted or oversized action has no reusable rule source.')
+ info=inspect_request(req,ctx)
+ payload=json.dumps({'seed':seed,'command':info['command'],'stage':info['stage'],'request_hash':expected,'request_key':request_key(req)},sort_keys=True,ensure_ascii=False,separators=(',',':')).encode()
+ if len(payload)>32000:raise ValueError('This action has no bounded reusable rule source.')
+ with locked():
+  key=for_update('rule-source-key.json',{})
+  if not (store()/'rule-source-key.json').exists():key={'key':secrets.token_hex(32)};write(store()/'rule-source-key.json',key)
+  secret=key.get('key')
+  if not isinstance(secret,str) or not re.fullmatch('[a-f0-9]{64}',secret):raise ValueError('The rule source key could not be read. Nothing was changed.')
+ token=base64.urlsafe_b64encode(payload).decode().rstrip('=')+'.'+hmac.new(bytes.fromhex(secret),payload,hashlib.sha256).hexdigest()
+ return {**info,'rule_source':token}
+
+def inspect_rule_source(token):
+ # Store-authenticated evidence stays valid after the originating request,
+ # terminal or history entry disappears. UI edits cannot widen its context.
+ try:
+  if not isinstance(token,str) or len(token)>44000:raise ValueError()
+  encoded,signature=token.split('.')
+  payload=base64.b64decode(encoded+'='*(-len(encoded)%4),altchars=b'-_',validate=True)
+  key=read(store()/'rule-source-key.json')
+  if not isinstance(key,dict) or not re.fullmatch('[a-f0-9]{64}',str(key.get('key',''))):raise ValueError()
+  actual=hmac.new(bytes.fromhex(key['key']),payload,hashlib.sha256).hexdigest()
+  if not hmac.compare_digest(signature,actual):raise ValueError()
+  data=json.loads(payload)
+  selected=data['stage']
+  info=inspect_rule_seed(data['seed'],data['command'],selected)
+  if not isinstance(selected,int) or selected<0 or selected>=max(1,len(info['stages'])):raise ValueError()
+  return {**info,'stage':selected,'request_hash':data['request_hash'],'request_key':data['request_key']}
+ except (ValueError,TypeError,KeyError,UnicodeError):
+  raise ValueError('The captured rule source is invalid or belongs to another approval store. Reopen the editor.') from None
+
+def grant_rule_source(token,scope='task',match='exact',prefix=None,hours=1,decision='allow',stage=None):
+ info=inspect_rule_source(token);seed=info['seed']
+ words=rule_words(info['analysis'],match,stage if stage is not None else info['stage'],seed.get('pipeline'))
+ rule=save_rule(seed['context'],seed['tool'],words,seed['action_key'],info['command'],scope,match,prefix,hours,decision)
+ ctx=seed['context']
+ row={'id':secrets.token_hex(8),'at':int(time.time()*1000),'key':info['request_key'],
+      **{k:ctx.get(k) for k in ('terminal','space','task','account')},'command':info['command'],
+      'decision':'saved','reason':'Saved '+scope+' '+match+' rule','source':'user-rule','rule_seed':seed}
+ with locked():
+  history=for_update('history.json',[]);write(store()/'history.json',[*history[-499:],row])
+ return {'rule':rule,'action':'saved','reason':'Rule saved for future matching requests. The original action was not run or answered.'}
 
 def grant_history(ident,scope='task',match='exact',prefix=None,hours=1,decision='allow',stage=None):
  info=history_inspect(ident);seed=info['seed']

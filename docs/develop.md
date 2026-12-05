@@ -111,6 +111,27 @@ checks. A superseded request cannot publish its pointer or focus; a CAS already
 in flight can finish on the hidden block and is never authority to show it.
 The reader, permission presentation and task action authority are unchanged.
 
+Native Worker Chat retains its verified history, draft and viewport when a
+refresh fails. The refresh notice includes the actual read error, and request
+decisions remain disabled until a successful verified read. A first read with no
+verified history, a preparation failure or a render failure keeps the existing
+Terminal fallback. No read failure launches or restarts an agent.
+
+`workspace.view-diagnostics` in native shared state retains at most 32 bounded
+observations: cold/recovered Chat reads, Chat description preparation, explicit
+view switches and failures. Read milestones separate discovery, projection,
+parsing and byte verification; switch milestones separate admission, placement,
+retirement and structural confirmation. `description-ready` is a JavaScript
+description milestone, not proof of a painted native frame. Healthy equal reads
+do not publish diagnostics; repeated identical failures are coalesced for one
+minute. Entries exclude commands, tool payloads and account credentials.
+
+An explicit switch retry can retire an obsolete receipt only when the host
+reported completed placement, the replacement is absent from both native and
+owner-document inventories, and the original sole pane, owner, geometry and
+Feature bindings still agree. Pending, lost and legacy unknown completions stay
+observation-only; a controller reload does not replay them automatically.
+
 Switching spaces retains the selected Task Chat's entity, prepared transcript,
 draft and viewport. The body keeps at most four Chats (one selected task per
 space); older entries are released. A closed task view, removed space, changed

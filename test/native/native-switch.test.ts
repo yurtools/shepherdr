@@ -655,3 +655,26 @@ test('persistent unavailable reads are bounded and an owner change cannot author
     expect(count('pane.close')+count('terminal.park')).toBe(0);
   }
 });
+
+test('explicit retry replaces only a completed obsolete receipt with exact unchanged source geometry',async()=>{
+ setup('terminal',true);h.neverApply='pane.split';press();await h.drain();
+ expect(h.getRecord()?.phase).toBe('uncertain');expect(h.getRecord()?.placementPending).toBe(false);expect(count('pane.split')).toBe(1);
+ h.neverApply='';h.errors=[];press();await h.drain();success('chat',true);
+ expect(count('pane.split')).toBe(2);expect(count('terminal.park')).toBe(1);
+ const rows=h.state.get('workspace.view-diagnostics');expect(rows.at(-1).outcome).toBe('ready');
+ expect(rows.at(-1).steps.some((s:any)=>s.stage==='obsolete-receipt-retired')).toBe(true);untouched();
+});
+
+test('pending, legacy unknown, changed geometry or changed Feature never permit stale-placement replay',async()=>{
+ for(const changed of ['pending','legacy','geometry','feature']){
+  setup('terminal',true);h.neverApply='pane.split';press();await h.drain();
+  const r=h.getRecord();
+  if(changed==='pending')r.placementPending=true;
+  if(changed==='legacy')delete r.placementPending;
+  h.state.set(KEY,{agent:r});
+  if(changed==='geometry')h.root('tab').children![0].size={weight:3};
+  if(changed==='feature')h.feature.pane='foreign';
+  h.errors=[];h.neverApply='';press();await h.drain();
+  expect(count('pane.split')).toBe(1);expect(count('terminal.park')).toBe(0);expect(h.getRecord()?.phase).toBe('uncertain');untouched();
+ }
+});

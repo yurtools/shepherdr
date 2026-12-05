@@ -6,6 +6,7 @@ import { foregroundKind, remoteConnection } from "./core/remote-session.js";
 import { switchState, authorizeSwitchViewport } from "./native-switch.js";
 import { nativeGeometry, replacementPlan, replacementMatches } from "./native-switch-geometry.js";
 
+import { viewTrace } from "./view-diagnostics.js";
 import { observeCore } from "./core/core-observation.js";
 
 const LABEL = "herdr.chat";
@@ -60,7 +61,7 @@ export async function readNativeTabGeometry(space, tab, machine) {
 // while a switch is outstanding (same 3s observation window as Task detail).
 // No polling or controller spawn from render. Never repeat a structural call
 // with unknown completion, even after controller re-creation.
-export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGeometry = readNativeTabGeometry, alive = () => true }) {
+export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGeometry = readNativeTabGeometry, alive = () => true, trace = null }) {
   let r = initial, full = r.full ?? null, link = r.link ?? null;
   const movingMount = () => !r.extra && ["issued", "ack"].includes(
     r.modeTo === "terminal" ? r.placement : r.retirement);
@@ -190,6 +191,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
       patch({ geometry: replacementPlan(geometry, r.pane) });
     } else if (!replacementMatches(r.geometry, geometry, r.pane, r.replacement, stage === "retired"))
       fail("The replacement geometry changed. No other pane was changed by the controller.");
+    trace?.mark(`geometry-${stage}`);
     return geometry;
   };
   // Existing P0 intents may have a keep-order receipt instead of a geometry
@@ -239,12 +241,14 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
     const existing = new Set(m.ps.map(p=>p.pane));
     patch({ [stage]: "issued" }); // durable BEFORE dispatch
     try {
+      trace?.mark(`${stage}-dispatch`);
       const out = await app(command, args);
+      trace?.mark(`${stage}-ack`);
       current();
       if (stage === "placement") {
         if (typeof out.pane !== "string" || !out.pane || existing.has(out.pane))
           fail("Herdr did not identify the replacement pane.");
-        patch({ replacement: out.pane, placement: "ack" });
+        patch({ replacement: out.pane, placement: "ack", placementPending: typeof out.pending === "boolean" ? out.pending : null });
       } else patch({ [stage]: "ack" });
       return out;
     } catch (e) {
@@ -314,12 +318,45 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
         if ((await readGeometry("retired")).zoomed !== wantZoom) fail("The replacement zoom was not confirmed.");
       }
     }
+    trace?.mark("structural-confirmed");
     authorizeSwitchViewport(r);
     return true;
   };
 
   await verify();
+  trace?.mark('owner-verified');
   let m = model();
+  // Only an explicit retry of a *completed* acknowledged placement can retire
+  // an obsolete receipt. Lost, pending and legacy unknown completions remain
+  // observation-only. Never replay a possibly outstanding structural command.
+  if (r.retry && r.placement === 'ack' && r.placementPending === false &&
+      !r.retirement && r.replacement && !m.made && !r.extra && r.geometry) {
+    const original = () => {
+      const next = model(); source(next); checkSelection(next);
+      if (next.made || next.tab.panes !== 1 || next.ps.filter(p => p.tab === r.tab).length !== 1 ||
+          next.old?.pane !== r.pane || !ownerMatches(r.owner, stamp(next.t), r.space, false))
+        fail('The obsolete switch receipt cannot be retired safely.');
+      return next;
+    };
+    original();
+    const machine = r.owner.address.includes('/') ? r.owner.address.split('/')[0] : null;
+    const geometry = await tabGeometry(r.space, r.tab, machine);
+    const currentModel = original(), zoomed = currentModel.ps.filter(p => p.tab === r.tab && p.zoomed);
+    if (!same(geometry.leaves, [r.pane]) || zoomed.length !== Number(Boolean(currentModel.tab.zoomed)) ||
+        !same(replacementPlan({...geometry, zoomed:zoomed[0]?.pane??null},r.pane),r.geometry))
+      fail('The original layout changed. The obsolete receipt was preserved.');
+    if (r.feature) {
+      const feature = await workspaceCall('feature-get',{id:r.feature[0],space:r.space});
+      original();
+      if (!same(featureStamp(feature),r.feature) || !same(position(feature),r.featurePosition) ||
+          !same(slotStamp(shared('coordinator.slots')?.[`feature-${r.feature[0]}`]),r.slot))
+        fail('The Feature binding changed. The obsolete receipt was preserved.');
+    }
+    await verify(); original();
+    patch({placement:null,replacement:null,placementPending:null});
+    trace?.mark('obsolete-receipt-retired');
+    m=model();
+  }
   if (r.retirement === "issued" || r.retirement === "ack") return done();
   checkSelection(m); source(m);
   if (!same(selection(m.f), r.selection)) fail("Selection changed before the switch started.");
@@ -373,6 +410,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
   }
   if (!r.replacement) fail("The placement receipt was lost. No second placement was requested.");
   await wait(m => !!m.made);
+  trace?.mark("replacement-mounted");
   await verifyPlacement();
   let t = await verify();
   m = model(); safeRetire(m);
@@ -475,11 +513,15 @@ export function watchNativeSwitches(cx, onError, { workspaceCall, tabGeometry } 
     const admission = { ...r, phase: "running" };
     try { write(admission); } catch (e) { onError(e); return; }
     running = true;
+    const trace=viewTrace("native-switch",{terminal:r.owner.address,created:r.owner.created,pid:r.owner.pid,mode:r.modeTo,attempt:r.attempt},Date.now,r.queuedAt??Date.now());
+    trace.mark("admitted");
     cx.spawn(async cx => {
       try {
-        await executeNativeSwitch(admission, { sleep: ms => cx.sleep(ms), workspaceCall, tabGeometry, alive: () => alive });
+        await executeNativeSwitch(admission, { sleep: ms => cx.sleep(ms), workspaceCall, tabGeometry, alive: () => alive, trace });
+        trace.finish("ready");
         if (alive) remove(admission);
       } catch (e) {
+        trace.finish("error",e);
         const last = journal()[r.owner.address];
         if (alive && last?.nonce === r.nonce && last.attempt === r.attempt) {
           if ((!last.placement || last.placement === "rejected") && !last.replacement) remove(last);

@@ -62,6 +62,18 @@ Execution permission cards provide:
   operation while keeping the permission request waiting. Advice uses your
   Worker settings and does not delegate a decision.
 
+The native **Create rule…** editor captures the source command and its original
+account, folder, tool and task/session before opening. It remains usable if that
+request is answered, removed or replaced while the editor is open. Saving creates
+future policy; it does not answer or rerun the source action. **Allow once** and
+**Allow for this task** retain their request-bound behavior.
+
+Captured sources contain bounded, redacted rule evidence, authenticated by the
+local approval store's private `rule-source-key.json`. Preview and save verify
+that evidence without following the terminal's current account or command. Keep
+this key when restoring the approval store; losing it requires reopening a source
+editor. Source snapshots do not retain full tool-input payloads.
+
 Execution cards show who is handling the request: **Checking saved rules…**,
 **Requesting Assistant review…**, **Waiting for Assistant review**, or
 **Waiting for your decision**. A known owning reviewer is labeled Feature

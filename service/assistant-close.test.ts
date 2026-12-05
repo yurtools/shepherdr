@@ -54,3 +54,19 @@ test('service hide uses qualified owner tab and never passes worker-end modes as
   {type:'assistant-hide',place:'peer/space'},{terminals:new Map([['peer/agent',terminal]])},{addrOf:()=> 'peer/agent'},(...p:string[])=>p.join('/'),()=>'/app',()=>true,async(args:any)=>{calls.push(args);return{code:0}});
  expect(await go()).toEqual({ok:true});expect(calls).toEqual([['bash','/app/mods/coordinator/hide.sh','peer/tab','peer/agent']]);
 });
+
+
+test('a closing header/menu only queues hide; the persistent tab controller owns one helper job',async()=>{
+ const sharedState:any={};const calls:any[]=[],notices:any[]=[];let resolve:any,reject:any;
+ const work=new Promise((yes,no)=>{resolve=yes;reject=no});
+ const api=new Function('shared','setShared','toast','exec','appHome','plainError',fn('hideAssistant')+'\n'+fn('dispatchAssistantHides')+'\nreturn {hideAssistant,dispatchAssistantHides};')(
+  (k:string)=>sharedState[k],(k:string,v:any)=>sharedState[k]=v,(v:any)=>notices.push(v),(...args:any[])=>{calls.push(args);return work},()=>'/app',(e:any)=>e.message);
+ api.hideAssistant('tab',{address:'agent'});api.hideAssistant('tab',{address:'agent'});expect(calls).toEqual([]);
+ expect(Object.values(sharedState['coordinator.hidereq'])).toHaveLength(1);
+ api.dispatchAssistantHides();expect(calls).toHaveLength(1);expect(calls[0].slice(0,2)).toEqual(['bash',['/app/mods/coordinator/hide.sh','tab','agent']]);
+ api.hideAssistant('tab',{address:'agent'});api.dispatchAssistantHides();expect(calls).toHaveLength(1);
+ reject(Error('lost helper receipt'));await Promise.resolve();await Promise.resolve();
+ expect(Object.values(sharedState['coordinator.hiding'])[0]).toMatchObject({phase:'uncertain'});
+ api.hideAssistant('tab',{address:'agent'});api.dispatchAssistantHides();expect(calls).toHaveLength(1);
+ expect(notices.some(n=>n.title==='Assistant hide was not confirmed')).toBe(true);
+});

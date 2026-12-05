@@ -3,8 +3,10 @@
 ## Current outcome
 
 The user accepted typing/usability on the installed Cycle 18 revision. Stopped
-the tuning loop at that point. Final integration/installation verification is
-recorded at the end of this document. Native app/core binaries are unchanged.
+the tuning loop at that point. The user-added Assistant and permission follow-up
+is also implemented. All code was merged to main in [PR #107](https://github.com/yurtools/shepherdr/pull/107),
+commit `d11bcc417e8f880337a41e653015ab9805864697`, and installed locally.
+Final verification is recorded at the end. Native app/core binaries are unchanged.
 
 Retained fixes: scheduler handoff for merge/accept; verified append replay;
 bounded native preparation scheduling; callback-local inventory snapshots;
@@ -915,3 +917,62 @@ refusal is present, and one switch teardown logged an interrupted
 These did not appear as status errors or visible error cards in the six-view
 regression. They remain evidence for native cleanup/runtime profiling; this report
 does not equate a clean status array with an error-free host log.
+
+
+## Completed integration and installation
+
+[PR #107](https://github.com/yurtools/shepherdr/pull/107) merged the exact reviewed
+head `a1e04b9a1551c9956fc5d71c6e97b70d6f73d20c` into main as
+`d11bcc417e8f880337a41e653015ab9805864697`. Its required
+[targeted Check](https://github.com/yurtools/shepherdr/actions/runs/47476224799)
+passed: 502 guarded Python tests and 405 Bun tests across 33 files, together with
+targeted syntax/configuration checks, TypeScript and production builds. This
+certifies the selected scope, not a full repository suite. The native/deployed
+production tree is identical to that tested head; the merge introduced no source
+difference. The additional automatic main-push check is tracked in
+[its run](https://github.com/yurtools/shepherdr/actions/runs/47476454444).
+
+Installation verification compared all 25 newly activated mod files, the
+installed service action module and every built web asset byte-for-byte with the
+checked source/build. The previously installed Chat/admission fixes remain in
+place. Only the old Alt+Escape binding was changed; every other personal key was
+preserved. No release, remote fleet installation or native binary change occurred.
+The original live Assistant was still PID 62856 / created_ms 1796391455458 after
+three final Chat/Terminal round trips. Desktop screenshots directly verify the
+maximized large-monitor window, desktop taskbar and normal pane arrangement.
+
+| Fix | Practical effect | Verification / remaining limit |
+| --- | --- | --- |
+| Managed merge/accept handoff | Healthy scheduler passes no longer immediately reject completion operations | 24 exact-owner/process cases; unknown ownership still refuses |
+| Verified Chat append replay | Append processing reuses the verified conversation prefix | Focused replay/ownership tests; actual native append upper bound improved from >25 s to 2.1–4.3 s in controlled fixtures |
+| Bounded preparation and height batching | Less repeated main-thread scheduling, metadata copying and layout publication | 130 inert native measurements in three guarded batches; user accepted typing |
+| Stale virtual-list rows | Correct placeholder count avoids zero-row host warnings | Native and virtual-list regression checks |
+| Transient unavailable observations | One guarded retry reduces momentary Chat, Tasks and Machine links failures | Failure-classification tests; eight final health frames without those warnings |
+| Assistant view lifecycle | Hide preserves space/agent/workers; Show Assistant adopts the same session | Helper/process/source-method tests pass; full native hide/restore blocked by host attachment refusal |
+| Permission feedback | Create rule shows Opening immediately; Allow once/Ask Assistant/Advice feedback verified; Cancel advice avoids a duplicate check | Isolated policies, callbacks and QuickJS materialization; actual native pointer latency remains unmeasured |
+
+TL;DR: the accepted Shepherdr fixes are on main and installed. The maximized 4K
+common-use layout and six Chat/Terminal transitions passed final visual checks.
+Native work remains for atomic view replacement, elevated CPU/Markdown cleanup,
+and the observed attachment refusal. A native binary change requires a separate
+review; none was made here.
+
+
+## Cycle 22 — close-origin lifetime correction
+
+Final lifecycle review target: a hide requested by a menu or pane header must
+outlive that originating view. Issue: the first hide implementation awaited its
+helper in the closing mod's context, unlike the existing persistent opening
+handoff. Moved hide dispatch to the persistent tab bar's existing coordinator
+watch. A short-lived view now writes a keyed request; the tab bar consumes it
+before starting one helper. Duplicate clicks coalesce, running/uncertain work is
+never replayed automatically, and helper failures remain visible as toasts.
+No extra polling timer or full inventory read was introduced.
+
+Verification: 20 focused Assistant lifecycle/sweeper tests pass, including an
+actual extracted dispatch test proving no helper runs in the originating callback,
+one helper starts from the persistent controller, duplicates coalesce, and an
+uncertain receipt remains fenced. This follow-up changes only coordinator shared
+copies and their tests/report; earlier Chat geometry, permission, backend and web
+build evidence remains valid. It is submitted in PR #108 after PR #107; the
+required Check must pass on the follow-up head before merging it.

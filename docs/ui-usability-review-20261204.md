@@ -956,3 +956,23 @@ common-use layout and six Chat/Terminal transitions passed final visual checks.
 Native work remains for atomic view replacement, elevated CPU/Markdown cleanup,
 and the observed attachment refusal. A native binary change requires a separate
 review; none was made here.
+
+
+## Cycle 22 — close-origin lifetime correction
+
+Final lifecycle review target: a hide requested by a menu or pane header must
+outlive that originating view. Issue: the first hide implementation awaited its
+helper in the closing mod's context, unlike the existing persistent opening
+handoff. Moved hide dispatch to the persistent tab bar's existing coordinator
+watch. A short-lived view now writes a keyed request; the tab bar consumes it
+before starting one helper. Duplicate clicks coalesce, running/uncertain work is
+never replayed automatically, and helper failures remain visible as toasts.
+No extra polling timer or full inventory read was introduced.
+
+Verification: 20 focused Assistant lifecycle/sweeper tests pass, including an
+actual extracted dispatch test proving no helper runs in the originating callback,
+one helper starts from the persistent controller, duplicates coalesce, and an
+uncertain receipt remains fenced. This follow-up changes only coordinator shared
+copies and their tests/report; earlier Chat geometry, permission, backend and web
+build evidence remains valid. It is submitted in PR #108 after PR #107; the
+required Check must pass on the follow-up head before merging it.

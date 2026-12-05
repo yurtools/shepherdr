@@ -624,6 +624,7 @@ export default class Chat extends View {
     // subagents, its background shells) count seconds for their first minute, then minutes.
     let ticks = 0;
     cx.timer.every(1000, (cx) => {
+      if (this.taskPanelHidden) return;
       this.forgetHidden();
       if (this.call) return;
       ticks++;
@@ -640,7 +641,7 @@ export default class Chat extends View {
     // terminal RPCs on this presentation clock. Remote routes keep their poll.
     let receiptSeen=shared(INBOX_REFRESH);
     cx.timer.every(250, cx=>{
-      if(this.machine||this.historyClosed||this.historical)return;
+      if(this.taskPanelHidden||this.machine||this.historyClosed||this.historical)return;
       const cards=[...this.asks,...(this.wasks??[])].filter(a=>a.words?.kind==='permission'&&a.req);
       if(cards.length||this.permissionProgressStamp!==null){
         const progress=cards.length?JSON.stringify(cards.map(a=>nativePermission(a,a.terminal?null:this.machine))):null;
@@ -710,7 +711,7 @@ export default class Chat extends View {
     // The list drew nothing while it has rows (scrolled past its end, a height gone wrong):
     // forget the heights and go to the newest again. Checked rarely; redraws only then.
     cx.timer.every(1500, (cx) => {
-      if (!this.blank) return;
+      if (this.taskPanelHidden || !this.blank) return;
       this.blank = false;
       this.heights.clear(); this.measuredAt.clear(); this.measureGen++;
       this.anchor = null; this.pinned = true; this.stick = true;
@@ -722,6 +723,7 @@ export default class Chat extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
+        if (this.taskPanelHidden) continue;
         // From the shell: data/chat-sendreq.json = { pane, text, files? }, then `herdr-app do
         // chat.send` (with fill: true, the words go into the box instead; with thread:
         // { terminal, task, title }, that worker's thread opens beside this chat).
@@ -978,6 +980,7 @@ export default class Chat extends View {
       await exec("sh", ["-c", 'mkdir -p "$1/open" "$1/req" "$1/ans"', "x", this.askDir]).catch(() => {});
       for (;;) {
         if (this.historyClosed||wait.disposed)return;
+        if (this.taskPanelHidden) { wait.clear(); await cx.sleep(1000); continue; }
         if (!this.addr) { wait.clear(); await cx.sleep(3000); continue; }
         if (this.machine) {
           wait.clear();
@@ -1053,12 +1056,12 @@ export default class Chat extends View {
 
   async readRequests(cx,manual=false) {
     const address=this.addr,machine=this.machine,epoch=this.readEpoch,scope=this.askScope();
-    if(!address||this.historyClosed||this.historical)return;
+    if(!address||this.taskPanelHidden||this.historyClosed||this.historical)return;
     let lane=this.askRead;
     if(!lane||lane.scope!==scope){
       lane?.dispose();lane=this.askRead=new RefreshLane(scope);
     }
-    const current=()=>this.askRead===lane&&!this.historyClosed&&!this.historical&&scope===this.askScope();
+    const current=()=>this.askRead===lane&&!this.taskPanelHidden&&!this.historyClosed&&!this.historical&&scope===this.askScope();
     await lane.request(async ticket=>{
       if(machine&&this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
       if(!current()||!lane.current(ticket))return {ok:false,error:"Conversation changed."};
@@ -1142,7 +1145,7 @@ export default class Chat extends View {
   }
 
   decisionsReady() {
-    return !this.historyClosed&&!this.historical&&this.phase==="ready"&&!this.preparationError&&
+    return !this.taskPanelHidden&&!this.historyClosed&&!this.historical&&this.phase==="ready"&&!this.preparationError&&
       (this.chatRead?.phase==="ready"||this.logPending&&!this.path&&!this.chatRead?.good)&&!this.remoteUnavailable;
   }
 
@@ -2347,10 +2350,12 @@ export default class Chat extends View {
     try { for (;;) {
       try {
         if(this.historyClosed)return;
+        if(this.taskPanelHidden) { wait.clear(); await cx.sleep(1000); continue; }
         const locateDue=!this.path||this.logUnverified||Date.now()-last>4000;
         if(locateDue)last=Date.now();
         await this.readLatest(cx,locateDue);
         if(this.historyClosed)return;
+        if(this.taskPanelHidden)continue;
         if((this.role==='feature'||this.machine)&&this.phase==='unsupported') { await cx.sleep(2000); continue; }
         if (this.phase === "ended" && !this.swapping) {
           // A thread stays open on its notice; ✕ closes it.
@@ -2424,6 +2429,7 @@ export default class Chat extends View {
   // Enter: now (while the agent works, it takes it mid-turn). Ctrl+Enter while it
   // works: held, and sent by itself once it is free.
   send(cx, hold = false) {
+    if (this.taskPanelHidden) return;
     if((this.machine||this.gatedFeature()) && this.phase!=="ready"){toast({title:"Remote conversation is not ready",body:REMOTE_UNREADY});return;}
     if (this.clipboardPaste) { toast({ title: 'Paste is still loading', body: 'Wait for the attachment to appear, then send.' }); return; }
     // A picked "#space" goes as its mention, which names its target (core/mentions.js).
@@ -2488,6 +2494,7 @@ export default class Chat extends View {
   }
 
   deliver(msg, cx, verified = false) {
+    if (this.taskPanelHidden) return;
     if(this.machine && this.addr && !verified){
       const address=this.addr,io=this.sendIo(cx,address,this.kind,msg.remoteTarget);
       cx.spawn(async(cx)=>{try{const target=await io.verify();if(this.addr!==address)throw new Error(REMOTE_UNREADY);msg.remoteTarget=target.stamp;this.deliver(msg,cx,true);}catch{
@@ -2820,6 +2827,7 @@ export default class Chat extends View {
   // The first message starts the agent (its template), parked behind this chat, with the
   // message as its task; then the chat follows it as usual.
   startAgent(msg, cx, thenTerminal = false) {
+    if (this.taskPanelHidden) return;
     if(this.gatedFeature()){
       if(msg&&!this.box.value().trim()){
         this.box.set_value(msg.text);this.files=msg.files;this.quote=msg.quote;this.saveSoon(cx);
@@ -3462,6 +3470,7 @@ export default class Chat extends View {
   // Back to the terminal: the header's switch (pane-chat) puts the agent's terminal back in
   // this pane's spot. Route the exact pane and agent, without a focus + broadcast race.
   toTerminal() {
+    if (this.taskPanelHidden) return;
     // A thread's worker has no pane: the Tasks panel's header switches to its terminal there.
     if (this.thread) { if (!this.ended) requestWorkerTerminal(this.addr); return; }
     const mine = this.myPane();
@@ -4363,7 +4372,7 @@ export default class Chat extends View {
   }
 
   taskSelectionCurrent() {
-    return !this.historyClosed && (!this.inner || threadIdentity(activeTaskThread()) === threadIdentity(this.taskView));
+    return !this.taskPanelHidden && !this.historyClosed && (!this.inner || threadIdentity(activeTaskThread()) === threadIdentity(this.taskView));
   }
 
   // A task's chat: herdr-task switch starts its worker again on the pick, in the same session
@@ -4518,7 +4527,7 @@ export default class Chat extends View {
   }
 
   historyVisible(plan) {
-    return !!plan?.owner&&!this.historyClosed&&this.history===plan.owner&&!plan.owner.closed&&equal(plan.scope,this.historyIdentity());
+    return !this.taskPanelHidden&&!!plan?.owner&&!this.historyClosed&&this.history===plan.owner&&!plan.owner.closed&&equal(plan.scope,this.historyIdentity());
   }
 
   historyEvent(plan,fn) {
@@ -4691,6 +4700,7 @@ export default class Chat extends View {
   // step. Never the render cache (which may survive an interrupted JS call),
   // focus, a terminal's owner label, or another visibility timer.
   presentationAbsent() {
+    if (this.taskPanelHidden) return true;
     const mount=this.presentationMount;
     if(!mount)return false;
     try {
@@ -6849,6 +6859,7 @@ export default class Chat extends View {
   }
 
   draw(cx) {
+    if (this.taskPanelHidden) return div();
     if (this.host) return this.host.render(cx);
     const resume=shared('workspace.feature.resume');
     if(this.role==='feature'&&!this.gatedFeature()&&!this.companion&&!this.thread&&resume?.record?.id&&resume.address&&resume.record.id===this.feature&&resume.nonce!==this.featureResumeNonce&&Date.now()-resume.at<15000){

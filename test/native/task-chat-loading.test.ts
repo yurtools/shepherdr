@@ -586,3 +586,35 @@ test("a new physical Codex generation retires old authority until the retained l
   expect(h.chat.history.snapshot.index.get(first.id)).toBe(first);
   expect(h.chat.draft).toBe(draft);expect(h.chat.pinned).toBe(false);
 });
+
+test("space round trip retains the real Chat and prepared transcript without another read",async()=>{
+  const f=await setup(),want=record(1,f.path,true),h=await open(want);
+  await h.chat.follow(h.cx);
+  expect(h.visibleRows()).toEqual(["Synthetic worker reply"]);
+  const entity=h.body.entity,history=h.chat.history,snapshot=history.snapshot,reads=f.reads;
+  h.chat.pinned=false;h.chat.anchor={key:"synthetic-anchor"};
+  f.spaces[0].active=false;f.spaces.push({id:"other-space",machine:null,active:true,tabs:[]});
+  await h.body.swap(null,h.cx);
+  expect(h.chat.taskPanelHidden).toBe(true);
+  expect(h.chat.presentationAbsent()).toBe(true);
+  expect(h.chat.historyVisible(snapshot)).toBe(false);
+  expect(h.chat.taskSelectionCurrent()).toBe(false);
+  expect(h.chat.decisionsReady()).toBe(false);
+  // Late composer events cannot read/clear the inactive draft or send/start.
+  const box=h.chat.box;
+  h.chat.box={value(){throw Error("Inactive draft was accessed");}};
+  expect(()=>h.chat.send(h.cx)).not.toThrow();
+  expect(()=>h.chat.deliver({text:"/status"},h.cx)).not.toThrow();
+  expect(()=>h.chat.startAgent({text:"new work"},h.cx)).not.toThrow();
+  expect(()=>h.chat.toTerminal()).not.toThrow();
+  h.chat.box=box;
+  f.spaces[0].active=true;f.spaces[1].active=false;
+  await h.body.swap(want,{...h.cx,new(){throw Error("Unexpected fresh Chat");}});
+  expect(h.body.renderBody(h.cx).kids[0]).toBe(entity);
+  expect(inner.chat).toBe(h.chat);expect(h.chat.history).toBe(history);
+  expect(h.chat.history.snapshot).toBe(snapshot);expect(h.chat.pinned).toBe(false);
+  expect(h.chat.anchor).toEqual({key:"synthetic-anchor"});
+  expect(h.visibleRows()).toEqual(["Synthetic worker reply"]);
+  expect(f.reads).toBe(reads);
+  await h.body.close(h.cx);
+});

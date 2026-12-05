@@ -111,6 +111,16 @@ checks. A superseded request cannot publish its pointer or focus; a CAS already
 in flight can finish on the hidden block and is never authority to show it.
 The reader, permission presentation and task action authority are unchanged.
 
+Switching spaces retains the selected Task Chat's entity, prepared transcript,
+draft and viewport. The body keeps at most four Chats (one selected task per
+space); older entries are released. A closed task view, removed space, changed
+worker lifetime or explicit Chat retry retires the old entry. Inactive retained
+Chats pause their read loops and ignore commands and retained interaction
+handlers. Closing the body releases both the visible and cached Chats.
+`test/native/task-chat-loading.test.ts` exercises the actual reader on a space
+round trip and checks that returning needs no extra transcript read. These
+fixtures do not establish native paint or real keyboard routing.
+
 Run `bun test test/native/native-switch.test.ts` and
 `bun test test/native/task-mode-switch.test.ts` in separate processes for
 exact header/controller replays, retained Task entities, weighted/mixed-axis

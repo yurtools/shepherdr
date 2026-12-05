@@ -105,3 +105,72 @@ test("Task model trace: 20 round trips each load, one transition per direction",
   }
   for(const r of results){expect(r.failures).toBe(0);expect(r.selects).toEqual([2,2,2]);expect(r.writes).toEqual([0,0,0]);}
 });
+
+// Exercise the real body swap, including cleanup and fresh entity creation.
+function chatFactory() {
+  let creates=0, closes=0, releases=0;
+  h.cx.new=(_type:any,p:any)=>{
+    creates++;
+    inner.chat={taskView:p.taskView,draft:{text:`draft-${p.task}`},scrollTop:42,pinned:false,
+      async close(){closes++;}};
+    return {release(){releases++;}};
+  };
+  return {counts:()=>({creates,closes,releases})};
+}
+test("Task Chat survives an empty space and a second space's task without reconstructing",async()=>{
+  const f=chatFactory(),body:any=new PanelHost(null,false);
+  await body.swap(h.first,h.cx);const first=body.entity,chat=inner.chat,draft=chat.draft;
+  h.spaces[0].active=false;h.spaces[1].active=true;
+  h.state.set("tasks.thread.bySpace",{[JSON.stringify([null,"space"])]:h.first});
+  await body.swap(null,h.cx);expect(body.entity).toBeNull();
+  select(h.first);await body.swap(h.first,h.cx);
+  expect(body.entity).toBe(first);expect(inner.chat).toBe(chat);expect(chat.draft).toBe(draft);
+  select(h.second);await body.swap(h.second,h.cx);const second=body.entity;
+  select(h.first);await body.swap(h.first,h.cx);
+  expect(body.entity).toBe(first);expect(chat.scrollTop).toBe(42);expect(chat.pinned).toBe(false);
+  select(h.second);await body.swap(h.second,h.cx);expect(body.entity).toBe(second);
+  expect(f.counts()).toEqual({creates:2,closes:0,releases:0});
+  await body.close(h.cx);expect(f.counts()).toEqual({creates:2,closes:2,releases:2});
+});
+test("retained chats retire when their task closes or the worker lifetime changes",async()=>{
+  const f=chatFactory(),body:any=new PanelHost(null,false);
+  await body.swap(h.first,h.cx);const first=body.entity;
+  select(h.second);await body.swap(h.second,h.cx);
+  const replaced={...h.first,workerStamp:{created_ms:777,pid:778},at:99};
+  select(replaced);await body.swap(replaced,h.cx);
+  expect(body.entity).not.toBe(first);expect(f.counts().closes).toBe(1);
+  select({...h.second,open:false});await body.swap(null,h.cx);
+  expect(f.counts().closes).toBe(2);
+  await body.close(h.cx);expect(f.counts()).toEqual({creates:3,closes:3,releases:3});
+});
+test("space retention is bounded and explicit Chat retry constructs a fresh view",async()=>{
+  const f=chatFactory(),body:any=new PanelHost(null,false);
+  for(let id=1;id<=6;id++){
+    const v=view(id,`space-${id}`);h.spaces.push({id:v.space,machine:null,active:false});
+    select(v);await body.swap(v,h.cx);
+    expect(body.retained.size).toBeLessThanOrEqual(3);
+  }
+  expect(f.counts()).toEqual({creates:6,closes:2,releases:2});
+  const current=activeTaskThread(),entity=body.entity;
+  select({...current,chatAttempt:1});await body.swap(activeTaskThread(),h.cx);
+  expect(body.entity).not.toBe(entity);expect(f.counts().creates).toBe(7);
+  await body.close(h.cx);expect(f.counts()).toEqual({creates:7,closes:7,releases:7});
+});
+test("a deleted space cannot retain its Chat",async()=>{
+  const f=chatFactory(),body:any=new PanelHost(null,false);
+  await body.swap(h.first,h.cx);select(h.second);await body.swap(h.second,h.cx);
+  h.spaces=h.spaces.filter((s:any)=>s.id!==h.first.space);
+  await body.swap(h.second,h.cx);expect(f.counts().closes).toBe(1);
+  await body.close(h.cx);expect(f.counts()).toEqual({creates:2,closes:2,releases:2});
+});
+test("closing the host during old Chat cleanup cannot create a replacement",async()=>{
+  const f=chatFactory(),body:any=new PanelHost(null,false);
+  await body.swap(h.first,h.cx);
+  let release!:()=>void,started=false;
+  body.chat.close=async()=>{started=true;await new Promise<void>(r=>release=r);};
+  const replacement={...h.first,workerStamp:{created_ms:100,pid:101}};select(replacement);
+  const pending=body.swap(replacement,h.cx);
+  expect(started).toBe(true);await body.close(h.cx);release();await pending;
+  expect(body.entity).toBeNull();expect(body.retained.size).toBe(0);
+  expect(f.counts().creates).toBe(1);expect(f.counts().releases).toBe(1);
+});

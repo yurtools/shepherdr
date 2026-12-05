@@ -9,7 +9,8 @@ recorded at the end of this document. Native app/core binaries are unchanged.
 Retained fixes: scheduler handoff for merge/accept; verified append replay;
 bounded native preparation scheduling; callback-local inventory snapshots;
 correct obsolete virtual-list row counts; deferred bounded height publication;
-and one guarded retry for explicit unavailable metadata reads. The
+one guarded retry for explicit unavailable metadata reads; Assistant hide/restore guards;
+and immediate permission-editor feedback. The
 input-child isolation, larger cold replay chunks and parallel switch reads
 were unsuccessful trials and were reverted. Cycle 19 was never installed.
 
@@ -783,3 +784,134 @@ health/installation evidence is recorded below when complete.
 
 These are proposals requiring a separate native review, not implemented changes.
 The retained older 0.1.18 source does not certify installed 0.1.20 internals.
+
+
+## Additional requirement — closing Assistant preserves its space
+
+The user added this after accepting usability, before main integration. Current
+native closeTab routes a last Assistant tab to Close space; worker-confirmed
+close.sh and the web tab endpoint use confirmed tab.close, which can also remove
+the last space. Pane-close paths can bypass the tab helper.
+
+Plan/targets before implementation: retain worker stop/keep choices, but create
+and verify a plain Terminal replacement in the exact space when its last
+Assistant tab is closed. Never confirm a last-tab deletion. Use one guarded
+close helper for confirmed Assistant closure and web tab closure. Route native
+last-Assistant-pane close buttons, menu and default shortcut through that policy,
+while ordinary split-pane closure keeps its existing scope. Cover lazy/live
+Assistant, existing sibling tabs, failed/uncertain replacement, delayed placement,
+changed source and worker choices with inert commands. Do not close a real live
+Assistant for proof. Verify the ordinary maximized layout remains intact.
+
+
+Clarification before activation: the user wants closing Assistant to **hide the
+view, retain the exact running agent and its workers**, and Show Assistant to
+restore that existing session. The initial end-agent/worker-choice sketch above
+is superseded and has never been installed or used on a real agent. Hide must
+protect the parked agent from sweep, detach a shown Terminal before closing its
+tab, preserve the space, and clear the hidden marker only after verified restore.
+Unknown park/close receipts must not cause an automatic repeated structural
+operation. Explicit end/delete controls remain separate.
+
+Additional pending scope: review permission action latency and correctness for
+Allow once, Create rule, Ask Assistant and Advice; run controlled request tests
+and installed-engine checks while preserving live work. Main integration is
+held until these additional requests are handled. Commit 7433040d is pushed only
+to fix/ui-usability-20261204, not main; no PR has yet been opened.
+
+
+## Cycle 20 — hide and restore Assistant (user-added scope)
+
+Target: closing an Assistant view preserves its space, the exact running agent,
+conversation slot/origin, and workers. Show Assistant adopts that same agent.
+Issues: last-tab deletion, terminal-pane closure ending its process, the parked
+agent sweeper ending a deliberately hidden Chat agent, and ambiguous adoption.
+The earlier end-agent sketch was never activated.
+
+Implemented a space-preserving close primitive and an exact-owner hide helper.
+The last view first creates and verifies an ordinary Terminal sibling. A durable
+`shepherdr.assistant.hidden` space label protects its agent before either view is
+removed; Terminal mode parks the exact terminal and restores core keep. Chat
+mode closes only the view. Split-pane closure preserves the other programs.
+The sweeper retains hidden agents while their owning space exists (or its layout
+is unavailable), and still cleans them up after explicit space deletion.
+Show Assistant uses the same terminal, slot and conversation origin. Local and
+remote ambiguous ownership refuses; a changed session or uncertain attachment
+cannot trigger a fresh agent or an automatic attachment replay. The marker is
+cleared only after the native attachment is observed. Alt+Escape and header/menu
+close paths use the same policy. Explicit End agent and Close space remain
+separate consequential operations.
+
+Verification: 12 Python close/hide tests, including the actual helper process with
+inert hc/herdr-app executables and a retained worker; focused native source-method
+and sweeper tests exercise hide routing, exact adoption, changed identity,
+uncertain receipts, linked/local ownership, unavailable layouts and explicit
+space deletion. The real native host refused a fixture attachment with
+`no running terminal t1hr` while read-only hc confirmed that exact inert process
+was live in the same core session. A preceding tab.new returned no reply from
+core; a later inventory confirmed no matching process/tab. Neither operation
+was blindly replayed. The named inert fixture was cleaned up only after exact
+name/argv/PID verification. Consequently the complete live native hide/Show
+Assistant round trip is **not proven**; the host attachment limitation is recorded
+for the native-app review, rather than represented as a successful UI test.
+
+## Cycle 21 — permission control feedback and focused regression
+
+Target: immediate visible response to Allow once, Deny, Create rule, Ask Assistant,
+Advice and Cancel advice without weakening exact-request/owner verification.
+Issues: Create rule previously awaited its verification RPCs with no feedback;
+independent Cancel advice ran the same verification twice.
+
+Create rule now paints `Opening…` immediately, disables repeated activations
+while the original verification runs, and opens only after that verification.
+Independent Cancel advice goes directly through its existing verified-dispatch
+route rather than an extra preliminary verification. Allow once, Deny, Ask
+Assistant and Advice already synchronously publish request-journal feedback
+before scheduling helper work; tests now explicitly cover all four and duplicate
+clicks. No decision authority or policy matcher was loosened.
+
+Verification: 163 isolated policy/rules/Advice/observation Python tests passed,
+including original request binding, Ask Assistant hand-back, Advice admission,
+modern Codex reply attachment, cancellations and stale/lost receipts. The 81-test
+focused Bun pass covered permission UI/history, actual request collectors,
+manager refresh, Assistant/sweeper/pane interactions. A further 33-test pass
+covered synchronous feedback and the new Create rule path. Synthetic permission
+cards materialized successfully in installed QuickJS with no live policy helper
+or real request execution. These are callback/engine checks, **not native pointer
+click or paint-latency measurements**. No real permission was granted and no real
+worker was started for a permission test.
+
+Activation: 25 native mod files installed after all installed bytes matched
+7433040d; only the existing Alt+Escape key was patched, preserving other personal
+keys. Service actions and the completed web build were installed; the service
+was restarted after confirming zero voice calls. Native binaries, templates,
+settings and layout files were not changed. Per-file hot reload produced
+stranded-task warnings, so only the UI was restarted cleanly. Eight post-install
+health frames on the maximized HDMI-A-2 monitor showed normal panes and actual
+task rows, no host errors and no Machine links, Chat-read or Tasks-read warnings.
+The desktop taskbar remains visible (exclusive full screen is disabled).
+
+Integration to main and final artifact/digest checks remain pending at this
+checkpoint. Existing high CPU and multi-second host view switching remain native
+profiling/transaction candidates; the user accepted the installed typing behavior.
+Persistent memory tools remain unavailable; durable conclusions and preferences
+are retained here instead of inventing an OpenMemory write.
+
+
+Final post-install switch regression completed: three Chat/Terminal round trips
+on the maximized 3840×2105 native content area, with the large monitor's desktop
+taskbar visible. All six views were verified by captured pixels/OCR; each switch
+settled with no host errors or "View didn't switch" toast. The original Assistant
+remained PID 62856, created_ms 1796391455458, live. Timing upper bounds are in the
+private post-install-switch log; these include capture/OCR overhead and are not
+pure paint measurements. The 4K health interval and switch test used real retained
+conversation/task rows; no test prompts or decisions were sent to live agents.
+Additional behavioral tests execute the actual web close function and service
+hide branch, including qualified linked owner IDs and absence of worker-end args.
+
+The post-restart native log is not completely clean: the fixture attachment
+refusal is present, and one switch teardown logged an interrupted
+`disposeLinkedMarkdown` promise continuation plus host stranded-task warnings.
+These did not appear as status errors or visible error cards in the six-view
+regression. They remain evidence for native cleanup/runtime profiling; this report
+does not equate a clean status array with an error-free host log.

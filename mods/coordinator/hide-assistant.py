@@ -1,0 +1,99 @@
+#!/usr/bin/env python3
+"""Hide an exact Assistant view without ending its agent or its space.
+
+A durable space label protects the parked agent from the orphan sweeper.
+Structural mutations are never retried on an uncertain reply.
+"""
+import fcntl
+import hashlib
+import importlib.util
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+spec = importlib.util.spec_from_file_location('close_tab', Path(__file__).with_name('close-tab.py'))
+close = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(close)
+HIDDEN = 'shepherdr.assistant.hidden'
+
+
+def hc(*args):
+    r = subprocess.run(['hc', *args], capture_output=True, text=True, timeout=15, check=True)
+    return json.loads(r.stdout) if args[0] == 'get' else None
+
+
+def stamp(t):
+    if t.get('state') != 'live' or not t.get('pid') or not t.get('created_ms'):
+        raise ValueError('The running Assistant could not be verified.')
+    return (t.get('address'), t['pid'], t['created_ms'])
+
+
+def hide(tab, address, pane=None):
+    if not address:
+        close.close_tab(tab)  # Lazy Assistant: no agent to park.
+        return
+    original = hc('get', address, '--json')
+    identity = stamp(original)
+    labels = original.get('labels', {})
+    if labels.get('herdr.feature') or not (labels.get('herdr.role') == 'coordinator' or original.get('template') in ('assistant', 'coordinator')):
+        raise ValueError('This terminal is not a space Assistant.')
+    if labels.get(HIDDEN):
+        raise ValueError('A prior hide is unresolved. Use Show Assistant to inspect its current view.')
+
+    def prepare(before, current):
+        now = hc('get', address, '--json')
+        if stamp(now) != identity:
+            raise ValueError('The Assistant session changed; no view was closed.')
+        source = next(t for t in current['tabs'] if t['id'] == tab)
+        entries = source.get('terminals', [])
+        # A terminal pane is removed with terminal.park before tab closure.
+        # In Chat the terminal is already parked behind its labelled pane.
+        shown = [t for t in entries if t.get('terminal') == address]
+        chat = now.get('labels', {}).get('herdr.chat')
+        owner_tab = now.get('labels', {}).get('herdr.coordinator.tab')
+        if not shown and (not chat or owner_tab != tab.split('/')[-1]):
+            raise ValueError('The original Assistant view could not be verified.')
+        if pane and not (any(t.get('pane') == pane for t in shown) or chat and chat.split('/')[-1] == pane.split('/')[-1]):
+            raise ValueError('The requested pane no longer belongs to this Assistant.')
+        space = before['id'].split('/')[-1]
+        if space not in [now.get('labels', {}).get('herdr.coordinator.space'), now.get('labels', {}).get('herdr.space')]:
+            raise ValueError('The Assistant belongs to a different space.')
+        # Write BEFORE removing either view: the sweeper must never see an
+        # unprotected missing chat. Keep this marker on any uncertain failure.
+        hc('label', address, f'{HIDDEN}={space}')
+        if shown:
+            close.app('do', 'terminal.park', '--terminal', address)
+        hc('keep', address)
+        if stamp(hc('get', address, '--json')) != identity:
+            raise ValueError('Assistant identity changed while hiding its view.')
+    if pane:
+        before = close.locate(tab)
+        prepare(before, before)
+        # Park already removes a terminal pane. A Chat pane has no terminal
+        # and can now be closed safely behind the durable hidden marker.
+        if original.get('labels', {}).get('herdr.chat'):
+            close.app('do', 'pane.close', '--pane', pane)
+    else:
+        close.close_tab(tab, prepare)
+
+
+def main():
+    if len(sys.argv) not in (3, 4) or any(x.startswith('-') for x in sys.argv[1:]):
+        raise ValueError('An exact Assistant tab and terminal are required.')
+    # Serialize duplicate clicks/processes. No task/admission claims are touched.
+    root = Path(os.environ.get('HERDR_APP_HOME', str(Path.home() / '.config/herdr-app'))) / 'data/assistant-views'
+    root.mkdir(parents=True, exist_ok=True)
+    name = hashlib.sha256(sys.argv[1].encode()).hexdigest() + '.lock'
+    with (root / name).open('a') as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        hide(sys.argv[1], sys.argv[2], sys.argv[3] if len(sys.argv) == 4 else None)
+
+
+if __name__ == '__main__':
+    try:
+        main()
+    except (ValueError, KeyError, TypeError, OSError, subprocess.SubprocessError) as error:
+        print(f'Assistant view was not closed: {error}', file=sys.stderr)
+        sys.exit(1)

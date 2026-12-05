@@ -564,17 +564,19 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (!sp) throw new Error("That space isn't here any more.");
     return worktreeAct(hub, sp, b, compat.shared, () => act(hub, { type: "space-remove", place: b.place }, compat).catch(() => null), compat.allSpaces());
   }
-  if (b?.type === "assistant-close" && typeof b.place === "string") {
+  if ((b?.type === "assistant-close" || b?.type === "assistant-hide") && typeof b.place === "string") {
     // 3.0's Close Assistant: its tab closes; "stop" ends the workers it started first, "keep" lets them finish
     const key = `p:${b.place.replace("/", ":")}`, a = compat.addrOf(key);
     const t: any = a ? hub.terminals.get(a) : null;
     if (!t) throw new Error("This space has no Assistant running.");
     const workers = [...hub.terminals.values()].filter((x: any) => x.state === "live" && x.parent === a).length;
     if (b.mode === "count") return { ok: true, workers };
-    const tab = t.labels?.["herdr.coordinator.tab"];
-    const script = join(appHome(), "mods", "coordinator", "close.sh");
+    const rawTab = t.labels?.["herdr.coordinator.tab"];
+    const tab = typeof rawTab === "string" && a?.includes("/") && !rawTab.includes("/")
+      ? `${a.slice(0,a.lastIndexOf("/"))}/${rawTab}` : rawTab;
+    const script = join(appHome(), "mods", "coordinator", b.type === "assistant-hide" ? "hide.sh" : "close.sh");
     if (!tab || !existsSync(script)) throw new Error("Closing an Assistant needs Shepherdr's window layout installed.");
-    const r = await run(["bash", script, tab, a!, b.mode === "stop" ? "stop" : "keep"]);
+    const r = await run(["bash", script, tab, a!, ...(b.type === "assistant-hide" ? [] : [b.mode === "stop" ? "stop" : "keep"])]);
     if (r.code !== 0) throw new Error("It didn't close: the Herdr window needs to be open.");
     return { ok: true };
   }
@@ -618,7 +620,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (b.type === "tab-end" && typeof b.chat === "string") { const a = compat.addrOf(b.chat); if (a) await hc(["kill", a]); }
     const r = b.type === "tab-move"
       ? await run(["herdr-app", "do", "tab.move", "--id", b.tab, "--index", String(Math.max(1, Math.floor(Number(b.index) || 1)))])
-      : await run(["herdr-app", "do", "tab.close", "--id", b.tab, "--confirmed", "true"]);
+      : await run(["python3", join(appHome(), "mods", "coordinator", "close-tab.py"), b.tab]);
     if (r.code !== 0) throw new Error("Tabs are the Herdr window's: it needs the window open.");
     return { ok: true };
   }

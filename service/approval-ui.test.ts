@@ -172,3 +172,20 @@ test('native cancellation uses the shared presentation lane and one exact attemp
  const nextControl=cancelAdviceControl(next,host);
  expect(presentPermissionStrip({kind:'permission-controls',ctls:[nextControl]},nativePermission(next,null)).ctls[0].disabled).toBe(false);
 });
+
+
+test('Allow once, Deny, Ask Assistant and Advice publish feedback before any helper work',async()=>{
+ const {nativePermission,startNativePermission}=await import('../mods/chat/permission-progress.js');
+ const {permissionFeedback}=await import('../core/permission-presentation.js');
+ for(const action of ['allow','deny','review','advice']){
+  state.clear();let notified=0,delivered=0;const jobs:Function[]=[];
+  const ask={id:'synthetic.'+action,req:{tool_name:'Read',tool_input:{file_path:'fixture.txt'}},approval:{state:'person'}};
+  const cx={notify(){notified++},spawn(fn:Function){jobs.push(fn)}};
+  expect(startNativePermission(ask,null,action,cx,async()=>{delivered++;return 'delivered'})).toBe(true);
+  expect(notified).toBe(1);expect(delivered).toBe(0);
+  const lane=action==='advice'?'advice':'decision';
+  expect(permissionFeedback(nativePermission(ask,null),lane)).toMatch(/Sending|Requesting/);
+  expect(startNativePermission({...ask},null,action,cx,async()=>{throw Error('duplicate')})).toBe(false);
+  await jobs[0](cx);expect(delivered).toBe(1);
+ }
+});

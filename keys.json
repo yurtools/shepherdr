@@ -15,7 +15,7 @@
     "alt-up": "space.prev",
     "alt-enter": "pane.split:right",
     "alt-shift-enter": "pane.split:down",
-    "alt-escape": "pane.close",
+    "alt-escape": "pane-chat.close",
     "ctrl-alt-left": "pane.go:left",
     "ctrl-alt-down": "pane.go:down",
     "ctrl-alt-up": "pane.go:up",

@@ -4,7 +4,7 @@ import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { theme, knownAgents, run, setShared, openOverlay, closeOverlay, props, window, keys } from "herdr";
 import { spaces, panes, inRender } from "./live.js";
-import { coordinatorTab, requestCoordinator } from "./coordinator.js";
+import { coordinatorTab, hasRunningAssistant, requestCoordinator } from "./coordinator.js";
 import { H, TEXT, RADIUS } from "./ui.js";
 // The rows' words, the Assistant's row and the agents offered: core/menus.js (the web app's + menu reads the same).
 import { NEW_MENU, assistantRow, agentChoices, agentHint } from "./core/menus.js";
@@ -61,7 +61,7 @@ export default class NewMenu extends View {
     const coordTab = coordinatorTab(space);
     const coordinate = () => coordTab ? run("tab.select", { id: coordTab.id }) : requestCoordinator(space);
     const canCoordinate = Boolean(coordTab || space);
-    const aRow = assistantRow({ open: Boolean(coordTab) });
+    const aRow = assistantRow({ open: Boolean(coordTab || space && hasRunningAssistant(space)) });
     return v_flex().min_h(0).w_full().h(Math.min(760, 305 + (Math.min(10, Math.max(1, choices.length)) + this.catalog.chats.length) * H.lg)).bg(t.popover).p(5).overflow_y_scrollbar().text_size(TEXT.body)
       .id("new-menu").track_focus(this.handle)
       .on_key_down((e) => {

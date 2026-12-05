@@ -10,7 +10,7 @@ import { taskOwner, featureTaskBinding, scopedTask, qualifyAddress } from "./cor
 import { inReviewScope } from "./core/review.js";
 import {projectFolder} from './project-folder.js';
 import { startRole, roleStart, featureTask, nativeAdmission } from './role-launch.js';
-import {readShepherdr} from './coordinator.js';
+import {readShepherdr, closeAssistantPane} from './coordinator.js';
 import LinkedMarkdown from './linked-markdown.js';
 import { fencedParts, isMermaid, mermaidParts } from './core/chat-fences.js';
 import { FIND_LIMITS, literalRanges, containsFind, findContext, findSpans, escapeHtml, diagramLabelTexts } from "./core/chat-find.js";
@@ -3544,7 +3544,7 @@ export default class Chat extends View {
     if (this.inner) { backToTasks(); return; }
     const mine = this.myPane() ?? this.lastPane;
     if(this.gatedFeature()&&!this.companion){try{queueNativeFeature({...nativeFeatureRef(mine,this.addr),type:'close'});}catch(e){toast({title:String(e.message??e),level:'info'});}return;}
-    if (mine) { if (this.companion) closeCompanion(mine); else run("pane.close", { pane: mine }); }
+    if (mine) { if (this.companion) closeCompanion(mine); else if (!closeAssistantPane(mine)) run("pane.close", { pane: mine }); }
   }
 
   // ---- message actions ----------------------------------------------------------------------
@@ -4569,7 +4569,9 @@ export default class Chat extends View {
   permissionPresentation(plan, row, contextCurrent) {
     if (!row.permission) return row;
     const current = this.currentPermissionRow(plan,row,contextCurrent);
-    const s = presentPermissionStrip(row.s,row.owner.host.presentation?.(row.ask));
+    let s = presentPermissionStrip(row.s,row.owner.host.presentation?.(row.ask));
+    if (s.kind === 'permission-controls' && this.permissionOpening?.has(row.ask))
+      s = {...s, ctls:s.ctls.map(c => /^ask-rule-/.test(c.id) ? {...c,label:"Opening…",disabled:true} : c)};
     const stale=row.owner===this.workerCards ? inboxSnapshot(shared).phase!=="ready"||row.ask.stale : this.askRead?.phase==="stale"||this.askRead?.phase==="error";
     // Checking is a neutral status-only card, not a stale actionable card.
     if(!stale&&!this.machine&&approvalChecking(row.ask.approval)&&s.kind!=="permission-controls")return s===row.s?row:{...row,s};
@@ -4627,7 +4629,10 @@ export default class Chat extends View {
     const painted = press.actions?.get(`${key}:actions`);
     if (control && (painted && !painted.includes(control.id) || !exactPayload(current.permission))) { cx.notify(); return; }
     current.owner.pressed(current.ask, this.history.snapshot);
-    if(control?.fn&&(/ask-rule-|ask-stop-advice-/.test(control.id))){
+    if(control?.fn&&(/^ask-rule-/.test(control.id)||/^ask-stop-advice-/.test(control.id)&&!control.independent)){
+      if(this.permissionOpening?.has(current.ask))return;
+      (this.permissionOpening??=new Set()).add(current.ask);
+      cx.notify();
       const ask=current.ask,worker=current.owner===this.workerCards,revision=this.decisionRevision;
       const approval=JSON.stringify(ask.approval),hash=requestHash(ask.req);
       cx.spawn(async cx=>{
@@ -4635,6 +4640,7 @@ export default class Chat extends View {
           await this.verifyAskDecision(ask,worker,revision,approval,hash);
           if(revision===this.decisionRevision&&this.currentPermissionRow(plan,row)===current&&exactPayload(current.permission))control.fn(cx);
         }catch{toast({title:"Request no longer verified",body:"Refresh before deciding.",level:"info"});}
+        finally { this.permissionOpening.delete(current.ask); }
         cx.notify();
       });
     }else control?.fn(cx);

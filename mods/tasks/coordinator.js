@@ -172,13 +172,19 @@ const machineReady = (name) => machines().find((m) => (m.name ?? null) === (name
 
 // A space's Assistant already running on its machine with no chat of its own here (started from
 // the web app, or its tab closed while it ran on): the new tab takes it instead of starting another.
-function runningAssistant(space, ps = panes()) {
+export function runningAssistant(space, ps = panes()) {
   const id = String(space.id).split("/").pop(), machine = space.machine ?? "";
   const shown = (k) => ps.some((p) => p.terminal === k.address || (p.mod === "chat" && p.pane === chatPane(k)));
   const owners=terminals().filter((k) => isCoordinator(k) && split(k.address)[0] === machine && !shown(k)
     && [k.labels?.["herdr.coordinator.space"], k.labels?.["herdr.space"]].includes(id));
-  if(machine&&owners.length>1)throw new Error("More than one remote Assistant claims this space. Reopen the correct conversation deliberately.");
+  if(owners.length>1)throw new Error("More than one Assistant claims this space. Reopen the correct conversation deliberately.");
   return owners[0]??null;
+}
+
+export function hasRunningAssistant(space) {
+  const id = String(space?.id ?? "").split("/").pop(), machine = space?.machine ?? "";
+  return terminals().some(k => isCoordinator(k) && split(k.address)[0] === machine &&
+    [k.labels?.["herdr.coordinator.space"],k.labels?.["herdr.space"]].includes(id));
 }
 
 // Opens a space's coordinator tab in Terminal, first in the space, starting or adopting
@@ -209,19 +215,44 @@ export async function openCoordinator(space, show = true, settings = null, autom
     // Unless the New space dialog chose, the coordinator runs what Shepherdr settings say for the space.
     if (!settings) settings = shepherdrFor(await readShepherdr(), space.id).coordinator;
     const running = runningAssistant(space);
-    if(space.machine&&running?.labels?.["herdr.chat.slot"]){slot=running.labels["herdr.chat.slot"];setShared("coordinator.opening",{...(shared("coordinator.opening")??{}),[space.id]:slot});}
+    if(running?.labels?.["herdr.chat.slot"]){slot=running.labels["herdr.chat.slot"];setShared("coordinator.opening",{...(shared("coordinator.opening")??{}),[space.id]:slot});}
     if(space.machine&&running){const before=await remoteTerminal(hc,running.address);if(!foregroundKind(before.t)){if(!show)throw new Error("Reopen the remote Assistant deliberately to resume its saved conversation.");await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},running.address,before.stamp);}}
     const terminal = running?.address ?? await startRole({ role: 'coordinator', template: 'assistant', space, folder, slot, settings, ...(automatic!==null?{automatic:true,born:automatic,pending}:{}) });
     return await withRoleView(async () => {
       const was = focused();
       try {
         await app('space.select', { id: space.id });
-        const out = await app('terminal.keep', { terminal, place: 'tab' });
+        const restoring = Boolean(running?.labels?.["shepherdr.assistant.hidden"]);
+        const mounted = restoring && panes().find(p => p.terminal === terminal);
+        if(mounted && !allSpaces().some(s => s.id === space.id && s.tabs.some(t => t.id === mounted.tab)))
+          throw new Error("The Assistant is attached in a different space; no attachment was repeated.");
+        const receipts = shared("coordinator.restoring") ?? {};
+        if(restoring && !mounted && receipts[terminal]) throw new Error("An earlier attachment is unconfirmed. Its agent is still running; no attachment was repeated.");
+        if(restoring) {
+          const fresh = await hc(["get",terminal,"--json"]);
+          const live = JSON.parse(fresh.stdout);
+          if(fresh.code || live.state !== "live" || live.pid !== running.pid || live.created_ms !== running.created_ms ||
+              live.labels?.["shepherdr.assistant.hidden"] !== String(space.id).split("/").pop())
+            throw new Error("The hidden Assistant changed; no attachment was requested.");
+          if(!mounted) setShared("coordinator.restoring", {...receipts,[terminal]:{at:Date.now()}});
+        }
+        const out = mounted ? {tab:mounted.tab,pane:mounted.pane} : await app('terminal.keep', { terminal, place: 'tab' });
         const pane = out.pane ?? panes().find(p => p.terminal === terminal)?.pane ?? null;
+        if (running?.labels?.["shepherdr.assistant.hidden"]) {
+          const deadline = Date.now() + 5000;
+          while (!panes().some(p => p.terminal === terminal && p.tab === out.tab)) {
+            if(Date.now() >= deadline) throw new Error("Assistant attachment is not confirmed yet. Its agent is still kept running.");
+            await exec("sleep", ["0.1"]);
+          }
+        }
         await app('tab.rename', { id: out.tab, name: 'Assistant' });
         setShared("coordinator.slots", { ...liveSlots(), [slot]: { space: space.id, tab: out.tab, pane, folder } });
         await hc(['label', terminal, 'herdr.chat=', `herdr.chat.slot=${slot}`, `herdr.chat.origin=${running?.labels?.['herdr.chat.origin'] || `slot:${slot}`}`,
-          `herdr.coordinator.tab=${String(out.tab).split('/').pop()}`]);
+          `herdr.coordinator.tab=${String(out.tab).split('/').pop()}`, "shepherdr.assistant.hidden="]);
+        if(restoring) {
+          const receipts = {...(shared("coordinator.restoring") ?? {})};
+          delete receipts[terminal]; setShared("coordinator.restoring",receipts);
+        }
         await app("tab.move", { id: out.tab, index: 1 });
         if (show) {
           if (!space.active) run("space.select", { id: space.id });
@@ -538,19 +569,34 @@ export const switchTask = (k, agentKey) =>
 // (a coordinator from the template again, so edited instructions apply).
 export const restartAgent = (k, argv) => script("restart", argv ? [k.address, JSON.stringify(argv)] : [k.address]);
 
-// Closes a tab. A coordinator with live workers asks first; a space's last tab closes the space,
-// so it asks as Close space does (our confirm, not Herdr's).
+// Closing Assistant hides its view. Its agent and workers keep running.
 export function closeTab(tabId) {
   const native=nativeFeatureTab(tabId);
   if(native){try{queueNativeFeature({...native,type:'close'});}catch(e){toast({title:String(e.message??e),level:'info'});}return;}
   const c = coordinatorIn(tabId);
-  if (c && workersOf(c).length) {
-    openOverlay({ mod: "coordinator", kind: "dialog", width: 440, height: 336, props: { view: "close", tab: tabId } });
-    return;
-  }
+  if (c || isCoordinatorTab(tabId)) return hideAssistant(tabId, c);
   const space = allSpaces().find((s) => s.tabs.some((x) => x.id === tabId));
   if (space?.tabs.length === 1) return closeSpace(space.id);
   run("tab.close", { id: tabId });
+}
+export const hideAssistant = (tabId, coord, pane = null) => exec("bash", [`${appHome()}/mods/coordinator/hide.sh`, tabId, coord?.address ?? "", ...(pane ? [pane] : [])], {timeout:30000})
+  .then(r => { if(r.code!==0) throw new Error(r.stderr || "Assistant view did not close."); })
+  .catch(e => toast({title:"Assistant view needs attention",body:plainError(e),level:"error"}));
+
+// Closing a split Assistant pane hides only that view, preserving the other programs.
+export function closeAssistantPane(pane) {
+  const ps = panes(), current = ps.find(p => p.pane === pane);
+  if (!current?.tab) return false;
+  const c = coordinatorIn(current.tab, terminals(), ps);
+  if (ps.filter(p => p.tab === current.tab).length === 1 && isCoordinatorTab(current.tab)) {
+    closeTab(current.tab);
+    return true;
+  }
+  if(c && (current.terminal === c.address || chatPane(c) === pane)) {
+    hideAssistant(current.tab, c, pane);
+    return true;
+  }
+  return false;
 }
 
 // Rename a tab: our prompt (mods/prompt-chat, the app's one dialog footer), its field holding the
@@ -596,4 +642,4 @@ export function besideRow(row, menu, width, right) {
 }
 
 // Ends a coordinator's tab; "stop" ends its workers first.
-export const closeCoordinator = (tabId, coord, mode) => script("close", [tabId, coord.address, mode]);
+export const closeCoordinator = (tabId, coord, mode) => script("close", [tabId, coord?.address ?? "", mode]);

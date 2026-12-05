@@ -712,22 +712,17 @@ function PhoneTabItems({ place }: { place: Place }) {
   )
 }
 
-/** Closes a tab, as the window's: an Assistant with workers running asks what becomes of them; a space's last tab
- *  closes the space, so it asks as Close… does */
+/** Closing Assistant hides its view while the same agent and workers keep running. */
 async function closeTab(snap: Snapshot, place: Place, tab: BarTab) {
   if(tab.feature){if(getState().ui.term===tab.key)setUI({term:null});return}
   const many = barTabs(snap, place).filter((t) => !t.assistant || assistantOpen(place)).length > 1
   try {
     if (tab.assistant && place.assistantTab?.live) {
-      const r = (await act({ type: 'assistant-close', place: place.id, mode: 'count' } as never)) as { workers?: number; error?: string }
-      if (r.error) throw new Error(r.error)
-      if (r.workers) return openClose(place)
-      if (!many) return openCloseSpace(place)
-      const done = (await act({ type: 'assistant-close', place: place.id, mode: 'keep' } as never)) as { error?: string }
+      const done = (await act({ type: 'assistant-hide', place: place.id } as never)) as { error?: string }
       if (done.error) throw new Error(done.error)
       return
     }
-    if (!many) return openCloseSpace(place)
+    if (!many && !tab.assistant) return openCloseSpace(place)
     if (!tab.id) throw new Error('Close it in the Herdr window.')
     const r = (await act({ type: 'tab-close', tab: tab.id } as never)) as { error?: string }
     if (r.error) throw new Error(r.error)

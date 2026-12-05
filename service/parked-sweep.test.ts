@@ -79,3 +79,19 @@ test("the label holds the pane as its own machine names it, read back as each wi
   expect(chatPane({ address: "t1", labels: {} })).toBe(null);
   expect(chatPane(undefined)).toBe(null);
 });
+
+for (const remote of [false,true]) {
+ test(`hidden Assistant remains alive in its existing ${remote?'linked':'local'} space`,()=>{
+  const v=remote?windowA('p-hidden',''):windowB('p-hidden','');
+  v.terminals[0].labels['shepherdr.assistant.hidden']='sp1';
+  expect(sweeps(v)).toEqual([]);
+  // The exception is scoped to the existing space; explicit space deletion
+  // still cleans up its hidden agent after two verified observations.
+  v.spaces=[];killed=[];expect(sweeps(v)).toEqual([remote?'vmb/t1':'t1']);
+ });
+ test(`hidden Assistant is preserved while its ${remote?'linked':'local'} layout is unavailable`,()=>{
+  const v=remote?windowA('p-hidden',''):windowB('p-hidden','');
+  v.terminals[0].labels['shepherdr.assistant.hidden']='sp1';v.spaces=[];v.machines.forEach(m=>m.layout='loading');
+  expect(sweeps(v)).toEqual([]);
+ });
+}

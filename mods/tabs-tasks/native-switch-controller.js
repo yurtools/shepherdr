@@ -47,7 +47,9 @@ export async function readNativeTabGeometry(space, tab, machine) {
   const local = id => String(id).split("/").pop();
   const request = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "doc.get", params: { name: "herdr-app" } }) + "\n";
   const result = await exec("sh", ["-c", 'printf "%s" "$1" | hc connect', "native-switch-layout", request],
-    { on: machine, timeout: 3000 });
+    // Geometry is read-only. A loaded owner can take more than three seconds
+    // to answer; keep a finite budget without replaying structural commands.
+    { on: machine, timeout: 10000 });
   let doc;
   try { doc = JSON.parse(result.stdout).result?.value; } catch {}
   if (result.code !== 0 || !doc) fail("The keep destination layout could not be verified.");
@@ -344,32 +346,90 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall: callW
   // Startup does not replay a structural command.
   if (r.retry && r.placement === 'ack' && (r.placementPending === false || legacyModSplit) &&
       !r.retirement && r.replacement && !m.made && !r.extra && r.geometry) {
+    const restoreChat = r.mode === 'terminal' && r.modeTo === 'chat' && !r.chat;
     const original = () => {
-      const next = model(); source(next); checkSelection(next);
+      const next = model(); checkSelection(next);
+      if (!restoreChat) source(next);
+      else if (next.owners.length !== 1 || next.owners[0].pane !== r.pane ||
+          ![r.chat, r.replacement].includes(chatPane(next.t)))
+        fail('The original Chat link changed. The obsolete receipt was preserved.');
       if (next.made || next.tab.panes !== 1 || next.ps.filter(p => p.tab === r.tab).length !== 1 ||
           next.old?.pane !== r.pane || !ownerMatches(r.owner, stamp(next.t), r.space, false))
         fail('The obsolete switch receipt cannot be retired safely.');
       return next;
     };
-    original();
-    const machine = r.owner.address.includes('/') ? r.owner.address.split('/')[0] : null;
-    const geometry = await measure('layout-read',()=>tabGeometry(r.space, r.tab, machine));
-    const currentModel = original(), zoomed = currentModel.ps.filter(p => p.tab === r.tab && p.zoomed);
-    if (!same(geometry.leaves, [r.pane]) || zoomed.length !== Number(Boolean(currentModel.tab.zoomed)) ||
-        !same(replacementPlan({...geometry, zoomed:zoomed[0]?.pane??null},r.pane),r.geometry))
-      fail('The original layout changed. The obsolete receipt was preserved.');
-    if (r.feature) {
-      const feature = await workspaceCall('feature-get',{id:r.feature[0],space:r.space});
+    const originalGeometry = async () => {
       original();
-      if (!same(featureStamp(feature),r.feature) || !same(position(feature),r.featurePosition) ||
-          !same(slotStamp(shared('coordinator.slots')?.[`feature-${r.feature[0]}`]),r.slot))
+      const machine = r.owner.address.includes('/') ? r.owner.address.split('/')[0] : null;
+      const geometry = await measure('layout-read',()=>tabGeometry(r.space, r.tab, machine));
+      const currentModel = original(), zoomed = currentModel.ps.filter(p => p.tab === r.tab && p.zoomed);
+      if (!same(geometry.leaves, [r.pane]) || zoomed.length !== Number(Boolean(currentModel.tab.zoomed)) ||
+          !same(replacementPlan({...geometry, zoomed:zoomed[0]?.pane??null},r.pane),r.geometry))
+        fail('The original layout changed. The obsolete receipt was preserved.');
+    };
+    await originalGeometry();
+    let feature = null, slot = null;
+    const desiredPosition = [r.replacement, r.tab, r.modeTo];
+    const desiredSlot = row => ({ feature:row.id, space:row.space, folder:row.folder, pane:r.replacement, tab:r.tab });
+    const checkBindings = row => {
+      original();
+      const currentSlot = shared('coordinator.slots')?.[`feature-${r.feature[0]}`] ?? null;
+      if (!same(featureStamp(row),r.feature) ||
+          r.slot && slotStamp(desiredSlot(row))[4] !== r.slot[4] ||
+          !same(position(row),r.featurePosition) && !(restoreChat && same(position(row),desiredPosition)) ||
+          !same(slotStamp(currentSlot),r.slot) && !(restoreChat && same(slotStamp(currentSlot),slotStamp(desiredSlot(row)))))
         fail('The Feature binding changed. The obsolete receipt was preserved.');
+      return currentSlot;
+    };
+    if (r.feature) {
+      feature = await workspaceCall('feature-get',{id:r.feature[0],space:r.space});
+      slot = checkBindings(feature);
     }
-    await verify(); original();
+    await verify(); const before = original();
+    const partial = restoreChat && (chatPane(before.t) === r.replacement ||
+      feature && (!same(position(feature),r.featurePosition) || !same(slotStamp(slot),r.slot)));
+    if (partial) {
+      // A completed local split can disappear after our label/catalog commit.
+      // Reconcile only those exact operation-owned values, without replaying a
+      // placement or retiring the still-live original. Every partial rollback
+      // remains retryable if a supported API loses its readback.
+      if (chatPane(before.t) === r.replacement) {
+        await measure('core-label',()=>label(r.owner.address,chatLabel(r.chat)));
+        const restored = await verify(); original();
+        if (chatPane(restored) !== r.chat) fail('The original Chat link was not restored.');
+      }
+      if (feature) {
+        feature = await workspaceCall('feature-get',{id:r.feature[0],space:r.space});
+        slot = checkBindings(feature);
+        if (!same(position(feature),r.featurePosition)) {
+          const [pane,tab,view] = r.featurePosition;
+          original();
+          const restored = await workspaceCall('feature-update',{id:feature.id,space:r.space,pane,tab,view});
+          original();
+          if (!same(featureStamp(restored),r.feature) || !same(position(restored),r.featurePosition))
+            fail('The original Feature position was not restored.');
+        }
+        feature = await workspaceCall('feature-get',{id:r.feature[0],space:r.space});
+        slot = checkBindings(feature);
+        if (!same(position(feature),r.featurePosition)) fail('The original Feature position changed.');
+        if (!same(slotStamp(slot),r.slot)) {
+          const slots = shared('coordinator.slots') ?? {}, next = {...slots}, key = `feature-${feature.id}`;
+          if (!same(slotStamp(slots[key]??null),slotStamp(slot))) fail('The Feature slot changed.');
+          if (r.slot) next[key] = {...slot,feature:r.slot[0],space:r.slot[1],pane:r.slot[2],tab:r.slot[3]};
+          else delete next[key];
+          setShared('coordinator.slots',next);
+          if (!same(slotStamp(shared('coordinator.slots')?.[key]),r.slot)) fail('The original Feature slot was not restored.');
+        }
+      }
+      await verify(); original(); await originalGeometry();
+      trace?.mark('partial-bindings-reconciled');
+      return { reconciled:true }; // A new deliberate press may start a new switch.
+    }
     patch({placement:null,replacement:null,placementPending:null});
     trace?.mark('obsolete-receipt-retired');
     m=model();
   }
+
   if (r.retirement === "issued" || r.retirement === "ack") return done();
   checkSelection(m); source(m);
   if (!same(selection(m.f), r.selection)) fail("Selection changed before the switch started.");
@@ -464,8 +524,24 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall: callW
     return done();
   }
 
+  // Validate slow Feature reads before the first ownership write. Changing
+  // spaces while this read waits must leave both bindings untouched.
+  let preparedFeature = null;
+  if (r.feature) {
+    preparedFeature = await workspaceCall("feature-get", { id:r.feature[0], space:r.space });
+    safeRetire(model());
+    if (!same(featureStamp(preparedFeature),r.feature)) fail("The Feature owner changed.");
+    const desired = [r.replacement,r.tab,r.modeTo];
+    if (!r.featurePosition) patch({featurePosition:position(preparedFeature)});
+    if (!same(position(preparedFeature),r.featurePosition) && !same(position(preparedFeature),desired))
+      fail("The Feature view changed.");
+    const slot = shared("coordinator.slots")?.[`feature-${preparedFeature.id}`] ?? null;
+    const next = {feature:preparedFeature.id,space:preparedFeature.space,folder:preparedFeature.folder,pane:r.replacement,tab:r.tab};
+    if (!same(slotStamp(slot),r.slot) && !same(slotStamp(slot),slotStamp(next))) fail("The Feature slot changed.");
+  }
   // The replacement really exists and owns the intended view. Only NOW change
   // the label and legacy Feature binding. Check each result, including readback.
+  safeRetire(model());
   const want = r.modeTo === "chat" ? r.replacement : null;
   if (![r.chat, want].includes(chatPane(t))) fail("The agent's Chat link changed.");
   if (r.modeTo === "terminal" && t.keep !== true) fail("The replacement terminal's keep is not verified.");
@@ -477,6 +553,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall: callW
   }
   if (r.feature) {
     const row = await workspaceCall("feature-get", { id: r.feature[0], space: r.space });
+    safeRetire(model());
     if (!same(featureStamp(row), r.feature)) fail("The Feature owner changed.");
     const desired = [r.replacement, r.tab, r.modeTo];
     if (!r.featurePosition) patch({ featurePosition: position(row) });
@@ -530,9 +607,11 @@ export function watchNativeSwitches(cx, onError, { workspaceCall, tabGeometry } 
     trace.mark("admitted");
     cx.spawn(async cx => {
       try {
-        await executeNativeSwitch(admission, { sleep: ms => cx.sleep(ms), workspaceCall, tabGeometry, alive: () => alive, trace });
-        trace.finish("ready");
+        const result = await executeNativeSwitch(admission, { sleep: ms => cx.sleep(ms), workspaceCall, tabGeometry, alive: () => alive, trace });
+        trace.finish(result?.reconciled ? "reconciled" : "ready");
         if (alive) remove(admission);
+        if (alive && result?.reconciled)
+          onError(new Error("The incomplete switch was reconciled. The original Terminal is kept. Click Chat again to switch."));
       } catch (e) {
         trace.finish("error",e);
         const last = journal()[r.owner.address];

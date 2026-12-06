@@ -142,6 +142,13 @@ reported completed placement, the replacement is absent from both native and
 owner-document inventories, and the original sole pane, owner, geometry and
 Feature bindings still agree. Pending, lost and legacy unknown completions stay
 observation-only; a controller reload does not replay them automatically.
+For a completed Terminal-to-Chat split that disappeared before retirement,
+the explicit retry also recognizes this exact attempt's partial Chat label,
+Feature position and slot writes. It restores the verified original bindings
+through their existing APIs, without placing another pane, and asks for another
+Chat click. Foreign owners, folders, slots and geometry still refuse recovery.
+Feature reads are checked against current selection before ownership writes;
+read-only geometry RPCs have a bounded ten-second budget for loaded owners.
 An error-only structural response also remains uncertain: the host may have
 applied the command before reporting an error. It never authorizes another
 placement or retirement without an observed completion.

@@ -12,6 +12,8 @@ import { exec, hc, appHome } from "herdr";
 // The rules (names, menus, argv) are core/agents.js, shared with the web app.
 import { DEFAULTS, parseDefaults, profileLaunch } from "./core/agents.js";
 import { chatLabel } from "./core/spaces.js";
+import { managedCodexResume, restartRole } from './core/role-restart.js';
+import { terminalStamp } from './core/remote-session.js';
 export * from "./core/agents.js";
 
 export async function defaults(kind, machine, opts = {}) {
@@ -37,6 +39,9 @@ export async function restart(t, built, pane) {
     // It started in the tab: park it behind this chat, as the Chat switch does.
     await exec("herdr-app", ["do", "terminal.park", "--terminal", out.terminal]);
     return out.terminal;
+  }
+  if (managedCodexResume(t, built)) {
+    return restartRole(argv => exec(argv[0], argv.slice(1)), t, built, chatLabel(pane), { stamp: terminalStamp(t) });
   }
   const env = `HERDR_RESTART_CHAT="$1"${built.resume ? " HERDR_RESTART_RESUME=1" : ""}${built.automatic ? " HERDR_RESTART_AUTO=1" : ""}`;
   const r = await exec("sh", ["-c", `${env} bash "$2" "$3" "$4"`, "x", chatLabel(pane), `${appHome()}/mods/coordinator/restart.sh`, t.address, JSON.stringify(built.argv)]);

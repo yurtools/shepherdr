@@ -98,6 +98,34 @@ class Control(unittest.TestCase):
     def rows(self, r):
         return {x['info']['address']: x for x in r['plan']['targets']}
 
+    def test_private_restart_blocks_freeze_and_readiness_but_not_hold_release(self):
+        pending = [dict(operation='a'*12, old='t1', phase='launching')]
+        with mock.patch.object(A, 'pending_restarts', return_value=pending):
+            state = A.status(CORE)
+            self.assertFalse(state['admissionDrained'])
+            self.assertEqual(state['pendingRestarts'], pending)
+            with self.assertRaisesRegex(A.Refused, 'Restart recovery'):
+                self.freeze()
+            # Recovery requires the hold released; private provider uncertainty
+            # is a reboot blocker, not authority to keep that hold forever.
+            self.assertIsNone(state['cleanup']['blocked'])
+            A.control('release', self.op, CORE)
+        self.op = "prepare-after-release"
+        self.hold()
+        self.freeze(); self.confirm()
+        with mock.patch.object(A, 'pending_restarts', return_value=pending):
+            with self.assertRaisesRegex(A.Refused, 'Restart recovery'):
+                self.stop()
+            self.assertEqual(self.core.stops, [])
+            out = self.call('status')
+            self.assertEqual(out['pendingRestarts'], pending)
+            self.assertFalse(out['ready'])
+
+    def test_unavailable_restart_receipt_never_means_reboot_drained(self):
+        with mock.patch('herdr_task.role_restarts.pending', side_effect=ValueError('malformed')):
+            with self.assertRaisesRegex(A.Refused, 'receipts are unavailable'):
+                A.status(CORE)
+
     def test_cleanup_refuses_unverified_stop_receipt_even_after_claim_inspection(self):
         self.freeze(); self.confirm()
         def lost(_address):

@@ -678,8 +678,8 @@ def one_pass(report):
         return admitted_pass(report)
 
 
-@admission.guard("scheduler-pass", "scheduler", skip=True)
 def admitted_pass(report):
+    """One tick-locked round; only its managed effects reserve admission."""
     lock = open(os.path.join(STORE, ".tick.lock"), "a")
     if not take_lock(lock, LOCK_WAIT_S):
         lock.close()
@@ -719,11 +719,17 @@ def admitted_pass(report):
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} lost logs: {e}", flush=True)
         try:
-            backup_pass(report)
+            with admission.admitted('scheduler-backup', 'scheduler'):
+                backup_pass(report)
+        except admission.Refused:
+            pass
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} backup: {e}", flush=True)
         try:
-            cli_check_pass(report)
+            with admission.admitted('scheduler-cli-check', 'scheduler'):
+                cli_check_pass(report)
+        except admission.Refused:
+            pass
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} cli check: {e}", flush=True)
         try:
@@ -732,12 +738,18 @@ def admitted_pass(report):
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} autopilot: {e}", flush=True)
         try:
-            machines_pass(report)
+            with admission.admitted('scheduler-machines', 'scheduler'):
+                machines_pass(report)
+        except admission.Refused:
+            pass
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} machines: {e}", flush=True)
         try:
             from .home import home_pass
-            home_pass(report)
+            with admission.admitted('scheduler-home', 'scheduler'):
+                home_pass(report)
+        except admission.Refused:
+            pass
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} home: {e}", flush=True)
         tmp = f"{SEEN}.{os.getpid()}.tmp"

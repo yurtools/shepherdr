@@ -39,6 +39,27 @@ from .revive import revive_pass
 PR_WAIT_EVERY = 20000  # how often a pull request whose checks still run is read again (ms)
 
 
+@admission.guard('task-observed-completion', 'scheduler', skip=True)
+def finish_observed(s, t, report, cleanup=False):
+    if cleanup:
+        update_main(s, t)
+        drop_branch(s, t)
+    finish(s, t)
+    if hasattr(s, "save"): s.save(durable=True)
+    report["done"].append(t["id"])
+
+
+@admission.guard('task-main-news', 'scheduler', skip=True)
+def managed_main_pass(s, report):
+    main_pass(s, report)
+    if hasattr(s, "save"): s.save(durable=True)
+
+
+@admission.guard('task-browser-cleanup', 'scheduler', skip=True)
+def managed_browser_pass(report):
+    browser_pass(report)
+
+
 def at_work(s, t):
     """Its agent is mid-turn (working, or asking): a task is never marked merged under it (SHEP-23);
     a later tick looks again."""
@@ -58,6 +79,7 @@ QUEUE_GRACE = 2 * 60000  # a pull request just queued may take a moment to show 
 QUEUE_REMOVED = "GitHub's merge queue removed it"
 
 
+@admission.guard('task-merge-queue', 'scheduler', skip=True)
 def queue_pass(s, t, v, report):
     """A pull request Herdr put in GitHub's merge queue that is still open: still in the queue (or set
     to join it), it stays Merging; the queue removed it (a check failed there, a conflict), it
@@ -79,6 +101,7 @@ def queue_pass(s, t, v, report):
         if ok:
             t["requeued"], t["merge_queued"] = head, now()
             report.setdefault("requeued", []).append(s.ref(t))
+            if hasattr(s, "save"): s.save(durable=True)
             return
         why += f"; queuing it again failed: {err}"
     t["attention"], t["attention_at"] = QUEUE_REMOVED + (f": {why}." if why else "."), now()
@@ -117,13 +140,9 @@ def facts(s, t, report):
                 return
             t["merged"] = True
             watch_main(s, t, (v.get("mergeCommit") or {}).get("oid"))
-            if t.get("merge_queued"):
-                # Herdr queued it: its base here catches up and its branch on GitHub goes, as a merge
-                # Herdr made itself would (merge_now()).
-                update_main(s, t)
-                drop_branch(s, t)
-            finish(s, t)
-            report["done"].append(t["id"])
+            # Completion can remove its worktree; keep that automatic effect
+            # behind its lane while the PR/status observation above keeps running.
+            finish_observed(s, t, report, cleanup=bool(t.get("merge_queued")))
             return
         problem = pr_problem(v)
         if t.get("merge_queued"):
@@ -169,8 +188,7 @@ def facts(s, t, report):
     elif merged_here(s, t) and not at_work(s, t) and not t.get("kept_open"):
         # #989: reopened after its work merged (kept_open, until its agent says ready): its fix goes on.
         t["merged"] = True
-        finish(s, t)
-        report["done"].append(t["id"])
+        finish_observed(s, t, report)
     elif t.get("own") and not at_work(s, t) and not holds_open(s, t) and now() - t.get("gh_checked", 0) >= PR_EVERY:
         # SHEP-59: its pull request squash-merged without the task knowing (opened by its agent), or a
         # Ready one whose work is already in its base: done, as ready would.
@@ -181,8 +199,7 @@ def facts(s, t, report):
             t["merged"] = True
             if gone:
                 watch_main(s, t, (gone.get("mergeCommit") or {}).get("oid"))
-            finish(s, t)
-            report["done"].append(t["id"])
+            finish_observed(s, t, report)
 
 
 def squash_merged(s, t):
@@ -257,7 +274,6 @@ def settle_back(s, t, report):
     return True
 
 
-@admission.guard('task-scheduled', 'scheduler', skip=True)
 def due_pass(s, report):
     """Scheduled tasks whose time has come (SHEP-38), a time passed while the machine was off too, join
     the queue in the order they were due: the queue below starts them (after their --after tasks,
@@ -272,7 +288,6 @@ def due_pass(s, report):
             report.setdefault("due", []).append(s.ref(t))
 
 
-@admission.guard('task-queue', 'scheduler', skip=True)
 def tick_store(s, report):
     """One folder's turn: Ready tasks back at work are Working again, merged tasks become done,
     auto-merges go when they can, and queued tasks start while there's room."""
@@ -287,12 +302,21 @@ def tick_store(s, report):
             facts(s, t, report)
             if t["state"] == "ready" and (t.get("pr") or {}).get("news"):
                 try:
-                    pr_deliver(s, t, report)
+                    with admission.admitted('task-pr-news', 'scheduler'):
+                        pr_deliver(s, t, report)
+                        if hasattr(s, "save"): s.save(durable=True)
+                except admission.Refused:
+                    pass
                 except Exception as e:  # never stops the tick
                     report.setdefault("github_error", []).append(f"{s.ref(t)}: {e}")
             if t["state"] == "ready" and t.get("auto_merge") and t.get("pr") and not t.get("attention") and t.get("_pr_fresh"):
-                if not merge_now(s, t):
-                    report["done"].append(t["id"])
+                try:
+                    with admission.admitted('task-auto-merge', 'scheduler'):
+                        if not merge_now(s, t):
+                            report["done"].append(t["id"])
+                        if hasattr(s, "save"): s.save(durable=True)
+                except admission.Refused:
+                    pass
             t.pop("_pr_fresh", None)
     due_pass(s, report)
     queued = sorted((t for t in s.data["tasks"] if t["state"] == "queued"), key=lambda t: t.get("queued_at") or 0)
@@ -321,7 +345,10 @@ def tick_store(s, report):
         q = t.get("queue") or {}
         try:
             sp = q.get("space") or t.get("space") or default_space()
-            a = begin(s, t, q.get("argv") or worker_argv(s, t, sp), sp, q.get("parent"))
+            with admission.admitted('task-queue-start', 'scheduler'):
+                a = begin(s, t, q.get("argv") or worker_argv(s, t, sp), sp, q.get("parent"))
+        except admission.Refused:
+            continue  # A held/disarmed lane is not a failed task or a retry intent.
         except Fail as e:
             t["attention"] = f"Couldn't start: {e}"
             s.dirty = True
@@ -330,7 +357,7 @@ def tick_store(s, report):
         report["started"].append({"folder": s.loc["folder"], "id": t["id"], "ref": s.ref(t), "terminal": a["address"]})
     if s.data.get("main_watch"):
         try:
-            main_pass(s, report)
+            managed_main_pass(s, report)
         except Exception as e:  # never stops the tick
             report["main_error"] = str(e)
 
@@ -623,18 +650,9 @@ def retry_pass(report):
 
 
 def cmd_tick(args):
-    try:
-        with admission.admitted('task-tick','scheduler'):
-            return managed_tick(args)
-    except admission.Refused as error:
-        # Preserve verified running-session capture without dispatch, cleanup
-        # or queue/status changes. The scheduler itself stays alive.
-        report = {'admission': str(error)}
-        try:
-            revive_pass(report, capture_only=True)
-        except Exception:
-            report['capture'] = 'Session capture unavailable.'
-        say(args, report, str(error))
+    # Observations and task bookkeeping remain available during a hold or an
+    # unresolved dispatch. Each managed effect takes its own admission below.
+    return managed_tick(args)
 
 
 def managed_tick(args):
@@ -688,7 +706,7 @@ def managed_tick(args):
     except Exception as e:  # never stops the queue
         report["logs_error"] = str(e)
     try:
-        browser_pass(report)
+        managed_browser_pass(report)
     except Exception as e:  # never stops the queue
         report["browser_error"] = str(e)
     say(args, report, "; ".join(f"{k}: {v}" for k, v in report.items() if v) or "Nothing to do.")

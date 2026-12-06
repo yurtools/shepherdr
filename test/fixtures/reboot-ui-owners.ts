@@ -38,8 +38,8 @@ export function fakeOwners(){
     return {operation:o.hold||pending.length?(o.hold??o.last)?.operation:null,held:!!o.hold,cancelled:!!o.hold?.cancelled,lanes:pending,
       blocked:o.claim&&(o.hold||pending.length||o.claim.startupInvalidated)?'Outstanding '+o.claim.kind+' claim ('+o.claim.phase+'). Inspect its exact outcome.':o.cleanupBlocked??null}
   }
-  const admission=(id:string,o:any)=>({version:1,owner:id,epoch:o.epoch,revision:o.revision,hold:o.hold,claim:o.claim,last:o.last,startupRecovery:o.startupRecovery,automaticPending:lanes.filter(l=>o.lanes[l]===null),...(o.oldHelper?{}:{cleanup:candidate(o)})})
-  const reply=(id:string,o:any,p:any,fresh=false)=>({version:1,owner:id,epoch:o.epoch,plan:copy(p),hold:o.hold,claim:o.claim,
+  const admission=(id:string,o:any)=>({version:1,owner:id,epoch:o.epoch,revision:o.revision,hold:o.hold,claim:o.claim,pendingRestarts:o.pendingRestarts??[],last:o.last,startupRecovery:o.startupRecovery,automaticPending:lanes.filter(l=>o.lanes[l]===null),...(o.oldHelper?{}:{cleanup:candidate(o)})})
+  const reply=(id:string,o:any,p:any,fresh=false)=>({version:1,owner:id,epoch:o.epoch,plan:copy(p),hold:o.hold,claim:o.claim,pendingRestarts:o.pendingRestarts??[],
     observation:fresh?observation(id,o):null,ready:fresh&&!!o.hold&&!o.hold.cancelled&&!o.claim&&!p.drift&&!o.unknown.length&&o.targets.every((t:any)=>t.state==='verified-stopped')&&(p.mode===CHECKPOINT||!!p.confirmation),priorUnknown:[],priorUncertain:[]})
   const result=(v:any,code=0)=>({code,stdout:JSON.stringify(v),stderr:''})
   const refuse=(error:string)=>result({version:1,error},1)

@@ -1,11 +1,10 @@
-"""Scratch-only CLI/tick processes for the durable admission handoff tests."""
+"""Scratch-only CLI/tick processes for observation and dispatch contention tests."""
 import sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import home_guard  # noqa: F401, before any helper imports
 import os
 import subprocess
-import time
 
 root = Path(sys.argv[1])
 os.environ.update(HOME=str(root), HERDR_TASK_STORE=str(root/"tasks"),
@@ -46,53 +45,32 @@ for mod, name, value in (
     setattr(mod, name, value)
 
 if sys.argv[2] in ("merge", "accept"):
-    # Exercise the real parser and decorated completion entry point. Stop at
-    # its first store read: this proves admission ordering without merging,
-    # accepting, contacting GitHub, or retiring any actual worker.
+    command = sys.argv[2]
+    # Completion validates its task without claiming machine launch admission.
     def completion_store(args):
-        claim = A.status()["claim"]
-        assert claim and claim["kind"] == "task-" + sys.argv[1]
+        assert not A.active()
         with (root/"completion-reads").open("a") as f:
-            f.write(sys.argv[1] + "\n")
+            f.write(command + "\n")
         raise base.Fail("fixture completion reached task validation")
     commands.open_store = completion_store
 
-if sys.argv[2] in ("add", "start", "merge", "accept"):
-    if (root/"short-wait").exists():
-        A.HANDOFF_WAIT = 0.25
-    if (root/"pause-waiter").exists():
-        sleep = time.sleep
-        paused = False
-        def pause(seconds):
-            global paused
-            if seconds == 0.1 and not paused:
-                paused = True
-                print("waiter between attempts", flush=True)
-                sys.stdin.readline()
-            else:
-                sleep(seconds)
-        A.time.sleep = pause
 
-# A real cmd_tick or admitted_pass with inert external observations. The
-# synthetic delayed discovery represents the expensive read/maintenance
-# portion, before any launch or task mutation. Test orchestrates its end.
+# The real poll retains its tick lock, but discovery is observation only.
 def discovery(*args, **kwargs):
-    claim = A.status()["claim"]
-    if kwargs.get("capture_only"):
-        return
-    assert claim and claim["phase"] == "admitted"
-    print("scheduler admitted", flush=True)
+    assert not A.active()
+    print("scheduler observing", flush=True)
     directive = sys.stdin.readline().strip()
-    if directive == "crash":
-        os._exit(29)
     if directive in ("dispatch", "uncertain"):
-        A.dispatching()
-        print("scheduler dispatching", flush=True)
-        sys.stdin.readline()
-        if directive == "dispatch":
-            A.received()
-        else:
-            A.uncertain()
+        # Represent an actual managed effect, independently admitted after
+        # observation. A hold can therefore enter during the observation.
+        with A.admitted('fixture-dispatch', 'scheduler'):
+            A.dispatching()
+            print("scheduler dispatching", flush=True)
+            sys.stdin.readline()
+            if directive == "dispatch":
+                A.received()
+            else:
+                A.uncertain()
 
 if sys.argv[2] in ("tick", "scheduler-pass"):
     def inert(*a, **kw):
@@ -104,7 +82,7 @@ if sys.argv[2] in ("tick", "scheduler-pass"):
         for name in names:
             setattr(mod, name, inert)
     # No pending work in the synthetic scheduler poll. The real pass's
-    # discovery surfaces remain inside the same durable owner claim.
+    # discovery surfaces do not reserve managed-effect admission.
     tick.store_files = lambda *a: []
     automations.store_files = lambda *a: []
     tick.revive_pass = discovery

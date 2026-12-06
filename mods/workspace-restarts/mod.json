@@ -1,0 +1,5 @@
+{
+  "place": "none",
+  "title": "Restart recovery",
+  "overlay": { "kind": "dialog", "width": 640, "height": 560 }
+}

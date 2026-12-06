@@ -299,57 +299,39 @@ class FeatureTasks(unittest.TestCase):
             self.assertEqual(cli.main(),1)
         self.assertIn("verified owner",json.loads(out.getvalue())["error"])
 
-    def test_scoped_feature_start_rechecks_binding_after_scheduler_handoff(self):
-        """The existing remote Feature owner seam consumes the same local
-        admission without relaxing either the scope or the controller gate."""
+    def test_scoped_feature_start_validates_binding_before_admitting_dispatch(self):
+        """Scope validation remains independent; an unresolved effect still blocks launch."""
         from herdr_task import cli, admission
         import sys
-        import threading
-        import time
-        row = self.owner_add("Scoped handoff", here=True)
-        real_sleep = time.sleep
-        for binding, expected_rc in (({**self.binding, "session": "wrong-session"}, 1), (self.binding, 0)):
-            entered, release = threading.Event(), threading.Event()
-            errors = []
-            def scheduler():
-                try:
-                    with admission.admitted("task-tick", "scheduler", owner=CORE):
-                        entered.set()
-                        if not release.wait(10):
-                            raise AssertionError("waiter never released the fixture")
-                except BaseException as e:
-                    errors.append(e)
-            t = threading.Thread(target=scheduler)
-            t.start()
-            try:
-                self.assertTrue(entered.wait(10))
-                state = admission.status(CORE)
-                argv = ["herdr-task", "start", row["ref"], "--folder", self.folder, "--json",
-                        "--feature-owner", json.dumps(binding), "--task-key", row["key"],
-                        "--admission-protocol", "1", "--admission-owner", CORE,
-                        "--admission-epoch", str(state["epoch"])]
-                def wait(seconds):
-                    if seconds == 0.1:
-                        release.set()
-                    real_sleep(seconds)
-                out = io.StringIO()
-                with mock.patch.object(sys, "argv", argv), mock.patch.object(admission.time, "sleep", wait), contextlib.redirect_stdout(out):
-                    self.assertEqual(cli.main(), expected_rc, out.getvalue())
-                self.assertTrue(release.is_set(), "command did not wait for the scheduler")
-                if expected_rc:
-                    self.assertIn("Feature task owner changed", json.loads(out.getvalue())["error"])
-                    self.assertEqual(self.starts, [])
-                    self.assertEqual(self.task(1)["state"], "todo")
-            finally:
-                release.set()
-                t.join(10)
-            self.assertFalse(t.is_alive())
-            self.assertEqual(errors, [])
-            self.assertTrue(admission.status(CORE)["admissionDrained"])
+        row = self.owner_add("Scoped admission", here=True)
+        def invoke(binding):
+            state = admission.status(CORE)
+            argv = ["herdr-task", "start", row["ref"], "--folder", self.folder, "--json",
+                    "--feature-owner", json.dumps(binding), "--task-key", row["key"],
+                    "--admission-protocol", "1", "--admission-owner", CORE,
+                    "--admission-epoch", str(state["epoch"])]
+            out = io.StringIO()
+            with mock.patch.object(sys, "argv", argv), contextlib.redirect_stdout(out):
+                rc = cli.main()
+            return rc, json.loads(out.getvalue())
+        token = admission.owner_call(dict(version=1, op='claim', kind='fixture-effect'), CORE)['token']
+        try:
+            rc, refused = invoke({**self.binding, "session": "wrong-session"})
+            self.assertEqual(rc, 1)
+            self.assertIn("Feature task owner changed", refused["error"])
+            rc, refused = invoke(self.binding)
+            self.assertEqual(rc, 1)
+            self.assertEqual(refused["error"], admission.BUSY)
+            self.assertEqual(self.starts, [])
+            self.assertEqual(self.task(1)["state"], "todo")
+        finally:
+            admission.transition(token, 'settled', CORE)
+        rc, _ = invoke(self.binding)
+        self.assertEqual(rc, 0)
         self.assertEqual(len(self.starts), 1)
         self.assertEqual(self.starts[0]["parent"], "t1")
         self.assertEqual(json.loads(self.starts[0]["labels"][FT.LABEL]), self.binding)
-        print("Scoped owner CLI after handoff: stale Feature session refused, exact binding started once.")
+        self.assertTrue(admission.status(CORE)["admissionDrained"])
 
     def test_unrelated_destination_owned_settings_are_not_replaced(self):
         # Destination-owned settings (no pushed_from). The Feature's Codex

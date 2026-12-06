@@ -364,8 +364,11 @@ class QueueAndSettings(unittest.TestCase):
             with mock.patch.object(tick,'machine_hold',return_value='user pause'):
                 self.assertEqual(self.tick_at(NOW),[])
                 self.assertEqual(self.task(2)['state'],'queued')
-            self.assertEqual(A.status(OWNER)['automaticPending'],[])
+            # Resource-paused observation does not reserve admission merely to
+            # poll. The first eligible managed start reconciles the new core.
+            self.assertEqual(set(A.status(OWNER)['automaticPending']),set(A.LANES))
             self.assertEqual(len(self.tick_at(NOW)),1)
+            self.assertEqual(A.status(OWNER)['automaticPending'],[])
             self.assertEqual(self.task(3)['state'],'queued')
             # New cutoff is an event baseline, not an opportunity to replay
             # a missed time-based automation. Paused/disabled stay unchanged.

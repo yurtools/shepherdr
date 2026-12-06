@@ -1225,8 +1225,8 @@
       "id": "reboot-readiness",
       "addon": "core",
       "title": "Scoped managed agent preparation and best-effort stop",
-      "core": ["reboot-ui", "reboot-control", "managed-admission"],
-      "herdr": { "mods": ["spaces-chat"] },
+      "core": ["reboot-ui", "reboot-control", "managed-admission", "role-restart"],
+      "herdr": { "mods": ["spaces-chat", "workspace-restarts"] },
       "web": { "files": ["plugins/places/reboot.tsx", "plugins/places/client.tsx"] },
       "forms": {
         "herdr": "Spaces and machine headers: managed agent controls dialog",

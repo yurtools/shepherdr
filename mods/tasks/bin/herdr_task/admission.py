@@ -46,6 +46,19 @@ class Refused(base.Fail):
     pass
 
 
+def busy_message(d):
+    """Attribute an unresolved effect without exposing commands or account paths."""
+    c = d.get('claim') or {}
+    if c.get('kind') == 'role-restart' and re.fullmatch(r'[0-9a-f]{12}', str(c.get('operation', ''))):
+        old = c.get('old')
+        target = f' for {old}' if isinstance(old, str) and re.fullmatch(r't[0-9a-z]+', old) else ''
+        return (f"Agent restart{target} needs recovery ({c['operation']}, {c.get('phase', 'unknown')}). "
+                "Open Restart recovery in managed agent controls to inspect this attempt.")
+    if c:
+        return BUSY + f" Pending effect: {c.get('kind', 'unknown')} ({c.get('phase', 'unknown')})."
+    return BUSY
+
+
 def directory():
     # This is new state with no legacy predecessor. Use the stable state root
     # even before layout migration; a migration must never move an active lock.
@@ -207,6 +220,9 @@ def retained_stop(t):
 def prepared_terminal(k, d=None):
     """Never revive the original stopped/uncertain terminal, even after
     rearm. A proof is target-specific, not a general ban on other work."""
+    from . import role_restarts
+    if role_restarts.blocked_terminal(k):
+        return True
     if d is None:
         with transaction() as (_, journal):
             return prepared_terminal(k,journal)
@@ -218,6 +234,9 @@ def prepared_terminal(k, d=None):
 
 
 def prepared_worker(key, prev):
+    from . import role_restarts
+    if role_restarts.blocked_worker(key, prev):
+        return True
     if not prev:
         return False
     with transaction() as (_, d):
@@ -252,6 +271,9 @@ def pinned_task(key, task):
 
 
 def prepared_role(argv, d):
+    from . import role_restarts
+    if role_restarts.blocked_role_argv(argv):
+        return True
     # Existing role launch adapters are not a fresh-session fallback for a
     # deliberately stopped Assistant/Feature. New unrelated roles still use
     # ordinary admission after release.
@@ -316,9 +338,19 @@ def cleanup_candidate(d):
                 cancelled=bool(hold and hold['cancelled']), lanes=lanes, blocked=blocked)
 
 
+def pending_restarts(owner):
+    from . import role_restarts
+    try:
+        return role_restarts.pending(owner)
+    except (OSError, ValueError, TypeError, KeyError, AttributeError) as exc:
+        raise Refused('Restart recovery receipts are unavailable. Inspect them before preparing for reboot.') from exc
+
+
 def report(d):
-    return {**{k: v for k, v in d.items() if k not in ('version','rebootPlans','startupRecoveries')}, 'version': VERSION, 'state': ('draining' if d['claim'] else 'held') if d['hold'] else 'released',
-            'admissionDrained': d['claim'] is None, 'automaticPending': [k for k,v in d['lanes'].items() if v is None],
+    pending = pending_restarts(d['owner'])
+    return {**{k: v for k, v in d.items() if k not in ('version','rebootPlans','startupRecoveries')}, 'version': VERSION, 'state': ('draining' if d['claim'] or pending else 'held') if d['hold'] else 'released',
+            'admissionDrained': d['claim'] is None and not pending, 'pendingRestarts': pending,
+            'automaticPending': [k for k,v in d['lanes'].items() if v is None],
             'startupRecovery': (d.get('startupRecoveries', {}).get((d['last'] or {}).get('operation'))),
             'cleanup': cleanup_candidate(d),
             'ready': False}  # inventory and verified exits are a different stage
@@ -457,7 +489,7 @@ def acquire(kind, lane=None, owner=None, born=None, epoch=None, pending=False):
     with transaction(owner) as (root, d):
         check_intent(d, lane, born, epoch, pending)
         if d['claim']:
-            raise Refused(BUSY)
+            raise Refused(busy_message(d))
         token = secrets.token_hex(24)
         d['claim'] = dict(token=token, kind=kind, lane=lane, at=base.now(), epoch=d['epoch'], phase='admitted')
         write(root, d)
@@ -840,6 +872,23 @@ def restart_role(payload, owner):
         raise Refused('Invalid owner role restart request.')
     if argv and (not isinstance(json.loads(argv),list) or not all(isinstance(a,str) for a in json.loads(argv))):
         raise Refused('Invalid restart arguments.')
+    from . import role_restarts as RR
+    if RR.supports(payload):
+        # Old restart.sh clients still expect one address. Their wait observes
+        # the detached owner attempt; it never owns its process or repeats it.
+        from . import reboot as B, reboot_control as C, features as F
+        with C.StopCore(B.default_socket()) as core:
+            result = RR.owner_call(core, owner, F.app_home(), {**payload, 'op': 'start'})
+            operation = result['operation']
+            for _ in range(20):
+                if result.get('address') and result.get('finished'):
+                    return {'owner': owner, 'address': result['address']}
+                if result.get('finished') or result.get('canRecover'):
+                    break
+                time.sleep(.25)
+                result = RR.owner_call(core, owner, F.app_home(), {
+                    'version': 1, 'op': 'status', 'owner': owner, 'operation': operation})
+        raise Refused(f"{result.get('message', 'Restart pending')} Inspect restart {operation} in Restart recovery before retrying.")
     script = next((p for p in (Path(base.APP_HOME)/'mods/coordinator/restart.sh',
                    Path(base.WHERE.roots['data'])/'mods/coordinator/restart.sh',
                    Path(__file__).resolve().parents[3]/'coordinator/restart.sh') if p.is_file()),None)

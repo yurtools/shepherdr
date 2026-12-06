@@ -168,3 +168,27 @@ same-core released/disarmed records for the before/after, exercises actual
 confirmation, cancellation, duplicate activation, refusal, and reconnect in
 Chromium. The native fixture materializes the heading/confirmation without
 real owner actions; native pointer events and pixels are not certified.
+
+## Restart recovery
+
+The native managed agent controls include **Restart recovery** for local
+managed Codex same-session Assistant and Feature Assistant restarts. Failed
+restart notifications also link there. Each attempt shows its Feature/space,
+phase and short explanation. **Inspect** observes that exact attempt;
+**Recover** is enabled only after fresh proof allows the next unattempted step.
+Opening the dialog or starting the UI does not stop or launch an agent.
+
+The owner records intent before its detached executor runs, verifies the old
+process stopped before opening the saved conversation, and retains the original
+account, session, role and Feature ownership. Surviving Workers are not killed;
+existing core parent IDs remain unchanged. A lost UI response follows the saved
+attempt rather than submitting another restart. Unknown stop/launch outcomes are
+never replayed or cleared by age. A confirmed core launch with an unverified
+provider remains a pending role and reboot blocker, while unrelated acceptance
+can proceed. Release a reboot hold before deliberate restart recovery.
+
+This path requires Linux process-instance evidence and refuses unsupported
+owners before stopping anything. Fresh/non-Codex restarts, task model switching
+and linked routes retain their existing adapters. The web service uses the same
+local restart backend; the recovery dialog is native-only. Automated tests and
+an inert native render fixture cover the path without stopping a live agent.

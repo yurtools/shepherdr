@@ -279,7 +279,7 @@ class HeldTasks(unittest.TestCase):
         self.assertEqual(r['automaticPending'],[])
         self.assertEqual([p.read_bytes() for p in files],before)
 
-    def test_no_mutation_on_denied_start_now_resume_switch_fix_tell_and_tick(self):
+    def test_denied_effects_keep_records_while_bookkeeping_can_continue(self):
         self.add("Waiting")
         self.add("Scheduled",at="tomorrow 09:00")
         self.add("Running")
@@ -287,33 +287,25 @@ class HeldTasks(unittest.TestCase):
             t=s.find(1);t["state"]="queued";t["queued_at"]=100;t["queue"]={"space":"sp1","argv":["claude"]}
             t=s.find(3);t["state"]="running";t["agents"]=[{"address":"t1","agent":"claude","argv":["claude"],"session":"saved"}]
             s.dirty=True
-        p=next(Path(self.tmp,"tasks").glob("*.json"))
-        settings=Path(self.tmp,"settings.json")
-        settings.write_text('{"everywhere":{"automations":{"enabled":true},"tasks":{"max_running":2}}}')
-        pressure=Path(self.tmp,"machine-hold.json")
-        pressure.write_text('{"user":"unchanged"}')
-        before=p.read_bytes(),settings.read_bytes(),pressure.read_bytes()
-        worktrees=subprocess.check_output(["git","-C",self.folder,"worktree","list","--porcelain"])
+        before = [self.task(n) for n in (1,2,3)]
         self.hold()
-        for name,n in (("cmd_start","1"),("cmd_resume","3"),("cmd_switch","3"),("cmd_fix","3")):
-            with self.assertRaises(A.Refused):
+        for name,n in (("cmd_resume","3"),("cmd_switch","3"),("cmd_fix","3")):
+            with self.assertRaises(base.Fail):
                 self.run_cmd(getattr(self.commands,name),id=n,now=True)
-        with self.assertRaises(A.Refused): self.add("No new task")
         with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
             with self.assertRaises(A.Refused): self.commands.tell(s,s.find(3),"no",None)
             with self.assertRaises(A.Refused): automations.fire(s,{"id":1,"title":"No allocation"},"run now")
+        self.assertEqual(self.add("New record while held", here=True)["state"], "todo")
         self.assertEqual(self.tick_at(9999999999999),[])
-        self.assertEqual((p.read_bytes(),settings.read_bytes(),pressure.read_bytes()),before)
-        self.assertEqual(subprocess.check_output(["git","-C",self.folder,"worktree","list","--porcelain"]),worktrees)
+        self.assertEqual(self.task(1),before[0])
+        self.assertEqual(self.task(3),before[2])
+        self.assertEqual(self.task(2)["state"],"queued")
+        self.assertNotIn("attention", self.task(2))
         A.control("release","prepare")
         self.assertEqual(self.tick_at(9999999999999),[])
-        self.assertEqual(p.read_bytes(),before[0])
-        # Deliberate rearm, not release, authorizes the existing queue. No duplicate.
         A.control("rearm","prepare",lane="scheduler")
         self.assertEqual(len(self.tick_at(9999999999999)),2)
         self.assertEqual(self.tick_at(9999999999999),[])
-        self.assertEqual((settings.read_bytes(),pressure.read_bytes()),before[1:])
-        print("Real scratch task list and Git worktree list unchanged while held/released; explicit queue rearm starts two exactly once.")
 
     def test_rearmed_automation_does_not_create_missed_task(self):
         now=base.now()
@@ -336,7 +328,7 @@ class HeldTasks(unittest.TestCase):
 
 
 class SchedulerHandoff(unittest.TestCase):
-    """Real command/store and process locks; deliberately delayed harmless scheduler poll."""
+    """Real command/store/process locks; observation does not reserve dispatch."""
     op, hold = Journal.op, Journal.hold
 
     def setUp(self):
@@ -376,11 +368,9 @@ class SchedulerHandoff(unittest.TestCase):
 
     def poll(self, kind="tick"):
         p = self.process(kind, "--json")
-        self.line(p, "scheduler admitted")
-        state = self.op("status")
-        self.assertEqual(state["claim"]["phase"], "admitted")
-        self.assertEqual(state["claim"]["kind"], "task-tick" if kind == "tick" else kind)
-        return p, state["claim"]
+        self.line(p, "scheduler observing")
+        self.assertIsNone(self.op("status")["claim"])
+        return p
 
     def end_poll(self, p, directive=""):
         out, err = p.communicate(directive+"\n", timeout=10)
@@ -391,204 +381,82 @@ class SchedulerHandoff(unittest.TestCase):
         self.assertTrue(select.select([p.stdout], [], [], 10)[0], f"fixture did not reach {expected}")
         self.assertEqual(p.stdout.readline().strip(), expected)
 
-    def handoff(self, kind, cmd, expected_state):
-        import time
-        # Duration reflects the observed installed pass (many last 4–9 s).
-        poll, claim = self.poll(kind)
-        try:
-            manual = self.manual(*cmd)
-            time.sleep(0.45)
-            # Before fix: real CLI exits immediately with BUSY, before
-            # the same harmless scheduler claim has even settled.
-            if manual.poll() is not None:
-                out, err = manual.communicate()
-                self.fail(f"{cmd[0]} refused during active pre-dispatch poll: {out.strip()} {err.strip()}")
-            self.assertEqual(self.op("status")["claim"], claim)
-            time.sleep(4.6)
-        finally:
-            self.end_poll(poll)
-        v = self.result(manual)
-        self.assertEqual(v["id"], 1)
-        self.assertEqual(v["state"], expected_state)
-        state = self.op("status")
-        self.assertIsNone(state["claim"])
-        preceding, receipt = state["recent"][-2:]
-        self.assertEqual(preceding["token"], claim["token"])
-        self.assertEqual(preceding["phase"], "admitted")
-        self.assertEqual(preceding["outcome"], "settled")
-        self.assertGreaterEqual(preceding["settledAt"] - preceding["at"], 5000)
-        self.assertEqual(receipt["kind"], "task-"+cmd[0])
-        self.assertGreaterEqual(receipt["at"], preceding["settledAt"])
-        print(f"{cmd[0]} succeeded after {preceding['kind']} settled "
-              f"({preceding['settledAt']-preceding['at']} ms); manual receipt {receipt['phase']}/{receipt['outcome']}.")
-
-    def test_active_scheduler_manual_add(self):
-        self.handoff("tick", ("add", "Harmless"), "todo")
-        self.assertEqual(len(self.tasks()), 1)
-
-    def test_active_scheduler_manual_start(self):
-        self.assertEqual(self.result(self.manual("add", "Harmless"))["id"], 1)
-        self.handoff("scheduler-pass", ("start", "1"), "running")
-        self.assertEqual((self.root/"dispatches").read_text().splitlines(), ["first message"])
-        # A repeated start is refused as already running, never re-dispatched.
-        self.assertIn("already running", self.result(self.manual("start", "1"), False)["error"])
-        self.assertEqual((self.root/"dispatches").read_text().splitlines(), ["first message"])
-        # Another ordinary task still queues under the same resource limit.
-        self.assertEqual(self.result(self.manual("add", "Next"))["id"], 2)
-        poll, _ = self.poll()
-        manual = self.paused_manual("start", "2")
-        self.end_poll(poll)
-        waiting = self.result_after_pause(manual)
-        self.assertTrue(waiting["queued"])
-        self.assertEqual(waiting["state"], "queued")
-        self.assertEqual((self.root/"dispatches").read_text().splitlines(), ["first message"])
-        poll, _ = self.poll()  # scheduler remains eligible after manual handoff
-        self.end_poll(poll)
-        print("One first-message invocation; duplicate start refused, queue limit retained; next scheduler poll admitted.")
-
-    def test_completion_commands_handoff_before_task_validation(self):
-        for kind, command in (("tick", "merge"), ("scheduler-pass", "accept")):
-            with self.subTest(command=command):
-                poll, claim = self.poll(kind)
-                try:
-                    manual = self.paused_manual(command, "1")
-                    self.assertIsNone(manual.poll())
-                    self.assertFalse((self.root/"completion-reads").exists())
-                    self.assertEqual(self.op("status")["claim"], claim)
-                finally:
-                    self.end_poll(poll)
-                result = self.result_after_pause(manual, False)
-                self.assertEqual(result["error"], "fixture completion reached task validation")
-                self.assertEqual((self.root/"completion-reads").read_text(), command + "\n")
-                (self.root/"completion-reads").unlink()
-                state = self.op("status")
-                self.assertIsNone(state["claim"])
-                self.assertEqual(state["recent"][-2]["token"], claim["token"])
-                self.assertEqual(state["recent"][-1]["kind"], "task-" + command)
-                self.assertEqual(state["recent"][-1]["outcome"], "settled")
-
     def tasks(self):
         return next((d["tasks"] for p in (self.root/"tasks").glob("*.json")
                      if "tasks" in (d := json.loads(p.read_text()))), [])
 
-    def paused_manual(self, *cmd, **kwargs):
-        (self.root/"pause-waiter").touch()
-        p = self.manual(*cmd, **kwargs)
-        self.line(p, "waiter between attempts")
-        return p
-
-    def result_after_pause(self, p, success=True):
-        p.stdin.write("\n")
-        p.stdin.flush()
-        return self.result(p, success)
-
-    def test_waiting_manual_gets_handoff_before_next_poll(self):
-        poll, claim = self.poll()
-        manual = self.paused_manual("add", "Harmless")
-        self.end_poll(poll)
-        # The original claim is settled and execution lock is free, but
-        # neither source of scheduler passes can jump the existing waiter.
-        self.assertTrue(self.op("status")["admissionDrained"])
-        tick = self.process("tick", "--json")
-        self.assertIn("admission", self.result(tick))
-        scheduler = self.process("scheduler-pass")
-        out, err = scheduler.communicate("\n", timeout=10)
-        self.assertEqual((scheduler.returncode, out), (0, ""), err)
-        self.assertEqual(self.op("status")["recent"][-1]["token"], claim["token"])
-        self.assertEqual(self.result_after_pause(manual)["id"], 1)
-        # The gate is not itself a durable claim or a scheduler hold.
-        poll, _ = self.poll("scheduler-pass")
-        self.end_poll(poll)
-        print("Both polling sources yielded a drained gap to the waiting manual CLI; subsequent poll admitted.")
-
-    def test_hold_wins_against_waiter(self):
-        poll, claim = self.poll()
-        manual = self.paused_manual("add", "Harmless")
-        held = self.hold()
-        self.assertEqual(held["state"], "draining")
-        self.assertEqual(held["claim"], claim)
-        self.assertIn("preparing", self.result_after_pause(manual, False)["error"])
-        self.assertEqual(self.tasks(), [])
-        self.end_poll(poll)
-        state = self.op("status")
-        self.assertEqual(state["state"], "held")
-        self.assertEqual(state["recent"][-1]["token"], claim["token"])
-
-    def test_hold_release_epoch_invalidates_local_and_linked_waiters(self):
-        for linked in (False, True):
-            with self.subTest(linked=linked):
-                poll, _ = self.poll()
-                epoch = self.op("status")["epoch"]
-                manual = self.paused_manual("add", "Harmless", epoch=epoch if linked else None)
-                operation = f"hold-{epoch}"
-                self.op("hold", operation=operation, revision=self.op("status")["revision"])
+    def test_poll_observation_does_not_serialize_add_or_start(self):
+        for kind in ("tick", "scheduler-pass"):
+            poll = self.poll(kind)
+            try:
+                n = len(self.tasks()) + 1
+                self.assertEqual(self.result(self.manual("add", "Independent"))["id"], n)
+                started = self.result(self.manual("start", str(n)))
+                self.assertEqual(started["state"], "running" if n == 1 else "queued")
+            finally:
                 self.end_poll(poll)
-                self.op("release", operation=operation)
-                self.assertIn("predates preparation", self.result_after_pause(manual, False)["error"])
-                self.assertEqual(self.tasks(), [])
-                self.assertEqual(set(self.op("status")["automaticPending"]), set(A.LANES))
-                self.op("rearm", operation=operation, lane="scheduler")
-        print("Hold/release between retries refused both local and linked old-epoch intents; no task allocated.")
+        self.assertEqual((self.root/"dispatches").read_text().splitlines(), ["first message"])
 
-    def test_linked_owner_revalidated_before_task_open(self):
-        poll, _ = self.poll()
-        manual = self.paused_manual("add", "Harmless", epoch=0)
-        core = self.root/".local/state/herdr-core/default/core.json"
-        core.write_text('{"id":"replacement"}')
+    def test_completion_validates_without_waiting_for_observation(self):
+        for kind, command in (("tick", "merge"), ("scheduler-pass", "accept")):
+            poll = self.poll(kind)
+            try:
+                result = self.result(self.manual(command, "1"), False)
+                self.assertEqual(result["error"], "fixture completion reached task validation")
+                self.assertEqual((self.root/"completion-reads").read_text(), command + "\n")
+                (self.root/"completion-reads").unlink()
+            finally:
+                self.end_poll(poll)
+
+    def test_hold_can_enter_during_observation_and_blocks_actual_start(self):
+        poll = self.poll()
         try:
-            self.assertIn("owner core identity changed", self.result_after_pause(manual, False)["error"])
+            self.assertEqual(self.hold()["state"], "held")
+            self.assertEqual(self.result(self.manual("add", "Record during hold"))["id"], 1)
+            self.assertIn("preparing", self.result(self.manual("start", "1"), False)["error"])
+            self.assertEqual(self.tasks()[0]["state"], "todo")
+            self.assertFalse((self.root/"dispatches").exists())
         finally:
-            core.write_text(json.dumps({"id":OWNER}))
-        self.end_poll(poll)
-        self.assertEqual(self.tasks(), [])
-        self.assertEqual(self.result(self.manual("add", "Harmless", epoch=0))["id"], 1)
+            self.end_poll(poll)
 
-    def test_crashed_admitted_pass_never_cleared_by_waiter(self):
-        poll, claim = self.poll()
-        manual = self.paused_manual("add", "Harmless")
-        _, err = poll.communicate("crash\n", timeout=10)
-        self.assertEqual(poll.returncode, 29, err)
-        self.assertEqual(self.result_after_pause(manual, False)["error"], A.BUSY)
-        self.assertEqual(self.op("status")["claim"], claim)
-        self.assertEqual(self.result(self.manual("add", "Again"), False)["error"], A.BUSY)
-        self.assertEqual(self.tasks(), [])
-        print("Crashed admitted scheduler claim retained exactly; free OS lock did not authorize retry.")
-
-    def test_dispatching_uncertain_pass_refuses_waiter_and_new_cli(self):
-        poll, claim = self.poll()
-        manual = self.paused_manual("add", "Harmless")
+    def test_dispatching_and_uncertain_effect_refuse_start_but_allow_add(self):
+        self.result(self.manual("add", "First"))
+        poll = self.poll()
         poll.stdin.write("uncertain\n")
         poll.stdin.flush()
         self.line(poll, "scheduler dispatching")
-        self.assertEqual(self.result_after_pause(manual, False)["error"], A.BUSY)
-        self.assertEqual(self.result(self.manual("add", "Again"), False)["error"], A.BUSY)
+        self.assertIn(A.BUSY, self.result(self.manual("start", "1"), False)["error"])
+        self.assertEqual(self.result(self.manual("add", "During dispatch"))["id"], 2)
         self.end_poll(poll)
-        state = self.op("status")
-        self.assertEqual(state["claim"], {**claim, "phase": "uncertain"})
-        self.assertEqual(self.result(self.manual("start", "1"), False)["error"], A.BUSY)
-        self.assertEqual(self.tasks(), [])
+        claim = self.op("status")["claim"]
+        self.assertEqual(claim["phase"], "uncertain")
+        self.assertIn(A.BUSY, self.result(self.manual("start", "1"), False)["error"])
+        self.assertEqual(self.op("status")["claim"], claim)
+        self.assertFalse((self.root/"dispatches").exists())
 
     def test_lost_worker_receipt_is_not_retried(self):
-        self.assertEqual(self.result(self.manual("add", "Harmless"))["id"], 1)
-        poll, _ = self.poll()
-        manual = self.paused_manual("start", "1")
+        self.result(self.manual("add", "First"))
         (self.root/"lose-receipt").touch()
-        self.end_poll(poll)
-        self.assertIn("fixture lost receipt", self.result_after_pause(manual, False)["error"])
+        self.assertIn("fixture lost receipt", self.result(self.manual("start", "1"), False)["error"])
         claim = self.op("status")["claim"]
-        self.assertEqual((claim["kind"], claim["phase"]), ("task-start", "uncertain"))
-        self.assertEqual(self.result(self.manual("start", "1"), False)["error"], A.BUSY)
-        self.assertEqual(self.result(self.manual("add", "Again"), False)["error"], A.BUSY)
+        self.assertEqual((claim["kind"], claim["phase"]), ("begin", "uncertain"))
+        self.assertIn(A.BUSY, self.result(self.manual("start", "1"), False)["error"])
+        self.assertEqual(self.result(self.manual("add", "Independent"))["id"], 2)
         self.assertEqual(self.op("status")["claim"], claim)
         self.assertEqual((self.root/"dispatches").read_text().splitlines(), ["first message"])
-        print("Lost first-message launch receipt retained uncertain; one invocation only, no replay.")
 
-    def test_wait_is_bounded_and_keeps_scheduler_claim(self):
-        (self.root/"short-wait").touch()
-        poll, claim = self.poll()
-        manual = self.manual("add", "Harmless")
-        self.assertIn("scheduler is still busy", self.result(manual, False)["error"])
-        self.assertEqual(self.op("status")["claim"], claim)
-        self.assertEqual(self.tasks(), [])
-        self.end_poll(poll)
-        self.assertEqual(self.result(self.manual("add", "Harmless"))["id"], 1)
+    def test_same_task_concurrent_start_dispatches_once(self):
+        self.result(self.manual("add", "First"))
+        first, second = self.manual("start", "1"), self.manual("start", "1")
+        results = [p.communicate(timeout=10) for p in (first, second)]
+        self.assertEqual(sorted(p.returncode for p in (first, second)), [0, 1], results)
+        self.assertEqual((self.root/"dispatches").read_text().splitlines(), ["first message"])
+        self.assertIn("already running", next(json.loads(out)["error"] for p, (out, _) in zip((first, second), results) if p.returncode))
+
+    def test_epoch_change_still_fences_actual_dispatch(self):
+        self.result(self.manual("add", "First"))
+        epoch = self.op("status")["epoch"]
+        self.hold()
+        self.op("release", operation="prepare-1")
+        self.assertIn("predates preparation", self.result(self.manual("start", "1", epoch=epoch), False)["error"])
+        self.assertFalse((self.root/"dispatches").exists())

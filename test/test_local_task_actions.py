@@ -15,9 +15,34 @@ from unittest.mock import patch
 BIN = str(Path(__file__).resolve().parent.parent / 'mods/tasks/bin')
 sys.path.insert(0, BIN)
 from herdr_task import cli, link
+from herdr_task import admission as A, role_restarts as RR, reboot_control as C
 
 
 class LocalActions(unittest.TestCase):
+    def test_role_restart_cli_keeps_the_owner_protocol_intact(self):
+        request = json.dumps(dict(version=1, op='status', operation='a'*12))
+        with patch.object(sys, 'argv', ['herdr-task', 'role-restart', request]), patch.object(RR, 'cli', return_value=0) as route:
+            self.assertEqual(cli.main(), 0)
+        route.assert_called_once_with([request])
+
+    def test_legacy_same_session_restart_follows_one_detached_attempt(self):
+        payload = dict(version=1, op='restart', owner='fixture-owner', old='t4',
+                       argv=json.dumps(['codex', 'resume', 'saved-session']), resume=True)
+        states = [dict(operation='a'*12, finished=False),
+                  dict(operation='a'*12, finished=True, address='t5')]
+        with patch.object(C, 'StopCore') as core, patch.object(RR, 'owner_call', side_effect=states) as call, patch.object(A.time, 'sleep'):
+            self.assertEqual(A.restart_role(payload, 'fixture-owner'), dict(owner='fixture-owner', address='t5'))
+        requests = [c.args[-1] for c in call.call_args_list]
+        self.assertEqual([r['op'] for r in requests], ['start', 'status'])
+        self.assertEqual(requests[1]['operation'], 'a'*12)
+
+    def test_unresolved_restart_error_identifies_exact_recovery_without_private_details(self):
+        message = A.busy_message(dict(claim=dict(kind='role-restart', operation='a'*12, old='t4', phase='uncertain', argv='PRIVATE')))
+        self.assertIn('t4', message)
+        self.assertIn('a'*12, message)
+        self.assertIn('Restart recovery', message)
+        self.assertNotIn('PRIVATE', message)
+
     def invoke(self, args):
         out = io.StringIO()
         with patch.object(sys, 'argv', ['herdr-task', *args]), contextlib.redirect_stdout(out):
@@ -35,13 +60,22 @@ class LocalActions(unittest.TestCase):
         self.assertEqual(actual[:len(args)], args)
         self.assertEqual(actual[len(args):], ['--admission-protocol', '1', '--admission-owner', 'fixture-owner', '--admission-epoch', '7'])
 
-    def test_hold_or_stale_owner_epoch_refuses_before_any_job(self):
-        for fields in (['--admission-epoch', '6'], ['--admission-owner=other'], []):
+    def test_stale_owner_epoch_refuses_before_any_job(self):
+        for fields in (['--admission-epoch', '6'], ['--admission-owner=other']):
             state = dict(owner='fixture-owner', epoch=7, hold={} if fields else {'operation':'held'})
             with patch('herdr_task.features.owner_id', return_value='fixture-owner'), patch.object(cli.admission, 'status', return_value=state), patch.object(link, 'action') as act:
                 rc, text = self.invoke(['_local-action', 'accept', 'APP-3', *fields, '--json'])
             self.assertEqual(rc, 1, text)
             act.assert_not_called()
+
+    def test_acceptance_transport_can_run_while_reboot_hold_defers_actual_worker_dispatch(self):
+        state = dict(owner='fixture-owner', epoch=7, hold={'operation':'held'})
+        result = subprocess.CompletedProcess([], 0, '{"state":"done"}', '')
+        with patch('herdr_task.features.owner_id', return_value='fixture-owner'), patch.object(cli.admission, 'status', return_value=state), patch.object(link, 'action', return_value=result) as act:
+            rc, text = self.invoke(['_local-action', 'accept', 'APP-3', '--json'])
+        self.assertEqual(rc, 0, text)
+        act.assert_called_once()
+        self.assertEqual(act.call_args.args[1][-2:], ['--admission-epoch', '7'])
 
     def test_result_lookup_never_restarts_and_rejects_nonreceipt_paths(self):
         result = subprocess.CompletedProcess([], 0, '{"state":"done"}', '')

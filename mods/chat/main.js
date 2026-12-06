@@ -4389,7 +4389,8 @@ export default class Chat extends View {
         this.note = { id: `note-${Date.now()}`, text: built.resume ? "Restarted. The conversation continues." : `Started ${agent.NAMES[pick.agent]} with a handoff.` };
         cx.timer.after(6000, (cx) => { this.note = null; cx.notify(); });
       } catch (e) {
-        toast({ title: "The agent didn't restart", body: plainError(e), level: "error" });
+        toast({ title: "The agent didn't restart", body: plainError(e), level: "error",
+          ...(e?.restart ? { action: { name: 'mod.open', args: { name: 'workspace-restarts' } } } : {}) });
       }
       this.swapping = false;
       this.restarting = false;

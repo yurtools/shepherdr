@@ -10,6 +10,8 @@ The feature groups below are ordered by importance to the user's workflow.
   independent named Feature Assistants and shared Worker / Reviewer settings.
 - Accounts and controls: named Codex logins through launch/resume/fork/restart,
   model/thinking/permissions controls, local skills picker and native `/status`.
+  Local same-session Codex role restarts use durable stop-before-resume recovery;
+  unrelated task acceptance no longer waits on whole scheduler/restart operations.
 - Project files: persistent tree, separate editable document panes, Markdown/CSV
   Source / Preview, source highlighting, DOCX/Excel content views and file references.
   CSV/TSV table browsing supports 32 MiB files and up to two million records with

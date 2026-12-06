@@ -191,3 +191,17 @@ test('reopened local startup receipt retires old preparation without replay and 
     expect(f.calls.length).toBe(count) // opening and stale UI do not invoke any owner
   }
 })
+
+test('a private pending restart blocks reboot freeze while permitting hold release', async () => {
+  const {f,go,screen}=await setup(STOP_NOW,local)
+  await go('hold')
+  f.state['core-local'].pendingRestarts=[{operation:'aaaaaaaaaaaa',old:'t1',phase:'launching'}]
+  await go('refresh')
+  expect(screen().groups[0].status).toContain('Restart recovery pending')
+  expect(screen().groups[0].detail).toContain('aaaaaaaaaaaa / launching')
+  expect(screen().actions.some(a=>a.request.op==='freeze')).toBe(false)
+  await expect(go('freeze')).rejects.toThrow('Hold and drain')
+  expect(f.calls.filter(c=>c.op==='freeze')).toHaveLength(0)
+  await go('release',{owner:'core-local'})
+  expect(f.state['core-local'].hold).toBeNull()
+})

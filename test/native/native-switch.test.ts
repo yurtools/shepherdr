@@ -28,6 +28,8 @@ class Host {
   peakActive = 0; unsafe = 0; launches = 0; selectionChange: (() => void) | null = null;
   beforeExec: ((cmd: string) => void) | null = null; afterLabel: (() => void) | null = null;
   holdGet: (() => Promise<void>) | null = null;
+  afterFeatureGet: (() => void) | null = null; afterFeatureUpdate: (() => void) | null = null;
+  layoutReadMs = 0; layoutTimeouts: number[] = [];
   commands: string[] = []; reusedReceipt = ""; errorAfterApply = "";
   // The installed host maintains herdr.space for mounted terminals; parking
   // removes it. Keep/park may change that label before the next full hc get.
@@ -123,7 +125,11 @@ class Host {
     if (cmd === "label") {
       this.note("label", { value:a[2].split("=")[1] });
       const r = this.getRecord();
-      if (!this.ps.some(p=>p.pane===r?.replacement && p.tab===r.tab)) { this.unsafe++; throw Error("TRIPWIRE: label before mount"); }
+      const restoring = r?.retry && r.placement === 'ack' && r.placementPending === false && !r.retirement &&
+        r.mode === 'terminal' && r.modeTo === 'chat' && !r.chat && a[2] === `${LABEL}=` &&
+        this.agent.labels[LABEL] === r.replacement && !this.ps.some(p=>p.pane===r.replacement) &&
+        this.ps.filter(p=>p.tab===r.tab).length === 1 && this.ps.some(p=>p.pane===r.pane && p.terminal===this.agent.address);
+      if (!restoring && !this.ps.some(p=>p.pane===r?.replacement && p.tab===r.tab)) { this.unsafe++; throw Error("TRIPWIRE: label before mount"); }
       this.advance(this.labelDelay);
       if (this.refusal === "label") return rejected();
       if (!this.labelNoop) this.agent.labels[LABEL] = a[2].split("=")[1];
@@ -134,9 +140,11 @@ class Host {
     if (cmd === "machine" && a[1] === "ls") return ok({ machines: [{ name:"peer", state:"connected", id:this.link, session:"default" }] });
     this.launches++; throw Error("TRIPWIRE: unexpected hc " + cmd);
   }
-  async exec(bin:string,a:string[]) {
+  async exec(bin:string,a:string[],options:any = {}) {
     if (bin === "sh" && a[2] === "native-switch-layout") {
-      this.advance(this.rpc);this.note("doc.get");
+      this.layoutTimeouts.push(options.timeout);
+      if (this.layoutReadMs > (options.timeout ?? Infinity)) throw Error('fixture read-only geometry timeout');
+      this.advance(this.rpc + this.layoutReadMs);this.note("doc.get");
       return ok({result:{value:{spaces:[{id:"space",tabs:["tab","other"].map(id=>({id,root:this.root(id),zoomed:this.ps.some(p=>p.tab===id&&p.pane===this.zoom)?this.zoom:null}))}]}}});
     }
     if (bin !== "herdr-app" || a[0] !== "do") { this.launches++; throw Error("TRIPWIRE: unexpected exec"); }
@@ -186,13 +194,18 @@ class Host {
   }
   async call(cmd:string,p:any) {
     this.advance(this.rpc); this.note(cmd,{pane:p.pane});
-    if (cmd === "feature-get") return clone(this.feature);
+    if (cmd === "feature-get") { this.afterFeatureGet?.(); return clone(this.feature); }
     if (cmd === "feature-update") {
       const r=this.getRecord();
-      if (!this.ps.some(p=>p.pane===r?.replacement && p.tab===r.tab)) { this.unsafe++;throw Error("TRIPWIRE: Feature bind before mount"); }
+      const restoring = r?.retry && r.placement === 'ack' && r.placementPending === false && !r.retirement &&
+        r.mode === 'terminal' && r.modeTo === 'chat' && !r.chat && this.agent.labels[LABEL] === '' &&
+        p.pane === r.featurePosition[0] && p.tab === r.featurePosition[1] && p.view === r.featurePosition[2] &&
+        !this.ps.some(p=>p.pane===r.replacement) && this.ps.filter(p=>p.tab===r.tab).length === 1;
+      if (!restoring && !this.ps.some(p=>p.pane===r?.replacement && p.tab===r.tab)) { this.unsafe++;throw Error("TRIPWIRE: Feature bind before mount"); }
       this.advance(this.bindDelay);
       if (this.refusal === cmd) throw Error("fixture bind refused");
       if (!this.badBind) Object.assign(this.feature,p);
+      this.afterFeatureUpdate?.();
       return clone(this.feature);
     }
     throw Error("unexpected feature call");
@@ -212,7 +225,7 @@ mock.module("herdr", () => fakeHerdr({
   nextCommand:()=>h.nextCommand(),
   props:()=>h.props, theme:()=>new Proxy({}, {get:()=>"#555555"}), home:()=>"/fixture",
   shared:(k:string)=>h.readShared(k), setShared:(k:string,v:any)=>h.set(k,v),
-  hc:(a:string[])=>h.hc(a), exec:(b:string,a:string[])=>b==="sh"&&a[1]?.includes("SHEPHERDR_HOME")?Promise.resolve(ok({})):h.exec(b,a),
+  hc:(a:string[])=>h.hc(a), exec:(b:string,a:string[],options:any)=>b==="sh"&&a[1]?.includes("SHEPHERDR_HOME")?Promise.resolve(ok({})):h.exec(b,a,options),
   run:(cmd:string)=>{h.launches++;throw Error("TRIPWIRE: queued "+cmd);},
   notify:(e:any)=>h.note("toast",{title:e?.title}), agents:()=>[],
 }));
@@ -725,8 +738,85 @@ test('pending, unknown keep, lost, changed geometry or changed Feature never per
   h.state.set(KEY,{agent:r});
   if(changed==='geometry')h.root('tab').children![0].size={weight:3};
   if(changed==='feature')h.feature.pane='foreign';
+  if(changed==='folder')h.feature.folder='/foreign-folder';
   if(changed==='slot')h.state.set('coordinator.slots',{'feature-f':{feature:'f',space:'space',pane:'foreign',tab:'tab',folder:'/fixture'}});
   h.errors=[];h.neverApply='';press();await h.drain();
   expect(count('pane.split')).toBe(1);expect(count('terminal.park')).toBe(0);expect(h.getRecord()?.phase).toBe('uncertain');untouched();
  }
+});
+
+
+function originalFeaturePosition() {
+  h.root('tab').children![0].size={weight:1};
+  Object.assign(h.feature,{pane:'old',tab:'tab',view:'terminal'});
+  h.state.set('workspace.features',[clone(h.feature)]);
+  h.state.set('coordinator.slots',{'feature-f':{feature:'f',space:'space',folder:'/fixture',pane:'old',tab:'tab'}});
+}
+function loseReplacement() {
+  const r=h.getRecord();
+  remove(h.root('tab'),r.replacement);
+  h.ps=h.ps.filter(p=>p.pane!==r.replacement);h.select('old');
+}
+
+test('selection changing during the precommit Feature read cannot change Chat ownership',async()=>{
+ setup('terminal',true);originalFeaturePosition();
+ h.afterFeatureGet=()=>{if(h.getRecord()?.placement==='ack'&&!h.agent.labels[LABEL])h.select('unrelated');};
+ press();await h.drain();
+ expect(h.errors[0]).toContain('Selection changed');expect(count('label')).toBe(0);expect(count('feature-update')).toBe(0);
+ expect(h.agent.labels[LABEL]).toBeUndefined();expect(h.feature.pane).toBe('old');expect(count('terminal.park')).toBe(0);untouched();
+});
+
+test('explicit retry restores only its vanished Chat partial bindings then waits for a new press',async()=>{
+ for(const stage of ['label','catalog','slot']){
+  setup('terminal',true);originalFeaturePosition();let lost=false;
+  const lose=()=>{if(lost)return;lost=true;loseReplacement();};
+  if(stage==='label')h.afterLabel=lose;
+  else h.afterFeatureUpdate=()=>{
+   if(stage==='slot'&&!lost)h.state.set('coordinator.slots',{'feature-f':{feature:'f',space:'space',folder:'/fixture',pane:h.getRecord().replacement,tab:'tab'}});
+   lose();
+  };
+  press();await h.drain();expect(lost).toBe(true);expect(h.getRecord()?.phase).toBe('uncertain');
+  const missing=h.getRecord().replacement;expect(h.agent.labels[LABEL]).toBe(missing);
+  expect(count('pane.split')).toBe(1);expect(count('terminal.park')).toBe(0);
+  h.afterLabel=null;h.afterFeatureUpdate=null;h.errors=[];h.select('old');press();await h.drain();
+  expect(h.errors).toHaveLength(1);expect(h.errors[0]).toContain('Click Chat again');
+  expect(h.getRecord()).toBeUndefined();expect(h.agent.labels[LABEL]).toBe('');
+  expect(h.feature.pane).toBe('old');expect(h.feature.view).toBe('terminal');
+  expect(h.state.get('coordinator.slots')['feature-f'].pane).toBe('old');
+  expect(count('pane.split')).toBe(1);expect(count('terminal.park')).toBe(0);expect(h.ps.find(p=>p.pane==='old')?.terminal).toBe('agent');
+  expect(h.state.get('workspace.view-diagnostics').at(-1).steps.some((s:any)=>s.stage==='partial-bindings-reconciled')).toBe(true);
+  h.errors=[];press();await h.drain();success('chat',true);expect(count('pane.split')).toBe(2);expect(count('terminal.park')).toBe(1);untouched();
+ }
+});
+
+test('foreign or unknown missing-Chat bindings never authorize rollback',async()=>{
+ for(const changed of ['label','feature','slot','folder','owner','geometry','pending','retirement']){
+  setup('terminal',true);originalFeaturePosition();let lost=false;
+  h.afterFeatureUpdate=()=>{if(!lost){lost=true;loseReplacement();}};
+  press();await h.drain();h.afterFeatureUpdate=null;
+  const r=h.getRecord();
+  if(changed==='label')h.agent.labels[LABEL]='foreign';
+  if(changed==='feature')h.feature.pane='foreign';
+  if(changed==='folder')h.feature.folder='/foreign-folder';
+  if(changed==='slot')h.state.set('coordinator.slots',{'feature-f':{feature:'f',space:'space',folder:'/fixture',pane:'foreign',tab:'tab'}});
+  if(changed==='owner')h.agent.pid++;
+  if(changed==='geometry')h.root('tab').children![0].size={weight:3};
+  if(changed==='pending')r.placementPending=true;
+  if(changed==='retirement')r.retirement='issued';
+  h.state.set(KEY,{agent:r});h.errors=[];h.select('old');const writes=count('label')+count('feature-update');
+  const slots=clone(h.state.get('coordinator.slots'));
+  press();await h.drain();if(changed!=='owner')expect(h.getRecord()).toBeDefined();
+  expect(count('label')+count('feature-update')).toBe(writes);expect(h.state.get('coordinator.slots')).toEqual(slots);
+  expect(count('pane.split')).toBe(1);expect(count('terminal.park')).toBe(0);expect(h.ps.find(p=>p.pane==='old')?.terminal).toBe('agent');
+  expect(h.unsafe).toBe(0);expect(h.launches).toBe(0);
+ }
+});
+
+test('read-only geometry has a bounded budget that tolerates an observed slow core read',async()=>{
+ setup('terminal');h.layoutReadMs=6600;
+ press();await h.drain();success('chat');
+ expect(h.layoutTimeouts.length).toBeGreaterThan(0);expect(h.layoutTimeouts.every(ms=>ms===10000)).toBe(true);untouched();
+ setup('terminal');h.layoutReadMs=10001;
+ press();await h.drain();expect(h.errors[0]).toContain('geometry timeout');expect(count('pane.split')).toBe(0);
+ expect(count('label')).toBe(0);expect(count('terminal.park')).toBe(0);untouched();
 });

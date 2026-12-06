@@ -109,6 +109,9 @@ export class RebootDialog {
         .when(!!screen,el=>el.children(screen.lines.map((line,i)=>para(line,i<2?t.foreground:t.muted)))
           .children(screen.groups.map(block)).children(screen.actions.map(action))))
       .child(h_flex().items_center().justify_between().gap(6)
+        .child(button('reboot-restart-recovery', 'Restart recovery', { disabled: this.busy, onClick: () => {
+          openOverlay({ mod: 'workspace-restarts', kind: 'dialog', width: 640, height: 560 });
+        } }))
         .child(para(this.busy?'Checking owner receipts…':'Closing never releases a hold.',t.dim).flex_1())
         .child(this.busy?closer:keyActivate(closer,()=>this.closeDialog())));
   }

@@ -101,7 +101,7 @@ function inventory(v,o) {
   return {counts:v.counts, owner:v.owner, complete:v.complete===true, rows:v.rows.filter(r=>r.state!=='excluded').map(r=>({address:r.address,role:r.role,state:r.state,reasons:r.reasons,space:r.space,task:r.task,feature:r.feature})), capability:v.capability};
 }
 function summary(r) {
-  return {version:r.version,owner:r.owner,epoch:r.epoch,hold:r.hold,claim:r.claim,ready:r.ready===true,
+  return {version:r.version,owner:r.owner,epoch:r.epoch,hold:r.hold,claim:r.claim,pendingRestarts:r.pendingRestarts??[],ready:r.ready===true,
     priorUnknown:r.priorUnknown,priorUncertain:r.priorUncertain,observation:r.observation&&{owner:r.observation.owner,complete:r.observation.complete,counts:r.observation.counts},
     plan:{...r.plan,targets:r.plan.targets.map(t=>({identity:t.identity,info:{address:t.info.address,role:t.info.role,space:t.info.space,task:t.info.task,feature:t.info.feature,kind:t.info.kind,session:t.info.session,account:t.info.account},agentStatus:t.agentStatus,state:t.state,dispatch:t.dispatch,checkpoint:t.checkpoint,resume:t.resume}))}};
 }
@@ -142,6 +142,7 @@ async function putStore(io,record,value) {
   must(result.version===1&&result.owner===record.owner&&result.revision===record.revision+1,'Local preparation controller receipt unavailable. Reopen and inspect.');
   return result;
 }
+const drained = d => !d.admission?.claim && !d.admission?.pendingRestarts?.length;
 const activeHold = (d,s) => d.admission?.hold?.operation===s.operation;
 const recovered = (d,s) => d.admission?.startupRecovery?.operation===s.operation;
 const startupClaim = (d,s) => d.admission?.claim?.startupInvalidated===s.operation;
@@ -176,7 +177,7 @@ async function refresh(io,s,before, journalOnly=false) {
       if(s.plans[o.owner]&&d.holdAttempted){
         const r=await ctrl(io,s,o,journalOnly||!activeHold(d,s)?'status':'reconcile',{},before);
         d.reply=summary(r);d.fresh=!journalOnly&&!!r.observation;
-        if(r.plan.drift||r.claim||!activeHold(d,s)||r.hold?.cancelled||s.confirmation&&!equal(s.confirmation,r.plan.confirmation))invalidate(s);
+        if(r.plan.drift||r.claim||r.pendingRestarts?.length||!activeHold(d,s)||r.hold?.cancelled||s.confirmation&&!equal(s.confirmation,r.plan.confirmation))invalidate(s);
         if(!frozen(s,o)&&s.plan)invalidate(s);
       }
       else if(s.phase==='preview')await inspectOwner(io,o,d,s.mode);
@@ -356,7 +357,7 @@ export async function rebootUiAction(io,request) {
     if(op==='release-existing')must(!d.admission.claim,'The existing hold has an unresolved claim.');
   }
   if(op==='hold')must(s.phase==='preview'&&s.owners.some(o=>canHold(s.details[o.owner])),'No verified owner is available to hold.');
-  if(op==='freeze')must(['holding','prepared'].includes(s.phase)&&s.owners.some(o=>activeHold(s.details[o.owner],s)&&!s.details[o.owner].admission.claim&&!s.details[o.owner].admission.hold.cancelled),'Hold and drain at least one verified owner first.');
+  if(op==='freeze')must(['holding','prepared'].includes(s.phase)&&s.owners.some(o=>activeHold(s.details[o.owner],s)&&drained(s.details[o.owner])&&!s.details[o.owner].admission.hold.cancelled),'Hold and drain at least one verified owner first.');
   if(op==='confirm'){
     must(s.phase==='prepared'&&s.plan&&s.plan.owners.some(o=>o.frozen)&&s.mode===STOP_NOW&&!s.missing.length&&!s.confirmation,'No confirmable red scope.');
     verifyStopConfirmation(s.plan,request.confirmation);
@@ -383,7 +384,7 @@ export async function rebootUiAction(io,request) {
   }
   if(op==='freeze'){
     invalidate(s);s.plan=null;
-    for(const o of s.owners)if(activeHold(s.details[o.owner],s)&&!s.details[o.owner].admission.claim&&!s.details[o.owner].admission.hold.cancelled)s.plans[o.owner]='plan-'+record.nonce+'-'+s.owners.indexOf(o);
+    for(const o of s.owners)if(activeHold(s.details[o.owner],s)&&drained(s.details[o.owner])&&!s.details[o.owner].admission.hold.cancelled)s.plans[o.owner]='plan-'+record.nonce+'-'+s.owners.indexOf(o);
   }
   const supersedingHold=s.pending?.op==='hold';
   if(op==='cancel'){invalidate(s);s.phase='cancelled';}
@@ -403,7 +404,7 @@ export async function rebootUiAction(io,request) {
     }else if(op==='freeze'){
       const reports={};
       for(const o of s.owners){const d=s.details[o.owner];d.reply=null;
-        if(!s.plans[o.owner]||!activeHold(d,s)||d.admission.claim||d.admission.hold.cancelled)continue;
+        if(!s.plans[o.owner]||!activeHold(d,s)||!drained(d)||d.admission.hold.cancelled)continue;
         try{const r=await ctrl(io,s,o,'freeze',{mode:s.mode},before);d.reply=summary(r);d.issue=null;reports[o.owner]=r;}
         catch(e){d.issue=(s.mode===STOP_NOW?'Best-effort stop unavailable / freeze refused: ':'Freeze refused: ')+msg(e);}
       }
@@ -463,6 +464,7 @@ export const nextStage = t => ({requested:'checkpointing',checkpointing:'acknowl
 export function ownerState(s,o){
   const d=s.details[o.owner];
   if(d.issue)return d.issue;
+  if(d.admission?.pendingRestarts?.length)return 'Restart recovery pending · reboot readiness blocked';
   if(recovered(d,s)&&released(d,s))return startupClaim(d,s)?'Reboot hold cleared · outstanding claim needs inspection':'Reboot hold cleared · automatic lanes restored';
   if(released(d,s))return d.admission.automaticPending?.length?'Released · automatic lanes require separate rearm':'Released · automatic lanes armed';
   if(d.admission?.hold?.cancelled)return 'Cancelled · starts still held';
@@ -500,7 +502,7 @@ export function preparationScreen(view, scope) {
     if(available&&released(d,s)&&!d.admission.claim)for(const lane of d.admission.automaticPending??[])if(LANES.includes(lane))actions.push(make('rearm','Rearm '+lane,{owner,lane}));
     for(const t of plan?.targets??[]){
       const a=[],target=t.identity,extra={owner,target};
-      if(available&&s.phase==='prepared'&&s.plan&&!s.plan.invalidated&&verifiedFrozen?.targets.includes(target)&&activeHold(d,s)&&!d.admission.claim&&!d.admission.hold.cancelled){
+      if(available&&s.phase==='prepared'&&s.plan&&!s.plan.invalidated&&verifiedFrozen?.targets.includes(target)&&activeHold(d,s)&&drained(d)&&!d.admission.hold.cancelled){
         if(s.mode===CHECKPOINT&&nextStage(t))a.push(make('checkpoint','Report '+nextStage(t),{...extra,stage:nextStage(t)},'yellow'));
         if(s.mode===STOP_NOW&&s.confirmation&&t.state==='requested'&&t.dispatch==='none')a.push(make('stop','Stop '+roleName(t.info.role)+' '+t.info.address+' · best effort',{...extra,confirmation:s.confirmation},'red'));
       }
@@ -520,7 +522,7 @@ export function preparationScreen(view, scope) {
     }
     const uncertain=plan?.uncertain??d.inventory?.rows.filter(r=>r.state==='uncertain')??[];
     return {name:namesOf(o),status:ownerState(s,o),counts:c?((recovered(d,s)&&plan)?'At old freeze: ':(s.plan&&!verifiedFrozen||d.unsupported||d.issue)?'Eligible count unknown · observed: ':'')+roles.map(r=>roleName(r)+': '+c[r]).join(' · ')+' · Uncertain: '+c.uncertain+' · Excluded: '+c.excluded:'Agent count unknown',
-      detail:[existing?'Existing hold '+existing.operation+'. Recovery affects this owner only; no other controller plan is adopted.':null,o.aliases.length>1?'Aliases deduplicated by verified owner ID.':null,plan?.reason,reply?.priorUnknown?.length?'Earlier stop outcomes unknown: '+reply.priorUnknown.length:null,reply?.priorUncertain?.length?'Earlier uncertain candidates: '+reply.priorUncertain.length:null, d.admission?.claim?'Outstanding claim: '+d.admission.claim.kind+' / '+d.admission.claim.phase+(d.admission.claim.startupInvalidated?' · predates this core; inspect its exact outcome, never replay.':''):null,plan?.capability?.available===false&&s.mode===STOP_NOW?'Compatible best-effort stop unavailable.':null].filter(Boolean).join(' '),
+      detail:[d.admission?.pendingRestarts?.length?'Pending restart attempts: '+d.admission.pendingRestarts.map(r=>r.operation+' / '+r.phase).join(', ')+'. Open Restart recovery.':null,existing?'Existing hold '+existing.operation+'. Recovery affects this owner only; no other controller plan is adopted.':null,o.aliases.length>1?'Aliases deduplicated by verified owner ID.':null,plan?.reason,reply?.priorUnknown?.length?'Earlier stop outcomes unknown: '+reply.priorUnknown.length:null,reply?.priorUncertain?.length?'Earlier uncertain candidates: '+reply.priorUncertain.length:null, d.admission?.claim?'Outstanding claim: '+d.admission.claim.kind+' / '+d.admission.claim.phase+(d.admission.claim.startupInvalidated?' · predates this core; inspect its exact outcome, never replay.':''):null,plan?.capability?.available===false&&s.mode===STOP_NOW?'Compatible best-effort stop unavailable.':null].filter(Boolean).join(' '),
       targets,uncertain:uncertain.map(r=>[r.address,roleName(r.role),(r.reasons??[]).map(x=>typeof x==='string'?x:x.reason??x.message??x.code??'uncertain').join('; ')].filter(Boolean).join(' · ')),
       actions};
   });
@@ -534,7 +536,7 @@ export function preparationScreen(view, scope) {
   if(s.phase!=='preview'||s.pending){
     actions.push(make('refresh',s.pending?'Inspect unknown action':'Refresh verification'));
     if(s.pending?.op!=='cleanup'&&(s.phase!=='released'||s.pending))actions.push(make('cancel','Cancel preparation'));
-    if(!s.pending&&['holding','prepared'].includes(s.phase)&&(!s.plan||s.plan.invalidated)&&s.owners.some(o=>activeHold(s.details[o.owner],s)&&!s.details[o.owner].admission.claim&&!s.details[o.owner].admission.hold.cancelled))
+    if(!s.pending&&['holding','prepared'].includes(s.phase)&&(!s.plan||s.plan.invalidated)&&s.owners.some(o=>activeHold(s.details[o.owner],s)&&drained(s.details[o.owner])&&!s.details[o.owner].admission.hold.cancelled))
       actions.push(make('freeze',s.plan?'Freeze changed scope again':'Freeze exact target preview',{},'yellow'));
     if(!s.pending&&s.phase==='prepared'&&s.mode===STOP_NOW&&s.plan&&!s.plan.invalidated&&!s.confirmation&&!s.missing.length&&s.plan.owners.some(o=>o.frozen))
       actions.push(make('confirm','Confirm '+s.plan.verifiedCount+' verified target'+(s.plan.verifiedCount===1?'':'s')+' · best effort',{confirmation:stopConfirmation(s.plan)},'red'));

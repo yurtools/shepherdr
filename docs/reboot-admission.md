@@ -64,10 +64,11 @@ A real owner cannot bypass the journal by changing its task-store selection.
 ## One admission barrier
 
 The short exclusive journal lock linearizes hold against admission. A
-durable exclusive managed-operation claim spans the operation (including
-task/catalog save and old-terminal retirement where applicable). Admission
-happens before opening/mutating the managed start's task/catalog, creating a
-worktree, allocating an automation's task, or reserving a native role start.
+durable exclusive claim spans each managed effect and its durable record save.
+Actual Worker/role launches, delivery, automatic merge/completion and cleanup
+remain guarded. Observing status, creating a task/Feature record and ordinary
+acceptance without a new Worker do not claim the machine-wide barrier. Existing
+task/catalog locks still serialize those records.
 Nested helper calls reuse the same admission. The final invocation records
 `dispatching` before the subprocess/RPC and a receipt before completion;
 task saves made inside the admission are durable. A lost controller or
@@ -85,79 +86,25 @@ contention reports busy rather than starting anything. The existing Feature
 catalog's own durable create/launch/view/session receipts remain the authority
 for Features. A start with a matching existing launch is observation only.
 
-### Manual task handoff
+### Scope and interrupted restarts
 
-Both the window/service's `task-tick` and the owner's `scheduler-pass` can
-hold admission for several seconds, even without a launch. Their passes
-include task/news/cleanup writes and managed effects, not just polling, so
-they keep the existing full claims. The service's 15-second polling interval
-and the scheduler's 15-second sleep after a round are not upper bounds on a
-round's duration.
+Polling and scheduler passes take admission around their actual effects, rather
+than holding it across the entire pass. An unresolved restart therefore does
+not block unrelated task reads, additions or acceptance. If acceptance requires
+a merge Worker, that dispatch must acquire admission before starting it; a refusal
+leaves the task available for a later deliberate action. Dispatch receipts and
+task saves remain inside the effect's claim. Legacy pass receipts are retained
+for inspection; no age-based clearing or automatic retry is introduced.
 
-For ordinary manual `herdr-task add`, `start`, `merge` and `accept`, a busy **live scheduler
-pass in the admitted phase** can now hand off admission. The owner pins the
-call's owner and preparation epoch before waiting. The short scheduler entry
-gate (`task-handoff.lock`) is held by the waiting manual call for at most a
-20-second scheduler wait; the two top-level polling paths skip an entry
-that would jump that waiter. They do not wait on or hold this gate while
-performing the pass or settling. Other managed operations still compete
-through the original barrier. Subsequent ordinary polls can run as before.
-
-The manual call waits only before opening or mutating a task list, and only
-while the exact scheduler claim is admitted and the execution lock is busy.
-It checks the hold/owner/epoch during the wait and checks the exact claim's
-normal settlement and the barrier again before admitting. An observed
-dispatching/receipted/uncertain claim, a different outstanding claim, an
-orphaned admitted claim, or a lost settlement is a refusal, not permission
-to retry or clear the journal. A fully settled pass is safe to leave behind.
-The gate is only transient process coordination, not a new durable claim,
-lease, hold, or authority to dispatch. A timed-out waiter leaves the
-scheduler and journal alone. Hold and release never take this gate; a
-preparation that begins and ends during a wait also invalidates the old
-intent. The existing task/Feature ownership, queue and resource checks and
-the one durable invocation/receipt path still run after admission, once.
-
-This handoff applies at the installed owner helper, including the existing
-linked task epoch flags. It does not change linked routing, the remote
-Feature enablement gate, or the controller's role-launch retry. A mixed
-installation with an older polling helper does not participate in the new
-entry gate, and continuously competing unrelated operations or unusually
-long passes can still refuse a start. No claim is expired to make room.
-
-Native and web ordinary managed role launch adapters use `claim`, then
-`dispatch` with the opaque token, then `finish`. Dispatch is the existing
-owner-local managed **role launch**, not a generic command proxy; it does not
-route to another machine or repeat an ambiguous call. The existing delayed
-first-send and lost-shell recovery paths mark their existing effect in flight
-and report its receipt; the barrier does not create new delivery behavior.
-The restart script uses the same owner admission encompassing its existing
-handoff and retirement. `--now` bypasses only the ordinary resource queue
-rules, never this barrier. Plain shell and unmanaged tab opening are not
-managed starts. A shell-only new space remains usable if its Assistant
-cannot be admitted. Existing live views can be focused/observed without a
-start. Verified running-session capture remains available while held or
-reconciling a claim. Manual input to an existing running conversation remains separate.
-
-Local native Merge/Accept commands use the existing detached action/receipt
-transport through `_local-action`, rather than placing the acceptance process
-under the window's 30-second command deadline. The action is pinned to the
-verified owner and preparation epoch before detaching; the original task key,
-Feature binding and reviewed evidence still reach the normal command. Its
-result is kept in the owner's state directory under `task-actions`, and a
-pending result is followed through `_local-job <receipt> --json`. Neither
-following a receipt nor losing the start acknowledgement dispatches it again.
-This prevents a UI timeout from killing a live acceptance and orphaning its
-admission claim. A crash of the actual action still requires inspection and
-the existing explicit reconciliation; no age-based claim expiry is added.
-
-Linked task commands use the verified owner plus its epoch and versioned
-installed-helper flags; no managed-command self-install or unscoped fallback.
-Old delayed actions cannot cross a preparation epoch. Feature create/start
-hand-offs retain the owner-issued epoch; an older unresolved compound
-intent needs a deliberate separate start of that same retained record.
-Remote recovery uses the accepted exact owner/session contract plus
-admission before shell input. None of these changes enable the separate
-remote Feature feature gate.
+Local managed Codex same-session role restarts use a separate durable attempt.
+The old exact process must be verified stopped before replacement launch. A
+confirmed core launch can settle its short global claim while provider/session
+ownership remains unverified. Such an attempt stays fenced against fresh-role
+or automatic recovery fallback and appears as `pendingRestarts` in admission
+and reboot controls. It prevents reboot freeze/readiness; releasing the reboot
+hold remains possible when no invocation is outstanding, allowing deliberate
+restart recovery. A genuinely unknown dispatch keeps its global claim.
+See [Restart recovery](reboot-controls-ui.md#restart-recovery).
 
 ## Pending decisions after release in the same core
 

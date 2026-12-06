@@ -13,6 +13,8 @@ import * as AG from "../core/agents.js";
 import { chatLabel } from "../core/spaces.js";
 import { kindOf } from "../core/chat-reader.js";
 import * as LS from "../core/live-switch.js";
+import { managedCodexResume, restartRole } from '../core/role-restart.js';
+import { terminalStamp } from '../core/remote-session.js';
 
 const { DEFAULTS, parseDefaults, current, menuFor, rowFor, argvFor, sessionOf, NAMES, line, PICKS_FILE, parsePicks, pickKey, withPin, withRecent } = AG as any;
 
@@ -231,6 +233,11 @@ export class Agents {
       await run(["herdr-app", "do", "terminal.park", "--terminal", out.terminal]);
       this.used(pick);
       return out.terminal as string;
+    }
+    if (managedCodexResume(t, built)) {
+      const next = await restartRole((argv: string[]) => exec(this.hub, argv, null), t, built, chatLabel(pane), { stamp: terminalStamp(t) });
+      this.used(pick);
+      return next;
     }
     const script = layoutScript("restart.sh");
     if (!script) throw new Error("This install can't restart an Assistant: update Shepherdr on that machine.");

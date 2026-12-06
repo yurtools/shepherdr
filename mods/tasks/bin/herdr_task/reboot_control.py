@@ -210,7 +210,7 @@ def prior_uncertain(p,d):
 
 def ready(p, d, report):
     return bool(d['hold'] and not d['hold']['cancelled'] and d['hold']['operation'] == p['operation']
-                and d.get('rebootPlan') == p['plan'] and d['epoch'] == p['epoch'] and not d['claim']
+                and d.get('rebootPlan') == p['plan'] and d['epoch'] == p['epoch'] and not d['claim'] and not A.pending_restarts(d['owner'])
                 and not p['drift'] and not prior_unknowns(p,d) and not prior_uncertain(p,d) and (p['mode'] != RED or p['confirmation'] is not None)
                 and report['owner'] == p['owner'] and report['complete']
                 and all(report['counts'][r] == 0 for r in ('assistant', 'feature', 'worker', 'uncertain'))
@@ -219,7 +219,7 @@ def ready(p, d, report):
 
 def response(p, d, report=None):
     # Never persist a ready=true claim across an owner restart/disconnect.
-    return dict(owner=d['owner'], plan=public(p), priorUnknown=prior_unknowns(p,d), priorUncertain=prior_uncertain(p,d), hold=d['hold'], epoch=d['epoch'], claim=d['claim'],
+    return dict(owner=d['owner'], plan=public(p), priorUnknown=prior_unknowns(p,d), priorUncertain=prior_uncertain(p,d), hold=d['hold'], epoch=d['epoch'], claim=d['claim'], pendingRestarts=A.pending_restarts(d['owner']),
                 ready=ready(p, d, report) if report else False, observation=report,
                 exactCapability=p['exactCapability'], checkpointCapability=False, guidance=GUIDANCE)
 
@@ -231,6 +231,7 @@ def freeze(core, owner, root, payload):
         with A.transaction(owner) as (_, d):
             hold = d['hold']
             require(hold and hold['operation'] == op and not hold['cancelled'] and not d['claim'], 'Hold and drain the exact owner before freezing targets.')
+            require(not A.pending_restarts(owner), 'Inspect pending Restart recovery attempts before freezing reboot targets.')
             existing = d.get('rebootPlans', {}).get(plan)
             if existing:
                 require(existing['operation'] == op and existing['epoch'] == d['epoch'] and existing['mode'] == mode,
@@ -245,6 +246,7 @@ def freeze(core, owner, root, payload):
         # failed/lost receipt cannot be made safe by a new operation ID.
         with A.transaction(owner) as (directory, d):
             require(d['revision'] == rev, 'Admission changed while freezing. Refresh.')
+            require(not A.pending_restarts(owner), 'Restart recovery changed while freezing. Refresh.')
             previous = d.get('rebootPlans', {})
             attempted = [t for p in previous.values() for t in p['targets'].values() if t['dispatch'] in ('attempted', 'receipted', 'uncertain')]
             require(not any(same_instance(t, old) for t in targets.values() for old in attempted),
@@ -420,6 +422,7 @@ def stop(core, owner, root, payload):
             if t['state'] == 'verified-stopped' or t['dispatch'] in ('attempted', 'receipted', 'uncertain'):
                 return response(p, d)  # no replay, even after lost response
             require(not d['claim'] and not p['drift'] and t['state'] == 'requested', 'A claim or drift blocks further stop dispatch. Reconcile and reconfirm.')
+            require(not A.pending_restarts(owner), 'Inspect pending Restart recovery attempts before stopping reboot targets.')
             # Durable one-shot claim BEFORE any call. Cancellation can stop
             # future claims, not retroactively undo an admitted dispatch.
             d['claim'] = dict(token=t['identity'], kind='reboot-stop', lane=None, at=base.now(), epoch=d['epoch'], phase='dispatching', plan=p['plan'])
@@ -513,10 +516,12 @@ def owner_call(core, owner, root, payload):
         p = operation(d, payload, active=action != 'abandon')
         if action == 'confirm':
             require(p['mode'] == RED and not p['drift'] and not d['claim'], 'Freeze and drain again before confirming.')
+            require(not A.pending_restarts(owner), 'Inspect pending Restart recovery attempts before confirming reboot targets.')
             value = confirmation(payload.get('confirmation'), p)
             require(p['confirmation'] is None or p['confirmation'] == value, 'A frozen confirmation cannot be replaced.')
             p['confirmation'] = value
         elif action == 'checkpoint':
+            require(not A.pending_restarts(owner), 'Inspect pending Restart recovery attempts before checkpointing reboot targets.')
             t, stage = target(p, payload), payload.get('stage')
             require(p['mode'] == YELLOW and not p['drift'] and d['claim'] is None and
                     (t['state'], stage) in (('requested', 'checkpointing'), ('checkpointing', 'acknowledged'), ('acknowledged', 'exiting'), (stage, stage))

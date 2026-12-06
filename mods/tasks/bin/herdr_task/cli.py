@@ -74,7 +74,7 @@ def remote_run(machine, argv, timeout=None):
             state=json.loads(info.stdout)
             if info.returncode or state.get("version")!=1 or state.get("owner")!=owner or type(state.get("epoch")) is not int:
                 raise ValueError()
-            if state.get("hold"):
+            if state.get("hold") and argv[0] not in ('add', 'accept', 'merge'):
                 raise Fail(admission.DENIED)
         except (ValueError,KeyError,TypeError,AttributeError):
             raise Fail("The linked owner has no verified managed admission protocol. Nothing was started.")
@@ -178,6 +178,9 @@ def remote(machine, argv):
 
 def main():
     argv = sys.argv[1:]
+    if argv[:1] == ['role-restart']:
+        from .role_restarts import cli
+        return cli(argv[1:])
     if argv[:1] in (["_local-action"], ["_local-job"]):
         try:
             if argv[0] == '_local-job':
@@ -190,10 +193,9 @@ def main():
                 args = argv[1:]
                 from .features import owner_id
                 state = admission.status(owner_id())
-                if state['hold']:
-                    raise Fail(admission.DENIED)
                 # Freeze the click's owner/epoch before detaching, so a delayed
-                # action cannot cross a reboot preparation or core change.
+                # worker dispatch cannot cross preparation or a core change.
+                # Ordinary acceptance itself does not start an agent.
                 for key, value in (('--admission-protocol', '1'), ('--admission-owner', state['owner']), ('--admission-epoch', str(state['epoch']))):
                     found = [a.split('=', 1)[1] if '=' in a else args[i+1] if i+1 < len(args) else None
                              for i, a in enumerate(args) if a.split('=', 1)[0] == key]
@@ -223,7 +225,7 @@ def main():
         try:
             if argv[2:3] in (["review-start"], ["review-check"], ["review-finish"]):
                 raise Fail("Ordinary review runs only from the exact owner-local worker, without --on.")
-            if argv[2:3] in (["reboot-inventory"], ["reboot-admission"], ["reboot-control"], ["reboot-ui-state"]):
+            if argv[2:3] in (["reboot-inventory"], ["reboot-admission"], ["reboot-control"], ["reboot-ui-state"], ['role-restart']):
                 raise Fail("Reboot inventory uses the installed owner helper through the existing link, not --on.")
             if any(a.split("=",1)[0] in ("--feature-owner","--task-key") for a in argv[2:]):
                 raise Fail("Run scoped task commands on the verified owner’s installed helper, without --on.")
@@ -245,6 +247,7 @@ def main():
     sub.add_parser("reboot-control", help="owner preparation and confirmed managed terminal stop")
     sub.add_parser("reboot-admission", help="versioned owner preparation hold and managed admission")
     sub.add_parser("reboot-inventory", help="observe managed agents on this owner core (no stop controls)")
+    sub.add_parser('role-restart', help='inspect or recover an exact owner-local role restart')
 
     def add_admission_flags(c):
         c.add_argument("--admission-protocol", type=int, choices=[1], help=argparse.SUPPRESS)

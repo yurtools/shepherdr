@@ -3,7 +3,8 @@ import { watchRoleInstructions } from './role-launch.js';
 import { watchBrowserTabs } from "./workspace-browser.js";
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, readTextFile, appHome, home } from "herdr";
+import { run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, readTextFile, appHome, home, exec } from "herdr";
+import { roleRestartCall } from './core/role-restart.js';
 import { spacesWithChats as spaces, sweep } from "./parked.js";
 import { agentIn, isCoordinatorTab, closeTab, watchNewSpaces, newSpace, openCoordinator, renameTab, renameSpace } from "./coordinator.js";
 import { startTick, tickOnChange } from "./tick.js";
@@ -36,6 +37,12 @@ function find(node, id) {
 
 export default class Tabs extends View {
   init(_props, cx) {
+    // Observe interrupted restart receipts once after controller creation.
+    // This never submits a restart or stops a live agent.
+    cx.spawn(async () => {
+      try { await roleRestartCall(argv => exec(argv[0], argv.slice(1)), { op: 'startup' }); }
+      catch {} // Explicit Inspect retains the owner error; startup stays usable.
+    });
     watchRoleInstructions(cx);
     watchTerminalClipboard(cx,e=>toast({title:"Clipboard action failed",body:plainError(e),level:"error"}));
     watchBrowserTabs(cx, e => toast({ title: "Browser did not open", body: plainError(e), level: "error" }));

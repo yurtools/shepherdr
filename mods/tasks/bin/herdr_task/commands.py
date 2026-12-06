@@ -115,7 +115,6 @@ def cmd_list(args):
             print("No archived tasks." if args.archived else "No tasks.")
 
 
-@admission.guard('task-add')
 def cmd_add(args):
     prompt = args.prompt or ""
     if args.prompt_file:
@@ -319,6 +318,8 @@ def begin(s, t, argv, space, parent=None):
     for k in ("queue", "queued_at", "attention", "held", "scheduled_for"):
         t.pop(k, None)
     s.dirty = True
+    # Settle the dispatch only after its task record survives a lost caller.
+    if hasattr(s, "save"): s.save(durable=True)
     return a
 
 
@@ -333,7 +334,6 @@ def just_started(t):
     return fresh[-1] if t.get("state") == "running" and fresh else None
 
 
-@admission.guard('task-start')
 def cmd_start(args):
     with open_store(args) as s:
         t = s.find(args.id)
@@ -1046,10 +1046,14 @@ def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None
         same = codex_home(argv) == codex_home(prev.get("argv") or [], prev.get("log"))
     res = resume_argv(argv, prev["session"], folder_for(s, t)) if same and prev.get("session") else None
     if res:
-        return launch(s, t, argv, space, message or nudge, parent=parent, resume=res), True
+        a = launch(s, t, argv, space, message or nudge, parent=parent, resume=res)
+        if hasattr(s, "save"): s.save(durable=True)
+        return a, True
     text = handoff(s, t, prev, parent, argv) + (("\n\n" + message) if message else "")
     t["review_gate"] = True
-    return launch(s, t, argv, space, text, parent=parent), False
+    a = launch(s, t, argv, space, text, parent=parent)
+    if hasattr(s, "save"): s.save(durable=True)
+    return a, False
 
 
 # SHEP-189: what a resumed agent hears first. Its session comes back with no message, so without this
@@ -1174,8 +1178,11 @@ def tell(s, t, msg, args):
     if live:
         # While the person writes to it, the message waits for them (news.py's held_pass).
         from .news import send_or_hold
+        admission.dispatching()
         if not send_or_hold(live[-1]["address"], msg):
             raise Fail(f"hc send to {live[-1]['address']} failed")
+        admission.received(live[-1]["address"])
+        if hasattr(s, "save"): s.save(durable=True)
         return live[-1]["address"], False
     a, _ = start_again(s, t, space or default_space(), getattr(args, "agent", None), getattr(args, "argv", None), message=msg)
     return a["address"], True
@@ -1288,7 +1295,6 @@ def own_open_pr(s, t):
     return t["pr"]
 
 
-@admission.guard('task-merge')
 def cmd_merge(args):
     error = None
     with open_store(args) as s:
@@ -1350,7 +1356,6 @@ def ff_merge(s, t):
     return git(main, "fetch", ".", f"{br}:{base}")[0]
 
 
-@admission.guard('task-accept', wait=5)
 def cmd_accept(args):
     """The person's Accept on a Ready task (the one thing they do in the Tasks panel): Done at
     once when there is nothing to merge, else merged first, as the merge settings say how: a pull
@@ -1459,7 +1464,6 @@ def cmd_accept(args):
     say(args, {**v, "accepted": how, "terminal": sent, "new_agent": started}, text)
 
 
-@admission.guard('task-fix')
 def cmd_fix(args):
     with open_store(args) as s:
         t = s.find(args.id)

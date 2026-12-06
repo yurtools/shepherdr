@@ -87,6 +87,33 @@ test("same address reused by a new worker lifetime must reverify; no old nested 
   showTaskMode(activeTaskThread(),"chat");let scheduled=0;const desc=body.renderBody({timer:{after(){scheduled++}}});
   expect(desc.kids).not.toContain(body.entity);expect(scheduled).toBe(1);
 });
+test("a previous Worker exit can remove the reserved slot; the next Terminal request restores it with verified ownership",async()=>{
+  const head=new PanelHost(null,true);
+  for(const t of [h.layout,h.file]) {
+    t.children=t.children.filter((n:any)=>n.id!==TERM);
+    t.children.find((n:any)=>n.id===CHAT).content.props={panel:true};
+  }
+  const otherChildren=clone(h.file.children);
+  await terminal(head);
+  expect(h.layout.active).toBe(TERM);
+  expect(h.file.children.find((n:any)=>n.id===TERM)).toEqual({id:TERM,type:"block",content:{terminal:h.first.terminal}});
+  expect(h.file.children.filter((n:any)=>n.id!==TERM)).toEqual(otherChildren);
+  expect(count("write")).toBe(1);expect(count("get")).toBe(2);expect(count("pane.focus")).toBe(1);
+  expect(h.state.get("tasks.thread.termreq")).toBeNull();
+});
+test("missing-slot recovery refuses an unrecognized Chat, a repurposed slot or a slot elsewhere in the layout",async()=>{
+  for(const kind of ["unrecognized","repurposed","elsewhere"]) {
+    setup();const head=new PanelHost(null,true);
+    h.layout.children=h.layout.children.filter((n:any)=>n.id!==TERM);
+    h.file.children=h.file.children.filter((n:any)=>n.id!==TERM);
+    if(kind!=="unrecognized")h.file.children.find((n:any)=>n.id===CHAT).content.props={panel:true};
+    if(kind==="repurposed")h.file.children.push({id:TERM,type:"block",content:{mod:"custom"}});
+    if(kind==="elsewhere")h.file.children.push({id:"custom",type:"column",children:[{id:TERM,type:"block",content:{agent:"focused"}}]});
+    const before=clone(h.file);await terminal(head);
+    expect(h.file).toEqual(before);expect(count("write")).toBe(0);expect(count("pane.focus")).toBe(0);
+    expect(h.layout.active).toBe(CHAT);
+  }
+});
 test("Task model trace: 20 round trips each load, one transition per direction",async()=>{
   const results:any[]=[];
   for(const busy of [false,true]){

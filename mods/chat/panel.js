@@ -114,13 +114,25 @@ async function pointTerm(addr, cx, current) {
     check();
     const tree = JSON.parse(text ?? "null"), body = find(tree, BODY);
     if (!body) throw new Error("This layout has no task terminal.");
+    if (body.type !== "stack" || !Array.isArray(body.children))
+      throw new Error("This layout has no verified task terminal slot.");
     const at = body.children.findIndex(c => c.id === TERM);
     const old = body.children[at];
     if (old?.content?.terminal === addr) break; // a CAS already succeeded; wait for host reload
-    if (body.type !== "stack" || !old || old.type !== "block" ||
-        !(typeof old.content?.terminal === "string" || old.content?.agent === "focused"))
-      throw new Error("This layout has no verified task terminal slot.");
-    body.children[at] = { ...old, content: { terminal: addr } };
+    if (!old) {
+      // Core removes concrete layout terminal blocks when their process ends.
+      // Restore only our reserved slot beside the recognized task Chat; the
+      // caller verifies the exact live Worker before and after this CAS.
+      const chatAt = body.children.findIndex(c => c.id === CHAT);
+      const chat = body.children[chatAt];
+      if (find(tree, TERM) || chat?.type !== "block" || chat.content?.mod !== "chat" || chat.content?.props?.panel !== true)
+        throw new Error("This layout has no verified task terminal slot.");
+      body.children.splice(chatAt + 1, 0, { id: TERM, type: "block", content: { terminal: addr } });
+    } else {
+      if (old.type !== "block" || !(typeof old.content?.terminal === "string" || old.content?.agent === "focused"))
+        throw new Error("This layout has no verified task terminal slot.");
+      body.children[at] = { ...old, content: { terminal: addr } };
+    }
     check();
     try { await writeTextFile(path, JSON.stringify(tree, null, 2), text); break; }
     catch (e) { if (i >= 2) throw e; }

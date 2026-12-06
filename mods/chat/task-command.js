@@ -6,6 +6,7 @@
 import { appHome, exec, hc } from "herdr";
 import { admissionCall } from "./core/managed-admission.js";
 import { remoteConnection } from "./core/remote-session.js";
+import { settle } from "./core/pending.js";
 
 export async function scopedTaskCommand(target, args) {
   const {machine,folder,featureOwner}=target;
@@ -23,5 +24,10 @@ export async function scopedTaskCommand(target, args) {
     return exec("sh",["-c",'exec "$HOME/.local/bin/herdr-task" "$@"',"feature-task",...args,...scoped],{on:machine,timeout:120000});
   }
   // The helper checks the immutable core ID again on its owner.
-  return exec(`${appHome()}/mods/tasks/bin/herdr-task`,[...args,...scoped]);
+  const bin = `${appHome()}/mods/tasks/bin/herdr-task`;
+  if (["accept", "merge"].includes(args[0])) {
+    const result = await exec(bin, ["_local-action", ...args, ...scoped]);
+    return settle(argv => exec(bin, argv), result);
+  }
+  return exec(bin,[...args,...scoped]);
 }

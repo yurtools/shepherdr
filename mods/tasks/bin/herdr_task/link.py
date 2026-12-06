@@ -16,10 +16,11 @@ once the link is back.
 import json
 import os
 import secrets
+import sys
 import subprocess
 import time
 
-from .base import run
+from .base import run, WHERE
 
 # What the person does from the window, the web app or a menu: run there whole, result read back.
 ACTIONS = {"add", "start", "done", "accept", "reopen", "unarchive", "edit", "rm", "review", "review-more", "star",
@@ -42,7 +43,7 @@ echo $? > "$d/$j.rc.new" && mv "$d/$j.rc.new" "$d/$j.rc"'''
 # There: "none" (never started), "running", or "done" and its {rc, out, err} on the next line. Kept: a reply lost
 # on the way back is read again.
 POLL = r'''import json, os, sys
-d = os.path.join(os.environ.get("TMPDIR") or "/tmp", "herdr-task-jobs-%d" % os.getuid())
+d = sys.argv[2] if len(sys.argv) > 2 else os.path.join(os.environ.get("TMPDIR") or "/tmp", "herdr-task-jobs-%d" % os.getuid())
 p = lambda e: os.path.join(d, sys.argv[1] + e)
 if not os.path.exists(p(".rc")):
     print("running" if os.path.exists(p(".out")) else "none")
@@ -95,6 +96,14 @@ def _say(argv, rc, data):
 
 
 def start(machine, job, argv):
+    if machine is None:
+        # The window's 30-second exec lifetime must not own an acceptance.
+        # Reuse the receipted action transport, with owner-local state.
+        root = os.path.join(WHERE.roots['state'], 'task-actions')
+        script = RUN.replace('d="${TMPDIR:-/tmp}/herdr-task-jobs-$(id -u)";', 'd="$HERDR_TASK_JOB_ROOT";')
+        return run(["hc", "run", "--bg", "--rm", "--no-parent", "--no-notify", "--json",
+                    "--label", "herdr.role=action", "--label", f"herdr.action={job}", "--", "env",
+                    f"HERDR_TASK_JOB_ROOT={root}", "sh", "-c", script, "sh", job, os.path.abspath(sys.argv[0]), *argv])
     return run(["hc", "run", "--bg", "--rm", "--no-parent", "--no-notify", "--json", "--label", "herdr.role=action",
                 "--label", f"herdr.action={job}", "--on", machine, "--", "sh", "-c", RUN, "sh", job,
                 os.environ.get("HERDR_TASK_REMOTE_BIN", ""), *argv])
@@ -102,7 +111,11 @@ def start(machine, job, argv):
 
 def poll(machine, job):
     """("done", {rc, out, err}) | ("running"|"none", None) | ("lost", hc's run) | ("error", hc's run)."""
-    r = run(["hc", "exec", "--on", machine, "--timeout", "15", "--", "python3", "-c", POLL, job])
+    if machine is None:
+        root = os.path.join(WHERE.roots['state'], 'task-actions')
+        r = run(["hc", "exec", "--timeout", "15", "--", "python3", "-c", POLL, job, root])
+    else:
+        r = run(["hc", "exec", "--on", machine, "--timeout", "15", "--", "python3", "-c", POLL, job])
     if r.returncode != 0:
         return ("lost" if lost(r) else "error"), r
     head, _, rest = r.stdout.partition("\n")
@@ -115,6 +128,8 @@ def poll(machine, job):
 
 
 def pending(argv, machine, job, why):
+    if machine is None:
+        return _say(argv, PENDING, {"error": f"Still running locally: no action was repeated. `herdr-task _local-job {job} --json` gives its result.", "pending": job, "local": True})
     msg = (f"Still running on {machine} ({why}): it finishes there whatever the link does. "
            f"`herdr-task --on {machine} _job {job}` gives its result.")
     return _say(argv, PENDING, {"error": msg, "pending": job, "machine": machine})
@@ -176,6 +191,10 @@ def action(machine, argv, install=None):
     deadline = time.monotonic() + wait_s()
     job = secrets.token_hex(6)
     r = start(machine, job, argv)
+    if machine is None and r.returncode != 0 and lost(r):
+        # A lost local start acknowledgement is observation-only. The
+        # receipt can be followed; never dispatch the acceptance again.
+        return pending(argv, machine, job, 'start acknowledgement unavailable')
     if r.returncode != 0 and not lost(r):
         return r   # hc refused it (an unknown machine, ...): as it said
     got = follow(machine, job, argv, deadline, restart=None if r.returncode == 0 else argv, maybe=cut(r))

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -177,6 +178,35 @@ def remote(machine, argv):
 
 def main():
     argv = sys.argv[1:]
+    if argv[:1] in (["_local-action"], ["_local-job"]):
+        try:
+            if argv[0] == '_local-job':
+                if len(argv) not in (2, 3) or not re.fullmatch(r'[0-9a-f]{12}', argv[1]) or len(argv) == 3 and argv[2] != '--json':
+                    raise Fail('Supply the exact local action receipt.')
+                result = link.follow(None, argv[1], argv, time.monotonic() + link.wait_s())
+            else:
+                if argv[1:2] not in (['accept'], ['merge']) or '--on' in argv:
+                    raise Fail('Only owner-local accept and merge actions are supported.')
+                args = argv[1:]
+                from .features import owner_id
+                state = admission.status(owner_id())
+                if state['hold']:
+                    raise Fail(admission.DENIED)
+                # Freeze the click's owner/epoch before detaching, so a delayed
+                # action cannot cross a reboot preparation or core change.
+                for key, value in (('--admission-protocol', '1'), ('--admission-owner', state['owner']), ('--admission-epoch', str(state['epoch']))):
+                    found = [a.split('=', 1)[1] if '=' in a else args[i+1] if i+1 < len(args) else None
+                             for i, a in enumerate(args) if a.split('=', 1)[0] == key]
+                    if found and found != [value]:
+                        raise Fail('The local action owner or preparation epoch changed. Refresh before retrying.')
+                    if not found: args += [key, value]
+                result = link.action(None, args)
+            sys.stdout.write(result.stdout or '')
+            sys.stderr.write(result.stderr or '')
+            return result.returncode
+        except Fail as e:
+            print(json.dumps({'error': str(e)}))
+            return 1
     if argv[:1] == ["reboot-ui-state"]:
         from .reboot_ui import cli
         return cli(argv[1:])

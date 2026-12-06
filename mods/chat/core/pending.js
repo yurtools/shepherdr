@@ -11,7 +11,7 @@ function pendingJob(r) {
   if (r?.code !== PENDING) return null;
   try {
     const out = JSON.parse(r.stdout || "null");
-    return out?.pending && out?.machine ? out : null;
+    return out?.pending && (out?.machine || out?.local === true) ? out : null;
   } catch {
     return null;
   }
@@ -22,7 +22,7 @@ export async function settle(run, r, rounds = ROUNDS) {
     const p = pendingJob(r);
     if (!p) return r;
     r = await Promise.resolve()
-      .then(() => run(["--on", p.machine, "_job", p.pending, "--json"]))
+      .then(() => run(p.local === true ? ["_local-job", p.pending, "--json"] : ["--on", p.machine, "_job", p.pending, "--json"]))
       .catch((e) => ({ code: 1, stdout: "", stderr: String(e?.message ?? e) }));
   }
   return r;

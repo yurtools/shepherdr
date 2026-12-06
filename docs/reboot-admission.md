@@ -138,6 +138,18 @@ cannot be admitted. Existing live views can be focused/observed without a
 start. Verified running-session capture remains available while held or
 reconciling a claim. Manual input to an existing running conversation remains separate.
 
+Local native Merge/Accept commands use the existing detached action/receipt
+transport through `_local-action`, rather than placing the acceptance process
+under the window's 30-second command deadline. The action is pinned to the
+verified owner and preparation epoch before detaching; the original task key,
+Feature binding and reviewed evidence still reach the normal command. Its
+result is kept in the owner's state directory under `task-actions`, and a
+pending result is followed through `_local-job <receipt> --json`. Neither
+following a receipt nor losing the start acknowledgement dispatches it again.
+This prevents a UI timeout from killing a live acceptance and orphaning its
+admission claim. A crash of the actual action still requires inspection and
+the existing explicit reconciliation; no age-based claim expiry is added.
+
 Linked task commands use the verified owner plus its epoch and versioned
 installed-helper flags; no managed-command self-install or unscoped fallback.
 Old delayed actions cannot cross a preparation epoch. Feature create/start

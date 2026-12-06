@@ -249,7 +249,12 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall: callW
     if (stage === "placement") {
       if (typeof out.pane !== "string" || !out.pane || existing.has(out.pane))
         fail("Herdr did not identify the replacement pane.");
-      patch({ replacement: out.pane, placement: "ack", placementPending: typeof out.pending === "boolean" ? out.pending : null });
+      // 0.1.20's local mod split mutates the model before returning {pane};
+      // unlike keep, it has no pending field. Preserve an explicit pending
+      // value and never infer completion for a terminal or linked placement.
+      const synchronous = command === 'pane.split' && args.mod === 'chat' &&
+        !r.owner.address.includes('/') && !Object.hasOwn(out, 'pending');
+      patch({ replacement: out.pane, placement: "ack", placementPending: typeof out.pending === "boolean" ? out.pending : synchronous ? false : null });
     } else patch({ [stage]: "ack" });
     return out;
   };
@@ -329,10 +334,15 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall: callW
   await verify();
   trace?.mark('owner-verified');
   let m = model();
-  // Only an explicit retry of a *completed* acknowledged placement can retire
-  // an obsolete receipt. Lost, pending and legacy unknown completions remain
-  // observation-only. Never replay a possibly outstanding structural command.
-  if (r.retry && r.placement === 'ack' && r.placementPending === false &&
+  // Older local Terminal -> Chat receipts omitted split_mod's synchronous
+  // completion. With no pre-existing Chat, this path can only have issued that
+  // mod split. All the original owner/layout/Feature fences still apply below.
+  const legacyModSplit = r.placementPending == null && !r.owner.address.includes('/') &&
+    r.mode === 'terminal' && r.modeTo === 'chat' && !r.chat;
+  // Only an explicit retry of a completed acknowledged placement can retire
+  // an obsolete receipt. Lost or pending completions remain observation-only.
+  // Startup does not replay a structural command.
+  if (r.retry && r.placement === 'ack' && (r.placementPending === false || legacyModSplit) &&
       !r.retirement && r.replacement && !m.made && !r.extra && r.geometry) {
     const original = () => {
       const next = model(); source(next); checkSelection(next);

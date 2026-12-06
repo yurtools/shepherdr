@@ -72,6 +72,14 @@ the receipt; the next click requests the reverse switch normally.
 The legacy Feature catalog has no atomic view CAS, and the host has no
 conditional, atomic pane replacement or keep target; the checks are refusal
 fences, not guarantees against a simultaneous external host mutation.
+An explicit retry can retire a completed replacement receipt when that pane
+has disappeared, only after verifying the unchanged original sole pane,
+geometry, agent lifetime, Feature binding and slot. Herdr 0.1.20's local
+Chat-mod split completes synchronously and returns `{pane}` without `pending`;
+the controller recognizes this response and the equivalent older receipts.
+Pending keep operations, lost acknowledgements and other unknown completions
+remain observation-only. Startup never replays a switch or clears its receipt
+merely because it is old.
 Account/session metadata may be absent for an ordinary newly started agent;
 the switch never resumes or launches it to infer a session.
 

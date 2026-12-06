@@ -685,15 +685,47 @@ test('explicit retry replaces only a completed obsolete receipt with exact uncha
  expect(rows.at(-1).steps.some((s:any)=>s.stage==='obsolete-receipt-retired')).toBe(true);untouched();
 });
 
-test('pending, legacy unknown, changed geometry or changed Feature never permit stale-placement replay',async()=>{
- for(const changed of ['pending','legacy','geometry','feature']){
+test('local Chat split receipts without a pending field recover after a mounted replacement disappears',async()=>{
+ for(const legacy of ['current','null','missing']){
+  setup('terminal',true);h.root('tab').children![0].size={weight:1};
+  const exec=h.exec.bind(h);let failLayout=true;
+  h.exec=async(bin,a)=>{
+   if(bin==='sh'&&a[2]==='native-switch-layout'&&h.getRecord()?.replacement&&failLayout){
+    failLayout=false;throw Error('fixture layout read timed out');
+   }
+   const out=await exec(bin,a);
+   if(bin==='herdr-app'&&a[1]==='pane.split'&&out.code===0){
+    const reply=JSON.parse(out.stdout);delete reply.pending;return ok(reply);
+   }
+   return out;
+  };
+  press();await h.drain();
+  const r=h.getRecord();expect(r.phase).toBe('uncertain');expect(r.placementPending).toBe(false);
+  expect(h.ps.some(p=>p.pane===r.replacement)).toBe(true);expect(count('terminal.park')).toBe(0);
+  remove(h.root('tab'),r.replacement);h.ps=h.ps.filter(p=>p.pane!==r.replacement);h.select('old');
+  if(legacy!=='current'){
+   if(legacy==='missing')delete r.placementPending;else r.placementPending=null;
+   h.state.set(KEY,{agent:r});
+  }
+  // Recreating the controller must not dispatch or discard the receipt.
+  h.close?.();h.close=S.watchNativeSwitches(h.cx,e=>h.errors.push(String(e)),{workspaceCall:(c:string,p:any)=>h.call(c,p)});
+  await h.drain();expect(count('pane.split')).toBe(1);expect(h.getRecord()).toBeDefined();
+  h.errors=[];press();await h.drain();success('chat',true);
+  expect(count('pane.split')).toBe(2);expect(count('terminal.park')).toBe(1);untouched();
+ }
+});
+
+test('pending, unknown keep, lost, changed geometry or changed Feature never permit stale-placement replay',async()=>{
+ for(const changed of ['pending','unknown-keep','lost','geometry','feature','slot']){
   setup('terminal',true);h.neverApply='pane.split';press();await h.drain();
   const r=h.getRecord();
   if(changed==='pending')r.placementPending=true;
-  if(changed==='legacy')delete r.placementPending;
+  if(changed==='unknown-keep'){delete r.placementPending;r.mode='chat';r.modeTo='terminal';}
+  if(changed==='lost'){r.placement='issued';delete r.placementPending;}
   h.state.set(KEY,{agent:r});
   if(changed==='geometry')h.root('tab').children![0].size={weight:3};
   if(changed==='feature')h.feature.pane='foreign';
+  if(changed==='slot')h.state.set('coordinator.slots',{'feature-f':{feature:'f',space:'space',pane:'foreign',tab:'tab',folder:'/fixture'}});
   h.errors=[];h.neverApply='';press();await h.drain();
   expect(count('pane.split')).toBe(1);expect(count('terminal.park')).toBe(0);expect(h.getRecord()?.phase).toBe('uncertain');untouched();
  }

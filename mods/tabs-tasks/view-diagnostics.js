@@ -19,7 +19,10 @@ export function viewTrace(kind, owner = {}, now = Date.now, at = now()) {
         row.count++;row.ms+=ms;row.maxMs=Math.max(row.maxMs,ms);operations.set(operation,row);
       }
     }
-  }, finish(outcome, error = null) {
+  },
+  /** @param {string} outcome
+   * @param {unknown} [error] */
+  finish(outcome, error = null) {
     if (finished) return; finished = true;
     // Diagnostics must never decide whether a view operation succeeds.
     try {

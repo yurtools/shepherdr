@@ -358,6 +358,18 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     const why = await (compat as any).watch?.press(str(b.question, 300), typeof b.choice === "number" ? b.choice : -1);
     return why ? { ok: false, error: why } : { ok: true };
   }
+  if(b?.type==='answer'&&typeof b.question==='string'&&b.question.startsWith('ca:')) {
+    const registry=compat.codexQuestions;
+    const a=chat(b.chat), row=registry?.snapshot().rows.find(r=>r.id===b.question);
+    if(!registry||!row||(row.address!==a&&row.owner!==a))throw new Error('This question does not belong to the current conversation.');
+    if(b.terminal===true||b.talk===true)return {ok:true};
+    if(b.dismiss===true){registry.dismiss(row.id);return {ok:true};}
+    const answer=typeof b.other==='string'&&b.other.trim()?b.other:
+      Number.isInteger(b.choice)&&b.choice>=0?row.question.choices[b.choice]?.label:null;
+    if(!answer)throw new Error('Choose an answer or enter your own.');
+    await registry.answer(row.id,answer);
+    return {ok:true};
+  }
   if (b?.type === "answer" && typeof b.question === "string" && b.question.startsWith("cq:")) {
     // Codex's own questions (compat.ts codexQuestion): answered on its screen, as a person would
     const a = chat(b.chat);

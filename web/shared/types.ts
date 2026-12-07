@@ -431,6 +431,8 @@ export interface Choice {
 }
 
 export interface Question {
+  /** Nonblocking Codex question; navigation never dismisses it. */
+  asyncCodex?: boolean
   id: string
   title: string
   kind: 'Form' | 'Question' | 'Plan'

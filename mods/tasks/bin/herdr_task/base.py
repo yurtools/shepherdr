@@ -2,6 +2,7 @@
 (hc, herdr-app, git) only in the real environment."""
 
 import io
+import contextlib
 import json
 import os
 import pwd
@@ -159,6 +160,10 @@ def git(cwd, *args):
 
 
 def hc_json(*args):
+    from .core_reads import read
+    handled, value = read(args)
+    if handled:
+        return value
     r = run(["hc", *args, "--json"])
     if r.returncode != 0:
         return None
@@ -166,6 +171,19 @@ def hc_json(*args):
         return json.loads(r.stdout)
     except ValueError:
         return None
+
+
+@contextlib.contextmanager
+def core_reads():
+    """Reuse only observational transport; changed-home tests keep hc guards."""
+    if not_real():
+        yield None
+        return
+    from .core_reads import scoped
+    with scoped() as reads:
+        yield reads
+
+
 APP_HOME = os.path.join(HOME, ".config", "herdr-app")
 # Where a machine that only runs tasks keeps the chat's question-card hook (mods/chat/ask-hook.sh
 # and ask-end.py), synced there beside herdr-task (machines.manifest; launch.ask_hook runs it).

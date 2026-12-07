@@ -1,6 +1,6 @@
 import type { WebFeatures } from "./web-features.ts";
 import { featureChat } from "../web/shared/feature-route.ts";
-import { taskOwner, scopedTask, addressMachine } from "../core/task-owner.js";
+import { taskOwner, scopedTask, addressMachine, liveTaskTerminal, bareSpace } from "../core/task-owner.js";
 import { FIND_LIMITS } from "../core/chat-find.js";
 import { artifactOwner } from "../core/artifact-owner.js";
 // The web app is Shepherdr 2.1's screen (its design, phone layout and motion, kept as they were), fed with
@@ -10,6 +10,7 @@ import { artifactOwner } from "../core/artifact-owner.js";
 // A task id is its ref ("SHEP-7"), "<machine>:<ref>" on another machine, as 2.1 wrote them.
 import { failedOf } from "./send-once.ts";
 import type { Asks } from './asks.ts';
+import type { CodexQuestions } from './codex-questions.ts';
 import type { Snapshot, Place, Task, Need, Section, Machine, Chat, Message, Status, TaskStatus, StepKind, ActivityAnswer, Question, Artifact, SettingSection, Job } from "../web/shared/types.ts";
 import * as T from "../core/tasks.js";
 import * as SPc from "../core/spaces.js";
@@ -290,6 +291,22 @@ export class Compat {
   machineNames = new Map<string, string>();
   /** chat key -> terminal address, from the last build */
   features: WebFeatures | null = null;
+  codexQuestions: CodexQuestions | null = null;
+  /** The existing task/space/Feature scope, independently checked against this live terminal. */
+  codexQuestionBinding(t:any,terminals:Iterable<any>) {
+    const rows=this.rows.filter(r=>!r.machine&&r.worker===t.address&&liveTaskTerminal(t,{machine:null,slug:r.slug,id:r.id},r));
+    if(rows.length!==1)return null;
+    const row=rows[0],space=taskOwner(this.spaceList,null,row.space);
+    if(!space)return null;
+    const candidates=[...terminals].filter(k=>k.address!==t.address&&!k.address.includes('/')&&k.state==='live'&&kindOfTerm(k)&&
+      (row.feature ? k.labels?.['herdr.role']==='feature'&&k.labels?.['herdr.feature']===row.feature&&
+        bareSpace(k.labels?.['herdr.coordinator.space']??k.labels?.['herdr.space'])===bareSpace(row.space)
+        : k.address===space.assistant));
+    // Ambiguous or unavailable owners get no copied card. The scheduler's
+    // authoritative parent_for still owns automatic news delivery.
+    const owner=candidates.length===1?candidates[0].address:undefined;
+    return {task:{slug:row.slug,id:row.id,ref:row.ref,title:row.title,space:bareSpace(row.space),feature:row.feature??null},owner};
+  }
   private chats = new Map<string, string>();
   /** task id -> where herdr-task finds it */
   private worktreeScopes = new Map<string, string>();
@@ -369,7 +386,7 @@ export class Compat {
     const helpers = (this.helperTaskOf(this.addrOf(key), t)?.subagents ?? []).map((h: any) => [h.address, h.status, h.ended]);
     const secrets = this.activeSecrets().filter(a => addresses.has(a.address));
     const fields = [index.newsKey(spaceRows), index.mentions(this.mentionRows(key)).key, index.workerKey,
-      JSON.stringify(helpers), JSON.stringify(secrets)];
+      JSON.stringify(helpers), JSON.stringify(secrets), String(this.codexQuestions?.snapshot().revision??0)];
     return `[${fields.join(",")}]`;
   }
 
@@ -808,7 +825,7 @@ export class Compat {
     // Codex's own questions (request_user_input) waiting on its screen: a card that answers them there (SHEP-91), at
     // the end, in place of its "Asked you" box
     const codexAsk = !featureChat(key) && !t?.labels?.["herdr.feature.binding"] && reader.kind === "codex" && st === "blocked"
-      ? [...items].reverse().find((x: any) => x.kind === "ask") : null;
+      ? [...items].reverse().find((x: any) => x.kind === "ask" && !x.async) : null;
     const codexCard = codexAsk && !codexAsk.closed && codexAsk.questions?.length ? codexAsk : null;
     // an Assistant started from its chat with the person's words: what they asked (data/chat-first, as the window's)
     // the session's first message: the first user item (core/chat-view.js firstUser)
@@ -871,7 +888,7 @@ export class Compat {
       }
       else if (x.kind === "error" && x.text) messages.push({ id: x.id, who: "agent", text: x.text, at: x.at, error: true });
       // its own question asked now shows as its card (at the end), in place of its "Asked you" box, as the window's
-      else if (x.kind === "ask" && !x.closed && (asking || x === codexCard)) continue;
+      else if (x.kind === "ask" && !x.closed && (asking || x === codexCard || x.async && this.codexQuestions?.snapshot().rows.some(r=>r.address===own&&r.questionItemId===x.questionItemId))) continue;
       else if (x.kind === "ask" && x.text) messages.push({ id: x.id, who: "agent", text: x.text, at: x.at, asked: x.closed === "answered" ? "answered" : x.closed ? "dismissed" : "open" });
       else if (x.kind === "news" && x.ref) {
         // a task's news line in its Assistant's chat (<herdr-news task=… event=…>), as it was said
@@ -908,6 +925,14 @@ export class Compat {
     // what the agent asks now, as cards at the end of its chat
     for (const a of addr && !featureChat(key) && !scopedWorker ? this.asks?.of(addr) ?? [] : []) messages.push({ id: `ask:${a.id}`, who: "agent", at: a.at, question: this.question(a, key) });
     if (codexCard) messages.push({ id: `ask:cq:${codexCard.id}`, who: "agent", at: codexCard.at ?? this.observedAt(reader, `ask:${codexCard.id}`), question: codexQuestion(codexCard, key) });
+    for(const row of this.codexQuestions?.snapshot().rows??[]) {
+      if(row.address!==addr&&row.owner!==addr)continue;
+      const question:Question={id:row.id,title:row.question.text,kind:'Question',to:key,choices:row.question.choices.map(codexChoice),
+        other:true,noNote:true,asyncCodex:true,...(row.address!==addr&&row.task?{by:{ref:row.task.ref,title:row.task.title,chat:`t:${row.address}`}}:{})};
+      if(row.state==='open')messages.push({id:`ask:${row.id}`,who:'agent',at:row.at,question});
+      else messages.push({id:`ask:${row.id}`,who:'agent',at:row.at,ended:`${row.task?.ref??'Codex'} · ${row.question.text} · ${
+        row.state==='sending'?'Sending reply…':row.state==='sent'?'Reply sent; waiting for Codex to record it.':row.state==='answered'?'Answered':row.state==='dismissed'?'Dismissed in Herdr':row.error??'Delivery uncertain; check the original conversation.'}`});
+    }
     const secrets = this.activeSecrets();
     for (const a of secrets.filter((x) => !featureChat(key) && !scopedWorker && x.address === addr)) messages.push({ id: `secret:${a.address}:${a.name}`, who: "agent", at: a.at, secret: this.secretAsk(a) } as Message);
     // asks that closed, as the window's quiet lines ("✓ Run: npm test · Allowed in the chat"); a question's own line is

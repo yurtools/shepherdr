@@ -31,9 +31,18 @@ const ask = { id: "synthetic", words: {kind: "permission"} };
 let cardFocused = Boolean(input.self.cardFocused);
 self.cards = {keyed: ask, focus: {is_focused: () => cardFocused}};
 self.asks = input.self.cardRemoved ? [] : [ask];
+const question = {id:"question",words:{kind:"questions"}};
+let questionFocused = Boolean(input.self.questionFocused);
+self.codexCard = () => input.self.questionRemoved ? null : question;
+self.codexCards = {hasFocus: current => questionFocused && current(question)};
+const asyncQuestion = {id:"async-question",words:{kind:"questions"}};
+self.asyncAsks = input.self.asyncQuestionRemoved ? [] : [asyncQuestion];
+self.asyncQuestionCurrent = () => !input.self.asyncQuestionClosed;
+self.asyncCards = {hasFocus: current => Boolean(input.self.asyncQuestionFocused) && current(asyncQuestion)};
 const cx = { timer: { after: (ms, fn) => timers.push([ms, fn]) } };
 obj.refocus.call(self, input.paneFocused, input.showsBox, cx);
 if (input.self.focusCardAfterScheduling) cardFocused = true;
+if (input.self.focusQuestionAfterScheduling) questionFocused = true;
 for (const [, fn] of timers) fn();
 console.log(JSON.stringify({ focus: focusCalls.length, find: findCalls.length }));
 """
@@ -88,6 +97,17 @@ class RefocusKeepsSelection(unittest.TestCase):
         state = {"wasFocused": True, "hadBox": True, "focused": False, "cardFocused": True}
         self.assertEqual(run(state), 0)
         self.assertEqual(run({**state, "cardRemoved": True}), 1)
+
+    def test_question_other_and_keyboard_sink_keep_first_and_periodic_focus(self):
+        self.assertEqual(run({"questionFocused": True}), 0)
+        self.assertEqual(run({"focusQuestionAfterScheduling": True}), 0)
+        periodic = {"wasFocused": True, "hadBox": True, "focused": False, "questionFocused": True}
+        self.assertEqual(run(periodic), 0)
+        self.assertEqual(run({**periodic, "questionRemoved": True}), 1)
+        self.assertEqual(run({"asyncQuestionFocused": True}), 0)
+        self.assertEqual(run({"asyncQuestionFocused": True, "asyncQuestionClosed": True}), 2)
+        self.assertEqual(run({**periodic, "questionFocused": False, "asyncQuestionFocused": True}), 0)
+        self.assertEqual(run({**periodic, "questionFocused": False, "asyncQuestionFocused": True, "asyncQuestionRemoved": True}), 1)
 
 
 class ChatTracksDrags(unittest.TestCase):

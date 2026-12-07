@@ -321,7 +321,7 @@ export function codexQuestions(args) {
   let a = args;
   try { a = typeof a === "string" ? JSON.parse(a) : a; } catch { return []; }
   return (Array.isArray(a?.questions) ? a.questions : []).map((q) => ({
-    text: String(q?.question ?? ""), header: String(q?.header ?? ""),
+    text: String(q?.question ?? q?.title ?? ""), header: String(q?.header ?? ""),
     choices: (Array.isArray(q?.options) ? q.options : []).map((o) => (typeof o === "string" ? { label: o } : { label: String(o?.label ?? ""), ...(o?.description ? { description: String(o.description) } : {}) })).filter((o) => o.label),
   })).filter((q) => q.text);
 }

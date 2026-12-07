@@ -523,3 +523,31 @@ test('suspension retires a painted permission context; even identical recovery n
   const current=actionRow(fresh,ask,'Allow once');down(h,fresh,slot(h,current,'Allow once').center);
   h.v.historyRowClick(fresh,current.id,h.cx,fresh.sizes);expect(h.f.sent).toHaveLength(1);
 });
+
+test('native async Codex cards stay in the working timeline, retain drafts and fence old keyboard frames', () => {
+  const h = host(), req = {tool_name:'AskUserQuestion',tool_input:{questions:[{question:'Keep the old default?',options:[{label:'Keep'},{label:'Change'}]}]}};
+  const ask:any={id:'ca-service-question',questionId:'service-question',at:1772946000001,req,words:asks.words(req),row:{id:'service-question',state:'open',question:{text:'Keep the old default?'},task:{ref:'TASK-1'}}};
+  const source=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8');
+  const method=source.match(/\n  asyncCodexCard\(ask\) \{\n[\s\S]*?\n  \}/)![0];
+  h.v.asyncCodexCard=new Function('linkCtl',`return ({${method}}).asyncCodexCard;`)((id:string,label:string,fn:any)=>({id,label,fn}));
+  h.v.asyncCards=h.f.owner();h.v.asyncCards.host.retainDraft=true;
+  h.v.asyncQuestionBusy=new Set();h.v.asyncQuestionErrors=new Map();h.v.asyncAsks=[ask];
+  h.v.asyncQuestionCurrent=(_ask:any,actionable=true)=>!actionable||ask.row.state==='open';
+  h.v.status=()=> 'working';h.update();
+  expect(h.rows(ask.id).find((s:any)=>s.key==='q0').text).toBe('Keep the old default?');
+  h.rows(ask.id).find((s:any)=>s.key==='q0-other').fn(h.cx);h.update();
+  const box=h.rows(ask.id).find((s:any)=>s.key==='q0-box').state;box.change('Preserve it',h.cx);h.update();
+  expect(h.rows(ask.id).find((s:any)=>s.key==='submit').ctls[0].disabled).toBe(false);
+  const plan=h.v.history.snapshot;h.v.asyncCards.pressed(ask,plan);
+  h.v.asyncCards.sink('codex-async',()=>h.v.historyCurrent(plan));const key=h.f.handlers.at(-1);
+  h.v.asyncQuestionVersion=1;key({key:'escape'},{...h.cx,stop_propagation(){}});
+  expect(h.f.sent).toHaveLength(0);h.update();
+  expect(h.rows(ask.id).find((s:any)=>s.key==='q0-box').state).toBe(box);
+  for(const state of ['sending','sent','uncertain']){
+    ask.row={...ask.row,state};h.v.asyncQuestionVersion++;h.update();
+    expect(h.rows(ask.id).some((s:any)=>s.key==='submit')).toBe(false);
+    expect(h.rows(ask.id).find((s:any)=>s.key==='status').text).not.toContain('answered');
+  }
+  ask.row={...ask.row,state:'open'};h.v.asyncQuestionVersion++;h.update();
+  expect(h.rows(ask.id).find((s:any)=>s.key==='q0-box').state).toBe(box);
+});

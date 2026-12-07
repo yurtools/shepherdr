@@ -10,6 +10,7 @@
 // from one read of /proc, else one ps (macOS) (GitHub #1013: a pgrep per process read every process each
 // time).
 import { codexQuestions } from "./asks.js";
+import { asyncQuestions, questionFrame, questionReplies } from "./codex-questions.js";
 
 import { FIND_RECEIPT } from './session-find.js';
 export { FIND, CODEX_LOG_PICKER, foundLog } from './session-find.js';
@@ -1425,6 +1426,8 @@ export class Conversation {
     // run on its own is done when its task-notification comes.
     this.helpers = new Map();
     this.questions = new Map();
+    // Exact async replies can precede their calls in a retained/partial history.
+    this.asyncReplies = new Map();
     // Claude Code's queue of what was typed while it works, in order: { id, raw, at, text?,
     // images? } (text only for the person's words; a job's end has a place too).
     this.queue = [];
@@ -1453,6 +1456,7 @@ export class Conversation {
     next.pilot = copies.get(this.pilot) ?? this.pilot;
     next.replies = remap(this.replies);
     next.questions = remap(this.questions);
+    next.asyncReplies = new Map(this.asyncReplies);
     next.calls = new Map([...this.calls].map(([k, v]) => [k, steps.get(v)]));
     next.open = new Map(this.open);
     next.waits = new Set(this.waits);
@@ -1506,7 +1510,7 @@ export class Conversation {
 
   done(id, off) {
     const q = this.questions.get(id);
-    if (q) q.closed ??= "dismissed";
+    if (q && !q.async) q.closed ??= "dismissed";
     const s = this.calls.get(id);
     if (s) { s.out = off; this.calls.delete(id); }
     this.waits.delete(id);
@@ -1817,18 +1821,50 @@ export class Conversation {
       if (p.type === "message" && p.role === "user") {
         const items = Array.isArray(p.content) ? p.content : [];
         const kinds = p.internal_chat_message_metadata_passthrough?.content_item_kinds;
-        const words = items.map((it, i) => {
+        const segments = items.map((it, i) => {
           if (it?.type !== "input_text" || typeof it.text !== "string") return "";
-          if (Array.isArray(kinds) && kinds.length === items.length) return kinds[i] === "user.text" ? it.text.trim() : "";
+          if (Array.isArray(kinds) && kinds.length === items.length) {
+            if (kinds[i] === "user.text") return it.text.trim();
+            // Terminal answers are contextual user fragments, not user.text.
+            // Admit only their exact, validated reply envelope; other injected
+            // contexts (and malformed answered-question fragments) stay hidden.
+            return kinds[i] === "user.answered_question" && questionReplies(it.text).length ? it.text.trim() : "";
+          }
           return CODEX_INJECTED.test(it.text) ? "" : it.text.trim();
-        }).filter(Boolean).join("\n\n");
-        const u = words ? cleanUser(words) : null;
+        }).filter(Boolean);
+        // A terminal turn can contain ordinary words alongside several answer
+        // fragments. Parse each independently instead of joining their envelopes.
+        const parsed = segments.map(segment => ({ text: segment, replies: questionReplies(segment) }));
+        const replies = parsed.flatMap(segment => segment.replies);
+        for (const reply of replies) {
+          const question = this.questions.get(reply.questionItemId) ?? this.items.findLast(item => item.async && item.questionItemId === reply.questionItemId);
+          if (question && question.questions[0]?.text !== reply.question && questionFrame(question.questions[0]?.text) !== reply.question) continue;
+          this.asyncReplies.set(reply.questionItemId, reply);
+          if (this.asyncReplies.size > 128) this.asyncReplies.delete(this.asyncReplies.keys().next().value);
+          if (question) { question.closed = "answered"; question.answer = reply.answer; }
+        }
+        const words = segments.join("\n\n");
+        const ordinary = replies.length ? cleanUser(parsed.filter(segment => !segment.replies.length).map(segment => segment.text).join("\n\n")) : null;
+        const u = replies.length ? { ...ordinary, text: parsed.map(segment => segment.replies.length
+          ? segment.replies.map(reply => `${reply.question.split("\n").map(line => `> ${line}`).join("\n")}\n\n${reply.answer}`).join("\n\n")
+          : cleanUser(segment.text)?.text ?? "").filter(Boolean).join("\n\n") } : words ? cleanUser(words) : null;
         if (u) this.user(`u${off}`, { ...u, at: time(l.timestamp) });
       } else if (p.type === "message" && p.role === "assistant") {
         const words = this.agentText((Array.isArray(p.content) ? p.content : []).filter((it) => it?.type === "output_text" && it.text?.trim()).map((it) => it.text.trim()).join("\n\n"));
         if (words) this.push({ kind: "agent", id: `a${off}`, text: words, at: time(l.timestamp), ...this.takeSuggest() });
       } else if ((p.type === "function_call" || p.type === "custom_tool_call" || p.type === "local_shell_call") && p.name !== "wait" && p.name !== "sleep") {
         const cid = String(p.call_id ?? p.id ?? `c${off}`);
+        // Async questions remain open while Codex works. Their immediate tool
+        // receipt is not an answer, and they never use the numbered-screen picker.
+        if (p.name === "request_user_input_async") {
+          for (const item of asyncQuestions(p.arguments ?? p.input, p.call_id)) {
+            if (this.items.some(previous => previous.async && previous.questionItemId === item.questionItemId)) continue;
+            const reply = this.asyncReplies.get(item.questionItemId);
+            if (reply && (reply.question === item.questions[0].text || reply.question === questionFrame(item.questions[0].text))) { item.closed = "answered"; item.answer = reply.answer; }
+            this.asked(item.questionItemId, { ...item, at: time(l.timestamp) });
+          }
+          return;
+        }
         // Codex's own questions (Plan mode): answered in its terminal, shown here as asked.
         if (p.name === "request_user_input") {
           let a = p.arguments;

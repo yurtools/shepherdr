@@ -68,6 +68,7 @@ import { refusal, taskTag, messageBody, replyInstead, steerNow, reactionLine, me
 import { asPerson, sendAsPerson } from "./core/person.js";
 import { foregroundKind, remoteChatIo, remoteConnection, reopenRemote, terminalStamp, sameSession, remoteFailure, REMOTE_UNREADY } from "./core/remote-session.js";
 import { AskCards, linkCtl } from "./cards.js";
+import { CodexQuestions } from "./codex-questions.js";
 import * as strips from "./strips.js";
 import { columnEdges, innerOf as permissionInner, permissionLayout, permissionHeight, permissionHit, COLUMN_PAD } from "./permission-layout.js";
 import { nativePermission, startNativePermission, stopNativeAdvice, pollNativePermission } from "./permission-progress.js";
@@ -582,6 +583,19 @@ export default class Chat extends View {
       chatAbout: () => this.box.focus(),
     }, cx.focus_handle());
     this.codexAsk = null;
+    // Async blue Codex questions have a service-owned reply lifetime. They
+    // never use the numbered blocking modal's keyboard/permission transport.
+    this.codexQuestions = new CodexQuestions();
+    this.asyncQuestionSnapshot = {ready:false, revision:0, rows:[]};
+    this.asyncQuestionCache = new Map();
+    this.asyncQuestionBusy = new Set();
+    this.asyncQuestionErrors = new Map();
+    this.asyncCards = new AskCards({
+      retainDraft: true,
+      reply: (ask, text, cx) => this.answerAsyncCodex(ask, text, cx),
+      navigateTerminal: ask => this.navigateAsyncCodex(ask, "terminal"),
+      navigateChat: ask => this.navigateAsyncCodex(ask, "chat"),
+    }, cx.focus_handle());
     this.shownAsks = new Map();
     // Secrets agents ask for (herdr-secret ask): their masked cards, here and for the workers.
     this.secretCards = new SecretCards();
@@ -654,6 +668,14 @@ export default class Chat extends View {
         receiptSeen=receipt;
         if(receipt?.id&&(!receipt.origin||receipt.origin!==this.myPane())&&this.asks.some(a=>a.id===receipt.id))cx.spawn(async cx=>{await this.readRequests(cx);});
       }
+    });
+    // Reuse the displayed Chat lifecycle; no service reads during render or
+    // while this retained presentation is hidden. The service also observes
+    // workers whose Chat has never been opened.
+    cx.timer.every(2000, cx => {
+      if (this.taskPanelHidden || this.presentationBlocked?.() || this.historyClosed ||
+          this.historical || this.machine || !this.addr || this.asyncQuestionRefreshing) return;
+      cx.spawn(async cx => this.refreshAsyncCodex(cx));
     });
     // An Assistant's chat keeps its tasks current for their news lines (newsLines()): herdr-task's own
     // statuses, the same as the Tasks panel's and the news it sends.
@@ -827,6 +849,9 @@ export default class Chat extends View {
   // asks are released (Codex waits on the hook), so it asks in its terminal instead. Claude's stay
   // on the web's cards: its terminal shows its own prompt meanwhile. A call or a recording ends with it.
   async close(cx) {
+    if (this.chatClosed) return;
+    this.chatClosed = true;
+    this.asyncCards?.keep([]);
     this.askWait?.dispose(); this.logWait?.dispose(); this.voiceWait?.dispose();
     if (this.host) return this.host.close(cx);
     // Snapshot the exact exiting view before history and native handles are
@@ -1447,6 +1472,7 @@ export default class Chat extends View {
     for (const a of this.asks) { yield;out.push(this.askTimelineCard(a, this.cards, askAt(a.id), {who: this.cli()})); }
     const cq = this.codexCard();
     if (cq) out.push({ id: `card:${cq.id}`, at: cq.at, strips: this.codexCards.strips(cq, { who: "Codex" }), owner: this.codexCards, ask: cq, question: true });
+    for (const ask of this.asyncAsks ?? []) { yield; out.push(this.asyncCodexCard(ask)); }
     for (const a of this.sasks ?? []) {
       yield;
       if (!a.kept) out.push({ id: `card:s:${a.name}`, at: this.seenAt(`s:${a.address}|${a.name}`), strips: this.secretCards.strips(a, { who: this.cli() }) });
@@ -1552,12 +1578,163 @@ export default class Chat extends View {
   // the card keeps its picks.
   codexCard() {
     if (this.kind !== "codex" || this.status() !== "blocked") return null;
-    const x = [...(this.conv?.items ?? [])].reverse().find((i) => i.kind === "ask");
+    const x = [...(this.conv?.items ?? [])].reverse().find((i) => i.kind === "ask" && !i.async);
     if (!x || x.closed || !x.questions?.length) return null;
     if (this.codexAsk?.item === x) return this.codexAsk;
     const req = { tool_name: "AskUserQuestion", tool_input: { questions: x.questions.map((q) => ({ question: q.text, header: q.header, multiSelect: false, options: q.choices })) } };
     this.codexAsk = { id: `cq-${x.id}`, at: x.at ?? Date.now(), item: x, req, words: words(req) };
     return this.codexAsk;
+  }
+
+  asyncQuestionRows() {
+    if (this.machine || this.historical || !this.addr) return [];
+    const by = this.workerTasks();
+    return (this.asyncQuestionSnapshot?.rows ?? []).filter(row => this.asyncQuestionInScope(row,by));
+  }
+
+  asyncQuestionInScope(row, by = this.workerTasks()) {
+    if (this.machine || this.historical || !this.addr) return false;
+    if (row.address === this.addr) return this.kind === "codex";
+    const task = by.get(row.address);
+    return row.owner === this.addr && !!task && !!row.task && row.task.ref === task.ref &&
+      (row.task.space ?? null) === (task.space ?? task.queue?.space ?? null) &&
+      (row.task.feature ?? null) === (task.feature ?? null);
+  }
+
+  asyncQuestionBinding(row) {
+    return JSON.stringify([row.id,row.address,row.questionItemId,row.question,row.task,row.owner]);
+  }
+
+  asyncCodexAsks() {
+    const scope = this.copiedAskScope(), asks = [], keep = [];
+    for (const row of this.asyncQuestionRows()) {
+      if (["answered","dismissed"].includes(row.state)) continue;
+      let ask = this.asyncQuestionCache.get(row.id);
+      const binding = this.asyncQuestionBinding(row);
+      if (!ask || ask.binding !== binding || ask.scope !== scope) {
+        if (ask) this.asyncCards.drop(ask);
+        const req = {tool_name:"AskUserQuestion",tool_input:{questions:[{
+          question:row.question.text,header:row.question.header,multiSelect:false,options:row.question.choices ?? []
+        }]}};
+        ask = {id:`ca-${row.id}`,questionId:row.id,at:row.at,terminal:row.address,
+          req,words:words(req),binding,scope};
+        this.asyncQuestionCache.set(row.id,ask);
+      }
+      ask.row = row;
+      keep.push(ask.id); asks.push(ask);
+    }
+    // A reader can briefly stop publishing a source while its next receipt
+    // is verified. Absence is unavailable, not an answer or dismissal: retain
+    // the draft in the unchanged task scope, but asyncQuestionCurrent fences it.
+    const present = new Set((this.asyncQuestionSnapshot?.rows ?? []).map(row=>row.id));
+    const by = this.workerTasks();
+    for (const [id,ask] of this.asyncQuestionCache) {
+      if (!present.has(id) && ask.scope === scope && this.asyncQuestionInScope(ask.row,by)) {
+        keep.push(ask.id); asks.push(ask);
+      }
+    }
+    this.asyncCards.keep(keep);
+    for (const [id,ask] of this.asyncQuestionCache) if (!keep.includes(ask.id)) {
+      this.asyncQuestionCache.delete(id); this.asyncQuestionErrors.delete(id);
+    }
+    return asks;
+  }
+
+  asyncQuestionCurrent(ask, actionable = true) {
+    if (this.chatClosed || this.historyClosed || this.swapping || this.taskPanelHidden || this.presentationBlocked?.() || this.presentationVerified?.() === false ||
+        ask.scope !== this.copiedAskScope() || this.asyncQuestionCache.get(ask.questionId) !== ask) return false;
+    const row = this.asyncQuestionRows().find(row => row.id === ask.questionId);
+    if (!row || this.asyncQuestionBinding(row) !== ask.binding) return false;
+    return !actionable || this.asyncQuestionSnapshot.ready && Date.now() - (this.asyncQuestionRefreshedAt ?? 0) < 6500 &&
+      row.state === "open" && !this.asyncQuestionBusy.has(row.id);
+  }
+
+  async refreshAsyncCodex(cx) {
+    if (this.asyncQuestionRefreshing) return;
+    this.asyncQuestionRefreshing = true;
+    const scope = this.copiedAskScope();
+    try {
+      await this.codexQuestions.refresh(cx,this.addr);
+      if (this.historyClosed || this.copiedAskScope() !== scope) return;
+      const snapshot = this.codexQuestions.snapshot();
+      this.asyncQuestionRefreshedAt = Date.now();
+      const stamp = JSON.stringify(snapshot);
+      if (stamp !== this.asyncQuestionStamp) {
+        this.asyncQuestionSnapshot = snapshot; this.asyncQuestionStamp = stamp;
+        this.asyncQuestionVersion = (this.asyncQuestionVersion ?? 0) + 1;
+        cx.notify();
+      }
+    } catch {
+      if (!this.historyClosed && this.copiedAskScope() === scope && this.asyncQuestionSnapshot.ready) {
+        this.asyncQuestionSnapshot = {...this.asyncQuestionSnapshot,ready:false};
+        this.asyncQuestionStamp = null;
+        this.asyncQuestionVersion = (this.asyncQuestionVersion ?? 0) + 1;
+        cx.notify();
+      }
+    } finally { this.asyncQuestionRefreshing = false; }
+  }
+
+  navigateAsyncCodex(ask, mode) {
+    if (!this.asyncQuestionCurrent(ask,false)) return;
+    // Navigation never sends an answer or dismisses the question. Owner
+    // Chat about this always targets the original asking worker.
+    if (ask.terminal === this.addr) {
+      if (mode === "terminal") this.toTerminal(); else this.box.focus();
+    } else openTaskThread(ask.terminal,ask.row.task.ref,ask.row.task.title,mode);
+  }
+
+  answerAsyncCodex(ask, text, cx) {
+    let decision;
+    try { decision = JSON.parse(text).hookSpecificOutput?.decision; } catch { return; }
+    if (!decision || !this.asyncQuestionCurrent(ask)) return;
+    const answer = decision.updatedInput?.answers?.[ask.row.question.text];
+    const dismiss = !decision.updatedInput?.answers;
+    if (!dismiss && (typeof answer !== "string" || !answer.trim())) return;
+    const id = ask.questionId, presentation = this.presentationState?.().token ?? null;
+    this.asyncQuestionBusy.add(id); this.asyncQuestionErrors.delete(id);
+    this.asyncQuestionVersion = (this.asyncQuestionVersion ?? 0) + 1;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        if (this.presentationCurrent?.(presentation) === false || !this.asyncQuestionCurrent(ask,false)) return;
+        if (dismiss) await this.codexQuestions.dismiss(id,cx);
+        else await this.codexQuestions.answer(id,answer,cx);
+        if (!this.historyClosed && this.copiedAskScope() === ask.scope) {
+          // A concurrent refresh may still be in flight. Publish the action's
+          // authoritative client snapshot before dropping the local send guard.
+          this.asyncQuestionSnapshot = this.codexQuestions.snapshot();
+          this.asyncQuestionStamp = JSON.stringify(this.asyncQuestionSnapshot);
+        }
+      } catch (error) {
+        if (!this.historyClosed) this.asyncQuestionErrors.set(id,String(error?.message ?? "Reply could not be sent. Refresh before trying again."));
+      } finally {
+        this.asyncQuestionBusy.delete(id);
+        this.asyncQuestionVersion = (this.asyncQuestionVersion ?? 0) + 1;
+        await this.refreshAsyncCodex(cx);
+        if (!this.historyClosed) cx.notify();
+      }
+    });
+  }
+
+  asyncCodexCard(ask) {
+    const row = ask.row, ready = this.asyncQuestionCurrent(ask);
+    const busy = this.asyncQuestionBusy.has(row.id) || row.state === "sending";
+    let parts;
+    if (ready) {
+      parts = this.asyncCards.strips(ask,{who:row.task?.ref ?? "Codex",chatHint:"Open the asking agent’s Chat."});
+    } else {
+      const status = busy ? "Sending reply…" : !this.asyncQuestionCurrent(ask,false) ? "Questions unavailable · refresh" : row.state === "sent" ? "Reply sent · awaiting Codex" :
+        row.state === "uncertain" ? "Reply delivery uncertain · check the original terminal before replying again" : "Questions unavailable · refresh";
+      parts = [
+        {key:"head",kind:"head",who:row.task?.ref ?? "Codex",neutral:true,links:this.asyncQuestionCurrent(ask,false) ? [
+          linkCtl(`async-terminal-${row.id}`,"Open terminal",()=>this.navigateAsyncCodex(ask,"terminal"))] : []},
+        {key:"title",kind:"title",text:row.question.text},
+        {key:"status",kind:"status",text:status,attention:false}
+      ];
+    }
+    const error = this.asyncQuestionErrors.get(row.id) ?? row.error;
+    if (error) parts.push({key:"error",kind:"text",tone:"muted",text:error});
+    return {id:`card:${ask.id}`,at:ask.at,owner:this.asyncCards,ask,question:true,strips:parts};
   }
 
   // The card's answer (as a hook's would be: core/asks.js answers() or a refusal) pressed on
@@ -4535,7 +4712,7 @@ export default class Chat extends View {
       this.width,this.column(),zoomOf(),this.findQuery(),tasks.links,tasks.workers,this.reach,
       this.historyRevision??0,this.firstTask,this.taskRef,this.machine,this.remoteTaskError??false,this.historical,this.t?.template,this.t?.cwd,this.t?.foreground?.cwd,
       this.t?.labels?.["herdr.task"],this.t?.labels?.["herdr.role"],this.t?.labels?.["herdr.space"],this.t?.labels?.["herdr.coordinator.space"],
-      screenSig,machineSig,this.asks,
+      screenSig,machineSig,this.asks,this.asyncQuestionVersion ?? 0,
       JSON.stringify((this.wasks??[]).map(a=>[a.id,a.terminal,a.ref,a.secret?.kept,a.requestHash,a.approval,a.inboxRevision,a.stale,a.inboxIdentity,a.taskBinding,
         a.words?.kind==="permission" ? permissionTaskKey(by.get(a.terminal)) : null])),
       ...(this.wasks??[]).filter(a=>a.words?.kind==="permission"),
@@ -4550,7 +4727,7 @@ export default class Chat extends View {
     // identifies the displayed source.
     return [this.historyTaskInputs().news,this.conv,this.start,this.pending,this.pending?.length,this.replied,this.note,
       this.status(),this.arts,this.askEnds,this.loadingEarlier,this.historySourceRevision??0,
-      this.cards?.revision,this.workerCards?.revision,this.codexCards?.revision,this.secretCards?.revision,
+      this.cards?.revision,this.workerCards?.revision,this.codexCards?.revision,this.asyncCards?.revision,this.secretCards?.revision,
       dayOf(Date.now())];
   }
 
@@ -4694,6 +4871,7 @@ export default class Chat extends View {
 
   historyKeyCurrent(plan, ask, owner, paintedPermissions) {
     if (!this.historyCurrent(plan)||paintedPermissions?.get("authority")!==this.decisionRevision||!this.decisionsReady()) return false;
+    if (owner === this.asyncCards) return this.asyncQuestionCurrent(ask);
     if (ask.words?.kind !== "permission") return owner===this.workerCards?this.askDecisionCurrent(ask,true):owner!==this.cards||this.askDecisionCurrent(ask,false);
     if (owner.keyedFrame?.owner !== plan.owner || owner.keyedFrame?.scope !== plan.scope) return false;
     const row = plan?.index.get(`cs:card:${ask.id}:head`);
@@ -6816,8 +6994,13 @@ export default class Chat extends View {
     const dialog = dialogHolds(shared(KEY_HOLDER));
     // A click in a card intentionally gives its keyboard sink the keys. A
     // delayed composer refocus (including on the first focus of the pane)
-    // must not steal Escape from a still-open permission card.
-    const cardFocused = () => [this.cards, this.workerCards, this.codexCards].some(c => {
+    // must not steal focus from a still-open permission or question card.
+    const cardFocused = () => [this.cards,this.workerCards,this.codexCards,this.asyncCards].some(c => c?.hasFocus?.(ask => {
+        if (ask.words?.kind !== "questions") return false;
+        return c === this.cards ? this.asks?.some(a=>a.id===ask.id)
+          : c === this.workerCards ? this.wasks?.some(a=>a.id===ask.id) && !this.answeredAsks?.has(ask.id)
+          : c === this.codexCards ? this.codexCard()?.id===ask.id : this.asyncAsks?.includes(ask) && this.asyncQuestionCurrent(ask);
+      })) || [this.cards, this.workerCards, this.codexCards].some(c => {
       const ask = c?.keyed;
       if (ask?.words?.kind !== "permission" || !c.focus?.is_focused?.()) return false;
       if (c.keyedFrame && (c.keyedFrame.owner !== this.history || c.keyedFrame.scope !== this.history?.scope ||
@@ -7089,6 +7272,7 @@ export default class Chat extends View {
     this.sizeBox();
     // An Assistant's chat: its tasks' workers' asks, before the rows (their live rows say so).
     this.wasks = this.workerAsks(cx);
+    this.asyncAsks = this.asyncCodexAsks();
     // Secrets asked for: this agent's, and its workers' (shown with their asks); another machine's
     // agents using one are answered from here (secrets.js serveRemote()).
     this.sasks = this.addr && !this.historical ? this.secretCards.items(this.addr) : [];
@@ -7241,6 +7425,7 @@ export default class Chat extends View {
         .child(this.cards.sink("own",ask=>this.historyKeyCurrent(prepared,ask,this.cards,paintedPermissions)))
         .child(this.workerCards.sink("worker",ask=>this.historyKeyCurrent(prepared,ask,this.workerCards,paintedPermissions)))
         .child(this.codexCards.sink("codex",ask=>this.historyKeyCurrent(prepared,ask,this.codexCards,paintedPermissions)))
+        .child(this.asyncCards.sink("codex-async",ask=>this.historyKeyCurrent(prepared,ask,this.asyncCards,paintedPermissions)))
         .when(!this.pinned, (el) => {
           // Scrolled up: a card waiting below what's shown is pointed to; else the newest.
           const below = prepared.cards.filter(i=>i >= (this.range?.end??rows.length));

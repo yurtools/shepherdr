@@ -31,6 +31,7 @@ import { windowSection, setWindow, offList, offPlugins } from "./window.ts";
 import { record, deleteAll, note as noteUsage, followSwitch, isOn as insightsOn, logLines } from "./usage.ts";
 import { insightsSummary } from "./voice-data.ts";
 import { Chats } from "./chats.ts";
+import { CodexQuestions } from "./codex-questions.ts";
 import { act, refreshChatRead, findMachines, hc as hcRun } from "./actions.ts";
 import { rebootAction } from "./reboot-ui.ts";
 import { AgentWatch } from "./watch.ts";
@@ -144,6 +145,12 @@ if(compat.features) setInterval(()=>compat.features?.refreshAll(),8000);
 live.chats = new Chats(hub);
 live.compat = compat;
 compat.reader = (a) => live.chats?.reader(a) ?? null;
+const codexQuestions = new CodexQuestions(hub,live.chats,{
+  binding:t=>compat.codexQuestionBinding(t,hub.terminals.values()),
+  changed:()=>{live.chats?.refreshAll();},
+});
+compat.codexQuestions=codexQuestions;
+codexQuestions.start();
 // the chat scrolled to its top: the page before (as the window's loadEarlier)
 (compat as any).earlier = (a: string) => live.chats?.earlier(a);
 const push = new Push(() => (me ? webOrigin(me.dns, hp) : "https://herdr.dev"));
@@ -349,7 +356,7 @@ const snapshotOf = (b: Parameters<NonNullable<typeof model.onBuild>>[0]) => live
     (SPm.machineOrderOf as any)(model.value("spaces-chat")), (m: { name: string; here: boolean }) => (m.here ? null : m.name)),
 })));
 // Live reconciles watched chat dependencies after Compat takes the snapshot.
-model.onBuild = snapshotOf;
+model.onBuild = b=>{snapshotOf(b);codexQuestions.sync();};
 model.start();
 
 // The Web add-on (Shepherdr settings > Window > Add-ons, Everywhere's "off" in ~/.config/shepherdr/settings.json): off, the web
@@ -764,6 +771,18 @@ const server = Bun.serve<{ who: string }>({
       return srv.upgrade(req, { data: { who: pass.who, voice: { key, resume } } as any }) ? undefined : new Response("upgrade failed", { status: 400 });
     }
     if (socket) return srv.upgrade(req, { data: { who: pass.who } }) ? undefined : new Response("upgrade failed", { status: 400 });
+    if(path==='/api/codex-questions') {
+      try {
+        if(req.method==='GET')return json(codexQuestions.snapshot(url.searchParams.get('address')??undefined));
+        if(req.method!=='POST')return json({error:'Method not supported.'},405);
+        const body=await req.json();
+        if(typeof body?.id!=='string'||body.id.length>100)throw new Error('Choose a current Codex question.');
+        if(body.op==='dismiss'){codexQuestions.dismiss(body.id);return json(codexQuestions.snapshot(typeof body.viewAddress==='string'?body.viewAddress:undefined));}
+        if(body.op!=='answer'||typeof body.answer!=='string'||body.answer.length>16000)throw new Error('Enter a supported question answer.');
+        await codexQuestions.answer(body.id,body.answer);
+        return json(codexQuestions.snapshot(typeof body.viewAddress==='string'?body.viewAddress:undefined));
+      }catch(error){return json({error:(error as Error).message},409);}
+    }
     if (path === "/api/me") return json({ login: pass.who, via: pass.via, machine: me?.host ?? null, link: ownLink(), version: VERSION, off: offPlugins() });
     if (path === "/api/state" && req.method === "GET") return json(store.doc.version ? store.doc : await store.load());
     if (path === "/api/state" && req.method === "POST") {

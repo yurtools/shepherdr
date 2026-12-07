@@ -156,3 +156,6 @@ core/core-observation.js: chat tabs-tasks spaces-chat
 view-diagnostics.js: chat tabs-tasks
 
 core/role-restart.js: chat newspace shepherdr-settings coordinator menu-tasks new-menu-tasks spaces-chat tabs-tasks tasks workspace-sessions workspace-launchers pane-chat workspace-agents workspace-restarts
+
+core/codex-questions.js: chat
+codex-questions.js: chat

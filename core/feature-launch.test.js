@@ -101,7 +101,7 @@ function fixture() {
   t.labels['herdr.resume']=JSON.stringify({core:alpha.owner,owner:Object.fromEntries(Object.entries(bindingOf(t)).slice(0,8)),created:identity.created,pid:identity.pid,agent_pid:identity.foreground,kind:identity.kind,cwd:folder,session,log:path,argv});
  };
  const recover=async(on,args)=>{
-  if(on===alpha.machine&&args[1]==='reboot-admission')return ok({version:1,owner:alpha.owner,hold:null,claim:null,epoch:0});
+  if(on===alpha.machine&&args[1]==='reboot-admission')return ok({version:1,admissionMode:'scoped',owner:alpha.owner,hold:null,claim:null,epoch:0});
   commands.push(['recover',on,args[0]]);
   if(on!==alpha.machine||args[1]!=='_remote-session')throw Error('Wrong owner helper');
   const req=JSON.parse(args[2]);

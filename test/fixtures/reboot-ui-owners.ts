@@ -36,13 +36,13 @@ export function fakeOwners(){
   const candidate=(o:any)=>{
     const pending=lanes.filter(l=>o.lanes[l]===null)
     return {operation:o.hold||pending.length?(o.hold??o.last)?.operation:null,held:!!o.hold,cancelled:!!o.hold?.cancelled,lanes:pending,
-      blocked:o.claim&&(o.hold||pending.length||o.claim.startupInvalidated)?'Outstanding '+o.claim.kind+' claim ('+o.claim.phase+'). Inspect its exact outcome.':o.cleanupBlocked??null}
+      blocked:o.cleanupBlocked??null}
   }
-  const admission=(id:string,o:any)=>({version:1,owner:id,epoch:o.epoch,revision:o.revision,hold:o.hold,claim:o.claim,pendingRestarts:o.pendingRestarts??[],last:o.last,startupRecovery:o.startupRecovery,automaticPending:lanes.filter(l=>o.lanes[l]===null),...(o.oldHelper?{}:{cleanup:candidate(o)})})
-  const reply=(id:string,o:any,p:any,fresh=false)=>({version:1,owner:id,epoch:o.epoch,plan:copy(p),hold:o.hold,claim:o.claim,pendingRestarts:o.pendingRestarts??[],
-    observation:fresh?observation(id,o):null,ready:fresh&&!!o.hold&&!o.hold.cancelled&&!o.claim&&!p.drift&&!o.unknown.length&&o.targets.every((t:any)=>t.state==='verified-stopped')&&(p.mode===CHECKPOINT||!!p.confirmation),priorUnknown:[],priorUncertain:[]})
+  const admission=(id:string,o:any)=>({version:1,admissionMode:"scoped",admissionDrained:!o.launchPending&&!o.claim?.legacyUnscoped,owner:id,epoch:o.epoch,revision:o.revision,hold:o.hold,claim:o.claim,pendingRestarts:o.pendingRestarts??[],last:o.last,startupRecovery:o.startupRecovery,automaticPending:lanes.filter(l=>o.lanes[l]===null),...(o.oldHelper?{}:{cleanup:candidate(o)})})
+  const reply=(id:string,o:any,p:any,fresh=false)=>({version:1,owner:id,epoch:o.epoch,plan:copy(p),hold:o.hold,claim:o.claim,admissionDrained:!o.launchPending&&!o.claim?.legacyUnscoped,restartRecoveryError:o.restartRecoveryError??null,pendingRestarts:o.pendingRestarts??[],
+    observation:fresh?observation(id,o):null,ready:fresh&&!!o.hold&&!o.hold.cancelled&&!o.claim&&!o.launchPending&&!o.pendingRestarts?.length&&!o.restartRecoveryError&&!p.drift&&!o.unknown.length&&o.targets.every((t:any)=>t.state==='verified-stopped')&&(p.mode===CHECKPOINT||!!p.confirmation),priorUnknown:[],priorUncertain:[]})
   const result=(v:any,code=0)=>({code,stdout:JSON.stringify(v),stderr:''})
-  const refuse=(error:string)=>result({version:1,error},1)
+  const refuse=(error:string)=>result({version:1,admissionMode:'scoped',error},1)
   const io={
     hc:async(args:string[])=>{if(args.join(' ')==='server status --json')return result({core:{id:'core-local'}});if(args.join(' ')==='machine ls --json')return result(links());throw Error('Unexpected fake hc command')},
     invoke:async(argv:string[],on:string|null)=>{
@@ -66,15 +66,15 @@ export function fakeOwners(){
           if(o.hold||p.revision!==o.revision)return refuse('Changed admission')
           o.epoch++;o.hold={operation:p.operation,cancelled:false};o.lanes=Object.fromEntries(lanes.map(l=>[l,null]));o.revision++
         } else if(p.op==='cancel'){
-          if(o.hold?.operation!==p.operation)return refuse('Wrong hold');o.hold.cancelled=true;o.revision++
+          if(o.hold?.operation!==p.operation)return refuse('Wrong hold');o.last={operation:p.operation,cancelled:true};o.hold=null;o.lanes=Object.fromEntries(lanes.map(l=>[l,o.epoch]));o.revision++
         } else if(p.op==='release'){
-          if(o.hold?.operation!==p.operation||o.claim)return refuse('Wrong hold or claim');o.last={operation:p.operation};o.hold=null;o.revision++
+          if(o.hold?.operation!==p.operation)return refuse('Wrong hold');o.last={operation:p.operation};o.hold=null;o.lanes=Object.fromEntries(lanes.map(l=>[l,o.epoch]));o.revision++
         } else if(p.op==='rearm'){
           if(o.hold||o.last?.operation!==p.operation||o.claim)return refuse('Wrong release');o.lanes[p.lane]=1;o.revision++
         } else if(p.op==='cleanup'){
           const c=candidate(o)
           const reason=refuseCleanup?'Live execution lock is busy.':c.blocked|| (p.operation!==c.operation||p.revision!==o.revision||p.held!==c.held||JSON.stringify(p.lanes)!==JSON.stringify(c.lanes)?'The exact hold changed.':null)
-          if(reason)return result({version:1,owner:id,cleanupRefused:reason})
+          if(reason)return result({...admission(id,o),cleanupRefused:reason})
           o.last={...(o.last??{}),operation:p.operation,cleanup:{operation:p.operation,revision:p.revision,held:p.held,lanes:p.lanes}}
           o.hold=null;for(const l of p.lanes)o.lanes[l]=1;o.revision++
           if(loseCleanup)throw Error('Lost cleanup reply')
@@ -83,9 +83,9 @@ export function fakeOwners(){
       }
       if(!argv[2].includes('reboot-control'))throw Error('Unexpected fake command')
       if(p.op==='freeze'){
-        if(o.hold?.operation!==p.operation||o.hold.cancelled||o.claim)return refuse('Hold unavailable')
+        if(o.hold?.operation!==p.operation||o.hold.cancelled||p.mode===STOP_NOW&&(o.launchPending||o.claim||o.pendingRestarts?.length))return refuse('Hold unavailable')
         if(id==='core-old'&&p.mode===STOP_NOW)return refuse('No reviewed compatible owner terminal-stop contract')
-        const plan={owner:core(id),operation:p.operation,plan:p.plan,epoch:o.epoch,mode:p.mode,counts:counts(o),capability:{available:id!=='core-old',atomic:false},exactCapability:{available:false},uncertain:o.unknown,targets:copy(o.targets.filter((t:any)=>t.state!=='verified-stopped')),confirmation:null,drift:false,reason:null}
+        const plan={owner:core(id),operation:p.operation,plan:p.plan,epoch:o.epoch,mode:p.mode,counts:counts(o),capability:{available:id!=='core-old',atomic:false},handoffCapability:{available:!!o.handoffAvailable,atomic:false},exactCapability:{available:false},uncertain:o.unknown,targets:copy(o.targets.filter((t:any)=>t.state!=='verified-stopped')),confirmation:null,drift:false,reason:null}
         o.plans[p.plan]=plan;o.plan=p.plan;o.drift=false
         return result(reply(id,o,plan,true))
       }
@@ -99,12 +99,16 @@ export function fakeOwners(){
       }
       if(p.op==='confirm'){
         const entry=p.confirmation?.scope.find((x:any)=>x.owner===id)
-        if(plan.mode!==STOP_NOW||plan.drift||o.claim||o.hold?.operation!==p.operation||o.hold.cancelled||p.confirmation.risk!==STOP_RISK||entry?.plan!==p.plan||JSON.stringify(entry?.targets)!==JSON.stringify(plan.targets.map((t:any)=>t.identity).sort()))return refuse('Stale confirmation')
+        if(plan.mode!==STOP_NOW||plan.drift||o.claim||o.launchPending||o.pendingRestarts?.length||o.hold?.operation!==p.operation||o.hold.cancelled||p.confirmation.risk!==STOP_RISK||entry?.plan!==p.plan||JSON.stringify(entry?.targets)!==JSON.stringify(plan.targets.map((t:any)=>t.identity).sort()))return refuse('Stale confirmation')
         plan.confirmation=copy(p.confirmation)
       }else if(p.op==='stop'){
         if(plan.drift||o.hold?.cancelled||!t||t.state!=='requested'||t.dispatch!=='none'||JSON.stringify(p.confirmation)!==JSON.stringify(plan.confirmation))return refuse('Not dispatchable')
         if(loseStop){o.claim={kind:'reboot-stop',phase:'uncertain',token:t.identity};t.state='unknown';t.dispatch='uncertain';plan.drift=true;throw Error('Lost stop reply')}
         t.state='verified-stopped';t.dispatch='receipted';o.targets.find((x:any)=>x.identity===t.identity).state='verified-stopped'
+      }else if(p.op==='request-handoff'){
+        if(plan.mode!==CHECKPOINT||!plan.handoffCapability?.available||!t||t.handoff&&t.handoff.state!=='not-dispatched')return refuse('No handoff target');
+        t.handoff={state:o.loseHandoff?'unknown':'delivered',at:1};
+        if(o.loseHandoff)throw Error('Lost handoff response');
       }else if(p.op==='checkpoint'){
         if(plan.mode!==CHECKPOINT||!t||o.hold?.cancelled)return refuse('No manual report')
         t.state=p.stage
@@ -112,7 +116,7 @@ export function fakeOwners(){
         if(o.hold||o.last?.operation!==p.operation||t?.state!=='verified-stopped'||t.resume!=='pending')return refuse('Resume unavailable')
         t.resume={state:'verified'}
       }else if(p.op==='abandon'){
-        if(!o.hold?.cancelled||!o.claim||p.inspected!==true)return refuse('Unknown claim')
+        if((o.hold&&!o.hold.cancelled)||!o.claim||p.inspected!==true)return refuse('Unknown claim')
         o.claim=null
       }else throw Error('Unexpected fake control op: '+p.op)
       return result(reply(id,o,plan))

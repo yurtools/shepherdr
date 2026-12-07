@@ -27,9 +27,9 @@ mock.module('herdr',()=>fakeHerdr({
   if(bin==='sh'&&args[2]==='managed-admission'){
    const req=JSON.parse(args[3]),owner=m?'core-'+m:'fixture-local';
    calls.push(['admission',m,req.op]);
-   if(req.op==='claim')return okay({version:1,owner,epoch:0,token:'fixture'});
-   if(req.op==='dispatch'){runs.push(req.argv);return okay({version:1,owner,epoch:0,result:okay({address:'t1',first_message:{sent:firstSent}})});}
-   return okay({version:1,owner,epoch:0});
+   if(req.op==='claim')return okay({version:1,admissionMode:"scoped",owner,epoch:0,token:'fixture'});
+   if(req.op==='dispatch'){runs.push(req.argv);return okay({version:1,admissionMode:"scoped",owner,epoch:0,result:okay({address:'t1',first_message:{sent:firstSent}})});}
+   return okay({version:1,admissionMode:"scoped",owner,epoch:0});
   }
   if(bin==='sh'&&args[1].includes('agent-profiles.json')){calls.push(['profiles',m]);return okay({profiles:profiles.get(m)??[]});}
   if(bin==='sh'&&args[2]==='defaults'){
@@ -40,6 +40,7 @@ mock.module('herdr',()=>fakeHerdr({
   }
   if(bin==='sh'&&args[1].includes('cat "$dir/$1.md"'))return okay('---\ncommand: claude\n---\nAssistant instructions.');
   if(bin==='sh'&&args[1].includes('printf "%s" "$2"')){written.push([m,args[4]]);return okay();}
+  if(bin==='python3'&&args[0].endsWith('/approval-policy.py')&&args[1]==='launch')return okay({argv:JSON.parse(args[args.indexOf('--argv')+1])});
   if(bin==='sh'&&args[2]==='approval-launch'){
    calls.push(['approval',m,args.slice(3)]);
    return okay({argv:JSON.parse(args[args.indexOf('--argv')+1])});

@@ -1,10 +1,8 @@
-"""Owner-local managed admission, independently of resource/queue settings.
+"""Explicit reboot launch pause with independent target-scoped attempts.
 
-The journal lock is *never* held across a task/catalog/tick lock, subprocess,
-or controller call. A durable claim spans the operation instead. The hold
-linearizes at the journal write, so a prior admitted operation may complete
-but is visible until its receipt is settled. No lease or timeout clears a
-claim; controller death is not proof that a dispatch didn't occur.
+The short journal transaction linearizes launch admission with preparation.
+Ordinary operations never own a machine-wide slot or execution lock. Unknown
+outcomes remain durable against their particular target, not unrelated work.
 """
 import contextlib
 import contextvars
@@ -24,39 +22,21 @@ from . import base
 
 VERSION = 1  # external owner protocol
 CONTROL_JOURNAL_VERSION = 2  # old helpers must refuse, not expose/replay private control history
+SCOPED_JOURNAL_VERSION = 4
 STARTUP_JOURNAL_VERSION = 3  # old helpers must not dispatch/settle a startup-invalidated claim
 LANES = ('scheduler', 'native', 'first-send', 'advice', 'recovery', 'news', 'autopilot')
-# Same-core rearm is explicit; verified new-core startup can retire disarms.
-# Old pending delivery/recovery is never replayed.
+# Cancellation restores reboot-specific lanes with an intent cutoff.
+# The legacy rearm API remains for old released/disarmed journals.
 REARMABLE = LANES
 DENIED = 'This machine is preparing for reboot. Managed starts are held.'
 DISARMED = 'Automatic managed work needs deliberate rearming after preparation.'
-BUSY = 'Another managed operation is unresolved on this owner. Inspect admission status before retrying.'
-SCHEDULER_PASSES = ('task-tick', 'scheduler-pass')
-TASK_HANDOFF = ('task-add', 'task-start', 'task-merge', 'task-accept')
-# Owner task calls have a 30 s outer window budget (linked actions also
-# have a pending-job receipt). Allow a normal scheduler round to finish,
-# not an unbounded wait on a slow provider or an unresolved journal.
-HANDOFF_WAIT = 20
+BUSY = 'A reboot-control action is still executing. Retry after it finishes.'
 _current = contextvars.ContextVar('managed_admission', default=None)
 _expected = contextvars.ContextVar('managed_expected_owner', default=None)
 
 
 class Refused(base.Fail):
     pass
-
-
-def busy_message(d):
-    """Attribute an unresolved effect without exposing commands or account paths."""
-    c = d.get('claim') or {}
-    if c.get('kind') == 'role-restart' and re.fullmatch(r'[0-9a-f]{12}', str(c.get('operation', ''))):
-        old = c.get('old')
-        target = f' for {old}' if isinstance(old, str) and re.fullmatch(r't[0-9a-z]+', old) else ''
-        return (f"Agent restart{target} needs recovery ({c['operation']}, {c.get('phase', 'unknown')}). "
-                "Open Restart recovery in managed agent controls to inspect this attempt.")
-    if c:
-        return BUSY + f" Pending effect: {c.get('kind', 'unknown')} ({c.get('phase', 'unknown')})."
-    return BUSY
 
 
 def directory():
@@ -68,7 +48,7 @@ def directory():
 
 
 def initial():
-    return dict(version=VERSION, owner=None, hold=None, revision=0, epoch=0, claim=None,
+    return dict(version=SCOPED_JOURNAL_VERSION, attempts={}, owner=None, hold=None, revision=0, epoch=0, claim=None,
                 lanes={lane: 0 for lane in LANES}, last=None, recent=[])
 
 
@@ -82,7 +62,7 @@ def identifier(value):
 
 
 def valid(d):
-    return (isinstance(d, dict) and type(d.get('version')) is int and d['version'] in (VERSION, CONTROL_JOURNAL_VERSION, STARTUP_JOURNAL_VERSION)
+    return (isinstance(d, dict) and type(d.get('version')) is int and d['version'] in (VERSION, CONTROL_JOURNAL_VERSION, STARTUP_JOURNAL_VERSION, SCOPED_JOURNAL_VERSION)
             and type(d.get('revision')) is int and d['revision'] >= 0
             and type(d.get('epoch')) is int and d['epoch'] >= 0
             and (d.get('owner') is None or identifier(d['owner']))
@@ -117,11 +97,11 @@ def valid_cleanup_receipt(d):
 def valid_plans(d):
     # New fields are optional for accepted stage-2 journals. Do not treat a
     # malformed stage-3 record as an empty history or permit start/release.
-    if (d['version'] == STARTUP_JOURNAL_VERSION) != ('startupRecoveries' in d):
+    if d['version'] != SCOPED_JOURNAL_VERSION and (d['version'] == STARTUP_JOURNAL_VERSION) != ('startupRecoveries' in d):
         return False
     if 'rebootPlans' not in d:
-        return d['version'] in (VERSION, STARTUP_JOURNAL_VERSION) and 'rebootPlan' not in d
-    if d['version'] not in (CONTROL_JOURNAL_VERSION, STARTUP_JOURNAL_VERSION):
+        return d['version'] in (VERSION, STARTUP_JOURNAL_VERSION, SCOPED_JOURNAL_VERSION) and 'rebootPlan' not in d
+    if d['version'] not in (CONTROL_JOURNAL_VERSION, STARTUP_JOURNAL_VERSION, SCOPED_JOURNAL_VERSION):
         return False
     from .reboot_control import valid_history
     return valid_history(d)
@@ -138,7 +118,54 @@ def read(root):
     from .reboot_startup import valid_receipts
     if not valid(d) or not valid_cleanup_receipt(d) or not valid_plans(d) or not valid_receipts(d):
         raise Refused('The owner admission journal is invalid or from an unsupported version.')
+    if d['version'] == SCOPED_JOURNAL_VERSION:
+        attempts = d.get('attempts')
+        if not isinstance(attempts, dict) or any(not identifier(k) or not valid_attempt(v) or v['token'] != k for k, v in attempts.items()):
+            raise Refused('The owner admission attempts are invalid.')
+    else:
+        # Upgrade on the next write. Keep the original claim intact as evidence;
+        # unknown legacy targets cannot justify blocking unrelated work.
+        d['attempts'] = {}
+        if d['claim'] and d['claim']['kind'] not in ('reboot-stop', 'reboot-resume'):
+            d['claim']['legacyUnscoped'] = True
     return d
+
+
+def valid_scope(value):
+    return isinstance(value, str) and 0 < len(value) <= 512 and all(ord(c) >= 32 and ord(c) != 127 for c in value)
+
+
+def valid_attempt(c):
+    return (isinstance(c, dict) and identifier(c.get('token')) and identifier(c.get('kind'))
+            and c.get('lane') in (*LANES, None)
+            and c.get('phase') in ('admitted', 'dispatching', 'receipted', 'uncertain')
+            and type(c.get('at')) is int and type(c.get('epoch')) is int
+            and (c.get('scope') is None or valid_scope(c['scope']))
+            and isinstance(c.get('scopes', []), list) and all(valid_scope(v) for v in c.get('scopes', []))
+            and type(c.get('launch')) is bool and type(c.get('launchReady', False)) is bool
+            and (c.get('born') is None or type(c['born']) is int and c['born'] >= 0)
+            and (c.get('expectedEpoch') is None or type(c['expectedEpoch']) is int and c['expectedEpoch'] >= 0)
+            and type(c.get('pending', False)) is bool)
+
+
+def attempt(d, token):
+    return d.get('attempts', {}).get(token) or (d['claim'] if d['claim'] and d['claim']['token'] == token else None)
+
+
+def settle_attempt(d, token, outcome):
+    if token in d.get('attempts', {}):
+        c = d['attempts'].pop(token)
+        d['recent'] = (d.get('recent', []) + [{**c, 'outcome': outcome, 'settledAt': base.now()}])[-32:]
+    elif d['claim'] and d['claim']['token'] == token:
+        settle(d, outcome)
+
+
+def launch_attempts(d):
+    pending = [c for c in d.get('attempts', {}).values() if c.get('launch')]
+    legacy = d.get('claim')
+    if legacy and (legacy.get('legacyUnscoped') or legacy['kind'] == 'reboot-resume'):
+        pending.append(legacy)  # Uncertainty is visible for preparation, never a normal-operation gate.
+    return pending
 
 
 def settle(d, outcome):
@@ -148,10 +175,8 @@ def settle(d, outcome):
 
 
 def write(root, d):
-    if 'startupRecoveries' in d:
-        d['version'] = STARTUP_JOURNAL_VERSION
-    elif 'rebootPlans' in d:
-        d['version'] = CONTROL_JOURNAL_VERSION
+    d['version'] = SCOPED_JOURNAL_VERSION
+    d.setdefault('attempts', {})
     d['revision'] += 1
     fd, temp = tempfile.mkstemp(dir=root, prefix='.journal-')
     try:
@@ -315,25 +340,6 @@ def cleanup_candidate(d):
     if hold or lanes:
         if not operation:
             blocked = 'The reboot disarms have no exact release receipt.'
-        elif d['claim']:
-            c = d['claim']
-            blocked = f"Outstanding {c['kind']} claim ({c['phase']}). Inspect its exact outcome."
-        else:
-            # Do not reinterpret any uncertain stop/resume as settled. The
-            # manual inspection/recovery dialog remains available.
-            for p in d.get('rebootPlans', {}).values():
-                if p['operation'] != operation:
-                    continue
-                for t in p['targets'].values():
-                    resume = t['resume']
-                    if (t['dispatch'] in ('attempted', 'receipted', 'uncertain') and t['state'] != 'verified-stopped'
-                            or isinstance(resume, dict) and resume['state'] in ('dispatching', 'unknown')):
-                        blocked = 'Unverified stop or resume receipt. Inspect the exact target in managed agent controls.'
-                        break
-                if blocked:
-                    break
-    elif d['claim'] and d['claim'].get('startupInvalidated'):
-        blocked = 'An outstanding claim predates this core. Inspect its exact outcome.'
     return dict(operation=operation if hold or lanes else None, held=bool(hold),
                 cancelled=bool(hold and hold['cancelled']), lanes=lanes, blocked=blocked)
 
@@ -347,9 +353,13 @@ def pending_restarts(owner):
 
 
 def report(d):
-    pending = pending_restarts(d['owner'])
-    return {**{k: v for k, v in d.items() if k not in ('version','rebootPlans','startupRecoveries')}, 'version': VERSION, 'state': ('draining' if d['claim'] or pending else 'held') if d['hold'] else 'released',
-            'admissionDrained': d['claim'] is None and not pending, 'pendingRestarts': pending,
+    restart_error = None
+    try:
+        pending = pending_restarts(d['owner'])
+    except Refused as exc:
+        pending, restart_error = [], str(exc)
+    return {**{k: v for k, v in d.items() if k not in ('version','rebootPlans','startupRecoveries')}, 'version': VERSION, 'state': ('draining' if launch_attempts(d) else 'held') if d['hold'] else 'released',
+            'admissionMode': 'scoped', 'admissionDrained': not launch_attempts(d), 'pendingRestarts': pending, 'restartRecoveryError': restart_error,
             'automaticPending': [k for k,v in d['lanes'].items() if v is None],
             'startupRecovery': (d.get('startupRecoveries', {}).get((d['last'] or {}).get('operation'))),
             'cleanup': cleanup_candidate(d),
@@ -376,27 +386,23 @@ def apply_control(d, action, operation, lane=None, revision=None, fact=None):
         d['hold'] = dict(operation=operation, at=at, cancelled=False, **stamp_fields(fact, at))
         d['lanes'] = dict.fromkeys(LANES)
     elif action in ('cancel', 'release'):
-        if action == 'release' and not hold and d['last'] and d['last']['operation'] == operation:
+        if action in ('cancel', 'release') and not hold and d['last'] and d['last']['operation'] == operation:
             return False
         if not hold or hold['operation'] != operation:
             raise Refused('The exact preparation operation no longer holds this owner.')
+        at = base.now()
+        released = stamp_fields(fact, at)
+        d['last'] = dict(operation=operation, releasedAt=at, preparedAt=hold['at'],
+                         releaseGeneration=released['generation'], releaseBootAt=released.get('bootAt'))
+        for key in ('generation', 'bootAt'):
+            if key in hold:
+                d['last'][key] = hold[key]
         if action == 'cancel':
-            if hold['cancelled']:
-                return False
-            hold['cancelled'] = True
-        else:
-            if d['claim']:
-                raise Refused(BUSY)
-            at = base.now()
-            released = stamp_fields(fact, at)
-            d['last'] = dict(operation=operation, releasedAt=at, preparedAt=hold['at'],
-                             releaseGeneration=released['generation'], releaseBootAt=released.get('bootAt'))
-            for key in ('generation', 'bootAt'):
-                if key in hold:
-                    d['last'][key] = hold[key]
-            d['hold'] = None
+            d['last']['cancelled'] = True
+        d['hold'] = None
+        d['lanes'] = {lane: max(at, cutoff or 0) for lane, cutoff in d['lanes'].items()}
     elif action == 'rearm':
-        if hold or d['claim'] or not d['last'] or d['last']['operation'] != operation:
+        if hold or not d['last'] or d['last']['operation'] != operation:
             raise Refused('Release the exact preparation operation and settle its claims first.')
         if lane not in REARMABLE:
             raise Refused('This lane requires deliberate individual recovery, not bulk rearming.')
@@ -414,7 +420,7 @@ def control(action, operation, owner=None, lane=None, revision=None):
     # Capture generation outside the short journal transaction. If absent,
     # a newly created hold cannot be auto-cleared on timestamp alone.
     from .reboot_startup import stamp
-    fact = stamp(owner) if action in ('hold', 'release') else None
+    fact = stamp(owner) if action in ('hold', 'cancel', 'release') else None
     with transaction(owner) as (root, d):
         if apply_control(d, action, operation, lane, revision, fact):
             write(root, d)
@@ -435,10 +441,6 @@ def cleanup(owner, payload):
     from .reboot_startup import stamp
     fact = stamp(owner) if held else None
     with contextlib.ExitStack() as stack:
-        try:
-            stack.enter_context(executing())
-        except Refused:
-            return refuse(BUSY)
         with transaction(owner) as (root, d):
             candidate = cleanup_candidate(d)
             if (revision != d['revision'] or operation != candidate['operation']
@@ -447,7 +449,6 @@ def cleanup(owner, payload):
             if candidate['blocked']:
                 return refuse(candidate['blocked'])
             if held:
-                apply_control(d, 'cancel', operation)
                 apply_control(d, 'release', operation, fact=fact)
             for lane in lanes:
                 apply_control(d, 'rearm', operation, lane=lane)
@@ -482,29 +483,68 @@ def check_intent(d, lane=None, born=None, epoch=None, pending=False):
             raise Refused(DISARMED)
 
 
-def acquire(kind, lane=None, owner=None, born=None, epoch=None, pending=False):
+def attempt_scopes(c):
+    return set(c.get('scopes', [])) | ({c['scope']} if c.get('scope') else set())
+
+
+def scope_available(d, scope, token=None):
+    if scope is None:
+        return
+    if not valid_scope(scope):
+        raise Refused('Invalid managed target scope.')
+    candidates = list(d.get('attempts', {}).values()) + ([d['claim']] if d['claim'] else [])
+    if any(scope in attempt_scopes(c) and c['token'] != token for c in candidates):
+        raise Refused('An operation for this target is unresolved. Inspect its exact outcome before retrying.')
+
+
+def acquire(kind, lane=None, owner=None, born=None, epoch=None, pending=False, scope=None, launch=False):
     owner, epoch = expected_scope(owner, epoch)
-    if not identifier(kind) or lane not in (*LANES, None):
+    if not identifier(kind) or lane not in (*LANES, None) or type(launch) is not bool:
         raise Refused('Invalid managed admission request.')
     with transaction(owner) as (root, d):
-        check_intent(d, lane, born, epoch, pending)
-        if d['claim']:
-            raise Refused(busy_message(d))
+        if launch:
+            check_intent(d, lane, born, epoch, pending)
+        scope_available(d, scope)
         token = secrets.token_hex(24)
-        d['claim'] = dict(token=token, kind=kind, lane=lane, at=base.now(), epoch=d['epoch'], phase='admitted')
+        d.setdefault('attempts', {})[token] = dict(token=token, kind=kind, lane=lane, at=base.now(),
+                epoch=d['epoch'], phase='admitted', scope=scope, scopes=[scope] if scope else [], launch=launch, launchReady=launch, born=born,
+                expectedEpoch=epoch, pending=pending)
         write(root, d)
         return token, d['owner'], dict(d['lanes']), d['epoch']
 
 
+def authorize_launch(token, owner=None, scope=None, launch=True, lane=None, born=None):
+    owner, expected_epoch = expected_scope(owner, None)
+    with transaction(owner) as (root, d):
+        c = attempt(d, token)
+        if not c or c.get('legacyUnscoped') or c.get('startupInvalidated') or c.get('phase') not in ('admitted', 'receipted'):
+            raise Refused('The managed launch attempt no longer matches.')
+        new_scope = scope is not None and scope not in attempt_scopes(c)
+        scope_available(d, scope, token)
+        if launch and (not c.get('launchReady') or new_scope):
+            if expected_epoch is None:
+                expected_epoch = c.get('expectedEpoch') if c.get('expectedEpoch') is not None else c['epoch']
+            check_intent(d, lane if lane is not None else c.get('lane'), born if born is not None else c.get('born'), expected_epoch, c.get('pending', False))
+        if new_scope:
+            c.setdefault('scopes', list(attempt_scopes(c))).append(scope)
+            if c.get('scope') is None:
+                c['scope'] = scope
+        if launch:
+            c['launch'] = c['launchReady'] = True
+        write(root, d)
+
+
 def transition(token, phase, owner=None, once=False, receipt=None):
     with transaction(owner) as (root, d):
-        claim = d['claim']
-        if not claim or claim['token'] != token or claim.get('startupInvalidated') or claim['kind'] in ('reboot-stop', 'reboot-resume'):
+        claim = attempt(d, token)
+        if (not claim or claim.get('startupInvalidated') or claim.get('legacyUnscoped') and phase == 'dispatching'
+                or claim['kind'] in ('reboot-stop', 'reboot-resume')):
             raise Refused('The managed admission claim no longer matches.')
         if phase == 'dispatching':
             if claim['phase'] not in (('admitted',) if once else ('admitted', 'receipted')):
                 raise Refused('This managed dispatch was already attempted.')
             claim['phase'] = phase
+            claim['launchReady'] = False
             claim.pop('receipt', None)
         elif phase == 'receipted':
             if claim['phase'] != 'dispatching':
@@ -516,7 +556,7 @@ def transition(token, phase, owner=None, once=False, receipt=None):
         elif phase == 'settled':
             if claim['phase'] in ('uncertain', 'dispatching'):
                 raise Refused('An uncertain dispatch needs owner reconciliation, not a retry.')
-            settle(d, 'settled')
+            settle_attempt(d, token, 'settled')
         else:
             raise Refused('Invalid managed claim transition.')
         write(root, d)
@@ -537,9 +577,40 @@ def owner_lock(name, wait=0):
                 if e.errno not in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
                     raise
                 if time.monotonic() >= until:
-                    raise Refused(BUSY) from e
+                    raise Refused('This specific operation is still executing. Inspect its outcome before retrying.' if name.startswith('attempt-') else BUSY) from e
                 time.sleep(0.025)
         yield
+
+
+def prune_attempt_lock(token):
+    """Remove only a settled token's idle lock, never an active lock inode.
+
+    Tokens are random and never reused. A late RPC cannot recreate its durable
+    attempt, so removing a settled lock cannot authorize another dispatch.
+    """
+    path = directory() / ('attempt-'+token+'.lock')
+    try:
+        with path.open('r+') as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except OSError as exc:
+                if exc.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES):
+                    return
+                raise
+            with transaction() as (_, d):
+                if attempt(d, token) is None:
+                    path.unlink(missing_ok=True)
+    except (OSError, Refused):
+        pass  # Lock housekeeping cannot turn a confirmed effect into failure.
+
+
+@contextlib.contextmanager
+def attempt_execution(token):
+    try:
+        with owner_lock('attempt-'+token+'.lock'):
+            yield
+    finally:
+        prune_attempt_lock(token)
 
 
 def executing(wait=0):
@@ -547,102 +618,49 @@ def executing(wait=0):
     return owner_lock('execution.lock', wait)
 
 
-def scheduler_settled(d, token):
-    return any(isinstance(r, dict) and r.get('token') == token and
-               r.get('outcome') == 'settled' for r in d['recent'])
+def ensure_attempt(claim, kind=None, scope=None, launch=False, owner=None, lane=None, born=None):
+    """Bookkeeping contexts register only when an actual effect needs a receipt.
 
-
-def task_execution(stack, owner, epoch):
-    """Wait before admission, never around a task callback or dispatch.
-
-    The handoff gate excludes new scheduler passes until we either acquire
-    or give up. The existing pass still owns execution and settles itself.
-    Pin its exact claim and require its own normal settlement, not just a
-    free execution lock (a crashed process also releases its OS lock).
+    The outer callback retains the attempt through its durable task/catalog
+    save. Independent effects accumulate target scopes, never a global scope.
     """
-    until = time.monotonic() + HANDOFF_WAIT
-    token = None
-    while True:
-        try:
-            stack.enter_context(executing())
-            break
-        except Refused:
-            with transaction(owner) as (_, d):
-                check_intent(d, epoch=epoch)
-                c = d['claim']
-                if c:
-                    if (c['kind'] not in SCHEDULER_PASSES or c['lane'] != 'scheduler'
-                            or c['phase'] != 'admitted' or c['epoch'] != epoch
-                            or token is not None and c['token'] != token):
-                        raise Refused(BUSY)
-                    token = c['token']
-                elif token is not None and not scheduler_settled(d, token):
-                    raise Refused(BUSY)
-            if c is None and token is None:
-                # The pass may have settled between the lock refusal and
-                # journal read. Try the lock once, without polling an
-                # unidentified operation or assuming any claim is cleared.
-                stack.enter_context(executing())
-                break
-            if time.monotonic() >= until:
-                raise Refused('The scheduler is still busy on this owner. No task operation was started.')
-            time.sleep(0.1)
-    if token is not None:
-        with transaction(owner) as (_, d):
-            check_intent(d, epoch=epoch)
-            if d['claim'] or not scheduler_settled(d, token):
-                raise Refused(BUSY)
+    if owner is not None and claim['owner'] not in (None, owner):
+        raise Refused('The nested operation belongs to a different owner.')
+    effective_owner, _ = expected_scope(owner or claim['owner'], None)
+    if claim['token'] is None:
+        token, here, lanes, admitted_epoch = acquire(kind or claim['kind'],
+                lane if lane is not None else claim['lane'], effective_owner,
+                born if born is not None else claim['born'], epoch=claim['epoch'], scope=scope, launch=launch)
+        claim.update(token=token, owner=here, lanes=lanes, epoch=admitted_epoch)
+        claim['stack'].enter_context(attempt_execution(token))
+    else:
+        authorize_launch(claim['token'], effective_owner, scope, launch=launch, lane=lane, born=born)
+        if claim['owner'] is None:
+            claim['owner'] = effective_owner
 
 
 @contextlib.contextmanager
-def enter_admission(kind, lane, owner, born, wait):
-    with contextlib.ExitStack() as stack:
-        if kind in TASK_HANDOFF and lane is None:
-            # Capture the intent before waiting, including for owner-local
-            # CLI calls: a hold/release in the gap must invalidate it.
-            owner, epoch = expected_scope(owner, None)
-            with transaction(owner) as (_, d):
-                check_intent(d, epoch=epoch)
-                owner, epoch = d['owner'], d['epoch']
-            # A scheduler uses this gate only for its short admission step.
-            # Another manual waiter need not queue behind this one.
-            with owner_lock('task-handoff.lock', wait=0.25):
-                task_execution(stack, owner, epoch)
-                grant = acquire(kind, lane, owner, born, epoch=epoch)
-        elif kind in SCHEDULER_PASSES and lane == 'scheduler':
-            with owner_lock('task-handoff.lock'):
-                stack.enter_context(executing(wait))
-                grant = acquire(kind, lane, owner, born)
-        else:
-            stack.enter_context(executing(wait))
-            grant = acquire(kind, lane, owner, born)
-        # No gate held over work. All durable claim/settlement semantics
-        # remain the same; hold can enter while either side is waiting.
-        yield grant
-
-
-@contextlib.contextmanager
-def admitted(kind, lane=None, owner=None, born=None, wait=0):
+def admitted(kind, lane=None, owner=None, born=None, wait=0, scope=None, launch=False):
     active = _current.get()
     if active:
-        if lane is not None and (active['lanes'][lane] is None or born is not None and born < active['lanes'][lane]):
-            raise Refused(DISARMED)
         if active['uncertain'] or active['dispatching']:
-            raise Refused(BUSY)
+            raise Refused('The current operation has an unresolved dispatch.')
+        if launch or scope is not None:
+            ensure_attempt(active, kind, scope, launch, owner, lane, born)
         yield active
         return
-    if lane is not None and _expected.get() is None:
+    if launch and lane is not None and _expected.get() is None:
         from .reboot_startup import reconcile
         reconcile(owner)
-    with enter_admission(kind, lane, owner, born, wait) as grant:
-        token, owner, lanes, admitted_epoch = grant
-        claim = dict(token=token, owner=owner, lanes=lanes, epoch=admitted_epoch, uncertain=False, dispatching=False, invoked=False)
+    with contextlib.ExitStack() as stack:
+        claim = dict(token=None, kind=kind, lane=lane, born=born, owner=owner, lanes=dict.fromkeys(LANES, 0),
+                     epoch=None, uncertain=False, dispatching=False, invoked=False, stack=stack)
+        if launch or scope is not None:
+            ensure_attempt(claim, kind, scope, launch, owner, lane, born)
         reset = _current.set(claim)
         try:
             yield claim
         except BaseException:
-            # Even a receipt without its enclosing durable task record may
-            # be uncertain. A crash leaves the claim without running finally.
             if claim['invoked']:
                 uncertain()
             raise
@@ -650,17 +668,18 @@ def admitted(kind, lane=None, owner=None, born=None, wait=0):
             if claim['dispatching']:
                 uncertain()
             _current.reset(reset)
-            if not claim['uncertain']:
-                transition(token, 'settled', owner)
+            if claim['token'] is not None and not claim['uncertain']:
+                transition(claim['token'], 'settled', claim['owner'])
 
 
-def dispatching():
-    """Record the final invocation before the call; nested passes share the claim."""
+def dispatching(scope=None, launch=True):
+    """Register the actual launch boundary; messages use launch=False."""
     claim = _current.get()
     if claim is None:
         raise Refused('Managed dispatch has no owner admission.')
     if claim['uncertain'] or claim['dispatching']:
-        raise Refused(BUSY)
+        raise Refused('The current operation has an unresolved dispatch.')
+    ensure_attempt(claim, scope=scope, launch=launch)
     transition(claim['token'], 'dispatching', claim['owner'])
     claim['dispatching'] = claim['invoked'] = True
 
@@ -684,13 +703,14 @@ def received(address=None):
 def observed(kind):
     # Only the accepted Feature reconciliation supplies its exact durable
     # request/receipt. Never infer completion from a timer or missing core.
-    try:
-        with executing(), transaction() as (root, d):
-            if d['claim'] and d['claim']['kind'] == kind and d['claim']['phase'] in ('uncertain','dispatching'):
-                settle(d, 'owner-observed')
-                write(root, d)
-    except Refused:
-        pass  # the original owner operation is still executing
+    with transaction() as (root, d):
+        matches = [c for c in d.get('attempts', {}).values() if c['kind'] == kind and c['phase'] in ('uncertain', 'dispatching')]
+        if d['claim'] and d['claim']['kind'] == kind and d['claim']['phase'] in ('uncertain', 'dispatching'):
+            matches.append(d['claim'])
+        for c in matches:
+            settle_attempt(d, c['token'], 'owner-observed')
+        if matches:
+            write(root, d)
 
 
 def active():
@@ -698,14 +718,23 @@ def active():
 
 
 def epoch():
-    # The claim was already granted; the hold may have started since then.
-    # Use its admitted epoch, not the later preparation epoch.
+    # Capturing a queued launch intent is read-only; bookkeeping alone never
+    # needs to open the admission journal. Once captured, do not refresh it.
     active = _current.get()
-    return active["epoch"] if active else None
+    if active is None:
+        return None
+    if active['epoch'] is None:
+        owner, expected_epoch = expected_scope(active['owner'], None)
+        with transaction(owner) as (_, d):
+            active.update(epoch=d['epoch'] if expected_epoch is None else expected_epoch,
+                          owner=d['owner'], lanes=dict(d['lanes']))
+    return active['epoch']
 
 
 def cutoff(lane):
     active = _current.get()
+    if active is not None and active['epoch'] is None:
+        epoch()  # Explicit replay-cutoff readers need the captured intent, not an attempt.
     return active['lanes'][lane] if active else 0
 
 
@@ -720,13 +749,14 @@ def expect(owner, epoch):
         _expected.reset(reset)
 
 
-def guard(kind, lane=None, skip=False, wait=0):
+def guard(kind, lane=None, skip=False, wait=0, scope=None, launch=False):
     """Early admission before any mutation; a nested final edge reuses it."""
     def decorate(fn):
         @functools.wraps(fn)
         def wrapped(*args, **kwargs):
             try:
-                with admitted(kind, lane, wait=wait):
+                target = scope(*args, **kwargs) if callable(scope) else scope
+                with admitted(kind, lane, wait=wait, scope=target, launch=launch):
                     return fn(*args, **kwargs)
             except Refused:
                 if not skip:
@@ -736,7 +766,7 @@ def guard(kind, lane=None, skip=False, wait=0):
     return decorate
 
 
-def owner_call(payload, owner):
+def _owner_call(payload, owner):
     """Versioned bounded helper. No install, migration, remote target or stop."""
     if not isinstance(payload, dict) or type(payload.get('version')) is not int or payload['version'] != VERSION:
         raise Refused('Unsupported owner admission protocol.')
@@ -746,9 +776,9 @@ def owner_call(payload, owner):
     fields = {'status': (), 'startup': (), 'hold': ('operation', 'revision'), 'cancel': ('operation',),
               'release': ('operation',), 'rearm': ('operation', 'lane'),
               'cleanup': ('operation', 'revision', 'held', 'lanes'),
-              'claim': ('kind', 'lane', 'born', 'epoch', 'pending', 'terminal', 'created'), 'finish': ('token', 'outcome'),
+              'claim': ('kind', 'lane', 'born', 'epoch', 'pending', 'terminal', 'created', 'scope'), 'finish': ('token', 'outcome'),
               'dispatch': ('token', 'argv'), 'first-effect': ('token', 'phase'), 'restart': ('old', 'argv', 'chat', 'resume', 'automatic'), 'check-restart': ('token',), 'resolve': ('token', 'revision', 'inspected')}
-    if action not in fields or set(payload) - {'version', 'owner', 'op', *fields[action]}:
+    if action not in fields or set(payload) - {'version', 'owner', 'op', 'admissionMode', *fields[action]}:
         raise Refused('Invalid owner admission request.')
     if action == 'status':
         return status(owner)
@@ -785,7 +815,7 @@ def owner_call(payload, owner):
             raise Refused('Invalid admission intent time.')
         if type(payload.get('pending',False)) is not bool:
             raise Refused('Invalid pending intent flag.')
-        token, here, _, _ = acquire(payload.get('kind'), payload.get('lane'), owner, born, payload.get('epoch'),payload.get('pending',False))
+        token, here, _, _ = acquire(payload.get('kind'), payload.get('lane'), owner, born, payload.get('epoch'),payload.get('pending',False), scope=payload.get('scope'), launch=True)
         return dict(token=token, owner=here)
     if action == 'restart':
         return restart_role(payload, owner)
@@ -793,34 +823,30 @@ def owner_call(payload, owner):
     if not identifier(token):
         raise Refused('Invalid managed admission claim.')
     if action == 'resolve':
-        # Explicit human reconciliation only. No elapsed-time recovery. A
-        # still-executing owner operation cannot be resolved by a controller.
-        with executing(), transaction(owner) as (root, d):
-            # A startup release preserves claims as a separate blocker.
-            # Explicit inspection may still settle the exact old claim,
-            # never a claim from a later preparation or a live execution.
-            recovery = d.get('startupRecoveries', {}).get((d['last'] or {}).get('operation'))
-            old_claim = recovery and d['claim'] and d['claim'].get('startupInvalidated') == recovery['operation']
-            if not (d['hold'] or old_claim) or not d['claim'] or d['claim']['token'] != token or payload.get('revision') != d['revision'] or payload.get('inspected') is not True:
+        # Resolving one inspected target never depends on unrelated work or
+        # cancelling preparation. An active execution retains its own lock.
+        with attempt_execution(token), transaction(owner) as (root, d):
+            c = attempt(d, token)
+            if not c or payload.get('revision') != d['revision'] or payload.get('inspected') is not True:
                 raise Refused('Inspect the exact unresolved operation and current revision before resolving it.')
-            if d['claim']['kind'] in ('reboot-stop','reboot-resume'):
+            if c['kind'] in ('reboot-stop','reboot-resume'):
                 raise Refused('Reconcile the exact preparation target through owner control.')
-            if d['claim']['phase'] == 'dispatching' and d['claim']['lane'] in ('first-send','recovery') and d['claim']['kind'] in ('role-first','web-first','lost-session'):
+            if c['phase'] == 'dispatching' and c['lane'] in ('first-send','recovery') and c['kind'] in ('role-first','web-first','lost-session'):
                 raise Refused('This in-flight delivery has no verified completion. Do not release or replay it.')
-            settle(d, 'inspected')
+            settle_attempt(d, token, 'inspected')
             write(root, d)
             return report(d)
     if action == 'check-restart':
         with transaction(owner) as (_, d):
-            c = d['claim']
-            if not c or c['token'] != token or c.get('startupInvalidated') or c['kind'] != 'role-restart' or c['phase'] != 'dispatching':
+            c = attempt(d, token)
+            if not c or c['token'] != token or c.get('startupInvalidated') or c.get('legacyUnscoped') or c['kind'] != 'role-restart' or c['phase'] != 'dispatching':
                 raise Refused('No matching managed restart admission.')
         return {'owner': owner, 'authorized': True}
     if action == 'first-effect':
         phase = payload.get('phase')
         with transaction(owner) as (root, d):
-            c = d['claim']
-            if not c or c['token'] != token or c.get('startupInvalidated') or c['lane'] not in ('first-send', 'recovery') or phase not in ('dispatching', 'receipted') or c['phase'] != ('admitted' if phase == 'dispatching' else 'dispatching'):
+            c = attempt(d, token)
+            if not c or c['token'] != token or c.get('startupInvalidated') or c.get('legacyUnscoped') or c['lane'] not in ('first-send', 'recovery') or phase not in ('dispatching', 'receipted') or c['phase'] != ('admitted' if phase == 'dispatching' else 'dispatching'):
                 raise Refused('No matching first-message admission.')
             c['phase'] = phase
             write(root, d)
@@ -830,6 +856,8 @@ def owner_call(payload, owner):
         if outcome not in ('settled', 'uncertain'):
             raise Refused('Invalid managed admission outcome.')
         transition(token, outcome, owner)
+        if outcome == 'settled':
+            prune_attempt_lock(token)
         return {'owner': owner, 'settled': outcome == 'settled'}
     argv = payload.get('argv')
     # Existing native/web launch adapter, not a generic owner command proxy.
@@ -839,15 +867,16 @@ def owner_call(payload, owner):
             or not any(a in ('herdr.role=coordinator', 'herdr.role=feature') and i > 0 and argv[i-1] == '--label'
                        for i,a in enumerate(argv))):
         raise Refused('Only the existing owner-local managed role launch is supported.')
-    with executing():
+    with attempt_execution(token):
         with transaction(owner) as (root,d):
-            c=d['claim']
+            c=attempt(d, token)
             if c and c['token']==token and c.get('startupInvalidated'):
                 raise Refused('This managed claim predates the verified new owner core. Inspect its outcome; never replay it.')
             if c and c['token']==token and c['phase']=='admitted' and prepared_role(argv,d):
-                settle(d,'not-dispatched')
+                settle_attempt(d, token, 'not-dispatched')
                 write(root,d)
                 raise Refused(EXACT_RESUME)
+        authorize_launch(token, owner)
         transition(token, 'dispatching', owner, once=True)
         try:
             r = base.run(['hc', *argv])
@@ -898,7 +927,7 @@ def restart_role(payload, owner):
     if prepared_terminal(old_meta):
         raise Refused(EXACT_RESUME)
     born = (old_meta.get('created_ms') or 0) if auto else None
-    with admitted('role-restart', 'recovery' if auto else None, owner, born) as claim:
+    with admitted('role-restart', 'recovery' if auto else None, owner, born, scope='terminal:'+old+':'+str(old_meta.get('created_ms')), launch=True) as claim:
         env = {**os.environ, 'HERDR_RESTART_ADMISSION':claim['token'], 'HERDR_RESTART_OWNER':owner,
                'HERDR_RESTART_CHAT':chat, 'HERDR_RESTART_RESUME':'1' if resume else ''}
         dispatching()
@@ -925,8 +954,13 @@ def cli(argv):
         if p.get('owner') is not None and p['owner'] != owner:
             raise Refused('This is not the expected owner core.')
         result = owner_call(p, owner)
-        print(json.dumps({'version': VERSION, **result}))
+        print(json.dumps({'version': VERSION, 'admissionMode': 'scoped', **result}))
         return 0
     except (Refused, CatalogError, ValueError, TypeError, OSError) as e:
-        print(json.dumps({'version': VERSION, 'error': str(e)}))
+        print(json.dumps({'version': VERSION, 'admissionMode': 'scoped', 'error': str(e)}))
         return 1
+
+
+def owner_call(payload, owner):
+    result = _owner_call(payload, owner)
+    return {'admissionMode': 'scoped', **result}

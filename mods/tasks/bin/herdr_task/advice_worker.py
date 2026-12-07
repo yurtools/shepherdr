@@ -55,7 +55,7 @@ def hc(*args):
         return None
 
 
-@admission.guard('advice-launch', 'advice')
+@admission.guard('advice-launch', 'advice', launch=True, scope=lambda job, *args, **kwargs: 'advice:' + job['attempt'])
 def start(job, ctx, req):
     """Fresh worker, using the originating space's normal Worker settings.
     There is no task record, original task label, browser identity or approval
@@ -87,7 +87,7 @@ def start(job, ctx, req):
         guard(call)
     except (Fail, OSError, ValueError, TypeError, KeyError) as error:
         raise Unavailable('Advice worker is unavailable.') from error
-    admission.dispatching()
+    admission.dispatching(scope="advice:" + job["attempt"])
     r = subprocess.run(call, capture_output=True, text=True, timeout=HC_LIMIT)
     try:
         address = json.loads(r.stdout).get('address')

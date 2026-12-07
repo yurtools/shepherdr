@@ -23,12 +23,12 @@ mock.module('herdr',()=>fakeHerdr({appHome:()=>'/app',home:()=>'/person',spaces:
   calls.push([bin,args]);
   if(bin==='sh'&&args[2]==='managed-admission'){
    const req=JSON.parse(args[3]),owner='fixture-owner';
-   if(req.op==='claim')return ok({version:1,owner,epoch:0,token:'fixture'});
+   if(req.op==='claim')return ok({version:1,admissionMode:"scoped",owner,epoch:0,token:'fixture'});
    if(req.op==='dispatch'){
     calls.push(['hc',req.argv]);
-    return ok({version:1,owner,epoch:0,result:ok(launch(req.argv))});
+    return ok({version:1,admissionMode:"scoped",owner,epoch:0,result:ok(launch(req.argv))});
    }
-   return ok({version:1,owner,epoch:0});
+   return ok({version:1,admissionMode:"scoped",owner,epoch:0});
   }
   if(args[1]==='feature-get'){const p=JSON.parse(args[2]);return ok(rows.find(r=>r.id===p.id));}
   if(args[1]==='feature-update'){const p=JSON.parse(args[2]);rows=rows.map(r=>r.id===p.id?{...r,...p}:r);return ok(rows.find(r=>r.id===p.id));}

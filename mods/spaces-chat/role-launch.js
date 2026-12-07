@@ -10,13 +10,13 @@ import { appendInstructions, spaceInstructions } from './core/instructions.js';
 import { cleanCommand } from './core/clean-env.js';
 import { asPerson } from './core/person.js';
 import { remoteTerminal, remoteConnection, foregroundKind, REMOTE_UNREADY } from './core/remote-session.js';
-import { withOwnerAdmission } from './core/managed-admission.js';
+import { withOwnerAdmission, roleAdmissionScope } from './core/managed-admission.js';
 import { FIND } from './core/session-find.js';
 
 const TEMPLATE = 'dir="$HOME/.config/herdr-core/templates"; ';
 const FIRST = 'workspace.role.first';
 const personHc = asPerson({ hc, exec });
-export const nativeAdmission = (spec, work) => withOwnerAdmission({hc,invoke:(argv,on)=>exec(argv[0],argv.slice(1),{on,timeout:30000}),pause:()=>exec("sleep",["0.1"])},spec,work);
+export const nativeAdmission = (spec, work) => withOwnerAdmission({hc,invoke:(argv,on)=>exec(argv[0],argv.slice(1),{on,timeout:30000})},spec,work);
 const quote = a => /^[\w@%+=:,./-]+$/.test(a) ? a : `'${String(a).replace(/'/g, "'\\''")}'`;
 
 export function featureTask(record, task = '') {
@@ -125,7 +125,7 @@ export async function startRole(spec) {
     if(found.stopped)return null;
     return found.address;
   }
-  return nativeAdmission({machine:spec.space?.machine,kind:"role-start",pending:!!spec.pending,...(spec.restore||spec.automatic?{lane:"native",born:spec.born??0}:spec.born!==undefined?{born:spec.born}:{})},async permit=>{
+  return nativeAdmission({machine:spec.space?.machine,kind:"role-start",scope:roleAdmissionScope(spec.space?.id,spec.slot,spec.role),pending:!!spec.pending,...(spec.restore||spec.automatic?{lane:"native",born:spec.born??0}:spec.born!==undefined?{born:spec.born}:{})},async permit=>{
   // The owner claim precedes the controller receipt. Recheck after the await.
   if(roleStart(spec)?.token!==prior?.token){
     const current=roleStart(spec);
@@ -273,7 +273,7 @@ export async function deliverRoleInstructions() {
     let t; try { t = JSON.parse(r.stdout); } catch { continue; }
     if (t.state === 'live' && !(t.turn > 0)) {
       if ((t.status?.state ?? t.status) !== 'idle') continue;
-      const sent = await nativeAdmission({kind:'role-first',lane:'first-send',born:pending.at??0,epoch:pending.epoch,pending:pending.epoch===undefined},async permit=>{
+      const sent = await nativeAdmission({kind:'role-first',scope:`terminal:${address}:${t.created_ms}`,terminal:address,created:t.created_ms,lane:'first-send',born:pending.at??0,epoch:pending.epoch,pending:pending.epoch===undefined},async permit=>{
         const current=await hc(['get',address,'--json']);
         let latest;try{latest=JSON.parse(current.stdout);}catch{}
         if(current.code||!latest||latest.state!=='live'||latest.turn>0||latest.created_ms!==t.created_ms||latest.pid!==t.pid||latest.foreground?.pid!==t.foreground?.pid||(latest.status?.state??latest.status)!=='idle')return null;

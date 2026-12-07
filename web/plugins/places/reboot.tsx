@@ -121,7 +121,7 @@ function Preparation({ scope: selected }: { scope: RebootScopeEntry[] }) {
       a.tone === 'yellow' ? 'border-amber-500/65 bg-amber-500/10 text-amber-800 dark:text-amber-300' : 'border-edge bg-hover text-fg')}
     onClick={() => void go(a.request)}>{a.label}</button>
   return <Dialog title={screen?.title ?? 'Managed agent controls'} safe wide large={Boolean(view?.state)} cancel="Close" onCancel={close}
-    buttons={<span className="text-xs text-fg3 self-center">{busy ? 'Checking owner receipts…' : 'Closing never releases a hold.'}</span>}>
+    buttons={<span className="text-xs text-fg3 self-center">{busy ? 'Checking owner receipts…' : 'Closing leaves preparation unchanged. Cancel preparation restores scheduling.'}</span>}>
     <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain pr-1 pb-2" aria-busy={busy}>
       {error ? <div role="alert" className="my-2 rounded-lg border border-red-500/40 p-3 text-need-fg">{error}<button className="ml-2 rounded border border-edge px-3 py-2 text-fg" disabled={busy} onClick={()=>void go({op:'open'})}>Reopen</button></div> : null}
       {screen ? <>

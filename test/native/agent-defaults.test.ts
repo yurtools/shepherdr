@@ -43,10 +43,10 @@ mock.module('herdr',()=>fakeHerdr({
   if(bin==='sleep'){if(pendingMount&&--mountAfter<=0){const mount=pendingMount;pendingMount=null;mount();}await Bun.sleep(1);return ok();}
   if(bin==='sh'&&args[2]==='managed-admission'){
    const req=JSON.parse(args[3]),owner='fixture-owner';
-   if(req.op==='claim'){if(admissionActive)return {code:1,stdout:JSON.stringify({version:1,error:'Another managed operation is unresolved on this owner.'}),stderr:''};admissionActive=true;return ok({version:1,owner,epoch:0,token:'fixture'});}
-   if(req.op==='dispatch'){const result=await fakeHc(req.argv);return result.code?{code:1,stdout:JSON.stringify({version:1,error:'The owner launch receipt is uncertain.'}),stderr:''}:ok({version:1,owner,result});}
-   if(req.op==='finish'){if(req.outcome==='settled')admissionActive=false;return ok({version:1,owner,epoch:0});}
-   return ok({version:1,owner,epoch:0});
+   if(req.op==='claim'){admissionActive=true;return ok({version:1,admissionMode:"scoped",owner,epoch:0,token:'fixture'});}
+   if(req.op==='dispatch'){const result=await fakeHc(req.argv);return result.code?{code:1,stdout:JSON.stringify({version:1,admissionMode:'scoped',error:'The owner launch receipt is uncertain.'}),stderr:''}:ok({version:1,admissionMode:"scoped",owner,result});}
+   if(req.op==='finish'){if(req.outcome==='settled')admissionActive=false;return ok({version:1,admissionMode:"scoped",owner,epoch:0});}
+   return ok({version:1,admissionMode:"scoped",owner,epoch:0});
   }
   if(bin==='test')return unavailableHomes.has(args[1])?{code:1,stdout:'',stderr:''}:ok();
   if(bin==='sh'){

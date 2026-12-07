@@ -36,7 +36,7 @@ test('preview deduplicates actual owner and excludes unsupported, offline and te
   await go('cancel')
   expect(view().state.plan.invalidated).toBe(true)
   expect(screen().groups.flatMap(g=>g.targets.flatMap(t=>t.actions)).some(a=>a.request.op==='stop')).toBe(false)
-  for(const owner of ['core-local','core-peer'])await go('release',{owner})
+  for(const owner of ['core-local','core-peer'])expect(f.state[owner].hold).toBeNull()
   expect(view().state.phase).toBe('released')
   expect(f.calls.filter(c=>c.op==='rearm')).toHaveLength(0)
   await go('discard')
@@ -78,9 +78,10 @@ test('manual mode never calls red or sends; acknowledgement is not stop evidence
   await go('refresh')
   expect(view().state.ready).toBe(false)
   expect(f.calls.filter(c=>c.op==='stop'||c.op==='confirm')).toHaveLength(0)
-  await go('cancel');await go('release',{owner:'core-local'})
-  await go('rearm',{owner:'core-local',lane:'scheduler'})
-  expect(f.calls.filter(c=>c.op==='rearm')).toHaveLength(1)
+  await go('cancel')
+  expect(f.state['core-local'].hold).toBeNull()
+  expect(Object.values(f.state['core-local'].lanes).every(x=>x!==null)).toBe(true)
+  expect(f.calls.filter(c=>c.op==='rearm')).toHaveLength(0)
 })
 test('only fresh all-owner stopped evidence establishes ready; release and resume are deliberate',async()=>{
   const {f,go,view}=await setup(STOP_NOW,local)
@@ -104,9 +105,10 @@ test('lost stop receipt persists invalidation; only reconcile/cancel, no retry',
   await go('refresh')
   expect(view().state.details['core-local'].admission.claim.kind).toBe('reboot-stop')
   await go('cancel')
-  await expect(go('release',{owner:'core-local'})).rejects.toThrow('not drained')
+  expect(f.state['core-local'].hold).toBeNull()
+  expect(view().state.phase).toBe('released')
+  expect(view().state.details['core-local'].admission.claim.kind).toBe('reboot-stop')
   await go('abandon',{owner:'core-local',target:'a'.repeat(64),inspected:true})
-  await go('release',{owner:'core-local'})
   expect(f.calls.filter(c=>c.op==='stop')).toHaveLength(1)
 })
 test('local-only and missing direct owner scope; unknown identities never red-confirm',async()=>{
@@ -129,8 +131,7 @@ test('another controller hold can be cancelled and released only by its exact ow
   expect(screen.actions.some(a=>a.request.op==='hold')).toBe(false)
   await expect(rebootAction(f.hub,{op:'cancel-existing',revision:v.revision,owner:'core-local',operation:'wrong'})).rejects.toThrow('changed')
   v=await rebootAction(f.hub,{op:'cancel-existing',revision:v.revision,owner:'core-local',operation:'previous-controller'})
-  expect(f.state['core-local'].hold.cancelled).toBe(true)
-  v=await rebootAction(f.hub,{op:'release-existing',revision:v.revision,owner:'core-local',operation:'previous-controller'})
+  expect(f.state['core-local'].last).toMatchObject({operation:'previous-controller',cancelled:true})
   expect(f.state['core-local'].hold).toBeNull()
   expect(v.state.plan).toBeNull()
   expect(f.calls.filter(c=>['stop','resume','rearm','confirm'].includes(c.op))).toHaveLength(0)
@@ -144,7 +145,6 @@ test('a deduplicated alias changing owner invalidates scope instead of following
   expect(view().state.plan.invalidated).toBe(true)
   expect(f.calls.filter(c=>c.op==='stop')).toHaveLength(0)
   await go('cancel')
-  await go('release',{owner:'core-peer'})
   expect(f.state['core-peer'].hold).toBeNull() // still the original frozen primary
 })
 
@@ -185,23 +185,73 @@ test('reopened local startup receipt retires old preparation without replay and 
     expect(screen.groups[0].status).toContain(uncertain?'outstanding claim needs inspection':'automatic lanes restored')
     const actions=[...screen.actions,...screen.groups.flatMap(g=>[...g.actions,...g.targets.flatMap(t=>t.actions)])]
     expect(actions.some(a=>['stop','confirm','rearm','release'].includes(a.request.op))).toBe(false)
-    expect(actions.some(a=>a.request.op==='discard')).toBe(!uncertain)
+    expect(actions.some(a=>a.request.op==='discard')).toBe(true)
     expect(actions.some(a=>a.request.op==='abandon')).toBe(uncertain)
     await expect(rebootAction(f.hub,{op:'stop',revision:prior,owner:'core-local',target:'a'.repeat(64),confirmation} as any)).rejects.toThrow('changed')
     expect(f.calls.length).toBe(count) // opening and stale UI do not invoke any owner
   }
 })
 
-test('a private pending restart blocks reboot freeze while permitting hold release', async () => {
-  const {f,go,screen}=await setup(STOP_NOW,local)
+test('a private pending restart remains visible without blocking cooperative freeze or hold release', async () => {
+  const {f,go,screen}=await setup(CHECKPOINT,local)
   await go('hold')
   f.state['core-local'].pendingRestarts=[{operation:'aaaaaaaaaaaa',old:'t1',phase:'launching'}]
   await go('refresh')
   expect(screen().groups[0].status).toContain('Restart recovery pending')
   expect(screen().groups[0].detail).toContain('aaaaaaaaaaaa / launching')
-  expect(screen().actions.some(a=>a.request.op==='freeze')).toBe(false)
-  await expect(go('freeze')).rejects.toThrow('Hold and drain')
-  expect(f.calls.filter(c=>c.op==='freeze')).toHaveLength(0)
+  expect(screen().actions.some(a=>a.request.op==='freeze')).toBe(true)
+  await go('freeze')
+  expect(f.calls.filter(c=>c.op==='freeze')).toHaveLength(1)
   await go('release',{owner:'core-local'})
   expect(f.state['core-local'].hold).toBeNull()
+})
+
+
+test('checkpoint preparation requests supported handoffs once and distinguishes delivery from readiness',async()=>{
+ const {f,go,view,screen}=await setup(CHECKPOINT,local)
+ f.state['core-local'].handoffAvailable=true
+ await go('hold');await go('freeze')
+ expect(f.calls.filter(c=>c.op==='request-handoff')).toHaveLength(2)
+ expect(screen().groups[0].targets.every(t=>t.detail.includes('Handoff request: delivered'))).toBe(true)
+ expect(view().state.ready).toBe(false)
+ await go('refresh')
+ expect(f.calls.filter(c=>c.op==='request-handoff')).toHaveLength(2)
+ expect(screen().groups[0].targets.flatMap(t=>t.actions).some(a=>a.request.op==='request-handoff')).toBe(false)
+ await go('cancel')
+ expect(f.state['core-local'].hold).toBeNull()
+ expect(screen().lines.join(' ')).toContain('Holds released')
+})
+test('lost handoff receipt remains uncertain and is never retried on refresh',async()=>{
+ const {f,go,view,screen}=await setup(CHECKPOINT,local)
+ f.state['core-local'].handoffAvailable=true;f.state['core-local'].loseHandoff=true
+ await go('hold');await go('freeze')
+ expect(f.calls.filter(c=>c.op==='request-handoff')).toHaveLength(2)
+ expect(screen().groups[0].targets.every(t=>t.detail.includes('Handoff request: unknown'))).toBe(true)
+ await go('refresh')
+ expect(f.calls.filter(c=>c.op==='request-handoff')).toHaveLength(2)
+ expect(view().state.ready).toBe(false)
+ expect(screen().groups[0].targets.flatMap(t=>t.actions).some(a=>a.request.op==='request-handoff')).toBe(false)
+})
+
+test('cooperative preparation and cancellation proceed with unrelated legacy and restart uncertainty',async()=>{
+ const {f,go,view,screen}=await setup(CHECKPOINT,local),o=f.state['core-local']
+ o.claim={kind:'role-start',phase:'uncertain',token:'legacy-other-target',legacyUnscoped:true}
+ o.pendingRestarts=[{operation:'bbbbbbbbbbbb',old:'other-terminal',phase:'unknown'}]
+ o.handoffAvailable=true
+ await go('hold');await go('freeze')
+ expect(f.calls.filter(c=>c.op==='request-handoff')).toHaveLength(2)
+ expect(view().state.plan.invalidated).toBe(false)
+ expect(view().state.details['core-local'].admission.admissionDrained).toBe(false)
+ expect(view().state.ready).toBe(false)
+ expect(screen().groups[0].detail).toContain('bbbbbbbbbbbb')
+ await go('refresh')
+ expect(view().state.plan.invalidated).toBe(false)
+ expect(view().state.ready).toBe(false)
+ await go('cancel')
+ expect(o.hold).toBeNull()
+ expect(Object.values(o.lanes).every(x=>x!==null)).toBe(true)
+ expect(o.claim.token).toBe('legacy-other-target')
+ expect(o.pendingRestarts).toHaveLength(1)
+ expect(view().state.phase).toBe('released')
+ expect(screen().groups.flatMap(g=>g.actions).some(a=>String(a.request.op)==='rearm')).toBe(false)
 })

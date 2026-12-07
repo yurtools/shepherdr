@@ -200,7 +200,7 @@ def handover(s, t, running, kind, reason, log):
             f"The chat so far (latest last):\n{chat_tail(log) or 'none'}\n</herdr-backup>")
 
 
-@admission.guard('provider-takeover', 'recovery')
+@admission.guard('provider-takeover', 'recovery', launch=True, scope=lambda s, t, *args, **kwargs: 'task:' + s.key(t))
 def takeover(s, t, k, row, log, report):
     """A task worker's provider row is over: its backup takes over (once per task), or the row's
     reason says why none did. Returns the row to keep, or None when the backup started."""

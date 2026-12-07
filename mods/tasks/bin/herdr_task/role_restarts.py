@@ -386,7 +386,7 @@ def detached(attempt):
 
 def claim_metadata(attempt, claim):
     with A.transaction(attempt['owner']) as (root, journal):
-        current = journal['claim']
+        current = journal.get('attempts', {}).get(claim['token'])
         require(current and current['token'] == claim['token'], 'Restart admission changed.')
         current.update(operation=attempt['operation'], old=attempt['target']['info']['address'])
         A.write(root, journal)
@@ -398,10 +398,10 @@ def settle_observed(attempt):
     if not token:
         return
     try:
-        with A.executing(), A.transaction(attempt['owner']) as (root, journal):
-            claim = journal['claim']
+        with A.transaction(attempt['owner']) as (root, journal):
+            claim = journal.get('attempts', {}).get(token)
             if claim and claim['token'] == token and claim.get('operation') == attempt['operation']:
-                A.settle(journal, 'owner-observed')
+                A.settle_attempt(journal, token, 'owner-observed')
                 A.write(root, journal)
     except A.Refused:
         pass  # Original owner action still holds execution.
@@ -634,7 +634,7 @@ def recoverable(core, attempt, app):
         if phase not in ('prepared', 'queued', 'stopped'):
             return False
         gate = A.status(attempt['owner'])
-        require(not gate['hold'] and not gate['claim'], 'Owner admission is held.')
+        require(not gate['hold'], A.DENIED)
         if attempt['automatic']:
             cutoff = gate['lanes']['recovery']
             born = attempt['target']['info']['observation']['createdMs']
@@ -669,7 +669,7 @@ def execute(core, owner, app, op):
                         return public(attempt)
                 lane = 'recovery' if attempt['automatic'] else None
                 born = attempt['target']['info']['observation']['createdMs'] if lane else None
-                with A.expect(owner,attempt['epoch']), A.admitted('role-restart', lane, owner, born) as claim:
+                with A.expect(owner,attempt['epoch']), A.admitted('role-restart', lane, owner, born, scope='terminal:' + attempt['target']['info']['address'] + ':' + str(attempt['target']['info']['observation']['createdMs']), launch=True) as claim:
                     claim_metadata(attempt, claim)
                     before_stop(core, attempt, app)
                     save(root, attempt, 'stopping')
@@ -690,7 +690,7 @@ def execute(core, owner, app, op):
                 # stopped attempt remains deliberately recoverable later.
                 lane = 'recovery' if attempt['automatic'] else None
                 born = attempt['target']['info']['observation']['createdMs'] if lane else None
-                with A.expect(owner,attempt['epoch']), A.admitted('role-restart', lane, owner, born) as claim:
+                with A.expect(owner,attempt['epoch']), A.admitted('role-restart', lane, owner, born, scope='terminal:' + attempt['target']['info']['address'] + ':' + str(attempt['target']['info']['observation']['createdMs']), launch=True) as claim:
                     claim_metadata(attempt, claim)
                     require(C.check_owner(core, attempt['ownerProof']), 'The owner changed before launch.')
                     verify_claim(core, attempt, app)

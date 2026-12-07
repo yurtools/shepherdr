@@ -112,7 +112,7 @@ export class RebootDialog {
         .child(button('reboot-restart-recovery', 'Restart recovery', { disabled: this.busy, onClick: () => {
           openOverlay({ mod: 'workspace-restarts', kind: 'dialog', width: 640, height: 560 });
         } }))
-        .child(para(this.busy?'Checking owner receipts…':'Closing never releases a hold.',t.dim).flex_1())
+        .child(para(this.busy?'Checking owner receipts…':'Closing leaves preparation unchanged. Cancel preparation restores scheduling.',t.dim).flex_1())
         .child(this.busy?closer:keyActivate(closer,()=>this.closeDialog())));
   }
 }

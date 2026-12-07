@@ -14,7 +14,7 @@ import secrets
 import shlex
 import subprocess
 
-from . import base, features, feature_tasks as FT, settings
+from . import base, features, feature_tasks as FT, settings, admission
 from .agents import agent_running, status_word
 from .output import say
 from .store import open_store
@@ -296,6 +296,11 @@ def cmd_start(args):
         require(agent in ('claude', 'codex') and argv and settings.agent_key(argv) == agent,
                 'No ordinary reviewer command was recorded in this worker’s brief.')
         settings.validate_account(argv)
+        # Refuse a known reboot pause before changing review/task records.
+        # The final dispatch still registers atomically against a later pause.
+        with admission.transaction(observed[0]['owner']) as (_, journal):
+            admission.check_intent(journal)
+            admission_epoch = journal['epoch']
         attempt = secrets.token_hex(14)
         r = dict(attempt=attempt, name='rev-' + attempt, at=base.now(), binding=binding,
                  round=args.round, head=head, agent=agent, launch='dispatching',
@@ -305,66 +310,77 @@ def cmd_start(args):
         back_to_work(s, t, "its worker started another ordinary review", said="Reviewing again")
         t.setdefault(FIELD, []).append(r)
         save(s)
-    # Do not touch another review that predates this protocol. If an inventory
-    # is unavailable before invocation, release only this known uninvoked claim.
-    state, data = 'not-invoked', None
-    why = 'The caller or owner changed before launch.'
-    try:
-        rows = listing('--label', f"herdr.task={binding['task']}")
-        other = rows is None
-        if other:
-            why = 'The owner inventory is unavailable.'
-        for row in rows or []:
-            if not bare(row.get('address')) or row.get('parent') != binding['worker']['address']:
-                continue
-            k = terminal(row['address'])
-            if not k or (k.get('labels') or {}).get('herdr.role') in (None, 'reviewer'):
-                other = True
-                why = 'An existing reviewer or unverified child belongs to this worker.'
-        latest = caller()
-        if not other and latest[0] == observed[0] and instance(latest[1]) == binding['worker']:
-            # A task switch/transfer while preparing the command must not
-            # begin a review on the old worker's behalf.
-            require(snapshot(args, latest, r['attempt']) == r, 'Review claim changed before launch.')
-            opts = [x for key, value in labels(r).items() for x in ('--label', f'{key}={value}')]
-            # Same interactive read-only CLI, no keep/outlive-parent, no shell,
-            # never choose an account or options from the supplied prompt.
-            state, data = hc('run', '--bg', '--name', r['name'], '--parent', binding['worker']['address'],
-                             '--cwd', binding['folder'], *opts, '--', *argv,
-                             f"Review the task at commit {head}.\n\n{prompt}" if head else prompt)
-            why = 'The core command could not be started.'
-    except base.Fail:
-        # Failure of preflight, before hc run. If an invocation was attempted
-        # its receipt remains dispatching/unknown rather than being released.
-        pass
-    pinned = copy.deepcopy(r)
-    if state == 'ok' and isinstance(data, dict) and bare(data.get('address')):
-        pinned.update(launch='received', address=data['address'])
-    elif state == 'not-invoked':
-        pinned.update(launch=state, closed=state, closed_at=base.now())
-    else:
-        pinned['launch'] = 'unknown'
-    if state != 'not-invoked':
-        # Bind the first instance as soon as possible, even when the launch
-        # reply was lost. A failure here cannot undo a possible allocation.
+    with admission.expect(observed[0]['owner'], admission_epoch), admission.admitted('review-launch:' + r['attempt']):
+        # Do not touch another review that predates this protocol. If an inventory
+        # is unavailable before invocation, release only this known uninvoked claim.
+        state, data = 'not-invoked', None
+        why = 'The caller or owner changed before launch.'
         try:
-            bind_helper(pinned, observe(pinned))
-        except base.Fail:
+            rows = listing('--label', f"herdr.task={binding['task']}")
+            other = rows is None
+            if other:
+                why = 'The owner inventory is unavailable.'
+            for row in rows or []:
+                if not bare(row.get('address')) or row.get('parent') != binding['worker']['address']:
+                    continue
+                k = terminal(row['address'])
+                if not k or (k.get('labels') or {}).get('herdr.role') in (None, 'reviewer'):
+                    other = True
+                    why = 'An existing reviewer or unverified child belongs to this worker.'
+            latest = caller()
+            if not other and latest[0] == observed[0] and instance(latest[1]) == binding['worker']:
+                # A task switch/transfer while preparing the command must not
+                # begin a review on the old worker's behalf.
+                require(snapshot(args, latest, r['attempt']) == r, 'Review claim changed before launch.')
+                opts = [x for key, value in labels(r).items() for x in ('--label', f'{key}={value}')]
+                # Same interactive read-only CLI, no keep/outlive-parent, no shell,
+                # never choose an account or options from the supplied prompt.
+                admission.dispatching(scope='task:' + binding['task'])
+                state, data = hc('run', '--bg', '--name', r['name'], '--parent', binding['worker']['address'],
+                                 '--cwd', binding['folder'], *opts, '--', *argv,
+                                 f"Review the task at commit {head}.\n\n{prompt}" if head else prompt)
+                if state == 'ok' and isinstance(data, dict) and bare(data.get('address')):
+                    admission.received(data['address'])
+                elif state == 'not-invoked':
+                    admission.received()  # definitive local failure before allocation
+                else:
+                    admission.uncertain()
+                why = 'The core command could not be started.'
+        except base.Fail as error:
+            if isinstance(error, admission.Refused):
+                why = str(error)
+            # Failure of preflight, before hc run. If an invocation was attempted
+            # its receipt remains dispatching/unknown rather than being released.
             pass
-    with open_store(args, lock_timeout=LOCK_TIMEOUT) as s:
-        _, fresh = current(s, args, observed, r)
-        fresh.update(pinned)
-        save(s)
-        message = (why + ' No launch was invoked; retry deliberately with this ID.' if state == 'not-invoked'
-                   else 'Launch reply received. Check this exact attempt.' if fresh['launch'] == 'received'
-                   else 'Launch outcome unknown. Use review-check, not another launch.')
-        result(args, fresh, fresh['launch'], message)
+        pinned = copy.deepcopy(r)
+        if state == 'ok' and isinstance(data, dict) and bare(data.get('address')):
+            pinned.update(launch='received', address=data['address'])
+        elif state == 'not-invoked':
+            pinned.update(launch=state, closed=state, closed_at=base.now())
+        else:
+            pinned['launch'] = 'unknown'
+        if state != 'not-invoked':
+            # Bind the first instance as soon as possible, even when the launch
+            # reply was lost. A failure here cannot undo a possible allocation.
+            try:
+                bind_helper(pinned, observe(pinned))
+            except base.Fail:
+                pass
+        with open_store(args, lock_timeout=LOCK_TIMEOUT) as s:
+            _, fresh = current(s, args, observed, r)
+            fresh.update(pinned)
+            save(s)
+            message = (why + ' No launch was invoked; retry deliberately with this ID.' if state == 'not-invoked'
+                       else 'Launch reply received. Check this exact attempt.' if fresh['launch'] == 'received'
+                       else 'Launch outcome unknown. Use review-check, not another launch.')
+            result(args, fresh, fresh['launch'], message)
 
 
 def cmd_check(args):
     observed = caller()
     r = snapshot(args, observed, args.attempt)
     if r.get('closed'):
+        admission.observed('review-launch:' + r['attempt'])
         result(args, r, 'closed', 'Exact attempt is closed.', report=True)
         return
     # Freeze the first exact instance even if the wait/read fails or a
@@ -407,6 +423,9 @@ def cmd_check(args):
         else:
             state, message = 'unknown', UNKNOWN
         result(args, fresh, state, message, report=state in ('closed', 'collected'))
+
+    if fresh.get('helper') or fresh.get('closed'):
+        admission.observed('review-launch:' + r['attempt'])
 
 
 def cmd_finish(args):

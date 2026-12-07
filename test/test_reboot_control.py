@@ -102,7 +102,7 @@ class Control(unittest.TestCase):
         pending = [dict(operation='a'*12, old='t1', phase='launching')]
         with mock.patch.object(A, 'pending_restarts', return_value=pending):
             state = A.status(CORE)
-            self.assertFalse(state['admissionDrained'])
+            self.assertTrue(state['admissionDrained'])
             self.assertEqual(state['pendingRestarts'], pending)
             with self.assertRaisesRegex(A.Refused, 'Restart recovery'):
                 self.freeze()
@@ -123,28 +123,30 @@ class Control(unittest.TestCase):
 
     def test_unavailable_restart_receipt_never_means_reboot_drained(self):
         with mock.patch('herdr_task.role_restarts.pending', side_effect=ValueError('malformed')):
-            with self.assertRaisesRegex(A.Refused, 'receipts are unavailable'):
-                A.status(CORE)
+            state = A.status(CORE)
+            self.assertIn('receipts are unavailable', state['restartRecoveryError'])
+            self.assertFalse(state['ready'])
+            self.assertTrue(state['admissionDrained'])
 
-    def test_cleanup_refuses_unverified_stop_receipt_even_after_claim_inspection(self):
+    def test_cancel_restores_scheduling_without_erasing_unknown_stop(self):
         self.freeze(); self.confirm()
         def lost(_address):
             raise B.Unknown('Lost receipt')
-        self.core.effect=lost
+        self.core.effect = lost
         self.stop()
-        status=A.status(CORE)
-        self.assertIn('Outstanding reboot-stop',status['cleanup']['blocked'])
-        A.control('cancel',self.op,CORE)
-        self.call('abandon',target=self.target,inspected=True)
-        status=A.status(CORE)
-        self.assertIsNone(status['claim'])
-        self.assertIn('Unverified stop',status['cleanup']['blocked'])
-        r=A.owner_call(dict(version=1,owner=CORE,op='cleanup',operation=self.op,
-                            revision=status['revision'],held=True,lanes=list(A.LANES)),CORE)
-        self.assertIn('Unverified stop',r['cleanupRefused'])
-        self.assertEqual(A.status(CORE),status)
-        self.assertEqual(self.core.stops,['t1'])
-        self.assertEqual(self.core.launches,[])
+        status = A.status(CORE)
+        claim = status['claim']
+        self.assertIsNone(status['cleanup']['blocked'])
+        released = A.control('cancel', self.op, CORE)
+        self.assertIsNone(released['hold'])
+        self.assertEqual(released['automaticPending'], [])
+        self.assertEqual(released['claim'], claim)
+        self.assertFalse(self.call('status')['ready'])
+        self.call('abandon', target=self.target, inspected=True)
+        self.assertIsNone(A.status(CORE)['claim'])
+        self.assertEqual(self.rows(self.call('status'))['t1']['state'], 'unknown')
+        self.assertEqual(self.core.stops, ['t1'])
+        self.assertEqual(self.core.launches, [])
 
     def test_full_identity_confirmation_exact_capability_unchanged(self):
         self.feature()
@@ -178,9 +180,9 @@ class Control(unittest.TestCase):
         self.assertNotIn(str(self.log), json.dumps(A.status(CORE)))
         self.assertEqual(A.status(CORE)['version'],1)
         disk=json.loads((A.directory()/'journal.json').read_text())
-        self.assertEqual(disk['version'],A.CONTROL_JOURNAL_VERSION)
+        self.assertEqual(disk['version'],A.SCOPED_JOURNAL_VERSION)
         with self.assertRaisesRegex(A.Refused, 'preparing'):
-            A.acquire('worker', owner=CORE)
+            A.acquire('worker', owner=CORE, launch=True)
         print('Fake stop: three confirmed identities only, blocked Worker included by explicit red, durable files unchanged; owner ready only after finished/process evidence.')
 
     def test_changed_instance_or_owner_before_dispatch_refuses_and_requires_new_plan(self):
@@ -297,8 +299,10 @@ class Control(unittest.TestCase):
         self.assertEqual(self.core.stops, ['t1'])
         self.stop()
         self.assertEqual(self.core.stops, ['t1'])
-        with self.assertRaises(A.Refused):
-            A.control('release',self.op,CORE)
+        released = A.control('release',self.op,CORE)
+        self.assertIsNone(released['hold'])
+        self.assertIsNotNone(released['claim'])
+        self.assertEqual(released['automaticPending'], [])
         with self.assertRaises(A.Refused):
             A.owner_call(dict(version=1,owner=CORE,op='resolve',token=self.target,revision=A.status(CORE)['revision'],inspected=True),CORE)
         self.core.finish('t1')
@@ -308,7 +312,7 @@ class Control(unittest.TestCase):
         self.assertEqual(self.core.stops, ['t1'])
         A.control('cancel',self.op,CORE)
         A.control('release',self.op,CORE)
-        self.assertEqual(set(A.status(CORE)['automaticPending']),set(A.LANES))
+        self.assertEqual(A.status(CORE)['automaticPending'],[])
         self.assertFalse(self.call('status')['ready'])
 
     def test_lost_receipt_with_finished_record_before_disconnect(self):
@@ -408,7 +412,7 @@ class Control(unittest.TestCase):
         self.assertEqual(workers['agents'][1]['session'],task['agents'][0]['session'])
         self.assertEqual(workers['agents'][1]['parent'],current['terminal'])
         self.assertEqual({k:v for k,v in workers.items() if k!='agents'},{k:v for k,v in task.items() if k!='agents'})
-        self.assertEqual(set(A.status(CORE)['automaticPending']),set(A.LANES))
+        self.assertEqual(A.status(CORE)['automaticPending'],[])
         self.assertEqual(len(self.core.stops),3)
         self.assertEqual(self.sent,[])
         print('Synthetic reboot: explicit Assistant, Feature and Worker same-session successors; original Feature receipt and task/progress retained; no replay.')

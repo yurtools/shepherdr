@@ -53,6 +53,7 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
       if(kind==='blocked')owner.claim={kind:'reboot-stop',phase:'uncertain',token:'fixture-claim'}
       for(const ws of sockets)send(ws,{type:'snapshot',snapshot:snapshot()})
     }
+    else if(kind==='handoff-uncertain'||kind==='handoff-lost'){onlyLocal=true;f=fakeOwners();requests=[];const o=f.state['core-local'];o.handoffAvailable=true;if(kind==='handoff-lost')o.loseHandoff=true;else{o.claim={kind:'role-start',phase:'uncertain',token:'legacy-other-target',legacyUnscoped:true};o.pendingRestarts=[{operation:'bbbbbbbbbbbb',old:'other-terminal',phase:'unknown'}];}for(const ws of sockets)send(ws,{type:'snapshot',snapshot:snapshot()})}
     else if(kind==='local'||kind==='reset'){onlyLocal=kind==='local';f=fakeOwners();requests=[];for(const ws of sockets)send(ws,{type:'snapshot',snapshot:snapshot()})}
     else return new Response('Unknown fixture control',{status:400})
     return Response.json(state())

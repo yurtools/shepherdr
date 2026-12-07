@@ -49,7 +49,7 @@ mock.module('herdr', () => fakeHerdr({
   },
   exec: async (bin: string, args: string[], opts?: { on?: string }) => {
     if (bin === 'sh') {
-      if(args[2]==='managed-admission'){const req=JSON.parse(args[3]),owner=opts?.on?'fixture-core':'fixture-local';if(req.op==='claim')return ok({version:1,owner,epoch:0,token:'fixture'});if(req.op==='dispatch'){calls.push(['hc',req.argv]);return ok({version:1,owner,epoch:0,result:ok({address:'assistant',first_message:{sent:true}})});}return ok({version:1,owner,epoch:0});}
+      if(args[2]==='managed-admission'){const req=JSON.parse(args[3]),owner=opts?.on?'fixture-core':'fixture-local';if(req.op==='claim')return ok({version:1,admissionMode:"scoped",owner,epoch:0,token:'fixture'});if(req.op==='dispatch'){calls.push(['hc',req.argv]);return ok({version:1,admissionMode:"scoped",owner,epoch:0,result:ok({address:'assistant',first_message:{sent:true}})});}return ok({version:1,admissionMode:"scoped",owner,epoch:0});}
       if (args[1] === 'printf %s "$HOME"') return ok(`${home}/${opts?.on ?? 'local'}`);
       if (args[1].includes('cat "$dir/$1.md"')) return missingTemplate && opts?.on === remote
         ? { code: 1, stdout: '', stderr: 'No such file' } : ok('---\ncommand: codex\n---\nAssistant instructions.');

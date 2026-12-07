@@ -161,13 +161,11 @@ class IndependentAdvice(unittest.TestCase):
         self.assertFalse(self.ans.exists())
         self.assertEqual(self.path.read_bytes(),original)
         admission.control("release","advice-hold")
-        self.assertEqual(self.request()["state"],"busy")
-        admission.control("rearm","advice-hold",lane="advice")
         self.assertEqual(self.request()["state"],"processing")
         D.worker_pass()
         self.start.assert_called_once()
         self.assertFalse(self.ans.exists())
-        print("Advice held and released: no worker or decision; only deliberate rearm and new request permit a worker.")
+        print("Advice held and released: no worker or decision; a new deliberate request after release permits a worker.")
 
     def test_old_queued_advice_requires_a_new_explicit_request(self):
         from herdr_task import admission

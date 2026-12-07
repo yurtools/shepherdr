@@ -449,9 +449,9 @@ def fresh_start(root, owner, space, ident, request, expected_epoch=None):
         return row
     kind = 'feature-launch:' + hashlib.sha256(('\0'.join((owner, space, ident, request))).encode()).hexdigest()
     if expected_epoch is not None:
-        with admission.expect(owner, expected_epoch), admission.admitted(kind):
+        with admission.expect(owner, expected_epoch), admission.admitted(kind, scope="feature:" + owner + ":" + space + ":" + ident, launch=True):
             return _fresh_start(root, owner, space, ident, request)
-    with admission.admitted(kind):
+    with admission.admitted(kind, scope="feature:" + owner + ":" + space + ":" + ident, launch=True):
         return _fresh_start(root, owner, space, ident, request)
 
 

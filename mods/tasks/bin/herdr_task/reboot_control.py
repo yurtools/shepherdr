@@ -1,8 +1,9 @@
 """Stage 3 owner preparation journal. No route resolution or implicit install.
 
 RED is an explicitly confirmed best-effort *terminal* stop on the supported
-core contract, not an exact-instance atomic primitive. The yellow automated
-input/exit capability remains false. All external effects are one-shot.
+core contract, not an exact-instance atomic primitive. Cooperative requests
+have separate one-shot delivery receipts. Saved handoffs remain reported and
+process exits remain observed; neither is inferred from message delivery.
 """
 import hashlib
 import json
@@ -17,9 +18,9 @@ VERSION = 1
 RED = 'best-effort-terminal-stop'
 YELLOW = 'manual-checkpoint'
 RISK = 'abrupt-work-loss-and-non-atomic-terminal-stop'
-GUIDANCE = ('In the verified agent conversation, ask it to save existing work and progress, '
-            'start no new tasks, and exit normally when safe. Do not force a commit, push, '
-            'permission answer or send into a shell. Checkpoint acknowledgement is not Task Ready or Done.')
+GUIDANCE = ('Request a safe stopping point and saved progress/handoff using the project conventions. '
+            'Ask for remaining work, blockers and child status, then pause new work. Do not force a commit, push, '
+            'permission answer or process exit, or send into a shell. Delivery and checkpoint acknowledgement are not Task Ready, Done or proof of exit.')
 LIMIT = 1000
 STATES = ('requested', 'checkpointing', 'acknowledged', 'exiting', 'verified-stopped', 'unknown', 'failed')
 FAIL = (B.Unknown, base.Fail, F.CatalogError, OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError)
@@ -82,6 +83,14 @@ class StopCore(B.OwnerCore):
         require(isinstance(address, str) and re.fullmatch(r't[0-9a-z]+', address), 'Not a bare terminal ID.')
         return self._request('terminal.kill', {'terminal': address})
 
+    def send_handoff(self, address, text, condition):
+        require(isinstance(address, str) and re.fullmatch(r't[0-9a-z]+', address)
+                and isinstance(text, str) and 0 < len(text) <= 4096 and condition in ('idle', 'working'),
+                'Invalid cooperative agent-message request.')
+        # Same owner socket as observation, no caller, force, shell input,
+        # process exit, fallback, or retry. The condition is not a PID fence.
+        return self._request('terminal.send', {'terminal': address, 'text': text, 'if': condition})
+
 
 def stable_stamp(stamp):
     value = canonical(stamp)
@@ -112,9 +121,11 @@ def proof_value(proof):
 
 
 def observe(core, owner, root):
+    from . import reboot_handoff as H
     proofs = {}
     report = B.inspect(core, owner, root, proofs=proofs)
     cap = best_effort(*proofs.get('negotiation', (None, None)))
+    report['handoffCapability'] = H.capability(*proofs.get('negotiation', (None, None)))
     targets = {}
     for row in report['rows']:
         if row['state'] == 'managed' and report['counts'] is not None:
@@ -171,6 +182,10 @@ def valid_history(d):
                         or t['state'] == 'verified-stopped' and not isinstance(t['stopped'],dict)
                         or t['resume'] != 'pending' and (not isinstance(t['resume'],dict) or t['resume'].get('state') not in ('dispatching','unknown','verified'))):
                     return False
+                if 'handoff' in t:
+                    from . import reboot_handoff as H
+                    if not isinstance(t['handoff'], dict) or t['handoff'].get('state') not in H.STATES:
+                        return False
         c = d['claim']
         return not c or c['kind'] not in ('reboot-stop','reboot-resume') or c['plan'] in plans and c['token'] in plans[c['plan']]['targets']
     except (KeyError, TypeError, ValueError, AttributeError):
@@ -209,19 +224,28 @@ def prior_uncertain(p,d):
 
 
 def ready(p, d, report):
+    try:
+        pending = A.pending_restarts(d['owner'])
+    except A.Refused:
+        return False
     return bool(d['hold'] and not d['hold']['cancelled'] and d['hold']['operation'] == p['operation']
-                and d.get('rebootPlan') == p['plan'] and d['epoch'] == p['epoch'] and not d['claim'] and not A.pending_restarts(d['owner'])
+                and d.get('rebootPlan') == p['plan'] and d['epoch'] == p['epoch'] and not d['claim'] and not A.launch_attempts(d) and not pending
                 and not p['drift'] and not prior_unknowns(p,d) and not prior_uncertain(p,d) and (p['mode'] != RED or p['confirmation'] is not None)
                 and report['owner'] == p['owner'] and report['complete']
                 and all(report['counts'][r] == 0 for r in ('assistant', 'feature', 'worker', 'uncertain'))
+                and not any(row['state'] == 'excluded' and any(reason['code'] == 'helper' for reason in row['reasons']) for row in report['rows'])
                 and all(t['state'] == 'verified-stopped' for t in p['targets'].values()))
 
 
 def response(p, d, report=None):
     # Never persist a ready=true claim across an owner restart/disconnect.
-    return dict(owner=d['owner'], plan=public(p), priorUnknown=prior_unknowns(p,d), priorUncertain=prior_uncertain(p,d), hold=d['hold'], epoch=d['epoch'], claim=d['claim'], pendingRestarts=A.pending_restarts(d['owner']),
+    admission = A.report(d)
+    return dict(owner=d['owner'], plan=public(p), priorUnknown=prior_unknowns(p,d), priorUncertain=prior_uncertain(p,d), hold=d['hold'], epoch=d['epoch'], claim=d['claim'], pendingRestarts=admission['pendingRestarts'],
+                attempts=admission['attempts'], admissionDrained=admission['admissionDrained'], restartRecoveryError=admission.get('restartRecoveryError'),
                 ready=ready(p, d, report) if report else False, observation=report,
-                exactCapability=p['exactCapability'], checkpointCapability=False, guidance=GUIDANCE)
+                exactCapability=p['exactCapability'], checkpointCapability=False,
+                handoffCapability=p.get('handoffCapability', {'available': False, 'atomic': False,
+                    'reason': 'This older plan did not verify a cooperative delivery route. Refresh the preparation.'}), guidance=GUIDANCE)
 
 
 def freeze(core, owner, root, payload):
@@ -230,8 +254,8 @@ def freeze(core, owner, root, payload):
     with A.executing():
         with A.transaction(owner) as (_, d):
             hold = d['hold']
-            require(hold and hold['operation'] == op and not hold['cancelled'] and not d['claim'], 'Hold and drain the exact owner before freezing targets.')
-            require(not A.pending_restarts(owner), 'Inspect pending Restart recovery attempts before freezing reboot targets.')
+            require(hold and hold['operation'] == op and not hold['cancelled'] and (mode == YELLOW or not d['claim']), 'Pause new starts before freezing preparation targets.')
+            require(mode == YELLOW or not A.pending_restarts(owner), 'Inspect pending Restart recovery attempts before force-stopping reboot targets.')
             existing = d.get('rebootPlans', {}).get(plan)
             if existing:
                 require(existing['operation'] == op and existing['epoch'] == d['epoch'] and existing['mode'] == mode,
@@ -246,13 +270,16 @@ def freeze(core, owner, root, payload):
         # failed/lost receipt cannot be made safe by a new operation ID.
         with A.transaction(owner) as (directory, d):
             require(d['revision'] == rev, 'Admission changed while freezing. Refresh.')
-            require(not A.pending_restarts(owner), 'Restart recovery changed while freezing. Refresh.')
+            require(mode == YELLOW or not A.pending_restarts(owner), 'Restart recovery changed while freezing. Refresh.')
             previous = d.get('rebootPlans', {})
             attempted = [t for p in previous.values() for t in p['targets'].values() if t['dispatch'] in ('attempted', 'receipted', 'uncertain')]
             require(not any(same_instance(t, old) for t in targets.values() for old in attempted),
                     'A previous stop attempt still matches this instance. Observe it; never retry an uncertain call.')
             p = dict(operation=op, plan=plan, owner=report['owner'], epoch=d['epoch'], mode=mode, at=base.now(),
                      capability=cap, exactCapability=report['capability'], targets=targets, uncertain=unknown_rows(report), counts=report['counts'],
+                     handoffCapability=report['handoffCapability'],
+                     excluded=[r for r in report['rows'] if r['state'] == 'excluded' and
+                               any(reason['code'] == 'helper' for reason in r['reasons'])],
                      confirmation=None, drift=False, reason=None)
             d.setdefault('rebootPlans', {})[plan] = p
             d['rebootPlan'] = plan
@@ -495,7 +522,7 @@ def owner_call(core, owner, root, payload):
             and payload.get('owner') == owner == F.owner_id(), 'Unsupported protocol or different owner.')
     action = payload.get('op')
     fields = {'freeze': ('mode',), 'status': (), 'confirm': ('confirmation',), 'stop': ('target', 'confirmation'),
-              'reconcile': (), 'checkpoint': ('target', 'stage'), 'abandon': ('target', 'inspected'),
+              'reconcile': (), 'checkpoint': ('target', 'stage'), 'request-handoff': ('target',), 'abandon': ('target', 'inspected'),
               'resume': ('target',), 'resume-reconcile': ('target',), 'resume-abandon': ('target', 'inspected')}
     require(action in fields and not set(payload) - {'version', 'owner', 'op', 'operation', 'plan', *fields[action]}, 'Invalid owner control request.')
     if action in ('resume','resume-reconcile','resume-abandon'):
@@ -507,6 +534,9 @@ def owner_call(core, owner, root, payload):
         return stop(core, owner, root, payload)
     if action == 'reconcile':
         return reconcile(core, owner, root, payload)
+    if action == 'request-handoff':
+        from . import reboot_handoff
+        return reboot_handoff.request(core, owner, root, payload)
     # Mutations other than cancel (admission) serialize with execution. Status
     # reports only the durable journal and never says ready from stale data.
     if action == 'status':
@@ -521,9 +551,9 @@ def owner_call(core, owner, root, payload):
             require(p['confirmation'] is None or p['confirmation'] == value, 'A frozen confirmation cannot be replaced.')
             p['confirmation'] = value
         elif action == 'checkpoint':
-            require(not A.pending_restarts(owner), 'Inspect pending Restart recovery attempts before checkpointing reboot targets.')
+            # Cooperative progress for an unaffected target does not wait on another restart.
             t, stage = target(p, payload), payload.get('stage')
-            require(p['mode'] == YELLOW and not p['drift'] and d['claim'] is None and
+            require(p['mode'] == YELLOW and not p['drift'] and
                     (t['state'], stage) in (('requested', 'checkpointing'), ('checkpointing', 'acknowledged'), ('acknowledged', 'exiting'), (stage, stage))
                     and stage in ('checkpointing', 'acknowledged', 'exiting'), 'Manual checkpoint progress is out of sequence.')
             t.update(state=stage, checkpoint=dict(stage=stage, source='manual-report', at=base.now()))
@@ -531,7 +561,8 @@ def owner_call(core, owner, root, payload):
             t = target(p, payload)
             c = d['claim']
             recovered = d.get('startupRecoveries', {}).get(p['operation'])
-            cancelled = d['hold'] and d['hold']['operation'] == p['operation'] and d['hold']['cancelled']
+            cancelled = (d['hold'] and d['hold']['operation'] == p['operation'] and d['hold']['cancelled'] or
+                         not d['hold'] and d['last'] and d['last']['operation'] == p['operation'])
             require((cancelled or recovered and c and c.get('startupInvalidated') == p['operation']) and
                     c and c['kind'] == 'reboot-stop' and c['token'] == t['identity'] and c['plan'] == p['plan']
                     and c['phase'] == 'uncertain' and payload.get('inspected') is True,
@@ -550,7 +581,7 @@ def cli(argv):
         owner = F.owner_id()
         # Status/manual journal operations also remain available after core
         # loss. Only observation/action opens the existing owner socket.
-        if p.get('op') in ('freeze', 'stop', 'reconcile', 'resume', 'resume-reconcile'):
+        if p.get('op') in ('freeze', 'stop', 'reconcile', 'resume', 'resume-reconcile', 'request-handoff'):
             with StopCore(B.default_socket()) as core:
                 out = owner_call(core, owner, F.app_home(), p)
         else:

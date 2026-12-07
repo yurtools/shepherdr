@@ -1459,8 +1459,8 @@ export type RebootRequest =
   | { op: 'stop'; revision: number; owner: string; target: string; confirmation: RebootConfirmation }
   | { op: 'release'; revision: number; owner: string }
   | { op: 'cancel-existing' | 'release-existing'; revision: number; owner: string; operation: string }
-  | { op: 'rearm'; revision: number; owner: string; lane: string }
   | { op: 'checkpoint'; revision: number; owner: string; target: string; stage: 'checkpointing' | 'acknowledged' | 'exiting' }
+  | { op: 'request-handoff'; revision: number; owner: string; target: string }
   | { op: 'resume' | 'resume-reconcile'; revision: number; owner: string; target: string }
   | { op: 'abandon' | 'resume-abandon'; revision: number; owner: string; target: string; inspected: true }
 export interface RebootView { revision: number; state: null | { version: 1; operation: string; mode: RebootMode; phase: string; ready: boolean; pending: unknown } }

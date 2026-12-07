@@ -345,7 +345,7 @@ def tick_store(s, report):
         q = t.get("queue") or {}
         try:
             sp = q.get("space") or t.get("space") or default_space()
-            with admission.admitted('task-queue-start', 'scheduler'):
+            with admission.admitted('task-queue-start', 'scheduler', scope='task:' + s.key(t), launch=True):
                 a = begin(s, t, q.get("argv") or worker_argv(s, t, sp), sp, q.get("parent"))
         except admission.Refused:
             continue  # A held/disarmed lane is not a failed task or a retry intent.
@@ -517,7 +517,7 @@ RETRIES = os.path.join(STORE, ".retries.json")
 STALE_CUT_MS = 30 * 60000
 
 
-@admission.guard('provider-nudge', 'recovery')
+@admission.guard('provider-nudge', 'recovery', launch=True, scope=lambda row, k, *args, **kwargs: 'terminal:' + k['address'] + ':' + str(k.get('created_ms')))
 def retry_one(row, k, log, report):
     """One agent's provider retry: the row it has now (None: no cut). The row is
     {address, role, space, log, cut, tries, reason, due | over, nudged}."""
@@ -652,6 +652,14 @@ def retry_pass(report):
 def cmd_tick(args):
     # Observations and task bookkeeping remain available during a hold or an
     # unresolved dispatch. Each managed effect takes its own admission below.
+    # Retire only verified obsolete reboot state before taking task locks.
+    # A preparation diagnostic failure must not stop ordinary bookkeeping;
+    # actual launch boundaries independently validate their pause state.
+    from .reboot_startup import reconcile
+    try:
+        reconcile()
+    except admission.Refused:
+        pass
     return managed_tick(args)
 
 

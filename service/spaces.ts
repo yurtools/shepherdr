@@ -119,7 +119,7 @@ export const placeId = (space: string, machine: string | null) => (!machine || s
  *  a worktree's), and `icon` is kept as the sidebar's Rename keeps it. */
 export async function newSpace(hub: Hub, opts: { machine: string | null; path: string; name?: string; unnamed?: boolean; makeRepo?: boolean; icon?: string | null; pick?: ((space: string) => any) | null; instructions?:((space:string)=>string)|null; store: { value(k: string): any; set(k: string, v: unknown): Promise<unknown> } }):Promise<string> {
   if(withWindow()||opts.store.value("coordinator.auto")===false)return makeSpace(hub,opts,null);
-  return withOwnerAdmission({hc:async(args:string[])=>{const r=await run(["hc",...args]);return {code:r.code,stdout:r.out,stderr:r.err};},invoke:(argv,on)=>exec(hub,argv,on,35)},{machine:opts.machine,kind:"web-new-space"},permit=>makeSpace(hub,opts,permit));
+  return withOwnerAdmission({hc:async(args:string[])=>{const r=await run(["hc",...args]);return {code:r.code,stdout:r.out,stderr:r.err};},invoke:(argv,on)=>exec(hub,argv,on,35)},{machine:opts.machine,kind:"web-new-space",scope:`new-space:${opts.path}`},permit=>makeSpace(hub,opts,permit));
 }
 
 async function makeSpace(hub:Hub, opts:Parameters<typeof newSpace>[1], permit:any):Promise<string> {

@@ -859,7 +859,7 @@ def agent_process_command(cmd, folder, name, labels, rel, key=None, transient=Fa
             *labels, *rel, "--", *low_priority(clean_env([*env, *in_shell(cmd)]), name)]
 
 
-@admission.guard('worker-launch')
+@admission.guard('worker-launch', launch=True, scope=lambda s, task, *args, **kwargs: 'task:' + s.key(task))
 def launch(s, task, argv, space, message=None, parent=None, resume=None, role=None):
     """Starts one agent for the task with no tab or pane of its own (a space can hold thousands
     of tasks): an hc child of `parent`, which parent_for() makes the space's coordinator, reached
@@ -907,7 +907,7 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     # HERDR_BROWSER_TASK: which task's browser herdr-browser drives (HERD-57), for it and its children.
     if task.get("feature"):
         FT.parent(task, space, parent, hc=hc_json)
-    admission.dispatching()
+    admission.dispatching(scope="task:" + key)
     r = run(agent_process_command(cmd, folder, name, labels, rel, key))
     try:
         out = json.loads(r.stdout)

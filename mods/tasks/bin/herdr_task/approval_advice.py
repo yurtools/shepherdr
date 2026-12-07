@@ -232,7 +232,7 @@ def request(path, expected_hash, terminal=None):
             try:
                 # The queued launch intent itself is admitted, before any job
                 # allocation. A hold winning this race leaves no new job.
-                with admission.admitted("advice-request", "advice"):
+                with admission.admitted("advice-request", "advice", scope="advice:" + ticket["attempt"], launch=True):
                     A.write(job_path(ticket['attempt']), {'id': path.stem, 'attempt': ticket['attempt'],
                               'phase': 'queued', 'created': int(time.time()*1000), 'admissionEpoch': admission.epoch(), 'expires': ticket['expires']})
                     A.write(file, ticket)

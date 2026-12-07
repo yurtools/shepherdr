@@ -1,12 +1,12 @@
 // Shared Spaces controller. The caller supplies only the displayed direct
 // scope and deliberate UI actions. Owner journals, not client data, authorize
-// every effect. No automatic dispatch, retry, upgrade, or linked discovery.
+// every effect. Cooperative handoff requests accompany explicit preparation; no retry, upgrade, or linked discovery.
 import { admissionCall } from './managed-admission.js';
 import { CHECKPOINT, STOP_NOW, STOP_WARNING, freezeOwners, frozenPreparation, stopConfirmation, verifyStopConfirmation, preparationState, rebootControlCall, confirmStopScope, stopConfirmedTarget } from './reboot-control.js';
 
 export { CHECKPOINT, STOP_NOW, STOP_WARNING };
 export const EXCLUSIONS = 'Only managed Assistants, Feature Assistants and task Workers. Ordinary tabs and shells, helpers, reviewers, services, cores, the OS, detached/background programs and unlinked machines are not targets. Neither action reboots a computer.';
-export const MANUAL_GUIDANCE = 'Automatic checkpoint delivery is unavailable. In each verified conversation, ask the agent to save existing work and progress, start no new tasks, and exit normally when safe. Leave drafts and permission requests to the person; never send into a shell. Acknowledgement is not proof of exit.';
+export const MANUAL_GUIDANCE = 'Preparation asks each supported verified agent to reach a safe stopping point, save progress and handoff context, and start no new work. Delivery, a reported handoff and confirmed process exit are separate. Unsupported or uncertain delivery needs inspection in the conversation; never send into a shell.';
 export const RED_GUIDANCE = STOP_WARNING + ' Dependent or ambiguous targets are unavailable. New jobs or children can appear in the remaining race; collateral is possible and detached programs may survive.';
 export const LANES = ['scheduler','native','first-send','advice','recovery','news','autopilot'];
 const BOOT = 'exec "$HOME/.local/bin/herdr-task" reboot-ui-state "$1"';
@@ -101,9 +101,9 @@ function inventory(v,o) {
   return {counts:v.counts, owner:v.owner, complete:v.complete===true, rows:v.rows.filter(r=>r.state!=='excluded').map(r=>({address:r.address,role:r.role,state:r.state,reasons:r.reasons,space:r.space,task:r.task,feature:r.feature})), capability:v.capability};
 }
 function summary(r) {
-  return {version:r.version,owner:r.owner,epoch:r.epoch,hold:r.hold,claim:r.claim,pendingRestarts:r.pendingRestarts??[],ready:r.ready===true,
+  return {version:r.version,owner:r.owner,epoch:r.epoch,hold:r.hold,claim:r.claim,attempts:Object.values(r.attempts??{}).map(c=>({token:c.token,kind:c.kind,phase:c.phase})),admissionDrained:r.admissionDrained,pendingRestarts:r.pendingRestarts??[],ready:r.ready===true,
     priorUnknown:r.priorUnknown,priorUncertain:r.priorUncertain,observation:r.observation&&{owner:r.observation.owner,complete:r.observation.complete,counts:r.observation.counts},
-    plan:{...r.plan,targets:r.plan.targets.map(t=>({identity:t.identity,info:{address:t.info.address,role:t.info.role,space:t.info.space,task:t.info.task,feature:t.info.feature,kind:t.info.kind,session:t.info.session,account:t.info.account},agentStatus:t.agentStatus,state:t.state,dispatch:t.dispatch,checkpoint:t.checkpoint,resume:t.resume}))}};
+    plan:{...r.plan,targets:r.plan.targets.map(t=>({identity:t.identity,info:{address:t.info.address,role:t.info.role,space:t.info.space,task:t.info.task,feature:t.info.feature,kind:t.info.kind,session:t.info.session,account:t.info.account},agentStatus:t.agentStatus,state:t.state,dispatch:t.dispatch,checkpoint:t.checkpoint,handoff:t.handoff,resume:t.resume}))}};
 }
 
 const newDetail = () => ({admission:null,inventory:null,reply:null,issue:null});
@@ -142,9 +142,11 @@ async function putStore(io,record,value) {
   must(result.version===1&&result.owner===record.owner&&result.revision===record.revision+1,'Local preparation controller receipt unavailable. Reopen and inspect.');
   return result;
 }
-const drained = d => !d.admission?.claim && !d.admission?.pendingRestarts?.length;
+const drained = d => d.admission?.admissionDrained===true;
+const canFreeze = (d,s) => s.mode===CHECKPOINT||drained(d);
 const activeHold = (d,s) => d.admission?.hold?.operation===s.operation;
 const recovered = (d,s) => d.admission?.startupRecovery?.operation===s.operation;
+const scopedAttemptDetails = a => {const rows=Object.values(a?.attempts??{});return rows.length?'Target attempts: '+rows.slice(0,8).map(c=>c.kind+' / '+c.phase+' ('+String(c.token).slice(0,12)+')').join('; ')+(rows.length>8?' · '+(rows.length-8)+' more':'')+'. These records affect their exact targets only. Inspect owner admission status for the complete receipt.':null;};
 const startupClaim = (d,s) => d.admission?.claim?.startupInvalidated===s.operation;
 const released = (d,s) => !d.admission?.hold && d.admission?.last?.operation===s.operation;
 const frozen = (s,o) => s.plan?.owners.find(x=>x.owner===o.owner)?.frozen;
@@ -177,7 +179,7 @@ async function refresh(io,s,before, journalOnly=false) {
       if(s.plans[o.owner]&&d.holdAttempted){
         const r=await ctrl(io,s,o,journalOnly||!activeHold(d,s)?'status':'reconcile',{},before);
         d.reply=summary(r);d.fresh=!journalOnly&&!!r.observation;
-        if(r.plan.drift||r.claim||r.pendingRestarts?.length||!activeHold(d,s)||r.hold?.cancelled||s.confirmation&&!equal(s.confirmation,r.plan.confirmation))invalidate(s);
+        if(r.plan.drift||!activeHold(d,s)||r.hold?.cancelled||s.confirmation&&!equal(s.confirmation,r.plan.confirmation))invalidate(s);
         if(!frozen(s,o)&&s.plan)invalidate(s);
       }
       else if(s.phase==='preview')await inspectOwner(io,o,d,s.mode);
@@ -337,10 +339,10 @@ export async function rebootUiAction(io,request) {
     return inspectCleanup(io,record);
   }
   if(op==='discard'){
-    must(!s.pending&&['preview','released'].includes(s.phase)&&!(s.phase==='released'&&s.owners.some(o=>startupClaim(s.details[o.owner],s))),'Cancel and release the exact holds, and inspect any outstanding startup claim before closing.');
+    must(!s.pending&&['preview','released'].includes(s.phase),'Cancel the preparation before closing.');
     return stateView(await putStore(io,record,null));
   }
-  must(['hold','freeze','refresh','confirm','stop','checkpoint','cancel','release','resume','resume-reconcile','rearm','abandon','resume-abandon','cancel-existing','release-existing'].includes(op),'Unknown preparation action.');
+  must(['hold','freeze','refresh','confirm','stop','checkpoint','request-handoff','cancel','release','resume','resume-reconcile','abandon','resume-abandon','cancel-existing','release-existing'].includes(op),'Unknown preparation action.');
   // Reopen a lost/in-flight receipt as unknown. Only cancel or read-only
   // inspection may supersede it; there is no automatic action replay.
   if(s.pending&&op==='refresh'){
@@ -354,10 +356,9 @@ export async function rebootUiAction(io,request) {
   const t=d?.reply?.plan.targets.find(t=>t.identity===request.target);
   if(['cancel-existing','release-existing'].includes(op)){
     must(s.phase==='preview'&&selected&&d.admission?.hold?.operation===request.operation&&request.operation!==s.operation,'The existing owner hold changed. Refresh before acting.');
-    if(op==='release-existing')must(!d.admission.claim,'The existing hold has an unresolved claim.');
   }
   if(op==='hold')must(s.phase==='preview'&&s.owners.some(o=>canHold(s.details[o.owner])),'No verified owner is available to hold.');
-  if(op==='freeze')must(['holding','prepared'].includes(s.phase)&&s.owners.some(o=>activeHold(s.details[o.owner],s)&&drained(s.details[o.owner])&&!s.details[o.owner].admission.hold.cancelled),'Hold and drain at least one verified owner first.');
+  if(op==='freeze')must(['holding','prepared'].includes(s.phase)&&s.owners.some(o=>activeHold(s.details[o.owner],s)&&canFreeze(s.details[o.owner],s)&&!s.details[o.owner].admission.hold.cancelled),'Pause new starts on at least one verified owner first; force-stop also requires launches to settle.');
   if(op==='confirm'){
     must(s.phase==='prepared'&&s.plan&&s.plan.owners.some(o=>o.frozen)&&s.mode===STOP_NOW&&!s.missing.length&&!s.confirmation,'No confirmable red scope.');
     verifyStopConfirmation(s.plan,request.confirmation);
@@ -367,13 +368,13 @@ export async function rebootUiAction(io,request) {
     verifyStopConfirmation(s.plan,request.confirmation);
     must(equal(request.confirmation,s.confirmation),'Confirm the exact frozen stop scope first.');
   }
+  if(op==='request-handoff')must(s.mode===CHECKPOINT&&s.phase==='prepared'&&s.plan&&!s.plan.invalidated&&t&&activeHold(d,s)&&d.reply?.plan.handoffCapability?.available===true&&(!t.handoff||t.handoff.state==='not-dispatched'),'No verified handoff target is available.');
   if(op==='checkpoint')must(s.mode===CHECKPOINT&&s.phase==='prepared'&&s.plan&&!s.plan.invalidated&&t&&activeHold(d,s)&&['checkpointing','acknowledged','exiting'].includes(request.stage),'No verified manual checkpoint target.');
-  if(['release','rearm','resume','resume-reconcile','abandon','resume-abandon'].includes(op))must(selected&&d&&d.holdAttempted,'Select an owner in this preparation.');
-  if(op==='release')must(activeHold(d,s)&&!d.admission.claim,'The exact owner hold has not drained.');
-  if(op==='rearm')must(released(d,s)&&LANES.includes(request.lane)&&d.admission.automaticPending?.includes(request.lane),'Release first; select an unrearmed automatic lane.');
-  if(op==='resume')must(released(d,s)&&!d.admission.claim&&t?.state==='verified-stopped'&&t.resume==='pending','Only a verified stopped session can be deliberately resumed.');
+  if(['release','resume','resume-reconcile','abandon','resume-abandon'].includes(op))must(selected&&d&&d.holdAttempted,'Select an owner in this preparation.');
+  if(op==='release')must(activeHold(d,s),'The exact owner hold is not active.');
+  if(op==='resume')must(released(d,s)&&t?.state==='verified-stopped'&&t.resume==='pending','Only a verified stopped session can be deliberately resumed.');
   if(op==='resume-reconcile'||op==='resume-abandon')must(t&&typeof t.resume==='object'&&['dispatching','unknown'].includes(t.resume.state),'No unresolved resume to inspect.');
-  if(op==='abandon')must(t&&(d.admission?.hold?.cancelled||recovered(d,s))&&d.admission.claim?.kind==='reboot-stop'&&d.admission.claim.token===t.identity&&d.admission.claim.phase==='uncertain'&&request.inspected===true,'Cancel or verify startup retirement, then inspect the exact unresolved stop.');
+  if(op==='abandon')must(t&&(released(d,s)||d.admission?.hold?.cancelled||recovered(d,s))&&d.admission.claim?.kind==='reboot-stop'&&d.admission.claim.token===t.identity&&d.admission.claim.phase==='uncertain'&&request.inspected===true,'Cancel or verify startup retirement, then inspect the exact unresolved stop.');
   if(op==='resume-abandon')must(request.inspected===true,'Inspect the exact unresolved resume first.');
   if(op==='cancel')must(s.phase!=='preview'&&s.phase!=='released'||s.pending,'There is no preparation to cancel.');
   // Preallocate all plan IDs and hold attempts before mutation. A lost freeze
@@ -384,7 +385,7 @@ export async function rebootUiAction(io,request) {
   }
   if(op==='freeze'){
     invalidate(s);s.plan=null;
-    for(const o of s.owners)if(activeHold(s.details[o.owner],s)&&drained(s.details[o.owner])&&!s.details[o.owner].admission.hold.cancelled)s.plans[o.owner]='plan-'+record.nonce+'-'+s.owners.indexOf(o);
+    for(const o of s.owners)if(activeHold(s.details[o.owner],s)&&canFreeze(s.details[o.owner],s)&&!s.details[o.owner].admission.hold.cancelled)s.plans[o.owner]='plan-'+record.nonce+'-'+s.owners.indexOf(o);
   }
   const supersedingHold=s.pending?.op==='hold';
   if(op==='cancel'){invalidate(s);s.phase='cancelled';}
@@ -404,12 +405,25 @@ export async function rebootUiAction(io,request) {
     }else if(op==='freeze'){
       const reports={};
       for(const o of s.owners){const d=s.details[o.owner];d.reply=null;
-        if(!s.plans[o.owner]||!activeHold(d,s)||!drained(d)||d.admission.hold.cancelled)continue;
+        if(!s.plans[o.owner]||!activeHold(d,s)||!canFreeze(d,s)||d.admission.hold.cancelled)continue;
         try{const r=await ctrl(io,s,o,'freeze',{mode:s.mode},before);d.reply=summary(r);d.issue=null;reports[o.owner]=r;}
         catch(e){d.issue=(s.mode===STOP_NOW?'Best-effort stop unavailable / freeze refused: ':'Freeze refused: ')+msg(e);}
       }
       s.plan=frozenPreparation(s.operation,s.mode,s.owners.flatMap(o=>o.aliases.map(machine=>({...o,machine,reachable:machine===o.machine&&o.reachable}))),reports);s.phase='prepared';
       must(s.plan.verifiedCount<=128,'Too many frozen targets. Cancel and release; use a smaller scope.');
+      if(s.mode===CHECKPOINT){
+        // Explicit preparation requests cooperation once per exact target.
+        // The owner persists each attempt before delivery; an ambiguous reply
+        // is displayed and never resent by refresh or reopening this dialog.
+        for(const o of s.owners){const d=s.details[o.owner];
+          if(!frozen(s,o)||d.reply?.plan.handoffCapability?.available!==true)continue;
+          for(const target of [...d.reply.plan.targets]){
+            if(target.handoff&&target.handoff.state!=='not-dispatched')continue;
+            try{d.reply=summary(await ctrl(io,s,o,'request-handoff',{target:target.identity},before));}
+            catch(e){const t=d.reply.plan.targets.find(t=>t.identity===target.identity);if(t)t.handoff={state:'unknown',reason:msg(e)};}
+          }
+        }
+      }
     }else if(op==='refresh')await refresh(io,s,before);
     else if(op==='confirm'){
       await refresh(io,s,before);
@@ -436,11 +450,11 @@ export async function rebootUiAction(io,request) {
       refreshPhase(s);
     }else if(op==='cancel-existing'||op==='release-existing'){
       const current=await adm(io,selected,{op:'status'},before);
-      must(current.hold?.operation===request.operation&&(op!=='release-existing'||!current.claim),'The existing hold changed. Refresh before acting.');
+      must(current.hold?.operation===request.operation,'The existing hold changed. Refresh before acting.');
       d.admission=await adm(io,selected,{op:op==='cancel-existing'?'cancel':'release',operation:request.operation},before);
       d.issue=d.admission.hold?'Managed starts are already held on this owner.':d.unsupported?'Unsupported core for best-effort terminal stop':null;
-    }else if(op==='release'||op==='rearm'){
-      d.admission=await adm(io,selected,{op,operation:s.operation,...(op==='rearm'?{lane:request.lane}:{})},before,op!=='release');
+    }else if(op==='release'){
+      d.admission=await adm(io,selected,{op,operation:s.operation},before,false);
       d.issue=null;invalidate(s);refreshPhase(s);
     }else{
       const extra={target:t.identity,...(op==='checkpoint'?{stage:request.stage}:{}),...(['abandon','resume-abandon'].includes(op)?{inspected:true}:{})};
@@ -464,11 +478,12 @@ export const nextStage = t => ({requested:'checkpointing',checkpointing:'acknowl
 export function ownerState(s,o){
   const d=s.details[o.owner];
   if(d.issue)return d.issue;
-  if(d.admission?.pendingRestarts?.length)return 'Restart recovery pending · reboot readiness blocked';
   if(recovered(d,s)&&released(d,s))return startupClaim(d,s)?'Reboot hold cleared · outstanding claim needs inspection':'Reboot hold cleared · automatic lanes restored';
-  if(released(d,s))return d.admission.automaticPending?.length?'Released · automatic lanes require separate rearm':'Released · automatic lanes armed';
-  if(d.admission?.hold?.cancelled)return 'Cancelled · starts still held';
-  if(activeHold(d,s)&&d.admission.claim)return 'Draining / unresolved claim';
+  if(released(d,s))return 'Preparation ended · scheduling restored';
+  if(d.admission?.restartRecoveryError)return 'Restart recovery evidence unavailable · readiness unknown';
+  if(d.admission?.pendingRestarts?.length)return 'Restart recovery pending · reboot readiness blocked';
+  if(d.admission?.hold?.cancelled)return 'Cancellation pending · starts still paused';
+  if(activeHold(d,s)&&!drained(d))return 'Waiting for launches already underway';
   if(activeHold(d,s))return d.reply?.plan.drift?'Held · changed, reconfirm':d.fresh&&d.reply?.ready?'Held · verified stopped':'Held · not yet verified';
   if(d.admission?.hold)return 'Held by another preparation';
   return d.inventory?'Available for preview':'Unavailable / unknown';
@@ -496,24 +511,25 @@ export function preparationScreen(view, scope) {
     const existing=s.phase==='preview'&&d.admission?.hold&&d.admission.hold.operation!==s.operation?d.admission.hold:null;
     if(!s.pending&&existing){
       if(!existing.cancelled)actions.push(make('cancel-existing','Cancel existing owner hold',{owner,operation:existing.operation}));
-      if(!d.admission.claim)actions.push(make('release-existing','Release existing owner hold',{owner,operation:existing.operation}));
+      actions.push(make('release-existing','Release existing owner hold',{owner,operation:existing.operation}));
     }
-    if(!s.pending&&activeHold(d,s)&&!d.admission.claim)actions.push(make('release','Release hold',{owner}));
-    if(available&&released(d,s)&&!d.admission.claim)for(const lane of d.admission.automaticPending??[])if(LANES.includes(lane))actions.push(make('rearm','Rearm '+lane,{owner,lane}));
+    if(!s.pending&&activeHold(d,s))actions.push(make('release','Release hold',{owner}));
     for(const t of plan?.targets??[]){
       const a=[],target=t.identity,extra={owner,target};
-      if(available&&s.phase==='prepared'&&s.plan&&!s.plan.invalidated&&verifiedFrozen?.targets.includes(target)&&activeHold(d,s)&&drained(d)&&!d.admission.hold.cancelled){
+      if(available&&s.phase==='prepared'&&s.plan&&!s.plan.invalidated&&verifiedFrozen?.targets.includes(target)&&activeHold(d,s)&&canFreeze(d,s)&&!d.admission.hold.cancelled){
+        if(s.mode===CHECKPOINT&&plan.handoffCapability?.available===true&&(!t.handoff||t.handoff.state==='not-dispatched'))a.push(make('request-handoff','Request handoff',extra,'yellow'));
         if(s.mode===CHECKPOINT&&nextStage(t))a.push(make('checkpoint','Report '+nextStage(t),{...extra,stage:nextStage(t)},'yellow'));
         if(s.mode===STOP_NOW&&s.confirmation&&t.state==='requested'&&t.dispatch==='none')a.push(make('stop','Stop '+roleName(t.info.role)+' '+t.info.address+' · best effort',{...extra,confirmation:s.confirmation},'red'));
       }
-      if(available&&released(d,s)&&!d.admission.claim&&t.state==='verified-stopped'&&t.resume==='pending')a.push(make('resume','Resume saved session',extra));
+      if(available&&released(d,s)&&t.state==='verified-stopped'&&t.resume==='pending')a.push(make('resume','Resume saved session',extra));
       if(available&&typeof t.resume==='object'&&['dispatching','unknown'].includes(t.resume.state)){
         a.push(make('resume-reconcile','Inspect resume outcome',extra));
         a.push(make('resume-abandon','Mark inspected resume unknown',{...extra,inspected:true},'yellow'));
       }
-      if(available&&(d.admission?.hold?.cancelled||recovered(d,s))&&d.admission.claim?.kind==='reboot-stop'&&d.admission.claim.token===target&&d.admission.claim.phase==='uncertain')
+      if(available&&(released(d,s)||d.admission?.hold?.cancelled||recovered(d,s))&&d.admission.claim?.kind==='reboot-stop'&&d.admission.claim.token===target&&d.admission.claim.phase==='uncertain')
         a.push(make('abandon','Mark inspected stop unknown',{...extra,inspected:true},'yellow'));
       targets.push({name:targetName(t),identity:t.identity,stage:stageName(t.state),detail:[
+        t.handoff?'Handoff request: '+t.handoff.state+(t.handoff.reason?' · '+t.handoff.reason:''):null,
         t.agentStatus?'At freeze: '+t.agentStatus:null,
         t.dispatch!=='none'?'Dispatch: '+t.dispatch:null,
         t.info.session?'Saved session: '+t.info.session:null,
@@ -522,8 +538,8 @@ export function preparationScreen(view, scope) {
     }
     const uncertain=plan?.uncertain??d.inventory?.rows.filter(r=>r.state==='uncertain')??[];
     return {name:namesOf(o),status:ownerState(s,o),counts:c?((recovered(d,s)&&plan)?'At old freeze: ':(s.plan&&!verifiedFrozen||d.unsupported||d.issue)?'Eligible count unknown · observed: ':'')+roles.map(r=>roleName(r)+': '+c[r]).join(' · ')+' · Uncertain: '+c.uncertain+' · Excluded: '+c.excluded:'Agent count unknown',
-      detail:[d.admission?.pendingRestarts?.length?'Pending restart attempts: '+d.admission.pendingRestarts.map(r=>r.operation+' / '+r.phase).join(', ')+'. Open Restart recovery.':null,existing?'Existing hold '+existing.operation+'. Recovery affects this owner only; no other controller plan is adopted.':null,o.aliases.length>1?'Aliases deduplicated by verified owner ID.':null,plan?.reason,reply?.priorUnknown?.length?'Earlier stop outcomes unknown: '+reply.priorUnknown.length:null,reply?.priorUncertain?.length?'Earlier uncertain candidates: '+reply.priorUncertain.length:null, d.admission?.claim?'Outstanding claim: '+d.admission.claim.kind+' / '+d.admission.claim.phase+(d.admission.claim.startupInvalidated?' · predates this core; inspect its exact outcome, never replay.':''):null,plan?.capability?.available===false&&s.mode===STOP_NOW?'Compatible best-effort stop unavailable.':null].filter(Boolean).join(' '),
-      targets,uncertain:uncertain.map(r=>[r.address,roleName(r.role),(r.reasons??[]).map(x=>typeof x==='string'?x:x.reason??x.message??x.code??'uncertain').join('; ')].filter(Boolean).join(' · ')),
+      detail:[scopedAttemptDetails(d.admission),d.admission?.restartRecoveryError,d.admission?.pendingRestarts?.length?'Pending restart attempts: '+d.admission.pendingRestarts.map(r=>r.operation+' / '+r.phase).join(', ')+'. Open Restart recovery.':null,existing?'Existing hold '+existing.operation+'. Recovery affects this owner only; no other controller plan is adopted.':null,o.aliases.length>1?'Aliases deduplicated by verified owner ID.':null,plan?.reason,reply?.priorUnknown?.length?'Earlier stop outcomes unknown: '+reply.priorUnknown.length:null,reply?.priorUncertain?.length?'Earlier uncertain candidates: '+reply.priorUncertain.length:null, d.admission?.claim?'Scoped attempt requiring inspection: '+d.admission.claim.kind+' / '+d.admission.claim.phase+(d.admission.claim.startupInvalidated?' · predates this core; inspect its exact outcome, never replay.':''):null,plan?.capability?.available===false&&s.mode===STOP_NOW?'Compatible best-effort stop unavailable.':null,plan?.handoffCapability?.available===false&&s.mode===CHECKPOINT?'Automatic handoff request unavailable: '+(plan.handoffCapability.reason??'Ask the agent directly in its conversation.'):null].filter(Boolean).join(' '),
+      targets,uncertain:[...uncertain,...(plan?.excluded??[])].map(r=>[r.address,roleName(r.role),(r.reasons??[]).map(x=>typeof x==='string'?x:x.reason??x.message??x.code??'uncertain').join('; ')].filter(Boolean).join(' · ')),
       actions};
   });
   for(const o of s.missing)groups.push({name:o.name,status:o.issue,counts:'Agent count unknown',detail:'No action can be routed to this owner.',targets:[],uncertain:[],actions:[]});
@@ -536,11 +552,11 @@ export function preparationScreen(view, scope) {
   if(s.phase!=='preview'||s.pending){
     actions.push(make('refresh',s.pending?'Inspect unknown action':'Refresh verification'));
     if(s.pending?.op!=='cleanup'&&(s.phase!=='released'||s.pending))actions.push(make('cancel','Cancel preparation'));
-    if(!s.pending&&['holding','prepared'].includes(s.phase)&&(!s.plan||s.plan.invalidated)&&s.owners.some(o=>activeHold(s.details[o.owner],s)&&drained(s.details[o.owner])&&!s.details[o.owner].admission.hold.cancelled))
+    if(!s.pending&&['holding','prepared'].includes(s.phase)&&(!s.plan||s.plan.invalidated)&&s.owners.some(o=>activeHold(s.details[o.owner],s)&&canFreeze(s.details[o.owner],s)&&!s.details[o.owner].admission.hold.cancelled))
       actions.push(make('freeze',s.plan?'Freeze changed scope again':'Freeze exact target preview',{},'yellow'));
     if(!s.pending&&s.phase==='prepared'&&s.mode===STOP_NOW&&s.plan&&!s.plan.invalidated&&!s.confirmation&&!s.missing.length&&s.plan.owners.some(o=>o.frozen))
       actions.push(make('confirm','Confirm '+s.plan.verifiedCount+' verified target'+(s.plan.verifiedCount===1?'':'s')+' · best effort',{confirmation:stopConfirmation(s.plan)},'red'));
-    if(!s.pending&&s.phase==='released'&&!s.owners.some(o=>startupClaim(s.details[o.owner],s)))actions.push(make('discard','Finish / choose new scope'));
+    if(!s.pending&&s.phase==='released')actions.push(make('discard','Finish / choose new scope'));
   }
   const unknown=(s.plan?s.owners.filter(o=>!frozen(s,o)||!s.details[o.owner].admission||s.details[o.owner].issue).length:s.owners.filter(o=>!s.details[o.owner].inventory).length)+s.missing.length;
   const currentCount=s.plan?s.plan.verifiedCount:sumTargets(s);
@@ -549,16 +565,16 @@ export function preparationScreen(view, scope) {
     (retired?'Previous preparation: ':'Frozen scope: ')+[...s.owners.map(namesOf),...s.missing.map(o=>o.name)].join(' · '),
     retired?'Obsolete reboot hold cleared after verifying the new owner core. No operation was replayed.':currentCount+' '+(s.plan?'frozen verified target(s)':'observed managed agent(s)')+' · '+unknown+' owner(s) with unknown counts. '+(unknown?'Unknown is not zero. ':'')+'Aliases are counted once.',
     retired?'Automatic lanes follow your existing settings. This is not evidence of a stopped agent or a delivered message.':s.mode===STOP_NOW?RED_GUIDANCE:MANUAL_GUIDANCE,
-    retired?'The old preparation is kept for inspection. Refresh to observe the owners; current agent counts are not inferred.':EXCLUSIONS,
+    retired?'The old preparation is kept for inspection. Uncertain outcomes remain attached to their targets and do not block unrelated work.':EXCLUSIONS,
     retired?null:s.ready?'At this verification, all selected managed agents were confirmed stopped and admission held. Refresh before rebooting. This is not whole-computer readiness.':s.phase==='released'?'Holds released. Nothing was replayed by release.':'Not all selected owners are verified stopped and held.',
-    s.phase==='preview'?'Hold managed starts before freezing the exact target set. This disarms automatic lanes; release and rearm are separate.':null,
+    s.phase==='preview'?'Pause new starts before freezing the target set. Cancel or release restores scheduling automatically.':null,
     s.mode===STOP_NOW&&s.phase==='prepared'&&!s.confirmation?'Review the full frozen identity set below. Confirming does not stop anything; each subsequent stop is a separate deliberate step.':null,
     s.confirmation?'Scope confirmed. Each per-terminal Stop action can abruptly end work. Observed drift requires a new freeze and confirmation.':null,
     s.previousPending?'Previous controller action outcome remains unknown: '+s.previousPending.op+'. Inspect the owner receipt; never replay it.':null,
     s.pending?.op==='cleanup'?'Cleanup may still be in flight or its outcome may be unknown. Inspect the exact owner receipt. Never replay it.':s.pending?'An action may still be in flight or have an unknown outcome. Never replay it. Inspect or cancel; cancellation cannot undo an admitted call.':null,
     s.plan?.invalidated?(s.phase==='released'?'The old frozen plan is no longer a preparation. Its target history is retained.':'Confirmation is invalidated. Observe and freeze again before any further stop.'):null,
     s.error?'Action refused or outcome unknown: '+s.error:null,
-    s.phase!=='preview'&&s.phase!=='released'?'Closing this dialog does not release any hold. Cancel prevents further steps; release only after claims settle.':null,
+    s.phase!=='preview'&&s.phase!=='released'?'Closing this dialog leaves preparation active. Cancel removes the launch pause and restores scheduling; delivered requests and completed stops cannot be undone.':null,
   ].filter(Boolean);
   return {title:retired?'Reboot recovery':modeLabel(s),lines,groups,actions};
 }

@@ -295,7 +295,7 @@ def cmd_show(args):
     say(args, v, "\n".join(text))
 
 
-@admission.guard('begin')
+@admission.guard('begin', launch=True, scope=lambda s, t, *args, **kwargs: 'task:' + s.key(t))
 def begin(s, t, argv, space, parent=None):
     """Starts the task's first agent. Returns its record."""
     if admission.prepared_worker(s.key(t), last_agent(t)):
@@ -1023,7 +1023,7 @@ def last_agent(t):
     return (t.get("agents") or [None])[-1]
 
 
-@admission.guard('start_again')
+@admission.guard('start_again', launch=True, scope=lambda s, t, *args, **kwargs: 'task:' + s.key(t))
 def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None, nudge=None):
     """Starts an agent for the task: the last agent's own session when it's the same kind of agent
     and the session is known; else a fresh one with a handoff. `message` goes after either; `nudge`
@@ -1178,7 +1178,7 @@ def tell(s, t, msg, args):
     if live:
         # While the person writes to it, the message waits for them (news.py's held_pass).
         from .news import send_or_hold
-        admission.dispatching()
+        admission.dispatching(launch=False, scope="message:" + live[-1]["address"])
         if not send_or_hold(live[-1]["address"], msg):
             raise Fail(f"hc send to {live[-1]['address']} failed")
         admission.received(live[-1]["address"])

@@ -1823,7 +1823,7 @@ export default class Chat extends View {
         // hc send pastes the line into the shell and presses Enter.
         const send=()=>hc(["send",t.address,[...fresh,msg].map(shellWord).join(" ")]);
         const managed=assistant(t)||t.labels?.["herdr.task"]||t.labels?.["herdr.role"]==="feature";
-        const r=managed?await nativeAdmission({kind:"lost-session",lane:"recovery",born:t.created_ms??0,terminal:t.address,created:t.created_ms},permit=>permit.effect(send)):await send();
+        const r=managed?await nativeAdmission({kind:"lost-session",scope:`terminal:${t.address}:${t.created_ms}`,lane:"recovery",born:t.created_ms??0,terminal:t.address,created:t.created_ms},permit=>permit.effect(send)):await send();
         if (r.code !== 0) throw new Error(refusal(r).message);
       } else {
         const pane = this.myPane();

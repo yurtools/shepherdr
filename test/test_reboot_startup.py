@@ -84,7 +84,7 @@ class Startup(unittest.TestCase):
         self.assertEqual(out['epoch'], old['epoch']+1)
         self.assertEqual(out['startupRecovery']['previousHold'], old['hold'])
         self.assertEqual(S.reconcile(OWNER), out)
-        self.assertEqual(json.loads((A.directory()/'journal.json').read_text())['version'], A.STARTUP_JOURNAL_VERSION)
+        self.assertEqual(json.loads((A.directory()/'journal.json').read_text())['version'], A.SCOPED_JOURNAL_VERSION)
         with self.assertRaises(A.Refused):
             self.op('hold', operation=OP, revision=out['revision'])
         for lane in A.LANES:
@@ -95,7 +95,7 @@ class Startup(unittest.TestCase):
             token = self.op('claim', kind='new-intent', lane=lane, born=NOW, epoch=out['epoch'])['token']
             self.op('finish', token=token, outcome='settled')
 
-    def test_same_core_manual_release_and_rearm_still_separate(self):
+    def test_same_core_cancel_restores_scheduling_without_rearm(self):
         self.facts()
         self.op('hold', operation=OP, revision=0)
         with A.transaction(OWNER) as (root,d):
@@ -107,9 +107,12 @@ class Startup(unittest.TestCase):
         self.assertEqual(S.reconcile(OWNER), before)
         self.op('cancel', operation=OP)
         released = self.op('release', operation=OP)
+        self.assertIsNone(released['hold'])
+        self.assertEqual(released['automaticPending'], [])
+        self.assertEqual(released['lanes'], dict.fromkeys(A.LANES, NOW))
         self.assertEqual(S.reconcile(OWNER), released)
         state = self.op('rearm', operation=OP, lane='scheduler')
-        self.assertEqual(state['automaticPending'], [x for x in A.LANES if x!='scheduler'])
+        self.assertEqual(state, released)
         self.assertEqual(S.reconcile(OWNER), state)
 
     def test_unknown_newer_corrupt_and_different_owner_fail_closed(self):
@@ -164,15 +167,18 @@ class Startup(unittest.TestCase):
             self.assertEqual(S.reconcile(OWNER),before)
         state=S.reconcile(OWNER)
         self.assertIsNone(state['hold'])
-        self.assertFalse(state['admissionDrained'])
+        self.assertTrue(state['admissionDrained'])
         self.assertEqual(state['automaticPending'],[])
         self.assertEqual(state['claim'],{**claim,'startupInvalidated':OP})
-        for action,fields in [('claim',{'kind':'test','lane':'scheduler'}),('finish',{'token':'one','outcome':'settled'}),
+        for action,fields in [('finish',{'token':'one','outcome':'settled'}),
                               ('first-effect',{'token':'one','phase':'receipted'}),
                               ('resolve',{'token':'one','revision':state['revision'],'inspected':True})]:
             with self.assertRaises(A.Refused):
                 self.op(action,**fields)
         self.assertEqual(A.status(OWNER),state)
+        token=self.op('claim',kind='unrelated',lane='scheduler',scope='task:other')['token']
+        self.op('finish',token=token,outcome='settled')
+        self.assertEqual(A.status(OWNER)['claim'],state['claim'])
 
     def test_old_admitted_claim_refuses_late_native_dispatch_and_finish(self):
         self.seed(claim=dict(token='role-token',kind='role-start',lane='native',phase='admitted',at=OLD-50,epoch=0))
@@ -193,9 +199,67 @@ class Startup(unittest.TestCase):
     def test_current_claim_not_cleared_or_fenced(self):
         self.facts()
         before=self.seed(released=True,claim=dict(token='live',kind='new',lane=None,phase='admitted',at=NOW-50,epoch=1))
-        self.assertEqual(S.reconcile(OWNER),before)
+        state=S.reconcile(OWNER)
+        self.assertEqual(state['claim'],before['claim'])
+        self.assertNotIn('startupInvalidated',state['claim'])
+        self.assertEqual(state['automaticPending'],[])
         self.op('finish',token='live',outcome='settled')
         self.assertEqual(S.reconcile(OWNER)['automaticPending'],[])
+
+    def test_legacy_released_disarms_upgrade_without_losing_uncertain_delivery(self):
+        claim=dict(token='legacy-delivery',kind='role-first',lane='first-send',phase='dispatching',at=OLD-100,epoch=0,
+                   receipt={'address':'t9'})
+        self.seed(released=True,claim=claim)
+        path=A.directory()/'journal.json'
+        legacy=json.loads(path.read_text())
+        legacy['version']=1
+        del legacy['attempts']
+        path.write_text(json.dumps(legacy))
+        self.facts()
+        state=S.reconcile(OWNER)
+        self.assertIsNone(state['hold'])
+        self.assertEqual(state['automaticPending'],[])
+        self.assertEqual(state['claim'],{**claim,'legacyUnscoped':True,'startupInvalidated':OP})
+        self.assertEqual(json.loads(path.read_text())['version'],A.SCOPED_JOURNAL_VERSION)
+        token=self.op('claim',kind='unrelated-start',scope='task:other')['token']
+        self.op('finish',token=token,outcome='settled')
+        with self.assertRaises(A.Refused):
+            self.op('first-effect',token='legacy-delivery',phase='receipted')
+
+    def test_old_scoped_attempt_fenced_without_invalidating_newer_attempt(self):
+        self.seed(generation=OLD_GEN)
+        old=dict(token='old-target',kind='role-start',lane='native',phase='admitted',at=OLD-100,epoch=0,
+                 scope='terminal:old',launch=True,launchReady=True)
+        current={**old,'token':'current-target','at':NOW-50,'epoch':1,'scope':'terminal:current'}
+        with A.transaction(OWNER) as (root,d):
+            d['attempts']={old['token']:copy.deepcopy(old),current['token']:copy.deepcopy(current)}
+            A.write(root,d)
+        self.facts()
+        state=S.reconcile(OWNER)
+        self.assertIsNone(state['hold'])
+        self.assertEqual(state['attempts']['old-target'],{**old,'startupInvalidated':OP,'launchReady':False})
+        self.assertEqual(state['attempts']['current-target'],current)
+        self.assertEqual(state['startupRecovery']['outstandingAttempts'],[dict(token='old-target',phase='admitted')])
+        argv=['run','--bg','--json','--no-parent','--label','herdr.role=coordinator','assistant']
+        with mock.patch.object(base,'run',side_effect=AssertionError('no stale dispatch')):
+            with self.assertRaises(A.Refused):
+                self.op('dispatch',token='old-target',argv=argv)
+        with self.assertRaises(A.Refused):
+            self.op('finish',token='old-target',outcome='settled')
+        self.op('finish',token='current-target',outcome='settled')
+        token=self.op('claim',kind='unrelated-start',scope='terminal:unrelated')['token']
+        self.op('finish',token=token,outcome='settled')
+        self.assertIn('old-target',A.status(OWNER)['attempts'])
+
+    def test_released_active_scoped_lanes_retire_old_metadata_without_new_cutoff(self):
+        before=self.seed(released=True,generation=OLD_GEN,lanes=dict.fromkeys(A.LANES,0))
+        self.facts()
+        state=S.reconcile(OWNER)
+        self.assertEqual(state['automaticPending'],[])
+        self.assertEqual(state['lanes'],before['lanes'])
+        self.assertEqual(state['epoch'],before['epoch'])
+        self.assertTrue(state['last']['startupRecovered'])
+        self.assertEqual(S.reconcile(OWNER),state)
 
     def test_concurrent_and_late_revision(self):
         self.seed()
@@ -218,7 +282,8 @@ class Startup(unittest.TestCase):
             self.op('cancel',operation=OP) # revision changed while observation in flight
             unblock.set();t.join(3)
             self.assertFalse(t.is_alive())
-            self.assertTrue(results[0]['hold']['cancelled'])
+            self.assertIsNone(results[0]['hold'])
+            self.assertTrue(results[0]['last']['cancelled'])
         expected=S.reconcile(OWNER)
         results=[]
         threads=[threading.Thread(target=lambda:results.append(S.reconcile(OWNER))) for _ in range(4)]
@@ -463,7 +528,8 @@ class ExactTargets(unittest.TestCase):
         old=A.status(control_fixtures.CORE)['claim']
         state=self.recover()
         self.assertIsNone(state['hold'])
-        self.assertFalse(state['admissionDrained'])
+        self.assertTrue(state['admissionDrained'])
+        self.assertFalse(state['ready'])
         self.assertEqual(state['claim']['token'],old['token'])
         self.assertEqual(state['claim']['kind'],'reboot-stop')
         self.assertEqual(state['claim']['startupInvalidated'],self.op)

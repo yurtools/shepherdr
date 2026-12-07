@@ -395,7 +395,7 @@ def restore_back(back, running, report):
                 report.setdefault("revive_failed", []).append({"terminal": k["address"], "why": str(error)})
                 continue
             shell = (k.get("argv") or [""])[0]
-            admission.dispatching()
+            admission.dispatching(scope="terminal:" + k["address"] + ":" + str(k.get("created_ms")))
             r = run(["hc", "send", k["address"], shell_line(shell, rec.get("cwd") or k.get("cwd"), env_of(k), argv, direct)],
                     env=without_caller())
             if r.returncode != 0:
@@ -510,9 +510,9 @@ def remote_session(request):
     k = hc_json('get', address) if isinstance(address,str) and re.fullmatch(r't[0-9a-z]+',address) else None
     if admission.managed(k) and not request.get('captureOnly'):
         if 'admissionEpoch' in request:
-            with admission.expect(request.get('core'), request['admissionEpoch']), admission.admitted('remote-recovery'):
+            with admission.expect(request.get('core'), request['admissionEpoch']), admission.admitted('remote-recovery', scope=('terminal:' + k['address'] + ':' + str(k.get('created_ms'))) if not foreground_kind(k) else None, launch=not bool(foreground_kind(k))):
                 return route_remote_session(request)
-        with admission.admitted('remote-recovery'):
+        with admission.admitted('remote-recovery', scope=('terminal:' + k['address'] + ':' + str(k.get('created_ms'))) if not foreground_kind(k) else None, launch=not bool(foreground_kind(k))):
             return route_remote_session(request)
     return route_remote_session(request)
 
@@ -537,7 +537,7 @@ def _remote_session(request, feature_authorized=False, feature_home=None):
     address = request.get('terminal')
     k = hc_json('get',address) if isinstance(address,str) and re.fullmatch(r't[0-9a-z]+',address) else None
     if admission.managed(k) and not request.get('captureOnly'):
-        with admission.admitted('remote-recovery-edge'):
+        with admission.admitted('remote-recovery-edge', scope=('terminal:' + k['address'] + ':' + str(k.get('created_ms'))) if not foreground_kind(k) else None, launch=not bool(foreground_kind(k))):
             return _remote_session_impl(request,feature_authorized,feature_home)
     return _remote_session_impl(request,feature_authorized,feature_home)
 
@@ -611,7 +611,7 @@ def _remote_session_impl(request, feature_authorized=False, feature_home=None):
     if not latest or stamp(latest,expected["address"]) != expected or read_record(latest) != claim:
         raise Fail(UNREADY)
     line = shell_line(k["argv"][0],rec["cwd"],env_of(k),resume_argv(rec["kind"],argv,rec["session"]),not rec.get("shell"))
-    if admission.managed(k): admission.dispatching()
+    if admission.managed(k): admission.dispatching(scope="terminal:" + k["address"] + ":" + str(k.get("created_ms")))
     if run(["hc","send",address,line],env=without_caller()).returncode != 0:
         admission.uncertain()
         raise Fail("Remote resume could not be confirmed. Inspect its terminal before retrying.")

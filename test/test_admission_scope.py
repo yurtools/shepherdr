@@ -37,7 +37,7 @@ class AdmissionScope(unittest.TestCase):
         with A.admitted('role-restart'):
             A.dispatching()
             A.uncertain()
-        return A.status()['claim']
+        return next(iter(A.status()['attempts'].values()))
 
     def test_add_show_and_plain_accept_do_not_claim_machine_admission(self):
         self.ready()
@@ -46,10 +46,10 @@ class AdmissionScope(unittest.TestCase):
         self.assertEqual(self.run_cmd(C.cmd_show, id='1')['state'], 'ready')
         accepted = self.run_cmd(C.cmd_accept, id='1')
         self.assertEqual((accepted['state'], accepted['accepted']), ('done', 'done'))
-        self.assertEqual(A.status()['claim'], claim)
+        self.assertEqual(A.status()['attempts'].get(claim['token']), claim)
         with self.assertRaisesRegex(C.Fail, "isn't ready"):
             self.run_cmd(C.cmd_accept, id='1')
-        self.assertEqual(A.status()['claim'], claim)
+        self.assertEqual(A.status()['attempts'].get(claim['token']), claim)
 
     def test_pr_acceptance_does_not_reserve_process_admission(self):
         self.ready(worktree=True)
@@ -64,25 +64,28 @@ class AdmissionScope(unittest.TestCase):
         with mock.patch.object(C, 'merge_now', side_effect=merge) as merged:
             self.assertEqual(self.run_cmd(C.cmd_accept, id='1')['accepted'], 'github')
         merged.assert_called_once()
-        self.assertEqual(A.status()['claim'], claim)
+        self.assertEqual(A.status()['attempts'].get(claim['token']), claim)
 
-    def test_accept_that_needs_worker_refuses_only_the_dispatch_and_keeps_ready(self):
+    def test_accept_that_needs_worker_ignores_unrelated_uncertain_restart(self):
         self.ready(worktree=True)
         claim = self.uncertain()
+        def start(s, t, *args, **kwargs):
+            A.dispatching(scope='task:' + s.key(t))
+            a = dict(address='fiction-worker', agent='claude', at=1)
+            t['agents'].append(a)
+            s.dirty = True
+            A.received(a['address'])
+            s.save(durable=True)
+            return a, False
         with mock.patch.object(C, 'own_open_pr', return_value=None), \
              mock.patch.object(C, 'merged_here', return_value=False), \
              mock.patch.object(C, 'in_base', return_value=False), \
              mock.patch.object(C, 'ff_merge', return_value=False), \
              mock.patch.object(C, 'local_merge_msg', return_value='Merge reviewed task'), \
-             mock.patch.object(C, 'workers') as workers:
-            with self.assertRaisesRegex(A.Refused, 'unresolved'):
-                self.run_cmd(C.cmd_accept, id='1')
-            workers.assert_not_called()
-        task = self.task(1)
-        self.assertEqual(task['state'], 'ready')
-        self.assertNotIn('accepted_at', task)
-        self.assertNotIn('merge_requested', task)
-        self.assertEqual(A.status()['claim'], claim)
+             mock.patch.object(C, 'start_again', side_effect=start) as launched:
+            self.assertEqual(self.run_cmd(C.cmd_accept, id='1')['accepted'], 'agent')
+        launched.assert_called_once()
+        self.assertEqual(A.status()['attempts'].get(claim['token']), claim)
 
     def test_acceptance_dispatch_and_its_task_lock_prevent_duplicate_merge_worker(self):
         self.ready(worktree=True)
@@ -140,9 +143,9 @@ class AdmissionScope(unittest.TestCase):
                     with mock.patch.object(s, 'save', side_effect=OSError('lost write')):
                         REAL_BEGIN(s, s.find(1), ['claude'], 'sp1')
         self.assertEqual(self.task(1)['state'], 'todo')
-        self.assertEqual(A.status()['claim']['phase'], 'uncertain')
+        self.assertEqual(next(iter(A.status()['attempts'].values()))['phase'], 'uncertain')
 
-    def test_scheduled_bookkeeping_continues_but_start_waits_for_scheduler_rearm(self):
+    def test_scheduled_bookkeeping_continues_and_release_restores_scheduling(self):
         self.add('Due task', at='tomorrow 09:00', here=True)
         A.control('hold', 'scope-test', revision=A.status()['revision'])
         self.clock = 9999999999999
@@ -156,8 +159,6 @@ class AdmissionScope(unittest.TestCase):
         self.assertNotIn('attention', self.task(1))
         self.assertEqual(self.started, [])
         A.control('release', 'scope-test')
-        self.assertEqual(run_tick()['started'], [])
-        A.control('rearm', 'scope-test', lane='scheduler')
         self.assertEqual(len(run_tick()['started']), 1)
         self.assertEqual(run_tick()['started'], [])
         self.assertEqual(len(self.started), 1)
@@ -169,7 +170,7 @@ class AdmissionScope(unittest.TestCase):
             with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
                 tick.tick_store(s, dict(started=[], done=[], attention=[]))
         observed.assert_called_once()
-        self.assertEqual(A.status()['claim'], claim)
+        self.assertEqual(A.status()['attempts'].get(claim['token']), claim)
 
     def test_feature_creation_uses_catalog_lock_without_machine_claim(self):
         claim = self.uncertain()
@@ -177,7 +178,7 @@ class AdmissionScope(unittest.TestCase):
         with mock.patch.object(F, 'check_space'), mock.patch.object(F, 'owner_id', return_value='core'):
             row = F.operate(root, 'feature-create', dict(id='feature-one', space='space', name='Independent'), strict=True)
         self.assertEqual(row['name'], 'Independent')
-        self.assertEqual(A.status()['claim'], claim)
+        self.assertEqual(A.status()['attempts'].get(claim['token']), claim)
 
 
 if __name__ == '__main__':

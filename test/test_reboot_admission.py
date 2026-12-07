@@ -43,7 +43,7 @@ class Journal(unittest.TestCase):
 
     def test_competing_process_hold_drains_previously_admitted_start(self):
         child=self.spawn("""
-with A.admitted('worker-start',owner='fixture-owner'):
+with A.admitted('worker-start',owner='fixture-owner',scope='task:one',launch=True):
  A.dispatching()
  print('admitted',flush=True)
  sys.stdin.readline()
@@ -55,13 +55,12 @@ with A.admitted('worker-start',owner='fixture-owner'):
             report=self.hold()
             self.assertEqual(report["state"],"draining")
             self.assertFalse(report["admissionDrained"])
-            self.assertEqual(report["claim"]["phase"],"dispatching")
+            attempt=next(iter(report['attempts'].values()))
+            self.assertEqual(attempt["phase"],"dispatching")
             with self.assertRaisesRegex(A.Refused,"preparing"):
                 self.op("claim",kind="web-role-start")
             with self.assertRaises(A.Refused):
-                self.op("release",operation="prepare-1")
-            with self.assertRaises(A.Refused):
-                self.op("resolve",token=report["claim"]["token"],revision=report["revision"],inspected=True)
+                self.op("resolve",token=attempt["token"],revision=report["revision"],inspected=True)
             out,err=child.communicate("\n",timeout=10)
             self.assertEqual((child.returncode,out.strip()),(0,"receipt"),err)
         finally:
@@ -72,36 +71,36 @@ with A.admitted('worker-start',owner='fixture-owner'):
         self.assertTrue(status["admissionDrained"])
         self.assertFalse(status["ready"])
         self.assertEqual(status["recent"][-1]["kind"],"worker-start")
-        print("Competing owner processes: hold draining -> held; late start and release refused until receipt.")
+        print("Competing owner processes: hold draining -> held; late starts refused while admitted dispatch settles.")
 
     def test_crash_and_release_are_durable_no_automatic_replay(self):
         child=self.spawn("""
 import os
-with A.admitted('start-crash',owner='fixture-owner'):
+with A.admitted('start-crash',owner='fixture-owner',scope='task:one',launch=True):
  A.dispatching()
  os._exit(29)
 """)
         _,err=child.communicate(timeout=10)
         self.assertEqual(child.returncode,29,err)
         held=self.hold()
-        self.assertEqual(held["claim"]["phase"],"dispatching")
+        attempt=next(iter(held['attempts'].values()))
+        self.assertEqual(attempt["phase"],"dispatching")
         # A fresh owner process observes the same durable hold without any controller.
         child=self.spawn("import json; print(json.dumps(A.status('fixture-owner')))")
         out,err=child.communicate(timeout=10)
         self.assertEqual(child.returncode,0,err)
-        self.assertEqual(json.loads(out)["claim"],held["claim"])
+        self.assertEqual(json.loads(out)['attempts'],held['attempts'])
         cancelled=self.op("cancel",operation="prepare-1")
-        self.assertTrue(cancelled["hold"]["cancelled"])
+        self.assertIsNone(cancelled['hold'])
+        self.assertEqual(cancelled['automaticPending'],[])
         with self.assertRaises(A.Refused):
-            self.op("release",operation="prepare-1")
-        self.op("resolve",token=held["claim"]["token"],revision=cancelled["revision"],inspected=True)
+            self.op('claim',kind='same-target',scope='task:one')
         released=self.op("release",operation="prepare-1")
-        self.assertEqual(set(released["automaticPending"]),set(A.LANES))
+        self.assertEqual(released['attempts'],held['attempts'])
+        self.assertEqual(released['automaticPending'],[])
         for lane in A.LANES:
-            with self.assertRaises(A.Refused):
-                self.op("claim",kind="automatic",lane=lane)
-        token=self.op("claim",kind="manual-resume")["token"]
-        self.op("finish",token=token,outcome="settled")
+            token=self.op("claim",kind="automatic",lane=lane,scope='task:other:'+lane)["token"]
+            self.op("finish",token=token,outcome="settled")
         self.op("rearm",operation="prepare-1",lane="first-send")
         with self.assertRaises(A.Refused):
             self.op("claim",kind="old-first",lane="first-send",born=0)
@@ -109,7 +108,8 @@ with A.admitted('start-crash',owner='fixture-owner'):
         self.op("finish",token=token,outcome="settled")
         with self.assertRaises(A.Refused):
             self.op("hold",operation="prepare-1",revision=self.op("status")["revision"])
-        print("Crash: journal retained across fresh process, cancel leaves hold, release needs reconciliation; old first-send not replayed.")
+        self.assertEqual(self.op('status')['attempts'],held['attempts'])
+        print("Crash receipt survives fresh process and cancel; same target fenced, unrelated scheduling restored; old intent not replayed.")
 
     def test_controller_launch_claim_is_one_shot_and_owner_scoped(self):
         token=self.op("claim",kind="native-role")["token"]
@@ -120,15 +120,18 @@ with A.admitted('start-crash',owner='fixture-owner'):
         with mock.patch.object(base,"run",return_value=subprocess.CompletedProcess(args,0,'{"address":"t9"}',"")) as run:
             with self.assertRaises(A.Refused):
                 self.op("dispatch",token=token,argv=[*args[:4],"--on","another",*args[4:]])
-            self.hold()  # an already admitted operation may complete, readiness remains draining
+            self.hold()
+            # A launch admitted just before preparation may finish. It
+            # remains visible as draining until its receipt is settled.
+            self.assertEqual(self.op('status')['state'],'draining')
             self.assertEqual(self.op("dispatch",token=token,argv=args)["result"]["code"],0)
             with self.assertRaises(A.Refused):
                 self.op("dispatch",token=token,argv=args)
             run.assert_called_once()
-        self.assertEqual(self.op("status")["claim"]["phase"],"receipted")
+        self.assertEqual(self.op('status')['attempts'][token]['phase'],'receipted')
         self.op("finish",token=token,outcome="settled")
         self.assertTrue(self.op("status")["admissionDrained"])
-        print("Final owner launch: admitted-before-hold runs once; linked --on and duplicate dispatch refused.")
+        print("Final owner launch: admitted-before-hold completes once; linked --on and duplicate dispatch refused.")
 
     def test_linked_managed_dispatch_requires_installed_owner_epoch_without_install(self):
         from herdr_task import cli, link
@@ -138,7 +141,7 @@ with A.admitted('start-crash',owner='fixture-owner'):
             if argv[:3]==["hc","machine","ls"]:
                 return subprocess.CompletedProcess(argv,0,json.dumps({"machines":[{"name":"peer","id":OWNER,"state":"connected"}]}),"")
             self.assertEqual(argv[:4],["hc","exec","--on","peer"])
-            return subprocess.CompletedProcess(argv,0,json.dumps({"version":1,"owner":OWNER,"epoch":3,"hold":None}),"")
+            return subprocess.CompletedProcess(argv,0,json.dumps({"version":1,"admissionMode":"scoped","owner":OWNER,"epoch":3,"hold":None}),"")
         with mock.patch.object(cli,"run",side_effect=run), mock.patch.object(cli,"bundle",side_effect=AssertionError("remote install")),                 mock.patch.object(cli,"install_secret",side_effect=AssertionError("remote install")), mock.patch.object(link,"action",return_value=None) as action:
             cli.remote_run("peer",["start","T-1","--now"])
             self.assertEqual(len(calls),2)
@@ -149,6 +152,14 @@ with A.admitted('start-crash',owner='fixture-owner'):
         with mock.patch.object(cli,"run",side_effect=old), mock.patch.object(cli,"bundle",side_effect=AssertionError("remote install")), mock.patch.object(link,"action") as action:
             with self.assertRaisesRegex(base.Fail,"no verified managed admission"):
                 cli.remote_run("peer",["start","T-1","--now"])
+            action.assert_not_called()
+        def legacy_global(argv):
+            if argv[:3] == ['hc', 'machine', 'ls']:
+                return run(argv)
+            return subprocess.CompletedProcess(argv, 0, json.dumps({'version': 1, 'owner': OWNER, 'epoch': 3, 'hold': None}), '')
+        with mock.patch.object(cli, 'run', side_effect=legacy_global), mock.patch.object(link, 'action') as action:
+            with self.assertRaisesRegex(base.Fail, 'no verified managed admission'):
+                cli.remote_run('peer', ['start', 'T-1', '--now'])
             action.assert_not_called()
         print("Linked task dispatch requires the installed owner protocol and epoch; old helper refused without install or action.")
 
@@ -175,14 +186,20 @@ class Cleanup(unittest.TestCase):
         self.hold()
         released=self.op('release',operation='prepare-1')
         self.assertIsNone(released['hold'])
-        self.assertEqual(released['automaticPending'],list(A.LANES))
+        self.assertEqual(released['automaticPending'],[])
+        # Compatibility cleanup still repairs old released/disarmed state;
+        # current release no longer creates that extra required workflow.
+        with A.transaction(OWNER) as (root,d):
+            d['lanes']=dict.fromkeys(A.LANES)
+            A.write(root,d)
+        released=self.op('status')
         with self.assertRaises(A.Refused):
             self.op('claim',kind='scheduler-pass',lane='scheduler')
         result=self.op('cleanup',operation='prepare-1',revision=released['revision'],held=False,lanes=list(A.LANES))
         self.assertEqual(result['automaticPending'],[])
         token=self.op('claim',kind='scheduler-pass',lane='scheduler')['token']
         self.op('finish',token=token,outcome='settled')
-        print('Same-core manual release left scheduler disarmed; explicit cleanup restored admission without dispatch.')
+        print('Current release restores scheduling; compatibility cleanup repairs legacy disarms without dispatch.')
 
     def test_same_core_held_and_released_disarmed_cleanup(self):
         # Reproduce the original same-core condition, including partial rearm.
@@ -190,11 +207,15 @@ class Cleanup(unittest.TestCase):
         held = self.hold()
         self.assertTrue(held['cleanup']['held'])
         cancelled = self.op('cancel', operation='prepare-1')
-        self.assertTrue(cancelled['cleanup']['cancelled'])
+        self.assertIsNone(cancelled['hold'])
+        self.assertTrue(cancelled['last']['cancelled'])
+        self.assertEqual(cancelled['automaticPending'],[])
         self.assertIn('changed', self.cleanup(held)['cleanupRefused'])
         released = self.op('release', operation='prepare-1')
         self.assertFalse(released['cleanup']['held'])
-        self.op('rearm', operation='prepare-1', lane='native')
+        with A.transaction(OWNER) as (root,d):
+            d['lanes']={lane:d['lanes'][lane] if lane=='native' else None for lane in A.LANES}
+            A.write(root,d)
         partial = self.op('status')
         self.assertEqual(partial['cleanup']['lanes'], [lane for lane in A.LANES if lane!='native'])
         result = self.cleanup(partial)
@@ -216,20 +237,23 @@ class Cleanup(unittest.TestCase):
         self.assertEqual(result['last']['cleanup']['operation'], 'prepare-2')
         print('Verified same-core hold and released/disarmed cleanup; only pending lanes restored, exact receipt retained, old intents refused.')
 
-    def test_claim_and_live_execution_lock_refuse_without_mutation(self):
+    def test_cleanup_unpauses_without_waiting_for_unrelated_execution_or_settling_attempt(self):
         h = self.hold()
         with A.executing():
-            self.assertIn('unresolved',self.cleanup(h)['cleanupRefused'])
-        self.assertEqual(self.op('status'), h)
-        self.op('release', operation='prepare-1')
-        token = self.op('claim', kind='manual-resume')['token']
-        pending = self.op('status')
-        self.assertIn('Outstanding manual-resume', pending['cleanup']['blocked'])
-        self.assertIn('Outstanding manual-resume', self.cleanup(pending)['cleanupRefused'])
-        self.assertEqual(self.op('status'), pending)
+            cleaned=self.cleanup(h)
+        self.assertIsNone(cleaned['hold'])
+        token = self.op('claim', kind='manual-resume',scope='task:one')['token']
+        pending=self.op('hold',operation='prepare-2',revision=self.op('status')['revision'])
+        self.assertIsNone(pending['cleanup']['blocked'])
+        result=self.cleanup(pending)
+        self.assertIsNone(result['hold'])
+        self.assertEqual(result['attempts'],pending['attempts'])
+        self.assertEqual(result['automaticPending'],[])
+        with self.assertRaises(A.Refused):
+            self.op('claim',kind='same-target',scope='task:one')
         self.op('finish', token=token, outcome='settled')
         self.assertIn('changed', self.cleanup(pending)['cleanupRefused'])
-        self.assertEqual(self.cleanup(self.op('status'))['automaticPending'], [])
+        self.assertEqual(self.op('status')['automaticPending'], [])
 
     def test_corrupt_cleanup_receipt_is_not_authority(self):
         clean = self.cleanup(self.hold())
@@ -293,7 +317,11 @@ class HeldTasks(unittest.TestCase):
             with self.assertRaises(base.Fail):
                 self.run_cmd(getattr(self.commands,name),id=n,now=True)
         with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
-            with self.assertRaises(A.Refused): self.commands.tell(s,s.find(3),"no",None)
+            from herdr_task import news
+            with mock.patch.object(self.commands,'workers',return_value=[{'address':'t1'}]), \
+                    mock.patch.object(news,'send_or_hold',return_value=True) as send:
+                self.commands.tell(s,s.find(3),'save current progress',None)
+                send.assert_called_once()
             with self.assertRaises(A.Refused): automations.fire(s,{"id":1,"title":"No allocation"},"run now")
         self.assertEqual(self.add("New record while held", here=True)["state"], "todo")
         self.assertEqual(self.tick_at(9999999999999),[])
@@ -302,8 +330,6 @@ class HeldTasks(unittest.TestCase):
         self.assertEqual(self.task(2)["state"],"queued")
         self.assertNotIn("attention", self.task(2))
         A.control("release","prepare")
-        self.assertEqual(self.tick_at(9999999999999),[])
-        A.control("rearm","prepare",lane="scheduler")
         self.assertEqual(len(self.tick_at(9999999999999)),2)
         self.assertEqual(self.tick_at(9999999999999),[])
 
@@ -419,31 +445,36 @@ class SchedulerHandoff(unittest.TestCase):
         finally:
             self.end_poll(poll)
 
-    def test_dispatching_and_uncertain_effect_refuse_start_but_allow_add(self):
+    def test_dispatching_and_uncertain_effect_refuse_same_target_but_allow_unrelated_start(self):
         self.result(self.manual("add", "First"))
         poll = self.poll()
         poll.stdin.write("uncertain\n")
         poll.stdin.flush()
         self.line(poll, "scheduler dispatching")
-        self.assertIn(A.BUSY, self.result(self.manual("start", "1"), False)["error"])
+        self.assertIn('target is unresolved', self.result(self.manual("start", "1"), False)["error"])
         self.assertEqual(self.result(self.manual("add", "During dispatch"))["id"], 2)
         self.end_poll(poll)
-        claim = self.op("status")["claim"]
+        claim = next(c for c in self.op('status')['attempts'].values() if c['kind']=='fixture-dispatch')
         self.assertEqual(claim["phase"], "uncertain")
-        self.assertIn(A.BUSY, self.result(self.manual("start", "1"), False)["error"])
-        self.assertEqual(self.op("status")["claim"], claim)
-        self.assertFalse((self.root/"dispatches").exists())
+        self.assertIn('target is unresolved', self.result(self.manual("start", "1"), False)["error"])
+        self.assertEqual(self.result(self.manual('start','2'))['state'],'running')
+        self.assertEqual(self.op('status')['attempts'][claim['token']], claim)
+        self.assertEqual((self.root/'dispatches').read_text().splitlines(),['first message'])
 
     def test_lost_worker_receipt_is_not_retried(self):
         self.result(self.manual("add", "First"))
         (self.root/"lose-receipt").touch()
         self.assertIn("fixture lost receipt", self.result(self.manual("start", "1"), False)["error"])
-        claim = self.op("status")["claim"]
+        claim = next(c for c in self.op('status')['attempts'].values() if c['kind']=='begin')
         self.assertEqual((claim["kind"], claim["phase"]), ("begin", "uncertain"))
-        self.assertIn(A.BUSY, self.result(self.manual("start", "1"), False)["error"])
+        self.assertIn('target is unresolved', self.result(self.manual("start", "1"), False)["error"])
         self.assertEqual(self.result(self.manual("add", "Independent"))["id"], 2)
-        self.assertEqual(self.op("status")["claim"], claim)
+        self.assertEqual(self.op('status')['attempts'][claim['token']], claim)
         self.assertEqual((self.root/"dispatches").read_text().splitlines(), ["first message"])
+        (self.root/'lose-receipt').unlink()
+        self.assertEqual(self.result(self.manual('start','2'))['state'],'running')
+        self.assertEqual(self.op('status')['attempts'][claim['token']], claim)
+        self.assertEqual((self.root/'dispatches').read_text().splitlines(),['first message','first message'])
 
     def test_same_task_concurrent_start_dispatches_once(self):
         self.result(self.manual("add", "First"))

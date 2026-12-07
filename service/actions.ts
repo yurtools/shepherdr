@@ -1,5 +1,5 @@
 import { checkedWorktree } from './worktree.ts';
-import { withOwnerAdmission, admissionCall } from "../core/managed-admission.js";
+import { withOwnerAdmission, admissionCall, roleAdmissionScope } from "../core/managed-admission.js";
 import { featureChat } from "../web/shared/feature-route.ts";
 import { requireWebFeatures } from "./web-features.ts";
 // What a web page may do, each the same way the window does it (the shared core, hc and herdr-task): send the
@@ -133,7 +133,7 @@ function firstWhenIdle(hub: Hub, addr: string, pending: {text:string,at:number,e
     if (t.status?.state !== "idle") return;
     clearInterval(timer);
     if(!addr.includes("/"))try{
-      await withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{kind:"web-first",lane:"first-send",born,epoch},async permit=>{
+      await withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{kind:"web-first",scope:`terminal:${addr}:${t.created_ms}`,terminal:addr,created:t.created_ms,lane:"first-send",born,epoch},async permit=>{
         const latest:any=hub.terminals.get(addr);
         if(!latest||latest.state!=="live"||latest.turn>0||latest.created_ms!==t.created_ms||latest.pid!==t.pid||latest.status?.state!=="idle")throw new Error("The Assistant changed. Send the message deliberately.");
         if(!stillPending())throw new Error("The pending first message changed.");
@@ -788,7 +788,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       ? ["--label", `herdr.chat=${SP.chatLabel(rec.pane)}`, "--label", `herdr.chat.slot=${slot}`, "--label", `herdr.chat.origin=slot:${slot}`, "--label", "herdr.role=coordinator",
         "--label", `herdr.coordinator.space=${bare}`, ...(rec.tab ? ["--label", `herdr.coordinator.tab=${String(rec.tab).split("/").pop()}`] : [])]
       : ["--label", "herdr.role=coordinator", "--label", `herdr.coordinator.space=${bare}`, "--label", `herdr.space=${bare}`];
-    return withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{machine:sp.machine,kind:"web-role-start"},async permit=>{
+    return withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{machine:sp.machine,kind:"web-role-start",scope:roleAdmissionScope(sp.id,slot)},async permit=>{
     const tpl = await execTemplate(hub, "assistant", sp.machine ?? null, compat.assistantPick?.(sp.id) ?? null,compat.assistantInstructions?.(sp.id)??"");
     let r;
     try {r=await permit.run(["run","--bg","--json","--no-parent","--keep",...(sp.folder?["--cwd",sp.folder]:[]),...labels,tpl.name,task]);}

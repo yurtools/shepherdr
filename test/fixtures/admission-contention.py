@@ -17,7 +17,7 @@ from herdr_task import admission as A, automations, cli, commands, launch, queue
 # No provider/core calls: retain the real durable dispatching/receipt edge.
 def fake_run(argv, **kwargs):
     assert argv[:2] == ["hc", "run"], argv[:2]
-    assert A.status()["claim"]["phase"] == "dispatching"
+    assert any(c['phase']=='dispatching' for c in A.status()['attempts'].values())
     assert argv[-1] == "fixture first message"
     with (root/"dispatches").open("a") as f:
         f.write("first message\n")
@@ -63,7 +63,7 @@ def discovery(*args, **kwargs):
     if directive in ("dispatch", "uncertain"):
         # Represent an actual managed effect, independently admitted after
         # observation. A hold can therefore enter during the observation.
-        with A.admitted('fixture-dispatch', 'scheduler'):
+        with A.admitted('fixture-dispatch', 'scheduler',scope='task:repo#1',launch=True):
             A.dispatching()
             print("scheduler dispatching", flush=True)
             sys.stdin.readline()

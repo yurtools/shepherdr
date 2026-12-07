@@ -16,6 +16,10 @@ from herdr_task import revive as R, role_restarts as RR
 ATOMIC, WRITER, WRITE_RECORD = F.atomic, F.writer, R.write_record
 
 
+def restart_claim():
+    return next((c for c in A.status(CORE)['attempts'].values() if c['kind'] == 'role-restart'), None)
+
+
 class RestartCore(FakeCore):
     def __init__(self, test):
         super().__init__(test)
@@ -32,7 +36,7 @@ class RestartCore(FakeCore):
         return {'killed':True}
 
     def stop(self, address):
-        claim = A.status(CORE)['claim']
+        claim = restart_claim()
         self.test.assertEqual(claim['kind'], 'role-restart')
         receipt = RR.read(RR.private_root(), claim['operation'])
         self.test.assertEqual(receipt['phase'], 'stopping')
@@ -41,7 +45,7 @@ class RestartCore(FakeCore):
         return self.stop_effect(address)
 
     def launch(self, args):
-        claim = A.status(CORE)['claim']
+        claim = restart_claim()
         self.test.assertEqual(claim['kind'], 'role-restart')
         receipt = RR.read(RR.private_root(), claim['operation'])
         self.test.assertEqual(receipt['phase'], 'launching')
@@ -106,7 +110,7 @@ class Restarts(unittest.TestCase):
         self.assertIn('resume', args)
         self.assertIn(self.sessions[101][0], args)
         self.assertNotIn('first words', args)
-        self.assertIsNone(A.status(CORE)['claim'])
+        self.assertIsNone(restart_claim())
 
     def test_old_stop_ack_without_exact_exit_never_launches(self):
         self.start()
@@ -117,7 +121,7 @@ class Restarts(unittest.TestCase):
             self.execute()
         self.assertEqual(self.core.stops, ['t1'])
         self.assertFalse(self.core.launches)
-        self.assertEqual(A.status(CORE)['claim']['phase'], 'uncertain')
+        self.assertEqual(restart_claim()['phase'], 'uncertain')
 
     def test_lost_launch_ack_recovers_exact_one_invocation(self):
         self.start()
@@ -129,7 +133,7 @@ class Restarts(unittest.TestCase):
         result = self.execute()
         self.assertEqual(result['phase'], 'completed', result)
         self.assertEqual(len(self.core.launches), 1)
-        self.assertIsNone(A.status(CORE)['claim'])
+        self.assertIsNone(restart_claim())
 
     def test_lost_launch_and_unknown_provider_never_repeats_or_kills_replacement(self):
         self.start()
@@ -147,7 +151,7 @@ class Restarts(unittest.TestCase):
         # Unique attempt marker proves launch materialized even though the
         # provider remains unknown. The private role blocker replaces the
         # completed short global launch claim.
-        self.assertIsNone(A.status(CORE)['claim'])
+        self.assertIsNone(restart_claim())
         self.assertEqual(RR.pending(CORE)[0]['phase'], 'launching')
 
     def test_timeout_without_exact_terminal_retains_global_uncertainty(self):
@@ -157,7 +161,7 @@ class Restarts(unittest.TestCase):
             raise OSError('timeout')
         self.core.launch_effect = unknown
         self.assertEqual(self.execute()['phase'], 'launching')
-        self.assertEqual(A.status(CORE)['claim']['phase'], 'uncertain')
+        self.assertEqual(restart_claim()['phase'], 'uncertain')
         self.assertFalse(self.call('status', operation=self.op)['canRecover'])
         self.execute()
         self.assertEqual(len(self.core.launches), 1)
@@ -175,7 +179,7 @@ class Restarts(unittest.TestCase):
         self.assertFalse(result['canRecover'])
         self.assertNotIn('address', result)
         self.assertTrue(RR.pending(CORE))
-        self.assertIsNone(A.status(CORE)['claim'])
+        self.assertIsNone(restart_claim())
         self.execute()
         self.assertEqual(len(self.core.launches), 1)
         self.assertEqual(self.core.stops, ['t1'])

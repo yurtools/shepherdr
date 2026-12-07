@@ -374,7 +374,7 @@ def event_brief(ev, f, src=None):
     return f"Set off by: task {f['ref']} ({' '.join(str(f['title']).split())}) {words}, in {where}."
 
 
-@admission.guard('automation-fire')
+@admission.guard('automation-fire', launch=True, scope=lambda s, a, *args, **kwargs: 'automation:' + str(s.loc['folder']) + ':' + str(a['id']))
 def fire(s, a, why, brief=None):
     """Adds the automation's task again and starts it (or queues it, as start would). Returns the
     task. A start that fails is the automation's last error, and the task needs the person.
@@ -680,6 +680,11 @@ def one_pass(report):
 
 def admitted_pass(report):
     """One tick-locked round; only its managed effects reserve admission."""
+    from .reboot_startup import reconcile
+    try:
+        reconcile()
+    except admission.Refused:
+        pass  # Keep observations available; launches validate independently.
     lock = open(os.path.join(STORE, ".tick.lock"), "a")
     if not take_lock(lock, LOCK_WAIT_S):
         lock.close()

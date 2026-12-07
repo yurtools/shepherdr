@@ -109,7 +109,7 @@ for (const scope of [fixtureScope.slice(0, 1), fixtureScope.slice(0, 3)]) {
     expect(h.dialog.view.state.ready).toBe(false)
     expect(h.dialog.view.state.phase).toBe('prepared')
     expect(calls.some(c => c.op === 'reconcile' && c.delay === SLOW_MS)).toBe(true)
-    expect(h.draw()).toContain('Automatic checkpoint delivery is unavailable')
+    expect(h.draw()).toContain('Preparation asks each supported verified agent')
     expect(f.calls.some(c => ['confirm', 'stop', 'resume', 'rearm'].includes(c.op))).toBe(false)
     expect(calls.every(c => c.timeout === DEADLINE_MS)).toBe(true)
     expect(new Set(calls.map(c => c.on))).toEqual(new Set(linked ? [null, 'peer'] : [null]))

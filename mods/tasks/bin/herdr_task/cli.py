@@ -70,9 +70,9 @@ def remote_run(machine, argv, timeout=None):
             if machines.returncode or not admission.identifier(owner):
                 raise ValueError()
             info = run(["hc","exec","--on",machine,"--","sh","-c",'exec "$HOME/.local/bin/herdr-task" reboot-admission "$1"',"managed-status",
-                        json.dumps({"version":1,"op":"status","owner":owner})])
+                        json.dumps({"version":1,"admissionMode":"scoped","op":"status","owner":owner})])
             state=json.loads(info.stdout)
-            if info.returncode or state.get("version")!=1 or state.get("owner")!=owner or type(state.get("epoch")) is not int:
+            if info.returncode or state.get("version")!=1 or state.get("admissionMode")!="scoped" or state.get("owner")!=owner or type(state.get("epoch")) is not int:
                 raise ValueError()
             if state.get("hold") and argv[0] not in ('add', 'accept', 'merge'):
                 raise Fail(admission.DENIED)

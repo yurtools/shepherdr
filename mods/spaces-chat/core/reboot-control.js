@@ -44,7 +44,7 @@ function frozenReply(owner, operation, mode, reply) {
   const p=reply?.plan, rows=p?.targets;
   const ids=Array.isArray(rows)?rows.map(t=>t.identity):null;
   require(reply?.version===1&&reply.owner===owner.owner&&p?.owner?.core===owner.owner&&p.operation===operation&&bare(p.plan)&&p.mode===mode&&
-    reply.hold?.operation===operation&&!reply.hold.cancelled&&!reply.claim&&p.epoch===reply.epoch&&
+    reply.hold?.operation===operation&&!reply.hold.cancelled&&p.epoch===reply.epoch&&
     ids&&ids.every(targetId)&&new Set(ids).size===ids.length&&rows.every(t=>bare(t.info?.address)&&t.state==='requested')&&
     new Set(rows.map(t=>t.info.address)).size===ids.length&&
     ['assistant','feature','worker'].every(r=>Number.isInteger(p.counts?.[r])&&p.counts[r]>=0)&&
@@ -94,10 +94,10 @@ export function preparationState(plan, reports) {
     const reply=reports[o.owner];
     if(!reply||!matching(plan,o,reply))return {owner:o.owner,machine:o.machine,count:null,frozenCount:o.frozen?.count??null,state:'unknown',targets:null,ready:false};
     const p=reply.plan, observation=reply.observation;
-    const ready=reply.ready===true&&reply.hold?.operation===plan.operation&&!reply.hold.cancelled&&!reply.claim&&!p.drift&&
+    const ready=reply.ready===true&&reply.hold?.operation===plan.operation&&!reply.hold.cancelled&&!p.drift&&
       same(observation?.owner,o.frozen.owner)&&observation?.complete===true&&
       ['assistant','feature','worker','uncertain'].every(k=>observation.counts?.[k]===0)&&p.targets.every(t=>t.state==='verified-stopped');
-    return {owner:o.owner,machine:o.machine,count:o.frozen.count,state:ready?'verified-stopped':p.drift?'changed':reply.claim?'reconciling':'held',targets:p.targets,ready};
+    return {owner:o.owner,machine:o.machine,count:o.frozen.count,state:ready?'verified-stopped':p.drift?'changed':reply.admissionDrained===false?'launches-in-flight':'held',targets:p.targets,ready};
   });
   return {operation:plan.operation,verifiedCount:plan.verifiedCount,owners,ready:!plan.invalidated&&owners.every(o=>o.ready)};
 }
@@ -127,7 +127,7 @@ export async function confirmStopScope(io, plan, confirmed) {
     for(const o of plan.owners){
       if(!o.frozen)continue;
       const r=await rebootControlCall(io,o,{op:'confirm',operation:plan.operation,plan:o.frozen.plan,confirmation:confirmed});
-      require(matching(plan,o,r)&&same(r.plan.confirmation,confirmed)&&r.hold?.operation===plan.operation&&!r.hold.cancelled&&!r.plan.drift&&!r.claim,'The owner confirmation changed. Do not dispatch.');
+      require(matching(plan,o,r)&&same(r.plan.confirmation,confirmed)&&r.hold?.operation===plan.operation&&!r.hold.cancelled&&!r.plan.drift,'The owner confirmation changed. Do not dispatch.');
       replies[o.owner]=r;
     }
     return replies;
@@ -147,7 +147,7 @@ export async function stopConfirmedTarget(io, plan, confirmed, ownerId, identity
     for(const o of plan.owners){
       if(!o.frozen)continue;
       const r=await rebootControlCall(io,o,{op:'reconcile',operation:plan.operation,plan:o.frozen.plan});
-      require(matching(plan,o,r)&&same(r.plan.confirmation,confirmed)&&r.hold?.operation===plan.operation&&!r.hold.cancelled&&!r.claim&&!r.plan.drift&&
+      require(matching(plan,o,r)&&same(r.plan.confirmation,confirmed)&&r.hold?.operation===plan.operation&&!r.hold.cancelled&&!r.plan.drift&&
         same(r.observation?.owner,o.frozen.owner)&&r.observation?.counts!==null,'An owner changed or has an unresolved outcome. Reconfirm before further stop dispatch.');
       if(o===selected)selectedReply=r;
     }
@@ -155,7 +155,7 @@ export async function stopConfirmedTarget(io, plan, confirmed, ownerId, identity
     if(t?.state==='verified-stopped')return selectedReply;
     require(t?.state==='requested'&&t.dispatch==='none','The target is no longer dispatchable. Observe; never replay.');
     const result=await rebootControlCall(io,selected,{op:'stop',operation:plan.operation,plan:selected.frozen.plan,target:identity,confirmation:confirmed});
-    if(!matching(plan,selected,result)||result.plan.drift||result.claim)plan.invalidated=true;
+    if(!matching(plan,selected,result)||result.plan.drift)plan.invalidated=true;
     return result;
   }catch(e){plan.invalidated=true;throw e;}
 }

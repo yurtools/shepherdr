@@ -457,44 +457,13 @@ export default class Chat extends View {
     this.scroll = VirtualListScrollHandle.new();
     // Its placeholder is drawn by composer(): it changes while a card asks ("Reply instead…").
     this.box = TextareaState.new({ placeholder: "" });
-    this.box.set_rows(1);
+    // The retained native editor owns its layout from one to eight wrapped rows.
+    this.box.set_auto_grow(1, 8);
     // Ctrl+Enter (the textarea's secondary submit): held until the agent is free.
     this.box.on("submit", (e, cx) => { if (!e?.shift) this.enter(cx, Boolean(e?.secondary)); });
     this.box.on("focus", (_e, cx) => { this.focused = true; noteChatArea(this.areaKey(), { focus: true, at: Date.now() }); holdKeys(this.areaKey()); cx.notify(); });
     this.box.on("blur", (_e, cx) => { this.focused = false; noteChatArea(this.areaKey(), { focus: false, at: Date.now() }); cx.notify(); });
-    this.box.on("change", (_e, cx) => {
-      if (!this.filePickerOpening) { const value=this.box.value(), sel=this.box.selected_range(), end=sel?.end??value.length, before=value.slice(0,end); if (before.endsWith('@') && (before.length===1 || /\s/.test(before[before.length-2]))) this.openProjectFile(cx, { text:value,start:end-1,end }); }
-      // A big paste (over 8 KB or 200 lines) becomes a text file to send, not text in the box.
-      const was = this.lastValue ?? "", now = this.box.value();
-      this.lastValue = now;
-      if (now.length - was.length > 8192 || now.split("\n").length - was.split("\n").length > 200) {
-        let a = 0;
-        while (a < was.length && was[a] === now[a]) a++;
-        let b = 0;
-        while (b < was.length - a && was[was.length - 1 - b] === now[now.length - 1 - b]) b++;
-        const pasted = now.slice(a, now.length - b);
-        const rest = was.slice(0, a) + was.slice(was.length - b);
-        this.box.set_value(rest);
-        this.lastValue = rest;
-        cx.spawn(async (cx) => { const f = await attach.textFile(pasted); if (f) { this.addFiles([f]); this.saveSoon(cx); cx.notify(); } });
-        return;
-      }
-      // Copied files pasted as text (file:// lines) become attachments.
-      const v = this.box.value();
-      if (/^file:\/\/\S/m.test(v)) {
-        const found = attach.filePaths(v);
-        if (found.length) {
-          this.addFiles(attach.paths(found));
-          this.box.set_value(v.split("\n").filter((l) => !attach.filePaths(l).length).join("\n"));
-        }
-      }
-      this.slashSel = 0;
-      // Editing a recalled message makes it a new one: arrows move in it again.
-      if (this.recall >= 0 && this.box.value() !== this.recalled) this.recall = -1;
-      this.sizeBox();
-      this.saveSoon(cx);
-      cx.notify();
-    });
+    this.box.on("change", (_e, cx) => this.composerChanged(cx));
     // Older/native Paste actions with no text still arrive here. Keyboard and menu Paste
     // use the same transaction, including when the clipboard also advertises text/HTML.
     this.box.on("paste_other", (_e, cx) => this.pasteClipboard(cx));
@@ -859,6 +828,7 @@ export default class Chat extends View {
     let switching = false;
     try { switching = this.rememberSwitchView(); } catch {} // optional handoff must not block close
     this.draftClosing = true;
+    this.draftTimer?.cancel(); this.draftTimer = null;
     const draft = this.draftFile && (this.machine || switching && (this.draftRevision ?? 0) > (this.draftSaved ?? 0))
       ? this.saveDraft() : switching ? this.draftWrite : null;
     this.clearHistory(true);
@@ -929,11 +899,14 @@ export default class Chat extends View {
 
   saveSoon(cx) {
     if (this.draftClosing) return;
-    this.draftRevision = (this.draftRevision ?? 0) + 1;
-    this.saveAt = Date.now();
-    cx.timer.after(400, (cx) => {
-      if (!this.draftClosing && Date.now() - this.saveAt >= 380) cx.spawn(async () => {
-        if (!this.draftClosing) await this.saveDraft();
+    const revision = this.draftRevision = (this.draftRevision ?? 0) + 1;
+    this.draftTimer?.cancel();
+    this.draftTimer = cx.timer.after(400, (cx) => {
+      if (this.draftClosing || this.draftRevision !== revision) return;
+      this.draftTimer = null;
+      cx.spawn(async () => {
+        // An edit or close can win even after the timer has queued its task.
+        if (!this.draftClosing && this.draftRevision === revision) await this.saveDraft();
       });
     });
   }
@@ -2131,27 +2104,36 @@ export default class Chat extends View {
   }
 
   async rebuild(recs, cx) {
-    const previous=this.records,epoch=this.readEpoch;
+    const previous=this.records,epoch=this.readEpoch,presentation=this.presentationState?.().token ?? null;
     const append=this.conv&&previous.length<=recs.length&&previous.every((record,i)=>record===recs[i]);
     const conv=append?this.conv.fork():new Conversation(this.kind);
     // Native outbox settlement can remove `from` from an earlier user row.
     // Keep that presentation mutation private to the candidate as well.
     if(append)conv.items=conv.items.map(item=>item.kind==="user"&&Object.hasOwn(item,"from")?{...item}:item);
     let n=0,slice=Date.now();
+    const current=()=>epoch===this.readEpoch&&!this.historyClosed&&this.presentationCurrent?.(presentation)!==false;
+    // A native sleep creates a new foreground task. Amortize those wakeups for
+    // cheap records but retain the same 3 ms target, checked after every record.
+    // Reset the count on a time-driven yield too; cap it even if the clock stalls.
+    const due=()=>++n>=256||Date.now()-slice>=3;
     for(let i=append?previous.length:0;i<recs.length;i++){
       conv.feed([recs[i]]);
-      // Cheap records can share a wakeup; expensive records still yield at the
-      // cooperative time target. Bound both work and time between scope checks.
-      if(++n%64===0||Date.now()-slice>=3){
-        await cx.sleep(0);if(epoch!==this.readEpoch||this.historyClosed)return null;
-        slice=Date.now();
+      if(due()){
+        await cx.sleep(0);if(!current())return null;
+        n=0;slice=Date.now();
       }
     }
     // Settle against the candidate before publishing either its data or offsets.
     // If decoding/settling throws, pull retries the same page/tail next time.
     const own=new Set();
-    for(const id of this.own??[]){own.add(id);if(++n%64===0)await cx.sleep(0);}
-    if(epoch!==this.readEpoch||this.historyClosed)return null;
+    for(const id of this.own??[]){
+      own.add(id);
+      if(due()){
+        await cx.sleep(0);if(!current())return null;
+        n=0;slice=Date.now();
+      }
+    }
+    if(!current())return null;
     return {conv,own};
   }
 
@@ -2203,7 +2185,10 @@ export default class Chat extends View {
     const path=this.path,epoch=this.readEpoch,previous=this.records,end=this.end,source=this.sourceReceipt,receipt=this.byteReceipt;
     const current=()=>path===this.path&&epoch===this.readEpoch&&previous===this.records&&end===this.end&&
       source===this.sourceReceipt&&receipt===this.byteReceipt&&!this.historyClosed&&(!read||read.current());
-    const forced=read?read.readOnly:manual;
+    // A retained alternate is always a read-only observer, but its regular
+    // follower is not a manual refresh. Keep lifecycle restrictions and
+    // source/terminal checks independent of transcript reconciliation.
+    const forced=read?read.reconcile:manual;
     let sample;
     try {
       read?.sample?.();
@@ -2240,7 +2225,7 @@ export default class Chat extends View {
       if(sample.changed&&!next||!current())return false;
       // Forced reconciliation (and an automatically detected rewrite) checks
       // the sampled retained bytes again at the publication boundary.
-      if(forced||this.reconcileNeeded||sample.rewritten||this.replacement){
+      if(forced||this.reconcileNeeded||sample.rewritten||this.replacement||read?.readOnly&&sample.verifyFull){
         read?.mark?.("byte-check-start");
         await recordedCheck(log,this,sample);
         read?.mark?.("bytes-verified");
@@ -2323,7 +2308,7 @@ export default class Chat extends View {
     } catch(e) {
       if(read?.readerError&&e&&typeof e==="object")e.readerDiagnostic=read.readerError;
       if(current()){
-        if(forced||this.reconcileNeeded||sample?.rewritten||this.replacement||e?.reconcile)this.reconcileNeeded=true;
+        if(forced||this.reconcileNeeded||sample?.rewritten||this.replacement||e?.reconcile||read?.readOnly&&sample?.verifyFull)this.reconcileNeeded=true;
         if(source&&String(e?.message??e).includes("session log"))this.logUnverified=true;
       }
       throw e;
@@ -2339,7 +2324,7 @@ export default class Chat extends View {
   // The automatic follower still waits for the whole transaction before its
   // separate lifecycle work. Manual Refresh never invokes that follower.
   readLatest(cx, locateDue, manual = false) {
-    if(this.historyClosed)return Promise.resolve(false);
+    if(this.historyClosed || this.presentationBlocked?.())return Promise.resolve(false);
     let lane=this.chatRead;
     const scope=this.readScope();
     if(!lane||lane.scope!==scope){
@@ -2348,30 +2333,37 @@ export default class Chat extends View {
       this.logRead=null;
     }
     lane.locateDue ||= locateDue || manual;
-    lane.readOnly ||= manual;
+    lane.reconcile ||= manual;
     const changed=({content,status,authority})=>{
       if(this.chatRead!==lane||this.historyClosed)return;
       if(authority||status)this.decisionRevision=(this.decisionRevision??0)+1;
       if(content||status)cx.notify();
     };
     const read=async ticket=>{
-      const address=this.addr, epoch=this.readEpoch;
+      const address=this.addr, epoch=this.readEpoch, presentation=this.presentationState?.().token ?? null;
       const identity={terminal:address,created:this.t?.created_ms??this.taskView?.workerStamp?.created_ms,pid:this.t?.pid??this.taskView?.workerStamp?.pid,epoch};
       const profile=!lane.good||!!lane.error,trace=viewTrace('chat-read',identity);
       if(!this.history?.snapshot&&!this.presentationTrace)this.presentationTrace=viewTrace('chat-description',identity);
       const mark=stage=>{trace.mark(stage);this.presentationTrace?.mark(stage);};
-      const locate=lane.locateDue, readOnly=lane.readOnly;
-      lane.locateDue=lane.readOnly=false;
+      const locate=lane.locateDue, alternate=!!this.alternatePresentation;
+      const readOnly=!!lane.reconcile||alternate;
+      // An optional retained presentation establishes a fully verified receipt
+      // before receiving incremental updates. This does not mount or enable
+      // a retained native pane on hosts that lack its presentation contract.
+      const reconcile=!!lane.reconcile||alternate&&(!lane.good||this.presentationRead!==presentation);
+      lane.locateDue=lane.reconcile=false;
       lane.sampled=false;
       const transaction={
-        readOnly,mark,
+        readOnly,reconcile,mark,
         sample:()=>{lane.sampled=true;},
-        current:()=>this.chatRead===lane&&lane.current(ticket)&&!this.historyClosed&&this.addr===address,
+        current:()=>this.presentationCurrent?.(presentation)!==false&&
+          (!alternate||typeof this.presentationCurrent==='function'&&presentation!==null)&&
+          this.chatRead===lane&&lane.current(ticket)&&!this.historyClosed&&this.addr===address,
         rebase:()=>lane.rebase(ticket,this.readScope(),changed),
       };
       if(this.earlierRead)await this.earlierRead;
       if(!transaction.current()||epoch!==this.readEpoch)return {ok:false,error:"Conversation changed. Try again."};
-      if(readOnly)this.reconcileNeeded=true;
+      if(reconcile)this.reconcileNeeded=true;
       try{
         if(this.machine){
           if(this.remoteUnavailable&&readOnly&&!this.historical)throw new Error("Remote conversation needs reopening.");
@@ -2429,6 +2421,7 @@ export default class Chat extends View {
           return {ok:false,error:"Conversation changed. Try again."};
         transaction.rebase();
         this.retryPreparation(cx);
+        if(alternate)this.presentationRead=presentation;
         mark("verified");if(profile)trace.finish("ready");
         return {ok:true,data:this.conv,contentKey:this.conv,authorityKey:lane.scope};
       }catch(e){
@@ -6640,22 +6633,53 @@ export default class Chat extends View {
       props: { images, index: Math.max(0, Math.min(images.length - 1, i)), width, height } });
   }
 
-  // The box's height. A hidden copy of the words at the box's width (composer()) says how many
-  // rows they take; the textarea gets one row more than that, the spare one tucked under the
-  // toolbar, so its words never overflow it: no scrollbar and no nudge while they fit (8
-  // rows). Past 8 it shows 8 and scrolls, with its bar. A taller box shortens the list above
-  // it, so the list goes back to its end the same frame when it was following the newest.
-  sizeBox() {
-    const rows = this.lineH && this.textH ? Math.max(1, Math.round(this.textH / this.lineH)) : 1;
-    const want = Math.min(rows, 8);
-    const spare = Boolean(this.lineH) && rows <= 8;
-    const key = `${want}|${spare}`;
-    if (key === this.boxKey) return;
-    this.boxKey = key;
-    this.boxRows = want;
-    this.boxSpare = spare;
-    this.box.set_rows(spare ? want + 1 : want);
-    if (this.pinned) this.stick = true;
+  // The native textarea already repaints and sizes itself as its retained
+  // state changes. Only invalidate Chat's script description if the change
+  // affects the controls outside that editor (placeholder, Send, key scopes,
+  // suggestions, recall or files). Ordinary typing/backspace stays in GPUI.
+  composerMaySuggest(text) {
+    const v = text.replace(/\n+$/, "");
+    return mentions.typing(v) !== null || mentions.typingTask(v) !== null ||
+      slash.typing(v) !== null || slash.skillSuggestions(v, []) !== null;
+  }
+
+  composerChanged(cx) {
+    const was = this.lastValue ?? "", now = this.box.value();
+    this.lastValue = now;
+    if (!this.filePickerOpening) {
+      const end = this.box.selected_range()?.end ?? now.length;
+      if (now[end - 1] === '@' && (end === 1 || /\s/.test(now[end - 2])))
+        this.openProjectFile(cx, { text: now, start: end - 1, end });
+    }
+    // A big paste (over 8 KB or 200 additional lines) becomes a text file.
+    if (now.length - was.length > 8192 || now.length > 200 && now.split("\n").length - was.split("\n").length > 200) {
+      let a = 0;
+      while (a < was.length && was[a] === now[a]) a++;
+      let b = 0;
+      while (b < was.length - a && was[was.length - 1 - b] === now[now.length - 1 - b]) b++;
+      const pasted = now.slice(a, now.length - b);
+      const rest = was.slice(0, a) + was.slice(was.length - b);
+      this.box.set_value(rest);
+      this.lastValue = rest;
+      cx.spawn(async (cx) => { const f = await attach.textFile(pasted); if (f) { this.addFiles([f]); this.saveSoon(cx); cx.notify(); } });
+      return;
+    }
+    let redraw = !was !== !now || !was.trim() !== !now.trim() || this.recall >= 0 ||
+      this.slashSel !== 0 || this.composerMaySuggest(was) || this.composerMaySuggest(now);
+    // Copied files pasted as text (file:// lines) become attachments.
+    if (/^file:\/\/\S/m.test(now)) {
+      const found = attach.filePaths(now);
+      if (found.length) {
+        this.addFiles(attach.paths(found));
+        this.box.set_value(now.split("\n").filter((l) => !attach.filePaths(l).length).join("\n"));
+        redraw = true;
+      }
+    }
+    this.slashSel = 0;
+    // Editing a recalled message makes it a new one: arrows move in it again.
+    if (this.recall >= 0 && this.box.value() !== this.recalled) this.recall = -1;
+    this.saveSoon(cx);
+    if (redraw) cx.notify();
   }
 
   // The desktop's own file picker (attach.pick(): xdg-desktop-portal's, or macOS's own): the chosen files join
@@ -6861,20 +6885,11 @@ export default class Chat extends View {
       .border_color(this.focused ? t.accent : t.input).bg(t.background)
       .child(this.slashList(t, list) ?? div())
       .child(this.tiles(t) ?? div())
-      // The padding is around the textarea, not on it: its own height is then exactly its rows
-      // (auto-grow, 1 to 8), so it never overflows itself by the padding, which showed a
-      // scrollbar in an empty box and made it scroll a few pixels on each new line.
+      // Padding is outside the editor; GPUI grows and scrolls the retained
+      // textarea itself. No duplicate hidden text layout per keystroke.
       .child(div().id("chat-entry").relative().w_full().min_h(TEXT_ROW).px(12).pt(9).pb(4)
         .on_mouse_down("right",(e,cx)=>this.clipboardMenu("input",e,cx))
-        // Measured, unseen: a line's height, and the words' height at the box's width (sizeBox()).
-        .child(div().id("chat-line-h").absolute().top(0).left(0).opacity(0).text_size(13).child("Xg")
-          .on_size_change((size, cx) => { if (Math.abs((this.lineH ?? 0) - size.height) > 0.1) { this.lineH = size.height; this.sizeBox(); cx.notify(); } }))
-        .child(div().absolute().top(0).left(12).right(12).h(0).overflow_hidden().opacity(0)
-          .child(div().id("chat-text-h").w_full().text_size(13)
-            .child(/\n$/.test(this.box.value()) || !this.box.value() ? `${this.box.value()} ` : this.box.value())
-            .on_size_change((size, cx) => { if (Math.abs((this.textH ?? 0) - size.height) > 0.1) { this.textH = size.height; this.sizeBox(); cx.notify(); } })))
-        .child(Textarea.new(this.box).w_full().text_size(13).text_color(t.foreground)
-          .when(Boolean(this.boxSpare && this.lineH), (el) => el.mb(-this.lineH)))
+        .child(Textarea.new(this.box).w_full().text_size(13).text_color(t.foreground))
         .when(!this.box.value().trim(), (el) => el.child(div().absolute().top(9).left(12).text_size(13).text_color(t.dim)
           .child(this.asks.length || st === "blocked" ? WORDS.replyInstead : this.placeholder()))))
       // While recording: the recording row. Else one row, on the right: what the agent runs on
@@ -7269,7 +7284,6 @@ export default class Chat extends View {
     if ((this.phase === "finding" && !starting) || this.phase === "ended") return root.child(this.notice(t, this.swapping ? WORDS.restarting : this.thread && this.chatRead?.error ? "Recorded conversation unavailable" : WORDS.opening, null));
 
     this.syncPaneZoom();
-    this.sizeBox();
     // An Assistant's chat: its tasks' workers' asks, before the rows (their live rows say so).
     this.wasks = this.workerAsks(cx);
     this.asyncAsks = this.asyncCodexAsks();

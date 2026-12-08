@@ -7,10 +7,10 @@ const method = (name: string) => {
   const match = new RegExp(`^  (?:async )?${name}\\(`, 'm').exec(source)!;
   return source.slice(match.index, source.indexOf('\n  }', match.index) + 4);
 };
-function host() {
-  const C = new Function('Conversation', 'records', 'verifiedRecords', 'ownWords', 'recordedSample','recordedCheck', `
+function host(clock = Date.now) {
+  const C = new Function('Date', 'Conversation', 'records', 'verifiedRecords', 'ownWords', 'recordedSample','recordedCheck', `
     const PAGE=200,KEEP=2000,norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),same=(a,b)=>norm(a)===norm(b);
-    return class {${['pull', 'rebuild', 'commitConversation', 'historyRecords', 'settlePending'].filter(n => source.includes(' ' + n + '(')).map(method).join('\n')}}`)(Conversation, records, verifiedRecords, ownWords,recordedSample,recordedCheck);
+    return class {${['pull', 'rebuild', 'commitConversation', 'historyRecords', 'settlePending'].filter(n => source.includes(' ' + n + '(')).map(method).join('\n')}}`)({now: clock}, Conversation, records, verifiedRecords, ownWords,recordedSample,recordedCheck);
   const v: any = new C(), stats = { sleeps: 0, notifies: 0 };
   const cx = { sleep: async () => { stats.sleeps++; }, notify() { stats.notifies++; } };
   Object.assign(v, { path: '/fixture', kind: 'codex', readEpoch: 0, start: null, end: 0, records: [], pending: [], replied: [], myReacts: new Map(), phase: 'finding' });
@@ -64,10 +64,40 @@ test('native verified append replays the new suffix rather than the retained pre
   console.log(`Native 1600-record prefix + 1-record append: ${h.stats.sleeps} reconstruction yields`);
 });
 
+test('cold replay amortizes native wakeups for cheap records without losing the iteration cap', async () => {
+  const h = host(() => 0);
+  const raw = records(wire('P',0,999,Array.from({length: 1627}, (_, i) => record(i)).join('')).stdout).records;
+  const next = await h.v.rebuild(raw, h.cx);
+  const expected = new Conversation('codex'); expected.feed(raw);
+  expect(next.conv.items).toEqual(expected.items);
+  // At a frozen clock the old 64-record cap needed 25 wakeups for this page.
+  // The finite new cap still bounds synchronous work before returning to GPUI.
+  expect(h.stats.sleeps).toBe(6);
+});
+
+test('time target and presentation fence also apply while copying own-message IDs', async () => {
+  for (const mode of ['records', 'own']) {
+    let now = 0;
+    const h = host(() => ++now);
+    const raw = records(wire('P',0,999,Array.from({length: 18}, (_, i) => record(i)).join('')).stdout).records;
+    let presentation = 'active';
+    h.v.presentationState = () => ({token: presentation});
+    h.v.presentationCurrent = (token: string) => token === presentation;
+    if (mode === 'own') h.v.own = new Set(Array.from({length: 18}, (_, i) => `own-${i}`));
+    const recs = mode === 'records' ? raw : [];
+    const next = await h.v.rebuild(recs, h.cx);
+    expect(next).not.toBeNull(); expect(h.stats.sleeps).toBeGreaterThan(0);
+    h.stats.sleeps = 0;
+    h.cx.sleep = async () => { h.stats.sleeps++; presentation = 'retired'; };
+    expect(await h.v.rebuild(recs, h.cx)).toBeNull();
+    expect(h.stats.sleeps).toBe(1);
+  }
+});
+
 test('native rewrite, dropped prefix and earlier history reconstruct the exact supplied records', async () => {
   for (const mode of ['rewrite','drop','earlier']) {
     const h = host();
-    const original = records(wire('P',0,999,Array.from({length: 128}, (_, i) => record(i)).join('')).stdout).records;
+    const original = records(wire('P',0,999,Array.from({length: 520}, (_, i) => record(i)).join('')).stdout).records;
     h.v.records = original; h.v.conv = new Conversation('codex'); h.v.conv.feed(original);
     const replacement = records(wire('P',0,999,record(99,original[8].off)).stdout).records[0];
     const recs = mode === 'rewrite' ? original.map((r: any,i: number)=>i===8?replacement:r)
@@ -97,12 +127,12 @@ test('settling own words in a native append leaves the published user messages i
 
 test('real cold/fresh rebuild yields and an obsolete read cannot publish after reset or close', async () => {
   for (const action of ['reset', 'close', 'replace']) {
-    const h = host(); h.v.log = async () => (wire('P',0,999,Array.from({ length: 240 }, (_, i) => record(i)).join('')));
+    const h = host(); h.v.log = async () => (wire('P',0,999,Array.from({ length: 520 }, (_, i) => record(i)).join('')));
     h.cx.sleep = async () => { h.stats.sleeps++; if (action === 'reset') h.v.readEpoch++; else if (action === 'close') h.v.historyClosed = true; else h.v.path = 'other'; };
     await h.v.pull(h.cx);
     expect(h.stats.sleeps).toBeGreaterThan(0); expect(h.v.conv).toBeUndefined(); expect(h.v.end).toBe(0); expect(h.v.start).toBeNull();
   }
-  const h = host(); h.v.log = async () => (wire('P',0,999,Array.from({ length: 240 }, (_, i) => record(i)).join('')));
+  const h = host(); h.v.log = async () => (wire('P',0,999,Array.from({ length: 520 }, (_, i) => record(i)).join('')));
   await h.v.pull(h.cx); const first = structuredClone(h.v.conv.items), sleeps = h.stats.sleeps;
   expect(sleeps).toBeGreaterThan(0);
   const fresh = await h.v.rebuild(h.v.records, h.cx); expect(fresh.conv.items).toEqual(first); expect(h.stats.sleeps).toBe(sleeps);
@@ -110,7 +140,7 @@ test('real cold/fresh rebuild yields and an obsolete read cannot publish after r
 
 test('new sends, delivery flags and written answers survive every asynchronous reconstruction yield', async () => {
   const h = host();
-  h.v.log = async () => (wire('P',0,999,Array.from({ length: 240 }, (_, i) => record(i)).join('')));
+  h.v.log = async () => (wire('P',0,999,Array.from({ length: 520 }, (_, i) => record(i)).join('')));
   h.v.pending = [{ id: 'already-sent', text: 'Text 2', sent: 'Text 2', at: 0, delivered: true }];
   let added = false;
   h.cx.sleep = async () => {
@@ -131,7 +161,7 @@ test('new sends, delivery flags and written answers survive every asynchronous r
     h.v.replied = [...h.v.replied, { id: 'last-answer', text: 'Last answer', at: 2 }];
     return candidate;
   };
-  h.v.log = async () => (wire('T',999,1099,record(241,999),h.v.byteReceipt));
+  h.v.log = async () => (wire('T',999,1099,record(521,999),h.v.byteReceipt));
   await h.v.pull(h.cx);
   expect(h.v.pending.map((p: any) => p.id)).toEqual(['new-send', 'last-send']);
   expect(h.v.replied.map((p: any) => p.id)).toEqual(['new-answer', 'last-answer']);

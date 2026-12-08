@@ -572,7 +572,7 @@ const method=(name:string)=>{
   const end=chatSource.indexOf("\n  }",start);return chatSource.slice(start,end+4);
 };
 function draftHarness() {
-  const trace:any[]=[],timers:Function[]=[],jobs:Promise<any>[]=[],files=new Map<string,string>();let value="";
+  const trace:any[]=[],timers:{fn:Function,cancelled:boolean,cancel:()=>void}[]=[],jobs:Promise<any>[]=[],files=new Map<string,string>();let value="";
   let waitWrite:null|(()=>Promise<void>)=null, released=false;
   const fs={exists:async(p:string)=>files.has(p),unlink:async(p:string)=>{files.delete(p);},mkdir:async()=>{},
     writeFile:async(p:string,d:string)=>{trace.push(["write-start",JSON.parse(d).text]);if(waitWrite)await waitWrite();files.set(p,d);trace.push(["write-done",JSON.parse(d).text]);}};
@@ -580,20 +580,40 @@ function draftHarness() {
   const chat=new C();Object.assign(chat,{addr:"agent",machine:null,companion:null,historical:false,askDir:"/fixture",draftFile:"/fictional/draft.json",files:[],quote:null,queue:[],pending:[],
     box:{value:()=>{if(released)throw Error("released textarea read");return value;},release:()=>{released=true;trace.push(["release"]);}},findBox:{release(){}},scroll:{release(){}},dict:{cancel(){}},
     markTyping:()=>{},gatedFeature:()=>false,clearHistory:()=>{},clearLinkedMarkdown:async()=>{},rememberSwitchView:()=>true});
-  const cx={timer:{after(_ms:number,f:Function){timers.push(f);}},spawn(fn:Function){const p=Promise.resolve(fn(cx));jobs.push(p);return p;}};
+  const cx={timer:{after(_ms:number,fn:Function){const timer={fn,cancelled:false,cancel(){timer.cancelled=true;}};timers.push(timer);return timer;}},spawn(fn:Function){const p=Promise.resolve(fn(cx));jobs.push(p);return p;}};
   return {chat,cx,trace,timers,files,jobs, edit(text:string){value=text;chat.saveSoon(cx);}, delay(f:()=>Promise<void>){waitWrite=f;}, released:()=>released};
 }
 test("local switch close flushes an edit inside the debounce before handle release",async()=>{
   const d=draftHarness();d.edit("Fictional unsent text");await d.chat.close(d.cx);
   expect(d.released()).toBe(true);expect(JSON.parse(d.files.get(d.chat.draftFile)??"null")?.text).toBe("Fictional unsent text");
   expect(d.trace.findIndex(e=>e[0]==="write-done")).toBeLessThan(d.trace.findIndex(e=>e[0]==="release"));
-  const n=d.trace.length;for(const f of d.timers)f(d.cx);await Promise.all(d.jobs);expect(d.trace.length).toBe(n);
+  const n=d.trace.length;for(const timer of d.timers)timer.fn(d.cx);await Promise.all(d.jobs);expect(d.trace.length).toBe(n);
   const other=draftHarness();other.chat.rememberSwitchView=()=>false;other.edit("Other view");await other.chat.close(other.cx);expect(other.files.size).toBe(0);
 });
 test("a debounce spawned just before disposal cannot read a released textarea",async()=>{
   const d=draftHarness(),queued:Function[]=[];d.cx.spawn=(fn:Function)=>{queued.push(fn);return Promise.resolve();};
-  d.edit("Fictional queued draft");d.chat.saveAt=Date.now()-400;d.timers[0](d.cx);expect(queued).toHaveLength(1);
+  d.edit("Fictional queued draft");d.timers[0].fn(d.cx);expect(queued).toHaveLength(1);
   await d.chat.close(d.cx);const n=d.trace.length;await queued[0](d.cx);expect(d.trace).toHaveLength(n);expect(d.released()).toBe(true);
+});
+test("rapid draft edits keep one timer, cancelled callbacks cannot publish",async()=>{
+  const d=draftHarness();
+  for(let i=50;i>=1;i--)d.edit("x".repeat(i));
+  expect(d.timers.filter(t=>!t.cancelled)).toHaveLength(1);
+  for(const timer of d.timers)timer.fn(d.cx); // even a cancelled callback has a revision fence
+  await Promise.all(d.jobs);
+  expect(d.trace.filter(e=>e[0]==="write-done")).toEqual([["write-done","x"]]);
+  expect(d.chat.draftTimer).toBeNull();
+  d.edit(""); d.timers.at(-1)!.fn(d.cx); await Promise.all(d.jobs);
+  expect(d.files.size).toBe(0);
+});
+test("an edit supersedes a task already queued by a fired draft timer",async()=>{
+  const d=draftHarness(),queued:Function[]=[];
+  d.cx.spawn=(fn:Function)=>{queued.push(fn);return Promise.resolve();};
+  d.edit("first");d.timers[0].fn(d.cx);
+  d.edit("second");await queued[0](d.cx);
+  expect(d.trace).toEqual([]);
+  d.timers[1].fn(d.cx);await queued[1](d.cx);
+  expect(d.trace.filter(e=>e[0]==="write-done")).toEqual([["write-done","second"]]);
 });
 test("a delayed older draft write never replaces the latest dirty snapshot on verified disposal",async()=>{
   const d=draftHarness();let release!:()=>void;let calls=0;

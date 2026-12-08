@@ -23,10 +23,10 @@ const log = (args: string[],home?:string) => {
   return {code:r.exitCode,stdout:r.stdout.toString()};
 };
 function host(path: string, watchFolder: () => Promise<unknown>, io?: {hc:Function;exec:Function;remoteConnection?:Function}) {
-  const C = new Function('observeCore','BoundedWait','DISPOSED','Conversation','records','verifiedRecords','RefreshLane','BgJobs','remoteConnection','ownWords','watchFolder','starting','openCard','hc','exec','FIND','foregroundKind','terminalStamp','runningFeatureAssistant','liveTaskTerminal','foundLog','recordedSample','recordedCheck','logOwner','sameLogThread','FIND_LIMITS','terminals',`
+  const C = new Function('observeCore','BoundedWait','DISPOSED','Conversation','records','verifiedRecords','RefreshLane','BgJobs','remoteConnection','ownWords','watchFolder','starting','openCard','hc','exec','FIND','foregroundKind','terminalStamp','runningFeatureAssistant','liveTaskTerminal','foundLog','recordedSample','recordedCheck','logOwner','sameLogThread','FIND_LIMITS','terminals','viewTrace','diagnosticError',`
     const PAGE=200,KEEP=2000,KINDS={claude:'claude','claude-code':'claude',codex:'codex'},norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),same=(a,b)=>norm(a)===norm(b);
     return class {${[...(io?['locate','locateRecordedTask','acceptLog','refreshChat']:[]),'follow','readScope','readLatest','reset','set','pull','rebuild','commitConversation','historyRecords','settlePending'].filter(n=>source.includes(' '+n+'(')).map(method).join('\n')}}
-  `)(observeCore,BoundedWait,DISPOSED,Conversation,records,verifiedRecords,RefreshLane,BgJobs,io?.remoteConnection,ownWords,watchFolder,()=>false,()=>false,io?.hc,io?.exec,FIND,foregroundKind,terminalStamp,()=>true,()=>true,foundLog,recordedSample,recordedCheck,logOwner,sameLogThread,FIND_LIMITS,()=>[]);
+  `)(observeCore,BoundedWait,DISPOSED,Conversation,records,verifiedRecords,RefreshLane,BgJobs,io?.remoteConnection,ownWords,watchFolder,()=>false,()=>false,io?.hc,io?.exec,FIND,foregroundKind,terminalStamp,()=>true,()=>true,foundLog,recordedSample,recordedCheck,logOwner,sameLogThread,FIND_LIMITS,()=>[],()=>({mark(){},finish(){}}),(error:any)=>String(error?.message??error??''));
   const v: any = new C();
   Object.assign(v,{path,kind:'codex',addr:'fixture',readEpoch:0,start:null,end:0,records:[],pending:[],replied:[],myReacts:new Map(),phase:'finding',
     log:async(args:string[])=>log(args),...(!io?{locate:async()=>{}}:{}),retryPreparation:()=>{},clearHistory(){},clearLinkedMarkdown(){},lookJobs:async()=>{},flag:async()=>{},status:()=>null,ownTerminal:()=>null,alerts:()=>{},drainQueue:()=>{},range:{start:9}});
@@ -116,6 +116,81 @@ function manualFixture(dir:string) {
   Object.assign(cx,{spawn(fn:Function){spawned.push(fn(cx));}});
   return{v,cx,path,terminal,spawned,registry,project,failCoreAt:(...calls:number[])=>calls.forEach(n=>coreFailures.add(n)),askRefreshes:()=>askRefreshes,counts:()=>({lookups,finds}),fail:()=>{failFind=true},recover:()=>{failFind=false}};
 }
+
+test('retained Chat establishes one full receipt, follows incrementally, and preserves full Refresh and reveal checks', async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'chat-retained-tail-'));
+  try{
+    const h=manualFixture(dir),{v,cx,path}=h,ops:any[]=[];
+    let token='presentation-one';
+    Object.assign(v,{alternatePresentation:true,presentationState:()=>({token}),presentationCurrent:(t:string)=>t===token});
+    v.log=async(args:string[])=>{const {op,full}=JSON.parse(args[2]);ops.push([op,full]);return log(args,dir);};
+    await v.readLatest(cx,true);
+    expect(v.chatRead.phase).toBe('ready');
+    expect(v.presentationRead).toBe(token);
+    expect(ops.splice(0)).toEqual([['page',undefined],['check',true]]);
+    expect(h.counts()).toEqual({lookups:2,finds:1});
+
+    appendFileSync(path,claudeLine('Incremental response','two'));
+    await v.readLatest(cx,false);
+    expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Already recorded','Incremental response']);
+    expect(ops.splice(0)).toEqual([['tail',undefined]]);
+    // Publication must still independently confirm the complete terminal stamp.
+    expect(h.counts()).toEqual({lookups:3,finds:1});
+    const old=v.conv;
+    await v.readLatest(cx,false);
+    expect(ops.splice(0)).toEqual([['tail',undefined]]);expect(v.conv).toBe(old);
+    expect(h.counts()).toEqual({lookups:4,finds:1});
+
+    // Periodic discovery remains read-only and does not force a full replay.
+    await v.readLatest(cx,true);
+    expect(ops.splice(0)).toEqual([['tail',undefined]]);
+    expect(h.counts()).toEqual({lookups:6,finds:2});
+    await v.readLatest(cx,true,true);
+    expect(ops.splice(0)).toEqual([['reconcile',undefined],['check',true]]);
+    expect(h.counts()).toEqual({lookups:8,finds:3});
+
+    // Even if the first read crosses into a new presentation before its
+    // lifecycle timer, it must re-establish a verified receipt, not inherit authority.
+    token='presentation-two';
+    await v.readLatest(cx,false);
+    expect(ops.splice(0)).toEqual([['reconcile',undefined],['check',true]]);
+    expect(v.presentationRead).toBe(token);expect(v.chatRead.phase).toBe('ready');
+    await v.readLatest(cx,false);
+    expect(ops.splice(0)).toEqual([['tail',undefined]]);
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+test('retained reader without its presentation contract cannot acquire receipt authority',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'chat-retained-unavailable-'));
+  try{
+    const h=manualFixture(dir),{v,cx}=h;
+    v.alternatePresentation=true;
+    await v.readLatest(cx,true);
+    expect(v.chatRead.phase).toBe('error');expect(v.conv).toBeUndefined();
+    expect(h.counts()).toEqual({lookups:0,finds:0});
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
+
+test('retained incremental reads keep rewrite verification and reject an owner changed after sampling',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'chat-retained-fence-'));
+  try{
+    const h=manualFixture(dir),{v,cx,path}=h,ops:any[]=[];
+    Object.assign(v,{alternatePresentation:true,presentationState:()=>({token:"fixture"}),presentationCurrent:(t:string)=>t==="fixture"});
+    v.log=async(args:string[])=>{const {op,full}=JSON.parse(args[2]);ops.push([op,full]);return log(args,dir);};
+    await v.readLatest(cx,true);expect(v.chatRead.phase).toBe('ready');ops.length=0;
+    writeFileSync(path,claudeLine('Edited recording','one'));
+    await v.readLatest(cx,false);
+    expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Edited recording']);
+    expect(ops.splice(0)).toEqual([['tail',undefined],['check',true]]);
+    const old=v.conv,end=v.end,authority=v.chatRead.authority(),read=v.log;
+    appendFileSync(path,claudeLine('Unverified owner response','two'));
+    v.log=async(args:string[])=>{const r=await read(args);h.terminal.created_ms++;return r;};
+    await v.readLatest(cx,false);
+    expect(ops).toEqual([['tail',undefined]]);expect(v.chatRead.phase).toBe('stale');
+    expect(v.chatRead.permits(authority)).toBe(false);
+    expect(v.conv).toBe(old);expect(v.end).toBe(end);
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
 
 test('native Refresh queues behind an older sample, coalesces clicks, and merges the newly recorded reply once',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'chat-refresh-native-'));

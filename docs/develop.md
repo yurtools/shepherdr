@@ -640,8 +640,8 @@ the mutable tail and other replay state are copied before applying the
 suffix. A rewritten/dropped prefix or an earlier page rebuilds from the
 retained records. Long reconstruction yields after bounded record batches;
 a yielded read rechecks the retained byte receipt before committing.
-Native conversation replay yields after at most 64 records or a three-millisecond
-cooperative time target, checked after each record. This amortizes native wakeups
+Native conversation replay yields after at most 256 records/own-message IDs or
+a three-millisecond cooperative time target, checked after each iteration. This amortizes native wakeups
 for cheap records; expensive records still yield promptly. A single record can
 exceed the target. Each yield rechecks scope/closure before publication. The
 existing per-reader read lane, source/session fences and page record budgets

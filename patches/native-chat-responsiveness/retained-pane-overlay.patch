@@ -1,0 +1,582 @@
+--- a/mods/chat/main.js
++++ b/mods/chat/main.js
+@@ -468,44 +468,13 @@
+     this.scroll = VirtualListScrollHandle.new();
+     // Its placeholder is drawn by composer(): it changes while a card asks ("Reply instead…").
+     this.box = TextareaState.new({ placeholder: "" });
+-    this.box.set_rows(1);
++    // The retained native editor owns its layout from one to eight wrapped rows.
++    this.box.set_auto_grow(1, 8);
+     // Ctrl+Enter (the textarea's secondary submit): held until the agent is free.
+     this.box.on("submit", (e, cx) => { if (!e?.shift) this.enter(cx, Boolean(e?.secondary)); });
+     this.box.on("focus", (_e, cx) => { this.focused = true; noteChatArea(this.areaKey(), { focus: true, at: Date.now() }); holdKeys(this.areaKey()); cx.notify(); });
+     this.box.on("blur", (_e, cx) => { this.focused = false; noteChatArea(this.areaKey(), { focus: false, at: Date.now() }); cx.notify(); });
+-    this.box.on("change", (_e, cx) => {
+-      if (!this.filePickerOpening) { const value=this.box.value(), sel=this.box.selected_range(), end=sel?.end??value.length, before=value.slice(0,end); if (before.endsWith('@') && (before.length===1 || /\s/.test(before[before.length-2]))) this.openProjectFile(cx, { text:value,start:end-1,end }); }
+-      // A big paste (over 8 KB or 200 lines) becomes a text file to send, not text in the box.
+-      const was = this.lastValue ?? "", now = this.box.value();
+-      this.lastValue = now;
+-      if (now.length - was.length > 8192 || now.split("\n").length - was.split("\n").length > 200) {
+-        let a = 0;
+-        while (a < was.length && was[a] === now[a]) a++;
+-        let b = 0;
+-        while (b < was.length - a && was[was.length - 1 - b] === now[now.length - 1 - b]) b++;
+-        const pasted = now.slice(a, now.length - b);
+-        const rest = was.slice(0, a) + was.slice(was.length - b);
+-        this.box.set_value(rest);
+-        this.lastValue = rest;
+-        cx.spawn(async (cx) => { const f = await attach.textFile(pasted); if (f) { this.addFiles([f]); this.saveSoon(cx); cx.notify(); } });
+-        return;
+-      }
+-      // Copied files pasted as text (file:// lines) become attachments.
+-      const v = this.box.value();
+-      if (/^file:\/\/\S/m.test(v)) {
+-        const found = attach.filePaths(v);
+-        if (found.length) {
+-          this.addFiles(attach.paths(found));
+-          this.box.set_value(v.split("\n").filter((l) => !attach.filePaths(l).length).join("\n"));
+-        }
+-      }
+-      this.slashSel = 0;
+-      // Editing a recalled message makes it a new one: arrows move in it again.
+-      if (this.recall >= 0 && this.box.value() !== this.recalled) this.recall = -1;
+-      this.sizeBox();
+-      this.saveSoon(cx);
+-      cx.notify();
+-    });
++    this.box.on("change", (_e, cx) => this.composerChanged(cx));
+     // Older/native Paste actions with no text still arrive here. Keyboard and menu Paste
+     // use the same transaction, including when the clipboard also advertises text/HTML.
+     this.box.on("paste_other", (_e, cx) => this.pasteClipboard(cx));
+@@ -946,6 +915,7 @@
+     let switching = false;
+     try { switching = this.rememberSwitchView(); } catch {} // optional handoff must not block close
+     this.draftClosing = true;
++    this.draftTimer?.cancel(); this.draftTimer = null;
+     const draft = this.draftFile && (this.machine || (switching || this.alternatePresentation) && (this.draftRevision ?? 0) > (this.draftSaved ?? 0))
+       ? this.saveDraft() : switching || this.alternatePresentation ? this.draftWrite : null;
+     this.clearHistory(true);
+@@ -1016,11 +986,14 @@
+ 
+   saveSoon(cx) {
+     if (this.draftClosing) return;
+-    this.draftRevision = (this.draftRevision ?? 0) + 1;
+-    this.saveAt = Date.now();
+-    cx.timer.after(400, (cx) => {
+-      if (!this.draftClosing && Date.now() - this.saveAt >= 380) cx.spawn(async () => {
+-        if (!this.draftClosing) await this.saveDraft();
++    const revision = this.draftRevision = (this.draftRevision ?? 0) + 1;
++    this.draftTimer?.cancel();
++    this.draftTimer = cx.timer.after(400, (cx) => {
++      if (this.draftClosing || this.draftRevision !== revision) return;
++      this.draftTimer = null;
++      cx.spawn(async () => {
++        // An edit or close can win even after the timer has queued its task.
++        if (!this.draftClosing && this.draftRevision === revision) await this.saveDraft();
+       });
+     });
+   }
+@@ -2307,20 +2280,29 @@
+     // Keep that presentation mutation private to the candidate as well.
+     if(append)conv.items=conv.items.map(item=>item.kind==="user"&&Object.hasOwn(item,"from")?{...item}:item);
+     let n=0,slice=Date.now();
++    const current=()=>epoch===this.readEpoch&&!this.historyClosed&&this.presentationCurrent?.(presentation)!==false;
++    // A native sleep creates a new foreground task. Amortize those wakeups for
++    // cheap records but retain the same 3 ms target, checked after every record.
++    // Reset the count on a time-driven yield too; cap it even if the clock stalls.
++    const due=()=>++n>=256||Date.now()-slice>=3;
+     for(let i=append?previous.length:0;i<recs.length;i++){
+       conv.feed([recs[i]]);
+-      // Cheap records can share a wakeup; expensive records still yield at the
+-      // cooperative time target. Bound both work and time between scope checks.
+-      if(++n%64===0||Date.now()-slice>=3){
+-        await cx.sleep(0);if(epoch!==this.readEpoch||this.historyClosed||this.presentationCurrent?.(presentation)===false)return null;
+-        slice=Date.now();
++      if(due()){
++        await cx.sleep(0);if(!current())return null;
++        n=0;slice=Date.now();
+       }
+     }
+     // Settle against the candidate before publishing either its data or offsets.
+     // If decoding/settling throws, pull retries the same page/tail next time.
+     const own=new Set();
+-    for(const id of this.own??[]){own.add(id);if(++n%64===0)await cx.sleep(0);}
+-    if(epoch!==this.readEpoch||this.historyClosed||this.presentationCurrent?.(presentation)===false)return null;
++    for(const id of this.own??[]){
++      own.add(id);
++      if(due()){
++        await cx.sleep(0);if(!current())return null;
++        n=0;slice=Date.now();
++      }
++    }
++    if(!current())return null;
+     return {conv,own};
+   }
+ 
+@@ -2372,7 +2354,10 @@
+     const path=this.path,epoch=this.readEpoch,previous=this.records,end=this.end,source=this.sourceReceipt,receipt=this.byteReceipt;
+     const current=()=>path===this.path&&epoch===this.readEpoch&&previous===this.records&&end===this.end&&
+       source===this.sourceReceipt&&receipt===this.byteReceipt&&!this.historyClosed&&(!read||read.current());
+-    const forced=read?read.readOnly:manual;
++    // A retained alternate is always a read-only observer, but its regular
++    // follower is not a manual refresh. Keep lifecycle restrictions and
++    // source/terminal checks independent of transcript reconciliation.
++    const forced=read?read.reconcile:manual;
+     let sample;
+     try {
+       read?.sample?.();
+@@ -2409,7 +2394,7 @@
+       if(sample.changed&&!next||!current())return false;
+       // Forced reconciliation (and an automatically detected rewrite) checks
+       // the sampled retained bytes again at the publication boundary.
+-      if(forced||this.reconcileNeeded||sample.rewritten||sample.windowed||this.replacement){
++      if(forced||this.reconcileNeeded||sample.rewritten||sample.windowed||this.replacement||read?.readOnly&&sample.verifyFull){
+         read?.mark?.("byte-check-start");
+         await recordedCheck(log,this,sample);
+         read?.mark?.("bytes-verified");
+@@ -2493,7 +2478,7 @@
+     } catch(e) {
+       if(read?.readerError&&e&&typeof e==="object")e.readerDiagnostic=read.readerError;
+       if(current()){
+-        if(forced||this.reconcileNeeded||sample?.rewritten||this.replacement||e?.reconcile)this.reconcileNeeded=true;
++        if(forced||this.reconcileNeeded||sample?.rewritten||sample?.windowed||this.replacement||e?.reconcile||read?.readOnly&&sample?.verifyFull)this.reconcileNeeded=true;
+         if(source&&String(e?.message??e).includes("session log"))this.logUnverified=true;
+       }
+       throw e;
+@@ -2518,7 +2503,7 @@
+       this.logRead=null;
+     }
+     lane.locateDue ||= locateDue || manual;
+-    lane.readOnly ||= manual || this.alternatePresentation;
++    lane.reconcile ||= manual;
+     const changed=({content,status,authority})=>{
+       if(this.chatRead!==lane||this.historyClosed)return;
+       if(authority||status)this.decisionRevision=(this.decisionRevision??0)+1;
+@@ -2530,18 +2515,23 @@
+       const profile=!lane.good||!!lane.error,trace=viewTrace('chat-read',identity);
+       if(!this.history?.snapshot&&!this.presentationTrace)this.presentationTrace=viewTrace('chat-description',identity);
+       const mark=stage=>{trace.mark(stage);this.presentationTrace?.mark(stage);};
+-      const locate=lane.locateDue, readOnly=lane.readOnly;
+-      lane.locateDue=lane.readOnly=false;
++      const locate=lane.locateDue, alternate=!!this.alternatePresentation;
++      const readOnly=!!lane.reconcile||alternate;
++      // Cold or newly presented alternate sessions still establish a fully
++      // verified initial receipt before regaining decision authority. Later
++      // samples follow the incremental reader unless a full check is due.
++      const reconcile=!!lane.reconcile||alternate&&(!lane.good||this.presentationRead!==presentation);
++      lane.locateDue=lane.reconcile=false;
+       lane.sampled=false;
+       const transaction={
+-        readOnly,mark,
++        readOnly,reconcile,mark,
+         sample:()=>{lane.sampled=true;},
+         current:()=>this.presentationCurrent?.(presentation)!==false&&this.chatRead===lane&&lane.current(ticket)&&!this.historyClosed&&this.addr===address,
+         rebase:()=>lane.rebase(ticket,this.readScope(),changed),
+       };
+       if(this.earlierRead)await this.earlierRead;
+       if(!transaction.current()||epoch!==this.readEpoch)return {ok:false,error:"Conversation changed. Try again."};
+-      if(readOnly)this.reconcileNeeded=true;
++      if(reconcile)this.reconcileNeeded=true;
+       try{
+         if(this.machine){
+           if(this.remoteUnavailable&&readOnly&&!this.historical)throw new Error("Remote conversation needs reopening.");
+@@ -6919,22 +6909,53 @@
+       props: { images, index: Math.max(0, Math.min(images.length - 1, i)), width, height } });
+   }
+ 
+-  // The box's height. A hidden copy of the words at the box's width (composer()) says how many
+-  // rows they take; the textarea gets one row more than that, the spare one tucked under the
+-  // toolbar, so its words never overflow it: no scrollbar and no nudge while they fit (8
+-  // rows). Past 8 it shows 8 and scrolls, with its bar. A taller box shortens the list above
+-  // it, so the list goes back to its end the same frame when it was following the newest.
+-  sizeBox() {
+-    const rows = this.lineH && this.textH ? Math.max(1, Math.round(this.textH / this.lineH)) : 1;
+-    const want = Math.min(rows, 8);
+-    const spare = Boolean(this.lineH) && rows <= 8;
+-    const key = `${want}|${spare}`;
+-    if (key === this.boxKey) return;
+-    this.boxKey = key;
+-    this.boxRows = want;
+-    this.boxSpare = spare;
+-    this.box.set_rows(spare ? want + 1 : want);
+-    if (this.pinned) this.stick = true;
++  // The native textarea already repaints and sizes itself as its retained
++  // state changes. Only invalidate Chat's script description if the change
++  // affects the controls outside that editor (placeholder, Send, key scopes,
++  // suggestions, recall or files). Ordinary typing/backspace stays in GPUI.
++  composerMaySuggest(text) {
++    const v = text.replace(/\n+$/, "");
++    return mentions.typing(v) !== null || mentions.typingTask(v) !== null ||
++      slash.typing(v) !== null || slash.skillSuggestions(v, []) !== null;
++  }
++
++  composerChanged(cx) {
++    const was = this.lastValue ?? "", now = this.box.value();
++    this.lastValue = now;
++    if (!this.filePickerOpening) {
++      const end = this.box.selected_range()?.end ?? now.length;
++      if (now[end - 1] === '@' && (end === 1 || /\s/.test(now[end - 2])))
++        this.openProjectFile(cx, { text: now, start: end - 1, end });
++    }
++    // A big paste (over 8 KB or 200 additional lines) becomes a text file.
++    if (now.length - was.length > 8192 || now.length > 200 && now.split("\n").length - was.split("\n").length > 200) {
++      let a = 0;
++      while (a < was.length && was[a] === now[a]) a++;
++      let b = 0;
++      while (b < was.length - a && was[was.length - 1 - b] === now[now.length - 1 - b]) b++;
++      const pasted = now.slice(a, now.length - b);
++      const rest = was.slice(0, a) + was.slice(was.length - b);
++      this.box.set_value(rest);
++      this.lastValue = rest;
++      cx.spawn(async (cx) => { const f = await attach.textFile(pasted); if (f) { this.addFiles([f]); this.saveSoon(cx); cx.notify(); } });
++      return;
++    }
++    let redraw = !was !== !now || !was.trim() !== !now.trim() || this.recall >= 0 ||
++      this.slashSel !== 0 || this.composerMaySuggest(was) || this.composerMaySuggest(now);
++    // Copied files pasted as text (file:// lines) become attachments.
++    if (/^file:\/\/\S/m.test(now)) {
++      const found = attach.filePaths(now);
++      if (found.length) {
++        this.addFiles(attach.paths(found));
++        this.box.set_value(now.split("\n").filter((l) => !attach.filePaths(l).length).join("\n"));
++        redraw = true;
++      }
++    }
++    this.slashSel = 0;
++    // Editing a recalled message makes it a new one: arrows move in it again.
++    if (this.recall >= 0 && this.box.value() !== this.recalled) this.recall = -1;
++    this.saveSoon(cx);
++    if (redraw) cx.notify();
+   }
+ 
+   // The desktop's own file picker (attach.pick(): xdg-desktop-portal's, or macOS's own): the chosen files join
+@@ -7140,20 +7161,11 @@
+       .border_color(this.focused ? t.accent : t.input).bg(t.background)
+       .child(this.slashList(t, list) ?? div())
+       .child(this.tiles(t) ?? div())
+-      // The padding is around the textarea, not on it: its own height is then exactly its rows
+-      // (auto-grow, 1 to 8), so it never overflows itself by the padding, which showed a
+-      // scrollbar in an empty box and made it scroll a few pixels on each new line.
++      // Padding is outside the editor; GPUI grows and scrolls the retained
++      // textarea itself. No duplicate hidden text layout per keystroke.
+       .child(div().id("chat-entry").relative().w_full().min_h(TEXT_ROW).px(12).pt(9).pb(4)
+         .on_mouse_down("right",(e,cx)=>this.clipboardMenu("input",e,cx))
+-        // Measured, unseen: a line's height, and the words' height at the box's width (sizeBox()).
+-        .child(div().id("chat-line-h").absolute().top(0).left(0).opacity(0).text_size(13).child("Xg")
+-          .on_size_change((size, cx) => { if (Math.abs((this.lineH ?? 0) - size.height) > 0.1) { this.lineH = size.height; this.sizeBox(); cx.notify(); } }))
+-        .child(div().absolute().top(0).left(12).right(12).h(0).overflow_hidden().opacity(0)
+-          .child(div().id("chat-text-h").w_full().text_size(13)
+-            .child(/\n$/.test(this.box.value()) || !this.box.value() ? `${this.box.value()} ` : this.box.value())
+-            .on_size_change((size, cx) => { if (Math.abs((this.textH ?? 0) - size.height) > 0.1) { this.textH = size.height; this.sizeBox(); cx.notify(); } })))
+-        .child(Textarea.new(this.box).w_full().text_size(13).text_color(t.foreground)
+-          .when(Boolean(this.boxSpare && this.lineH), (el) => el.mb(-this.lineH)))
++        .child(Textarea.new(this.box).w_full().text_size(13).text_color(t.foreground))
+         .when(!this.box.value().trim(), (el) => el.child(div().absolute().top(9).left(12).text_size(13).text_color(t.dim)
+           .child(this.asks.length || st === "blocked" ? WORDS.replyInstead : this.placeholder()))))
+       // While recording: the recording row. Else one row, on the right: what the agent runs on
+@@ -7551,7 +7563,6 @@
+     if ((this.phase === "finding" && !starting) || this.phase === "ended") return root.child(this.notice(t, this.swapping ? WORDS.restarting : this.thread && this.chatRead?.error ? "Recorded conversation unavailable" : WORDS.opening, null));
+ 
+     this.syncPaneZoom();
+-    this.sizeBox();
+     // An Assistant's chat: its tasks' workers' asks, before the rows (their live rows say so).
+     this.wasks = this.workerAsks(cx);
+     this.asyncAsks = this.asyncCodexAsks();
+--- a/service/chat-refresh.test.ts
++++ b/service/chat-refresh.test.ts
+@@ -133,6 +133,70 @@
+   return{v,cx,path,terminal,spawned,registry,project,failCoreAt:(...calls:number[])=>calls.forEach(n=>coreFailures.add(n)),askRefreshes:()=>askRefreshes,counts:()=>({lookups,finds}),fail:()=>{failFind=true},recover:()=>{failFind=false}};
+ }
+ 
++test('retained Chat establishes one full receipt, follows incrementally, and preserves full Refresh and reveal checks', async()=>{
++  const dir=mkdtempSync(join(tmpdir(),'chat-retained-tail-'));
++  try{
++    const h=manualFixture(dir),{v,cx,path}=h,ops:any[]=[];
++    let token='presentation-one';
++    Object.assign(v,{alternatePresentation:true,presentationState:()=>({token}),presentationCurrent:(t:string)=>t===token});
++    v.log=async(args:string[])=>{const {op,full}=JSON.parse(args[2]);ops.push([op,full]);return log(args,dir);};
++    await v.readLatest(cx,true);
++    expect(v.chatRead.phase).toBe('ready');
++    expect(v.presentationRead).toBe(token);
++    expect(ops.splice(0)).toEqual([['page',undefined],['check',true]]);
++    expect(h.counts()).toEqual({lookups:2,finds:1});
++
++    appendFileSync(path,claudeLine('Incremental response','two'));
++    await v.readLatest(cx,false);
++    expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Already recorded','Incremental response']);
++    expect(ops.splice(0)).toEqual([['tail',undefined]]);
++    // Publication must still independently confirm the complete terminal stamp.
++    expect(h.counts()).toEqual({lookups:3,finds:1});
++    const old=v.conv;
++    await v.readLatest(cx,false);
++    expect(ops.splice(0)).toEqual([['tail',undefined]]);expect(v.conv).toBe(old);
++    expect(h.counts()).toEqual({lookups:4,finds:1});
++
++    // Periodic discovery remains read-only and does not force a full replay.
++    await v.readLatest(cx,true);
++    expect(ops.splice(0)).toEqual([['tail',undefined]]);
++    expect(h.counts()).toEqual({lookups:6,finds:2});
++    await v.readLatest(cx,true,true);
++    expect(ops.splice(0)).toEqual([['reconcile',undefined],['check',true]]);
++    expect(h.counts()).toEqual({lookups:8,finds:3});
++
++    // Even if the first read crosses into a new presentation before its
++    // lifecycle timer, it must re-establish a verified receipt, not inherit authority.
++    token='presentation-two';
++    await v.readLatest(cx,false);
++    expect(ops.splice(0)).toEqual([['reconcile',undefined],['check',true]]);
++    expect(v.presentationRead).toBe(token);expect(v.chatRead.phase).toBe('ready');
++    await v.readLatest(cx,false);
++    expect(ops.splice(0)).toEqual([['tail',undefined]]);
++  }finally{rmSync(dir,{recursive:true,force:true});}
++});
++
++test('retained incremental reads keep rewrite verification and reject an owner changed after sampling',async()=>{
++  const dir=mkdtempSync(join(tmpdir(),'chat-retained-fence-'));
++  try{
++    const h=manualFixture(dir),{v,cx,path}=h,ops:any[]=[];
++    v.alternatePresentation=true;
++    v.log=async(args:string[])=>{const {op,full}=JSON.parse(args[2]);ops.push([op,full]);return log(args,dir);};
++    await v.readLatest(cx,true);expect(v.chatRead.phase).toBe('ready');ops.length=0;
++    writeFileSync(path,claudeLine('Edited recording','one'));
++    await v.readLatest(cx,false);
++    expect(v.conv.items.map((i:any)=>i.text)).toEqual(['Edited recording']);
++    expect(ops.splice(0)).toEqual([['tail',undefined],['check',true]]);
++    const old=v.conv,end=v.end,authority=v.chatRead.authority(),read=v.log;
++    appendFileSync(path,claudeLine('Unverified owner response','two'));
++    v.log=async(args:string[])=>{const r=await read(args);h.terminal.created_ms++;return r;};
++    await v.readLatest(cx,false);
++    expect(ops).toEqual([['tail',undefined]]);expect(v.chatRead.phase).toBe('stale');
++    expect(v.chatRead.permits(authority)).toBe(false);
++    expect(v.conv).toBe(old);expect(v.end).toBe(end);
++  }finally{rmSync(dir,{recursive:true,force:true});}
++});
++
+ test('native Refresh queues behind an older sample, coalesces clicks, and merges the newly recorded reply once',async()=>{
+   const dir=mkdtempSync(join(tmpdir(),'chat-refresh-native-'));
+   try{
+--- a/service/chat-read-transaction.test.ts
++++ b/service/chat-read-transaction.test.ts
+@@ -7,10 +7,10 @@
+   const match = new RegExp(`^  (?:async )?${name}\\(`, 'm').exec(source)!;
+   return source.slice(match.index, source.indexOf('\n  }', match.index) + 4);
+ };
+-function host() {
+-  const C = new Function('Conversation', 'records', 'verifiedRecords', 'ownWords', 'recordedSample','recordedCheck', `
++function host(clock = Date.now) {
++  const C = new Function('Date', 'Conversation', 'records', 'verifiedRecords', 'ownWords', 'recordedSample','recordedCheck', `
+     const PAGE=200,KEEP=2000,norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),same=(a,b)=>norm(a)===norm(b);
+-    return class {${['pull', 'rebuild', 'commitConversation', 'historyRecords', 'settlePending'].filter(n => source.includes(' ' + n + '(')).map(method).join('\n')}}`)(Conversation, records, verifiedRecords, ownWords,recordedSample,recordedCheck);
++    return class {${['pull', 'rebuild', 'commitConversation', 'historyRecords', 'settlePending'].filter(n => source.includes(' ' + n + '(')).map(method).join('\n')}}`)({now: clock}, Conversation, records, verifiedRecords, ownWords,recordedSample,recordedCheck);
+   const v: any = new C(), stats = { sleeps: 0, notifies: 0 };
+   const cx = { sleep: async () => { stats.sleeps++; }, notify() { stats.notifies++; } };
+   Object.assign(v, { path: '/fixture', kind: 'codex', readEpoch: 0, start: null, end: 0, records: [], pending: [], replied: [], myReacts: new Map(), phase: 'finding' });
+@@ -64,10 +64,40 @@
+   console.log(`Native 1600-record prefix + 1-record append: ${h.stats.sleeps} reconstruction yields`);
+ });
+ 
++test('cold replay amortizes native wakeups for cheap records without losing the iteration cap', async () => {
++  const h = host(() => 0);
++  const raw = records(wire('P',0,999,Array.from({length: 1627}, (_, i) => record(i)).join('')).stdout).records;
++  const next = await h.v.rebuild(raw, h.cx);
++  const expected = new Conversation('codex'); expected.feed(raw);
++  expect(next.conv.items).toEqual(expected.items);
++  // At a frozen clock the old 64-record cap needed 25 wakeups for this page.
++  // The finite new cap still bounds synchronous work before returning to GPUI.
++  expect(h.stats.sleeps).toBe(6);
++});
++
++test('time target and presentation fence also apply while copying own-message IDs', async () => {
++  for (const mode of ['records', 'own']) {
++    let now = 0;
++    const h = host(() => ++now);
++    const raw = records(wire('P',0,999,Array.from({length: 18}, (_, i) => record(i)).join('')).stdout).records;
++    let presentation = 'active';
++    h.v.presentationState = () => ({token: presentation});
++    h.v.presentationCurrent = (token: string) => token === presentation;
++    if (mode === 'own') h.v.own = new Set(Array.from({length: 18}, (_, i) => `own-${i}`));
++    const recs = mode === 'records' ? raw : [];
++    const next = await h.v.rebuild(recs, h.cx);
++    expect(next).not.toBeNull(); expect(h.stats.sleeps).toBeGreaterThan(0);
++    h.stats.sleeps = 0;
++    h.cx.sleep = async () => { h.stats.sleeps++; presentation = 'retired'; };
++    expect(await h.v.rebuild(recs, h.cx)).toBeNull();
++    expect(h.stats.sleeps).toBe(1);
++  }
++});
++
+ test('native rewrite, dropped prefix and earlier history reconstruct the exact supplied records', async () => {
+   for (const mode of ['rewrite','drop','earlier']) {
+     const h = host();
+-    const original = records(wire('P',0,999,Array.from({length: 128}, (_, i) => record(i)).join('')).stdout).records;
++    const original = records(wire('P',0,999,Array.from({length: 520}, (_, i) => record(i)).join('')).stdout).records;
+     h.v.records = original; h.v.conv = new Conversation('codex'); h.v.conv.feed(original);
+     const replacement = records(wire('P',0,999,record(99,original[8].off)).stdout).records[0];
+     const recs = mode === 'rewrite' ? original.map((r: any,i: number)=>i===8?replacement:r)
+@@ -97,12 +127,12 @@
+ 
+ test('real cold/fresh rebuild yields and an obsolete read cannot publish after reset or close', async () => {
+   for (const action of ['reset', 'close', 'replace']) {
+-    const h = host(); h.v.log = async () => (wire('P',0,999,Array.from({ length: 240 }, (_, i) => record(i)).join('')));
++    const h = host(); h.v.log = async () => (wire('P',0,999,Array.from({ length: 520 }, (_, i) => record(i)).join('')));
+     h.cx.sleep = async () => { h.stats.sleeps++; if (action === 'reset') h.v.readEpoch++; else if (action === 'close') h.v.historyClosed = true; else h.v.path = 'other'; };
+     await h.v.pull(h.cx);
+     expect(h.stats.sleeps).toBeGreaterThan(0); expect(h.v.conv).toBeUndefined(); expect(h.v.end).toBe(0); expect(h.v.start).toBeNull();
+   }
+-  const h = host(); h.v.log = async () => (wire('P',0,999,Array.from({ length: 240 }, (_, i) => record(i)).join('')));
++  const h = host(); h.v.log = async () => (wire('P',0,999,Array.from({ length: 520 }, (_, i) => record(i)).join('')));
+   await h.v.pull(h.cx); const first = structuredClone(h.v.conv.items), sleeps = h.stats.sleeps;
+   expect(sleeps).toBeGreaterThan(0);
+   const fresh = await h.v.rebuild(h.v.records, h.cx); expect(fresh.conv.items).toEqual(first); expect(h.stats.sleeps).toBe(sleeps);
+@@ -110,7 +140,7 @@
+ 
+ test('new sends, delivery flags and written answers survive every asynchronous reconstruction yield', async () => {
+   const h = host();
+-  h.v.log = async () => (wire('P',0,999,Array.from({ length: 240 }, (_, i) => record(i)).join('')));
++  h.v.log = async () => (wire('P',0,999,Array.from({ length: 520 }, (_, i) => record(i)).join('')));
+   h.v.pending = [{ id: 'already-sent', text: 'Text 2', sent: 'Text 2', at: 0, delivered: true }];
+   let added = false;
+   h.cx.sleep = async () => {
+@@ -131,7 +161,7 @@
+     h.v.replied = [...h.v.replied, { id: 'last-answer', text: 'Last answer', at: 2 }];
+     return candidate;
+   };
+-  h.v.log = async () => (wire('T',999,1099,record(241,999),h.v.byteReceipt));
++  h.v.log = async () => (wire('T',999,1099,record(521,999),h.v.byteReceipt));
+   await h.v.pull(h.cx);
+   expect(h.v.pending.map((p: any) => p.id)).toEqual(['new-send', 'last-send']);
+   expect(h.v.replied.map((p: any) => p.id)).toEqual(['new-answer', 'last-answer']);
+--- /dev/null
++++ b/service/chat-composer.test.ts
+@@ -0,0 +1,62 @@
++import { expect, mock, test } from "bun:test";
++import { fakeHerdr } from "./fake-herdr";
++import { fakeGpuiKit, fakeGpuiBase } from "./fake-gpui";
++
++mock.module("gpui-kit", () => fakeGpuiKit());
++mock.module("gpui-base", () => fakeGpuiBase());
++mock.module("herdr", () => fakeHerdr({home:()=>"/fictional",appHome:()=>"/fictional",exec:async()=>({code:0,stdout:"{}",stderr:""})}));
++const { default: Chat } = await import("../mods/chat/main.js");
++
++function harness(initial = "") {
++  let value = initial, notifies = 0, saves = 0, selection: number | null = null;
++  const picker: any[] = [], files: any[] = [], jobs: Function[] = [];
++  const chat = Object.assign(Object.create(Chat.prototype), {
++    box: {value:()=>value, selected_range:()=>({end:selection??value.length}),set_value:(v:string)=>{value=v;}},
++    lastValue:initial, recall:-1, slashSel:0, openProjectFile:(_cx:any,t:any)=>picker.push(t),
++    addFiles:(f:any[])=>files.push(...f), saveSoon:()=>saves++,
++  });
++  const cx = {notify:()=>notifies++,spawn:(fn:Function)=>jobs.push(fn)};
++  return {chat, picker, files, jobs, value:()=>value, notifies:()=>notifies, saves:()=>saves,
++    edit(v:string, end:number|null=null) {value=v;selection=end;chat.composerChanged(cx);}};
++}
++
++test("normal typing and repeated Backspace do not invalidate the Chat description",()=>{
++  const x=harness();
++  x.edit("x");
++  for(let i=2;i<=100;i++)x.edit("x".repeat(i));
++  for(let i=99;i>=1;i--)x.edit("x".repeat(i));
++  expect(x.notifies()).toBe(1); // Send and placeholder changed only once.
++  expect(x.saves()).toBe(199); // latest edit always goes through debounce
++  x.edit("");
++  expect(x.notifies()).toBe(2); // placeholder, Send and stop/recall key context return
++  expect(x.saves()).toBe(200);
++});
++
++test("whitespace, suggestions, skill, mention and recall transitions invalidate controls",()=>{
++  const x=harness(" ");
++  x.edit("x");x.edit("  ");x.edit(""); // trim-empty and raw-empty are distinct key contexts.
++  expect(x.notifies()).toBe(3);
++  for(const value of ["/","/model","/model ","$","$skill","$skill ","hello #","hello #dev","hello #dev ","hello @","hello @task","hello @task "]) {
++    const n=x.notifies();x.edit(value);expect(x.notifies()).toBeGreaterThan(n);
++  }
++  x.chat.recall=1;x.chat.recalled="hello @task ";
++  const n=x.notifies();x.edit("hello task");
++  expect(x.chat.recall).toBe(-1);expect(x.notifies()).toBe(n+1);
++});
++
++test("file-picker selection and pasted file links retain their old routing",()=>{
++  const x=harness("choose file");
++  x.edit("choose @file",8);
++  expect(x.picker).toEqual([{text:"choose @file",start:7,end:8}]);
++  x.edit("message\nfile:///fixture/path.txt");
++  expect(x.files.map(f=>f.path)).toEqual(["/fixture/path.txt"]);
++  expect(x.value()).toBe("message");
++  expect(x.notifies()).toBeGreaterThan(0);
++});
++
++test("large pasted text still leaves the original draft and queues the attachment job",()=>{
++  const x=harness("before");
++  x.edit("before"+"x".repeat(8193));
++  expect(x.value()).toBe("before");expect(x.jobs).toHaveLength(1);
++  // No filesystem mutation: the deferred attachment job is intentionally inert.
++});
+--- a/test/native/native-switch.test.ts
++++ b/test/native/native-switch.test.ts
+@@ -574,7 +574,7 @@
+   const end=chatSource.indexOf("\n  }",start);return chatSource.slice(start,end+4);
+ };
+ function draftHarness() {
+-  const trace:any[]=[],timers:Function[]=[],jobs:Promise<any>[]=[],files=new Map<string,string>();let value="";
++  const trace:any[]=[],timers:{fn:Function,cancelled:boolean,cancel:()=>void}[]=[],jobs:Promise<any>[]=[],files=new Map<string,string>();let value="";
+   let waitWrite:null|(()=>Promise<void>)=null, released=false;
+   const fs={exists:async(p:string)=>files.has(p),unlink:async(p:string)=>{files.delete(p);},mkdir:async()=>{},
+     writeFile:async(p:string,d:string)=>{trace.push(["write-start",JSON.parse(d).text]);if(waitWrite)await waitWrite();files.set(p,d);trace.push(["write-done",JSON.parse(d).text]);}};
+@@ -582,21 +582,41 @@
+   const chat=new C();Object.assign(chat,{addr:"agent",machine:null,companion:null,historical:false,askDir:"/fixture",draftFile:"/fictional/draft.json",files:[],quote:null,queue:[],pending:[],
+     box:{value:()=>{if(released)throw Error("released textarea read");return value;},release:()=>{released=true;trace.push(["release"]);}},findBox:{release(){}},scroll:{release(){}},dict:{cancel(){}},
+     markTyping:()=>{},gatedFeature:()=>false,clearHistory:()=>{},clearLinkedMarkdown:async()=>{},rememberSwitchView:()=>true});
+-  const cx={timer:{after(_ms:number,f:Function){timers.push(f);}},spawn(fn:Function){const p=Promise.resolve(fn(cx));jobs.push(p);return p;}};
++  const cx={timer:{after(_ms:number,fn:Function){const timer={fn,cancelled:false,cancel(){timer.cancelled=true;}};timers.push(timer);return timer;}},spawn(fn:Function){const p=Promise.resolve(fn(cx));jobs.push(p);return p;}};
+   return {chat,cx,trace,timers,files,jobs, edit(text:string){value=text;chat.saveSoon(cx);}, delay(f:()=>Promise<void>){waitWrite=f;}, released:()=>released};
+ }
+ test("local switch close flushes an edit inside the debounce before handle release",async()=>{
+   const d=draftHarness();d.edit("Fictional unsent text");await d.chat.close(d.cx);
+   expect(d.released()).toBe(true);expect(JSON.parse(d.files.get(d.chat.draftFile)??"null")?.text).toBe("Fictional unsent text");
+   expect(d.trace.findIndex(e=>e[0]==="write-done")).toBeLessThan(d.trace.findIndex(e=>e[0]==="release"));
+-  const n=d.trace.length;for(const f of d.timers)f(d.cx);await Promise.all(d.jobs);expect(d.trace.length).toBe(n);
++  const n=d.trace.length;for(const timer of d.timers)timer.fn(d.cx);await Promise.all(d.jobs);expect(d.trace.length).toBe(n);
+   const other=draftHarness();other.chat.rememberSwitchView=()=>false;other.edit("Other view");await other.chat.close(other.cx);expect(other.files.size).toBe(0);
+ });
+ test("a debounce spawned just before disposal cannot read a released textarea",async()=>{
+   const d=draftHarness(),queued:Function[]=[];d.cx.spawn=(fn:Function)=>{queued.push(fn);return Promise.resolve();};
+-  d.edit("Fictional queued draft");d.chat.saveAt=Date.now()-400;d.timers[0](d.cx);expect(queued).toHaveLength(1);
++  d.edit("Fictional queued draft");d.timers[0].fn(d.cx);expect(queued).toHaveLength(1);
+   await d.chat.close(d.cx);const n=d.trace.length;await queued[0](d.cx);expect(d.trace).toHaveLength(n);expect(d.released()).toBe(true);
+ });
++test("rapid draft edits keep one timer, cancelled callbacks cannot publish",async()=>{
++  const d=draftHarness();
++  for(let i=50;i>=1;i--)d.edit("x".repeat(i));
++  expect(d.timers.filter(t=>!t.cancelled)).toHaveLength(1);
++  for(const timer of d.timers)timer.fn(d.cx); // even a cancelled callback has a revision fence
++  await Promise.all(d.jobs);
++  expect(d.trace.filter(e=>e[0]==="write-done")).toEqual([["write-done","x"]]);
++  expect(d.chat.draftTimer).toBeNull();
++  d.edit(""); d.timers.at(-1)!.fn(d.cx); await Promise.all(d.jobs);
++  expect(d.files.size).toBe(0);
++});
++test("an edit supersedes a task already queued by a fired draft timer",async()=>{
++  const d=draftHarness(),queued:Function[]=[];
++  d.cx.spawn=(fn:Function)=>{queued.push(fn);return Promise.resolve();};
++  d.edit("first");d.timers[0].fn(d.cx);
++  d.edit("second");await queued[0](d.cx);
++  expect(d.trace).toEqual([]);
++  d.timers[1].fn(d.cx);await queued[1](d.cx);
++  expect(d.trace.filter(e=>e[0]==="write-done")).toEqual([["write-done","second"]]);
++});
+ test("a delayed older draft write never replaces the latest dirty snapshot on verified disposal",async()=>{
+   const d=draftHarness();let release!:()=>void;let calls=0;
+   d.delay(()=>++calls===1?new Promise<void>(r=>release=r):Promise.resolve());
+--- a/docs/develop.md
++++ b/docs/develop.md
+@@ -653,8 +653,8 @@
+ suffix. A rewritten/dropped prefix or an earlier page rebuilds from the
+ retained records. Long reconstruction yields after bounded record batches;
+ a yielded read rechecks the retained byte receipt before committing.
+-Native conversation replay yields after at most 64 records or a three-millisecond
+-cooperative time target, checked after each record. This amortizes native wakeups
++Native conversation replay yields after at most 256 records/own-message IDs or
++a three-millisecond cooperative time target, checked after each iteration. This amortizes native wakeups
+ for cheap records; expensive records still yield promptly. A single record can
+ exceed the target. Each yield rechecks scope/closure before publication. The
+ existing per-reader read lane, source/session fences and page record budgets

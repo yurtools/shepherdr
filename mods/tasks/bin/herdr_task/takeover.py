@@ -131,8 +131,9 @@ def backup_for(s, t, running):
     if want == "off":
         return None, "no backup"
     if want and want != running:
-        if pick.get('profile'):
-            argv_for(pick)  # Validate the named destination account; never check another login.
+        if pick.get('profile') or pick.get('installation'):
+            argv_for(pick)  # Validate exact selected destination, not the stock CLI's login state.
+            return want,None
         if want in NAMES and (here_state(want) == "missing" or (not pick.get('profile') and here_state(want) == "signed-out")):
             return None, f"backup {'signed out' if here_state(want) == 'signed-out' else 'not installed'}"
         return want, None

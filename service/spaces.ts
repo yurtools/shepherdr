@@ -15,6 +15,7 @@ import * as NS from "../core/newspace.js";
 import * as SP from "../core/spaces.js";
 import { AGENT_PATH, cleanCommand } from "../core/clean-env.js";
 import { argvFor, profileLaunch, NAMES } from "../core/agents.js";
+import { resolveAgentCatalog, catalogCommand } from "./agent-catalog.ts";
 
 export const withWindow = () => existsSync(join(process.env.HERDR_APP_HOME || join(HOME, ".config", "herdr-app"), "mods", "spaces-chat"));
 
@@ -72,36 +73,41 @@ export async function newSpaceInfo(hub: Hub, machine: string | null, at: string 
  *  isn't installed there (then the template's own, as the window). Neither installed: refused in plain words, never a
  *  start that ends at once ("exec: claude: not found") and leaves the chat on Starting.
  *  words: the template's own words (its first message), when read. Unreadable: the template itself. */
-export async function execTemplate(hub: Hub, name: string, machine: string | null, pick: any = null, extra = ""): Promise<{ name: string; words: string; done: () => void }> {
+export async function execTemplate(hub: Hub, name: string, machine: string | null, pick: any = null, extra = "", scope?:{space:string;folder:string}): Promise<{ name: string; words: string; done: () => void }> {
   const plain = { name, words: "", done: () => {} };
   const DIR = 'dir="$HOME/.config/herdr-core/templates"; ';
   const src = (await exec(hub, ["sh", "-c", DIR + 'cat "$dir/$1.md"', "x", name], machine).catch(() => null))?.stdout ?? "";
   const head = /^---\n([\s\S]*?)\n---\n?/.exec(src);
   const own = /^command:[ \t]*(.+)$/m.exec(head?.[1] ?? "")?.[1]?.trim();
-  if (!head || !own) {if(extra)throw new Error("The global Assistant template has no launch command.");return plain;}
+  if (!head || !own) {if(extra||pick?.profile||pick?.installation)throw new Error("The global Assistant template has no launch command.");return plain;}
   const has = async (prog: string) => (await exec(hub, ["sh", "-c", `${AGENT_PATH} command -v "$1" >/dev/null 2>&1`, "x", prog], machine).catch(() => null))?.code === 0;
   let cmd = own;
   if (pick?.agent === "claude" || pick?.agent === "codex") {
-    if (await has(pick.agent)) {
-      let launch = pick.profile ? null : profileLaunch(pick, []);
-      if (pick.profile) {
-        const result = await exec(hub, ["sh", "-c", 'cat "${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/agent-profiles.json"'], machine);
-        launch = profileLaunch(pick, JSON.parse(result.stdout || "{}").profiles ?? []);
-        const home = launch!.find((x: string) => x.startsWith("CODEX_HOME="))!.slice(11);
-        if ((await exec(hub, ["test", "-d", home], machine)).code !== 0)
-          throw new Error("The assigned account profile is unavailable on this machine.");
-      }
-      cmd = argvFor({ ...pick, ...(launch ? { launch } : {}) }, { agent: null, argv: [] }).argv.map(shellWord).join(" ");
+    let argv:string[]|null=null;
+    if(pick.profile||pick.installation){
+      const resolved=await resolveAgentCatalog(hub,machine,pick);
+      argv=argvFor({...pick,launch:resolved.prefix},{agent:null,argv:[]}).argv;
+    }else if(await has(pick.agent)){
+      const launch=profileLaunch(pick,[]);
+      argv=argvFor({...pick,...(launch?{launch}:{})},{agent:null,argv:[]}).argv;
+    }else if(!(await has(own.split(/\s+/)[0]))){
+      throw new Error(`${(NAMES as Record<string,string>)[pick.agent]??pick.agent} isn't installed on ${machine??"this computer"}. Install it, or pick another agent for the Assistant in Settings › Agents.`);
     }
-    else if (pick.profile || !(await has(own.split(/\s+/)[0]))) {
-      throw new Error(`${(NAMES as Record<string, string>)[pick.agent] ?? pick.agent} isn't installed on ${machine ?? "this computer"}. Install it, or pick another agent for the Assistant in Settings › Agents.`);
+    if(argv){
+      let launch:string[]=argv;
+      if(scope){
+        const out=await catalogCommand(hub,machine,'approval-argv',{argv,space:scope.space,role:'coordinator',cwd:scope.folder});
+        if(!Array.isArray(out.argv)||!out.argv.every((x:unknown)=>typeof x==='string'))throw new Error('Could not verify launch approval policy.');
+        launch=out.argv as string[];
+      }
+      cmd=launch.map(shellWord).join(" ");
     }
   }
   const body=appendInstructions(src.slice(head[0].length),extra);
   const one = `herdr-${name}-${Date.now().toString(36)}`;
   const file = `---\nname: ${one}\ndescription: A one-off ${name} start that execs its command (Shepherdr's service), removed after use.\ncommand: ${cleanCommand(cmd)}\n---\n${body}`;
   const w = await exec(hub, ["sh", "-c", DIR + 'printf "%s" "$2" > "$dir/$1.md"', "x", one, file], machine).catch(() => null);
-  if (w?.code !== 0) {if(extra)throw new Error("The space instructions could not be applied to the Assistant template.");return plain;}
+  if (w?.code !== 0) {if(extra||pick?.profile||pick?.installation)throw new Error("The exact Assistant template could not be written.");return plain;}
   return { name: one, words: body.trim(), done: () => void exec(hub, ["sh", "-c", DIR + 'rm -f "$dir/$1.md"', "x", one], machine).catch(() => null) };
 }
 
@@ -160,7 +166,7 @@ async function makeSpace(hub:Hub, opts:Parameters<typeof newSpace>[1], permit:an
   await iconOf(machine ? `${machine}/${id}` : id);
   // Settings › Window › Assistant in new spaces off: it opens without one
   if (opts.store.value("coordinator.auto") === false) return machine ? `${machine}/${id}` : id;
-  const t = await execTemplate(hub, "assistant", machine, opts.pick?.(machine ? `${machine}/${id}` : id) ?? null, opts.instructions?.(machine ? `${machine}/${id}` : id)??"");
+  const t = await execTemplate(hub, "assistant", machine, opts.pick?.(machine ? `${machine}/${id}` : id) ?? null, opts.instructions?.(machine ? `${machine}/${id}` : id)??"",{space:id,folder:abs});
   if(!permit)throw new Error("No owner admission for the Assistant.");
   try {await permit.run(["run","--bg","--json","--keep","--no-parent","--cwd",abs,
     "--label","herdr.role=coordinator","--label",`herdr.coordinator.space=${id}`,"--label",`herdr.space=${id}`,t.name]);}

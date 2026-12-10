@@ -159,6 +159,15 @@ class FreshFeature(unittest.TestCase):
             raise subprocess.TimeoutExpired(args, 20)
         return subprocess.CompletedProcess(args, 0, json.dumps(self.reply), "")
 
+    def test_registered_linked_launch_refused_before_claim_or_provider(self):
+        row=self.create()
+        self.write(self.root/"data/agent-profiles.json",{"version":2,"installations":[],"profiles":[
+            {"id":"account","name":"Selected account","agent":"codex","home":str(self.account),"installation":"builtin-codex"}]})
+        with self.assertRaisesRegex(F.CatalogError,"registered installations require verified owner-side recovery"):
+            self.start()
+        self.assertEqual(self.call("get"),row)
+        self.assertEqual(self.run_calls,[])
+
     def test_web_create_intent_is_durable_and_only_its_request_can_start(self):
         row = self.call("create-native", request="web-request", name="Web Feature")
         self.assertEqual(row["launchIntent"], "web-request")

@@ -136,9 +136,20 @@ export class Settings {
       const base=this.pick(scope,'coordinator',null).value;
       const pick={...base,...v};
       if(v&&!Object.hasOwn(v,'profile'))delete pick.profile;
+      if(v&&!Object.hasOwn(v,'installation'))delete pick.installation;
       v=pick;
     }
     return v && typeof v === "object" && v.agent ? v : null;
+  }
+
+  /** Actual inherited approval intent and configured role references; capability is owner-local. */
+  approvalSelections(scope:string|null) {
+    const fields=['mode','coordinator','feature','worker','reviewer'];
+    const values=Object.fromEntries(fields.map(k=>[k,this.pick(scope,'approvals',k).value??(k==='mode'?'manual':'inherit')]));
+    const own=Object.fromEntries(fields.map(k=>[k,this.pick(scope,'approvals',k).own]));
+    const coordinator=this.role(scope,'coordinator');
+    return {values,own,policy:this.pick(scope,'approvals','policy').value??'',
+      roles:{coordinator,feature:this.role(scope,'feature')??coordinator,worker:this.role(scope,'worker')??coordinator,reviewer:this.role(scope,'reviewer')}};
   }
 
   /** What the agents offer (core/settings.js choicesFrom: menus, permission defaults, what an unset role runs), set by
@@ -457,6 +468,11 @@ export class Settings {
       put("tasks", "branch", v || null);
     } else if (section === "tasks" && /^(start|finish)_notes$/.test(field)) {
       put("tasks", field, word === null ? null : word.slice(0, 8000));
+    } else if(section==="approvals"&&['mode','coordinator','feature','worker','reviewer','policy'].includes(field)){
+      if(field==='policy'){
+        if(word!==null&&word.length>8000)throw new Error("Review policy is too long.");
+      }else if(word!==null&&!['manual','rules','assistant','codex-review',...(field==='mode'?[]:['inherit'])].includes(word))throw new Error("Invalid approval mode.");
+      put(section,field,word);
     } else if (section === "role" && ROLES.some((r) => r.id === field)) {
       // a role's agent: { agent, model, effort, fast } as the window's model button keeps it
       let v: any = null;
@@ -467,8 +483,9 @@ export class Settings {
         // its permission mode, as the window's Permissions pick (one of the CLI's modes; none: the CLI's own default)
         const PERM: Record<string, string[]> = { claude: ["manual", "auto", "acceptEdits", "plan", "bypassPermissions"], codex: ["read-only", "auto", "full"] };
         if (v.perm != null && !PERM[v.agent].includes(v.perm)) throw new Error("Not one of its permission modes.");
-        if(v.profile!=null&&(v.agent!=='codex'||typeof v.profile!=='string'||!/^\w[\w-]{0,127}$/.test(v.profile)))throw new Error('Invalid account profile.');
-        v = { agent: v.agent, ...(v.profile?{profile:v.profile}:{}), model: v.model ?? null, effort: v.effort ?? null, fast: !!v.fast, perm: v.perm ?? null };
+        if(v.profile!=null&&(typeof v.profile!=='string'||!/^\w[\w-]{0,127}$/.test(v.profile)))throw new Error('Invalid account profile.');
+        if(v.installation!=null&&(typeof v.installation!=='string'||!/^\w[\w-]{0,127}$/.test(v.installation)))throw new Error('Invalid agent installation.');
+        v = { agent: v.agent, ...(v.profile?{profile:v.profile}:{}), ...(v.installation?{installation:v.installation}:{}), model: v.model ?? null, effort: v.effort ?? null, fast: !!v.fast, perm: v.perm ?? null };
       }
       put(field, null, v);
     } else if (section === "autopilot" && AP.FIELDS.includes(field)) {

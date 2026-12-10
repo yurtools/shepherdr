@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Machine-local Codex history. Reads metadata/transcripts, never authentication files."""
+"""Machine-local Codex and Claude history. Reads metadata/transcripts, never authentication files."""
 import argparse
 import hashlib
 import json
@@ -26,23 +26,36 @@ def load(path, default):
         return default
 
 def accounts():
+    # Registry validation is metadata-only; avoid the launch catalog's binary
+    # probing/availability gates. A disabled account still owns its recordings.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tasks/bin"))
+    from herdr_task import agent_registry
+    _, profiles = agent_registry.normalized_rows(agent_registry.read_store(app_home()))
     first = Path(os.environ.get("CODEX_HOME", str(Path.home() / ".codex"))).expanduser().resolve()
-    out = [{"id": "codex", "name": "Codex", "home": str(first)}]
-    profiles = load(app_home() / "data/agent-profiles.json", {}).get("profiles", [])
-    if not isinstance(profiles, list) or any(not isinstance(p, dict) for p in profiles):
-        raise ValueError("Invalid account catalog.")
-    for p in profiles:
-        if p.get("agent") != "codex":
+    out = [{"id": "codex", "name": "Codex", "home": str(first), "kind": "codex"}]
+    for p in profiles.values():
+        kind, home = p["agent"], Path(p["home"])
+        if kind == "claude" and not home.is_dir():
             continue
-        if not isinstance(p.get("home"), str) or not Path(p["home"]).is_absolute() or not isinstance(p.get("id"), str):
-            raise ValueError("Invalid Codex account profile.")
-        home = str(Path(p["home"]).resolve())
-        if not any(a["home"] == home for a in out):
-            out.append({"id": p["id"], "name": p.get("name", p["id"]), "home": home})
+        # Keep historical Codex IDs, including the primary account name.
+        # The registry's canonical default is included when distinct and present.
+        if p["id"] == agent_registry.default_profile(kind):
+            if not home.is_dir():
+                continue
+            ident = "codex" if kind == "codex" else p["id"]
+            name = "Codex" if kind == "codex" else "Claude Code"
+            if any(a["id"] == ident and a["home"] != str(home) for a in out):
+                ident = p["id"]
+        else:
+            ident, name = p["id"], p["name"]
+        if not any(a["kind"] == kind and a["home"] == str(home) for a in out):
+            out.append({"id": ident, "name": name, "home": str(home), "kind": kind})
     return out
 
-def session_key(home, sid):
-    return hashlib.sha256((str(Path(home).resolve()) + "\0" + sid).encode()).hexdigest()
+def session_key(home, sid, kind="codex"):
+    # Preserve every pre-registry Codex ID and captured association.
+    prefix = "" if kind == "codex" else kind + "\0"
+    return hashlib.sha256((prefix + str(Path(home).resolve()) + "\0" + sid).encode()).hexdigest()
 
 def chunks(path):
     # Keep the existing bounded head/tail preview. Discard only fragments at
@@ -73,16 +86,32 @@ def chunks(path):
             tail = tail[tail.find(b"\n") + 1:] if b"\n" in tail else b""
     for line in (first + rest + tail).splitlines():
         try:
-            obj = json.loads(line)
+            obj = json.loads(line, object_pairs_hook=unique_pairs) if UUID.fullmatch(path.stem) else json.loads(line)
             if not isinstance(obj, dict):
                 raise ValueError("Invalid session record.")
             yield obj
         except (ValueError, UnicodeDecodeError):
             # Old non-rollout JSONL files are not conversation records.
-            if path.name.startswith("rollout-"):
+            if path.name.startswith("rollout-") or UUID.fullmatch(path.stem):
                 raise ValueError("Malformed session record.")
 
-def message_text(obj):
+def message_text(obj, kind="codex"):
+    if kind == "claude":
+        if obj.get("isSidechain") is True or obj.get("isMeta") is True or obj.get("isCompactSummary") or obj.get("isVisibleInTranscriptOnly") or obj.get("type") not in ("user", "assistant"):
+            return None
+        if obj.get("type") == "user" and isinstance(obj.get("origin"), dict) and obj["origin"].get("kind") not in (None, "human"):
+            return None
+        message = obj.get("message")
+        role = obj["type"]
+        if not isinstance(message, dict) or message.get("role") != role:
+            return None
+        content = message.get("content", "")
+        if role == "user" and isinstance(content, list) and any(isinstance(c,dict) and c.get("type") == "tool_result" for c in content):
+            return None
+        text = content if isinstance(content, str) else "\n".join(c["text"] for c in content if isinstance(c, dict) and c.get("type") == "text" and isinstance(c.get("text"), str)) if isinstance(content, list) else ""
+        if not text.strip() or text.startswith(("<system-reminder>", "<local-command-", "<command-name>", "<environment_context>", "# AGENTS.md", "<permissions instructions>", "<user_instructions>", "<developer_instructions>", "<hc ")):
+            return None
+        return {"role": role, "text": text}
     p = obj.get("payload", {})
     if not isinstance(p, dict):
         return None
@@ -121,6 +150,124 @@ def metadata(path):
     return {"session": sid, "cwd": meta["cwd"], "model": context.get("model"), "effort": context.get("effort"),
             "sandbox": sandbox, "approval": context.get("approval_policy"), "created": meta.get("timestamp"), "titleHint": hint}
 
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Ambiguous Claude recording metadata.")
+        result[key] = value
+    return result
+
+def claude_metadata(path):
+    sid = path.stem
+    if not UUID.fullmatch(sid):
+        return None
+    # Claude can begin with file-history metadata. Establish the original
+    # nonsidechain session and absolute cwd only from its bounded head.
+    cwd = created = None
+    remaining = 1024 * 1024
+    with path.open("rb") as stream:
+        for _ in range(256):
+            raw = stream.readline(remaining + 1)
+            if not raw:
+                break
+            remaining -= len(raw)
+            if remaining < 0 or not raw.endswith(b"\n"):
+                raise ValueError("Incomplete Claude session metadata.")
+            row = json.loads(raw, object_pairs_hook=unique_pairs)
+            if not isinstance(row, dict):
+                raise ValueError("Invalid Claude session metadata.")
+            if row.get("isSidechain") is True or row.get("sessionId") is None:
+                continue
+            if row["sessionId"] != sid:
+                raise ValueError("Claude recording session identity changed.")
+            if row.get("cwd") is None:
+                continue
+            if not isinstance(row["cwd"], str) or not Path(row["cwd"]).is_absolute():
+                raise ValueError("Invalid Claude session folder.")
+            cwd, created = row["cwd"], row.get("timestamp")
+            break
+    if cwd is None:
+        raise ValueError("Missing Claude session identity or folder.")
+    hint = model = approval = None
+    for row in chunks(path):
+        if row.get("isSidechain") is True:
+            continue
+        if row.get("sessionId") not in (None, sid):
+            raise ValueError("Claude recording session identity changed.")
+        if row.get("type") == "assistant" and isinstance(row.get("message"), dict):
+            if isinstance(row["message"].get("model"), str):
+                model = row["message"]["model"]
+        if isinstance(row.get("permissionMode"), str):
+            approval = row["permissionMode"]
+        message = message_text(row, "claude")
+        if hint is None and message and message["role"] == "user":
+            hint = " ".join(message["text"].split())[:100]
+    return {"session": sid, "cwd": cwd, "model": model, "effort": None,
+            "sandbox": None, "approval": approval, "created": created, "titleHint": hint}
+
+def checked_claude_path(root, path):
+    if path.parent.parent != root / "projects" or path.resolve(strict=True) != path:
+        raise ValueError("Claude recording outside its configured account or ambiguous project.")
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("Invalid Claude recording.")
+    return info
+
+def process_generation(pid):
+    fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+    return int(fields[19])
+
+def active_claude(pid, known_homes):
+    # A registered Claude account is identified by the process's own config
+    # dir, not by trying every registered directory or trusting a task label.
+    if not isinstance(pid, int) or pid <= 0 or not Path("/proc/self/stat").exists():
+        raise ValueError("Cannot verify the running Claude account.")
+    generation = process_generation(pid)
+    env = Path(f"/proc/{pid}/environ").read_bytes().split(b"\0")
+    dirs = [os.fsdecode(x.split(b"=", 1)[1]) for x in env if x.startswith(b"CLAUDE_CONFIG_DIR=")]
+    if len(dirs) > 1 or dirs and not Path(dirs[0]).is_absolute():
+        raise ValueError("Invalid running Claude account.")
+    root = (Path(dirs[0]) if dirs else Path.home() / ".claude").resolve()
+    if str(root) not in known_homes:
+        # This exact process cannot own a recording in any listed account.
+        if process_generation(pid) != generation:
+            raise ValueError("Claude process changed during observation.")
+        return None
+    registry = root / "sessions" / f"{pid}.json"
+    if registry.resolve(strict=True) != registry or not registry.is_file():
+        raise ValueError("Cannot verify the running Claude registration.")
+    with registry.open("rb") as stream:
+        raw = stream.read(1024 * 1024 + 1)
+        info = os.fstat(stream.fileno())
+    end = registry.stat()
+    if len(raw) > 1024 * 1024 or (end.st_dev, end.st_ino, end.st_size, end.st_mtime_ns) != (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
+        raise ValueError("Claude registration changed or exceeds the read limit.")
+    row = json.loads(raw, object_pairs_hook=unique_pairs)
+    sid = row.get("sessionId")
+    if not isinstance(sid, str) or not UUID.fullmatch(sid) or row.get("pid", pid) != pid:
+        raise ValueError("Cannot verify the running Claude session.")
+    boot = next(int(line.split()[1]) for line in Path("/proc/stat").read_text().splitlines() if line.startswith("btime "))
+    started = (boot + generation / os.sysconf("SC_CLK_TCK") - 1) * 1000
+    if info.st_mtime * 1000 < started or isinstance(row.get("startedAt"), (int, float)) and row["startedAt"] < started:
+        raise ValueError("Stale Claude registration.")
+    projects = root / "projects"
+    if projects.resolve(strict=True) != projects or not projects.is_dir():
+        raise ValueError("Cannot verify the running Claude project.")
+    paths = []
+    for n, project in enumerate(projects.iterdir()):
+        if n >= MAX_FILES:
+            raise ValueError("Claude project inventory exceeds the scan limit.")
+        path = project / (sid + ".jsonl")
+        if path.exists() or path.is_symlink():
+            checked_claude_path(root, path)
+            paths.append(path)
+    if len(paths) != 1 or process_generation(pid) != generation:
+        raise ValueError("Running Claude recording is missing or ambiguous.")
+    if claude_metadata(paths[0])["session"] != sid or process_generation(pid) != generation:
+        raise ValueError("Running Claude recording changed.")
+    return str(paths[0])
+
 def inside(folder, cwd):
     try:
         Path(cwd).resolve().relative_to(Path(folder).resolve())
@@ -128,7 +275,7 @@ def inside(folder, cwd):
     except (ValueError, OSError):
         return False
 
-def active_logs():
+def active_logs(account_list=None):
     found, names, verified = {}, {}, True
     try:
         data = json.loads(subprocess.run(["hc", "ls", "--json"], capture_output=True, text=True, timeout=3, check=True).stdout)
@@ -145,6 +292,26 @@ def active_logs():
             if label:
                 names[label] = item["address"]
             argv = (t.get("foreground") or {}).get("argv") or t.get("argv") or []
+            foreground = t.get("foreground") or {}
+            name = foreground.get("name")
+            app = (t.get("status") or {}).get("app") if isinstance(t.get("status"), dict) else None
+            shell = name in ("bash", "sh", "zsh", "fish")
+            claude = not shell and (name in ("claude", "claude-code") or app in ("claude", "claude-code") or item.get("agent") in ("claude", "claude-code") or any(isinstance(a, str) and "=" not in a and Path(a).name == "claude" for a in argv))
+            if claude:
+                if any(type(v) is not int or v <= 0 for v in (t.get("created_ms"), t.get("pid"), foreground.get("pid"))) or t.get("address", item["address"]) != item["address"]:
+                    raise ValueError("Incomplete running Claude owner.")
+                roots = {a["home"] for a in (accounts() if account_list is None else account_list) if a["kind"] == "claude"}
+                path = active_claude(foreground.get("pid"), roots)
+                if path:
+                    if path in found and found[path] != item["address"]:
+                        raise ValueError("Multiple running Claude owners.")
+                    # Recheck the exact foreground receipt after process IO.
+                    current = json.loads(subprocess.run(["hc", "get", item["address"], "--json"], capture_output=True, text=True, timeout=3, check=True).stdout)
+                    if current.get("state") != "live" or current.get("created_ms") != t.get("created_ms") or current.get("pid") != t.get("pid") or (current.get("foreground") or {}).get("pid") != foreground.get("pid"):
+                        raise ValueError("Running Claude owner changed.")
+                    found[path] = item["address"]
+                continue
+
             if item.get("agent") != "codex" and not any(Path(str(a)).name == "codex" for a in argv):
                 continue
             pid = (t.get("foreground") or {}).get("pid")
@@ -166,7 +333,7 @@ def active_logs():
                     queue.extend(int(c) for c in children)
                 except OSError:
                     pass
-    except (OSError, ValueError, TypeError, AttributeError, subprocess.SubprocessError):
+    except (OSError, ValueError, TypeError, AttributeError, RuntimeError, IndexError, StopIteration, subprocess.SubprocessError):
         verified = False
     return found, names, verified
 
@@ -176,15 +343,16 @@ def sessions(folder, space, live=True):
     folder = roots.get(space) or requested_folder
     if not folder or not Path(folder).is_absolute():
         raise ValueError("Choose a project folder for this space first.")
-    live_paths, live_keys, verified = active_logs() if live else ({}, {}, True)
+    account_list = accounts()
+    live_paths, live_keys, verified = active_logs(account_list) if live else ({}, {}, True)
     rows, truncated = [], False
     records = app_home() / "data/session-history"
-    account_list = accounts()
     for account in account_list:
         root = Path(account["home"])
+        kind = account["kind"]
         titles = {}
         try:
-            for line in (root / "session_index.jsonl").read_text().splitlines():
+            for line in (root / "session_index.jsonl").read_text().splitlines() if kind == "codex" else []:
                 try:
                     x = json.loads(line)
                     titles[x["id"]] = x.get("thread_name")
@@ -195,7 +363,9 @@ def sessions(folder, space, live=True):
         files = []
         def fail(error):
             raise error
-        for dirname in ("sessions", "archived_sessions"):
+        dirs = ("sessions", "archived_sessions") if kind == "codex" else ("projects",)
+        visited = 0
+        for dirname in dirs:
             directory = root / dirname
             try:
                 directory.stat()
@@ -203,9 +373,24 @@ def sessions(folder, space, live=True):
                 continue
             if not directory.is_dir():
                 raise ValueError("Invalid session directory.")
-            for parent, _, names in os.walk(directory, onerror=fail):
+            if kind == "claude" and directory.resolve() != directory:
+                raise ValueError("Claude projects directory outside its account.")
+            for parent, children, names in os.walk(directory, onerror=fail):
+                if kind == "claude":
+                    visited += len(children) + len(names)
+                    if visited > 32768:
+                        truncated = True
+                        break
+                    if any((Path(parent) / child).is_symlink() for child in children):
+                        raise ValueError("Ambiguous Claude project directory.")
+                    # Claude's subagent logs live underneath a session directory.
+                    # Only direct projects/<project>/<UUID>.jsonl are main history.
+                    if Path(parent) != directory:
+                        children[:] = []
+                    if Path(parent).parent != directory:
+                        continue
                 for name in names:
-                    if not name.endswith(".jsonl"):
+                    if not name.endswith(".jsonl") or kind == "claude" and not UUID.fullmatch(Path(name).stem):
                         continue
                     if len(files) >= MAX_FILES:
                         truncated = True
@@ -215,11 +400,17 @@ def sessions(folder, space, live=True):
                     break
             if truncated:
                 break
+        seen_claude = set()
         for path in files:
             # Never follow a transcript symlink outside its configured account.
             # Keep the physical inode as part of the exact historical view.
+            if kind == "claude":
+                if path.stem in seen_claude:
+                    raise ValueError("Ambiguous Claude recording in the original account.")
+                seen_claude.add(path.stem)
+                checked_claude_path(root, path)
             resolved = path.resolve(strict=True)
-            if not any(inside(root / d, resolved) and (root / d).resolve() == root / d for d in ("sessions", "archived_sessions")):
+            if not any(inside(root / d, resolved) and (root / d).resolve() == root / d for d in dirs):
                 raise ValueError("Session log outside its configured account.")
             initial = resolved.stat()
             if not stat.S_ISREG(initial.st_mode):
@@ -228,14 +419,14 @@ def sessions(folder, space, live=True):
             # A broken unrelated JSONL file was never a session. Real
             # rollout failures must fail the collection, not erase its row.
             try:
-                info = metadata(path)
+                info = metadata(path) if kind == "codex" else claude_metadata(path)
             except ValueError:
-                if not path.name.startswith("rollout-"):
+                if kind == "codex" and not path.name.startswith("rollout-"):
                     continue
                 raise
             if not info:
                 continue
-            key = session_key(root, info["session"])
+            key = session_key(root, info["session"], kind)
             saved = load(records / (key + ".json"), {})
             if saved.get("feature"): info["feature"] = saved["feature"]
             if saved.get("space"):
@@ -244,16 +435,16 @@ def sessions(folder, space, live=True):
             elif not inside(folder, info["cwd"]):
                 continue
             saved_title = saved.get("title")
-            generic = {account["name"], "Codex", "Assistant", "Chat"}
-            title = saved_title if saved_title and saved_title not in generic and not str(saved_title).isdigit() else titles.get(info["session"]) or saved_title or info.get("titleHint") or "Codex conversation"
+            generic = {account["name"], "Codex", "Claude Code", "Assistant", "Chat"}
+            title = saved_title if saved_title and saved_title not in generic and not str(saved_title).isdigit() else titles.get(info["session"]) or saved_title or info.get("titleHint") or ("Claude conversation" if kind == "claude" else "Codex conversation")
             final = path.stat()
-            if (initial.st_dev, initial.st_ino) != (final.st_dev, final.st_ino):
+            if (initial.st_dev, initial.st_ino) != (final.st_dev, final.st_ino) or kind == "claude" and (initial.st_size, initial.st_mtime_ns) != (final.st_size, final.st_mtime_ns):
                 raise ValueError("Session log changed during collection.")
-            row = {**info, "identity": f"{final.st_dev}:{final.st_ino}", "key": key, "kind": "codex", "home": str(root), "account": account["name"], "profile": account["id"],
+            row = {**info, "identity": f"{final.st_dev}:{final.st_ino}", "key": key, "kind": kind, "home": str(root), "account": account["name"], "profile": account["id"],
                    "path": str(path.resolve()), "space": space, "folder": folder,
                    "title": title, "tabTitle": saved_title,
                    "updated": int(path.stat().st_mtime * 1000), "argv": saved.get("argv") or [],
-                   "terminal": live_paths.get(str(path.resolve())) or live_keys.get(key), "associated": bool(saved.get("space"))}
+                   "terminal": live_paths.get(str(path.resolve())) or (live_keys.get(key) if kind == "codex" else None), "associated": bool(saved.get("space"))}
             rows.append(row)
     if (load(app_home() / "data/workspace-folders.json", {}).get(space) or requested_folder) != folder or accounts() != account_list:
         raise ValueError("The project folder or account list changed during collection.")
@@ -263,12 +454,13 @@ def sessions(folder, space, live=True):
     return {"sessions": sorted(unique.values(), key=lambda r: r["updated"], reverse=True), "truncated": truncated, "folder": folder, "liveVerified": verified}
 
 def capture(row):
-    if row.get("kind") != "codex" or not UUID.fullmatch(str(row.get("session"))):
+    kind = row.get("kind")
+    if kind not in ("codex", "claude") or not UUID.fullmatch(str(row.get("session"))):
         return
     home = str(Path(row.get("home", "")).resolve())
-    if home not in {a["home"] for a in accounts()} or not row.get("space"):
+    if home not in {a["home"] for a in accounts() if a["kind"] == kind} or not row.get("space"):
         return
-    key = session_key(home, row["session"])
+    key = session_key(home, row["session"], kind)
     dest = app_home() / "data/session-history"
     dest.mkdir(parents=True, exist_ok=True, mode=0o700)
     # Only metadata: no credentials, prompt text or transcript copies in this index.
@@ -284,13 +476,25 @@ def capture(row):
 
 def preview(row):
     out = []
-    for obj in chunks(Path(row["path"])):
-        message = message_text(obj)
+    path = Path(row["path"])
+    if row["kind"] == "claude":
+        before = checked_claude_path(Path(row["home"]), path)
+        if f"{before.st_dev}:{before.st_ino}" != row["identity"]:
+            raise ValueError("Claude recording changed.")
+        current = claude_metadata(path)
+        if current["session"] != row["session"] or current["cwd"] != row["cwd"]:
+            raise ValueError("Claude recording identity changed.")
+    for obj in chunks(path):
+        message = message_text(obj, row["kind"])
         if not message:
             continue
         message["text"] = message["text"][:6000]
         if not out or message != out[-1]:
             out.append(message)
+    if row["kind"] == "claude":
+        after = checked_claude_path(Path(row["home"]), path)
+        if (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns) != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns):
+            raise ValueError("Claude recording changed during preview.")
     return out[-12:]
 
 

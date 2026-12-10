@@ -31,7 +31,7 @@ export function RoleSheet() {
 }
 
 /** the agents on offer here (read once, as the window's settings read them when they open) */
-type RoleCatalog=ModelMenus & { readOnly?:boolean; profiles:{id:string;name:string;menu:ModelMenus['menus'][string]}[]; defaults?:AgentPick|null; picks?:{pinned:string[];recent:string[]} }
+type RoleCatalog=ModelMenus & { readOnly?:boolean; profiles:{id:string;name:string;agent:string;installation:string;available:boolean;menu:ModelMenus['menus'][string]|null}[]; catalog?:{installations:{id:string;name:string;agent:string;available:boolean}[]}; defaults?:AgentPick|null; picks?:{pinned:string[];recent:string[]} }
 /** a model typed by id joins its agent's list, so the menu's levels and label know it */
 const withTyped = (menus: ModelMenus['menus'], x: { agent: string; id: string; typed?: boolean }) =>
   x.typed && !menus[x.agent]?.models.some((m) => m.id === x.id) ? { ...menus, [x.agent]: { ...menus[x.agent], models: [x as never, ...menus[x.agent].models] } } : menus
@@ -93,9 +93,9 @@ function ModelMenu({ start, levelKey,owner,up, onClose, save }: { start: AgentPi
     pending.current=true;setSaving(true);setError('')
     void save(next).then((r:any)=>{if(!alive.current)return;if(r?.ok===false)setError(r.error??'It did not save.');else setSel(next)},(e:Error)=>{if(alive.current)setError(e.message)}).finally(()=>{pending.current=false;if(alive.current)setSaving(false)})
   }
-  const profile=data?.profiles.find(p=>p.id===sel.profile)
-  const menus=profile?{...data!.menus,codex:profile.menu}:data?.menus
-  const unavailable=!!sel.profile&&!profile
+  const profile=data?.profiles.find(p=>p.id===sel.profile&&p.agent===sel.agent&&(!sel.installation||p.installation===sel.installation))
+  const menus=profile?.menu?{...data!.menus,[profile.agent]:profile.menu}:data?.menus
+  const unavailable=!!sel.profile&&(!profile||!profile.available||!profile.menu)
   const missingCli=!!sel.agent&&!!data&&!data.menus[sel.agent]
   const menu = menus?.[sel.agent]
   const model = menu?.models.find((m) => m.id === sel.model)
@@ -109,11 +109,29 @@ function ModelMenu({ start, levelKey,owner,up, onClose, save }: { start: AgentPi
         <>
           {data.readOnly?<p className="px-3 py-2 text-xs text-fg2">This owner keeps its own settings. Edit roles on that machine; choices shown here are read-only.</p>:null}
           {!Object.keys(data.menus).length?<p className="p-3 text-fg3">No supported agents installed on this machine.</p>:null}
-          {sel.agent==='codex'&&data.menus.codex?<label className="flex items-center gap-2 px-3 py-2 text-sm">Account<select disabled={data.readOnly||saving} aria-label="Codex account" value={sel.profile??''} className="min-w-0 flex-1 rounded-row bg-bubble p-2" onChange={e=>{const id=e.target.value;const p=data.profiles.find(x=>x.id===id);if(id&&!p)return;const m=p?.menu??data.menus.codex;change({...sel,profile:id||null,model:m.models.some(x=>x.id===sel.model)?sel.model:m.models[0]?.id??null,effort:null})}}><option value="">Primary Codex account</option>{unavailable?<option value={sel.profile!} disabled>Assigned account unavailable ({sel.profile})</option>:null}{data.profiles.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select></label>:null}
+          {sel.agent?<label className="flex items-center gap-2 px-3 py-2 text-sm">Account<select disabled={data.readOnly||saving} aria-label="Agent account" value={sel.profile??''} className="min-w-0 flex-1 rounded-row bg-bubble p-2" onChange={e=>{
+            const id=e.target.value,p=data.profiles.find(x=>x.id===id);
+            if(!id){change({...sel,profile:null,installation:null});return;}
+            if(!p?.available||!p.menu)return;
+            const m=p.menu;
+            change({...sel,agent:p.agent,profile:p.id,installation:p.installation,model:p.agent===sel.agent&&m.models.some(x=>x.id===sel.model)?sel.model:m.models[0]?.id??null,effort:null,perm:p.agent===sel.agent?sel.perm:data.permDefault[p.agent]??null});
+          }}><option value="">Primary {NAMES[sel.agent]??sel.agent} (legacy default)</option>{unavailable?<option value={sel.profile!} disabled>Assigned account unavailable ({sel.profile})</option>:null}
+            {data.profiles.filter(p=>!(unavailable&&p.id===sel.profile)).map(p=><option key={p.id} value={p.id} disabled={!p.available||!p.menu}>{NAMES[p.agent]??p.agent} · {p.name} · {data.catalog?.installations.find(i=>i.id===p.installation)?.name??p.installation}</option>)}</select></label>:null}
           {missingCli?<p className="px-3 py-2 text-need-fg text-xs">{NAMES[sel.agent]??sel.agent} is unavailable on this machine. Choose an installed agent or repair its installation.</p>:null}
           {unavailable?<p className="px-3 py-2 text-need-fg text-xs">Assigned account unavailable ({sel.profile}). {missingCli?'It has not been replaced.':'Choose an account explicitly.'}</p>:null}
           {Object.keys(data.menus).length ? <ModelList disabled={data.readOnly||saving} key={sel.agent} menus={menus as never} agent={menus?.[sel.agent]?sel.agent:Object.keys(data.menus)[0]} picks={picks} chosen={{ agent: sel.agent, model: sel.model ?? null }} autoFocus={!coarse}
-            onPick={(x) => { if (x.agent === sel.agent && x.id === sel.model) return; if(unavailable&&x.agent===sel.agent)return;const chosenMenus=withTyped(menus??data.menus,x); if (chosenMenus !== menus&&!profile) setData({...data,menus:chosenMenus});const next=chooseModel(chosenMenus,data.permDefault,sel,x.agent,x.id);change({...next,profile:x.agent===sel.agent?sel.profile:null}) }}
+            onPick={(x) => {
+              if (x.agent === sel.agent && x.id === sel.model) return;
+              if(unavailable&&x.agent===sel.agent)return;
+              const chosenMenus=withTyped(menus??data.menus,x);
+              if(chosenMenus!==menus&&!profile)setData({...data,menus:chosenMenus});
+              const next=chooseModel(chosenMenus,data.permDefault,sel,x.agent,x.id);
+              if(x.agent===sel.agent){change({...next,profile:sel.profile,installation:sel.installation});return;}
+              const primary=data.profiles.find(p=>p.id===`builtin-${x.agent}-default`&&p.available&&p.menu);
+              if(primary){change({...next,profile:primary.id,installation:primary.installation});return;}
+              if(data.catalog?.installations.some(i=>i.id===`builtin-${x.agent}`&&i.available)){change({...next,profile:null,installation:null});return;}
+              setError('Choose an account for this provider before selecting its model.');
+            }}
             onPin={(agent, id) => void act({ type: 'model-pin', agent, model: id } as never).then((r: any) => r?.picks && setPicks(r.picks), () => undefined)} /> : null}
           <MenuSeparator />
           <MenuLabel>{MODEL_MENU.reasoning}</MenuLabel>

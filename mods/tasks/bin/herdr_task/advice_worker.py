@@ -74,6 +74,9 @@ def start(job, ctx, req):
         pick = settings.worker_pick(store, {}, space)
         if pick.get('agent') not in ('codex', 'claude') or pick.get('argv'):
             raise Fail('Advice needs a configured fresh Claude or Codex worker.')
+        bound=settings.selected_registry(pick)
+        if bound and not bound['capabilities']['chat']:
+            raise Fail('Advice needs a verified transcript adapter.')
         argv = settings.bind_account(settings.argv_for(pick))
         kind = settings.agent_key(argv)
         settings.validate_account(argv)
@@ -388,5 +391,6 @@ def observe(job, meta):
     pid = (meta.get('foreground') or {}).get('pid')
     if not pid or not agents.agent_running(meta):
         raise ObservationFailure('worker-ended')
-    session, log = sessions.session_of(pid)
+    bound=settings.observed_registry(meta)
+    session,log=sessions.session_of(pid,strict=True,kind=bound['agent'],home=bound['home']) if bound else sessions.session_of(pid)
     return result(log, job['attempt'], session) if session and log else None

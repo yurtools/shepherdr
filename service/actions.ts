@@ -25,7 +25,8 @@ import type { Compat } from "./compat.ts";
 import { worktreeAct } from "./worktrees.ts";
 import { layoutScript } from "./layout-scripts.ts";
 import { noteFailed, noteWithdrawn, once, onceFeature, wasWithdrawn } from "./send-once.ts";
-import { execTemplate } from "./spaces.ts";
+import { execTemplate, homeOf } from "./spaces.ts";
+import { pathOf } from "../core/newspace.js";
 import * as MA from "../core/machine-add.js";
 import { exec } from "./model.ts";
 import { closeSaved, renameSaved, orderSaved, withoutSpace, splitId } from "./saved-spaces.ts";
@@ -789,9 +790,12 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
         "--label", `herdr.coordinator.space=${bare}`, ...(rec.tab ? ["--label", `herdr.coordinator.tab=${String(rec.tab).split("/").pop()}`] : [])]
       : ["--label", "herdr.role=coordinator", "--label", `herdr.coordinator.space=${bare}`, "--label", `herdr.space=${bare}`];
     return withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{machine:sp.machine,kind:"web-role-start",scope:roleAdmissionScope(sp.id,slot)},async permit=>{
-    const tpl = await execTemplate(hub, "assistant", sp.machine ?? null, compat.assistantPick?.(sp.id) ?? null,compat.assistantInstructions?.(sp.id)??"");
+    const home = await homeOf(hub, sp.machine ?? null);
+    const folder = pathOf(sp.folder || "~", home ?? "");
+    if (!folder?.startsWith("/") || (!home && !(sp.folder||"").startsWith("/"))) throw new Error("Could not verify the Assistant’s project folder.");
+    const tpl = await execTemplate(hub, "assistant", sp.machine ?? null, compat.assistantPick?.(sp.id) ?? null,compat.assistantInstructions?.(sp.id)??"",{space:bare,folder});
     let r;
-    try {r=await permit.run(["run","--bg","--json","--no-parent","--keep",...(sp.folder?["--cwd",sp.folder]:[]),...labels,tpl.name,task]);}
+    try {r=await permit.run(["run","--bg","--json","--no-parent","--keep","--cwd",folder,...labels,tpl.name,task]);}
     finally{tpl.done();}
     let out: any = {};
     try { out = JSON.parse(r.stdout || "{}"); } catch {}

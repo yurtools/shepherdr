@@ -1958,8 +1958,8 @@ export default class Chat extends View {
     this.t = t;
     this.loadFirst(cx, t.labels);
     this.argv = t.foreground?.argv ?? t.argv ?? null;
-    if (kind === "codex" && this.dflt?.home && this.dfltFor === `${kind}|${t.foreground?.pid}`) {
-      const raw = this.argv ?? [], at = raw.findIndex((a) => String(a).split("/").pop() === "codex");
+    if (this.dflt?.home && this.dfltFor === `${kind}|${t.foreground?.pid}`) {
+      const raw = this.argv ?? [], at = agent.agentAt(raw);
       this.argv = [...agent.launchPrefix(kind, t.argv ?? raw, this.dflt.home), ...raw.slice(at + 1)];
     }
     const pid = t.foreground?.pid;
@@ -1973,8 +1973,11 @@ export default class Chat extends View {
           if (this.dfltFor !== `${kind}|${pid}`) return;
           this.dflt = defaults;
           this.skills = kind === "codex" ? await slash.skills(this.machine, t.foreground?.cwd ?? t.cwd, defaults.home) : [];
-          this.profileName = (await agent.profiles(this.machine)).find(x => x.home === defaults.home)?.name ?? agent.NAMES[kind];
-          this.argv = [...agent.launchPrefix(kind, t.argv ?? this.argv ?? [], defaults.home), ...(this.argv ?? []).slice((this.argv ?? []).findIndex(a => /^(codex|claude)$/.test(String(a).split("/").pop())) + 1)];
+          const profiles=await agent.profiles(this.machine);
+          if (this.dfltFor !== `${kind}|${pid}`) return;
+          this.profileName = profiles.find(x => x.agent===kind&&x.home === defaults.home)?.name ?? agent.NAMES[kind];
+          const raw=t.foreground?.argv??t.argv??[];
+          this.argv=[...agent.launchPrefix(kind,t.argv??raw,defaults.home),...raw.slice(agent.agentAt(raw)+1)];
         } catch (e) { this.dfltFor = null; this.note = { id: "account-unavailable", text: String(e.message ?? e) }; }
         cx.notify();
       });
@@ -3207,7 +3210,7 @@ export default class Chat extends View {
         // to a different CLI or account when that assignment is unavailable.
         const sel = st?.agent ? { perm: data.permDefault[st.agent], effort: null, fast: false, ...st } : data.defaults ? { ...data.defaults } : null;
         this.choice = { sel, data, key: this.choice.key };
-        if(sel?.agent==='codex' && !choices.choiceIssue(data,sel)) { const selected=await agent.profilePick(sel,space?.machine??null); this.skills=await slash.skills(space?.machine??null,props()?.folder??space?.folder,(await agent.profiles(space?.machine??null)).find(p=>p.id===sel.profile)?.home??data.codexDefaults?.home);this.cmds=await slash.commands('codex',space?.machine??null,space?.folder); }
+        if(sel?.agent==='codex' && !choices.choiceIssue(data,sel)) { const selected=await agent.profilePick(sel,space?.machine??null); this.skills=await slash.skills(space?.machine??null,props()?.folder??space?.folder,selected.home??data.codexDefaults?.home);this.cmds=await slash.commands('codex',space?.machine??null,space?.folder); }
       } catch { if (!this.choice?.data) this.choice = null; }
       cx.notify();
     });
@@ -4619,10 +4622,18 @@ export default class Chat extends View {
     this.restarting = true;
     cx.spawn(async (cx) => {
       try {
-        const t = JSON.parse((await hc(["get", this.addr, "--json"])).stdout);
-        if (this.kind === "codex" && !t.foreground?.pid) throw new Error("This account's process is no longer running.");
-        const account = this.kind === "codex" ? await agent.defaults(this.kind, this.machine, { pid: t.foreground.pid }) : null;
-        const built = agent.argvFor(pick, { agent: this.kind, argv: t.foreground?.argv ?? [], home: account?.home, session: agent.sessionOf(this.kind, this.path) });
+        const address=this.addr,kind=this.kind,machine=this.machine,path=this.path;
+        const current=()=>!this.historyClosed&&this.addr===address&&this.kind===kind&&this.machine===machine&&this.path===path;
+        const t=JSON.parse((await hc(["get",address,"--json"])).stdout);
+        if(!current())throw new Error("The conversation changed before restart.");
+        if(!t.foreground?.pid)throw new Error("This account's process is no longer running.");
+        const account=await agent.defaults(kind,machine,{pid:t.foreground.pid});
+        if(!current())throw new Error("The conversation changed before restart.");
+        const raw=t.foreground?.argv??[],at=agent.agentAt(raw);
+        const argv=[...agent.launchPrefix(kind,t.argv??raw,account.home),...raw.slice(at+1)];
+        const chosen=await agent.restartPick(pick,kind,argv,account.home,machine);
+        if(!current())throw new Error("The conversation changed before restart.");
+        const built=agent.argvFor(chosen,{agent:kind,argv,home:account.home,session:agent.sessionOf(kind,path)});
         this.swapping = true;
         const next = await agent.restart(t, built, mine);
         this.follow_to(next);
@@ -4663,8 +4674,13 @@ export default class Chat extends View {
         const ref = this.taskRef ?? (k?.id != null ? String(k.id) : null);
         const folder = k?.folder;
         if (!ref || !folder || !k?.slug || !this.taskSelectionCurrent()) throw new Error("This chat's exact task wasn't found.");
-        const built = agent.argvFor(pick, { agent: this.kind, argv: t.foreground?.argv ?? [], home: this.dflt?.home });
-        const on = k?.machine ?? this.machine;
+        const on=k?.machine??this.machine;
+        if(!t.foreground?.pid)throw new Error("This account's process is no longer running.");
+        const account=await agent.defaults(this.kind,on,{pid:t.foreground.pid}),raw=t.foreground?.argv??[];
+        const argv=[...agent.launchPrefix(this.kind,t.argv??raw,account.home),...raw.slice(agent.agentAt(raw)+1)];
+        const chosen=await agent.restartPick(pick,this.kind,argv,account.home,on);
+        if(!this.taskSelectionCurrent())throw new Error("The selected task changed before restart.");
+        const built=agent.argvFor(chosen,{agent:this.kind,argv,home:account.home});
         this.swapping = true;
         const r = await scopedTaskCommand({machine:on,folder,key:k,featureOwner:this.taskView?.featureOwner},
           ["switch",ref,"--argv",JSON.stringify(built.base)]);
@@ -6805,7 +6821,7 @@ export default class Chat extends View {
     if (!current) return [];
     const sel = !fresh && this.controlPick ? this.controlPick : current;
     const kind = current.agent ?? this.kind;
-    const profile = fresh ? this.choice?.data?.profiles?.find(x => x.id === current.profile) : null;
+    const profile=fresh?this.choice?.data?.profiles?.find(x=>x.id===current.profile&&x.agent===kind):null;
     const menu = profile?.menu ?? (fresh ? this.choice?.data?.menus?.[kind] : agent.menuFor(kind, this.dflt, agent.rowFor(kind, current)));
     const model = menu?.models?.find(x => x.id === sel.model);
     const allowed = Boolean(enabled && (fresh || this.dflt) && !this.restarting);
@@ -6817,7 +6833,8 @@ export default class Chat extends View {
           at: popupAt(this.controlAt, 310, Math.min(420, 10 + options.length * 31), true),
           props: { pick: field, key: this.controlsKey(), options, current: sel[field], width: 310 } });
       })).child(label).child("⌄");
-    const out = [div().text_size(11).text_color(t.dim).child(profile?.name ?? this.profileName ?? agent.NAMES[kind] ?? kind),
+    const accountName=fresh&&!current.profile&&!current.installation?"Template/default (legacy)":profile?.name??this.profileName??agent.NAMES[kind]??kind;
+    const out = [fresh?control("profile",accountName,choices.accountOptions(this.choice?.data)):div().text_size(11).text_color(t.dim).child(accountName),
       control("model", model?.name ?? sel.model ?? "Model", (menu?.models ?? []).map(x => ({ id: x.id, label: x.name }))),
       control("effort", `Thinking: ${agent.levelName(sel.effort ?? model?.defaultEffort) ?? "Default"}`, (kind === "codex" ? ((fresh ? profile?.defaults ?? this.choice?.data?.codexDefaults : this.dflt)?.models?.find(x => x.id === sel.model)?.efforts ?? []) : model?.efforts ?? []).map(x => ({ id: x, label: agent.levelName(x) }))),
       control("perm", menu?.perms?.find(x => x.id === sel.perm)?.label ?? "Permissions", menu?.perms ?? [])];
@@ -7202,12 +7219,30 @@ export default class Chat extends View {
     }
     // The model picker's Restart (mods/chat-models): shared "chat.restartreq" = { pane, at, pick }.
     const control = shared("newspace.pick");
-    if (control?.key === this.controlsKey() && control.at !== this.controlAt && ["model", "effort", "perm"].includes(control.field)) {
+    if (control?.key === this.controlsKey() && control.at !== this.controlAt && ["model", "effort", "perm", "profile"].includes(control.field)) {
       this.controlAt = control.at;
       cx.timer.after(0, cx => {
         const fresh = this.controlFresh && this.phase === "fresh";
         const base = fresh ? this.choice?.sel : this.controlPick ?? this.current();
         if (!base) return;
+        if(control.field==="profile"){
+          if(!fresh||!this.choice?.data)return; // no account switch of a running conversation
+          const next=choices.chooseProfile(this.choice.data,base,control.value);
+          if(next===base)return;
+          this.choice.sel=next;this.skills=[];this.cmds=[];
+          if(next.agent==="codex"){
+            const machine=spaces().find(s=>s.id===(props()?.space??this.slotRec()?.space))?.machine??null;
+            const current=()=>this.phase==="fresh"&&this.choice?.sel===next;
+            cx.spawn(async cx=>{
+              try{const bound=await agent.profilePick(next,machine);if(!current())return;
+                const skills=await slash.skills(machine,props()?.folder??this.slotRec()?.folder,bound.home);
+                const cmds=await slash.commands("codex",machine,props()?.folder??this.slotRec()?.folder);
+                if(current()){this.skills=skills;this.cmds=cmds;cx.notify();}
+              }catch{}
+            });
+          }
+          cx.notify();return;
+        }
         const next = { ...base, [control.field]: control.value };
         if (control.field === "model") {
           const defaults = fresh ? this.choice?.data?.profiles?.find(x => x.id === next.profile)?.defaults ?? this.choice?.data?.codexDefaults : this.dflt;

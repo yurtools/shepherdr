@@ -54,7 +54,7 @@ const STATUS_DETAILS = {
   'policy-error': 'Approval policy could not be read. You can decide here.',
   'rule-denied': 'A saved deny rule blocks Assistant approval. You can decide here.',
   'policy-changed': 'The review policy changed during review. You can decide or ask again.',
-  'native-unavailable': 'Codex Auto-review needs a compatible new or restarted Codex launch.',
+  'native-unavailable': 'Native Auto-review is unavailable for this installation or launch. Your decision is needed.',
 };
 
 // Readers accept only known codes bound to this exact request. No tokens, payloads,

@@ -166,7 +166,7 @@ export function roleSel(role, own, choices, worker) {
 export function chooseModel(menus, permDefault, sel, agent, id) {
   const m = menus?.[agent]?.models?.find((x) => x.id === id);
   if (!m) return sel;
-  const next = { ...sel, agent, model: id };
+  const next = { ...sel, agent, model:id,...(agent!==sel.agent?{profile:null,installation:null}:{}) };
   if (next.effort && !m.efforts.includes(next.effort)) next.effort = null;
   if (!m.fast) next.fast = false;
   if (agent !== sel.agent) {

@@ -22,17 +22,17 @@ permission grant to every worker.
 | Ask me | Permission cards wait for Allow once or Deny. Saved command rules are paused, except for a task/session where you explicitly remembered a grant. |
 | Approved rules | Matching unexpired rules answer the request; unmatched requests still ask you. |
 | Independent review | Matching rules apply first; supported unmatched execution requests go to a fresh independent Reviewer configured for the original space. Unsupported requests or unavailable review return to you. |
-| Codex Auto-review | Matching rules apply first; remaining requests continue through Codex's native Auto-review when that agent was launched with it. Other agents, or an existing Codex not restarted with it, keep manual approval. |
+| Native Auto-review | Matching rules apply first; remaining requests continue through the provider’s native review only when the installation supports it and the running launch enabled it. Other installations and existing sessions without native review return unmatched requests to you. |
 
 Execution **Permissions** in the composer determine sandbox/access options.
 Approval mode determines who answers a permission request. The Assistant's Full
 Access setting does not automatically approve a worker's request. **Autopilot**
 schedules work and wakes the Assistant; it is independent of this approval policy.
 
-Codex Auto-review takes effect on a new or restarted Codex launch. Yurherdr sets
+Native Auto-review is currently verified for supported Codex installations. Use **Agents → Probe metadata** (native) or **Verify** (web) to check the selected executable. Native review takes effect on a new or restarted launch. Yurherdr sets
 an interactive `on-request` approval policy and `workspace-write` sandbox,
 preserving an explicit read-only sandbox. It removes bypass/never-ask options.
-The chosen account and conversation are retained. Native or managed Codex policy
+Claude Code does not currently advertise a supported native review adapter here. A default native intent can apply to mixed-provider spaces; unsupported roles apply saved rules and ask you. The stored mode remains `codex-review` for compatibility. The chosen account and conversation are retained when recovery can verify the exact binding. Native or managed Codex policy
 can still deny an action. Native decisions stay in Codex's own flow and are not
 copied into Yurherdr's rule history. See the official
 [Auto-review documentation](https://learn.chatgpt.com/docs/sandboxing/auto-review).

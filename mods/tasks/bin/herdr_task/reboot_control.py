@@ -377,7 +377,7 @@ def final_check(core, p, t, root):
     # Last detail response must still identify the same foreground and role.
     k = B.get(core, addr)
     require(detailed(k) == proof['stamp'] and B.instance(k) == info['observation']
-            and R.session_of(k['foreground']['pid'], strict=True, kind=info['kind']) == (info['session'], proof['record']['log']),
+            and R.session_for(k,info['kind']) == (info['session'], proof['record']['log']),
             'Terminal or provider changed at final stop check.')
 
 

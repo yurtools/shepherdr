@@ -1,3 +1,4 @@
+import { agentRegistrySection } from "./agent-registry-section.js";
 import {initFolderEditor,resetFolderEditor,projectFolderEditor} from './project-folder-editor.js';
 import {projectFolder} from './project-folder.js';
 import {initSpaceInstructions,resetSpaceInstructions,flushSpaceInstructions,spaceInstructionButton,spaceInstructionEditor} from './space-instructions.js';
@@ -573,6 +574,7 @@ export default class ShepherdrSettings extends View {
       .when(this.roleCatalog?.status === "error" || (this.roleCatalog?.status === "ready" && !Object.keys(this.data?.menus ?? {}).length),
         el => el.child(button("role-agents-retry", "Check agents again", { kind: "plain", onClick: (_e, cx) => this.refreshRoleChoices(cx, true) })))
       .children(ROLES.map((r) => this.roleRow(t, r, cx)))
+      .child(agentRegistrySection(this,t,cx))
       .child(approvalsSection(this, t, cx))
       .child(this.backupRow(t))
       .child(this.reactionsRow(t))

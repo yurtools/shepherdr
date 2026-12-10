@@ -32,7 +32,7 @@ test('an unresolved, wrong-agent, missing or malformed named account never produ
 const source = readFileSync(join(import.meta.dir, '../lib/coordinator.js'), 'utf8');
 const layersSource = source.slice(source.indexOf('export function shepherdrLayers'), source.indexOf('// What applies in a scope:')).replace('export ', '');
 const layers = new Function('machineOfSpace', layersSource + '; return shepherdrLayers;')(id => id.includes('/') ? id.split('/')[0] : 'local');
-const resolveSource = source.slice(source.indexOf('export function shepherdrFor'), source.indexOf('// One app command,')).replace('export ', '');
+const resolveSource = source.slice(source.indexOf('export function shepherdrFor'), source.indexOf('// One app command')).replace('export ', '');
 const resolve = new Function('shepherdrLayers', 'SHEPHERDR_DEFAULTS', resolveSource + '; return shepherdrFor;')(layers, { tasks: {}, agents: {}, automations: {} });
 const settingsSource = readFileSync(join(import.meta.dir, '../mods/shepherdr-settings/main.js'), 'utf8');
 const setMethod = settingsSource.slice(settingsSource.indexOf('  set(key, field, value, cx) {'), settingsSource.indexOf('  // Reset:'));
@@ -59,17 +59,16 @@ test('native whole-role saves preserve explicit default, null inheritance, Featu
   expect(resolve(cfg, 'sp').worker).toEqual({});
 });
 
-test('native named profile lookup uses only the requested destination and rejects a deleted home', async () => {
-  const source = readFileSync(join(import.meta.dir, '../lib/agent.js'), 'utf8');
-  const fn = source.slice(source.indexOf('export async function profilePick')).replace('export ', '');
-  const calls = [];
-  let present = true;
-  const pick = new Function('profileLaunch', 'profiles', 'exec', fn + '; return profilePick;')(profileLaunch,
-    async machine => { calls.push(['profiles', machine]); return [{ id: 'two', agent: 'codex', home: '/synthetic/destination-account' }]; },
-    async (cmd, args, opts) => { calls.push([cmd, args, opts]); return { code: present ? 0 : 1 }; });
-  const result = await pick({ agent: 'codex', profile: 'two' }, 'destination');
-  expect(result.launch).toContain('CODEX_HOME=/synthetic/destination-account');
-  expect(calls).toEqual([['profiles', 'destination'], ['test', ['-d', '/synthetic/destination-account'], { on: 'destination' }]]);
-  present = false;
-  await expect(pick({ agent: 'codex', profile: 'two' }, 'destination')).rejects.toThrow('unavailable');
+test('native named profile resolution requests exact destination and rejects unavailable receipt',async()=>{
+ const source=readFileSync(join(import.meta.dir,'../lib/agent.js'),'utf8');
+ const fn=source.slice(source.indexOf('export async function profilePick'),source.indexOf('// A live restart')).replace('export ','');
+ const {validateCatalogResolution}=await import('./agent-catalog.js');
+ const calls=[];let present=true;
+ const pick=new Function('validateCatalogResolution','catalogCall','profileLaunch',fn+';return profilePick;')(validateCatalogResolution,
+  async(op,payload,machine)=>{calls.push([op,payload,machine]);if(!present)throw Error('unavailable');return {agent:'codex',profile:'two',installation:'binary',home:'/synthetic/destination-account',executable:'/fixture/codex',prefix:['env','CODEX_HOME=/synthetic/destination-account','SHEPHERDR_AGENT_INSTALLATION=binary','SHEPHERDR_AGENT_PROFILE=two','/fixture/codex'],capabilities:{managed:true}};},profileLaunch);
+ const result=await pick({agent:'codex',profile:'two',installation:'binary'},'destination');
+ expect(result.launch).toContain('CODEX_HOME=/synthetic/destination-account');
+ expect(calls).toEqual([['resolve',{agent:'codex',profile:'two',installation:'binary'},'destination']]);
+ present=false;await expect(pick({agent:'codex',profile:'two'},'destination')).rejects.toThrow('unavailable');
+ const legacy=await pick({agent:'codex',profile:null,installation:null},'destination');expect(legacy.launch.at(-1)).toBe('codex');expect(legacy.launch).not.toContain('SHEPHERDR_AGENT_PROFILE=builtin-codex-default');
 });

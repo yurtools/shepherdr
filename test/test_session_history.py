@@ -199,5 +199,87 @@ class SessionHistory(unittest.TestCase):
         with patch.object(H.subprocess, "run", return_value=response({"terminals":[]})):
             self.assertEqual(H.active_logs(), ({}, {}, True))
 
+    def claude_account(self, ident="claude-work", enabled=False):
+        path = self.root / ident
+        path.mkdir(exist_ok=True)
+        registry = self.app / "data/agent-profiles.json"
+        data = json.loads(registry.read_text())
+        data.setdefault("profiles", []).append({"id": ident, "name": ident, "agent": "claude",
+            "home": str(path), "installation": "builtin-claude", "enabled": enabled})
+        registry.write_text(json.dumps(data))
+        return path
+
+    def claude_log(self, home, cwd="/project", sid=SID, project="p"):
+        folder = home / "projects" / project
+        folder.mkdir(parents=True, exist_ok=True)
+        path = folder / (sid + ".jsonl")
+        items = [
+            {"type": "file-history-snapshot", "snapshot": {}},
+            {"type":"user", "sessionId":sid, "cwd":cwd, "isSidechain":False, "message":{"role":"user","content":"Unique Claude needle"}},
+            {"type":"assistant", "sessionId":sid, "cwd":cwd, "message":{"role":"assistant", "model":"sonnet", "content":[{"type":"thinking","thinking":"hidden"},{"type":"text","text":"Visible answer"},{"type":"tool_use","input":{"secret":"never show"}}]}},
+            {"type":"assistant", "sessionId":"side-session", "isSidechain":True,"message":{"role":"assistant","content":[{"type":"text","text":"hidden sidechain"}]}},
+        ]
+        path.write_text("".join(json.dumps(row)+"\n" for row in items))
+        return path
+
+    def test_named_claude_history_is_available_without_executable_or_enabled_account(self):
+        a,b=self.claude_account(),self.claude_account("second-claude")
+        self.claude_log(a);self.claude_log(b);self.log(self.primary)
+        rows=self.rows()
+        self.assertEqual(len(rows),3)
+        self.assertEqual(len({r["key"] for r in rows}),3)
+        legacy=next(r for r in rows if r["kind"]=="codex")
+        self.assertEqual(legacy["key"],H.session_key(self.primary,SID))
+        row=next(r for r in rows if r["home"]==str(a))
+        self.assertEqual((row["kind"],row["profile"],row["title"],row["model"]),("claude","claude-work","Unique Claude needle","sonnet"))
+        self.assertEqual(H.preview(row),[{"role":"user","text":"Unique Claude needle"},{"role":"assistant","text":"Visible answer"}])
+        H.capture({**row,"title":"Captured Claude"})
+        self.assertEqual(self.rows(folder="/moved")[0]["title"],"Captured Claude")
+        self.assertFalse(any(r["home"]==str(a) for r in self.rows(space="other")))
+        # A same-home Codex record uses the original key, not a Claude key.
+        self.assertNotEqual(H.session_key(a,SID),H.session_key(a,SID,"claude"))
+
+    def test_claude_wrong_folder_identity_duplicate_or_symlink_fail_closed(self):
+        a=self.claude_account()
+        path=self.claude_log(a,cwd="/project-other")
+        self.assertEqual(self.rows(),[])
+        path=self.claude_log(a)
+        row=self.rows()[0]
+        other=self.claude_log(a,project="duplicate")
+        with self.assertRaisesRegex(ValueError,"Ambiguous Claude"):
+            self.rows()
+        other.unlink()
+        raw=path.read_text();path.write_text(raw.replace(SID,"00000000-0000-0000-0000-000000000002"))
+        with self.assertRaisesRegex(ValueError,"session identity"):
+            self.rows()
+        path.write_text(raw)
+        moved=self.root / "outside.jsonl";path.rename(moved);path.symlink_to(moved)
+        with self.assertRaisesRegex(ValueError,"outside"):
+            self.rows()
+        with self.assertRaisesRegex(ValueError,"outside"):
+            H.preview(row)
+
+    @unittest.skipUnless(Path("/proc/self/stat").exists(),"Linux exact foreground proof")
+    def test_active_claude_requires_exact_process_home_pid_registration_and_live_receipt(self):
+        a,b=self.claude_account(),self.claude_account("other-claude")
+        path=self.claude_log(a);self.claude_log(b)
+        env={**os.environ,"CLAUDE_CONFIG_DIR":str(a)}
+        proc=subprocess.Popen(["sleep","60"],env=env)
+        self.addCleanup(lambda: (proc.terminate(),proc.wait()))
+        registry=a/"sessions"/f"{proc.pid}.json";registry.parent.mkdir()
+        registry.write_text(json.dumps({"pid":proc.pid,"sessionId":SID}))
+        self.assertEqual(H.active_claude(proc.pid,{str(a),str(b)}),str(path))
+        self.assertIsNone(H.active_claude(proc.pid,{str(b)}))
+        t={"address":"t1","state":"live","created_ms":1,"pid":99,"foreground":{"name":"claude","pid":proc.pid,"argv":["claude"]}}
+        def reply(obj):return subprocess.CompletedProcess([],0,stdout=json.dumps(obj),stderr="")
+        inventory=reply({"terminals":[{"address":"t1","state":"live"}]})
+        with patch.object(H.subprocess,"run",side_effect=[inventory,reply(t),reply(t)]):
+            result=H.sessions("/project","space")
+        self.assertTrue(result["liveVerified"])
+        self.assertEqual({r["home"]:r["terminal"] for r in result["sessions"]},{str(a):"t1",str(b):None})
+        registry.unlink()
+        with patch.object(H.subprocess,"run",side_effect=[inventory,reply(t)]):
+            self.assertFalse(H.sessions("/project","space")["liveVerified"])
+
 if __name__ == "__main__":
     unittest.main()

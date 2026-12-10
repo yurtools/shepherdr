@@ -67,7 +67,12 @@ function overrides(argv) {
 // model list. Read once per agent process.
 export const DEFAULTS = `
 if [ "$1" = claude ]; then
-  f="$HOME/.claude/settings.json"
+  root="\${2:-\${CLAUDE_CONFIG_DIR:-$HOME/.claude}}"
+  if [ -n "\${3:-}" ]; then
+    root=$(python3 -c 'import os,sys; e=dict(x.split(b"=",1) for x in open("/proc/"+sys.argv[1]+"/environ","rb").read().split(b"\\0") if b"=" in x); print(os.fsdecode(e.get(b"CLAUDE_CONFIG_DIR",os.fsencode(os.path.expanduser("~/.claude")))))' "$3") || exit 2
+  fi
+  printf 'home\\t%s\\n' "$root"
+  f="$root/settings.json"
   command -v jq >/dev/null && [ -f "$f" ] && jq -r '"model\\t\\(.model // "")", "effort\\t\\(.effortLevel // "")", "fast\\t\\(if .fastMode == true then "on" else "" end)", "per\\t\\(.modelSettings // {} | with_entries(.value |= (.effortLevel // null)) | tojson)", "mode\\t\\(.permissions.defaultMode // "")"' "$f" 2>/dev/null
 else
   root="\${2:-\${CODEX_HOME:-$HOME/.codex}}"
@@ -111,7 +116,7 @@ export function parseDefaults(kind, stdout) {
     } catch {}
   }
   return kind === "claude"
-    ? { model: out.model || null, effort: out.effort || null, fast: Boolean(out.fast), per: parsePer(out.per), mode: out.mode || null }
+    ? { model: out.model || null, effort: out.effort || null, fast: Boolean(out.fast), per: parsePer(out.per), mode: out.mode || null, ...(out.home ? { home: out.home } : {}) }
     : { model: out.model || null, effort: out.model_reasoning_effort || null, fast: ["fast", "priority"].includes(out.service_tier),
       sandbox: out.sandbox_mode || null, approval: out.approval_policy || null, models, ...(out.home ? { home: out.home } : {}) };
 }
@@ -289,17 +294,21 @@ const CODEX_VALUE = new Set(["-c", "--config", "-m", "--model", "-p", "--profile
 
 // Where the agent's own word (claude, codex) is in argv: a terminal's argv starts with what launched it (nice,
 // sh -c, env, the person's `bash -ic`), whose words are no agent flags (#1001: its -ic was Codex's `-i c`, an image).
-function agentAt(argv) {
-  return argv.findIndex((a, i) => (i === 0 || !String(a).startsWith("-")) && /^(claude|codex)$/.test(String(a).split("/").pop()));
+export function agentAt(argv) {
+  return argv.findIndex(a=>typeof a==="string"&&!a.startsWith("-")&&!a.includes("=")&&/^(claude|codex)$/.test(a.split("/").pop()));
 }
 
 export function launchPrefix(kind, argv = [], home = null) {
   const at = agentAt(argv);
   const binary = at < 0 ? kind : argv[at];
-  const ownHome = home ?? argv.slice(0, Math.max(at, 0)).find((s) => s.startsWith("CODEX_HOME="))?.slice(11);
-  const clear = [];
-  for (let i = 0; i < at; i++) if (argv[i] === "-u" && ["CODEX_HOME", "CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_SQLITE_HOME"].includes(argv[i + 1])) clear.push("-u", argv[++i]);
-  return kind === "codex" && (ownHome || clear.length) ? ["env", ...clear, ...(ownHome ? [`CODEX_HOME=${ownHome}`] : []), binary] : [binary];
+  const envName=kind==="claude"?"CLAUDE_CONFIG_DIR":"CODEX_HOME";
+  const args=argv.slice(0,Math.max(at,0));
+  const ownHome=home??args.find(s=>s.startsWith(envName+"="))?.slice(envName.length+1);
+  const allowed=kind==="claude"?["CLAUDE_CONFIG_DIR","ANTHROPIC_API_KEY","ANTHROPIC_AUTH_TOKEN","CLAUDE_CODE_OAUTH_TOKEN","ANTHROPIC_BASE_URL","ANTHROPIC_CUSTOM_HEADERS","CLAUDE_CODE_USE_BEDROCK","CLAUDE_CODE_USE_VERTEX","CLAUDE_CODE_USE_FOUNDRY","CLAUDE_CODE_USE_AWS"]:["CODEX_HOME","CODEX_API_KEY","OPENAI_API_KEY","CODEX_ACCESS_TOKEN","CODEX_SQLITE_HOME","OPENAI_ORG_ID","OPENAI_PROJECT_ID","OPENAI_BASE_URL","OPENAI_API_BASE","CODEX_BASE_URL"];
+  const clear=[];
+  for(let i=0;i<args.length;i++)if(args[i]==="-u"&&allowed.includes(args[i+1]))clear.push("-u",args[++i]);
+  const marks=args.filter(s=>/^SHEPHERDR_AGENT_(INSTALLATION|PROFILE)=[a-zA-Z0-9_-]+$/.test(s));
+  return ownHome||clear.length||marks.length?["env",...clear,...(ownHome?[`${envName}=${ownHome}`]:[]),...marks,binary]:[binary];
 }
 
 // The old agent's flags worth keeping (permissions, folders, ...), without what is chosen again
@@ -364,8 +373,8 @@ function stripSession(kind, argv) {
 // How to start the chosen agent: { argv, resume } (resume: argv already continues the session).
 // `session`: the old conversation's id when it can be resumed (same agent only).
 export function argvFor(pick, old) {
-  if (pick.profile != null && pick.profile !== "" && !pick.launch) throw new Error("Resolve the assigned account profile on the destination machine before launch.");
-  const same = pick.agent === old.agent;
+  if ((pick.profile || pick.installation) && !pick.launch) throw new Error("Resolve the assigned account profile on the destination machine before launch.");
+  const same = pick.agent === old.agent && (!pick.launch || (old.home && pick.home===old.home && pick.launch.at(-1)===launchPrefix(old.agent,old.argv,old.home).at(-1) && ["INSTALLATION","PROFILE"].every(k=>pick.launch.find(a=>a.startsWith("SHEPHERDR_AGENT_"+k+"="))===old.argv?.find(a=>a.startsWith("SHEPHERDR_AGENT_"+k+"=")))));
   const flags = same ? kept(pick.agent, old.argv ?? []) : [];
   const prefix = pick.launch ?? (!same && pick.agent === "codex" ? profileLaunch(pick, []) : launchPrefix(pick.agent, same ? old.argv ?? [] : [], same ? old.home : null));
   if (pick.agent === "claude") {

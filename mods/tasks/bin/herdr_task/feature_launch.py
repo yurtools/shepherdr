@@ -110,7 +110,7 @@ def read_template():
 def default_account(kind, argv):
     if kind == "codex":
         return S.codex_home(argv)
-    return str(Path.home() / ".claude")
+    return S.claude_home(argv)
 
 
 def compatible_hook(root, kind, home, folder):
@@ -189,17 +189,38 @@ def launch_plan(root, row):
     if kind not in ("claude", "codex"):
         unsupported("the assigned agent is not supported.")
     path = os.environ.get("PATH", "") + ":" + str(Path.home() / ".local/bin") + ":/opt/homebrew/bin:/usr/local/bin"
-    for program in (kind, "hc", "jq", "python3", "sh"):
+    for program in (("hc", "jq", "python3", "sh") if (pick.get("profile") or pick.get("installation")) else (kind, "hc", "jq", "python3", "sh")):
         if not shutil.which(program, path=path):
             unsupported(f"{program} is not installed on the owner.")
     try:
-        argv = S.argv_for(pick)
+        if pick.get("profile") or pick.get("installation"):
+            # Keep the accepted v1 named Codex path used by the pre-existing
+            # linked owner protocol. New marked installation/account recovery
+            # is not yet verified for a linked template; refuse before claim.
+            manifest=object_file(Path(root)/"data/agent-profiles.json")
+            if pick.get("installation") or kind!="codex" or manifest.get("version") not in (None,1):
+                unsupported("registered installations require verified owner-side recovery; open this Feature on its owner machine.")
+            matches=[p for p in manifest.get("profiles",[]) if isinstance(p,dict) and p.get("id")==pick["profile"]]
+            if len(matches)!=1 or matches[0].get("installation") or matches[0].get("agent")!="codex":
+                unsupported("the legacy account profile cannot be verified.")
+            # Resolver checks the exact still-available stock profile. Keep
+            # the original accepted stock CLI and account proof on this path.
+            if not shutil.which(kind,path=path):unsupported(f'{kind} is not installed on the owner.')
+            bound=S.selected_registry(pick)
+            if not bound or bound["installation"]!="builtin-codex":
+                unsupported("the original stock account is unavailable.")
+            argv=S.argv_for({k:v for k,v in pick.items() if k not in ("profile","installation")})
+            argv=S.codex_launch(bound["home"])+argv[S.agent_index(argv)+1:]
+        else:
+            argv = S.argv_for(pick)
+    except F.CatalogError:
+        raise
     except (base.Fail, ValueError):
         unsupported("the assigned account profile is unavailable on the owner.")
     home = default_account(kind, argv)
     if not os.path.isdir(home):
         unsupported("the assigned account directory is unavailable on the owner.")
-    if kind == "claude":
+    if kind == "claude" and not S.registry_marked(argv):
         # Explicit default account, even if the core holder has another
         # CLAUDE_CONFIG_DIR; no credential contents are read.
         argv = ["env", "CLAUDE_CONFIG_DIR=" + home, *argv]

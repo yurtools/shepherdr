@@ -14,6 +14,7 @@ import { chatLabel } from "../core/spaces.js";
 import { kindOf } from "../core/chat-reader.js";
 import * as LS from "../core/live-switch.js";
 import { managedCodexResume, restartRole } from '../core/role-restart.js';
+import { readAgentCatalog, resolveAgentCatalog } from "./agent-catalog.ts";
 import { terminalStamp } from '../core/remote-session.js';
 
 const { DEFAULTS, parseDefaults, current, menuFor, rowFor, argvFor, sessionOf, NAMES, line, PICKS_FILE, parsePicks, pickKey, withPin, withRecent } = AG as any;
@@ -45,7 +46,7 @@ export class Agents {
 
   private async defaults(kind: string, machine: string | null, pid?: number) {
     const r = await sh(this.hub, DEFAULTS, ["defaults", kind, "", String(pid ?? "")], machine).catch(() => null);
-    if (pid && kind === "codex" && (!r || r.code !== 0)) throw new Error("Cannot identify this agent account.");
+    if (pid && (kind === "codex" || kind === "claude") && (!r || r.code !== 0)) throw new Error("Cannot identify this agent account.");
     return parseDefaults(kind, r?.stdout ?? "");
   }
 
@@ -105,38 +106,36 @@ export class Agents {
     return out;
   }
 
-  /** Role choices on the selected machine, including named Codex IDs only.
-   * A failed lookup is not a catalog of default local agents. */
+  /** Exact owner-local catalog, with account-scoped model metadata.
+   * A failed registry read is not permission to choose another account. */
   async roleChoices(machine: string | null) {
-    const found=await exec(this.hub,['sh','-c','for c in "$@"; do command -v "$c" >/dev/null 2>&1 && printf "%s\\n" "$c"; done; exit 0','role-agents','claude','codex'],machine);
-    if(found.code!==0)throw new Error('Could not read agents on this machine.');
-    const have=new Set(found.stdout.trim().split('\n'));
+    const catalog=await readAgentCatalog(this.hub,machine);
     const dflts:Record<string,any>={}, installed:Record<string,boolean>={};
     for(const k of ['claude','codex']) {
-      installed[k]=have.has(k);
+      installed[k]=catalog.installations.some(i=>i.agent===k&&i.enabled&&i.available&&i.capabilities.managed);
       if(!installed[k])continue;
-      const r=await sh(this.hub,DEFAULTS,['defaults',k,'',''],machine);
+      const primary=catalog.profiles.find(p=>p.id===`builtin-${k}-default`&&p.available);
+      const r=await sh(this.hub,DEFAULTS,['defaults',k,primary?.home??'',''],machine);
       if(r.code!==0)throw new Error('Could not read CLI defaults on the selected machine.');
       dflts[k]=parseDefaults(k,r.stdout);
     }
     const {choicesFrom}=await import('../core/settings.js');
     const data=choicesFrom(dflts,installed as any);
-    const profiles:{id:string;name:string;menu:any}[]=[];
-    if(installed.codex) {
-      const r=await exec(this.hub,['sh','-c',`f="\${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/agent-profiles.json"; if [ -f "$f" ]; then cat "$f"; else printf '{"profiles":[]}'; fi`],machine);
-      if(r.code!==0)throw new Error('Could not read account profiles on this machine.');
-      const rows=JSON.parse(r.stdout).profiles;
-      if(!Array.isArray(rows))throw new Error('Invalid account profile catalog.');
-      for(const p of rows) {
-        if(p?.agent!=='codex'||typeof p.id!=='string'||!/^\w[\w-]{0,127}$/.test(p.id)||typeof p.home!=='string'||!p.home.startsWith('/')||/[\0\r\n]/.test(p.home))continue;
-        if(rows.filter(x=>x?.id===p.id).length!==1)continue;
-        if((await exec(this.hub,['test','-d',p.home],machine)).code!==0)continue;
-        const defaults=await sh(this.hub,DEFAULTS,['defaults','codex',p.home,''],machine);
-        if(defaults.code!==0)continue;
-        profiles.push({id:p.id,name:typeof p.name==='string'?p.name:p.id,menu:menuFor('codex',parseDefaults('codex',defaults.stdout))});
+    const profiles: any[]=[];
+    for(let i=0;i<catalog.profiles.length;i+=4) profiles.push(...await Promise.all(catalog.profiles.slice(i,i+4).map(async p=>{
+      let available=p.available&&p.enabled&&p.capabilities.managed;
+      let menu=(data.menus as any)[p.agent]??null;
+      if(available){
+        const defaults=await sh(this.hub,DEFAULTS,['defaults',p.agent,p.home,''],machine).catch(()=>null);
+        if(defaults?.code===0)menu=menuFor(p.agent,parseDefaults(p.agent,defaults.stdout));
+        else available=false;
       }
-    }
-    return {...data,defaults:have.has('codex')||have.has('claude')?data.defaults:null,profiles,picks:this.picks()};
+      const {home,...publicProfile}=p; return {...publicProfile,available,menu};
+    })));
+    // Role selection needs IDs and capabilities, not local account or executable paths.
+    const publicCatalog={version:catalog.version,installations:catalog.installations.map(i=>({id:i.id,name:i.name,agent:i.agent,available:i.available,enabled:i.enabled,capabilities:i.capabilities})),
+      profiles:profiles.map(({menu,...row})=>row)};
+    return {...data,defaults:installed.codex||installed.claude?data.defaults:null,catalog:publicCatalog,profiles,picks:this.picks()};
   }
 
   /** What each CLI offers on a machine (null: here), as the restart sheet lists them. */
@@ -220,8 +219,25 @@ export class Agents {
     if (!t || t.state !== "live") throw new Error("That agent isn't running.");
     const kind = kindOf(t) ?? "claude";
     const account = await this.defaults(kind, addr.includes("/") ? addr.split("/")[0] : null, t.foreground?.pid);
-    const old = { agent: kind, home: account?.home, argv: t.foreground?.argv ?? t.argv ?? [], session: sessionOf(kind, reader?.path ?? null) };
-    const built = argvFor({ agent: pick.kind, model: pick.model, effort: pick.effort, fast: pick.speed === "fast", perm: pick.perm ?? current(kind, old.argv, {}, {}).perm }, old);
+    const root:string[]=Array.isArray(t.argv)?t.argv:[], foreground:string[]=t.foreground?.argv??root;
+    const old = { agent: kind, home: account?.home, argv: foreground, session: sessionOf(kind, reader?.path ?? null) };
+    // An explicitly registered launch must retain its exact installation and
+    // account. A shell-rendered/ambiguous marker isn't a resume receipt.
+    const marked=[...root,...foreground].some(a=>typeof a==='string'&&a.includes('SHEPHERDR_AGENT_'));
+    let selection:any={};
+    if(marked){
+      const field=(key:string)=>root.filter(a=>a.startsWith(`SHEPHERDR_AGENT_${key}=`)).map(a=>a.split('=').slice(1).join('='));
+      const profiles=field('PROFILE'),installs=field('INSTALLATION');
+      if(profiles.length!==1||installs.length!==1)throw new Error('Cannot verify the registered agent launch. The original conversation was not restarted.');
+      const resolved=await resolveAgentCatalog(this.hub,addr.includes('/')?addr.split('/')[0]:null,{agent:kind,profile:profiles[0],installation:installs[0]});
+      if(old.home!==resolved.home||!root.some((_,i)=>resolved.prefix.every((a,j)=>root[i+j]===a)))
+        throw new Error('The registered agent installation or account changed. The original conversation was not restarted.');
+      const at=AG.agentAt(foreground);
+      if(at<0)throw new Error('Cannot verify the original provider command.');
+      old.argv=[...resolved.prefix,...foreground.slice(at+1)];
+      if(pick.kind===kind)selection={profile:resolved.profile,installation:resolved.installation,home:resolved.home,launch:resolved.prefix};
+    }
+    const built = argvFor({ agent: pick.kind, model: pick.model, effort: pick.effort, fast: pick.speed === "fast", perm: pick.perm ?? current(kind, old.argv, {}, {}).perm,...selection }, old);
     const pane = t.labels?.["herdr.chat"] ?? "";
     const task = t.labels?.["herdr.task"];
     if (task) {

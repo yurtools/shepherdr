@@ -161,3 +161,5 @@ core/role-restart.js: chat newspace shepherdr-settings coordinator menu-tasks ne
 
 core/codex-questions.js: chat
 codex-questions.js: chat
+
+core/agent-catalog.js: chat newspace shepherdr-settings coordinator menu-tasks new-menu-tasks spaces-chat tabs-tasks tasks workspace-sessions workspace-launchers pane-chat workspace-agents

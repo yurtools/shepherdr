@@ -286,11 +286,30 @@ def hc_get(terminal):
 def context(req, terminal=None, metadata=None):
  terminal=terminal or os.environ.get('HC_TERMINAL_ID') or ''
  meta=metadata if metadata is not None else hc_get(terminal)
- labels=meta.get('labels') or {};argv=(meta.get('argv') or [])+((meta.get('foreground') or {}).get('argv') or [])
+ labels=meta.get('labels') or {};raw=meta.get('argv') or [];fg=meta.get('foreground') or {};argv=raw+(fg.get('argv') or [])
+ registry={}
+ # Load registry only for marked launches; exact prefix evidence matters.
+ if any(isinstance(a,str) and ('SHEPHERDR_AGENT_INSTALLATION=' in a or 'SHEPHERDR_AGENT_PROFILE=' in a) for a in raw):
+  from . import settings as S
+  from .base import Fail
+  try:
+   binding=S.registry_binding(raw,wrapped=True)
+   b=binding[2]
+   actual=fg.get('argv') or []
+   confirmed=False
+   if meta.get('state')=='live':
+    if S.observed_registry(meta,req.get('session_id'))!=b:
+     raise ValueError('Installation observation changed')
+    confirmed=True
+   registry={'registry':{k:b[k] for k in ('agent','profile','installation','home','executable')},'registry_native':confirmed and b['capabilities']['nativeReview'] and native_flag(actual)}
+  except (Fail,ValueError,TypeError,KeyError,OSError):
+   registry={'registry_error':True}
  programs={str(a).split('/')[-1] for a in argv}
  codex='codex' in programs or 'claude' not in programs and (bool(os.environ.get('CODEX_HOME')) or req.get('tool_name')=='apply_patch')
  home=next((str(a).split('=',1)[1] for a in argv if str(a).startswith('CODEX_HOME=' if codex else 'CLAUDE_CONFIG_DIR=')),None)
  if not home:home=os.environ.get('CODEX_HOME') if codex else os.environ.get('CLAUDE_CONFIG_DIR')
+ if registry.get('registry'):
+  codex=registry['registry']['agent']=='codex';home=registry['registry']['home']
  home=os.path.realpath(home or str(Path.home()/('.codex' if codex else '.claude')))
  space=labels.get('herdr.task.space') or labels.get('herdr.coordinator.space') or labels.get('herdr.space') or ''
  task=labels.get('herdr.task') or '';session=str(req.get('session_id') or terminal)
@@ -305,10 +324,41 @@ def context(req, terminal=None, metadata=None):
  return {'terminal':terminal,'space':space,'task':task,'session':session,'role':role,'account':home,
          'cwd':os.path.realpath(req.get('cwd') or (meta.get('foreground') or {}).get('cwd') or meta.get('cwd') or os.getcwd()),
          'agent':'codex' if codex else 'claude','reviewer':labels.get('herdr.owner') or labels.get('herdr.coordinator') or '', 'feature':labels.get('herdr.feature') or '',
-         'native_review':any('approvals_reviewer' in str(a) and 'auto_review' in str(a) for a in argv),
+         'native_review':native_flag(raw) or native_flag(fg.get('argv') or []),
+         **registry,
          'task_mode':labels.get('herdr.approval.mode'),
          **({'permission_review':labels.get('herdr.permission-review')} if 'herdr.permission-review' in labels else {}),
          **bound}
+
+def native_flag(argv):
+ values=[]
+ for i,a in enumerate(argv):
+  if a in ('-c','--config') and i+1<len(argv):value=argv[i+1]
+  elif isinstance(a,str) and a.startswith('--config='):value=a[len('--config='):]
+  else:continue
+  if isinstance(value,str) and value.startswith('approvals_reviewer='):
+   values.append(value.split('=',1)[1].strip().strip('"\''))
+ return bool(values and values[-1]=='auto_review')
+
+def registry_current(ctx):
+ if ctx.get('registry_error'):return None
+ bound=ctx.get('registry')
+ if not bound:return True
+ from . import agent_registry
+ try:
+  current=agent_registry.resolve({k:bound[k] for k in ('agent','profile','installation')})
+  return current if all(current[k]==v for k,v in bound.items()) else None
+ except (ValueError,OSError,TypeError,KeyError):
+  return None
+
+def native_review_supported(ctx):
+ if ctx.get('agent')!='codex' or not ctx.get('native_review') or ctx.get('registry_error'):
+  return False
+ bound=ctx.get('registry')
+ if not bound:return True # established pre-registry native launches
+ current=registry_current(ctx)
+ return bool(ctx.get('registry_native') and current and current['capabilities']['nativeReview'])
+
 
 def settings(ctx, reader=None):
  from .layout import Where
@@ -345,6 +395,7 @@ def summary(req):
  return redact(shlex.join(value) if isinstance(value,list) else str(value or req.get('tool_name') or 'Permission'))
 
 def rule_seed(req,ctx):
+ if not registry_current(ctx):return None
  # Retain enough bounded, non-secret evidence to create a future rule even after
  # the request and terminal have gone. Never retain the full tool input.
  if not ctx.get('account') or not ctx.get('cwd') or not is_permission(req) or '[redacted]' in summary(req) or '[redacted]' in redact(json.dumps(req.get('tool_input'),ensure_ascii=False)):
@@ -544,6 +595,7 @@ def grant_task(path,terminal=None):
  return created[-1]
 
 def save_rule(ctx,tool,words,action,command,scope='task',match='exact',prefix=None,hours=1,decision='allow'):
+ if not registry_current(ctx):raise ValueError('The requesting installation or account could not be verified. Use Allow once or Deny.')
  if not execution_tool(tool):raise ValueError('Plans and questions cannot receive execution approval rules.')
  tool_match=match=='tool' and tool not in SHELL_TOOLS
  request_match=not words and scope=='task' and match=='exact'
@@ -659,6 +711,7 @@ def grant_history(ident,scope='task',match='exact',prefix=None,hours=1,decision=
  return {'rule':rule,'reason':'Rule saved for future matching requests. The original action was not run or answered.'}
 
 def review_guard(req,ctx,reviewer="Assistant",include_allows=False):
+ if not registry_current(ctx):return {},('policy-error','The requesting installation or account changed. You can decide here.')
  # Explicit delegation does not waive saved denies, even in manual mode. Check
  # again at submission: settings/rules may change during the review.
  try:
@@ -982,6 +1035,7 @@ def audit_result(req,ctx,out):
 def _evaluate(path, terminal=None):
  req,ctx=request_context(path,terminal)
  if not is_permission(req):return {'action':'wait','reason':'Plans and questions require their own answer.'}
+ if not registry_current(ctx):return waiting(path,req,'context-unavailable','The requesting installation or account could not be verified. You can decide here.')
  if 'permission_review' in ctx:return waiting(path,req,'review-worker-blocked','The independent reviewer was blocked. You can decide here.','independent')
  if own_feature_name(req,ctx):return response('allow','Feature Assistant may name its own feature.','feature-name')
  if own_review_command(req,ctx):return response('allow','Designated Assistant may submit this exact review decision.','review-control')
@@ -997,7 +1051,7 @@ def _evaluate(path, terminal=None):
   from . import approval_review
   return approval_review.request(path,req,ctx)
  if opts['mode']=='codex-review':
-  if ctx['agent']=='codex' and ctx.get('native_review'):
+  if native_review_supported(ctx):
    return {'action':'native','reason':'Continue through Codex native Auto-review.'}
  # A pending manual review can supply status for a wait without changing rule/native
  # decision precedence. A compatible native launch still hands off exactly as before.
@@ -1007,17 +1061,43 @@ def _evaluate(path, terminal=None):
   if existing:return existing
  existing=review_status(path,req)
  if existing:return existing
- if opts['mode']=='codex-review':return waiting(path,req,'native-unavailable','Native Auto-review requires a new or restarted Codex agent. Other agents use manual approval.')
+ if opts['mode']=='codex-review':return waiting(path,req,'native-unavailable','Native Auto-review is not available for this running installation. Saved rules were checked; you can decide here.')
  return waiting(path,req,'manual' if opts['mode']=='manual' else 'pipeline-stage' if missing is not None else 'no-rule','Waiting for your decision.',stage=missing)
 
 
 def launch_argv(argv, space='', role='worker', cwd='', mode=None, reader=None):
-    """Only native reviewer mode changes launch flags. Other modes are enforced by the hook."""
-    at=next((i for i,a in enumerate(argv) if str(a).split('/')[-1]=='codex'),None)
-    if at is None:return argv
+    """Native mode is admitted only for the verified selected installation.
+    Legacy unmarked Codex launches retain their former adapter behavior."""
+    from . import settings as S
+    from .base import Fail
+    if not argv:return argv
+    binding=S.registry_binding(argv)
+    agent=S.agent_key(argv)
+    at=S.agent_index(argv)
     ctx=context({'cwd':cwd or os.getcwd()},metadata={'argv':argv,'labels':{'herdr.space':space,'herdr.role':role}})
     opts=settings(ctx, reader)
-    if (mode or opts['mode'])!='codex-review':
+    native=(mode or opts['mode'])=='codex-review'
+    if binding and not binding[2]['capabilities']['permissionHooks']:
+        raise Fail('The selected installation cannot provide verified permission hooks')
+    if agent!='codex':
+        if agent=='claude' and native and binding:
+            # Unsupported native review still applies saved rules, then
+            # requests a human answer. Never leave a bypass permission mode.
+            pre,tail=list(argv[:at+1]),list(argv[at+1:])
+            out=[];i=0
+            while i<len(tail):
+                a=tail[i]
+                if a in ('--dangerously-skip-permissions','--allow-dangerously-skip-permissions'):
+                    i+=1;continue
+                if a=='--permission-mode':
+                    i+=2;continue
+                if a.startswith('--permission-mode='):
+                    i+=1;continue
+                out.append(a);i+=1
+            return pre+['--permission-mode','default']+out
+        return argv
+    capable=not binding or binding[2]['capabilities']['nativeReview']
+    if not native:
         # A resumed task may carry our old native-review flag. A new explicit policy must win.
         if not any('approvals_reviewer' in str(a) and 'auto_review' in str(a) for a in argv):return argv
         out=[];i=0
@@ -1025,7 +1105,7 @@ def launch_argv(argv, space='', role='worker', cwd='', mode=None, reader=None):
             if argv[i] in ('-c','--config') and i+1<len(argv) and str(argv[i+1]).startswith('approvals_reviewer='):i+=2;continue
             if str(argv[i]).startswith('--config=approvals_reviewer='):i+=1;continue
             out.append(argv[i]);i+=1
-        return out[:at+1]+['-c','approvals_reviewer="user"']+out[at+1:]
+        return out[:at+1]+(['-c','approvals_reviewer="user"'] if capable else [])+out[at+1:]
     sandbox="workspace-write"
     for i,a in enumerate(argv[:-1]):
         if a in ("-s","--sandbox") and argv[i+1]=="read-only":sandbox="read-only"
@@ -1040,7 +1120,7 @@ def launch_argv(argv, space='', role='worker', cwd='', mode=None, reader=None):
         if str(a).startswith('--config=') and str(a)[9:].split('=',1)[0] in ('approvals_reviewer','approval_policy','sandbox_mode'):i+=1;continue
         if a in ('-c','--config') and i+1<len(argv) and str(argv[i+1]).split('=',1)[0] in ('approvals_reviewer','approval_policy','sandbox_mode'):i+=2;continue
         out.append(a);i+=1
-    return out[:at+1]+['-c','approvals_reviewer="auto_review"','-a','on-request','-s',sandbox]+out[at+1:]
+    return out[:at+1]+(['-c','approvals_reviewer="auto_review"'] if capable else [])+['-a','on-request','-s',sandbox]+out[at+1:]
 
 
 def feature_launch_capability(argv, space, role, cwd):
@@ -1079,8 +1159,8 @@ def feature_launch_capability(argv, space, role, cwd):
     if opts.get("_read_error") or read_only("rules.json", []) is None:
         raise ValueError("Approval policy could not be read.")
     mode = opts["mode"]
-    if mode == "codex-review" and ctx["agent"] != "codex":
-        raise ValueError("Native Auto-review requires Codex.")
+    if mode == "codex-review" and ctx["agent"] != "codex" and not ctx.get("registry"):
+        raise ValueError("Native Auto-review requires a verified installation; select a supported account.")
     # Never silently downgrade non-manual policy to a CLI bypass. Where
     # policy needs native approval events, require known non-bypassing flags
     # rather than guessing what a provider's own defaults/managed files do.

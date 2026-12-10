@@ -188,3 +188,17 @@ test("mount verification refuses a replaced recording or a newly live session",a
   await expect(H.verifySavedHistory(saved)).rejects.toThrow("exact closed session");
   expect(calls.map(c=>c[0])).toEqual(["tab.new"]);
 });
+
+test("named Claude history opens the exact recorded account and never launches or resumes",async()=>{
+  row={...row,kind:"claude",home:"/named-claude",path:"/named-claude/projects/project/"+row.session+".jsonl",account:"Claude work",profile:"claude-work",key:"claude-key"};
+  const pane=await H.openSavedSession({space:"space",key:row.key});
+  expect(pane).toBe("new-1");
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject(["tab.new",{mod:"chat",props:{thread:true,historical:true,savedHistory:{kind:"claude",home:row.home,path:row.path,session:row.session,key:row.key,identity:row.identity}}}]);
+  expect(calls[0][1].props.terminal).toBeUndefined();
+  expect(()=>H.sessionArgv(row)).toThrow();
+  const receipt=H.historyRowKey(row);
+  row={...row,home:"/different-claude",path:"/different-claude/projects/project/"+row.session+".jsonl"};
+  await expect(H.openSavedSession({space:"space",key:row.key,expected:receipt})).rejects.toThrow("changed");
+  expect(calls).toHaveLength(1);
+});

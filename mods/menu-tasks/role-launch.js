@@ -34,12 +34,10 @@ export async function roleTemplate({ template, settings, space, role, folder }) 
   const own = /^command:[ \t]*(.+)$/m.exec(head?.[1] ?? '')?.[1]?.trim();
   if (settings?.agent && !['claude', 'codex'].includes(settings.agent))
     throw new Error('The assigned agent is not supported for this role.');
-  if (machine && settings?.agent) {
-    let known;
-    try { known = await knownAgents(on); }
-    catch { throw new Error('Could not check agents on this machine.'); }
-    if (!Array.isArray(known)) throw new Error('Could not check agents on this machine.');
-    if (!known.some(a => (a.key === settings.agent || a.run?.[0] === settings.agent) && a.installed === true))
+  if(machine&&settings?.agent&&!settings.profile&&!settings.installation){
+    let known;try{known=await knownAgents(on);}catch{throw new Error('Could not check agents on this machine.');}
+    if(!Array.isArray(known))throw new Error('Could not check agents on this machine.');
+    if(!known.some(a=>(a.key===settings.agent||a.run?.[0]===settings.agent)&&a.installed===true))
       throw new Error('The assigned agent is not installed on this machine.');
   }
   const selected = await agent.profilePick(settings, machine);
@@ -196,7 +194,7 @@ async function findRole(spec, hadPreviousStart) {
           const found=await exec('sh',['-c',FIND,'chat',kind,String(pid)]);
           const session=agent.sessionOf(kind,found.stdout.trim().split('\n').pop());
           const defaults=await agent.defaults(kind,null,{pid});
-          if (session!==record.session||kind==='codex'&&defaults.home!==record.home) throw new Error('The Feature Assistant session or account does not match its saved record.');
+          if (session!==record.session||defaults.home!==record.home) throw new Error('The Feature Assistant session or account does not match its saved record.');
           repaired.restoreLabels=true;
         }
         owners.push(repaired);
@@ -241,11 +239,15 @@ async function launchRole(spec, hadPreviousStart, permit) {
       ...(spec.tab ? { 'herdr.coordinator.tab': String(spec.tab).split('/').pop() } : {}), ...(record ? { 'herdr.feature': record.id } : {}) };
     // Resume uses the recorded account home, including an explicitly primary account.
     let resume = record?.session ? agent.resumeArgv(record.kind ?? 'codex', record.argv ?? ['codex', '--no-daemon'], record.session) : null;
-    if (resume && (record.kind ?? 'codex') === 'codex') {
+    if (resume) {
+      const kind=record.kind??'codex';
       if (!record.home?.startsWith('/')) throw new Error('This feature has no recorded account home.');
-      if ((await exec('test',['-d',record.home])).code !== 0) throw new Error('The feature’s original account is unavailable. Its conversation has not been replaced.');
-      const at = resume.findIndex(a => /(^|\/)codex$/.test(a));
-      resume = [...agent.launchPrefix('codex', resume, record.home), ...resume.slice(at + 1)];
+      if ((await exec('test',['-d',record.home],{on:machine})).code !== 0) throw new Error('The feature’s original account is unavailable. Its conversation has not been replaced.');
+      const at=agent.agentAt(resume);
+      if(at<0)throw new Error('The recorded Feature executable is unavailable.');
+      const prefix=agent.launchPrefix(kind,resume,record.home);
+      const selected=await agent.restartPick({agent:kind},kind,prefix,record.home,machine);
+      resume=[...(selected.launch??prefix),...resume.slice(at+1)];
     }
     const r = await permit.run(['run', '--bg', '--json', '--no-parent', '--keep',
       ...(folder ? ['--cwd', folder] : []), ...Object.entries(labels).flatMap(([k, v]) => ['--label', `${k}=${v}`]),

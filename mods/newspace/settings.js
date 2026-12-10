@@ -20,6 +20,7 @@ import * as fs from "fs/promises";
 import * as agent from "./agent.js";
 // The button's words and the choices on offer: core/settings.js, shared with the web app's Settings.
 import { modelLabel, choicesFrom } from "./core/settings.js";
+import { catalogIssue,catalogSelection,catalogPick,builtinProfile } from "./core/agent-catalog.js";
 import { permAcross } from "./core/agents.js";
 import { popupBounds, popupAt } from "./popup.js";
 
@@ -30,22 +31,25 @@ const LAST = () => `${appHome()}/data/coordinator-last.json`;
 // What the agents on this machine (or `machine`) offer: { menus, icons, installed, permDefault,
 // defaults } (defaults: the CLI's own, for a first time).
 export async function loadChoices(machine = null) {
-  // The catalog is authoritative for availability, not CLI default files or a
-  // successful login on this computer. A failed query is not an empty catalog.
-  const known = await knownAgents({ on: machine });
-  if (!Array.isArray(known)) throw new Error("Cannot check agents on this machine.");
-  const matches = (a, k) => a.key === k || a.run?.[0] === k;
-  const prog = (k) => known.find((a) => matches(a, k) && a.installed === true) ?? known.find((a) => matches(a, k));
-  const installed = Object.fromEntries(["claude", "codex"].map((k) => [k, prog(k)?.installed === true]));
-  const [claude, codex] = await Promise.all(["claude", "codex"].map(k => installed[k] ? agent.defaults(k, machine) : null));
-  const icons = Object.fromEntries(["claude", "codex"].map((k) => [k, { icon: prog(k)?.icon ?? null, tint: Boolean(prog(k)?.tint) }]));
-  const { menus, permDefault, defaults } = choicesFrom({ claude, codex }, installed);
-  const profiles = installed.codex ? await agent.profiles(machine) : [];
-  for (const profile of profiles) {
-    profile.defaults = await agent.defaults("codex", machine, { home: profile.home });
-    profile.menu = agent.menuFor("codex", profile.defaults);
+  const [catalog,known]=await Promise.all([agent.catalog(machine),knownAgents({on:machine}).catch(()=>[])]);
+  const prog=k=>Array.isArray(known)?known.find(a=>a.key===k||a.run?.[0]===k):null;
+  const profiles=catalog.profiles.map(p=>({...p}));
+  const available=profiles.filter(p=>!catalogIssue(catalog,catalogPick(p)));
+  const stock=k=>Array.isArray(known)&&known.some(a=>(a.key===k||a.run?.[0]===k)&&a.installed===true);
+  const installed=Object.fromEntries(["claude","codex"].map(k=>[k,available.some(p=>p.agent===k)||stock(k)]));
+  // Only metadata files of the selected home are read, not credentials.
+  for(const profile of available){
+    profile.defaults=await agent.defaults(profile.agent,machine,{home:profile.home});
+    profile.menu=agent.menuFor(profile.agent,profile.defaults);
   }
-  return { menus, icons, installed, permDefault, defaults: Object.keys(menus).length ? defaults : null, profiles, codexDefaults: codex };
+  const primary=k=>available.find(p=>p.id===builtinProfile(k))??available.find(p=>p.agent===k);
+  const legacyDefaults=async k=>stock(k)?await agent.defaults(k,machine,{home:profiles.find(p=>p.id===builtinProfile(k))?.home}):null;
+  const claude=primary("claude")?.defaults??await legacyDefaults("claude"),codex=primary("codex")?.defaults??await legacyDefaults("codex");
+  const icons=Object.fromEntries(["claude","codex"].map(k=>[k,{icon:prog(k)?.icon??null,tint:Boolean(prog(k)?.tint)}]));
+  const {menus,permDefault,defaults}=choicesFrom({claude,codex},installed);
+  const selected=primary(defaults.agent);
+  return {catalog,menus,icons,installed,permDefault,defaults:selected?{...defaults,...catalogPick(selected)}:Object.keys(menus).length?defaults:null,profiles,codexDefaults:codex};
+
 }
 
 // A saved assignment remains a saved assignment, even when it cannot run here.
@@ -55,7 +59,8 @@ export function choiceIssue(data, sel) {
   if (!Object.keys(data.menus).length) return "No supported agents installed";
   if (sel?.agent && !agent.NAMES[sel.agent]) return "Unsupported role agent";
   if (sel?.agent && !data.menus[sel.agent]) return `${agent.NAMES[sel.agent] ?? sel.agent} unavailable`;
-  if (sel?.profile && !data.profiles?.some(p => p.id === sel.profile)) return "Assigned account unavailable";
+  if (data.catalog && (sel?.profile||sel?.installation)) return catalogIssue(data.catalog,sel);
+  if (sel?.profile && !data.profiles?.some(p=>p.id===sel.profile&&p.agent===sel.agent)) return "Assigned account unavailable";
   return null;
 }
 
@@ -64,9 +69,10 @@ export function choiceIssue(data, sel) {
 export async function lastUsed(data) {
   let s = null;
   try { s = JSON.parse(await fs.readFile(LAST(), "utf8")); } catch {}
+  if(s?.agent&&choiceIssue(data,s))return s;
   const menu = data.profiles?.find((x) => x.id === s?.profile)?.menu ?? data.menus[s?.agent];
-  const m = s && menu?.models?.find((x) => x.id === s.model);
-  return m ? { agent: s.agent, ...(s.profile ? { profile: s.profile } : {}), model: s.model, effort: m.efforts.includes(s.effort) ? s.effort : null, fast: Boolean(s.fast && m.fast),
+  const m = s && !choiceIssue(data,s) && menu?.models?.find((x) => x.id === s.model);
+  return m ? { agent: s.agent, ...(s.profile ? { profile: s.profile } : {}), ...(s.installation ? { installation:s.installation } : {}), model: s.model, effort: m.efforts.includes(s.effort) ? s.effort : null, fast: Boolean(s.fast && m.fast),
     perm: menu.perms.some((p) => p.id === s.perm) ? s.perm : data.permDefault[s.agent] } : data.defaults ? { ...data.defaults } : null;
 }
 
@@ -85,7 +91,7 @@ function choose(coord, agentKey, id) {
   const { sel, data } = coord;
   const m = data.menus[agentKey]?.models?.find((x) => x.id === id);
   if (!m) return;
-  const next = { ...sel, agent: agentKey, model: id, ...(agentKey !== sel.agent ? { profile: null } : {}) };
+  const next = { ...sel, agent: agentKey, model: id, ...(agentKey !== sel.agent ? { profile: null, installation:null } : {}) };
   if (next.effort && !m.efforts.includes(next.effort)) next.effort = null;
   if (!m.fast) next.fast = false;
   if (agentKey !== sel.agent) next.perm = permAcross(sel.perm, agentKey, data.permDefault);
@@ -139,6 +145,22 @@ export function settingsRows(t, coord, opts = {}, cx = null) {
       (bounds) => pickAt("perm", menu.perms.map((p) => ({ id: p.id, label: p.label })), sel.perm, bounds)))));
 }
 
+// Shared account choices for Settings, New space and a not-yet-started Chat.
+export function accountOptions(data){
+  return (data?.profiles??[]).filter(x=>!catalogIssue(data.catalog,catalogPick(x))).map(x=>({
+    id:x.id,label:`${agent.NAMES[x.agent]} · ${x.name??x.id} · ${data.catalog.installations.find(i=>i.id===x.installation)?.name??x.installation}`
+  }));
+}
+export function chooseProfile(data,previous,id){
+  const profile=data?.profiles?.find(x=>x.id===id);
+  if(!profile||catalogIssue(data.catalog,catalogPick(profile)))return previous;
+  const changed=profile.agent!==previous.agent;
+  if(!changed&&choiceIssue(data,previous))return {...previous,...catalogPick(profile)};
+  return {...previous,...catalogPick(profile),model:profile.defaults?.model??profile.menu?.models[0]?.id??null,
+    effort:profile.defaults?.effort??null,fast:false,
+    perm:changed?permAcross(previous.perm,profile.agent,data.permDefault):previous.perm};
+}
+
 // The answers from the model menu (settings mode) and the pick lists, into coord.sel.
 function applyReply(coord, cx) {
   const reply = shared("newspace.pick");
@@ -147,21 +169,7 @@ function applyReply(coord, cx) {
   cx.timer.after(0, (cx) => {
     if (reply.field === "settings" && coord.data.menus[reply.value?.agent]) coord.sel = { ...reply.value };
     if (reply.field === "model") { const [a, ...id] = String(reply.value).split(":"); choose(coord, a, id.join(":")); }
-    if (reply.field === "profile") {
-      if (!coord.data.menus.codex) return;
-      const profile = coord.data.profiles?.find((x) => x.id === reply.value);
-      if (reply.value && !profile) return; // stale picker: never change accounts on an unknown ID
-      // Repair just the unavailable account; keep the saved model, effort and
-      // permissions. Other account switches still use the new account defaults.
-      if (coord.sel.agent === "codex" && coord.sel.profile && !coord.data.profiles.some(p => p.id === coord.sel.profile)) {
-        coord.sel = { ...coord.sel, profile: profile?.id ?? null };
-        return;
-      }
-      const defaults = profile?.defaults ?? coord.data.codexDefaults;
-      coord.sel = { ...coord.sel, agent: "codex", profile: profile?.id ?? null,
-        model: defaults?.model ?? coord.data.menus.codex?.models[0]?.id ?? null,
-        effort: defaults?.effort ?? null, fast: false };
-    }
+    if(reply.field==="profile")coord.sel=chooseProfile(coord.data,coord.sel,reply.value);
     if (reply.field === "perm") coord.sel = { ...coord.sel, perm: reply.value };
     cx.notify();
   });
@@ -169,7 +177,8 @@ function applyReply(coord, cx) {
 
 // What the choice says, as the composer's button does: "Opus 5.5 · 1M · High · Fast".
 export function settingsLabel(coord) {
-  return modelLabel(coord.data?.menus, coord.sel);
+  const profile=coord.data?.profiles?.find(p=>p.id===coord.sel?.profile&&p.agent===coord.sel?.agent);
+  return modelLabel({...coord.data?.menus,...(profile?.menu?{[profile.agent]:profile.menu}:{})},coord.sel);
 }
 
 // One quiet button, 28 px, like the chat composer's model button: it opens the model menu
@@ -188,21 +197,21 @@ export function modelButton(t, coord, opts = {}, cx = null) {
     .when(!off, (el) => el.cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", (e) => { coord.at = popupBounds(e); })
       .on_click((_e, cx) => { cx.stop_propagation(); openMenu(coord); cx.notify(); }))
-    .child(div().min_w(0).truncate().child(data ? (!sel || !data.menus[sel.agent] ? issue ?? "Choose an agent" : opts.label ?? settingsLabel(coord)) : "Loading agents…"))
+    .child(div().min_w(0).truncate().child(data ? (issue ?? (!sel || !data.menus[sel.agent] ? "Choose an agent" : opts.label ?? settingsLabel(coord))) : "Loading agents…"))
     .child(svg("mods/workspace-chrome/chevron-down.svg").size(12).flex_none());
-  if (opts.lockAgent || off || sel?.agent !== "codex" || !data.menus.codex || (!data.profiles?.length && !sel.profile)) return control;
-  const profile = data.profiles.find((x) => x.id === sel.profile);
+  if(opts.lockAgent||off||!data.profiles?.length)return control;
+  const profile = data.profiles.find(x=>x.id===(sel.profile||builtinProfile(sel.agent))&&x.agent===sel.agent);
   return h_flex().gap(4).items_center()
     .child(h_flex().id(`profile-${coord.key}`).h(28).px(8).gap(4).rounded(7).text_size(12).text_color(t.muted)
       .cursor_pointer().hover((x) => x.bg(t.hover))
       .on_mouse_down("left", (e) => { coord.profileAt = popupBounds(e); })
       .on_click((_e, cx) => {
         cx.stop_propagation();
-        const options = [{ id: "", label: "Codex" }, ...data.profiles.map((x) => ({ id: x.id, label: x.name ?? x.id }))];
+        const options=accountOptions(data);
         openOverlay({ mod: "chat-models", kind: "popup", width: 260, height: 10 + ROW * options.length,
           at: popupAt(coord.profileAt, 260, 10 + ROW * options.length),
-          props: { pick: "profile", key: coord.key, options, current: sel.profile ?? "", width: 260 } });
-      }).child(profile?.name ?? (sel.profile ? "Assigned account unavailable" : "Codex")).child("⌄"))
+          props: { pick: "profile", key: coord.key, options, current:sel.profile??builtinProfile(sel.agent), width: 260 } });
+      }).child(issue ? "Assigned account unavailable" : !sel.profile&&!sel.installation?"Template/default (legacy)":profile?.name??agent.NAMES[sel.agent]).child("⌄"))
     .child(control);
 }
 
@@ -219,8 +228,8 @@ export function openMenu(coord, select = null) {
   const at = popupAt(b, W, H, true);
   openOverlay({ mod: "chat-models", kind: "popup", frame: "none", width: W, height: H, at,
     props: { mode: "settings", key: coord.key, width: W, height: H, remote: null, select,
-      current: { profile: sel.profile, agent: sel.agent, model: sel.model, effort: sel.effort ?? null, fast: Boolean(sel.fast), perm: sel.perm ?? null },
-      menus: coord.lockAgent ? { [sel.agent]: selectedMenu } : { ...data.menus, ...(profile ? { codex: selectedMenu } : {}) }, icons: data.icons, permDefault: data.permDefault } });
+      current: { profile: sel.profile, installation:sel.installation, agent: sel.agent, model: sel.model, effort: sel.effort ?? null, fast: Boolean(sel.fast), perm: sel.perm ?? null },
+      menus: coord.lockAgent ? { [sel.agent]: selectedMenu } : { ...data.menus, ...(profile ? { [sel.agent]: selectedMenu } : {}) }, icons: data.icons, permDefault: data.permDefault } });
 }
 
 // Also known as settingsButton (the name agreed for the New space dialog).

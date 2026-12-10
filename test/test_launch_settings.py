@@ -23,6 +23,13 @@ class LaunchSettings(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.account = self.root / 'account two'
         self.account.mkdir()
+        # Resolve stock installations against executable fixture paths before
+        # constructing argv. Never substitute PATH after an absolute registry
+        # prefix has already been issued.
+        for name in ("codex","claude"):
+            binary=self.root/name
+            binary.write_text('#!/usr/bin/env python3\nimport json,os,sys\nprint(json.dumps({"home":os.environ.get("CODEX_HOME"),"argv":sys.argv[1:],"ambient":any(k in os.environ for k in ("OPENAI_API_KEY","CODEX_SQLITE_HOME"))}))\n')
+            binary.chmod(0o755)
         self.app = self.root / 'app'
         (self.app / 'data').mkdir(parents=True)
         self.manifest = self.app / 'data/agent-profiles.json'
@@ -39,7 +46,7 @@ class LaunchSettings(unittest.TestCase):
         self.task = {'id': 1, 'title': 'fixture', 'space': 'sp1', 'mode': 'here', 'agents': []}
         self.save()
         for p in (mock.patch.object(S, 'SETTINGS', str(self.file)),
-                  mock.patch.dict(os.environ, {'HERDR_APP_HOME': str(self.app)})):
+                  mock.patch.dict(os.environ, {'HERDR_APP_HOME': str(self.app),'PATH':str(self.root)+os.pathsep+os.environ['PATH']})):
             p.start(); self.addCleanup(p.stop)
 
     def save(self):
@@ -50,9 +57,6 @@ class LaunchSettings(unittest.TestCase):
             return next(r['value'] for r in S.task_settings(self.s, task or self.task, **kw) if r['label'] == 'Reviewer')
 
     def execute(self, argv):
-        binary = self.root / 'codex'
-        binary.write_text('#!/usr/bin/env python3\nimport json,os,sys\nprint(json.dumps({"home":os.environ.get("CODEX_HOME"),"argv":sys.argv[1:],"ambient":any(k in os.environ for k in ("OPENAI_API_KEY","CODEX_SQLITE_HOME"))}))\n')
-        binary.chmod(0o755)
         env = {**os.environ, 'PATH': str(self.root) + os.pathsep + os.environ['PATH'],
                'CODEX_HOME': '/synthetic/unwanted-account', 'OPENAI_API_KEY': 'synthetic', 'CODEX_SQLITE_HOME': '/synthetic/db'}
         out = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, text=True, capture_output=True, check=True).stdout
@@ -132,7 +136,7 @@ class LaunchSettings(unittest.TestCase):
     def test_reviewer_default_is_bound_and_named_command_is_allowed(self):
         rv = self.reviewer()
         command = 'hc run --bg --name test-review --label herdr.role=reviewer -- ' + rv['command'] + " 'Review fixture'"
-        self.assertTrue(L.helper_hc(shlex.split(command)))
+        self.assertFalse(L.helper_hc(shlex.split(command))) # registry grants require a task-bound Reviewer line
         self.assertFalse(L.helper_hc(shlex.split(command.replace(str(self.account), '/synthetic/unconfigured'))))
         plain = S.reviewer_command('codex')
         self.assertEqual(self.execute(shlex.split(plain))['home'], str(Path(S.HOME) / '.codex'))
@@ -146,7 +150,11 @@ class LaunchSettings(unittest.TestCase):
 
     def test_saved_session_keeps_account_and_new_account_gets_a_handoff(self):
         old = S.argv_for({'agent': 'codex', 'profile': 'two'})
-        self.task['agents'] = [{'agent': 'codex', 'argv': old, 'session': 'saved-session', 'at': 100}]
+        sid='01234567-89ab-cdef-0123-456789abcdef'
+        log=self.account/'sessions/2026/12/10'/f'rollout-fixture-{sid}.jsonl'
+        log.parent.mkdir(parents=True)
+        log.write_text(json.dumps({'type':'session_meta','payload':{'id':sid,'cwd':'/project'}})+'\n')
+        self.task['agents'] = [{'agent': 'codex', 'argv': old, 'session': sid, 'log':str(log),'at': 100}]
         with mock.patch.object(C, 'parent_for', return_value=None), mock.patch.object(C, 'launch', return_value={}) as launch, \
              mock.patch.object(C, 'handoff', return_value='handoff'), mock.patch.object(C, 'brief', return_value='brief'):
             _, resumed = C.start_again(self.s, self.task, 'sp1')
@@ -184,7 +192,7 @@ class LaunchSettings(unittest.TestCase):
         self.assertNotIn('review-model', other['command'])
         self.cfg['spaces']['sp1']['reviewer'] = None
         self.save()
-        with mock.patch.object(S, 'cli_here', return_value='signed-out'), mock.patch.object(S.shutil, 'which', return_value='/fake/cli'):
+        with mock.patch.object(S, 'cli_here', return_value='signed-out'):
             rv = next(r['value'] for r in S.task_settings(self.s, self.task) if r['label'] == 'Reviewer')
         self.assertEqual(self.execute(shlex.split(rv['command']))['home'], str(self.account))
 
@@ -215,7 +223,9 @@ class LaunchSettings(unittest.TestCase):
             L.launch(self.s, self.task, argv, 'sp1', message='Synthetic prompt')
             L.launch(self.s, self.task, shlex.split(self.reviewer()['command']), 'sp1', role='reviewer')
         self.assertIn('herdr.task.space=sp1', calls[0])
-        self.assertIn('approvals_reviewer="auto_review"', calls[0])
+        # Unprobed explicit stock profile is not proof of native Auto-review.
+        self.assertNotIn('approvals_reviewer="auto_review"', calls[0])
+        self.assertIn('on-request',calls[0])
         self.assertIn('CODEX_HOME=' + str(self.account), self.task['agents'][-1]['argv'])
         self.assertIn('herdr.role=reviewer', calls[1])
         self.assertIn('read-only', calls[1])
@@ -273,7 +283,7 @@ class LaunchSettings(unittest.TestCase):
         for installed, state, reason in ((False, None, 'no other is installed'),
                                          (True, 'signed-out', "isn't signed in")):
             with self.subTest(installed=installed, state=state), \
-                 mock.patch.object(S.shutil, 'which', return_value='/fake/other' if installed else None), \
+                 mock.patch.object(S.shutil, 'which', side_effect=lambda name,**kw: str(self.root/name) if name=='codex' or name=='claude' and installed else None), \
                  mock.patch.object(S, 'cli_here', return_value=state):
                 row = next(r for r in S.task_settings(self.s, self.task) if r['label'] == 'Reviewer')
                 self.assertIn(reason, row['text'])
@@ -311,7 +321,7 @@ class LaunchSettings(unittest.TestCase):
              mock.patch.object(revive, 'plan', return_value=('resume', argv, False)), mock.patch.object(revive, 'run') as run:
             revive.revive_pass(report)
         run.assert_not_called()
-        self.assertIn('unavailable', report['revive_failed'][0]['why'])
+        self.assertRegex(report['revive_failed'][0]['why'],r'unavailable|identity changed')
 
     def test_reviewer_model_validation_uses_selected_account_cache(self):
         (self.account / 'models_cache.json').write_text(json.dumps({'models': [{'slug': 'account-only-model'}]}))

@@ -1,4 +1,5 @@
 import { readRoleCatalog } from "./role-catalog.ts";
+import { catalogCommand, readAgentCatalog, resolveAgentCatalog } from "./agent-catalog.ts";
 import { webFeatures, requireWebFeatures } from "./web-features.ts";
 import { featureChat } from "../web/shared/feature-route.ts";
 // The Shepherdr service: one per machine, always on (user systemd / launchd). It does Shepherdr's background work
@@ -641,14 +642,19 @@ async function doAction(body: any): Promise<Response> {
       const folder = sp ? (await exec(hub, ["git", "-C", sp.folder || "~", "rev-parse", "--show-toplevel"], sp.machine ?? null).catch(() => null))?.stdout.trim() || sp.folder : null;
       let value = typeof body.value === "string" ? body.value : null;
       let roleTarget: import('./settings.ts').RoleTarget|undefined;
-      if(body.key.startsWith('role.')&&sp?.machine){
+      if((body.key.startsWith('role.')||body.key.startsWith('approvals.'))&&sp?.machine){
         if(offList().includes('machines'))throw new Error('Other machines is disabled.');
         const catalog=await readRoleCatalog(hub,compat,level,body.owner);
         if(catalog.readOnly)throw new Error('This owner keeps its own role settings. Change them on that machine.');
-        const pick=value===null?null:JSON.parse(value);
-        if(pick&&(!catalog.menus[pick.agent]||(pick.profile&&!catalog.profiles.some((p:any)=>p.id===pick.profile))))throw new Error('The chosen agent or account is unavailable on this machine.');
+        const pick=body.key.startsWith('role.')&&value!==null?JSON.parse(value):null;
+        if(pick&&(!catalog.menus[pick.agent]||(pick.profile&&!catalog.profiles.some((p:any)=>p.id===pick.profile&&p.agent===pick.agent&&p.available&&(!pick.installation||p.installation===pick.installation)))||
+            (pick.installation&&!catalog.catalog.installations.some((i:any)=>i.id===pick.installation&&i.agent===pick.agent&&i.available&&i.capabilities.managed))))throw new Error('The chosen agent or account is unavailable on this machine.');
         if(!catalog.owner)throw new Error('The owner core is not verified.');
         roleTarget={machine:sp.machine,owner:catalog.owner};
+      }
+      if(body.key.startsWith('role.')&&!sp?.machine&&value!==null){
+        const pick=JSON.parse(value);
+        if(pick?.profile||pick?.installation)await resolveAgentCatalog(hub,null,pick);
       }
       // Autopilot's schedule: herdr-task knows its words first (Custom…), as the window's
       if (body.key === "autopilot.every" && value !== null) value = await checkEvery(value);
@@ -689,10 +695,22 @@ async function doAction(body: any): Promise<Response> {
     void serveFrom(m).catch(() => {});
     return json({ ok: true });
   }
+  if (body?.type === "agent-catalog") {
+    // Manage only this machine's local catalog from the person's Settings.
+    // Never auto-install an owner helper, pass a shell command or send credentials.
+    try {
+      const op=body.operation;
+      if(!["list","save-installation","save-account","disable-installation","disable-account","probe"].includes(op)||body.machine!=null)
+        throw new Error("Choose a local agent catalog operation.");
+      if(op==="list")return json({ok:true,catalog:await readAgentCatalog(hub,null)});
+      await catalogCommand(hub,null,op,body.payload);
+      return json({ok:true,catalog:await readAgentCatalog(hub,null)});
+    }catch(err){return json({ok:false,error:(err as Error).message});}
+  }
   if (body?.type === "role-info") {
     // Settings › Agents' model menu (the window's, settings mode): every installed CLI's models, levels, Fast and
     // permission modes, and the person's pinned and recent models
-    try { if(typeof body.level==='string')return json({ok:true,...await readRoleCatalog(hub,compat,body.level,body.owner)}); if (!settings.choices) await readDefaults(); return json({ ok: true, menus: settings.choices?.menus ?? {}, permDefault: settings.choices?.permDefault ?? {}, picks: (compat.agents as any).picks(), clis: await compat.agents!.choices(null) }); }
+    try { if(typeof body.level==='string')return json({ok:true,...await readRoleCatalog(hub,compat,body.level,body.owner),approvals:settings.approvalSelections(body.level==='all'?null:body.level)}); if (!settings.choices) await readDefaults(); return json({ ok: true, menus: settings.choices?.menus ?? {}, permDefault: settings.choices?.permDefault ?? {}, picks: (compat.agents as any).picks(), clis: await compat.agents!.choices(null) }); }
     catch (err) { return json({ ok: false, error: (err as Error).message }); }
   }
   try {

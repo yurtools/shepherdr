@@ -20,7 +20,7 @@ export function featureSettings(cfg) {
  const base=cfg.coordinator??{}, role=cfg.feature;
  const pick={...base,...(role??{})};
  // An explicit primary-account choice has no profile key; do not inherit Account 2.
- if(role&&!Object.prototype.hasOwnProperty.call(role,'profile'))delete pick.profile;
+ for(const key of ['profile','installation'])if(role&&!Object.prototype.hasOwnProperty.call(role,key))delete pick[key];
  return pick;
 }
 export const featureRecords = () => (shared('workspace.features') ?? []).filter(r=>!r.creation&&!r.misplaced&&!r.space?.includes('/'));
@@ -423,11 +423,11 @@ export async function captureFeatureSession(record, address) {
  const path=found.stdout.trim().split('\n').pop(),session=agent.sessionOf(kind,path);
  if(!session)return null;
  const dflt=await agent.defaults(kind,null,{pid:t.foreground.pid});
- const raw=t.foreground.argv??t.argv??[],at=raw.findIndex(a=>/^(codex|claude)$/.test(String(a).split('/').pop()));
+ const raw=t.foreground.argv??t.argv??[],at=agent.agentAt(raw);
  if(at<0)return null;
  const argv=[...agent.launchPrefix(kind,t.argv??raw,dflt.home),...raw.slice(at+1)];
  await workspaceCall('feature-update',{id:record.id,kind,session,home:dflt.home,argv,terminal:address});
- if(kind==='codex'){
+ if(['codex','claude'].includes(kind)){
   const row={feature:record.id,kind,home:dflt.home,session,space:record.space,title:record.name,argv:agent.resumeArgv(kind,argv,session)};
   const saved=await exec('python3',[`${appHome()}/mods/workspace-sessions/bin/herdr-sessions`,'capture',JSON.stringify(row)]);
   if(saved.code)throw new Error(saved.stderr||'Could not remember the feature session.');

@@ -71,3 +71,34 @@ test('saved Chat will not read a replacement inode or missing exact session',asy
   const b:any=new Chat(),next=context();b.init({},next.cx);await next.jobs[0];
   expect(b.conv).toBeNull();expect(b.chatRead.error).toContain('exact closed session');await b.close(next.cx);
 });
+
+test('named Claude saved recording opens complete read-only Chat and Find, without provider commands',async()=>{
+  const named=join(root,'named-claude'),project=join(named,'projects','fixture');
+  mkdirSync(project,{recursive:true});
+  const sid='00000000-0000-0000-0000-000000000002',log=join(project,sid+'.jsonl');
+  const rows=Array.from({length:630},(_,i)=>{
+    const message={role:i%2?'assistant':'user',content:[{type:'text',text:i===0?'Earlier Claude cobalt needle':`Claude message ${i}`}]};
+    const meta={sessionId:sid,cwd:folder};
+    return i%2?{isSidechain:false,type:'assistant',uuid:`fixture-${i}`,message,...meta}:{isSidechain:false,type:'user',message,uuid:`fixture-${i}`,...meta};
+  });
+  writeFileSync(log,rows.map(x=>JSON.stringify(x)).join('\n')+'\n');
+  const st=statSync(log,{bigint:true});
+  const namedRow={...row,kind:'claude',home:named,path:log,session:sid,identity:`${st.dev}:${st.ino}`,key:'claude-key',account:'Claude work',profile:'work'};
+  const original=viewProps.savedHistory;
+  readRow=namedRow;viewProps.savedHistory={...namedRow,view:'claude-view'};
+  try{
+    const h:any=new Chat(),{cx,jobs,timers}=context();
+    h.init({},cx);await jobs[0];
+    expect(h.addr).toBeNull();expect(h.role).toBeNull();expect(h.box).toBeUndefined();
+    expect(h.phase).toBe('ready');expect(h.kind).toBe('claude');
+    expect(h.conv.items.some((m:any)=>m.text==='Earlier Claude cobalt needle')).toBe(true);
+    h.openFind(cx);h.findBox.set_value('cobalt needle');built.length=0;h.draw(cx);
+    for(let n=0;timers.length&&n<5000;n++)timers.shift()!(cx);
+    expect(h.history.snapshot.findTotal).toBe(1);
+    expect(h.history.snapshot.rows.some((m:any)=>m.text==='Earlier Claude cobalt needle'&&m.find.hits.length===1)).toBe(true);
+    expect(byId('chat-composer')).toBeUndefined();
+    h.send(cx);h.toTerminal();h.act({},'fork',cx);
+    expect(execs.every(c=>c[0]==='python3')).toBe(true);
+    await h.close(cx);
+  }finally{readRow=row;viewProps.savedHistory=original;}
+});

@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, writeFileSync, readdirSync, readFileSync, chmodSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { execTemplate } from "./spaces.ts";
 
 // #1051: a space's Assistant started from the web ran the stock template's `claude`, whatever Settings › Agents chose.
@@ -19,7 +20,7 @@ function machine(clis: string[]) {
       if (a.argv[0] === "sh" && a.argv[2]?.includes("command -v")) {
         return { code: clis.includes(a.argv.at(-1)!) ? 0 : 1, stdout: "", stderr: "" };
       }
-      const argv = a.argv.map((x) => x.replace(":/opt/homebrew/bin:/usr/local/bin", ""));
+      const argv = a.argv[0]==="herdr-task"?["/usr/bin/python3",fileURLToPath(new URL("../mods/tasks/bin/herdr-task",import.meta.url)),...a.argv.slice(1)]:a.argv.map((x) => x.replace(":/opt/homebrew/bin:/usr/local/bin", ""));
       const p = Bun.spawnSync(argv, { env: { HOME: home, PATH: `${bin}:/usr/bin:/bin` } });
       const b64 = (x: Uint8Array) => Buffer.from(x).toString("base64");
       return { code: p.exitCode, stdout: b64(p.stdout), stderr: b64(p.stderr) };
@@ -73,6 +74,27 @@ test('remote account selection uses destination profile metadata and refuses mis
   writeFileSync(join(data, 'agent-profiles.json'), JSON.stringify({ profiles: [{ id: 'two', agent: 'codex', home: '/synthetic/deleted' }] }));
   await expect(execTemplate(m.hub, 'assistant', 'destination', { agent: 'codex', profile: 'two' })).rejects.toThrow('unavailable');
   const noCodex = machine(['claude']);
-  await expect(execTemplate(noCodex.hub, 'assistant', 'destination', { agent: 'codex', profile: 'two' })).rejects.toThrow("isn't installed");
+  await expect(execTemplate(noCodex.hub, 'assistant', 'destination', { agent: 'codex', profile: 'two' })).rejects.toThrow("unavailable");
   expect(noCodex.made()).toEqual([]);
+});
+
+test('a named Claude account launches through the exact owner registry, never another account',async()=>{
+  const m=machine(['claude']),data=join(m.home,'.config/herdr-app/data'),account=join(m.home,'claude named');
+  mkdirSync(data,{recursive:true});mkdirSync(account);
+  writeFileSync(join(data,'agent-profiles.json'),JSON.stringify({version:2,installations:[],profiles:[{id:'named-claude',name:'Claude named',agent:'claude',installation:'builtin-claude',home:account,enabled:true}]}));
+  await execTemplate(m.hub,'assistant','destination',{agent:'claude',profile:'named-claude',installation:'builtin-claude',model:'fixture-model'});
+  const c=commandOf(m.made()[0]);expect(c).toContain(`CLAUDE_CONFIG_DIR=${account}`);expect(c).toContain('SHEPHERDR_AGENT_PROFILE=named-claude');expect(c).toContain('--model fixture-model');
+  await expect(execTemplate(m.hub,'assistant','destination',{agent:'codex',profile:'named-claude',installation:'builtin-claude'})).rejects.toThrow('unavailable');
+  expect(m.made()).toHaveLength(1);
+});
+
+test('owner-local space approval mode is applied to a registered Assistant without native review support', async()=>{
+  const m=machine(['codex']), data=join(m.home,'.config/herdr-app/data'), account=join(m.home,'codex named'), settings=join(m.home,'.herdr');
+  mkdirSync(data,{recursive:true});mkdirSync(account);mkdirSync(settings,{recursive:true});
+  writeFileSync(join(data,'agent-profiles.json'),JSON.stringify({version:2,installations:[],profiles:[{id:'named-codex',name:'Codex named',agent:'codex',installation:'builtin-codex',home:account,enabled:true}]}));
+  writeFileSync(join(settings,'shepherdr.json'),JSON.stringify({spaces:{'fixture-space':{approvals:{mode:'codex-review'}}}}));
+  await execTemplate(m.hub,'assistant','destination',{agent:'codex',profile:'named-codex',installation:'builtin-codex',perm:'full'},'',{space:'fixture-space',folder:m.home});
+  const c=commandOf(m.made()[0]);
+  expect(c).toContain('on-request');expect(c).not.toContain('dangerously-bypass');expect(c).not.toContain('approvals_reviewer');
+  expect(m.calls.every(c=>c.on==='destination')).toBe(true);
 });

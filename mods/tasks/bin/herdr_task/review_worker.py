@@ -248,13 +248,16 @@ def reviewer_argv(ctx, folder):
     if not isinstance(pick,dict) or pick.get('agent') not in ('codex','claude') or pick.get('argv') is not None:
         raise ValueError('Configure a supported Reviewer in the originating space')
     kind=pick['agent']
-    for field in ('model','effort','profile'):
+    for field in ('model','effort','profile','installation'):
         value=pick.get(field)
         if value is not None and (not isinstance(value,str) or not re.fullmatch(r'[A-Za-z0-9_.:+/-]{1,120}',value)):
             raise ValueError('Invalid Reviewer setting')
     if pick.get('fast') is not None and type(pick['fast']) is not bool:
         raise ValueError('Invalid Reviewer service tier')
-    argv=shlex.split(settings.reviewer_command(kind,pick.get('model'),pick.get('effort'),None,pick.get('profile'),pick.get('fast',False)))
+    bound=settings.selected_registry(pick)
+    if bound and not bound['capabilities']['independentReviewer']:
+        raise ValueError('The selected installation cannot provide an independent reviewer')
+    argv=shlex.split(settings.reviewer_command(kind,pick.get('model'),pick.get('effort'),None,pick.get('profile'),pick.get('fast',False),installation=pick.get('installation')))
     if kind=='codex':
         # Explicit settings override a configured role's broad permissions.
         # Unknown/unsupported flags cause an unavailable reviewer, never a
@@ -269,10 +272,11 @@ def reviewer_argv(ctx, folder):
         argv+=['--tools','','--setting-sources','','--strict-mcp-config','--mcp-config','{"mcpServers":{}}']
     argv=settings.bind_account(argv)
     settings.validate_account(argv)
-    binary=shutil.which(kind)
-    if not binary or not os.path.isabs(binary):
-        raise ValueError('Reviewer provider unavailable')
-    argv[settings.agent_index(argv)]=binary
+    if not bound:
+        binary=shutil.which(kind)
+        if not binary or not os.path.isabs(binary):
+            raise ValueError('Reviewer provider unavailable')
+        argv[settings.agent_index(argv)]=binary
     return kind,argv
 
 
@@ -425,5 +429,7 @@ def observe(job,meta):
     if request_key(req)!=job['key']:
         raise ValueError('Original request changed')
     expected=brief(job,job['context'],req)
-    session,log=sessions.session_of(fg['pid'],strict=True,kind=kind)
+    bound=settings.observed_registry(meta)
+    if bound and bound['agent']!=kind:raise ValueError('Reviewer installation changed')
+    session,log=sessions.session_of(fg['pid'],strict=True,kind=kind,home=bound['home']) if bound else sessions.session_of(fg['pid'],strict=True,kind=kind)
     return result(log,job,session,expected) if session and log else None

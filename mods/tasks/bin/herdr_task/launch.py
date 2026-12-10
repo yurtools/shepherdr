@@ -18,7 +18,7 @@ import time
 from . import admission
 
 from .base import ASK_HOME, ENTRY, Fail, git, hc_json, now, run, WORKTREES, terminal_name
-from .settings import agent_key, agent_index, ASSISTANT_TEMPLATES, trust_roots, bare, BRANCH_PATTERN, branch_pattern_problem, keep_review, notes, notes_part, review_limits, settings_block, settings_for, bind_account, validate_account, codex_launch, codex_home
+from .settings import agent_key, agent_index, ASSISTANT_TEMPLATES, trust_roots, bare, BRANCH_PATTERN, branch_pattern_problem, keep_review, notes, notes_part, review_limits, settings_block, settings_for, bind_account, validate_account, codex_launch, codex_home, claude_home, registry_binding, registry_marked
 from .templates import instructions
 from .space_instructions import worker_instructions
 from .agents import detail, LINE_MAX, live_agents, SUMMARY_MAX
@@ -98,6 +98,9 @@ def own_argv(argv, folder=None):
     still asks on the card; ask-hook.sh's own copy steps aside for it."""
     path, out = own_path(), list(argv)
     k = agent_key(out)
+    binding=registry_binding(out)
+    if binding and not binding[2]["capabilities"]["permissionHooks"]:
+        raise Fail("The selected installation cannot provide verified permission hooks")
     if k == "claude":
         rules = own_rules(path)
         hook = {"hooks": [{"type": "command", "command": ask_command(path), "timeout": ASK_TIMEOUT}]}
@@ -133,7 +136,8 @@ def own_argv(argv, folder=None):
         if i is not None:
             out[i + 1] = json.dumps(merged)
             return out
-        return out[:1] + ["--settings", json.dumps(merged)] + out[1:]
+        at=agent_index(out)+1
+        return out[:at] + ["--settings", json.dumps(merged)] + out[at:]
     if k == "codex":
         hook = ask_command(path, sandboxed=True)
         # Codex runs a new hook only once trusted. This one hook's trust comes with it, for this
@@ -263,15 +267,24 @@ def helper_hc(words):
         return False
     if cmd and cmd[0] == "env":
         at = agent_index(cmd)
-        if cmd[:at + 1] != codex_launch(codex_home(cmd)):
-            return False
         try:
-            validate_account(cmd)
+            binding=registry_binding(cmd)
+            if binding:
+                # No generic grant for arbitrary custom installations. The
+                # exact frozen Reviewer line must belong to this task and
+                # its provider's existing read-only command grammar.
+                if not task_key or not helper_account(cmd,task_key):
+                    return False
+                cmd=[binding[2]["agent"],*cmd[at+1:]]
+            else:
+                if cmd[:at + 1] != codex_launch(codex_home(cmd)):
+                    return False
+                validate_account(cmd)
+                if task_key and not helper_account(cmd,task_key):
+                    return False
+                cmd = cmd[at:]
         except Fail:
             return False
-        if task_key and not helper_account(cmd, task_key):
-            return False
-        cmd = cmd[at:]
     j = 0
     while j < len(opts):
         if opts[j] == "--bg":
@@ -310,9 +323,9 @@ def helper_account(cmd, task_key):
         return False
     store = SimpleNamespace(loc={"folder": data["folder"], "kind": data.get("kind", "folder")})
     try:
-        rv = next((r["value"] for r in task_settings(store, task) if r["label"] == "Reviewer"), {})
+        rv = task.get("brief_reviewer") or next((r["value"] for r in task_settings(store, task) if r["label"] == "Reviewer"), {})
         expected = shlex.split(rv.get("command") or "")
-        return cmd[:agent_index(cmd)] == expected[:agent_index(expected)] if expected else False
+        return cmd[:agent_index(cmd)+1] == expected[:agent_index(expected)+1] if expected else False
     except (Fail, ValueError, TypeError):
         return False
 
@@ -390,7 +403,7 @@ def claude_mode(argv, folder=None):
     for i, a in enumerate(argv[:-1]):
         if a == "--settings":
             found.append(argv[i + 1])
-    home = os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+    home = claude_home(argv) if any(a.startswith("CLAUDE_CONFIG_DIR=") for a in argv) else os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
     files = ([os.path.join(folder, ".claude", "settings.local.json"), os.path.join(folder, ".claude", "settings.json")] if folder else []) \
         + [os.path.join(home, "settings.json")]
     for src in found + files:
@@ -418,7 +431,7 @@ def resume_argv(argv, session, folder=None):
         has = mode is None or any(a == "--permission-mode" or a.startswith("--permission-mode=") for a in argv)
         return argv + ([] if has else ["--permission-mode", mode]) + ["--resume", session]
     if k == "codex":
-        at = next(i for i, word in enumerate(argv) if os.path.basename(word) == "codex")
+        at = agent_index(argv)
         return argv[:at + 1] + ["resume"] + argv[at + 1:] + [session]
     return None
 

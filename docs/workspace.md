@@ -214,7 +214,7 @@ not been automated or asserted by the local browser fixtures.
 Launchers and space roles have different support. **+** can open other installed CLIs
 in terminals, while full Chat and Assistant/Feature/Worker/Reviewer selection currently
 supports Codex and Claude Code. Kimi and OpenCode role adapters are not implemented;
-named account profiles are Codex-only. Adding a launcher does not add a space-role adapter.
+named accounts for Codex and Claude are managed in Settings → Agents. Adding a launcher does not add a space-role adapter.
 
 If a launcher says **Not installed** while its command works in a terminal, the desktop
 app may have a different executable search path. Set an absolute executable path in
@@ -280,46 +280,19 @@ working folder; absolute paths and local `file://` links are supported. A source
 location such as `Foo.java:269`, `Foo.java:269:4` or `Foo.java#L269` opens the editor
 at that line (and column, when given). Web links open in the system browser.
 
-## Named Codex accounts
+## Managed agent installations and accounts
 
-Account definitions live on each machine in
-`~/.config/herdr-app/data/agent-profiles.json`. They are configuration, not source:
-never commit authentication, personal home paths or this machine's profile file.
-A role stores only the profile ID; the machine resolves its own definition.
+Use **Settings → Agents** to add or edit installations and named accounts for
+Codex and Claude Code. Choose an installed executable, verify metadata, then
+reference an existing provider configuration directory. Accounts stay on their
+owning machine; credentials are never stored in the catalog. See the
+[agent registry guide](agent-registry.md) for setup and compatibility.
 
-```json
-{
-  "profiles": [
-    {
-      "id": "secondary",
-      "name": "Codex (Account 2)",
-      "agent": "codex",
-      "home": "/path/to/secondary-codex-home"
-    }
-  ]
-}
-```
-
-Use an absolute path to an existing, separately signed-in Codex home. Profiles use
-that home's config, skills, MCP settings and model cache. Named profiles clear
-inherited API-key and shared-database overrides before starting Codex. This keeps
-separate ChatGPT logins separate; the account definitions contain no credentials.
-
-In **Space settings → Agents**, select Codex and choose the account beside the
-Assistant's model control. The account is assigned there, not in the chat composer.
-For a linked space, these controls offer the agents and accounts on that space's
-machine. An unavailable saved assignment is not replaced automatically. Choose
-plain Codex explicitly to use that machine's default account; when repairing an
-unavailable account, the role's other settings are retained. If the machine is
-offline, reconnect it before choosing an account.
-Worker and Reviewer choices come from the space, then its legacy machine settings,
-then Everywhere. Each role is a whole choice: selecting plain Codex uses the default
-account, even when an inherited role or Assistant uses a named account. Resetting a
-role (unset or null) inherits the role above; unset fields inside a chosen role use
-CLI defaults. If no Worker choice exists, the space Assistant's choice is used,
-then Claude's defaults. Feature Assistants share these Worker/Reviewer choices;
-their own account never replaces them. The regular Herdr program entries still
-determine which account opens when starting a normal agent tab.
+Choose an account in the role's model menu. A linked space uses its owner's
+accounts; unavailable assignments do not silently change to another login.
+Worker and Reviewer choices come from the space, then legacy machine settings,
+then Everywhere. Unset roles inherit; explicit role selections keep their own
+account. Feature Assistants share the Worker and Reviewer settings.
 
 Tasks retain their space ID, including across project-folder changes and worktrees.
 Without a space ID, a folder identifies a space only when exactly one matches.
@@ -330,11 +303,10 @@ different space resolves that space's Worker. Reviewer settings and notes are re
 when the brief is built. A missing or deleted named profile blocks launch rather
 than selecting another login; remote starts resolve only destination-local profiles.
 
-Resume, switch, fix and crash recovery retain the recorded session's account and
-launch choices. An explicit account change starts a new session with a handoff.
+Supported resume, switch, fix and crash recovery retain the recorded session's account and launch choices; recovery without exact proof refuses rather than switching accounts. An explicit account change starts a new session with a handoff.
 New tasks use current settings. An automatic Reviewer fallback to the worker's CLI
 also keeps the worker's account, and the brief explains the fallback. Explicit
-plain or named Codex Reviewer choices select their own account. A missing named
+Reviewer choices select their own provider and account. A missing named
 reviewer never falls back; an unavailable model can fall back to that same account's
 default model. Reviewers remain read-only regardless of role permission settings.
 
@@ -342,7 +314,7 @@ The chat composer shows the assigned account as a label, with separate **Model**
 **Thinking** and **Permissions** dropdowns. For a running agent, make the selections
 and press **Apply** while it is idle. Applying these controls restarts the CLI
 resuming the same conversation; simply switching **Chat / Terminal** does not
-restart it. Model and reasoning options come from that account's Codex model cache.
+restart it. Codex model and reasoning options come from that account’s model cache.
 If the cache is not available yet, start that CLI normally so it can populate it.
 
 The installer records question-card hooks for configured Codex homes inside its
@@ -589,20 +561,19 @@ replace the space’s Assistant. For an already-running conversation, the
 actions still focus its original chat or add an extra view.
 
 History includes saved logs that predate this feature, from the primary Codex
-home and the named profiles configured for this machine. Folder history includes
+and Claude homes and the named profiles configured for this machine. Disabled
+installations or accounts can still provide view-only logs from existing exact homes. Folder history includes
 sessions in the project folder and its subfolders. Chats observed after this
 feature is installed also remember their space and custom tab name, preserving
 that association if the project folder changes. Closing a tab ends its process;
 its saved conversation remains available here. No authentication files or
 transcript copies are put in the history metadata index.
 
-This initial history view supports local Codex conversations. Other CLIs and
+The history view supports local Codex and Claude conversations. Other CLIs and
 remote machines are not indexed yet. Preview is limited to 12 recent sampled
-text messages; Resume loads the full conversation through Codex. Saved launch
-options are retained when available; folder history restores the recorded model,
-thinking level and basic permissions, defaulting to workspace write with approval
-when older logs contain no permission metadata. Session availability depends on
-the original CLI logs still existing and the original account remaining configured.
+text messages; Open loads the full recording in read-only Chat. Session
+availability depends on the original CLI logs still existing and the original
+account remaining configured.
 
 ### Reopening a remote conversation after a restart
 

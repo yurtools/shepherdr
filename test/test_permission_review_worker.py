@@ -25,11 +25,14 @@ class ReviewWorkerContract(unittest.TestCase):
         self.job={'attempt':self.attempt,'request':str(self.path),'key':policy.A.request_key(self.req),
                   'context':self.ctx,'policy':policy.A.DEFAULT_POLICY}
         policy.A.write(self.path,self.req)
+        fakebin=self.base/'bin';fakebin.mkdir()
+        for name in ('codex','claude'):
+            path=fakebin/name;path.write_text('#!/bin/sh\nexit 7\n');path.chmod(0o755)
         for obj,field,opts in [
             (admission,'directory',{'return_value':self.base/'admission'}),
             (R,'scratch',{'return_value':self.base/'isolated-review'}),
             (R.launch,'low_priority',{'side_effect':lambda argv,_name:argv}),
-            (R.shutil,'which',{'side_effect':lambda kind:'/fixture/bin/'+kind}),
+            (R.shutil,'which',{'side_effect':lambda kind,**kw:str(fakebin/kind)}),
             (R,'guard',{}),
         ]:
             p=mock.patch.object(obj,field,**opts);p.start();self.addCleanup(p.stop)

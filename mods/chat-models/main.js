@@ -39,7 +39,7 @@ export default class ModelMenu extends View {
     this.p = p;
     if (p.pick) { this.handle = cx.focus_handle(); cx.timer.after(0, () => this.handle.focus()); return; }
     const c = p.current ?? {};
-    this.was = { ...("profile" in c ? { profile: c.profile } : {}), agent: c.agent, model: c.model, effort: c.effort ?? null, fast: Boolean(c.fast), perm: c.perm ?? null };
+    this.was = { ...("profile" in c ? { profile: c.profile } : {}),...("installation" in c?{installation:c.installation}:{}), agent: c.agent, model: c.model, effort: c.effort ?? null, fast: Boolean(c.fast), perm: c.perm ?? null };
     this.sel = { ...this.was };
     // Typed as /model <name> in the chat: that model comes chosen, Restart ready.
     const pre = p.select && this.models().find((m) => m.agent === p.select.agent && m.id === p.select.model);
@@ -113,7 +113,7 @@ export default class ModelMenu extends View {
 
   choose(m) {
     const was = this.sel;
-    const next = { ...was, agent: m.agent, model: m.id, ...(m.agent !== was.agent ? { profile: null } : {}) };
+    const next = { ...was, agent: m.agent, model: m.id, ...(m.agent !== was.agent ? { profile: null,installation:null } : {}) };
     if (!m.efforts.includes(next.effort)) next.effort = m.efforts.includes(m.defaultEffort) ? m.defaultEffort : m.efforts[0] ?? null;
     if (!m.fast) next.fast = false;
     if (m.agent !== was.agent) {

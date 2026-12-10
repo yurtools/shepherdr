@@ -13,8 +13,8 @@ Yurherdr's role and workspace configuration; the module ID remains
 
 The highest-impact choices are the Assistant and Feature Assistant account,
 model, thinking level and permissions. Workers and Reviewer settings are shared
-by both coordinating roles. Account selection retains independent Codex homes
-and logins; launcher definitions are edited through **+ → Manage…**.
+by both coordinating roles. Account selection retains independent Codex and Claude configuration homes
+and logins; managed installations and accounts are edited on **Agents**. Terminal-only launcher definitions remain under **+ → Manage…**.
 
 Per-space **Space instructions** append text to the current global prompt for
 each of Assistant, Feature Assistant, Workers and Reviewer. These additions
@@ -22,7 +22,7 @@ autosave independently. Clear removes just that role's space addition. Fresh
 conversations/tasks pick them up; resumed conversations keep their context.
 
 The Agents page also holds approval defaults and role overrides. Approved rules,
-Independent review and Codex Auto-review have distinct semantics; Autopilot remains
+Independent review and Native Auto-review have distinct semantics; Autopilot remains
 a scheduling feature. [Approval history](approvals.md#history-and-future-rules)
 shows decision sources and can create future rules from saved request context.
 [The workspace guide](workspace.md) describes these controls in full.
@@ -31,9 +31,10 @@ shows decision sources and can create future rules from saved request context.
 
 The Assistant, Feature Assistant, Worker and Reviewer role pickers currently support
 **Codex and Claude Code**, inherited from Shepherdr 3.1.35. Choose the engine through
-the model menu's Codex/Claude tabs. Named account profiles are currently Codex-only;
-when profiles exist, their dropdown appears beside the model control with Codex selected.
-A second Codex profile is another login for the same engine.
+the model menu's account selector and Codex/Claude tabs. Named accounts can use
+separate installations and existing provider configuration directories. See
+[agent installations and accounts](agent-registry.md) for verification, account
+binding and limitations.
 
 The **+ → Manage…** launcher catalog can contain other installed CLIs, including
 Kimi and OpenCode. These can open terminals but do not yet have full Chat or space-role
@@ -69,7 +70,8 @@ that worker's worktree. See [multiple repositories](workspace.md#changes-across-
 
 | Page | Setting | Level | Why |
 |---|---|---|---|
-| Agents | Assistant (CLI, model, effort, fast, permissions) | Everywhere, space | A repo may want a stronger model or another CLI |
+| Agents | Installations and accounts | Machine-local | Manage executable references, verify capabilities and choose existing account homes |
+| Agents | Assistant (CLI, account, model, effort, fast, permissions) | Everywhere, space | A repo may want a stronger model or another CLI |
 | Agents | Feature Assistant (account/profile, model, effort, permissions) | Everywhere, space | Independent feature conversations; space account inherited by default |
 | Agents | Workers | Everywhere, space | The same: what a task in this space runs on |
 | Agents | Reviewer | Everywhere, space | The same |
@@ -77,7 +79,7 @@ that worker's worktree. See [multiple repositories](workspace.md#changes-across-
 | Agents | Reactions (every agent reacts with an emoji; on) | Everywhere, space | A space may want a plainer chat |
 | Agents | Global role prompts (assistant.md, feature.md, worker.md, reviewer.md) | Everywhere | Shared starting instructions for each role |
 | Agents | Space instructions | Space, per role | Append local guidance to the current global role prompt; repository AGENTS.md / CLAUDE.md still applies |
-| Agents | Approval defaults and role overrides | Everywhere, space | Choose manual, rules, Independent review or native Codex handoff; inspect decision history |
+| Agents | Approval defaults and role overrides | Everywhere, space | Choose manual, rules, Independent review or verified native provider handoff; inspect decision history |
 | Tasks | Merge, Review, Must fix, Proof | Everywhere, space | How much care a repo needs differs |
 | Tasks | Tasks at once | Everywhere, space | It counts per folder already |
 | Tasks | Archive Done after | Everywhere, space | Some repos keep done work in view longer |

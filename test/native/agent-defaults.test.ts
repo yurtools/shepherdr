@@ -1,3 +1,4 @@
+import {fixtureCatalog,fixtureResolve} from "../fixtures/agent-catalog";
 import { soleGeometry } from "../fixtures/native-switch-geometry";
 import {beforeEach,expect,mock,test} from 'bun:test';
 import {taskProjection} from '../fixtures/task-projection';
@@ -41,6 +42,13 @@ mock.module('herdr',()=>fakeHerdr({
  run:(name:string,data:any)=>{calls.push([name,data]);if(name==='space.select')focus.space=data.id;if(name==='pane.focus')focus.pane=data.pane;if(name==='tab.select')activate(data.id);},
  hc:fakeHc,
  exec:async(bin:string,args:string[])=>{
+  if(bin==='herdr-task'&&args[0]==='agent-catalog'){
+   const catalog=fixtureCatalog([{key:'codex',installed:true}],[{id:'account-two',name:'Second',agent:'codex',home:'/account-two'}],unavailableHomes);
+   if(args[1]==='list')return ok(catalog);
+   const result=fixtureResolve(catalog,JSON.parse(args[2]));
+   return result?ok(result):{code:1,stdout:'{"error":"The assigned agent/account is unavailable."}',stderr:''};
+  }
+
   if(bin==='sleep'){if(pendingMount&&--mountAfter<=0){const mount=pendingMount;pendingMount=null;mount();}await Bun.sleep(1);return ok();}
   if(bin==='sh'&&args[2]==='managed-admission'){
    const req=JSON.parse(args[3]),owner='fixture-owner';

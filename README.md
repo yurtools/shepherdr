@@ -6,7 +6,7 @@ Chat, agents, terminals and project files in one Herdr App window.
 It started as a fork of [Shepherdr](https://github.com/eliasstravik/shepherdr),
 created by Elias Stravik, and grew into yurtools' own IDE-style workspace for
 working with coding agents. It retains Shepherdr's task orchestration and adds
-named feature conversations, separate Codex accounts, document panes and browser tabs.
+named feature conversations, separate Codex and Claude accounts, document panes and browser tabs.
 
 **Development build, based on Shepherdr 3.1.35.** The features below are implemented.
 Linux is the validation target; inherited macOS support is not a new validation claim.
@@ -24,9 +24,9 @@ Features are ordered by their importance to the daily workflow.
 | --- | --- | --- |
 | Agent workspace | Switch Chat / Terminal for the same running agent; open agents beside each other; collapse thinking and tool activity | Codex/Claude Code Chat and space roles; other CLI launchers are Terminal only |
 | Features and coordination | Keep a space Assistant for discussion; give each named Feature Assistant its own conversation, tasks and worker updates | Local spaces; persistent task ownership; shared Worker / Reviewer settings; activity includes running workers; inactive conversations open view-only |
-| Codex accounts and controls | Choose separate named logins; set Model, Thinking and Permissions for the assigned account | Named profiles are Codex-only; retained through launch, resume, fork and restart; skills picker and `/status` |
+| [Agent installations and accounts](docs/agent-registry.md) | Manage executable paths and separate named logins; set Model, Thinking and Permissions by role | Codex and Claude account bindings; verified availability, capability-aware approval modes, and exact-account launch/recovery |
 | Files and documents | Set the space folder; keep the project tree visible while files open in separate panes; refer to files from Chat | Editable text; Markdown / CSV modes; source highlighting; individual file close; native multi-repository groups, diffs and commits |
-| Approvals | Choose who resolves requests; save expiring command rules; inspect who decided and why | Per-role/per-space Ask me, rules, Independent review or Codex Auto-review; account/folder binding; future rules from history |
+| Approvals | Choose who resolves requests; save expiring command rules; inspect who decided and why | Per-role/per-space Ask me, rules, Independent review or verified Native Auto-review; account/folder binding; future rules from history |
 | Sessions | Find closed conversations below Spaces; open saved history in view-only Chat, or focus a running conversation | Local Codex history across configured accounts; searchable saved conversations |
 | Space instructions | Append project-specific instructions to the global role prompt | Separate additions for Assistant, Feature Assistant, Workers and Reviewer; fresh starts use them, existing contexts are retained |
 | Browser tabs | Open editable URLs or configured web-chat shortcuts; retain pages and browser profiles | Native local spaces; website logins are separate from Codex; normal-browser fallback for verification loops |

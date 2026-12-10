@@ -24,16 +24,19 @@ class AccountProfiles(unittest.TestCase):
                 self.assertIn("CODEX_HOME=" + str(account), argv)
                 self.assertIn("OPENAI_API_KEY", argv)
                 self.assertIn("test-model", argv)
+                self.assertEqual(settings.agent_key(argv), "codex")
+                from herdr_task.launch import resume_argv
+                resumed = resume_argv(argv, "SESSION")
+                self.assertEqual(resumed[settings.agent_index(resumed)+1], "resume")
+                self.assertIn("CODEX_HOME=" + str(account), resumed)
                 (Path(root) / "secondary-models").mkdir(exist_ok=True)
                 (data / "agent-profiles.json").write_text(json.dumps({"profiles": [{"id": "secondary", "agent": "codex", "home": str(Path(root) / "secondary-models")}]}))
                 (Path(root) / "secondary-models/models_cache.json").write_text(json.dumps({"models": [{"slug": "secondary-only"}]}))
                 self.assertEqual(settings.codex_models("secondary"), ["secondary-only"])
                 self.assertIn("CODEX_HOME=", settings.reviewer_command("codex", profile="secondary"))
-                self.assertEqual(settings.agent_key(argv), "codex")
-                from herdr_task.launch import resume_argv
-                resumed = resume_argv(argv, "SESSION")
-                self.assertEqual(resumed[resumed.index("codex") + 1], "resume")
-                self.assertIn("CODEX_HOME=" + str(account), resumed)
+                # Redirecting a selected profile invalidates already issued
+                # argv instead of reinterpreting it against the new account.
+                with self.assertRaises(Fail):settings.agent_key(argv)
                 with self.assertRaises(Fail): settings.argv_for({"agent": "codex", "profile": "missing"})
     def test_worker_choice_is_independent_of_assistant_account(self):
         roles = {"coordinator": {"agent": "codex", "profile": "secondary"}, "worker": {}}

@@ -1,5 +1,5 @@
 import { workspaceCall } from "./workspace-store.js";
-// Local saved Codex sessions. The tab bar owns launch/structural work; dialogs may close at once.
+// Local saved Codex and Claude sessions. The tab bar owns launch/structural work; dialogs may close at once.
 import { appHome, exec, hc, run, shared, setShared, openOverlay, focused, spaces as currentSpaces, panes as currentPanes, terminals as currentTerminals } from "herdr";
 import { panes, spaces, terminals } from "./live.js";
 import { chatPane } from "./core/spaces.js";
@@ -27,14 +27,14 @@ export function historyRowKey(row) {
     row.argv, row.model, row.effort, row.sandbox, row.approval, row.title]);
 }
 export function previewKey(row) {
-  return JSON.stringify([row.key, row.home, row.session, row.path, row.identity]);
+  return JSON.stringify([row.key, row.kind, row.home, row.session, row.path, row.identity]);
 }
 const text = x => typeof x === "string" && x.length > 0;
 const path = x => text(x) && x.startsWith("/");
 const optionalText = x => x == null || typeof x === "string";
 function validRow(row, scope) {
   return row && row.space === scope.space && row.folder === scope.folder &&
-    row.kind === "codex" && text(row.key) && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(row.session) &&
+    ["codex","claude"].includes(row.kind) && text(row.key) && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(row.session) &&
     path(row.home) && path(row.path) && /^\d+:\d+$/.test(row.identity) && path(row.cwd) && text(row.title) && text(row.account) && text(row.profile) &&
     Number.isFinite(row.updated) && Array.isArray(row.argv) && row.argv.every(a => typeof a === "string") &&
     ["terminal", "feature", "model", "effort", "sandbox", "approval", "tabTitle"].every(k => optionalText(row[k]));
@@ -71,7 +71,7 @@ export function requestSession(scope, row, beside = null) {
 // Saved argv keeps CLI options; folder-history entries restore the model, reasoning and basic
 // permission policy recorded by Codex. Every launch explicitly retains the owning account home.
 export function sessionArgv(row) {
-  if (!row.home?.startsWith("/") || !/^[0-9a-fA-F-]{36}$/.test(row.session)) throw new Error("This session has no valid account or session ID.");
+  if (row.kind!=="codex" || !row.home?.startsWith("/") || !/^[0-9a-fA-F-]{36}$/.test(row.session)) throw new Error("This session has no valid account or session ID.");
   const old = Array.isArray(row.argv) ? row.argv : [];
   let base = old.some(a => /(^|\/)codex$/.test(a)) ? old : ["codex", "--no-daemon"];
   if (base !== old) {
@@ -223,7 +223,7 @@ export async function openSavedSession(req) {
     const { openFeatureView } = await import("./features.js");
     const record = await workspaceCall("feature-get", {id:row.feature,space:scope.space});
     check();
-    if (record.id !== row.feature || record.space !== scope.space || record.session !== row.session || record.home !== row.home)
+    if (record.id !== row.feature || record.space !== scope.space || record.session !== row.session || record.home !== row.home || (record.kind??"codex")!==row.kind)
       throw new Error("The Feature's original session changed. Open its Feature record instead.");
     return openFeatureView(record,{beside:req.beside,check});
   }
@@ -273,7 +273,7 @@ export function watchSessionHistory(cx, onError) {
 // cannot lose the association. Folder scanning also recovers sessions closed before installation.
 export function rememberChatSession(chat, cx) {
   const feature=chat.role==='feature' ? chat.feature : null;
-  if(feature && !chat.featureRecord?.creation && !chat.t?.labels?.['herdr.feature.start'] && !chat.machine && !chat.addr?.includes('/') && !chat.companion && !chat.thread && chat.path && chat.argv && (chat.kind!=='codex'||chat.dflt?.home&&chat.dfltFor===`${chat.kind}|${chat.t?.foreground?.pid}`)) {
+  if(feature && !chat.featureRecord?.creation && !chat.t?.labels?.['herdr.feature.start'] && !chat.machine && !chat.addr?.includes('/') && !chat.companion && !chat.thread && chat.path && chat.argv && (chat.dflt?.home&&chat.dfltFor===`${chat.kind}|${chat.t?.foreground?.pid}`)) {
     const session=sessionOf(chat.kind,chat.path);
     const record={id:feature,kind:chat.kind,session,home:chat.dflt?.home,argv:chat.argv,terminal:chat.addr};
     const sig=JSON.stringify(record);
@@ -283,18 +283,20 @@ export function rememberChatSession(chat, cx) {
     }
   }
   if (chat.gatedFeature?.()||chat.featureRecord?.creation||chat.t?.labels?.["herdr.feature.start"]) return;
-  if (chat.kind !== "codex" || chat.companion || chat.thread || !chat.dflt?.home || !chat.path || chat.dfltFor!==`${chat.kind}|${chat.t?.foreground?.pid}`) return;
-  const session = sessionOf("codex", chat.path);
+  if (!["codex","claude"].includes(chat.kind) || chat.companion || chat.thread || !chat.dflt?.home || !chat.path || chat.dfltFor!==`${chat.kind}|${chat.t?.foreground?.pid}`) return;
+  const session = sessionOf(chat.kind, chat.path);
   const pane = panes().find(p => p.pane === chat.myPane());
   const space = spaces().find(s => s.tabs.some(t => t.id === pane?.tab));
   if (!session || !space || space.machine) return;
   const tab = space.tabs.find(t => t.id === pane.tab);
-  const row = { ...(feature ? { feature } : {}), kind: "codex", home: chat.dflt.home, session, space: space.id, title: tab?.name, argv: resumeArgv("codex", chat.argv ?? ["codex"], session) };
+  const row = { ...(feature ? { feature } : {}), kind: chat.kind, home: chat.dflt.home, session, space: space.id, title: tab?.name, argv: resumeArgv(chat.kind, chat.argv ?? [chat.kind], session) };
   const signature = JSON.stringify(row);
   if (signature === chat.historySaved || chat.historySaving) return;
+  const address=chat.addr,path=chat.path,pid=chat.t?.foreground?.pid;
   chat.historySaving = true;
   cx.spawn(async () => {
     try {
+      if(chat.addr!==address||chat.path!==path||chat.kind!==row.kind||chat.dflt?.home!==row.home||chat.t?.foreground?.pid!==pid||chat.machine||chat.thread)return;
       const r = await exec("python3", [helper(), "capture", signature]);
       if (r.code === 0) {
         chat.historySaved = signature;

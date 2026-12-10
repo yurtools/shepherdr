@@ -91,7 +91,7 @@ def local_population(core, t, *, successor=None):
             kind = R.foreground_kind(k)
             C.require(kind, 'Another provider foreground is uncertain.')
             if kind == info['kind']:
-                sid, log = R.session_of(k['foreground']['pid'],strict=True,kind=kind)
+                sid, log = R.session_for(k,kind)
                 C.require(sid and log and sid != info['session'], 'Cannot rule out another copy of the saved session.')
     after,_ = B.local_rows(core)
     C.require({a:B.stable(k) for a,k in after.items()} == {a:B.stable(k) for a,k in listed.items()},
@@ -103,7 +103,7 @@ def resume_args(core, owner, root, t):
     rec = proof['record']
     argv = R.saved_account(rec)
     C.require(os.path.isdir(rec['cwd']), 'The exact saved work folder is missing.')
-    if rec['kind'] == 'claude':
+    if rec['kind'] == 'claude' and not R.registry_marked(argv):
         argv = ['env','CLAUDE_CONFIG_DIR='+L.default_account('claude',argv),*argv]
     cmd = R.resume_argv(rec['kind'],argv,rec['session'])
     hello = core.call('hello',{'generation':B.GENERATION,'framed':False})
@@ -194,13 +194,15 @@ def successor(core,owner,root,t):
     rec = B.capture(k,owner)
     saved = t['proof']['record']
     C.require(rec['session'] == saved['session'] and rec['kind'] == saved['kind'] and rec['cwd'] == saved['cwd'] and
-              os.path.realpath(B.account(rec)) == os.path.realpath(B.account(saved)), 'The resumed provider session/account did not match.')
+              (R.account_identity(rec['argv'],rec.get('log'))==R.account_identity(saved['argv'],saved.get('log'))
+               if R.registry_marked(rec['argv']) or R.registry_marked(saved['argv'])
+               else os.path.realpath(B.account(rec)) == os.path.realpath(B.account(saved))), 'The resumed provider session/account did not match.')
     local_population(core,t,successor=addr)
     if intent['parent']:
         report,_,targets = C.observe(core,owner,root)
         C.require(report['owner']==intent['owner'] and intent['parentProof'] in targets, 'The owning Assistant changed during Worker resume.')
     C.require(B.detail_stamp(B.get(core,addr)) == B.detail_stamp(k) and B.instance(k) == inst and
-              R.session_of(k['foreground']['pid'],strict=True,kind=rec['kind']) == (rec['session'],rec['log']) and
+              R.session_for(k,rec['kind']) == (rec['session'],rec['log']) and
               C.check_owner(core,intent['owner']), 'The resumed provider changed during verification.')
     return k,rec,inst
 

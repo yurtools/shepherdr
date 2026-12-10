@@ -23,7 +23,7 @@ from . import admission
 from .base import HOME, STORE, hc_json, now, run, SHELLS, Fail
 from .agents import agent_running, status_word
 from .sessions import session_of
-from .settings import ASSISTANT_TEMPLATES, bind_account, validate_account, codex_launch, codex_home
+from .settings import ASSISTANT_TEMPLATES, bind_account, validate_account, codex_launch, codex_home, claude_home, account_identity, registry_marked, registry_binding, observed_registry, agent_index
 from .launch import CLEAN_ENV
 
 LABEL = "herdr.resume"
@@ -58,18 +58,28 @@ def base_argv(argv):
     """(kind, argv) for starting the agent in `argv` again: from its claude or codex word on, without
     what resumed a conversation or its first message (core/agents.js freshArgv), or (None, None)."""
     argv = list(argv or [])
-    at = next((i for i, a in enumerate(argv) if (i == 0 or not str(a).startswith("-")) and kind_of(a)), None)
-    if at is None:
-        return None, None
-    kind, rest, out = kind_of(argv[at]), argv[at + 1:], [argv[at]]
-    if kind == "codex":
-        account = next((x for x in argv[:at] if x.startswith("CODEX_HOME=")), None)
-        clear = []
-        for i in range(at - 1):
-            if argv[i] == "-u" and argv[i + 1] in ("CODEX_HOME", "CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_SQLITE_HOME"):
-                clear += ["-u", argv[i + 1]]
-        if account or clear:
-            out = ["env", *clear, *([account] if account else []), argv[at]]
+    bound=registry_binding(argv,wrapped=True) if registry_marked(argv) else None
+    if bound:
+        start,at,binding=bound
+        if argv[start:at+1]!=binding["prefix"]:
+            raise Fail("The selected installation's saved launch arguments are unavailable.")
+        kind,rest,out=binding["agent"],argv[at+1:],list(binding["prefix"])
+    else:
+        at = next((i for i, a in enumerate(argv) if (i == 0 or not str(a).startswith("-")) and kind_of(a)), None)
+        if at is None:
+            return None, None
+        kind, rest, out = kind_of(argv[at]), argv[at + 1:], [argv[at]]
+        if kind == "codex":
+            account = next((x for x in argv[:at] if x.startswith("CODEX_HOME=")), None)
+            clear = []
+            for i in range(at - 1):
+                if argv[i] == "-u" and argv[i + 1] in ("CODEX_HOME", "CODEX_API_KEY", "OPENAI_API_KEY", "CODEX_ACCESS_TOKEN", "CODEX_SQLITE_HOME"):
+                    clear += ["-u", argv[i + 1]]
+            if account or clear:
+                out = ["env", *clear, *([account] if account else []), argv[at]]
+        if kind=="claude":
+            account=next((x for x in argv[:at] if x.startswith("CLAUDE_CONFIG_DIR=")),None)
+            if account:out=["env",account,argv[at]]
     i = 0
     while i < len(rest):
         a = rest[i]
@@ -107,7 +117,7 @@ def resume_argv(kind, argv, session, message=None):
     tail = [message] if message else []
     if kind == "claude":
         return [*argv, "--resume", session, *tail]
-    at = next(i for i, word in enumerate(argv) if kind_of(word) == "codex")
+    at = agent_index(argv)
     return [*argv[:at + 1], "resume", *argv[at + 1:], session, *tail]
 
 
@@ -185,16 +195,20 @@ def record_of(k):
         return None
     # Its launch argv says how it started (in the person's shell, as a task's agent, or not); one typed
     # into a shell (argv: the shell) has only its process's.
-    kind, argv = base_argv(k.get("argv"))
+    try:
+        bound=observed_registry(k)
+        kind, argv = base_argv(k.get("argv"))
+    except Fail:
+        return None
     launch = k.get("argv") or []
     shell = any(os.path.basename(str(a)) in SHELLS for a in launch[:launch.index(argv[0])]) if kind else True
     if not kind:
         kind, argv = base_argv(fg.get("argv"))
         if kind:
             argv[0] = kind
-    if not kind:
+    if not kind or kind=="claude" and not bound and claude_home(argv)!=os.path.join(HOME,".claude"):
         return None
-    sid, log = session_of(pid)
+    sid, log = session_of(pid,strict=True,kind=kind,home=bound["home"]) if bound else session_of(pid)
     if not sid:
         return None
     if kind == "codex" and not any(x.startswith("CODEX_HOME=") for x in argv):
@@ -208,8 +222,12 @@ def record_of(k):
                 account = str(log).rsplit("/sessions/", 1)[0]
         if account:
             argv = ["env", "CODEX_HOME=" + account, *argv]
-    return {"kind": kind, "session": sid, "log": log, "argv": argv, "cwd": fg.get("cwd") or k.get("cwd"),
+    rec={"kind": kind, "session": sid, "log": log, "argv": argv, "cwd": fg.get("cwd") or k.get("cwd"),
             "pid": k.get("pid"), "working": status_word(k) in ("working", "blocked"), "shell": shell}
+    if bound:
+        try:saved_account(rec)
+        except Fail:return None
+    return rec
 
 
 def task_of(k):
@@ -226,7 +244,8 @@ def task_record(k, t):
     """A task agent with no record of its own: the session its task recorded (sessions.refresh_sessions)."""
     from .launch import own_argv
     a = next((a for a in (t.get("agents") or []) + (t.get("reviewers") or []) if a.get("address") == k["address"]), None)
-    kind, argv = base_argv((a or {}).get("argv"))
+    try:kind, argv = base_argv((a or {}).get("argv"))
+    except Fail:return None
     if not kind:
         return None
     if (k.get("labels") or {}).get("herdr.role") != "reviewer":
@@ -283,6 +302,12 @@ def plan(k, rec, running):
         if not bare_shell(k):
             return None
         rec = task_record(k, task) if task else None
+    if rec and registry_marked(rec.get("argv")):
+        saved_account(rec)
+        # A shell paste leaves the holder's old argv in the core. Until
+        # post-paste capture can verify the marked identity, use deliberate
+        # exact-session restart (new owner launch) instead.
+        raise Fail("Automatic shell recovery of this registered installation is unavailable. Use deliberate Resume.")
     if rec and rec.get("session") and rec["session"] in running:
         return ("running", None, False)
     if rec and rec.get("session") and rec.get("log") and os.path.isfile(rec["log"]):
@@ -382,7 +407,10 @@ def restore_back(back, running, report):
                 FT.parent(task,task["space"])
             except Fail:
                 continue
-        step = plan(k, rec, running)
+        try:step = plan(k, rec, running)
+        except Fail as error:
+            report.setdefault("revive_failed",[]).append({"terminal":k["address"],"why":str(error)})
+            continue
         if not step:
             continue
         how, argv, direct = step
@@ -446,16 +474,45 @@ def saved_account(rec):
     sid = rec.get("session")
     if not isinstance(sid,str) or not re.fullmatch(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}",sid):
         raise Fail(UNREADY)
+    binding=registry_binding(argv) if registry_marked(argv) else None
     parsed, base = base_argv(argv)
     if parsed != kind or base != argv:
         raise Fail(UNREADY)
+    if binding:
+        selected=binding[2]
+        root=selected["home"]
+        if os.path.realpath(log)!=log or not log.startswith(os.path.join(root,"sessions" if kind=="codex" else "projects")+os.sep):
+            raise Fail("The exact saved recording is outside the selected account.")
+        if kind=="claude":
+            # Main project recording, not a subagent log or a path inferred
+            # from the provider's cwd naming convention.
+            if os.path.basename(log)!=sid+".jsonl" or os.path.dirname(os.path.dirname(log))!=os.path.join(root,"projects"):
+                raise Fail(UNREADY)
+            try:
+                from pathlib import Path
+                candidates=list(Path(root,"projects").glob("*/"+sid+".jsonl"))
+                if candidates!=[Path(log)]:raise ValueError()
+                with open(log,"rb") as stream:
+                    budget=1024*1024
+                    for _ in range(256):
+                        raw=stream.readline(budget+1);budget-=len(raw)
+                        if not raw or budget<0 or not raw.endswith(b"\n"):break
+                        row=json.loads(raw)
+                        if row.get("isSidechain") or row.get("sessionId") is None:continue
+                        if row["sessionId"]!=sid:raise ValueError()
+                        if row.get("cwd") is None:continue
+                        if row["cwd"]!=rec.get("cwd"):raise ValueError()
+                        return argv
+            except (OSError,ValueError,TypeError,AttributeError):
+                pass
+            raise Fail("The exact saved Claude session or project could not be verified.")
     if kind == "codex":
         homes = [a[11:] for a in argv if a.startswith("CODEX_HOME=")]
         if len(homes) != 1 or not os.path.isabs(homes[0]) or not os.path.isdir(homes[0]) or not os.path.realpath(log).startswith(os.path.realpath(os.path.join(homes[0], "sessions")) + os.sep):
             raise Fail("The saved Codex account cannot be verified on this machine.")
         # No guessed profile or credentials inherited from the holder.
         validate_account(argv)
-        if homes[0] != os.path.join(HOME, ".codex"):
+        if not binding and homes[0] != os.path.join(HOME, ".codex"):
             try:
                 with open(os.path.join(os.environ.get("HERDR_APP_HOME") or os.path.join(HOME,".config","herdr-app"),"data","agent-profiles.json")) as stream:
                     profiles = [p for p in json.load(stream).get("profiles", []) if p.get("agent") == "codex" and p.get("home") == homes[0]]
@@ -473,6 +530,7 @@ def saved_account(rec):
                 raise ValueError()
         except (OSError, ValueError, AttributeError):
             raise Fail(UNREADY)
+        if binding:return argv
         at = next(i for i,a in enumerate(argv) if kind_of(a) == kind)
         return [*codex_launch(homes[0])[:-1], *argv[at:]]
     # Claude has one supported default account in this workspace. Don't infer a
@@ -482,12 +540,18 @@ def saved_account(rec):
         raise Fail("The saved Claude Code account or project cannot be verified.")
     return argv
 
+def session_for(k,kind):
+    bound=observed_registry(k)
+    if bound and bound["agent"]!=kind:raise Fail(UNREADY)
+    return session_of(k["foreground"]["pid"],strict=True,kind=kind,home=bound["home"]) if bound else session_of(k["foreground"]["pid"],strict=True,kind=kind)
+
 def capture_remote(k, core):
     kind = foreground_kind(k)
     if not kind:
         raise Fail(UNREADY)
     pid = k["foreground"]["pid"]
-    sid, log = session_of(pid, strict=True, kind=kind)
+    bound=observed_registry(k)
+    sid,log=session_of(pid,strict=True,kind=kind,home=bound["home"]) if bound else session_of(pid,strict=True,kind=kind)
     rec = record_of(k)
     if not rec or not sid or (sid,log) != (rec.get("session"),rec.get("log")) or rec.get("kind") != kind or rec.get("cwd") != k.get("cwd"):
         raise Fail(UNREADY)
@@ -501,7 +565,7 @@ def capture_remote(k, core):
         # original record with an unrelated conversation or account. A /clear
         # inside the same live process is the person's deliberate new session.
         if previous.get("how") or previous.get("pid") != rec["pid"] or previous.get("agent_pid") != pid:
-            if previous.get("kind") != kind or previous.get("session") != sid or (kind == "codex" and codex_home(previous.get("argv") or []) != codex_home(rec["argv"])):
+            if previous.get("kind") != kind or previous.get("session") != sid or (account_identity(previous.get("argv") or [],previous.get("log")) != account_identity(rec["argv"],rec.get("log"))):
                 raise Fail(UNREADY)
     return rec
 
@@ -576,10 +640,12 @@ def _remote_session_impl(request, feature_authorized=False, feature_home=None):
     if not restarted(k) or not bare_shell(k) or (k.get("foreground") or {}).get("name") not in ("bash","sh","zsh","dash","ksh") or not rec or not rec.get("pid") or rec["pid"] == k.get("pid") or rec.get("how") or rec.get("core") != core or rec.get("created") != k.get("created_ms") or rec.get("owner") != ownership(k) or rec.get("cwd") != k.get("cwd") or rec.get("cwd") != (k.get("foreground") or {}).get("cwd") or not os.path.isdir(rec["cwd"]):
         raise Fail(UNREADY)
     argv = saved_account(rec)
+    if registry_marked(argv):
+        raise Fail("Exact remote recovery of this registered installation requires a deliberate verified Resume.")
     # A native Feature's owner preflight chose the explicit default Claude
     # account. A recovered holder's inherited CLAUDE_CONFIG_DIR is not proof
     # of that account. Keep the accepted exact-session launch, bind its home.
-    if feature_authorized and rec['kind'] == 'claude':
+    if feature_authorized and rec['kind'] == 'claude' and not registry_marked(argv):
         if feature_home != os.path.join(HOME, '.claude'):
             raise Fail(UNREADY)
         argv = ['env', 'CLAUDE_CONFIG_DIR=' + feature_home, *argv]

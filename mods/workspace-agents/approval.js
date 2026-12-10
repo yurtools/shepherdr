@@ -1,5 +1,5 @@
 import { appHome, exec, openOverlay } from 'herdr';
-export const APPROVAL_MODES=[['manual','Ask me'],['rules','Approved rules'],['assistant','Independent review'],['codex-review','Codex Auto-review']];
+export const APPROVAL_MODES=[['manual','Ask me'],['rules','Approved rules'],['assistant','Independent review'],['codex-review','Native Auto-review']];
 export async function approvalCall(command,args=[],on=null){
  const r=await exec('python3',[`${appHome()}/mods/chat/approval-policy.py`,command,...args],{on,timeout:20000});
  let out;try{out=JSON.parse(r.stdout);}catch{throw new Error(r.stderr||'Approval settings could not be read.');}

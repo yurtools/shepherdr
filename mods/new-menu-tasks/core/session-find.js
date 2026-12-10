@@ -135,7 +135,17 @@ def discover(kind, pid):
         except (OSError, subprocess.CalledProcessError):
             continue
         if kind == "claude":
-            root = (Path.home() / ".claude").resolve()
+            # A configured Claude account is identified by this process's own
+            # config-directory setting, not by scanning other account homes.
+            root = Path.home() / ".claude"
+            if Path("/proc/self/stat").exists():
+                env = (Path("/proc") / str(p) / "environ").read_bytes().split(b"\0")
+                own = next((os.fsdecode(value.split(b"=", 1)[1]) for value in env if value.startswith(b"CLAUDE_CONFIG_DIR=")), None)
+                if own is not None:
+                    if not Path(own).is_absolute():
+                        raise ValueError("invalid Claude account home")
+                    root = Path(own)
+            root = root.resolve()
             registry = root / "sessions" / (str(p) + ".json")
             if not registry.is_file():
                 continue
@@ -222,16 +232,20 @@ export function foundLog(result) {
 
 export const FIND = `
 kind="$1"; pid="$2"
-if [ "$3" = receipt ]; then
+if [ "$3" = receipt ] || [ "$kind" = claude ]; then
   # The receipt needs only stdlib. Linux's system interpreter avoids a
   # user's version-manager shim on every healthy read; don't use macOS's
   # potentially uninstalled system developer-tools stub.
   py=python3
   [ -r /proc/self/stat ] && [ -x /usr/bin/python3 ] && py=/usr/bin/python3
-  exec "$py" -S - "$kind" "$pid" <<'SHEP_FIND_RECEIPT'
+  exec "$py" -S - "$kind" "$pid" "$3" <<'SHEP_FIND_RECEIPT'
 ${FIND_RECEIPT}
 try:
-    print(json.dumps(discover(sys.argv[1], int(sys.argv[2])), separators=(",", ":")))
+    result = discover(sys.argv[1], int(sys.argv[2]))
+    if sys.argv[3] == "receipt":
+        print(json.dumps(result, separators=(",", ":")))
+    else:
+        print(result[5] if isinstance(result, list) else result or "")
 except Exception:
     sys.exit(1)
 SHEP_FIND_RECEIPT

@@ -6,6 +6,8 @@
 // The web follows the device's light or dark (the window follows Herdr's theme): no page of its own here. A phone
 // lists the pages in one rounded group, as iOS's Settings does, and a tap pushes one over the list; a wider screen
 // keeps the list down its side.
+import { AgentCatalogPanel } from './screens/AgentCatalog.tsx'
+import { ApprovalSettings } from './screens/ApprovalSettings.tsx'
 import clsx from 'clsx'
 import { ModelButton, openRole } from './screens/Role.tsx'
 import { MachineDetails } from './MachineDetails.tsx'
@@ -749,6 +751,8 @@ function PageBody({ page, phone, set, refused, clear, hint }: { page: Page; phon
       </div>
       {page.vault && page.level ? <SecretsPage level={page.level} page={page} phone={phone} /> : null}
       {page.View ? <page.View phone={phone} /> : null}
+      {page.name === 'Agents' && page.level === 'all' ? <AgentCatalogPanel /> : null}
+      {page.name === 'Agents' && page.level ? <ApprovalSettings key={page.level} level={page.level} roleKey={JSON.stringify(page.rows.filter(r=>r.agent).map(r=>r.agent?.sel))} /> : null}
       {groups.map(({ name, rows }, g) => {
         const Group = name === 'Access and limits' ? 'details' : 'div'
         // a machine's block (Settings › Machines): its name, then its health and plans, then its rows

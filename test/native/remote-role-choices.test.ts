@@ -1,3 +1,4 @@
+import {fixtureCatalog,fixtureResolve} from "../fixtures/agent-catalog";
 import { beforeEach, expect, mock, test } from 'bun:test';
 import { fakeHerdr } from '../../service/fake-herdr';
 import { fakeGpuiKit, fakeGpuiBase, built, byId, handler } from '../../service/fake-gpui';
@@ -21,9 +22,19 @@ mock.module('herdr',()=>fakeHerdr({
  panes:()=>[],terminals:()=>[],shared:(k:string)=>state.get(k),setShared:(k:string,v:any)=>state.set(k,v),
  theme:()=>new Proxy({},{get:()=> '#404040'}),openOverlay:(v:any)=>overlays.push(v),settings:()=>({zoom:1}),window:()=>({platform:'linux'}),
  readTextFile:async (path:string)=>path.endsWith('settings.json')||path.endsWith('shepherdr.json')?JSON.stringify(cfg):'{}',
- knownAgents:async (opts:any)=>{const m=opts?.on??null;calls.push(['catalog',m]);await hold.get(m);if(failures.has(m))throw new Error('disconnected');return catalogs.get(m)??[];},
+ knownAgents:async (opts:any)=>{const m=opts?.on??null;if(failures.has(m))throw Error('disconnected');return catalogs.get(m)??[];},
  exec:async (bin:string,args:string[],opts:any)=>{
   const m=opts?.on??null;
+  if(bin==='herdr-task'&&args[0]==='agent-catalog'){
+   calls.push([args[1]==='list'?'catalog':'resolve',m]);await hold.get(m);
+   if(failures.has(m))return {code:1,stdout:'{"error":"Could not check agents on this machine"}',stderr:''};
+   const catalog=fixtureCatalog(catalogs.get(m)??[],profiles.get(m)??[]);
+   if(args[1]==='list')return okay(catalog);
+   if(args[1]!=='resolve'){calls.push(['mutation',m,args[1],JSON.parse(args[2])]);return okay(catalog);}
+   const result=fixtureResolve(catalog,JSON.parse(args[2]));
+   return result?okay(result):{code:1,stdout:'{"error":"Assigned agent/account unavailable"}',stderr:''};
+  }
+
   if(bin==='sh'&&args[2]==='managed-admission'){
    const req=JSON.parse(args[3]),owner=m?'core-'+m:'fixture-local';
    calls.push(['admission',m,req.op]);
@@ -89,7 +100,7 @@ test('linked Manager settings show remote Codex, not local Claude or the local-o
  const {view,settle}=begin();await settle();
  expect(calls.filter(c=>c[0]==='catalog')).toEqual([['catalog','remote-a']]);
  expect(Object.keys(view.data.menus)).toEqual(['codex']);
- expect(view.data.profiles).toEqual([]);
+ expect(view.data.profiles.filter((p:any)=>p.available).map((p:any)=>p.id)).toEqual(["builtin-codex-default"]);
  expect(view.roles.coordinator.sel).toEqual(missing); // never silently change a saved account
 });
 test('switching from local to linked space reloads its own catalog instead of reusing local choices',async()=>{
@@ -97,7 +108,7 @@ test('switching from local to linked space reloads its own catalog instead of re
  expect(Object.keys(view.data.menus)).toEqual(['claude','codex']);
  view.pickScope(manager.id,cx);await settle();
  expect(Object.keys(view.data.menus)).toEqual(['codex']);
- expect(view.data.profiles).toEqual([]);
+ expect(view.data.profiles.filter((p:any)=>p.available).map((p:any)=>p.id)).toEqual(["builtin-codex-default"]);
 });
 const t:any=new Proxy({},{get:()=> '#404040'});
 function texts(e:any):string[]{return typeof e==='string'?[e]:e?.kids?.flatMap(texts)??[];}
@@ -109,16 +120,16 @@ test('missing account is visible, cancellation makes no write, explicit primary 
  expect(texts(S.modelButton(t,c,{},cx))).toContain('Assigned account unavailable');
  const profile=byId('profile-'+c.key)!;
  handler(profile,'on_click')!({},cx);
- expect(overlays.at(-1).props.options).toEqual([{id:'',label:'Codex'}]);
+ expect(overlays.at(-1).props.options).toEqual([{id:'builtin-codex-default',label:'Codex · codex default · codex'}]);
  // Merely opening and dismissing the popup is not a new assignment.
  view.saveRoles(cx);await settle();expect(cfg.spaces[manager.id].coordinator).toEqual(missing);
  state.set('newspace.pick',{key:c.key,field:'profile',value:'local-account',at:1});
  S.modelButton(t,c,{},cx);after.splice(0).forEach(f=>f(cx));view.saveRoles(cx);await settle();
  expect(cfg.spaces[manager.id].coordinator).toEqual(missing); // stale/unknown ID is never primary
- state.set('newspace.pick',{key:c.key,field:'profile',value:'',at:2});
+ state.set('newspace.pick',{key:c.key,field:'profile',value:'builtin-codex-default',at:2});
  S.modelButton(t,c,{},cx);after.splice(0).forEach(f=>f(cx));view.saveRoles(cx);await settle();
  const selected=cfg.spaces[manager.id]?.coordinator??cfg.everywhere.coordinator;
- expect(selected).toEqual({...missing,profile:null});
+ expect(selected).toEqual({...missing,profile:'builtin-codex-default',installation:'builtin-codex'});
  expect(cfg.everywhere.coordinator).toEqual(primary);
  expect(await C.openCoordinator(manager,true)).toBe('remote-a/tab');
  expect(runs).toHaveLength(1);
@@ -133,15 +144,15 @@ test('missing account is visible, cancellation makes no write, explicit primary 
 });
 
 test('unavailable explicit named account is refused before writing a template or starting anything',async()=>{
- await expect(R.startRole(request(missing))).rejects.toThrow('assigned account profile is unavailable');
+ await expect(R.startRole(request(missing))).rejects.toThrow('Assigned agent/account unavailable');
  expect(written).toEqual([]);expect(runs).toEqual([]);
- expect(calls.filter(c=>c[0]==='profiles')).toEqual([['profiles','remote-a']]);
+ expect(calls.filter(c=>c[0]==='resolve')).toEqual([['resolve','remote-a']]);
 });
 
 test('a matching named account resolves its home only on the target machine',async()=>{
  profiles.set('remote-a',[account('local-account','/different-remote-home')]);
  const {view,settle}=begin();await settle();
- expect(view.data.profiles.map((x:any)=>x.home)).toEqual(['/different-remote-home']);
+ expect(view.data.profiles.filter((x:any)=>x.id==='local-account').map((x:any)=>x.home)).toEqual(['/different-remote-home']);
  expect(S.choiceIssue(view.data,view.roles.coordinator.sel)).toBeNull();
  expect(await R.startRole(request(missing))).toBe('remote-a/t1');
  expect(written[0][1]).toContain('CODEX_HOME=/different-remote-home');
@@ -197,7 +208,7 @@ test('offline, failed catalog and reconnect stay distinct; reconnect looks up th
 test('explicit unsupported, missing and failed agent checks cannot write or launch a role',async()=>{
  catalogs.set('remote-a',[row('other-agent'),row('codex')]);
  await expect(R.startRole(request({agent:'other-agent',model:'x'}))).rejects.toThrow('not supported for this role');
- await expect(R.startRole(request({agent:'claude'}))).rejects.toThrow('not installed on this machine');
+ await expect(R.startRole(request({agent:'claude'}))).rejects.toThrow('assigned agent is not installed');
  failures.add('remote-a');
  await expect(R.startRole(request(primary))).rejects.toThrow('Could not check agents on this machine');
  expect(written).toEqual([]);expect(runs).toEqual([]);
@@ -229,7 +240,7 @@ test('a slow reply from a different remote cannot replace the current machine or
 test('a reply from an earlier scope and delayed save cannot change the newly selected space',async()=>{
  const {view,settle,cx,after}=begin();await settle();
  const c=view.roles.coordinator;S.modelButton(t,c,{},cx);
- state.set('newspace.pick',{key:c.key,value:'',field:'profile',at:1});
+ state.set('newspace.pick',{key:c.key,value:'builtin-codex-default',field:'profile',at:1});
  S.modelButton(t,c,{},cx); // defer reply to after the scope changes
  view.pickScope(other.id,cx);await settle();
  after.splice(0).forEach(f=>f(cx));view.saveRoles(cx);await settle();
@@ -261,4 +272,45 @@ test('local initial instructions keep their existing deferred delivery receipt',
   expect(await R.startRole(spec)).toBe('t1');
   expect(R.roleStart(spec)?.task).toBe(spec.task);
   expect(state.get('workspace.role.first')?.t1.text).toContain(spec.task);
+});
+
+
+test('registry management is machine-scoped and sends only explicit metadata mutations',async()=>{
+ const {view,settle,cx}=begin();await settle();
+ const {agentRegistrySection}=await import('../../mods/shepherdr-settings/agent-registry-section.js');
+ built.length=0;agentRegistrySection(view,t,cx);
+ const probe=handler(byId('registry-probe-builtin-codex')!,'on_click')!;
+ probe({},cx);await settle();
+ expect(calls).toContainEqual(['mutation','remote-a','probe',{id:'builtin-codex'}]);
+ built.length=0;agentRegistrySection(view,t,cx);
+ const disable=handler(byId('registry-disable-builtin-codex-default')!,'on_click')!;
+ const oldAdd=handler(byId('registry-add-account')!,'on_click')!;
+ disable({},cx);await settle();
+ expect(calls).toContainEqual(['mutation','remote-a','disable-account',{id:'builtin-codex-default'}]);
+ view.pickScope(other.id,cx);await settle();oldAdd({},cx);
+ expect(view.registryEdit).toBeFalsy();
+ built.length=0;agentRegistrySection(view,t,cx);handler(byId('registry-add-account')!,'on_click')!({},cx);
+ const values={id:'work',name:'Claude work',home:'/fake/claude',executable:''};
+ for(const [key,value] of Object.entries(values))view.registryEdit.fields[key]={value:()=>value};
+ built.length=0;agentRegistrySection(view,t,cx);
+ handler(byId('registry-install-pick-builtin-claude')!,'on_click')!({},cx);
+ built.length=0;agentRegistrySection(view,t,cx);handler(byId('registry-save')!,'on_click')!({},cx);await settle();
+ expect(calls).toContainEqual(['mutation','remote-b','save-account',{id:'work',name:'Claude work',agent:'claude',enabled:true,home:'/fake/claude',installation:'builtin-claude'}]);
+ expect(runs).toEqual([]);
+});
+
+
+test('Native Auto-review controls use exact role capability and show inherited unsupported status',async()=>{
+ const {view,settle,cx}=begin(local.id);await settle();
+ const {approvalsSection}=await import('../../mods/shepherdr-settings/approval-section.js');
+ view.cfg.everywhere.approvals={mode:'codex-review'};
+ view.roles.coordinator.sel={agent:'codex',profile:'builtin-codex-default',installation:'builtin-codex'};
+ view.roles.worker.sel={agent:'claude',profile:'builtin-claude-default',installation:'builtin-claude'};
+ view.roles.feature.sel={agent:'codex',profile:'missing',installation:'builtin-codex'};
+ built.length=0;
+ const section=approvalsSection(view,t,cx);
+ expect(handler(byId('approval-mode-coordinator-codex-review')!,'on_click')).toBeFunction();
+ expect(handler(byId('approval-mode-worker-codex-review')!,'on_click')).toBeUndefined();
+ expect(handler(byId('approval-mode-feature-codex-review')!,'on_click')).toBeUndefined();
+ expect(texts(section).some(text=>text.includes('Native Auto-review is unavailable for:')&&text.includes('worker')&&text.includes('feature'))).toBe(true);
 });

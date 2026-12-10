@@ -16,7 +16,7 @@ from . import sandbox, feature_tasks as FT
 from .base import Fail, git, guard, now, run, STORE, stop_note, VERSION
 from .settings import (
     agent_argv, agent_key, bare, merge_policy, review_limits, set_opts, settings_block, settings_for, space_base,
-    task_settings, worker_argv, worktrees_on, bind_account, codex_home, validate_account,
+    task_settings, worker_argv, worktrees_on, bind_account, codex_home, validate_account, account_identity, registry_marked,
 )
 from .agents import (
     agent_log, agent_running, background_jobs, busy_again, detail, fit, LINE_MAX, live_agents, ready_turns, STATUSES, SUMMARY_MAX,
@@ -1042,8 +1042,18 @@ def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None
         (prev["argv"] if keep else worker_argv(s, t, space))
     argv = bind_account(argv, prev.get("log") if keep and not (argv_json or key) else None)
     same = prev and agent_key(argv) == prev.get("agent")
-    if same and agent_key(argv) == "codex":
-        same = codex_home(argv) == codex_home(prev.get("argv") or [], prev.get("log"))
+    if same and agent_key(argv) in ("codex","claude"):
+        try:same = account_identity(argv) == account_identity(prev.get("argv") or [], prev.get("log"))
+        except Fail:
+            # A deliberate new selection may hand off, but never reuse the
+            # old session when its installation/account is no longer valid.
+            same=False
+    if same and prev.get("session") and registry_marked(argv):
+        from . import revive
+        folder=folder_for(s,t)
+        kind,base=revive.base_argv(argv)
+        revive.saved_account({"kind":kind,"argv":base,"session":prev["session"],"log":prev.get("log"),"cwd":folder})
+
     res = resume_argv(argv, prev["session"], folder_for(s, t)) if same and prev.get("session") else None
     if res:
         a = launch(s, t, argv, space, message or nudge, parent=parent, resume=res)

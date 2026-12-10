@@ -10,10 +10,11 @@ import { approvalArgv } from "./approval.js";
 
 import { exec, hc, appHome } from "herdr";
 // The rules (names, menus, argv) are core/agents.js, shared with the web app.
-import { DEFAULTS, parseDefaults, profileLaunch } from "./core/agents.js";
+import { DEFAULTS, parseDefaults, agentAt, profileLaunch } from "./core/agents.js";
 import { chatLabel } from "./core/spaces.js";
 import { managedCodexResume, restartRole } from './core/role-restart.js';
 import { terminalStamp } from './core/remote-session.js';
+import { validateCatalogResolution } from "./core/agent-catalog.js";
 export * from "./core/agents.js";
 
 export async function defaults(kind, machine, opts = {}) {
@@ -51,20 +52,38 @@ export async function restart(t, built, pane) {
 }
 
 
-// Profiles are machine-local. Only their IDs belong in synchronized role choices.
-export async function profiles(machine = null) {
-  const r = await exec("sh", ["-c", "f=\"${HERDR_APP_HOME:-$HOME/.config/herdr-app}/data/agent-profiles.json\"; if [ -f \"$f\" ]; then cat \"$f\"; else printf '{\"profiles\":[]}'; fi"], { on: machine });
-  if (r.code !== 0) throw new Error("Cannot read agent profiles");
-  const data = JSON.parse(r.stdout);
-  return (Array.isArray(data?.profiles) ? data.profiles : []).filter((x) => x && typeof x.id === "string" && /^[\w-]+$/.test(x.id)
-    && x.agent === "codex" && typeof x.home === "string" && x.home.startsWith("/") && !/[\0\r\n]/.test(x.home));
+// Registry metadata is machine-local. Only stable IDs belong in synchronized role choices.
+export async function catalogCall(operation,payload=null,machine=null) {
+  const r=await exec("herdr-task",["agent-catalog",operation,...(payload===null?[]:[JSON.stringify(payload)])],{on:machine,timeout:15000});
+  let out;try{out=JSON.parse(r.stdout);}catch{}
+  if(r.code!==0||!out||out.error)throw new Error(out?.error||"Cannot read the agent catalog on this machine.");
+  if(operation!=="resolve"&&(out.version!==2||!Array.isArray(out.installations)||!Array.isArray(out.profiles)))
+    throw new Error("Invalid agent catalog on this machine.");
+  return out;
 }
-export async function profilePick(pick, machine = null) {
-  const launch = profileLaunch(pick, pick?.profile ? await profiles(machine) : []);
-  if (pick?.profile) {
-    const home = launch.find(x => x.startsWith("CODEX_HOME=")).slice(11);
-    const result = await exec("test", ["-d", home], { on: machine });
-    if (result.code !== 0) throw new Error("The assigned account profile is unavailable on this machine.");
-  }
-  return launch ? { ...pick, launch } : pick;
+export const catalog=machine=>catalogCall("list",null,machine);
+export async function profiles(machine=null){return (await catalog(machine)).profiles;}
+export async function profilePick(pick,machine=null) {
+  if(!pick?.agent)return pick;
+  // Unmarked stored choices predate the registry. Keep the stock invocation
+  // (including a not-yet-created default auth home); explicit new IDs are strict.
+  if(!pick.profile&&!pick.installation){const launch=profileLaunch(pick,[]);return launch?{...pick,launch}:pick;}
+  const request={agent:pick.agent,...(pick.profile?{profile:pick.profile}:{}),...(pick.installation?{installation:pick.installation}:{})};
+  const resolved=validateCatalogResolution(request,await catalogCall("resolve",request,machine));
+  return {...pick,launch:resolved.prefix,home:resolved.home,installation:resolved.installation,profile:resolved.profile,capabilities:resolved.capabilities};
+}
+
+
+// A live restart may keep its exact recorded invocation, but an agent/provider
+// change or a recorded registry identity must be resolved on the owner machine.
+export async function restartPick(pick,kind,argv,home,machine=null){
+  if(pick.agent!==kind||pick.profile||pick.installation)return profilePick(pick,machine);
+  const mark=k=>argv?.find(x=>x.startsWith(k+"="))?.slice(k.length+1);
+  const profile=mark("SHEPHERDR_AGENT_PROFILE"),installation=mark("SHEPHERDR_AGENT_INSTALLATION");
+  if(!profile&&!installation)return pick; // existing pre-registry session, not a fresh account choice
+  if(!profile||!installation)throw new Error("The existing agent identity cannot be verified.");
+  const resolved=await profilePick({...pick,profile,installation},machine);
+  if(resolved.home!==home||resolved.launch.at(-1)!==argv[agentAt(argv)])
+    throw new Error("The original agent account or executable changed.");
+  return resolved;
 }

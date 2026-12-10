@@ -47,7 +47,7 @@ def final_check(core, p, t, root):
     k = B.get(core, t['info']['address'])
     C.require(k.get('state') == 'live' and (k.get('foreground') or {}).get('name') not in base.SHELLS
               and C.detailed(k) == t['proof']['stamp'] and B.instance(k) == t['info']['observation']
-              and R.session_of(k['foreground']['pid'], strict=True, kind=t['info']['kind']) ==
+              and R.session_for(k,t['info']['kind']) ==
                   (t['info']['session'], t['proof']['record']['log']),
               'The running provider changed before the handoff request.')
     state = (k.get('status') or {}).get('state')

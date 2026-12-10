@@ -170,25 +170,168 @@ def worktrees_on(s, space=None):
     return s.loc["kind"] == "repo" and settings_for(s, space)["tasks"].get("worktrees") is not False
 
 
-def profile_launch(pick):
-    """Machine-local account binding. Missing named profiles fail instead of changing login."""
-    if pick.get("profile") in (None, ""):
+REGISTRY_INSTALLATION = "SHEPHERDR_AGENT_INSTALLATION"
+REGISTRY_PROFILE = "SHEPHERDR_AGENT_PROFILE"
+
+
+def selected_registry(pick):
+    """Explicit machine-local selection; no legacy/default fallback."""
+    if not pick or pick.get("profile") in (None, "") and pick.get("installation") in (None, ""):
         return None
-    path = os.path.join(os.environ.get("HERDR_APP_HOME") or os.path.join(HOME, ".config", "herdr-app"),
-                        "data", "agent-profiles.json")
+    from . import agent_registry
     try:
-        with open(path) as stream:
-            profiles = json.load(stream).get("profiles", [])
-        if not isinstance(profiles, list) or not isinstance(pick["profile"], str) or not re.fullmatch(r"[\w-]+", pick["profile"]):
-            raise ValueError("Invalid account profiles")
-        profile = next(x for x in profiles if isinstance(x, dict) and x.get("id") == pick["profile"])
-        home = profile["home"]
-        if (pick.get("agent") != "codex" or profile.get("agent") != "codex" or not isinstance(home, str)
-                or not os.path.isabs(home) or any(x in home for x in "\0\r\n") or not os.path.isdir(home)):
-            raise ValueError("Invalid Codex account profile")
-    except (OSError, ValueError, KeyError, StopIteration, TypeError, AttributeError) as error:
-        raise Fail("The assigned Codex account profile is unavailable on this machine") from error
-    return codex_launch(home)
+        bound = agent_registry.resolve(pick)
+        if not bound["capabilities"]["managed"]:
+            raise ValueError("Managed launch unavailable")
+        return bound
+    except (ValueError, OSError, KeyError, TypeError) as error:
+        raise Fail("The assigned agent installation or account profile is unavailable on this machine") from error
+
+
+def profile_launch(pick):
+    bound = selected_registry(pick)
+    return list(bound["prefix"]) if bound else None
+
+
+def registry_marked(argv):
+    return any(isinstance(a,str) and (REGISTRY_INSTALLATION+"=" in a or REGISTRY_PROFILE+"=" in a) for a in (argv or []))
+
+
+def registry_binding(argv, wrapped=False):
+    """Resolve only an exact, contiguous owner-generated prefix. A marker or
+    provider-like basename alone is not evidence. Wrapped argv is from the
+    core's own launch metadata, not the tool request.
+    """
+    if not registry_marked(argv):
+        return None
+    from . import agent_registry
+    candidates = []
+    if wrapped:
+        # Existing role templates use CLEAN_ENV followed by a literal exec.
+        # Do not execute or interpret shell expressions: only extract words
+        # from that final known generated command, then compare the complete
+        # resolved prefix below. Fish's known generated command is separate.
+        expanded=[]
+        for i,word in enumerate(argv):
+            if isinstance(word,str) and REGISTRY_INSTALLATION+"=" in word and REGISTRY_PROFILE+"=" in word:
+                if word.startswith("for v in $(env | sed -nE ") and "; export PATH; exec " in word:
+                    try:expanded.extend(shlex.split(word.rsplit("; export PATH; exec ",1)[1]))
+                    except ValueError as error:raise Fail("Invalid selected launch metadata") from error
+                    continue
+                if i>=2 and argv[i-1] in ("-ic","-lic") and os.path.basename(argv[i-2])=="fish" and word.endswith("; exec fish -i"):
+                    try:expanded.extend(shlex.split(word[:-len("; exec fish -i")]))
+                    except ValueError as error:raise Fail("Invalid selected launch metadata") from error
+                    continue
+            expanded.append(word)
+        argv=expanded
+    try:
+        for i, word in enumerate(argv):
+            if word != "env" or (i != 0 and not wrapped):
+                continue
+            tail = argv[i:]
+            at = agent_index(tail)
+            if at <= 0 or not os.path.isabs(tail[at]):
+                continue
+            prefix = tail[:at+1]
+            install = [a.split("=",1)[1] for a in prefix if a.startswith(REGISTRY_INSTALLATION+"=")]
+            profile = [a.split("=",1)[1] for a in prefix if a.startswith(REGISTRY_PROFILE+"=")]
+            if len(install)!=1 or len(profile)!=1:
+                continue
+            for agent in ("codex", "claude"):
+                try:
+                    bound = agent_registry.resolve({"agent":agent,"installation":install[0],"profile":profile[0]})
+                except agent_registry.RegistryError:
+                    continue
+                if bound.get("prefix")==prefix and bound.get("capabilities",{}).get("managed"):
+                    candidates.append((i, at+i, bound))
+        if len(candidates)!=1:
+            raise ValueError("Missing or ambiguous identity")
+        return candidates[0]
+    except (OSError,ValueError,TypeError,KeyError) as error:
+        raise Fail("The saved agent installation or account identity changed. No different account was selected.") from error
+
+
+def _process_stamp(pid):
+    # Linux /proc records bind a process lifetime (start-time ticks), not
+    # only a PID which may have been reused before the next observation.
+    if type(pid) is not int or pid<=0:raise ValueError("Missing process identity")
+    with open(f"/proc/{pid}/stat","rb") as stream:
+        raw=stream.read(8192)
+    end=raw.rfind(b")")
+    fields=raw[end+2:].split()
+    if end<0 or int(raw.split(b" ",1)[0])!=pid or len(fields)<20:
+        raise ValueError("Invalid process identity")
+    return int(fields[1]),int(fields[19])
+
+
+def _descendant_chain(root,pid):
+    chain={}
+    for _ in range(64):
+        if pid in chain:break
+        chain[pid]=stamp=_process_stamp(pid)
+        if pid==root:return chain
+        pid=stamp[0]
+        if pid<=0:break
+    raise ValueError("Foreground is not the original launch's descendant")
+
+
+def _selected_environment(pid,binding):
+    # Inspect only the finite, noncredential binding names. Never decode,
+    # retain, print, or forward any other environment value.
+    variable="CODEX_HOME" if binding["agent"]=="codex" else "CLAUDE_CONFIG_DIR"
+    wanted={REGISTRY_INSTALLATION:binding["installation"],REGISTRY_PROFILE:binding["profile"],variable:binding["home"]}
+    wanted={os.fsencode(k):os.fsencode(v) for k,v in wanted.items()}
+    with open(f"/proc/{pid}/environ","rb") as stream:
+        raw=stream.read(256*1024+1)
+    if len(raw)>256*1024:raise ValueError("Process environment is too large")
+    found={}
+    for entry in raw.split(b"\0"):
+        key,sep,value=entry.partition(b"=")
+        if sep and key in wanted:
+            if key in found:raise ValueError("Ambiguous process identity")
+            found[key]=value
+    return found==wanted
+
+
+def observed_registry(meta, session=None):
+    """Prove a selected provider foreground. A stock npm shim may exec a
+    native child; accept only a same-generation descendant with the selected
+    noncredential identity environment and exact home-owned session.
+    Other wrappers/platforms without proof remain visibly unavailable.
+    """
+    raw=meta.get("argv") or []
+    if not registry_marked(raw):
+        return None
+    binding=registry_binding(raw,wrapped=True)[2]
+    fg=meta.get("foreground") or {}
+    argv=fg.get("argv") or []
+    try:
+        kind=binding["agent"]
+        name=os.path.basename(fg.get("name") or "")
+        if not argv or not os.path.isabs(argv[0]):
+            raise ValueError("Foreground executable unavailable")
+        status=(meta.get("status") or {}).get("app")
+        if name not in (("codex",) if kind=="codex" else ("claude","claude-code")) or status and status not in (("codex",) if kind=="codex" else ("claude","claude-code")):
+            raise ValueError("Foreground provider changed")
+        if meta.get("state")!="live" or type(meta.get("created_ms")) is not int or meta["created_ms"]<=0:
+            raise ValueError("Missing core generation")
+        root,pid=meta.get("pid"),fg.get("pid")
+        direct=os.path.realpath(argv[0])==os.path.realpath(binding["executable"])
+        if not direct and (os.path.basename(argv[0]) not in ("codex","claude","claude-code") or root==pid):
+            raise ValueError("Unknown provider child")
+        chain=_descendant_chain(root,pid)
+        if not _selected_environment(pid,binding):raise ValueError("Selected account changed")
+        from . import sessions
+        sid,log=sessions.session_of(pid,strict=True,kind=kind,home=binding["home"])
+        if (not sid or not log or not os.path.isfile(log) or os.path.realpath(log)!=log or
+                not log.startswith(os.path.join(binding["home"],"sessions" if kind=="codex" else "projects")+os.sep)
+                or session is not None and sid!=session):
+            raise ValueError("Exact selected session is unavailable")
+        if _descendant_chain(root,pid)!=chain or not _selected_environment(pid,binding):
+            raise ValueError("Process identity changed during observation")
+        return binding
+    except (OSError,ValueError,TypeError,KeyError,AttributeError,IndexError) as error:
+        raise Fail("The selected installation is not the verified foreground process") from error
 
 
 def codex_launch(home=None):
@@ -203,28 +346,57 @@ def codex_home(argv, log=None):
         (log.rsplit("/sessions/", 1)[0] if log and "/sessions/" in log else os.path.join(HOME, ".codex"))
 
 
+def claude_home(argv, log=None):
+    return next((x.split("=",1)[1] for x in argv if x.startswith("CLAUDE_CONFIG_DIR=")), None) or \
+        (log.rsplit("/projects/",1)[0] if log and "/projects/" in log else os.path.join(HOME,".claude"))
+
+
+def account_identity(argv, log=None):
+    binding=registry_binding(argv)
+    if binding:
+        b=binding[2]
+        return (b["agent"],b["home"],b["installation"],b["profile"],b["executable"])
+    if not argv:return (None,)
+    kind=agent_key(argv)
+    if kind=="codex":return (kind,codex_home(argv,log))
+    if kind=="claude":return (kind,claude_home(argv,log))
+    return (kind,)
+
+
 def bind_account(argv, log=None):
-    """Bind legacy/default launches too. Saved logs retain their original account home."""
+    """Bound selections retain their exact prefix; legacy Codex logs retain
+    their original account. Do not infer a new Claude account from the host's
+    ambient environment."""
+    if registry_marked(argv):
+        registry_binding(argv)
+        return argv
     if agent_key(argv) != "codex" or any(x.startswith("CODEX_HOME=") for x in argv):
         return argv
     return codex_launch(codex_home(argv, log))[:-1] + argv
 
 
 def validate_account(argv):
-    """A queued/saved named home must still be configured on the destination machine."""
-    if agent_key(argv) != "codex":
+    """A saved identity must still resolve to the original destination."""
+    if registry_marked(argv):
+        registry_binding(argv)
+        return
+    kind=agent_key(argv)
+    if kind=="claude":
+        if claude_home(argv)!=os.path.join(HOME,".claude"):
+            raise Fail("The saved Claude account requires a verified installation and account binding")
+        return
+    if kind != "codex":
         return
     home = codex_home(argv)
     if home == os.path.join(HOME, ".codex"):
         return
+    # Old persisted argv has no installation/profile marker. It may recover
+    # only a unique still-configured legacy Codex home (the stock CLI).
     try:
-        path = os.path.join(os.environ.get("HERDR_APP_HOME") or os.path.join(HOME, ".config", "herdr-app"), "data", "agent-profiles.json")
-        with open(path) as stream:
-            profiles = json.load(stream).get("profiles", [])
-        for p in profiles:
-            if isinstance(p, dict) and p.get("home") == home:
-                if p.get("id") and profile_launch({"agent": "codex", "profile": p["id"]}):
-                    return
+        from . import agent_registry
+        rows=[p for p in agent_registry.catalog().get("profiles",[]) if p.get("agent")=="codex" and p.get("home")==home and p.get("installation")=="builtin-codex" and p.get("enabled") is not False]
+        if len(rows)==1 and rows[0].get("available"):
+            return
     except (OSError, ValueError, TypeError, AttributeError):
         pass
     raise Fail("The assigned Codex account profile is unavailable on this machine")
@@ -235,12 +407,13 @@ def argv_for(pick):
     argv), as the chat's agent picker builds it (mods/chat/agent.js argvFor). None: no setting."""
     if not pick:
         return None
-    profile_launch(pick)  # also reject malformed profiles or a profile assigned to the wrong CLI
+    prefix=profile_launch(pick)
     if pick.get("argv"):
+        if prefix:raise Fail("An explicit installation/account cannot be combined with custom argv")
         return [str(x) for x in pick["argv"]]
     agent = pick.get("agent")
     if agent == "claude":
-        a = ["claude"]
+        a = (prefix or ["claude"])
         if pick.get("model"):
             a += ["--model", pick["model"]]
         if pick.get("effort"):
@@ -253,7 +426,7 @@ def argv_for(pick):
             a += ["--permission-mode", "default" if perm == "manual" else perm]
         return a
     if agent == "codex":
-        a = (profile_launch(pick) or codex_launch()) + ["--no-daemon"]
+        a = (prefix or codex_launch()) + ["--no-daemon"]
         if pick.get("model"):
             a += ["-m", pick["model"]]
         if pick.get("effort"):
@@ -504,7 +677,7 @@ def trust_roots(folder):
     return out
 
 
-def reviewer_command(who, model=None, effort=None, folder=None, profile=None, fast=False, home=None):
+def reviewer_command(who, model=None, effort=None, folder=None, profile=None, fast=False, home=None, installation=None):
     """The command a worker starts its reviewer with (the brief's Reviewer line): read-only, and for
     Codex on its own app server (--no-daemon, as task agents run: a shared one can keep a sign-in
     since replaced, and every turn then fails, #745). Codex would first stop on its own screens,
@@ -513,8 +686,9 @@ def reviewer_command(who, model=None, effort=None, folder=None, profile=None, fa
     projects."<path>" key breaks on a dot in the path, as in ~/.local) and "Hooks need review"
     when a hook is new or changed (hooks off: a read-only reviewer needs none, and they would run
     outside its sandbox)."""
+    prefix=profile_launch({"agent":who,"profile":profile,"installation":installation})
     if who == "codex":
-        a = (profile_launch({"agent": "codex", "profile": profile}) or codex_launch(home)) + ["--no-daemon", "--sandbox", "read-only", "--ask-for-approval", "never", "--disable", "hooks"]
+        a = (prefix or codex_launch(home)) + ["--no-daemon", "--sandbox", "read-only", "--ask-for-approval", "never", "--disable", "hooks"]
         roots = trust_roots(folder)
         if roots:
             a += ["-c", "projects={" + ",".join(f'{json.dumps(r)}={{trust_level="trusted"}}' for r in roots) + "}"]
@@ -522,9 +696,7 @@ def reviewer_command(who, model=None, effort=None, folder=None, profile=None, fa
         a += ["-c", f'model_reasoning_effort="{effort}"'] if effort else []
         a += ["-c", 'service_tier="%s"' % ("fast" if fast else "default")]
     elif who == "claude":
-        if profile:
-            profile_launch({"agent": who, "profile": profile})
-        a = ["claude", "--permission-mode", "plan"]
+        a = (prefix or (["env","CLAUDE_CONFIG_DIR="+home,"claude"] if home else ["claude"])) + ["--permission-mode", "plan"]
         a += ["--model", model] if model else []
         a += ["--effort", effort] if effort else []
         a += ["--settings", json.dumps({"fastMode": bool(fast)})]
@@ -574,17 +746,17 @@ def task_settings(s, t, space=None, argv=None, live=False):
         other = {"claude": "codex", "codex": "claude"}.get(agent)
         want = rv.get("agent") or (other if other and shutil.which(other) else agent)
         who, said = want, ""
-        if not rv.get("profile") and want != agent and cli_here(want) == "signed-out":
+        if not (rv.get("profile") or rv.get("installation")) and want != agent and cli_here(want) == "signed-out":
             # Signed out here, it would sit at its sign-in screen and never review (#745): the task's own CLI does.
             who, rv = agent, {}
-        elif not rv.get("profile") and want == "codex" and want != agent and live:
+        elif not (rv.get("profile") or rv.get("installation")) and want == "codex" and want != agent and live:
             # #947: the periodic check can't read every answer (an unreadable auth file says an error, not "Not logged
             # in"), so a brief asks Codex now; anything but signed in would leave the reviewer on its sign-in screen
             ok, said = codex_login_now()
             if ok is False:
                 who, rv = agent, {}
         # #948: a model Codex here doesn't offer this account stops it at once: its own default instead, said
-        lacks = (codex_lacks(rv.get("model"), rv["profile"]) if rv.get("profile") else codex_lacks(rv.get("model"))) if who == "codex" else None
+        lacks = (codex_lacks(rv.get("model"), rv["profile"]) if rv.get("profile") else codex_lacks(rv.get("model"))) if who == "codex" and not rv.get("installation") else None
         dropped = rv.get("model")
         if lacks:
             rv = {k: v for k, v in rv.items() if k != "model"}
@@ -601,11 +773,14 @@ def task_settings(s, t, space=None, argv=None, live=False):
         folder = t.get("worktree") or getattr(s, "loc", {}).get("folder")
         # An automatic fallback to the worker's CLI also means the worker's account. An
         # explicit plain Codex Reviewer still means the default account.
-        home = codex_home(argv) if who == agent == "codex" and not rv.get("agent") else None
-        cmd = reviewer_command(who, rv.get("model"), rv.get("effort"), folder, rv.get("profile"), rv.get("fast", False), home)
+        home = (codex_home(argv) if who=="codex" else claude_home(argv)) if who==agent and not rv.get("agent") else None
+        binding=registry_binding(argv) if home else None
+        if binding:
+            rv.update(profile=binding[2]["profile"],installation=binding[2]["installation"])
+        cmd = reviewer_command(who, rv.get("model"), rv.get("effort"), folder, rv.get("profile"), rv.get("fast", False), home, rv.get("installation"))
         if cmd:
             text += f"; start it as `{cmd}`"
-        add("Reviewer", text, {"agent": who, "model": rv.get("model"), "effort": rv.get("effort"), "command": cmd, **({"profile": rv["profile"]} if rv.get("profile") else {})}, rv_by)
+        add("Reviewer", text, {"agent": who, "model": rv.get("model"), "effort": rv.get("effort"), "command": cmd, **({"profile": rv["profile"]} if rv.get("profile") else {}), **({"installation":rv["installation"]} if rv.get("installation") else {})}, rv_by)
         must = sets.get("must_fix") or (k.get("must_fix") if k.get("must_fix") in LEVELS else "major")
         add("Must fix", MUST_WORDS[must], must, "task" if "must_fix" in sets else by_layer(s, space, "tasks", "must_fix", must, "major"))
         rounds = sets.get("review_rounds") or (kept or {}).get("rounds") or (rounds_cfg if rounds_cfg > 0 else 3)
@@ -746,6 +921,8 @@ def agent_index(argv):
 
 
 def agent_key(argv):
+    binding=registry_binding(argv)
+    if binding:return binding[2]["agent"]
     return os.path.basename(argv[agent_index(argv)])
 
 

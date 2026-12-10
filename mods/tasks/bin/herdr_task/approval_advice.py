@@ -24,6 +24,9 @@ ACTIVE = ('processing', 'pending')
 # The scheduler watches it independently of the UI helper's delivery bound.
 EXPIRY = 180
 OBSERVATION_INTERVAL = 1
+# A completed turn may reach core before its recording is flushed/discovered.
+# Let that settle, but do not wait the entire launch lifetime for a missing reply.
+ATTACH_GRACE = 15
 PUBLIC_STAGES = ('queued', 'starting', 'waiting', 'attaching', 'observation-unavailable')
 PUBLIC_REASONS = ('capacity', 'reboot-preparation', 'admission-busy', 'admission-unavailable', 'worker-setup', 'launch-unconfirmed',
                   'worker-blocked', 'worker-ended', 'invalid-result', 'observation-unavailable')
@@ -289,9 +292,13 @@ def advance(file, job):
     with state_lock():
         active = bound(job)
         if active and job['phase'] == 'queued' and time.time() < job['expires']:
-            if admission.cutoff('advice') and job.get('admissionEpoch',0) != admission.epoch():
-                return  # Old request stays deferred; never launch it after rearm.
             path, req, ticket_file, ticket = active
+            cutoff = admission.cutoff('advice')
+            if cutoff is None or cutoff and job.get('admissionEpoch',0) != admission.epoch():
+                # A disarmed (None) lane or old epoch never claims launch. Keep
+                # the queued intent for expiry/cancellation or deliberate retry.
+                public(path, req, {**ticket, 'status':'busy', 'reason':'reboot-preparation'})
+                return
             ticket['stage'] = 'starting'
             A.write(ticket_file, ticket)
             starting = public(path, req, ticket)['state'] == 'processing'
@@ -347,7 +354,20 @@ def advance(file, job):
         result = W.observe(job, meta)
         if result is None:
             stage = 'attaching' if W.agents.status_word(meta) in ('idle', 'done') and meta.get('turn') == 1 else 'waiting'
-            finish(path, req, ticket_file, ticket, 'pending', stage=stage)
+            now = time.time()
+            # Only consecutive verified completed-turn observations count.
+            # Retry the actual reader first: a late valid reply wins the grace.
+            since = ticket.get('attachingAt') if ticket.get('stage') == 'attaching' else None
+            if stage == 'attaching':
+                if not isinstance(since, (int, float)) or not 0 <= since <= now:
+                    since = now
+                if now - since >= ATTACH_GRACE:
+                    finish(path, req, ticket_file, ticket, 'failed', reason='invalid-result')
+                    cleanup(file, job)
+                    return
+            else:
+                since = None
+            finish(path, req, ticket_file, ticket, 'pending', stage=stage, attachingAt=since)
             return
         if set(result) != set(W.FIELDS) or any(not isinstance(result[k], str) for k in W.FIELDS):
             raise ValueError('Invalid advice')
@@ -366,7 +386,6 @@ def advance(file, job):
     cleanup(file, job)
 
 
-@admission.guard('advice-pass', 'advice', skip=True)
 def worker_pass():
     files = jobs()
     if not files:
@@ -379,8 +398,12 @@ def worker_pass():
             if not isinstance(job, dict) or job.get('attempt') != file.stem or not re.fullmatch(r'[\w.-]+', str(job.get('id', ''))):
                 continue
             try:
-                advance(file, job)
-            except (OSError, ValueError, KeyError, TypeError):
+                # Admission uncertainty belongs to a specific worker attempt,
+                # not the pass. A lost launch receipt in slot 1 must not poison
+                # the separately admitted launch/observation in slot 2.
+                with admission.admitted('advice-pass', 'advice'):
+                    advance(file, job)
+            except (admission.Refused, OSError, ValueError, KeyError, TypeError):
                 # Missing/changed requests or a busy state lock are retried on
                 # the next pass. Do not disclose request or provider details.
                 continue

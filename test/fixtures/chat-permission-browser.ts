@@ -24,9 +24,11 @@ const waitState=(expected:string)=>waitFixture(state=>state.adviceState===expect
 const enabled=async(name:string)=>{await page.waitForFunction(name=>[...document.querySelectorAll('button')].some(b=>b.textContent?.trim()===name&&!b.disabled&&b.getAttribute('aria-disabled')!=='true'),name);};
 const disabled=async(name:string)=>{await page.waitForFunction(name=>[...document.querySelectorAll('button')].some(b=>b.textContent?.trim()===name&&b.getAttribute('aria-disabled')==='true'),name);};
 const shot=async(name:string)=>{if(shots)await page.screenshot({path:join(shots,name+'.png')});};
-const reset=async(extra:Record<string,unknown>={})=>{
+const reset=async(extra:Record<string,unknown>={},compact=false)=>{
   await fixture({replace:true,closed:false,unreachable:false,failed:false,delay:2000,startDelay:1000,...extra});
-  const s=await fixture();await visible(`Read synthetic-${s.generation}.txt`);await enabled('Advice');
+  const s=await fixture();await visible(`Read synthetic-${s.generation}.txt`);
+  if(compact){await page.locator('[data-permission-activity]').waitFor({state:'visible'});for(const label of ['Allow once','Deny','Advice','Delegate decision'])await button(label).waitFor({state:'detached'});}
+  else await enabled('Advice');
   return s;
 };
 const latency: number[]=[];
@@ -53,7 +55,7 @@ try {
   await button('Request origin').click();await page.getByText('Working',{exact:true}).waitFor();
   const baseline=(await fixture()).activity.length;
   // Hold the inert start stage long enough to inspect its separate controls.
-  let before=await reset({delay:5000,startDelay:5000});await pressAdvice();await disabled('Advice');await enabled('Allow once');await enabled('Deny');await enabled('Ask Assistant');
+  let before=await reset({delay:5000,startDelay:5000});await pressAdvice();await disabled('Advice');await enabled('Allow once');await enabled('Deny');await enabled('Delegate decision');
   await visible('Preparing an Advice worker');
   await visible('Advice worker is preparing an explanation');await page.getByText('Advice worker is preparing an explanation',{exact:false}).first().scrollIntoViewIfNeeded();await shot('desktop-pending');
   const initial=(await fixture()).activity.length;assert.equal(initial-before.activity.length,1);
@@ -77,11 +79,23 @@ try {
   assert.equal(await feedback('advice').textContent(),'Advice does not decide permission.');
   before=await reset({delay:3500});await pressAdvice();await waitState('pending');await fixture({closed:true});await visible('request no longer waiting');
   await button('Advice').waitFor({state:'detached'});await page.waitForTimeout(3600);assert.equal((await fixture()).adviceState,'pending');
-  // Existing owner review is independent of the information lane.
-  await reset({review:'assistant',reviewProgress:{reviewer:'feature',delivery:'sent',owner_availability:'busy',reason:'review-pending'}});
-  await visible('busy or blocked');await disabled('Ask Assistant');await enabled('Advice');await enabled('Deny');await page.getByText('busy or blocked',{exact:false}).first().scrollIntoViewIfNeeded();await shot('phone-owner-busy');
-  await fixture({review:'person',reviewProgress:{reason:'review-unavailable',delivery:'not-sent'}});await enabled('Ask Assistant');await enabled('Deny');
+  // Checking/valid delegation is compact; human fallback restores controls.
+  await reset({review:'checking'},true);await visible('Checking saved rules');await shot('phone-checking');
+  // The copied worker's activity is not the Assistant's own input prompt.
+  assert.notEqual(await page.locator('textarea[name=message]').getAttribute('aria-label'),'Reply instead…');
+  await page.setViewportSize({width:1280,height:800});await button('Request origin').click();await visible('Checking saved rules');
+  await page.getByRole('textbox',{name:'Approval in progress'}).waitFor({state:'visible'});
+  const actionCount=(await fixture()).activity.length;await page.getByRole('textbox',{name:'Approval in progress'}).fill('Synthetic draft stays while reviewing');
+  await button('Send').waitFor({state:'visible'});assert(await button('Send').isDisabled());await page.getByRole('textbox',{name:'Approval in progress'}).press('Enter');
+  assert.equal(await page.getByRole('textbox',{name:'Approval in progress'}).inputValue(),'Synthetic draft stays while reviewing');assert.equal((await fixture()).activity.length,actionCount);
+  await page.getByRole('textbox',{name:'Approval in progress'}).fill('');await button('Copied view').click();await page.setViewportSize({width:390,height:844});
+
+  await reset({review:'assistant',reviewProgress:{reviewer:'feature',delivery:'sent',owner_availability:'busy',reason:'review-pending',expires:Date.now()/1000-1}});await visible('Assistant review expired');await enabled('Allow once');
+  await reset({review:'assistant',reviewProgress:{reviewer:'feature',delivery:'sent',owner_availability:'busy',reason:'review-pending'}},true);
+  const priorIntervention=(await fixture()).activity.length;await shot('phone-delegated-compact');
+  await visible('Waiting for Feature Assistant review');await enabled('Decide myself');await button('Decide myself').click();await visible('busy or blocked');await visible('Delegation continues');assert.equal((await fixture()).activity.length,priorIntervention);await disabled('Delegate decision');await enabled('Advice');await enabled('Deny');await page.getByText('busy or blocked',{exact:false}).first().scrollIntoViewIfNeeded();await shot('phone-owner-busy');
+  await fixture({review:'person',reviewProgress:{reason:'review-unavailable',delivery:'not-sent'}});await enabled('Delegate decision');await enabled('Deny');
   // Check actual receipt history: only inert information requests, never answers.
   const state=await fixture(), activity=state.activity.slice(baseline);assert(activity.every((a:any)=>a.type==='permission-info'));
-  console.log(JSON.stringify({browser:'Chromium desktop and 390×844 viewport',clickToDomMs:latency.map(x=>Math.round(x*10)/10),transport:'inert fixture only',informationRequests:activity.length,answers:0,checks:'duplicate press, copied view, resize, delayed result, reconnect, cancellation, failure, expiry, replacement, closure, busy/missing owner'},null,2));
+  console.log(JSON.stringify({browser:'Chromium desktop and 390×844 viewport',clickToDomMs:latency.map(x=>Math.round(x*10)/10),transport:'inert fixture only',informationRequests:activity.length,answers:0,checks:'duplicate press, copied view, resize, delayed result, reconnect, cancellation, failure, expiry, replacement, closure, busy/missing owner, compact checking/delegation, expiry, non-mutating manual reveal'},null,2));
 } finally { await browser.close(); }

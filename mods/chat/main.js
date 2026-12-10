@@ -58,7 +58,7 @@ import { FIND, LOG, Conversation, records, verifiedRecords, foundLog, logOwner, 
 import { BgJobs } from "./core/bg-jobs.js";
 import { ChatReader } from "./core/chat-reader.js";
 import { preview } from "./core/recipe.js";
-import { words, permissionStatus, requestHash, howAnswered, codexOnScreen, codexSteps } from "./core/asks.js";
+import { words, permissionStatus, permissionActivity, requestHash, howAnswered, codexOnScreen, codexSteps } from "./core/asks.js";
 // The rows' words and rules the web app's chat draws by too (core/chat-view.js).
 import { taskHelpers } from "./core/task-helpers.js";
 import { WORDS, clock, bgGroups, subagentsOf, subagentWord, senderName, briefLabel, firstUser, firstKeys, literal, fromName, sentTo, selfName, initialOf, newsWords, newsEventsPlan, newsDateTime, recordedNewsAt, resolveArtifacts, resolveArtifactPlan, unsigned, ownWords, fitThumbs, bandActs, bandOrder, imagesLine, questionsBelow, notSent, published, artifactLine, videoLine, mediaIn, elapsed, reportMsg, doingWords, LOST, lostMessage, shellWord, sessionStarted, sessionFailed, DISCARD_TITLE, discardDetail } from "./core/chat-view.js";
@@ -1090,7 +1090,7 @@ export default class Chat extends View {
       if(key!==JSON.stringify(this.asks)){
         const added=kept.some(a=>{
           const old=previous.find(b=>b.id===a.id);
-          return (!old||old.approval?.attention===false)&&a.approval?.attention!==false;
+          return (!old||old.approval?.attention===false&&!old.stale&&!machine)&&!permissionActivity(a.approval,a.stale,machine);
         });
         this.asks=kept;
         this.cards.refreshPermissionFocus?.(kept);
@@ -1124,7 +1124,7 @@ export default class Chat extends View {
     if (settings()?.sounds?.enabled !== false) playSound("blocked");
     if (looking) return;
     const tab = mine && panes().find((p) => p.pane === mine)?.tab;
-    toast({ title: `${toastWho(k)} · Needs you`, body: this.asks[0]?.words.title ?? "", level: "alert",
+    toast({ title: `${toastWho(k)} · Needs you`, body: this.asks.find(a=>!permissionActivity(a.approval,a.stale,this.machine))?.words.title ?? "", level: "alert",
       action: tab ? { name: "tab.select", args: { id: tab } } : undefined });
   }
 
@@ -1434,7 +1434,7 @@ export default class Chat extends View {
       {key:"head",kind:"head",who:opts.who,neutral:true,links:[]},
       {key:"title",kind:"title",text:ask.words.title},
       {key:"status",kind:"status",text:"Request unavailable · refresh",attention:false}
-    ] : owner.strips(ask, opts);
+    ] : owner.strips(ask,{...opts,stale:owner===this.cards&&["stale","error"].includes(this.askRead?.phase)});
     return {id: `card:${ask.id}`, at, owner, ask, question: ask.words.kind === "questions", permission,
       strips: permission ? permissionLayout(parts, this.width, this.column()) : parts};
   }
@@ -2633,6 +2633,7 @@ export default class Chat extends View {
     if (this.taskPanelHidden) return;
     if((this.machine||this.gatedFeature()) && this.phase!=="ready"){toast({title:"Remote conversation is not ready",body:REMOTE_UNREADY});return;}
     if (this.clipboardPaste) { toast({ title: 'Paste is still loading', body: 'Wait for the attachment to appear, then send.' }); return; }
+    if(this.asks[0]&&this.cards.compactPermission?.(this.asks[0])){toast({title:"Approval in progress",body:"Your draft is kept. Wait for approval or choose Decide myself when available."});return;}
     // A picked "#space" goes as its mention, which names its target (core/mentions.js).
     const text = mentions.expandTasks(mentions.expand(this.box.value().trim(), this.picked), this.pickedTasks);
     this.picked = [];
@@ -4705,7 +4706,7 @@ export default class Chat extends View {
       this.width,this.column(),zoomOf(),this.findQuery(),tasks.links,tasks.workers,this.reach,
       this.historyRevision??0,this.firstTask,this.taskRef,this.machine,this.remoteTaskError??false,this.historical,this.t?.template,this.t?.cwd,this.t?.foreground?.cwd,
       this.t?.labels?.["herdr.task"],this.t?.labels?.["herdr.role"],this.t?.labels?.["herdr.space"],this.t?.labels?.["herdr.coordinator.space"],
-      screenSig,machineSig,this.asks,this.asyncQuestionVersion ?? 0,
+      screenSig,machineSig,this.askRead?.phase,this.asks,this.asyncQuestionVersion ?? 0,
       JSON.stringify((this.wasks??[]).map(a=>[a.id,a.terminal,a.ref,a.secret?.kept,a.requestHash,a.approval,a.inboxRevision,a.stale,a.inboxIdentity,a.taskBinding,
         a.words?.kind==="permission" ? permissionTaskKey(by.get(a.terminal)) : null])),
       ...(this.wasks??[]).filter(a=>a.words?.kind==="permission"),
@@ -6891,7 +6892,7 @@ export default class Chat extends View {
         .on_mouse_down("right",(e,cx)=>this.clipboardMenu("input",e,cx))
         .child(Textarea.new(this.box).w_full().text_size(13).text_color(t.foreground))
         .when(!this.box.value().trim(), (el) => el.child(div().absolute().top(9).left(12).text_size(13).text_color(t.dim)
-          .child(this.asks.length || st === "blocked" ? WORDS.replyInstead : this.placeholder()))))
+          .child(this.asks.length&&this.asks.every(a=>this.cards.compactPermission?.(a)) ? "Approval in progress" : this.asks.length || st === "blocked" ? WORDS.replyInstead : this.placeholder()))))
       // While recording: the recording row. Else one row, on the right: what the agent runs on
       // (opens the picker), dictation, Send (or Call). Send never turns into Stop: while the
       // agent works it still sends (or queues) and calls; Stop is on the working line above.
@@ -6931,6 +6932,7 @@ export default class Chat extends View {
     this.lastStatus = st;
     if (!parked || before === undefined || before === st || !mine) return;
     if (st !== "blocked" && !(st === "done" && !looking)) return;
+    if(st==="blocked"&&this.askRead?.phase==="ready"&&this.asks.length&&this.asks.every(a=>permissionActivity(a.approval,a.stale,this.machine))&&!openCard(this.addr))return;
     // An Assistant follows its space's Notify (notify.js): a new reply only on All, nothing on Off.
     if (assistant(k) && !notifies(k, st === "done" ? "message" : "need")) return;
     if (settings()?.sounds?.enabled !== false) playSound(st);

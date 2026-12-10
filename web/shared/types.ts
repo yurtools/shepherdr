@@ -437,7 +437,7 @@ export interface Question {
   title: string
   kind: 'Form' | 'Question' | 'Plan'
   /** Execution permission lifecycle; absent on ordinary questions, plans and older sources. */
-  approval?: { state: string; text: string; detail?: string; attention: boolean; advice?: { state: string; text: string; detail?: string; note: string; owner?: string; ownerType?: string; requestHash: string; source?: 'worker' | 'independent'; attempt?: string } }
+  approval?: { state: string; text: string; detail?: string; attention: boolean; expires?: number; advice?: { state: string; text: string; detail?: string; note: string; owner?: string; ownerType?: string; requestHash: string; source?: 'worker' | 'independent'; attempt?: string } }
   requestHash?: string
   permissionLocal?: boolean
   /** Last verified hook row retained after an unavailable or incomplete inventory. */

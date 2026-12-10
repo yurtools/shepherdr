@@ -18,6 +18,7 @@ from .scheduler import SCHEDULER
 
 LABEL = 'herdr.advice'
 HC_LIMIT = 8
+TRANSCRIPT_BYTES = 1024 * 1024
 FIELDS = E.FIELDS
 
 
@@ -130,20 +131,18 @@ def stop(job, meta):
         hc('kill', meta['address'])
 
 
-# The normal chat reader can skip malformed or partial rows for display.
-# Advice must not silently skip a row that might change the user or turn.
+# Advice is a fresh single turn, not a sliding chat-display window. Long
+# startup context or reasoning must not evict the original prompt, and a tail
+# alone cannot rule out another earlier turn. Read the whole bounded recording
+# or reject it; never attach a result after skipping unverified earlier rows.
 def transcript_rows(log):
     try:
         with open(log, 'rb') as stream:
-            stream.seek(0, 2)
-            end = stream.tell()
-            at = max(0, end - 65536)
-            stream.seek(max(0, at - 1))
-            data = stream.read(end - max(0, at - 1))
+            data = stream.read(TRANSCRIPT_BYTES + 1)
     except OSError:
         return None
-    if at:
-        data = data.split(b'\n', 1)[-1] if b'\n' in data else b''
+    if len(data) > TRANSCRIPT_BYTES:
+        raise ValueError('Advice recording exceeds the read budget')
     if not data.endswith(b'\n'):
         return None  # writer may still be appending the last record
     rows = [json.loads(line, object_pairs_hook=unique_object) for line in data.splitlines() if line.strip()]
@@ -221,6 +220,16 @@ def result(log, attempt, session=None):
         if session and ((kind == 'session_meta' and payload.get('id') != session) or
                         (row.get('sessionId') is not None and row['sessionId'] != session)):
             return None
+        if prompt_formats == {'claude'}:
+            # The display reader intentionally discards tool content. Advice
+            # cannot ignore a tool use/result and attach a later plain reply.
+            message = row.get('message')
+            content = message.get('content') if isinstance(message, dict) else None
+            if (kind in ('tool_use', 'tool_result') or
+                    isinstance(content, list) and any(isinstance(item, dict) and
+                    isinstance(item.get('type'), str) and item['type'].endswith(('tool_use', 'tool_result'))
+                    for item in content)):
+                return None
         if kind == 'event_msg':
             if subtype == 'task_started':
                 if turn is not None or prompt is not None or closed:
@@ -232,9 +241,9 @@ def result(log, attempt, session=None):
                 ended = payload.get('turn_id')
                 if subtype == 'turn_aborted' or closed or not isinstance(ended, str) or not ended:
                     return None
-                # Legacy user_message has no native turn ID. If its start
-                # fell out of the tail, the sole marked prompt and core's
-                # first completed turn still bind it to this completion.
+                # Legacy user_message may omit a native turn start/ID. The
+                # sole marked prompt and core's first completed turn still
+                # bind it to this completion.
                 if turn is None and 'event' in prompt_formats:
                     turn = ended
                 if ended != turn:
@@ -256,9 +265,9 @@ def result(log, attempt, session=None):
             if user is None:
                 continue
             modern = True
-            # The 64 KiB tail can begin after task_started (large startup
-            # context). A real prompt's native turn ID plus its matching
-            # completion still proves the boundary, with core at turn 1.
+            # Some recordings omit a separate task_started event. A real
+            # prompt's native turn ID plus its matching completion still
+            # proves the boundary, with core at turn 1.
             info = payload.get('internal_chat_message_metadata_passthrough')
             if turn is None and info is not None:
                 turn = info['turn_id']

@@ -83,8 +83,7 @@ const UNKNOWN_END = "No longer waiting";
 const LATE_MS = 120_000;
 const LIMIT = 200;
 // A very new request can appear before its request-bound status sidecar.
-// This is a bounded observation grace, not an inferred policy decision.
-const CHECK_GRACE_MS = 300;
+// Only a verified finite operation contributes an expiry deadline.
 type Receipt = { how: string; at: number };
 const utf8 = new TextDecoder("utf-8", {fatal:true});
 const readText = (path:string) => utf8.decode(readFileSync(path));
@@ -136,14 +135,9 @@ function decodeSample(value: any, ended: string[], machine?: string, source?: st
     ids.add(local);
     const id=machine?`${machine}/${local}`:local;
     if(closed)answered.add(id);
-    let approval=permissionStatus(req,status??undefined,advice??undefined,local);
-    // Absence of a sidecar is briefly neutral ONLY for newly published
-    // permissions. Bad or mismatched metadata already reports unknown.
-    const age=Date.now()-fileAt;
-    const settling=settle&&approval?.state==='unknown'&&status===null&&age>=0&&age<CHECK_GRACE_MS;
-    if(settling)approval={state:'checking',text:'Checking permission status…',attention:false};
+    const approval=permissionStatus(req,status??undefined,advice??undefined,local);
     rows.push({id,terminal:machine?`${machine}/${local.split('.')[0]}`:local.split('.')[0],at:machine?askAt(local):fileAt,fileAt,req,words:w,approval,source,
-      ...(settling?{settlingUntil:fileAt+CHECK_GRACE_MS}:{}),...(machine?{machine,local}:{})});
+      ...(settle&&approval?.attention===false&&Number.isFinite(approval.expires)?{settlingUntil:approval.expires*1000}:{}),...(machine?{machine,local}:{})});
   }
   if(ids.size!==names.size)throw Error(UNAVAILABLE);
   for(const row of value.ends) {

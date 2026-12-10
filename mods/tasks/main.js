@@ -27,7 +27,7 @@ import { holdKeys } from "./keyholder.js";
 import { spaces, panes, agents, terminals, inRender } from "./live.js";
 // What needs the person, from every space and machine (lib/inbox.js, shared; the tab
 // bar runs its engine): agents asking or waiting, task problems, failed automations, merges.
-import { items as needs, ASKS, toAgent, reasonOf, reqReason, REASONS, fit, reportReason, countInSpace } from "./inbox.js";
+import { items as needs, ASKS, toAgent, reasonOf, reqReason, REASONS, fit, reportReason, countInSpace, operatingRequests } from "./inbox.js";
 import { requestHash } from "./core/asks.js";
 import { INBOX_REFRESH, inboxSnapshot, ownerMatches, requestIdentity } from "./native-requests.js";
 import { taskDot, ownProgress } from "./dot.js";
@@ -492,7 +492,12 @@ export default class Tasks extends View {
     if (st !== "running" && st !== "ready") return place(list, task);
     const live = this.live(list, task);
     const loaded = this.machineList().find((m) => (m.name ?? null) === (list.machine ?? null))?.layout !== "loading";
-    return place(list, task, { live, loaded, helpers: live.length ? this.helpers(list, task, live) : [] });
+    const placed=place(list, task, { live, loaded, helpers: live.length ? this.helpers(list, task, live) : [] });
+    if(placed.section!=="needs"||placed.needs!=="asks"||list.machine)return placed;
+    const waiting=live.filter(a=>a.status==="blocked"||a.address===task.held_ask);
+    const active=this.frame ? this.frame.operatingRequests??=operatingRequests() : operatingRequests();
+    return waiting.length&&waiting.every(a=>active.has(a.address)) ?
+      {...placed,section:"working",needs:null,why:active.get(waiting[0].address)} : placed;
   }
 
   // Its worker's own helper agents (SHEP-54: a reviewer it started as its hc child): never among its agents; one at

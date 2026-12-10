@@ -23,7 +23,7 @@ const { senderName, briefLabel, firstUser, firstKeys, newsTimeline, resolveArtif
 import { mentionMatcher } from "../core/send.js";
 import * as MEc from "../core/mentions.js";
 import * as SCc from "../core/screens.js";
-import { codexChoice, permissionStatus, requestHash } from "../core/asks.js";
+import { codexChoice, permissionStatus, permissionActivity, requestHash } from "../core/asks.js";
 const { SCREEN } = SCc as any;
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -425,6 +425,10 @@ export class Compat {
   // Secret labels have no recorded timestamp. Remember when the service first
   // saw each active request, rather than moving its card on every projection.
   private secretTimes = new Map<string, number>();
+  private operating(address:string) {
+    const asks=this.asks?.of?.(address)??[];
+    return !!asks.length&&asks.every(a=>permissionActivity(a.approval,a.stale,!!a.machine));
+  }
   private attentionTimes = new Map<string, number>();
   private activeSecrets() {
     const asks = this.secrets?.asks() ?? [];
@@ -532,7 +536,7 @@ export class Compat {
       // (3.0's tab bar: its id, its name as the bar shows it, what runs in it, its status and folder)
       const named = (n: unknown) => typeof n === "string" && !!n && !/^tb\d+$/.test(n);
       const shortHome = (p: string | null | undefined) => (!p ? "" : s.machine ? p : p === HOME ? "~" : p.startsWith(HOME + "/") ? `~${p.slice(HOME.length)}` : p);
-      const stateOf = (k: any) => (["working", "blocked", "done", "idle"].includes(k?.status?.state) ? k.status.state : "idle");
+      const stateOf = (k: any) => (k?.status?.state==="blocked"&&this.operating(k.address) ? "working" : ["working", "blocked", "done", "idle"].includes(k?.status?.state) ? k.status.state : "idle");
       // which of the machine's known agents a terminal runs (the window's entryFor), by the window's machines.stats
       const known: any[] = (this.shared?.value("machines.stats") as any)?.[s.machine ?? ""]?.agents ?? [];
       const base = (v: unknown) => String(v ?? "").split(/[\\/]/).pop();
@@ -571,7 +575,7 @@ export class Compat {
       // machine's too, as its own window shows it); the space's folder until it has one
       const live = ak?.foreground?.cwd ?? ak?.cwd;
       const cwd = live ? (s.machine ? SPc.tilde(live) : shortHome(live)) : null;
-      return { id: s.id, worktreeScope: spaceScope(s), ...(featureCatalog?{featureCatalog}:{}), reviewScope: { kind: "space" as const, space: s.id, folder: s.folder, machine: s.machine ?? null, name }, name, ...(!s.name || s.name === "~" ? { unnamed: true } : {}), ...(s.icon ? { emoji: s.icon } : {}),...(s.git ? { git: s.git.linked ? "linked" : "main", repo: s.git.repo, gitName: s.git.name, branch: s.git.branch ?? null } : {}), ...(s.git?.linked ? { worktree: true } : {}), machine: s.machine ?? host, level: 0, status: s.readError ? "off" : AGENT[s.assistantStatus] ?? "idle", mode: s.autopilot ? "autopilot" : "regular", chat: key, header, where, ...(cwd ? { cwd } : {}), assistantTab, ...(s.pilot ? { pilot: headerPilot(s.pilot) } : {}),store: artifactStore(s as any), ...((s as any).changedAt ? { changedAt: (s as any).changedAt } : {}),...(tabs.length ? { tabs } : {}) };
+      return { id: s.id, worktreeScope: spaceScope(s), ...(featureCatalog?{featureCatalog}:{}), reviewScope: { kind: "space" as const, space: s.id, folder: s.folder, machine: s.machine ?? null, name }, name, ...(!s.name || s.name === "~" ? { unnamed: true } : {}), ...(s.icon ? { emoji: s.icon } : {}),...(s.git ? { git: s.git.linked ? "linked" : "main", repo: s.git.repo, gitName: s.git.name, branch: s.git.branch ?? null } : {}), ...(s.git?.linked ? { worktree: true } : {}), machine: s.machine ?? host, level: 0, status: s.readError ? "off" : AGENT[s.assistantStatus==="blocked"&&s.assistant&&this.operating(s.assistant)?"working":s.assistantStatus] ?? "idle", mode: s.autopilot ? "autopilot" : "regular", chat: key, header, where, ...(cwd ? { cwd } : {}), assistantTab, ...(s.pilot ? { pilot: headerPilot(s.pilot) } : {}),store: artifactStore(s as any), ...((s as any).changedAt ? { changedAt: (s as any).changedAt } : {}),...(tabs.length ? { tabs } : {}) };
     });
 
     // every agent's own helper agents (SHEP-54): their chats open by t:<address>, as a tab's
@@ -606,13 +610,15 @@ export class Compat {
       // The permission reader can give its blocked row a more precise
       // display reason without presenting checking as a manual decision.
       const workerAsks = r.section === "needs" && r.needs === "asks" && r.worker ? this.asks?.of(r.worker) ?? [] : [];
-      const askSub = workerAsks.some(a=>a.stale) ? "Request not verified"
-        : workerAsks.length && workerAsks.every(a=>a.approval?.state==="checking") ? "Checking permission status…" : r.sub;
+      const otherWaiting=(r.agents??[]).some((a:any)=>!!a.address&&a.address!==r.worker&&!a.ended&&(this as any).terminalsOf?.(a.address)?.status?.state==="blocked"&&!this.operating(a.address));
+      const operation=!otherWaiting&&workerAsks.length&&workerAsks.every(a=>permissionActivity(a.approval,a.stale,!!a.machine));
+      const section=operation?"working":r.section;
+      const askSub = workerAsks.some(a=>a.stale) ? "Request not verified" : operation ? workerAsks[0].approval.text : r.sub;
       const artifactLogError = !r.machine && this.taskLogs?.error && (r.logs ?? []).map((p:string)=>this.taskLogs!.error!(p)).find(Boolean);
       const t: Task = {
         ...(artifactLogError ? {artifactReadError:artifactLogError} : {}),
-        id, worktreeScope: scope, ...(r.folderCollision ? {actionError:"Multiple task lists use this folder. Task actions are unavailable."} : {}), ...(r.readError ? {readError:r.readError} : {}), ...(r.readRevision ? {readRevision:r.readRevision} : {}), ref: r.ref, taskKey:`${r.slug}#${r.id}`, feature: r.feature ?? undefined, featureOwner: r.featureOwner ?? undefined, reviewMachine: r.machine ?? null, reviewSpace: placeOf(r) || r.space || undefined, name: r.title, status: SECTION[r.section] ?? "todo", place: placeOf(r), listName: placeName(r), age: r.started ? ago(r.started, false) : "",
-        state: r.section, on: r.machine ?? host, created: "", ...(r.folder ? { taskFolder: r.folder } : {}),
+        id, worktreeScope: scope, ...(r.folderCollision ? {actionError:"Multiple task lists use this folder. Task actions are unavailable."} : {}), ...(r.readError ? {readError:r.readError} : {}), ...(r.readRevision ? {readRevision:r.readRevision} : {}), ref: r.ref, taskKey:`${r.slug}#${r.id}`, feature: r.feature ?? undefined, featureOwner: r.featureOwner ?? undefined, reviewMachine: r.machine ?? null, reviewSpace: placeOf(r) || r.space || undefined, name: r.title, status: SECTION[section] ?? "todo", place: placeOf(r), listName: placeName(r), age: r.started ? ago(r.started, false) : "",
+        state: section, on: r.machine ?? host, created: "", ...(r.folder ? { taskFolder: r.folder } : {}),
         // its latest news (ms), as Jump orders tasks newest first
         at: Math.max(0, ...[r.done_at, r.ready_at, r.started].filter((x: unknown): x is number => typeof x === "number")),
         ...(askSub ? { sub: askSub } : {}),
@@ -642,7 +648,7 @@ export class Compat {
         ...(r.said ? { report: { msg: r.section === "working" && r.why ? r.why : r.said.text, ...(r.said.done != null ? { progress: r.said.done } : {}),
           ...(r.said.left != null && !r.said.paused ? { eta: r.said.left } : {}), ...(r.said.paused ? { paused: true } : {}) } }
           : r.section === "working" && r.why ? { report: { msg: r.why, ...(r.pct != null ? { progress: r.pct } : {}) } } : {}),
-        ...(r.worker ? { agent: { chat: `${id}/worker`, role: "worker", cli: "claude", status: r.section === "needs" ? "need" : "work", running: true, age: "", note: "" } } : {}),
+        ...(r.worker ? { agent: { chat: `${id}/worker`, role: "worker", cli: "claude", status: section === "needs" ? "need" : "work", running: true, age: "", note: "" } } : {}),
         ...(!r.worker && r.lastLog ? { agent: { chat: `${id}/worker`, role: "worker", cli: r.lastLog.kind, status: "idle", running: false, age: "", note: "" } } : {}),
       };
       return t;
@@ -667,7 +673,7 @@ export class Compat {
     for (const a of this.asks?.open.values() ?? []) {
       const key = keyOf.get(a.terminal);
       if (!key) continue;
-      if (!a.stale && a.approval?.attention === false) { processing.add(key); continue; }
+      if (permissionActivity(a.approval,a.stale,!!a.machine)) { processing.add(key); continue; }
       const task = key.endsWith("/worker") ? key.slice(0, -7) : undefined;
       const place = task ? tasks.find((x) => x.id === task)?.place ?? "" : places.find((p) => p.chat === key)?.id ?? "";
       needs.push({ id: a.id, chat: key, place, ...(task ? { task } : {}), at: a.at, question: this.question(a, key) });

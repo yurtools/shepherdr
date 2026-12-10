@@ -31,7 +31,7 @@ const put=(id:string, body=req, state:string|null="person", age=180_000)=>{
   const path=join(dir,"req",id+".json");
   writeFileSync(path,JSON.stringify(body));
   const time=(Date.now()-age)/1000;utimesSync(path,time,time);
-  if(state!==null)writeFileSync(join(dir,"req",id+".status"),JSON.stringify({version:1,request_hash:requestHash(body),state,reason:"manual"}));
+  if(state!==null)writeFileSync(join(dir,"req",id+".status"),JSON.stringify({version:1,request_hash:requestHash(body),state,reason:"manual",...(state==="checking"?{expires:Date.now()/1000+15}:{})}));
   else rmSync(join(dir,"req",id+".status"),{force:true});
   return path;
 };
@@ -115,13 +115,13 @@ test("an observed reused ID and a receipt predating the original request stay ne
   expect(a.endsOf("predate")[0].how).toBe("No longer waiting");
 });
 
-test("new permissions are briefly neutral until verified status, then checking/manual/unknown have distinct attention",async()=>{
+test("unknown requests remain visible until an exact finite checking marker; manual and unknown require attention",async()=>{
   const id="check.1700000000.12",path=put(id,req,null,0),a=make();
-  await read(a);expect(a.of("check")[0].approval).toMatchObject({state:"checking",attention:false});
-  expect(snap(a,"check").needs).toEqual([]);
-  expect(snap(a,"check").tasks[0].sub).toBe("Checking permission status…");
+  await read(a);expect(a.of("check")[0].approval).toMatchObject({state:"unknown",attention:true});
+  expect(snap(a,"check").needs).toHaveLength(1);
   put(id,req,"checking",0);await read(a);
   expect(a.of("check")[0].approval.text).toBe("Checking saved rules…");
+  expect(snap(a,"check").needs).toEqual([]);expect(snap(a,"check").tasks[0]).toMatchObject({status:"work",sub:"Checking saved rules…"});
   expect(quickChoices(new Compat().question(a.of("check")[0],"chat"))).toEqual([]);
   put(id,req,"person",0);await read(a);
   expect(a.of("check")[0].approval).toMatchObject({state:"person",attention:true});

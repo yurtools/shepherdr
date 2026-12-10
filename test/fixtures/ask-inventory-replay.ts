@@ -73,11 +73,11 @@ try {
    write();const value=await result;console.log(JSON.stringify(value));return value;
  };
  const first=await stage('new-request-first-status','auto',()=>writeFileSync(autoPath,JSON.stringify(req)),a=>!!a);
- const checked=await stage('verified-checking','auto',()=>writeFileSync(join(dir,'req',autoId+'.status'),JSON.stringify({version:1,request_hash:requestHash(req),state:'checking'})),a=>a?.approval?.text==='Checking saved rules…');
+ const checked=await stage('verified-checking','auto',()=>writeFileSync(join(dir,'req',autoId+'.status'),JSON.stringify({version:1,request_hash:requestHash(req),state:'checking',expires:Date.now()/1000+15})),a=>a?.approval?.text==='Checking saved rules…');
  // A synthetic automatic receipt is written after verified checking.
  const autoClosed=await stage('checking-to-auto-close','auto',()=>{writeFileSync(join(dir,'end',autoId),'Recorded by fixture rule\n');writeFileSync(join(dir,'ans',autoId+'.json'),'{}');},a=>!a);
  const manualId='manual.1700000000.15',manualPath=join(dir,'req',manualId+'.json');
- await stage('manual-initial-checking','manual',()=>{writeFileSync(manualPath,JSON.stringify(req));writeFileSync(join(dir,'req',manualId+'.status'),JSON.stringify({version:1,request_hash:requestHash(req),state:'checking'}));},a=>a?.approval?.state==='checking');
+ await stage('manual-initial-checking','manual',()=>{writeFileSync(manualPath,JSON.stringify(req));writeFileSync(join(dir,'req',manualId+'.status'),JSON.stringify({version:1,request_hash:requestHash(req),state:'checking',expires:Date.now()/1000+15}));},a=>a?.approval?.state==='checking');
  const manual=await stage('manual-status-to-attention','manual',()=>writeFileSync(join(dir,'req',manualId+'.status'),JSON.stringify({version:1,request_hash:requestHash(req),state:'person'})),a=>a?.approval?.attention===true);
  const unknownId='unknown.1700000000.16';
  const unknown=await stage('missing-status-to-unknown-attention','unknown',()=>writeFileSync(join(dir,'req',unknownId+'.json'),JSON.stringify(req)),a=>a?.approval?.state==='unknown'&&a?.approval?.attention===true);

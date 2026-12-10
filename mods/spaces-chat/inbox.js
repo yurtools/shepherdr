@@ -36,7 +36,7 @@ import { openWorkerView } from './task-view.js';
 // Shared: the source is lib/inbox.js; bin/sync-shared copies it into each mod in lib/COPIES.
 // Edit lib/inbox.js, never a mod's copy, then run bin/sync-shared.
 
-import { requestHash, words } from "./core/asks.js";
+import { requestHash, words, permissionActivity } from "./core/asks.js";
 import { LINE_MAX, REASONS, fit, reqReason, reportReason } from "./core/needs.js";
 import { SH } from "./core/paths.js";
 import { dirsReady } from "./dirs.js";
@@ -215,7 +215,7 @@ async function readAsks(lane, manual=false) {
     const now=Date.now(), left=next.rows.filter(a=>!a.hidden&&!a.unverified);
     for(const a of left) {
       if(!seenAt.has(a.id))seenAt.set(a.id,now);
-      else if(a.approval?.attention!==false && now-seenAt.get(a.id)>=3000 && !alerted.has(a.id)){alerted.add(a.id);alert(a).catch(()=>{});}
+      else if(!permissionActivity(a.approval,a.unverified,a.terminal.includes("/")) && now-seenAt.get(a.id)>=3000 && !alerted.has(a.id)){alerted.add(a.id);alert(a).catch(()=>{});}
     }
     for(const id of seenAt.keys())if(!next.rows.some(a=>a.id===id)){seenAt.delete(id);alerted.delete(id);}
   },{manual});
@@ -223,7 +223,7 @@ async function readAsks(lane, manual=false) {
   // publishing a new revision or re-preparing any cards.
   const state=inboxSnapshot(shared);
   if(owns()&&lane.phase==="ready")for(const a of state.rows){
-    if(a.hidden||a.unverified||a.approval?.attention===false||!seenAt.has(a.id)||Date.now()-seenAt.get(a.id)<3000||alerted.has(a.id))continue;
+    if(a.hidden||a.unverified||permissionActivity(a.approval,a.unverified,a.terminal.includes("/"))||!seenAt.has(a.id)||Date.now()-seenAt.get(a.id)<3000||alerted.has(a.id))continue;
     alerted.add(a.id);alert(a).catch(()=>{});
   }
 }
@@ -248,7 +248,7 @@ async function alert(a) {
   if (!notifies(terminals().find((k) => k.address === a.terminal), "need")) return;
   let req;try{req=JSON.parse(await readTextFile(`${ASKS()}/req/${a.id}.json`));}catch{return;}
   const latest=inboxSnapshot(shared),current=latest.rows.find(r=>r.id===a.id&&r.requestHash===a.requestHash);
-  if(requestHash(req)!==a.requestHash||latest.phase!=="ready"||!current||current.hidden||current.unverified||current.approval?.attention===false)return;
+  if(requestHash(req)!==a.requestHash||latest.phase!=="ready"||!current||current.hidden||current.unverified||permissionActivity(current.approval,current.unverified,current.terminal.includes("/")))return;
   const k=terminals().find(x=>x.address===a.terminal);
   if(!ownerMatches(a,k)||chatOf(a.terminal)||threadShown(a.terminal)||k?.status==="blocked"||!notifies(k,"need"))return;
   if (settings()?.sounds?.enabled !== false) playSound("blocked");
@@ -401,8 +401,9 @@ export function items() {
   const state = inboxSnapshot(shared), all = terminals();
   const by = new Map(all.map(t=>[t.address,t]));
   const asks = state.rows.filter(a=>a.owner&&(!requestOwner(by.get(a.terminal))||ownerMatches(a,by.get(a.terminal))));
-  const asking = new Set(asks.filter(a=>!a.hidden||a.approval?.attention===false).map(a=>a.terminal));
-  const out = asks.filter(a=>!a.hidden && a.approval?.attention!==false).map(a=>({
+  const quiet = a => permissionActivity(a.approval,state.phase!=="ready"||a.unverified||!ownerMatches(a,by.get(a.terminal)),a.terminal.includes("/"));
+  const asking = new Set(asks.filter(a=>!a.hidden||quiet(a)).map(a=>a.terminal));
+  const out = asks.filter(a=>!a.hidden && !quiet(a)).map(a=>({
     key:`ask:${a.id}`,kind:"ask",id:a.id,terminal:a.terminal,owner:a.owner,requestHash:a.requestHash,taskKey:a.owner.task,inboxRevision:state.revision,
     stale:state.phase!=="ready"||a.unverified||!ownerMatches(a,by.get(a.terminal)),why:state.phase!=="ready"||a.unverified||!ownerMatches(a,by.get(a.terminal))?"Request unavailable · refresh":a.reason,
     at:Number(a.id.split(".").at(-2))*1000||0
@@ -500,6 +501,27 @@ export function countsByTab() {
   const m = new Map();
   for (const it of items()) { const tab = tabOf(it); if (tab) m.set(tab, (m.get(tab) ?? 0) + 1); }
   return m;
+}
+
+// Presentation-only: the original exact owner has at least one verified
+// request and every such request is quiet operation activity.
+export function operatingRequests(state=inboxSnapshot(shared), all=terminals()) {
+  const by=new Map(all.map(t=>[t.address,t])), rows=new Map();
+  if(state.phase!=="ready")return new Map();
+  for(const a of state.rows){
+    if(!rows.has(a.terminal))rows.set(a.terminal,[]);
+    rows.get(a.terminal).push(a);
+  }
+  return new Map([...rows].filter(([address,asks])=>asks.every(a=>
+    ownerMatches(a,by.get(address))&&permissionActivity(a.approval,a.unverified,address.includes("/")))).map(([address,asks])=>[address,asks[0].approval.text]));
+}
+export function operatingTabs() {
+  const all=terminals(), active=operatingRequests(inboxSnapshot(shared),all), blocked=new Map();
+  for(const k of all)if(k.state==="live"&&k.status==="blocked"){
+    const tab=tabOf({terminal:k.address});
+    if(tab)blocked.set(tab,(blocked.get(tab)??true)&&active.has(k.address));
+  }
+  return new Set([...blocked].filter(([,quiet])=>quiet).map(([tab])=>tab));
 }
 
 // The tasks in Tasks' Ready, for the green counts (beside the red ones), and per tab.

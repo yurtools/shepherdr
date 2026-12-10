@@ -236,12 +236,81 @@ class ApprovalInformation(unittest.TestCase):
     with mock.patch.object(A.subprocess,'run',side_effect=lambda *a,**kw: (_ for _ in ()).throw(failure) if isinstance(failure,Exception) else failure):
      self.click('review')
     status=A.read(self.path.with_suffix('.status'))
-    self.assertEqual((status['reason'],status['delivery']),('review-unavailable','failed'))
+    self.assertEqual((status['reason'],status['delivery']),('review-unavailable','unknown' if isinstance(failure,A.subprocess.TimeoutExpired) else 'failed'))
   (A.store()/'pending'/self.path.name).unlink(missing_ok=True)
   with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):self.click('review')
   review_path=A.store()/'pending'/self.path.name;review=A.read(review_path);review['expires']=time.time()-1;A.write(review_path,review)
   A.review_status(self.path,self.req);self.assertEqual(A.read(self.path.with_suffix('.status'))['reason'],'review-expired')
   self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
+ def test_unconfirmed_send_preserves_one_ticket_for_late_decision_or_person(self):
+  self.owner(True);self.mode('assistant')
+  ticket_path=A.store()/'pending'/self.path.name
+  for decision in ('deny','human','read-then-deny'):
+   with self.subTest(decision=decision):
+    ticket_path.unlink(missing_ok=True);answer=self.path.parent.parent/'ans'/self.path.name;answer.unlink(missing_ok=True)
+    (self.path.parent.parent/'end'/self.path.stem).unlink(missing_ok=True)
+    with mock.patch.object(A.subprocess,'run',side_effect=A.subprocess.TimeoutExpired('fixture',5)) as delivery:
+     self.click('review');delivery.assert_called_once()
+    ticket=A.read(ticket_path);status=A.read(self.path.with_suffix('.status'))
+    self.assertEqual((ticket['status'],ticket['delivery'],status['state'],status['delivery']),('pending','unknown','person','unknown'))
+    self.assertFalse(answer.exists());self.assertNotIn('expires',status)
+    with mock.patch.object(A.subprocess,'run',side_effect=AssertionError('Ambiguous delivery must never be replayed')):
+     self.click('review');A.evaluate(self.path);A.evaluate(self.path)
+    self.assertEqual(A.read(ticket_path),ticket)
+    with self.assertRaisesRegex(ValueError,'designated'):
+     A.decide(ticket['id'],ticket['token'],'deny','Inert fixture',terminal='worker')
+    if decision=='human':
+     A.answer_once(answer,A.response('deny','Person decided')['response'])
+     with self.assertRaisesRegex(ValueError,'already been answered'):
+      A.decide(ticket['id'],ticket['token'],'deny','Late fixture decision',terminal='assistant')
+     self.assertEqual(A.read(answer),A.response('deny','Person decided')['response'])
+    else:
+     if decision=='read-then-deny':
+      file,current,req=A.review_input(ticket['id'],ticket['token'],'assistant')
+      A.note_review_progress(file,current,req,input_read=True);A.review_status(self.path,self.req)
+      status=A.read(self.path.with_suffix('.status'))
+      self.assertEqual((status['state'],status['delivery'],status['input_read'],status['expires']),('assistant','sent',True,ticket['expires']))
+     self.assertEqual(A.decide(ticket['id'],ticket['token'],'deny','Inert fixture decision',terminal='assistant')['decision'],'deny')
+     self.assertEqual(A.read(answer)['hookSpecificOutput']['decision']['behavior'],'deny')
+ def test_exact_input_receipt_survives_the_sender_reporting_failure(self):
+  self.owner(True);self.mode('assistant');path=A.store()/'pending'/self.path.name
+  def send(args,**kwargs):
+   ticket=A.read(path)
+   file,current,req=A.review_input(ticket['id'],ticket['token'],'assistant')
+   A.note_review_progress(file,current,req,input_read=True)
+   return mock.Mock(returncode=1,stdout='')
+  with mock.patch.object(A.subprocess,'run',side_effect=send) as delivery:
+   self.click('review');A.evaluate(self.path);delivery.assert_called_once()
+  ticket=A.read(path);status=A.read(self.path.with_suffix('.status'))
+  self.assertEqual((ticket['status'],status['state'],status['delivery'],status['input_read']),('pending','assistant','sent',True))
+  self.assertEqual(A.decide(ticket['id'],ticket['token'],'deny','Inert fixture decision',terminal='assistant')['decision'],'deny')
+ def test_public_review_lease_is_exact_and_does_not_refresh_on_poll_or_retry(self):
+  self.owner(True);self.mode('assistant');path=A.store()/'pending'/self.path.name
+  expires=[];resolve=A.resolve_reviewer
+  def lookup(ctx):
+   ticket=A.read(path);status=A.read(self.path.with_suffix('.status'))
+   self.assertEqual((status['state'],status['expires']),('processing',ticket['expires']))
+   return resolve(ctx)
+  def send(args,**kwargs):
+   ticket=A.read(path);status=A.read(self.path.with_suffix('.status'))
+   self.assertEqual(status['expires'],ticket['expires']);self.assertEqual(status['state'],'assistant')
+   expires.append(ticket['expires']);return mock.Mock(returncode=1,stdout='')
+  with mock.patch.object(A,'resolve_reviewer',side_effect=lookup),mock.patch.object(A.subprocess,'run',side_effect=send) as delivery:
+   self.click('review');A.evaluate(self.path);A.evaluate(self.path);A.evaluate(self.path)
+   self.assertEqual(delivery.call_count,2)
+   self.assertEqual(expires[0],expires[1])
+   self.assertLessEqual(expires[0],time.time()+600)
+  self.assertEqual(A.read(self.path.with_suffix('.status'))['state'],'person')
+  old=A.read(path)
+  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as delivery:
+   self.click('review');delivery.assert_called_once();ticket=A.read(path)
+  self.assertNotEqual(ticket['token'],old['token']);self.assertGreaterEqual(ticket['expires'],old['expires'])
+  A.review_status(self.path,self.req);status=A.read(self.path.with_suffix('.status'))
+  self.assertEqual((status['state'],status['expires']),('assistant',ticket['expires']))
+  ticket['expires']=time.time()-1;A.write(path,ticket);A.review_status(self.path,self.req)
+  status=A.read(self.path.with_suffix('.status'));self.assertEqual((status['state'],status['reason']),('person','review-expired'));self.assertNotIn('expires',status)
+  with self.assertRaisesRegex(ValueError,'expired'):
+   A.decide(ticket['id'],ticket['token'],'deny','Inert fixture decision',terminal='assistant')
  def test_review_reports_observed_activity_changes_without_resending(self):
   self.owner(True);self.owner_meta['status']='working'
   with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as send:
@@ -453,6 +522,7 @@ class AssistantReviewRegression(unittest.TestCase):
   prompt=send.call_args.args[0][-1]
   self.assertIn('No saved allow rule is required',prompt)
   self.assertIn('every component command',prompt);self.assertIn('before going quiet',prompt)
+  self.assertIn('--decision DECISION',prompt);self.assertNotIn('--decision <decision>',prompt)
   self.assertIn(json.dumps(self.req,ensure_ascii=False),prompt)
   self.assertEqual(ticket['context']['task'],'TASK-1')
  def test_explicit_review_does_not_delegate_around_an_unreadable_policy(self):

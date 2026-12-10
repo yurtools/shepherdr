@@ -22,7 +22,7 @@ import { extOf, isImage, isVideo } from '@shared/files.ts'
 import { modelCommand, modeName, taskChatId, type CardAsk, type Chat, type Choice, type MergeEvidence, type Message, type Place, type Question, type ReplyQuote, type SecretAsk, type UpdateCard } from '@shared/types.ts'
 import { sendsOnTap } from '@shared/alerts.ts'
 import { usePermissionProgress, type PermissionProgress } from './permission-progress.ts'
-import { INFORMATION_NOTE } from '@core/asks.js'
+import { INFORMATION_NOTE, DELEGATION_NOTE, permissionActivity } from '@core/asks.js'
 import { buzz, ForkIcon, mine, openBar, openPicker, quick, react, RewindIcon } from '@plugins/reactions/client.tsx'
 import { EDGE } from '@client/gestures.ts'
 import { enterHint, sendsNow } from '@client/enter.ts'
@@ -1599,9 +1599,20 @@ export function QuestionCard(props: { q: Question; chat: Chat; msg: string; from
   const { q, chat } = props
   const stale = useStore(s => !s.snapshotFresh || (chat.historyKey ? !!s.chats[chat.key]?.readError || !s.chatFresh[chat.key] : false)) || !!q.inventoryStale
   const checking = q.approval?.state === 'checking' && !q.closed && q.sent === undefined
-  if (checking && !stale) return <CardShell title={q.title} source={props.source} neutral head={q.by ? {who:q.by.ref,links:[{label:"Open chat",fn:()=>goChat(q.by!.chat)}]} : undefined}><PermissionStatus status={q.approval!} /></CardShell>
+  const activity = !q.closed && q.sent === undefined && permissionActivity(q.approval,stale,q.permissionLocal===false)
+  const reviewKey = JSON.stringify([q.id,q.requestHash,q.approval?.expires])
+  const [manual,setManual] = useState('')
+  if (activity && (q.approval!.state !== 'assistant' || manual !== reviewKey)) return (
+    <div data-permission-activity className="mt-2 flex min-w-0 max-w-full flex-col gap-1 px-2 py-1 text-xs text-fg2">
+      <span className="font-medium break-words">{q.by ? q.by.ref+' · ' : ''}{q.title}</span>
+      <PermissionStatus status={{...q.approval!,detail:undefined,advice:undefined}} />
+      <div className="flex flex-wrap gap-3">
+        {q.by ? <button type="button" className="text-fg3 underline" onClick={()=>goChat(q.by!.chat)}>Open chat</button> : null}
+        {q.approval!.state==='assistant' ? <button type="button" className="text-fg3 underline" onClick={()=>setManual(reviewKey)}>Decide myself</button> : null}
+      </div>
+    </div>)
   const card = q.parts && q.parts.length > 1 ? <StepsCard {...props} q={{ ...q, parts: q.parts }} /> : <OneQuestionCard key={q.requestHash ?? q.id} {...props} />
-  return <div className="min-w-0 max-w-full">{stale && !q.closed && q.sent === undefined && <p role="status" className="py-1 text-xs text-need-fg">Decision not verified. Refresh the conversation.</p>}
+  return <div className="min-w-0 max-w-full">{activity && manual===reviewKey && <div className="flex flex-col gap-1 px-2 text-xs text-fg2"><p>{DELEGATION_NOTE}</p><button type="button" className="self-start text-fg3 underline" onClick={()=>setManual('')}>Hide controls</button></div>}{stale && !q.closed && q.sent === undefined && <p role="status" className="py-1 text-xs text-need-fg">Decision not verified. Refresh the conversation.</p>}
     <fieldset className="w-full min-w-0 max-w-full border-0 p-0 [&_button:disabled]:opacity-50" disabled={(stale || checking) && !q.closed && q.sent === undefined}>{card}</fieldset></div>
 }
 
@@ -1825,7 +1836,7 @@ export function PermissionInformation({ q, progress }: { q: Question; progress: 
     <PermissionFeedback progress={progress} lane="advice" />
     <div className="flex flex-wrap gap-2">
       <button type="button" className={style} aria-disabled={adviceBusy} onClick={()=>request('advice')}>Advice</button>
-      <button type="button" className={style} aria-disabled={reviewBusy} onClick={()=>request('review')}>Ask Assistant</button>
+      <button type="button" className={style} aria-disabled={reviewBusy} onClick={()=>request('review')}>Delegate decision</button>
     </div>
     {q.approval.advice && !independent
       ? <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canStop} onClick={()=>{if(canStop)progress.stopAdvice()}}>Stop waiting for advice</button>
@@ -2027,6 +2038,20 @@ function SlashList({ chatKey, text, pick }: { chatKey: string; text: string; pic
   )
 }
 
+// A quiet permission is activity, not a prompt to type an answer. A copied
+// worker request must not lock the Assistant's own composer.
+function quietQuestion(q: Question | undefined, stale = false) {
+  return !!q && q.sent === undefined && !q.closed && permissionActivity(q.approval,stale || q.inventoryStale,q.permissionLocal===false)
+}
+function chatObservationStale(state: ReturnType<typeof getState>, chat: Chat | undefined) {
+  return !state.snapshotFresh || !!chat?.readError || !!chat?.historyKey && !state.chatFresh[chat.key]
+}
+function ownApprovalInProgress(state: ReturnType<typeof getState>, chatKey: string) {
+  const chat = state.chats[chatKey]
+  const stale = chatObservationStale(state,chat)
+  return !!chat?.messages.some(m => quietQuestion(m.question,stale) && (!m.question!.by || m.question!.by.chat===chatKey))
+}
+
 function Composer({ chatKey, placeholder, cli, suggest = null }: { chatKey: string; placeholder: string; cli: string; suggest?: { id: string; text: string } | null }) {
   const [text, setText] = useDraft(chatKey)
   // the suggestion the person has used or typed over (by its message): it doesn't come back for that message
@@ -2040,7 +2065,8 @@ function Composer({ chatKey, placeholder, cli, suggest = null }: { chatKey: stri
   const plus = useUI((u) => u.plus === chatKey)
   const ref = useRef<HTMLTextAreaElement>(null)
   const live = useUI((u) => registry.composerLive.find((l) => l.when(u, chatKey)))
-  const sendable = !!(text.trim() || files.length || ghost)
+  const approvalInProgress = useStore(s => ownApprovalInProgress(s,chatKey))
+  const sendable = !approvalInProgress && !!(text.trim() || files.length || ghost)
   const Mic = registry.composerMic
   useEffect(() => {
     if (focused && device === 'desktop') ref.current?.focus()
@@ -2126,6 +2152,8 @@ function Composer({ chatKey, placeholder, cli, suggest = null }: { chatKey: stri
   useEffect(() => setMsel(0), [word, (MNc as any).typingTask(text) === null])
   const takeMention = (i: Item) => { setText(takeItem(chatKey, text, i)); ref.current?.focus() }
   const send = (hold = false, words = text) => {
+    // Recheck at dispatch; a review may arrive after this button was drawn.
+    if (ownApprovalInProgress(getState(),chatKey)) return
     const t = expandPicked(chatKey, words.trim())
     if (!t && !files.length) return
     recall.current = -1
@@ -2164,7 +2192,7 @@ function Composer({ chatKey, placeholder, cli, suggest = null }: { chatKey: stri
   }
   // Enter or Send with nothing typed sends the suggestion; Tab fills it in for editing (below)
   const accept = (hold = false) => {
-    if (!ghost) return
+    if (!ghost || ownApprovalInProgress(getState(),chatKey)) return
     setSpent(ghost.id)
     send(hold, ghost.text)
   }
@@ -2835,7 +2863,10 @@ function StickToBottom({ chatKey, children }: { chatKey: string; children: React
   const [away, setAway] = useState(false)
   const [newAt, setNewAt] = useState<string | null>(null)
   // the cards waiting on you (they sit at the chat's end, so below what's shown when it's read further up)
-  const questionIds = useStore((s) => (s.chats[chatKey]?.messages ?? []).filter((m) => (m.question && m.question.sent === undefined && !m.question.closed) || (m.secret && !m.secret.saved)).map((m) => m.id).join('\n'))
+  const questionIds = useStore((s) => {
+    const chat=s.chats[chatKey],stale=chatObservationStale(s,chat)
+    return (chat?.messages ?? []).filter(m => (m.question && m.question.sent===undefined && !m.question.closed && !quietQuestion(m.question,stale)) || (m.secret && !m.secret.saved)).map(m=>m.id).join('\n')
+  })
   const questions = questionIds ? questionIds.split('\n').map((id) => ({ id })) : []
   // the agent's messages, and how many of them you had seen at the bottom
   const replies = useStore((s) => (s.chats[chatKey]?.messages ?? []).filter((m) => m.who === 'agent' && !m.waiting).map((m) => m.id).join('\n'))
@@ -3013,9 +3044,10 @@ function StickToBottom({ chatKey, children }: { chatKey: string; children: React
 
 /** the message box's words, as the window's: "Reply instead…" while a card asks; else to the Assistant, a task by its
  *  id, or the agent of one of the space's tabs */
-function placeholderOf(chatKey: string, chat: Chat | undefined, fallback: string) {
-  // a card asks, or the agent asks in its terminal: words written here answer it
-  if (chat?.blocked !== undefined || chat?.messages.some((m) => m.question && m.question.sent === undefined && !m.question.closed)) return WORDS.replyInstead
+function placeholderOf(chatKey: string, chat: Chat | undefined, fallback: string, stale: boolean) {
+  const questions=chat?.messages.filter(m=>m.question && m.question.sent===undefined && !m.question.closed).map(m=>m.question!)??[]
+  if (chat?.blocked !== undefined || questions.some(q=>!quietQuestion(q,stale))) return WORDS.replyInstead
+  if (questions.some(q=>quietQuestion(q,stale) && (!q.by || q.by.chat===chatKey))) return 'Approval in progress'
   if (chatKey.startsWith('p:')) return 'Message the Assistant'
   const task = taskChatId(chatKey)
   if (task) return `Message ${task}`
@@ -3064,8 +3096,9 @@ function RefreshBar({chatKey}: {chatKey:string}) {
 function ChatView({ chatKey, placeholder, unreachable }: { chatKey: string; placeholder: string; unreachable?: string }) {
   const from = useStore((s) => chatName(s.snap!, chatKey))
   const chat = useChat(chatKey)
-  const snap = useSnap()
-  const boundWorker=chatKey.endsWith('/worker')&&!!snap?.tasks.find(t=>t.id===chatKey.slice(0,-7))?.featureOwner
+  const permissionStale = useStore(s=>chatObservationStale(s,s.chats[chatKey]))
+  const boundWorker = useStore(s => chatKey.endsWith('/worker') && !!s.snap?.tasks.find(t => t.id === chatKey.slice(0, -7))?.featureOwner)
+  const suggestions = useStore(s => suggestionsOn(s.snap?.settings))
   const override = useUI((u) => registry.chatBody.find((b) => b.when(u, chatKey)))
   const find = useUI(u => u.find?.chat === chatKey ? u.find : null)
   const validFind = find && (!find.historyKey || !chat?.historyKey || find.historyKey === chat.historyKey) ? find : null
@@ -3091,7 +3124,7 @@ function ChatView({ chatKey, placeholder, unreachable }: { chatKey: string; plac
         ) : null}
         <Messages chat={chat ?? { key: chatKey, cli: 'Claude Code', messages: [] }} from={from} />
       </StickToBottom>
-      {boundWorker?<div role="status" className="px-4 py-3 text-center text-xs text-fg2">Worker decisions and input are available only in its verified Terminal.</div>:chat?.finished && taskChatId(chatKey) ? <Ended chatKey={chatKey} /> : <Composer chatKey={chatKey} placeholder={placeholderOf(chatKey, chat, placeholder)} cli={chat?.cli ?? 'Claude Code'} suggest={suggestionOf(chat, suggestionsOn(snap?.settings))} />}
+      {boundWorker?<div role="status" className="px-4 py-3 text-center text-xs text-fg2">Worker decisions and input are available only in its verified Terminal.</div>:chat?.finished && taskChatId(chatKey) ? <Ended chatKey={chatKey} /> : <Composer chatKey={chatKey} placeholder={placeholderOf(chatKey, chat, placeholder, permissionStale)} cli={chat?.cli ?? 'Claude Code'} suggest={suggestionOf(chat, suggestions)} />}
       </FindActive.Provider>
       </FindQuery.Provider>
     </DropFiles>

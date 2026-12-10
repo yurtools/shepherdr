@@ -34,7 +34,7 @@ reason to wait or dispatch another copy.
 
 ## Approval delivery and limits
 
-A person's configured Assistant review, or an explicit Ask Assistant action,
+A person's configured Assistant review, or an explicit Delegate decision action,
 creates the existing request-bound ticket. `approvals.py` sends it to the owning
 interactive Assistant via `hc send`. Feature review requires both the original
 space and feature ID. Space review excludes feature terminals. An ordinary worker

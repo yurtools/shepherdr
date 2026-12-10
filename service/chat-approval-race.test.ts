@@ -1,6 +1,6 @@
 import {expect,test} from 'bun:test';
 import {mkdtempSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
-import {permissionStatus,requestHash,words} from '../core/asks.js';
+import {permissionStatus,permissionActivity,requestHash,words} from '../core/asks.js';
 import * as nativeRequests from '../mods/chat/native-requests.js';
 import {RefreshLane} from '../core/pane-refresh.js';
 import {terminalStamp} from '../core/remote-session.js';
@@ -16,7 +16,7 @@ const row=(value:any=req,status:any=null,advice:any=null)=>[id,typeof value==='s
 function fixture(){
  let response:any=snapshot([row()]),attempts=0,alerts=0,notifications=0,done:Promise<any>|undefined,deliveries=0,lookups=0,linkId='owner',switchOnLookup=0;
  const outcomes:any[]=[], terminal={address:'fixture',state:'live',created_ms:1,pid:2,foreground:{pid:3,name:'claude'},status:{app:'claude'},labels:{}};
- const dependencies={...nativeRequests,RefreshLane,words,permissionStatus,requestHash,terminalStamp,permissionTaskKey,ASK_SNAPSHOT:'synthetic only',REMOTE_LIST:'synthetic only',remoteConnection:async()=>({machine:'peer',id:linkId,session:'fixture'}),
+ const dependencies={...nativeRequests,RefreshLane,words,permissionStatus,permissionActivity,requestHash,terminalStamp,permissionTaskKey,ASK_SNAPSHOT:'synthetic only',REMOTE_LIST:'synthetic only',remoteConnection:async()=>({machine:'peer',id:linkId,session:'fixture'}),
   exec:async()=>typeof response==='function'?response():response,
   hc:async()=>{if(++lookups===switchOnLookup)linkId='replacement';return{code:0,stdout:JSON.stringify(terminal)}},
   startNativePermission:(_a:any,_m:any,_action:any,_cx:any,run:any)=>{attempts++;done=run().catch(()=>{});return true;},
@@ -94,9 +94,9 @@ test('old persisted fallback titles become neutral without dropping approval out
 });
 
 test('a visible native card refreshes status without re-alerting while the Assistant reviews',async()=>{
- const h=fixture();let metadata:any={version:1,request_hash:requestHash(req),state:'checking'};
+ const h=fixture();let metadata:any={version:1,request_hash:requestHash(req),state:'checking',expires:Date.now()/1000+15};
  h.set(snapshot([row(req,metadata)]));await h.read();expect(h.v.asks[0].approval.state).toBe('checking');expect(h.alerts).toBe(0);
- metadata={...metadata,state:'assistant',reviewer:'feature'};h.set(snapshot([row(req,metadata)],[[id,null]]));await h.read();
+ metadata={...metadata,state:'assistant',reviewer:'feature',delivery:'sent',expires:Date.now()/1000+300};h.set(snapshot([row(req,metadata)],[[id,null]]));await h.read();
  expect(h.v.asks[0].approval.text).toBe('Waiting for Feature Assistant review');expect(h.alerts).toBe(0);
  metadata={...metadata,state:'person',reason:'assistant-asked',review_reason:'The destination needs your choice.'};
  h.set(snapshot([row(req,metadata)],[[id,null]]));await h.read();

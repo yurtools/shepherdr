@@ -29,7 +29,7 @@ export const permissionBlocked = (entry, action) => !!entry?.closed || ACTIVE.in
 export const permissionPending = entry => !entry?.closed && LANES.some(lane => ACTIVE.includes(entry?.[lane]?.phase) || infoWaiting(entry?.[lane]));
 const proofOf = (status, action) => requestHash(action === 'advice' ? status?.advice ?? null : status ? {state: status.state, text: status.text, detail: status.detail} : null);
 const infoKnown = (status, action) => action === 'advice' ? !!status?.advice : ['assistant','processing','person'].includes(status?.state);
-const names = {allow:'Allow once', deny:'Deny', dismiss:'Dismiss', terminal:'Answer in terminal', grant:'Save rule', review:'Ask Assistant', advice:'Advice','cancel-advice':'Cancel advice'};
+const names = {allow:'Allow once', deny:'Deny', dismiss:'Dismiss', terminal:'Answer in terminal', grant:'Save rule', review:'Delegate decision', advice:'Advice','cancel-advice':'Cancel advice'};
 const sending = {allow:'Sending Allow once…', deny:'Sending Deny…', dismiss:'Sending dismissal…', terminal:'Sending terminal handoff…', grant:'Saving approval rules…', review:'Requesting Assistant review…', advice:'Requesting advice…'};
 
 /** @param {{source?:string,state?:string,attempt?:string}|null} [advice] */

@@ -2,7 +2,7 @@ import {expect,test} from 'bun:test';
 import {mkdtempSync,mkdirSync,readFileSync,writeFileSync,existsSync,rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
-import {permissionStatus,requestHash,words} from '../core/asks.js';
+import {permissionStatus,permissionActivity,requestHash,words} from '../core/asks.js';
 import * as nativeRequests from '../mods/chat/native-requests.js';
 import {RefreshLane} from '../core/pane-refresh.js';
 import {Compat} from './compat.ts';
@@ -28,8 +28,8 @@ test('real helper hand-back race and Advice persistence reach native and web con
   // transport/liveness check; feed its real persisted receipts to Chat's
   // strict request adapter and lane.
   const exec=async()=>({code:0,stdout:JSON.stringify({complete:true,rows:[[f.id,read(f.path),read(f.path.replace('.json','.status')),read(f.path.replace('.json','.advice'))]],ends:(native.asks.length?[[f.id,null]]:[])})});
-  const C=new Function(...Object.keys(nativeRequests),'exec','words','permissionStatus','requestHash','RefreshLane','ASK_SNAPSHOT','UNREAD_APPROVAL',
-    `return class {${['readAsks','readRequests','requestSample','askScope'].map(method).join('\n')}}`)(...Object.values(nativeRequests),exec,words,permissionStatus,requestHash,RefreshLane,'inert','Approval request details unavailable');
+  const C=new Function(...Object.keys(nativeRequests),'exec','words','permissionStatus','permissionActivity','requestHash','RefreshLane','ASK_SNAPSHOT','UNREAD_APPROVAL',
+    `return class {${['readAsks','readRequests','requestSample','askScope'].map(method).join('\n')}}`)(...Object.values(nativeRequests),exec,words,permissionStatus,permissionActivity,requestHash,RefreshLane,'inert','Approval request details unavailable');
   const native:any=new C();Object.assign(native,{addr:'fixture-worker',askDir:join(f.app,'data/chat-asks'),asks:[],askEnds:[],loadAskEnds(){},cards:{keep(){}},askAlert(){},askEnded(){}});
   // The owning Feature Assistant sees a worker card through the shared inbox,
   // rather than through its own terminal's local request reader.
@@ -39,7 +39,7 @@ test('real helper hand-back race and Advice persistence reach native and web con
   const terminal={address:'fixture-worker',state:'live',created_ms:1,pid:2,labels:{'herdr.task':task.key,'herdr.task.space':task.space,'herdr.feature':task.feature}};
   let state:any=null;
   const dependencies={...nativeRequests,exec:async(_bin:string,args:string[])=>({code:0,stdout:JSON.stringify({complete:true,rows:[[f.id,read(f.path),read(f.path.replace('.json','.status')),read(f.path.replace('.json','.advice'))]],ends:args.slice(3).map(id=>[id,null]),handed:[]})}),ASKS:()=>join(f.app,'data/chat-asks'),
-   shared:()=>state,terminals:()=>[terminal],same:nativeRequests.sameRequestValue,onScreen:()=>false,words,REASONS:{permission:'Asks permission',plan:'Plan to approve',question:'Question for you'},seenAt:new Map(),alerted:new Set(),put:(_key:string,value:any)=>{state=value},alert:async()=>{throw Error('unexpected alert')}};
+   shared:()=>state,terminals:()=>[terminal],same:nativeRequests.sameRequestValue,onScreen:()=>false,words,permissionActivity,REASONS:{permission:'Asks permission',plan:'Plan to approve',question:'Question for you'},seenAt:new Map(),alerted:new Set(),put:(_key:string,value:any)=>{state=value},alert:async()=>{throw Error('unexpected alert')}};
   const inbox=new Function(...Object.keys(dependencies),inboxMethod+';return readAsks;')(...Object.values(dependencies));
   const lane=new RefreshLane('fixture');
   const W=new Function(...Object.keys(nativeRequests),'shared','terminals','requestHash','words','readTextFile','askAt',`return class {${['copiedAskScope','workerAsks'].map(method).join('\n')}}`)(...Object.values(nativeRequests),()=>state,()=>[terminal],requestHash,words,async(p:string)=>read(p),()=>0);

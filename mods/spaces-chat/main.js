@@ -17,7 +17,7 @@ import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex } from "gpui-base";
 import { machines, run, props, exec, hc, home, theme, shared, setShared, watchFolder, window, layout, nextCommand, readTextFile } from "herdr";
 import { panes, spaces as allSpaces, inRender } from "./live.js";
-import { needsInSpace, readyInSpace } from "./inbox.js";
+import { needsInSpace, readyInSpace, operatingTabs } from "./inbox.js";
 import { spacesWithChats } from "./parked.js";
 import { sectionsOf, sectionOf, iconOf, placeSpace, foldSection, prune, data, pin, foldPinned, machineLook, restoreSection } from "./sections.js";
 import { Menu, openMenu, rectOf } from "./popups.js";
@@ -765,6 +765,11 @@ export default class Spaces extends View {
   // What needs the person in a space, for its red count, and its tasks in Ready, for its green
   // count (none while Shepherdr settings' "Red counts" / "Green counts" is off: shared
   // "counts.red" / "counts.green" false).
+  operationStatus(w) {
+    const blocked=(w.tabs??[]).filter(t=>t.status==="blocked");
+    return w.status==="blocked"&&blocked.length&&blocked.every(t=>this.operationTabs?.has(t.id))?"working":w.status;
+  }
+
   needs(w) {
     if (shared("counts.red") === false) return 0;
     return needsInSpace(w);
@@ -860,7 +865,7 @@ export default class Spaces extends View {
       .hover((s) => s.bg(t.hover))
       .on_click(() => run("space.select", { id: w.id }))
       .child(nameText(String(i + 1), this.unread.has(w.id), muted(w.id) ? t.dim : w.active ? t.foreground : t.muted, t))
-      .child(div().text_color(tone(t, w.status)).child(glyph(w.status)));
+      .child(div().text_color(tone(t, this.operationStatus(w))).child(glyph(this.operationStatus(w))));
   }
 
   close() { this.links?.close(); for (const wait of this.watching?.values() ?? []) wait.dispose(); this.watching?.clear(); this.popup?.close?.(); }
@@ -877,6 +882,7 @@ export default class Spaces extends View {
     this.stats = collapsed ? null : allStats();
     prune();
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
+    this.operationTabs=operatingTabs();
     const sp = spaces(), cleanupScope=this.cleanupScope(sp), cleanupView=this.cleanupStatus(cleanupScope);
     // Assistants with something new; any on screen is read now.
     readShown();

@@ -342,7 +342,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     return compat.asks.observe(str(b.question,200),str(b.hash,64));
   }
   if (b?.type === 'permission-info') {
-    if (!compat.asks?.information || !['advice','review','cancel-advice'].includes(b.command)) throw new Error('Choose Advice or Ask Assistant on a permission card.');
+    if (!compat.asks?.information || !['advice','review','cancel-advice'].includes(b.command)) throw new Error('Choose Advice or Delegate decision on a permission card.');
     const id = str(b.question,200), hash = str(b.hash,64);
     if (b.command==='cancel-advice' && (typeof b.attempt!=='string' || !/^[a-f0-9]{32}$/.test(b.attempt))) throw new Error('Refresh the advice attempt before cancelling.');
     const run = () => compat.asks!.information!(id,hash,b.command,argv=>exec(hub,argv,null,20),b.command==='cancel-advice'?b.attempt:undefined);

@@ -134,6 +134,82 @@ class IndependentAdvice(unittest.TestCase):
         self.assertNotIn('stage', self.state())
         self.start.assert_called_once(); self.assertFalse(self.ans.exists())
 
+    def test_completed_but_unattachable_reply_fails_promptly_after_grace(self):
+        self.request(); D.worker_pass(); attempt=self.state()['attempt']
+        self.workers[attempt].update(status={'state':'done'}, turn=1)
+        self.observe.return_value = None
+        D.worker_pass(); self.assertEqual(self.state()['stage'], 'attaching')
+        ticket=A.read(self.file); ticket['attachingAt']=time.time()-30; A.write(self.file,ticket)
+        D.worker_pass()
+        self.assertEqual((self.state()['state'], self.state().get('reason')), ('failed','invalid-result'))
+        self.stop.assert_called_once(); self.assertFalse(self.ans.exists())
+        D.worker_pass(); self.assertFalse(D.jobs())
+
+    def test_unavailable_observation_resets_attachment_grace(self):
+        self.request(); D.worker_pass(); attempt=self.state()['attempt']
+        self.workers[attempt].update(status={'state':'done'}, turn=1)
+        self.observe.return_value = None
+        D.worker_pass(); self.assertEqual(self.state()['stage'], 'attaching')
+        ticket=A.read(self.file); ticket['attachingAt']=time.time()-30; A.write(self.file,ticket)
+        inspect=self.inspect.side_effect; self.inspect.side_effect=lambda job: None
+        D.worker_pass(); self.assertEqual(self.state()['stage'],'observation-unavailable')
+        self.inspect.side_effect=inspect
+        D.worker_pass(); self.assertEqual(self.state()['stage'],'attaching')
+        self.assertGreater(A.read(self.file)['attachingAt'],ticket['attachingAt'])
+        self.stop.assert_not_called(); self.assertFalse(self.ans.exists())
+
+    def test_available_verified_reply_wins_even_after_attachment_grace(self):
+        self.request(); D.worker_pass(); attempt=self.state()['attempt']
+        self.workers[attempt].update(status={'state':'done'}, turn=1)
+        self.observe.return_value = None
+        D.worker_pass(); self.assertEqual(self.state()['stage'], 'attaching')
+        ticket=A.read(self.file); ticket['attachingAt']=time.time()-30; A.write(self.file,ticket)
+        self.observe.return_value = RESULT
+        D.worker_pass()
+        self.assertEqual(self.state()['state'], 'ready')
+        self.assertFalse(self.ans.exists())
+
+    def test_ambiguous_first_launch_does_not_block_other_admitted_slot(self):
+        from herdr_task import admission
+        second=self.path.with_name('worker.2.json'); A.write(second,self.req)
+        self.request(); self.request(second)
+        starts=[]
+        def start(job,ctx,req):
+            scope='advice:'+job['attempt']
+            # Actual scoped admission, synthetic core dispatch/receipt only.
+            with admission.admitted('advice-launch','advice',scope=scope,launch=True):
+                admission.dispatching(scope=scope)
+                starts.append(job['attempt'])
+                if len(starts)==1:
+                    raise subprocess.TimeoutExpired('fixture',1)
+                address='advice-fixture-'+job['attempt']
+                self.workers[job['attempt']]={'address':address,'state':'live','status':'done'}
+                admission.received(address)
+                return address
+        self.start.side_effect=start
+        D.worker_pass()
+        self.assertEqual(len(starts),2)
+        self.assertEqual({self.state()['state'],self.state(second)['state']},{'unavailable','pending'})
+        # Keep the first uncertain scope, never merge or clear the unrelated launch.
+        self.assertEqual([a['scope'] for a in admission.status()['attempts'].values()],['advice:'+starts[0]])
+        D.worker_pass()
+        self.assertIn('ready', {self.state()['state'],self.state(second)['state']})
+        self.assertEqual(len(starts),2); self.assertFalse(self.ans.exists())
+
+    def test_queued_attempt_held_before_pass_never_enters_launching(self):
+        from herdr_task import admission
+        self.request(); attempt=self.state()['attempt']
+        admission.control('hold','advice-hold',revision=admission.status()['revision'])
+        D.worker_pass()
+        self.start.assert_not_called()
+        self.assertEqual(A.read(D.job_path(attempt))['phase'],'queued')
+        self.assertEqual((self.state()['state'],self.state().get('reason')),('busy','reboot-preparation'))
+        admission.control('release','advice-hold')
+        D.worker_pass(); self.start.assert_not_called()
+        self.assertEqual(self.request()['state'],'processing')
+        self.assertNotEqual(self.state()['attempt'],attempt)
+        self.assertFalse(self.ans.exists())
+
     def test_busy_admission_is_not_mislabeled_as_reboot_or_worker_capacity(self):
         from herdr_task import admission
         with mock.patch.object(admission, 'admitted', side_effect=admission.Refused(admission.BUSY)):
@@ -527,7 +603,7 @@ class WorkerContract(unittest.TestCase):
         for prompts in ([prompt,prompt], [mirror,mirror], [prompt,mirror,mirror]):
             self.assertIsNone(W.result(self.log([start,*prompts,reply,end]),self.attempt))
 
-    def test_modern_tail_has_native_turn_id_but_start_record_is_outside_bound(self):
+    def test_modern_native_turn_id_binds_completion_with_or_without_start_record(self):
         start,prompt,reply,end=self.modern_rows()
         prompt['payload']['internal_chat_message_metadata_passthrough']={
             'turn_id':'turn-1','content_item_kinds':['user.text']}
@@ -535,8 +611,9 @@ class WorkerContract(unittest.TestCase):
             internal_chat_message_metadata_passthrough={'turn_id':'turn-1','content_item_kinds':['unknown']})
         startup={'type':'response_item','payload':{'type':'message','role':'developer',
             'content':[{'type':'input_text','text':'x'*65536}]}}
-        self.assertEqual(W.result(self.log([start,startup,prompt,reply,end]),self.attempt),RESULT)
-        self.assertIsNone(W.result(self.log([start,startup,prompt,reply]),self.attempt))
+        for beginning in ([start,startup], [startup]):
+            self.assertEqual(W.result(self.log([*beginning,prompt,reply,end]),self.attempt),RESULT)
+            self.assertIsNone(W.result(self.log([*beginning,prompt,reply]),self.attempt))
         reply['payload']['internal_chat_message_metadata_passthrough']['turn_id']='different-turn'
         self.assertIsNone(W.result(self.log([start,startup,prompt,reply,end]),self.attempt))
 
@@ -594,24 +671,46 @@ class WorkerContract(unittest.TestCase):
             with self.assertRaises(ValueError):W.observe(self.job,{**meta,'labels':{W.LABEL:'other'}})
             self.assertEqual(session.call_count,1)
 
-    def test_legacy_event_tail_can_lose_start_without_losing_the_first_turn(self):
+    def test_legacy_event_can_omit_explicit_start_without_losing_the_first_turn(self):
         start,prompt,reply,end=self.modern_rows()
         event={'type':'event_msg','payload':{'type':'user_message','message':W.brief(self.req,self.attempt)}}
         startup={'type':'turn_context','payload':{'data':'x'*65536}}
-        self.assertEqual(W.result(self.log([start,startup,event,reply,end]),self.attempt),RESULT)
+        for beginning in ([start,startup], [startup]):
+            self.assertEqual(W.result(self.log([*beginning,event,reply,end]),self.attempt),RESULT)
         event['payload']['turn_id']='turn-1'
-        self.assertEqual(W.result(self.log([start,startup,event,reply,end]),self.attempt),RESULT)
+        for beginning in ([start,startup], [startup]):
+            self.assertEqual(W.result(self.log([*beginning,event,reply,end]),self.attempt),RESULT)
         event['payload']['turn_id']='wrong-turn'
         self.assertIsNone(W.result(self.log([start,startup,event,reply,end]),self.attempt))
 
-    def test_current_session_and_bounded_tail_are_required(self):
+    def test_full_bounded_recording_keeps_marker_and_never_skips_prior_turn(self):
+        start,prompt,reply,end=self.modern_rows()
+        large={'type':'response_item','payload':{'type':'reasoning','data':'x'*160000}}
+        # Healthy first turn with large reasoning record remains attributable.
+        self.assertEqual(W.result(self.log([start,prompt,large,reply,end]),self.attempt),RESULT)
+        # A prior user record must not fall out of the reader's verified scope.
+        prior={'type':'event_msg','payload':{'type':'user_message','message':'An unrelated prompt'}}
+        self.assertIsNone(W.result(self.log([prior,large,start,prompt,reply,end]),self.attempt))
+        # The complete recording has a hard bound; no unverified tail is attached.
+        over={'type':'response_item','payload':{'type':'reasoning','data':'x'*(1024*1024)}}
+        with self.assertRaises(ValueError):W.result(self.log([start,prompt,over,reply,end]),self.attempt)
+
+    def test_claude_tool_activity_never_attaches_a_clean_looking_advisory_reply(self):
+        first={'type':'user','message':{'content':W.brief(self.req,self.attempt)}}
+        reply={'type':'assistant','message':{'content':[{'type':'text','text':json.dumps(RESULT)}]}}
+        tool={'type':'assistant','message':{'content':[{'type':'tool_use','id':'synthetic','name':'Read','input':{}}]}}
+        output={'type':'user','message':{'content':[{'type':'tool_result','tool_use_id':'synthetic','content':'fixture'}]}}
+        for rows in ([first,tool,output,reply], [first,output,reply], [first,{**tool,'message':{'content':tool['message']['content']+reply['message']['content']}}]):
+            self.assertIsNone(W.result(self.log(rows),self.attempt))
+
+    def test_current_session_and_bounded_recording_are_required(self):
         rows=self.modern_rows()
         meta=self.meta_for_observe()
         session={'type':'session_meta','payload':{'id':'wrong-session'}}
         with mock.patch.object(W.sessions,'session_of',return_value=('fixture',self.log([session,*rows]))):
             self.assertIsNone(W.observe(self.job,meta))
-        # A large transcript that loses the initial user prompt cannot attach.
-        self.assertIsNone(W.result(self.log([*rows[:2],{'type':'reasoning','data':'x'*65536},*rows[2:]]),self.attempt))
+        # A recording with no initial marked prompt still cannot attach.
+        self.assertIsNone(W.result(self.log([rows[0],{'type':'reasoning','data':'x'*65536},*rows[2:]]),self.attempt))
 
     def test_worker_identity_fences_other_terminal_and_never_reads_blocked_worker(self):
         meta={'name':W.name(self.attempt),'address':'fixture-advisor','labels':{W.LABEL:self.attempt,'herdr.role':'worker'},'state':'live','status':{'state':'blocked'}}

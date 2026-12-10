@@ -54,7 +54,7 @@ export function permissionLayout(strips, width, column) {
   // The last row owns the bottom padding. Keep this outside the action hit
   // rows, just like their vertical spaces above.
   if (out.at(-1)?.kind === "permission-controls") out.push({key: "permission-foot", kind: "permission-space", gap: 0, height: 0});
-  return out;
+  return strips[0]?.quiet ? out.map(s=>({...s,quiet:true})) : out;
 }
 
 export function permissionHit(s, x, inner) {

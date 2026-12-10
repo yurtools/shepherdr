@@ -1,3 +1,4 @@
+import { permissionActivity } from "../../core/asks.js";
 // What a push alert says, where a tap on it opens and what the app icon counts: one place for the server, the service
 // worker and the screen. An iPhone shows no buttons on an alert, so its words alone must let you decide from the lock
 // screen: the title says the task and what it needs, the body the question or the card's choices.
@@ -60,7 +61,7 @@ export const sendsOnTap = (q: Question) => q.kind !== 'Plan' && !q.multi && q.no
  *  for good, never a terminal menu (its first choices all say yes, and an old alert's button would press keys in whatever menu is up then);
  *  two at most */
 export function quickChoices(q: Question): { label: string; choice: number }[] {
-  if (q.inventoryStale || q.approval?.state === 'checking' || q.multi || q.id.startsWith('menu:')) return []
+  if (q.inventoryStale || permissionActivity(q.approval,q.inventoryStale,q.permissionLocal===false) || q.approval?.state === 'checking' || q.multi || q.id.startsWith('menu:')) return []
   return q.choices
     .map((c, i) => ({ label: short(q, i), choice: i }))
     .filter((c) => c.choice !== q.noteRequiredFor && c.choice !== q.always)
@@ -88,7 +89,7 @@ export function openCards(chat: Chat | undefined): Card[] {
     // what you sent that waits for the menu to be answered
     if (m.who === 'you' && m.waiting) continue
     if (!m.question) break
-    if (m.question.sent === undefined && !m.question.closed && m.question.approval?.attention !== false) out.unshift(m as Card)
+    if (m.question.sent === undefined && !m.question.closed && !permissionActivity(m.question.approval,m.question.inventoryStale,m.question.permissionLocal===false)) out.unshift(m as Card)
   }
   return out
 }

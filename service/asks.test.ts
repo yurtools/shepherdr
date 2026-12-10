@@ -20,7 +20,7 @@ test("an already visible permission learns who is reviewing it, then why it need
   const asks = new Asks(), compat = new Compat();
   let changes = 0; asks.on(() => changes++);
   const status = (state: string, reason = "", reviewer = "") => writeFileSync(join(dir, "req", `${id}.status`), JSON.stringify({
-    version: 1, request_hash: requestHash(req), state, reason, reviewer,
+    version: 1, request_hash: requestHash(req), state, reason, reviewer, ...(state==="checking"?{expires:Date.now()/1000+15}:state==="assistant"?{expires:Date.now()/1000+300,delivery:"sent"}:{}),
   }));
   status("checking"); await (asks as any).read();
   expect((compat.question(asks.of("status")[0], "test") as any).approval?.text).toBe("Checking saved rules…");
@@ -126,7 +126,7 @@ test("another machine's ask: a card here, answered there", async () => {
   expect(a.req.tool_input.command).toBe("npm\ttest");
   expect(a.approval.state).toBe('unknown');
   let updates=0;asks.on(()=>updates++);
-  writeFileSync(join(td,'req','t12.1700000000.7.status'),JSON.stringify({version:1,request_hash:requestHash(a.req),state:'assistant',reviewer:'space',token:'must-not-travel'}));
+  writeFileSync(join(td,'req','t12.1700000000.7.status'),JSON.stringify({version:1,request_hash:requestHash(a.req),state:'assistant',reviewer:'space',expires:Date.now()/1000+300,delivery:'sent',token:'must-not-travel'}));
   await (asks as any).poll();expect(asks.of('m3/t12')[0].approval.text).toBe('Waiting for Space Assistant review');expect(updates).toBe(1);
   expect(JSON.stringify(new Compat().question(asks.of('m3/t12')[0],'remote'))).not.toContain('must-not-travel');
   expect(calls.find(c=>c.method==="machine.exec")).toMatchObject({ method: "machine.exec", on: "m3" });

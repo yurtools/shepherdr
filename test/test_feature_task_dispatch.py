@@ -417,6 +417,18 @@ class FeatureTasks(unittest.TestCase):
             A.write(path,{**req,"tool_input":{"file_path":"/different"}})
             with self.assertRaises(ValueError):A.review_input(ticket["id"],ticket["token"],"t1")
             A.write(path,req)
+            # Losing the native conditional RPC receipt cannot invalidate a
+            # legitimate late decision or replay the same private ticket.
+            uncertain=path.with_name(worker["address"]+".1.3.json");A.write(uncertain,req)
+            with mock.patch.object(Path,"home",return_value=helper_root),mock.patch.object(FT,"conditional_rpc",return_value=subprocess.CompletedProcess(["fake-core"],1,"","lost receipt")) as send:
+                A.review_ticket(uncertain,req,ctx,True)
+                unknown=A.read(A.store()/"pending"/uncertain.name)
+                status=A.read(uncertain.with_suffix(".status"))
+                self.assertEqual((unknown["status"],unknown["delivery"],status["state"]),("pending","unknown","person"))
+                A.review_ticket(uncertain,req,ctx,True);A.review_ticket(uncertain,req,ctx)
+                send.assert_called_once()
+                self.assertEqual(A.read(A.store()/"pending"/uncertain.name),unknown)
+                self.assertEqual(A.decide(unknown["id"],unknown["token"],"deny","Inert fixture decision.",terminal="t1")["decision"],"deny")
             self.crash()
             with self.assertRaises(ValueError):A.review_input(ticket["id"],ticket["token"],"t1")
             self.assertFalse((path.parent.parent/"ans"/path.name).exists())

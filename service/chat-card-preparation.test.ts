@@ -195,6 +195,28 @@ function down(h: any, plan: any, x: number, zoom = 1, width = h.v.width, painted
   h.v.notePress(e); // the same down event bubbles to the pane
 }
 
+test('delegated operation stays quiet until a deliberate frame-bound intervention',async()=>{
+  const h=host(),ask=permission();
+  ask.approval=asks.permissionStatus(ask.req,{version:1,request_hash:ask.requestHash,state:'assistant',reviewer:'feature',delivery:'sent',expires:Date.now()/1000+300});
+  h.v.asks=[ask];h.v.wasks=[];h.update();
+  const plan=h.v.history.snapshot,rows=plan.rows.filter((r:any)=>r.ask===ask);
+  expect(rows.every((r:any)=>r.s.quiet)).toBe(true);
+  expect(rows.flatMap((r:any)=>r.s.ctls??[]).map((c:any)=>c.label)).toEqual(['Decide myself']);
+  const row=actionRow(plan,ask,'Decide myself');
+  down(h,plan,slot(h,row,'Decide myself').center);
+  h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);
+  expect(h.f.sent).toEqual([]);h.update();
+  const expanded=h.v.history.snapshot;
+  expect(actionRow(expanded,ask,'Allow once')).toBeDefined();
+  expect(expanded.rows.some((r:any)=>r.ask===ask&&r.s.text?.includes('first valid decision wins'))).toBe(true);
+  expect(ask.approval.attention).toBe(false);
+  ask.approval=asks.permissionStatus(ask.req,{version:1,request_hash:ask.requestHash,state:'person',reason:'assistant-asked'});
+  h.v.asks=[{...ask}];h.update();
+  expect(actionRow(h.v.history.snapshot,h.v.asks[0],'Deny')).toBeDefined();
+  expect(h.v.asks[0].approval.attention).toBe(true);
+  expect(h.f.sent).toEqual([]);
+});
+
 test('permission first click, without any width measurements, uses the painted slots at each layout and zoom', async () => {
   let zoom = 1;
   const h = host(() => null, () => zoom), ask = permission();
@@ -204,7 +226,7 @@ test('permission first click, without any width measurements, uses the painted s
     h.v.cardW = new Map(); // no off-screen text size callbacks have run
     h.update();
     const plan = h.v.history.snapshot;
-    for (const label of ['Allow once','Deny','Advice','Allow for this task','Create rule…','Ask Assistant'] as const) {
+    for (const label of ['Allow once','Deny','Advice','Allow for this task','Create rule…','Delegate decision'] as const) {
       const row = actionRow(plan,ask,label), {center} = slot(h,row,label);
       expect(h.v.permissionPresentation(plan,row)).toBe(row);
       expect(plan.sizes[plan.positions.get(row.id)]).toBe(PERMISSION_HEIGHT);
@@ -219,7 +241,7 @@ test('permission first click, without any width measurements, uses the painted s
       if (label === 'Allow once' || label === 'Deny') {
         expect(h.f.sent.at(-1)[0]).toBe(ask);
         expect(JSON.parse(h.f.sent.at(-1)[1]).hookSpecificOutput.decision.behavior).toBe(label === 'Allow once' ? 'allow' : 'deny');
-      } else expect(h.f.sent.at(-1)[0]).toBe({'Advice':'advice','Allow for this task':'grant','Create rule…':'dialog','Ask Assistant':'review'}[label]);
+      } else expect(h.f.sent.at(-1)[0]).toBe({'Advice':'advice','Allow for this task':'grant','Create rule…':'dialog','Delegate decision':'review'}[label]);
       // One native press cannot invoke the callback twice.
       h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);
       expect(h.f.sent).toHaveLength(before+1);
@@ -389,7 +411,7 @@ test('remote permission information and rule actions stay disabled, and keyboard
   const h=host(), ask=permission('remote.1.1',{machine:'remote',sourceAddress:'remote/fixture'});
   Object.assign(h.v,{addr:'remote/fixture',machine:'remote',asks:[ask],wasks:[]});h.update();
   let plan=h.v.history.snapshot;
-  for(const label of ['Advice','Allow for this task','Create rule…','Ask Assistant']){
+  for(const label of ['Advice','Allow for this task','Create rule…','Delegate decision']){
     const row=actionRow(plan,ask,label), c=row.s.ctls.find((c:any)=>c.label===label);
     expect(c.disabled).toBe(true);down(h,plan,slot(h,row,label).center);
     h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);expect(h.f.sent).toHaveLength(0);

@@ -23,7 +23,7 @@ function example(width, column, stale, action=null, result=null, ownerState=null
     approval:{state:"person", text:"Waiting for your decision", attention:true}};
   if(ownerState){
     const base={version:1,request_hash:requestHash(req)};
-    ask.approval=permissionStatus(req,{...base,...ownerState.review},{...base,...ownerState.advice},ask.id);
+    ask.approval=permissionStatus(req,{...base,expires:Date.now()/1000+15,...ownerState.review},{...base,...ownerState.advice},ask.id);
   }
   let data={};const journal=permissionJournal(()=>data,v=>{data=v;});
   const key=permissionKey(ask.id,requestHash(req));

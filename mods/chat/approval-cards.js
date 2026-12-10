@@ -33,7 +33,7 @@ export function rememberedControls(ask,host){
   // The authoritative inspector chooses shell stages, exact payload, or an
   // explicitly named tool. Never infer Bash from an arbitrary input.command.
   {id:`ask-rule-${ask.id}`,label:'Create rule…',independent:true,look:'secondary',disabled:Boolean(bound.machine),fn:(_cx,current)=>approvalDialog('grant',bound,null,current)},
-  {id:`ask-review-${ask.id}`,label:'Ask Assistant',permissionAction:'review',look:'secondary',disabled:Boolean(bound.machine)||['processing','assistant'].includes(ask.approval?.state),fn:cx=>action('review',[],cx)},
+  {id:`ask-review-${ask.id}`,label:'Delegate decision',permissionAction:'review',look:'secondary',disabled:Boolean(bound.machine)||['processing','assistant'].includes(ask.approval?.state),fn:cx=>action('review',[],cx)},
  ];
 }
 export function recordPermission(ask,text,host,cx){

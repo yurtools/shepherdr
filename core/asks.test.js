@@ -63,8 +63,8 @@ test("a Codex approval reads as Claude's: its command, allowed or dismissed in t
 });
 
 test('permission statuses require exact request binding and never expose arbitrary metadata', () => {
-  const req = {tool_name:'Bash',tool_input:{command:'git status'}}, metadata = {version:1,request_hash:requestHash(req),state:'assistant',reviewer:'feature',token:'private-ticket',reason:'private payload'};
-  expect(permissionStatus(req,metadata)).toEqual({state:'assistant',text:'Waiting for Feature Assistant review',detail:'Delivery and owner progress are not confirmed. You can decide here.',attention:false});
+  const req = {tool_name:'Bash',tool_input:{command:'git status'}}, metadata = {version:1,request_hash:requestHash(req),state:'assistant',reviewer:'feature',delivery:'sent',expires:Date.now()/1000+300,token:'private-ticket',reason:'private payload'};
+  expect(permissionStatus(req,metadata)).toEqual({state:'assistant',text:'Waiting for Feature Assistant review',detail:'Review request sent; Assistant acknowledgment not confirmed. You can decide here.',attention:false,expires:metadata.expires});
   expect(permissionStatus({...req,tool_input:{command:'git push'}},metadata).state).toBe('unknown');
   for (const v of [undefined,'{bad', {...metadata,version:2}, {...metadata,state:'made-up'}]) expect(permissionStatus(req,v).state).toBe('unknown');
   expect(permissionStatus(req,{...metadata,state:'person',reason:'review-expired'})).toMatchObject({attention:true,detail:'Assistant review expired. You can decide or ask again.'});
@@ -83,8 +83,8 @@ test('request-bound checking has a finite display lifetime and never asserts a d
     expect(permissionStatus(req,invalid)).toMatchObject({state:'unknown',attention:true});
   expect(permissionStatus({...req,session_id:'different'},active)).toMatchObject({state:'unknown',attention:true});
   expect(permissionStatus(req,{...active,state:'person',reason:'manual'})).toMatchObject({state:'person',attention:true});
-  // Installed older hooks have a version-one marker without the new deadline.
-  expect(permissionStatus(req,base)).toMatchObject({state:'checking',attention:false});
+  // Legacy markers without a verified deadline never suppress attention.
+  expect(permissionStatus(req,base)).toMatchObject({state:'unknown',attention:true});
 });
 
 test('native JS and Python bind nested Unicode and numeric request values identically', () => {
@@ -120,7 +120,7 @@ test('Advice is separately request-bound and never replaces the decision explana
 });
 
 test('owner observations distinguish dispatch from acknowledgment and hand-back',()=>{
- const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},base={version:1,request_hash:requestHash(req)},review={...base,state:'assistant',reviewer:'feature',reason:'review-pending'};
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},base={version:1,request_hash:requestHash(req)},review={...base,state:'assistant',reviewer:'feature',reason:'review-pending',expires:Date.now()/1000+300};
  const status=v=>permissionStatus(req,{...review,...v});
  expect(status({state:'processing'}).text).toContain('Finding');
  expect(status({delivery:'sending',owner_availability:'idle'}).text).toContain('Sending');
@@ -131,7 +131,10 @@ test('owner observations distinguish dispatch from acknowledgment and hand-back'
  expect(status({delivery:'sent',owner_availability:'unknown'}).detail).toContain('activity unknown');
  expect(status({delivery:'sent',owner_availability:'unknown',input_read:true}).detail).toContain('requested the review details');
  expect(status({delivery:'PRIVATE',owner_availability:'PRIVATE',input_read:'PRIVATE'}).detail).not.toContain('PRIVATE');
- expect(status({}).detail).toContain('not confirmed'); // older compatible metadata
+ expect(status({})).toMatchObject({state:'unknown',attention:true}); // missing delivery
+ expect(status({delivery:'sent',expires:1})).toMatchObject({state:'person',attention:true});
+ expect(status({delivery:'sent',expires:undefined})).toMatchObject({state:'unknown',attention:true});
+ expect(status({delivery:'failed'})).toMatchObject({state:'unknown',attention:true});
  for(const [reason,delivery,part] of [['review-unavailable','not-sent','No other compatible'],['review-unavailable','failed','delivery'],['review-unavailable','sent','unavailable'],['review-expired','sent','expired'],['assistant-asked','sent','Assistant asks you:']]){
   const v=status({state:'person',reason,delivery,review_reason:'The target is unknown.'});
   expect(v.state).toBe('person');expect(v.attention).toBe(true);expect(v.detail).toContain(part);

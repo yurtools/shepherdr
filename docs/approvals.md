@@ -57,7 +57,7 @@ Execution permission cards provide:
   chain for this task/session for 24 hours and answer when covered.
 - **Create rule…**: choose a component command or a named tool, match, scope, lifetime,
   and allow or deny. **Forever** follows **1 year** in the lifetime choices.
-- **Ask Assistant**: delegate this request once, without changing global defaults.
+- **Delegate decision** (formerly **Ask Assistant**): have the existing owning Assistant decide this request once, without changing global defaults. It submits Allow, Deny, or a specific request for your judgment; a chat recommendation alone is not a decision.
 - **Advice**: start a regular worker for an explanation of a redacted
   operation while keeping the permission request waiting. Advice uses your
   Worker settings and does not delegate a decision.
@@ -74,13 +74,20 @@ that evidence without following the terminal's current account or command. Keep
 this key when restoring the approval store; losing it requires reopening a source
 editor. Source snapshots do not retain full tool-input payloads.
 
-Execution cards show who is handling the request: **Checking saved rules…**,
-**Requesting Assistant review…**, **Waiting for Assistant review**, or
-**Waiting for your decision**. A known owning reviewer is labeled Feature
-Assistant or Space Assistant. A yellow warning sign marks a decision for you;
-checking and review have quiet clock and Assistant icons. The text stays visible.
-The card briefly explains manual mode, an unmatched rule, an Assistant asking
-you, or unavailable/expired review when known. You can still take over manually.
+Operation activity and a Permission Card are different presentations. A verified,
+finite rule check or active Assistant delegation shows a compact, neutral activity
+line (**Checking saved rules…**, **Requesting Assistant review…**, or **Waiting
+for Assistant review**), not an actionable Needs you card. The original request
+remains bound to that activity. Once the policy needs your judgment, the full card
+shows **Waiting for your decision** with a yellow attention icon and its reason.
+Unknown, stale, expired, unavailable, failed or unsupported status stays visible;
+legacy metadata without a verified finite review lease cannot suppress attention.
+An active Assistant review offers **Decide myself** to reveal guarded manual
+controls. This does not cancel the review or change the policy: the first valid
+answer wins. **Hide controls** returns to activity. Needs you and notifications
+follow the same verified presentation classification. A native Codex handoff
+closes the hook card; if Codex later reports that it needs human input without a
+verified request, Chat offers Open Terminal rather than inventing operation details.
 In native Chat, the permission controls keep their own hit areas and can wrap
 onto additional rows in a narrow pane. While the displayed card is being
 replaced, the controls are dimmed and its header shows **Updating controls…**.
@@ -167,7 +174,7 @@ New remembered-rule activations are distinguished from explicit session mode
 choices. Older unmarked temporary overrides retain their stored mode until they
 expire or you explicitly clear them; their origin cannot safely be guessed.
 An older Rules override can therefore still leave an unmatched request for you,
-even when the space default is Assistant review. **Ask Assistant** reviews that
+even when the space default is Assistant review. **Delegate decision** reviews that
 request once. To explicitly restore inheritance for a currently pending request's
 task/session, use the existing helper with that request's ID and original terminal:
 
@@ -223,7 +230,7 @@ When a complete literal prefix precedes such a boundary, **Save rule for future
 requests** can remember it. The editor explains the boundary; that prefix alone
 cannot answer the original complex request. Parsing stops at the first unsupported
 boundary and does not guess later actions. Saving a partial rule does not start
-Assistant review. Use Allow once or Ask Assistant to decide the full request.
+Assistant review. Use Allow once or Delegate decision to decide the full request.
 
 A whole-chain allow payload hash, including an older stored hash, cannot bypass
 component checks. Exact whole-request denies keep their original scope, tool and
@@ -266,7 +273,7 @@ Install a compatible build on the requesting machine for its local policy hooks.
 
 ## Assistant review
 
-Choose **Assistant review** as a default/role override, or press **Ask Assistant**
+Choose **Assistant review** as a default/role override, or press **Delegate decision**
 on a permission card, including in Ask me or Approved rules mode. The running
 owning Feature Assistant, or space Assistant outside a feature, receives the
 exact request, account/folder/task/feature context and the review policy. Its
@@ -305,6 +312,13 @@ waiting-for-review message. The specific explanation stays with the original
 request through card refresh and reopen in native Chat and the web app.
 Review timeout, unavailable Assistant, unconfirmed delivery, changed policy and unreadable policy have
 separate explanations; none claims the Assistant made a decision it did not make.
+The active review status carries the original bounded ten-minute ticket expiry.
+An ambiguous send receipt returns the request to visible human attention without
+replaying delivery or invalidating the sole exact ticket: its designated reviewer
+may still submit before expiry, unless a human answer already won. A positively
+failed delivery may retry once automatically without extending that deadline.
+An explicit retry after expiry or confirmed unavailability may create a new ticket;
+unknown delivery is never replayed automatically.
 
 Requests too large to inline are read in full through a private ticket-bound
 helper available only to the designated reviewer while the original request
@@ -318,7 +332,7 @@ rule or changes an approval mode.
 **Advice** appears beside the execution permission controls in native Chat and
 web/phone cards. It starts a fresh regular worker even when the requesting
 conversation and its existing Assistant are busy or blocked. It is separate
-from **Ask Assistant**, which retains its existing delegated decision workflow.
+from **Delegate decision**, which retains its existing delegated decision workflow.
 The original permission card continues to wait. Advice shows an explanation
 and **More advice** with risks, unknowns and a recommendation; the result is
 text only, not an allow, deny, saved rule or tool call. Plans and product
@@ -359,15 +373,22 @@ wrong and is never a safety verdict. Check the original request before deciding.
 ### Timing and lifecycle
 
 There are at most two admitted Advice workers per machine and no waiting queue.
-The card acknowledges the request immediately. The existing background scheduler
-starts each admitted worker in its next pass (normally every 15 seconds), reads
-its first completed reply and ends that transient child. The worker is not a
-new tracked project task, does not get the requesting task's identity or browser,
+The card acknowledges the request immediately. A dedicated scheduler observer
+attempts a pass every second outside ordinary scheduler rounds; the ordinary
+round also requests a pass. A slow or unavailable scheduler/core can delay
+startup and observation. The broker reads the worker's first completed reply
+and ends that transient child. Each Advice slot has its own launch admission;
+an unconfirmed launch is retained without preventing another admitted slot. The
+worker is not a new tracked project task, does not get the requesting task's identity or browser,
 and is not kept or automatically resumed after exit. The scheduler is its parent;
 it does not send notices to the blocked conversation. Only the original machine's
 compatible card can request or cancel Advice; linked-machine cards can display it.
 
 The attempt expires after three minutes from acknowledgment, including startup.
+When a verified first turn has ended but no valid reply is attachable, the
+broker allows a 15-second recording discovery/flush grace and reports failure
+instead of waiting the full lifetime. It reads the complete fresh recording up
+to 1 MiB; a larger recording is rejected instead of dropping earlier records.
 Cancellation or permission closure prevents a late result from attaching and the
 scheduler ends the exact worker on its next pass. An unavailable account, worker
 launch failure, blocked worker, missing/malformed reply or expired attempt leaves
@@ -380,8 +401,8 @@ available. Cancellation or timeout can still consume normal account usage.
 The broker binds the attempt to the exact original request ID, payload, file
 identity and request context. It checks those and the lack of an answer or
 closure before publication. It reads only the exact new worker's completed
-advice turn, accepts four bounded text fields, and writes only advice metadata;
-no result field can select a permission action. Legacy completed Advice can
+advice turn without recorded tool calls, accepts four bounded text fields, and
+writes only advice metadata; no result field can select a permission action. Legacy completed Advice can
 still display, but the previous separate text-API path is no longer used.
 The guarded tests simulate worker launch, observation and cleanup; they are not
 proof of actual model response, worker compliance or native device interaction.
@@ -399,11 +420,11 @@ unsupported syntax, a known literal prefix can still be saved for future matches
 the complete action needs its own decision. Dynamic command components cannot use a
 whole-chain exact payload to bypass component checks.
 
-Ask Assistant reviews the complete request independently of whether it can become
+Delegate decision reviews the complete request independently of whether it can become
 a command-prefix rule. Workers belonging to a named feature route that review to
-its Feature Assistant. Ask Assistant finds the running owner by the original
+its Feature Assistant. Delegate decision finds the running owner by the original
 space and durable feature ID if its terminal address has changed. A restored
-shell is not an Assistant. Ask Assistant does not start a new agent or send the
+shell is not an Assistant. Delegate decision does not start a new agent or send the
 request to another feature; reopen the feature to resume its conversation
 before retrying. Advice does not look up this owner. An expired or unavailable reviewer leaves the decision with the
 person; approval never executes the requested operation as the reviewer.

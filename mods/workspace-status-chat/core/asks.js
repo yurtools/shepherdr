@@ -67,7 +67,8 @@ function reviewReason(v, limit = 400) {
     .replace(/((?:token|password|secret|api[_-]?key|authorization|cookie|credential)["']?\s*[=:\s]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[redacted]').slice(0,limit);
 }
 export const ADVICE_NOTE = 'Advice only. The permission is still waiting; you can decide here.';
-export const INFORMATION_NOTE = 'Advice starts a regular worker with your Worker settings and an advice-only brief. Ask Assistant requests a review that can allow, deny, or return the decision to you.';
+export const DELEGATION_NOTE = 'Delegation continues while these controls are open. The first valid decision wins; opening the controls does not cancel the review or change policy.';
+export const INFORMATION_NOTE = 'Advice starts a regular worker with your Worker settings and an advice-only brief. Delegate decision requests an Assistant review that can allow, deny, or return the decision to you.';
 const ADVICE_STATES = {
   processing: 'Finding the owning Assistant for advice…',
   unavailable: 'Advice is unavailable. You can try again or decide here.',
@@ -169,26 +170,34 @@ function reviewProgress(v, who) {
     : v.owner_availability === 'idle' ? 'Owner last reported idle or done.'
     : v.owner_availability === 'unknown' ? 'Owner activity unknown.' : '';
   return { state:'assistant', text:sending ? `Sending review request to the ${who}…` : `Waiting for ${who} review`,
-    detail:[outcome,activity,'You can decide here.'].filter(Boolean).join(' '), attention:false };
+    detail:[outcome,activity,'You can decide here.'].filter(Boolean).join(' '), attention:false, expires:v.expires };
 }
 function decisionStatus(req, metadata) {
   if (!req || ['request_user_input','request_user_input_async','EnterPlanMode'].includes(req.tool_name) || words(req).kind !== 'permission') return undefined;
   const unknown = { state: 'unknown', text: 'Approval status unavailable', detail: 'You can decide here.', attention: true };
   let v; try { v = typeof metadata === 'string' ? JSON.parse(metadata) : metadata; } catch { return unknown; }
   if (v?.version !== 1 || v.request_hash !== requestHash(req)) return unknown;
+  const liveExpiry = max => Number.isFinite(v.expires) && v.expires*1000 > Date.now() && v.expires*1000 <= Date.now()+max;
+  // Only an exact, finite marker establishes quiet operation activity.
+  // Old hooks, missing/invalid receipts and failed delivery require attention.
   if (v.state === 'checking') {
-    // New hooks publish a finite checking marker before the request. Expiry
-    // is display-only: it restores attention, never declares a decision.
-    // Keep legacy markers readable during a rolling upgrade.
-    if (Object.hasOwn(v,'expires') && (!Number.isFinite(v.expires) || v.expires*1000 <= Date.now() || v.expires*1000 > Date.now()+20000)) return unknown;
-    return { state: 'checking', text: 'Checking saved rules…', attention: false };
+    return liveExpiry(20000) ? { state:'checking', text:'Checking saved rules…', attention:false, expires:v.expires } : unknown;
   }
-  if (v.state === 'processing') return { state: 'processing', text: 'Finding the owning Assistant for review…', attention: false };
-  if (v.state === 'assistant') return reviewProgress(v,ownerName(v.reviewer));
+  if (v.state === 'processing' || v.state === 'assistant') {
+    if (Number.isFinite(v.expires) && v.expires*1000 <= Date.now())
+      return {state:'person',text:'Waiting for your decision',detail:STATUS_DETAILS['review-expired'],attention:true};
+    if (!liveExpiry(605000)) return unknown;
+    if (v.state === 'processing') {
+      if (v.delivery && !['sending','sent'].includes(v.delivery)) return unknown;
+      return {state:'processing',text:'Finding the owning Assistant for review…',attention:false,expires:v.expires};
+    }
+    if (!['feature','space'].includes(v.reviewer) || !['sending','sent'].includes(v.delivery) || v.owner_availability === 'unavailable') return unknown;
+    return reviewProgress(v,ownerName(v.reviewer));
+  }
   if (v.state === 'person') {
     const detail = v.reason === 'review-unavailable' && v.delivery === 'failed' ? 'Review delivery failed or timed out; receipt was not confirmed. You can decide here.'
       : v.reason === 'review-unavailable' && v.delivery === 'not-sent' ? 'No other compatible owning Assistant available for review. You can decide here.'
-      : v.reason === 'review-unavailable' && v.delivery === 'unknown' ? 'Review delivery could not be confirmed. You can decide here.'
+      : v.reason === 'review-unavailable' && v.delivery === 'unknown' ? 'Review delivery could not be confirmed and may still arrive. You can decide here.'
       : v.reason === 'review-unavailable' && v.delivery === 'sent' ? (v.input_read === true ? 'Assistant requested the review details, but is now unavailable. You can decide here.' : 'Review request was sent, but the Assistant is now unavailable; acknowledgment not confirmed. You can decide here.')
       : v.reason === 'assistant-asked' && reviewReason(v.review_reason) ? `Assistant asks you: ${reviewReason(v.review_reason)}` : v.reason === 'pipeline-stage' && Number.isInteger(v.stage) && v.stage >= 0 && v.stage < 1000 ? `Command ${v.stage+1} needs an allow rule. Every component command must be allowed, including conditional branches.` : STATUS_DETAILS[v.reason] ?? 'You can decide here.';
     const note = ['deny-uncertain','rule-partial'].includes(v.rule_note) ? STATUS_DETAILS[v.rule_note] : '';
@@ -196,6 +205,14 @@ function decisionStatus(req, metadata) {
   }
   return unknown;
 }
+// Presentation-only classification used by cards, notifications and counts.
+// Stale inventories or linked/unsupported permission cards are fail-visible.
+export function permissionActivity(status, stale = false, remote = false) {
+  return !stale && !remote && status?.attention === false &&
+    ['checking','processing','assistant'].includes(status.state) &&
+    Number.isFinite(status.expires) && status.expires*1000 > Date.now();
+}
+
 // A file as the person knows it: from the agent's folder, else from home, else whole; just its
 // name when that would be long (a reason is at most 40 characters).
 function rel(p, cwd) {

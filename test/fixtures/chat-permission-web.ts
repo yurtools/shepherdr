@@ -38,7 +38,8 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
   if(typeof x.advice==='string'){adviceState=x.advice;if(!attempt)attempt=(++attemptCounter).toString(16).padStart(32,'0');}
   if(typeof x.review==='string')reviewState=x.review;
   if(x.adviceProgress&&typeof x.adviceProgress==='object')adviceProgress=x.adviceProgress;
-  if(x.reviewProgress&&typeof x.reviewProgress==='object')reviewProgress=x.reviewProgress;
+  if(x.reviewProgress&&typeof x.reviewProgress==='object')reviewProgress={...(reviewProgress.expires&&!x.review?{expires:reviewProgress.expires}:{}),...x.reviewProgress};
+  if(typeof x.review==='string'&&['checking','processing','assistant'].includes(reviewState)&&!Object.hasOwn(reviewProgress,'expires'))reviewProgress={...reviewProgress,expires:Date.now()/1000+(reviewState==='checking'?15:300)};
   if(x.disconnect)for(const ws of sockets)ws.close(1000,'Synthetic reconnect');
   else if(x.push!==false)push();return Response.json({ok:true});
  }

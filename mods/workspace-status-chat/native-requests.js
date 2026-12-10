@@ -44,18 +44,11 @@ export function taskMatchesRequest(row,task,terminal) {
     liveTaskTerminal(terminal,{machine:null,slug:task.key.split('#')[0],id:task.id},{...task,space});
 }
 export const inboxSnapshot = shared => shared(INBOX_REQUESTS) ?? {phase:'pending', revision:0, engine:0, rows:[], closed:[]};
-// A missing initial sidecar can be the ingress/evaluation gap. Give it only a
-// short observation window; it is not evidence that rules are being checked.
-// Explicit unknown/error metadata and older requests receive attention at once.
-export const STATUS_GRACE = 300;
+// Missing metadata is unknown, never a claim that policy evaluation is active.
 export function nativeApproval(req,status,advice,id,firstSeen,now=Date.now()) {
   return displayApproval(permissionStatus(req,status,advice,id),status,id,firstSeen,now);
 }
-export function displayApproval(approval,status,id,firstSeen,now=Date.now()) {
-  const created = Number(id.split('.').at(-2))*1000;
-  if (approval?.state === 'unknown' && status === null && now-created<2000 && now>=created && now-firstSeen<STATUS_GRACE) {
-    return {...approval, state:'reading', text:'Reading approval status…', detail:undefined, attention:false};
-  }
+export function displayApproval(approval,_status,_id,_firstSeen,_now=Date.now()) {
   return approval;
 }
 export const approvalChecking = approval => ['reading','checking'].includes(approval?.state);

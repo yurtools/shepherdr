@@ -24,14 +24,14 @@ test('remembered execution grants are absent for plans/questions and bind the re
  expect(rememberedControls({id:'id',words:{kind:'plan'}},host)).toEqual([]);
  expect(rememberedControls({id:'id',words:{kind:'questions'}},host)).toEqual([]);
  const controls=rememberedControls({id:'id',words:{kind:'permission'},req:{tool_input:{command:'git status'}}},host);
- expect(controls.map((x:any)=>x.label)).toEqual(['Allow for this task','Create rule…','Ask Assistant']);
+ expect(controls.map((x:any)=>x.label)).toEqual(['Allow for this task','Create rule…','Delegate decision']);
  const remote=rememberedControls({id:'id',machine:'remote',words:{kind:'permission'}},host);expect(remote.every((x:any)=>x.disabled)).toBe(true);
  const named=rememberedControls({id:'id',words:{kind:'permission'},req:{tool_name:'mcp__openmemory__openmemory_store_project',tool_input:{content:'test'}}},host);
  expect(named.find((c:any)=>c.label==='Create rule…')?.disabled).toBe(false);
 });
-test('Ask Assistant button delegates the original request through the explicit helper route',async()=>{
+test('Delegate decision button delegates the original request through the explicit helper route',async()=>{
  const ask={id:'worker.123.4',terminal:'worker',words:{kind:'permission'},req:{tool_name:'Bash',tool_input:{command:'git status | wc -l'}}};
- const review=rememberedControls(ask,{terminal:()=> 'assistant',startPermission}).find((c:any)=>c.label==='Ask Assistant')!;
+ const review=rememberedControls(ask,{terminal:()=> 'assistant',startPermission}).find((c:any)=>c.label==='Delegate decision')!;
  approvalResult={action:'wait',reason:'Requesting Assistant review.'};
  await review.fn({spawn:async(fn:any)=>fn({notify(){}})});
  expect(commands).toHaveLength(1);
@@ -46,11 +46,12 @@ test('native permission strips keep visible status, distinct icons and manual ke
  const replies:any[]=[],req={tool_name:'Bash',tool_input:{command:'git status'}},ask:any={id:'card',req,words:words(req)};
  const cards=new AskCards({reply:(_a:any,text:string)=>replies.push(text)},{});
  for(const state of ['checking','assistant','person']){
-  ask.approval=permissionStatus(req,{version:1,request_hash:requestHash(req),state,reason:'no-rule'});
+  ask.approval=permissionStatus(req,{version:1,request_hash:requestHash(req),state,reason:'no-rule',reviewer:'feature',delivery:'sent',expires:Date.now()/1000+15});
   const strips:any[]=cards.strips(ask),status=strips.find((s:any)=>s.kind==='status');expect(status.text).toBe(ask.approval.text);expect(strips[0].neutral).toBe(true);
   built.length=0;strip({muted:'#888'},status,false,false);
   expect(built.some((e:any)=>e.calls.some(([n,a]:any)=>n==='text_color'&&a[0]===(state==='person'?'#f5b544':'#888')))).toBe(true);
   if(state==='checking')expect(strips.flatMap((s:any)=>[...(s.links??[]),...(s.ctls??[])])).toEqual([]);
+  else if(state==='assistant'){expect(strips.flatMap((s:any)=>s.ctls??[]).map(c=>c.label)).toEqual(['Decide myself']);strips.find(s=>s.key==='review-intervene').ctls[0].fn();}
   else expect(strips.find((s:any)=>s.key==='actions').ctls.map((c:any)=>c.label)).toEqual(['Allow once','Deny','Advice']);
  }
  cards.key(ask,{key:'escape'},{stop_propagation(){},notify(){}});expect(JSON.parse(replies[0]).hookSpecificOutput.decision.behavior).toBe('deny');
@@ -70,7 +71,7 @@ test('native cards show partial coverage and unresolved deny reasons with ordina
   expect(strips.find(s=>s.key==='actions').ctls.filter((c:any)=>['Allow once','Deny'].includes(c.label)).every((c:any)=>!c.disabled)).toBe(true);
  }
 });
-test('Advice binds the original hash and keeps Allow Deny and Ask Assistant available while pending',async()=>{
+test('Advice binds the original hash and keeps Allow Deny and Delegate decision available while pending',async()=>{
  const req={session_id:'original',tool_name:'Bash',tool_input:{command:'cp report /tmp/report'}},id='worker.123.4',hash=requestHash(req),replies:any[]=[];
  const metadata={version:1,request_hash:hash,state:'person',reason:'assistant-asked',review_reason:'This writes outside the project.'};
  const advice={version:1,request_hash:hash,state:'pending',owner:'owner',owner_type:'feature',expires:Date.now()/1000+600};
@@ -83,7 +84,7 @@ test('Advice binds the original hash and keeps Allow Deny and Ask Assistant avai
  const pending:any[]=cards.strips(ask),actions=pending.find(s=>s.key==='actions').ctls;
  expect(actions.find((c:any)=>c.label==='Advice').disabled).toBe(true);
  expect(actions.filter((c:any)=>['Allow once','Deny'].includes(c.label)).every((c:any)=>!c.disabled)).toBe(true);
- expect(pending.find(s=>s.key==='review-action').ctls[0].label).toBe('Ask Assistant');
+ expect(pending.find(s=>s.key==='review-action').ctls[0].label).toBe('Delegate decision');
  expect(pending.find(s=>s.key==='status-detail').text).toContain(metadata.review_reason);
  actions.find((c:any)=>c.label==='Deny').fn({});expect(JSON.parse(replies[0]).hookSpecificOutput.decision.behavior).toBe('deny');
  expect(pending.find(s=>s.key==='advice-note').text).toContain('still waiting');
@@ -92,13 +93,16 @@ test('Advice binds the original hash and keeps Allow Deny and Ask Assistant avai
 });
 test('native cards visibly distinguish Advice not sent from review waiting on a busy owner',()=>{
  const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},base={version:1,request_hash:requestHash(req)};
- const review={...base,state:'assistant',reviewer:'feature',reason:'review-pending',delivery:'sent',owner_availability:'busy'};
+ const review={...base,state:'assistant',reviewer:'feature',reason:'review-pending',delivery:'sent',owner_availability:'busy',expires:Date.now()/1000+300};
  const advice={...base,state:'busy',delivery:'not-sent',owner_availability:'busy'};
  const click=()=>{throw Error('fixture must never send')};
  const cards=new AskCards({reply:click,startPermission:click},{});
  const ask={id:'fixture.1',req,words:words(req),approval:permissionStatus(req,review,advice)};
+ const compact:any[]=cards.strips(ask);expect(compact.flatMap(s=>s.ctls??[]).map(c=>c.label)).toEqual(['Decide myself']);expect(cards.replyWith(ask,'typed message',{})).toBe(false);
+ compact.find(s=>s.key==='review-intervene').ctls[0].fn();
  const strips:any[]=cards.strips(ask);
  expect(strips.find(s=>s.key==='status-detail').text).toContain('acknowledgment not confirmed');
+ expect(strips.find(s=>s.key==='delegation-note').text).toContain('first valid decision wins');
  expect(strips.find(s=>s.key==='status-detail').text).toContain('busy or blocked');
  expect(strips.find(s=>s.key==='advice-summary').text).toContain('Advice was not sent');
  expect(strips.find(s=>s.key==='information-note').text).toContain('return the decision to you');
@@ -174,7 +178,7 @@ test('native cancellation uses the shared presentation lane and one exact attemp
 });
 
 
-test('Allow once, Deny, Ask Assistant and Advice publish feedback before any helper work',async()=>{
+test('Allow once, Deny, Delegate decision and Advice publish feedback before any helper work',async()=>{
  const {nativePermission,startNativePermission}=await import('../mods/chat/permission-progress.js');
  const {permissionFeedback}=await import('../core/permission-presentation.js');
  for(const action of ['allow','deny','review','advice']){

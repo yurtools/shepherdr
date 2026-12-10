@@ -1,4 +1,3 @@
-import { approvalChecking } from "./native-requests.js";
 import { permissionFeedback } from "./core/permission-presentation.js";
 import { rememberedControls, adviceControl, cancelAdviceControl } from "./approval-cards.js";
 // The card that answers what Claude asks through the PermissionRequest hook (asks.js): a
@@ -14,7 +13,7 @@ import { rememberedControls, adviceControl, cancelAdviceControl } from "./approv
 
 import { div } from "gpui-kit";
 import { InputState } from "gpui-base";
-import { permissionStatus, INFORMATION_NOTE, allow, deny, answer, answers, annotationsOf, chatAbout, dismiss, release } from "./core/asks.js";
+import { permissionStatus, permissionActivity, INFORMATION_NOTE, DELEGATION_NOTE, allow, deny, answer, answers, annotationsOf, chatAbout, dismiss, release } from "./core/asks.js";
 
 // A card's first strip. opts: { who ("Claude", "HERD-12"), asks (false: what follows `who`
 // instead, e.g. "Kept"), dot (its color; default red), links ([ctl] at the right) }.
@@ -37,6 +36,7 @@ export class AskCards {
     this.states = new Map();
     // Asks whose long detail is unfolded ("Show all").
     this.open = new Set();
+    this.manual = new Map();
     // The questions card the keys go to (the last one pressed).
     this.keyed = null;
   }
@@ -54,14 +54,24 @@ export class AskCards {
       ...(long ? [linkCtl(`ask-all-${id}`, open ? "Show less" : "Show all", () => { this.revision++; if (open) this.open.delete(id); else this.open.add(id); })] : []),
       ...(opts.terminal !== false ? [this.terminalLink(ask)] : []), this.dismissLink(ask)];
     const status = w.kind === "permission" ? ask.approval ?? permissionStatus(ask.req ?? {tool_name:'unknown'}, undefined) : null;
-    if(w.kind==="permission"&&!(ask.machine??this.host.machine?.())&&approvalChecking(status))return [
-      headStrip({who:opts.who,neutral:true,links:[]}),{key:"title",kind:"title",text:w.title},
-      {key:"status",kind:"status",text:status.text,state:status.state,attention:false}
-    ];
+    if(!opts.stale&&this.compactPermission(ask,status)) {
+      const controls = status.state === 'assistant' ? [linkCtl(`ask-decide-${id}`, 'Decide myself', () => {
+        this.manual.set(id,this.reviewKey(ask,status));this.revision++;
+      })] : [];
+      return [
+        headStrip({who:`${opts.who??'Agent'} · Approval`,asks:false,neutral:true,links:status.state==="checking"?[]:opts.links??[]}),
+        {key:"title",kind:"title",text:w.title},
+        {key:"status",kind:"status",text:status.text,state:status.state,attention:false},
+        ...(controls.length?[{key:'review-intervene',kind:'controls',ctls:controls}]:[])
+      ].map(s=>({...s,quiet:true}));
+    }
+    if(!opts.stale&&status?.state==='assistant'&&permissionActivity(status,ask.stale,ask.machine??this.host.machine?.()))
+      links.push(linkCtl(`ask-hide-decision-${id}`,'Hide controls',()=>{this.manual.delete(id);this.revision++;}));
     const out = [headStrip({ who: opts.who, links, ...(status ? { neutral: true } : {}) }), { key: "title", kind: "title", text: w.title }];
     if (status) {
       out.push({ key: "status", kind: "status", text: status.text, state: status.state, attention: status.attention });
       if (status.detail) out.push({ key: "status-detail", kind: "text", tone: "muted", text: status.detail });
+      if(status.state==='assistant'&&permissionActivity(status,ask.stale,ask.machine??this.host.machine?.()))out.push({key:'delegation-note',kind:'text',tone:'muted',text:DELEGATION_NOTE});
       if (status.advice) {
         const advice=status.advice, key=`advice-${id}`, expanded=this.open.has(key);
         out.push({key:'advice-summary',kind:'text',text:`Advice: ${advice.text}`});
@@ -99,6 +109,13 @@ export class AskCards {
       if(status&&!w.unread)out.push({key:'information-note',kind:'text',tone:'muted',text:INFORMATION_NOTE});
     }
     return out;
+  }
+
+  reviewKey(ask,status) { return JSON.stringify([ask.requestHash??null,status.expires]); }
+
+  compactPermission(ask,status=ask.approval) {
+    return ask.words?.kind==='permission' && permissionActivity(status,ask.stale,ask.machine??this.host.machine?.()) &&
+      (status.state!=='assistant' || this.manual.get(ask.id)!==this.reviewKey(ask,status));
   }
 
   // "Answer in terminal": a quiet link, always at the header's right.
@@ -146,7 +163,8 @@ export class AskCards {
   // Forgets an ask's state (its "Other" boxes too): when it's answered or gone.
   drop(ask) {
     const q = this.states.get(ask.id);
-    if(q||this.open.has(ask.id))this.revision++;
+    if(q||this.open.has(ask.id)||this.manual.has(ask.id))this.revision++;
+    this.manual.delete(ask.id);
     for (const b of q?.boxes ?? []) b?.release();
     this.states.delete(ask.id);
     this.open.delete(ask.id);
@@ -155,7 +173,7 @@ export class AskCards {
 
   // Drops the state of asks no longer there.
   keep(ids) {
-    for (const id of [...this.states.keys(), ...this.open]) if (!ids.includes(id)) this.drop({ id });
+    for (const id of [...this.states.keys(), ...this.open, ...this.manual.keys()]) if (!ids.includes(id)) this.drop({ id });
     if (this.keyed && !ids.includes(this.keyed.id)) this.keyed = this.keyedFrame = null;
   }
 
@@ -183,6 +201,7 @@ export class AskCards {
   // them as its "Other" answer (the others keep their picks); a permission, a plan, or several
   // questions still open are declined with them, so the agent reads what the person said.
   replyWith(ask, text, cx) {
+    if(this.compactPermission(ask))return false;
     if (ask.words.kind === "questions") {
       const q = this.state(ask);
       const open = ask.words.questions.filter((_, i) => !this.answerOf(ask, q, i));
@@ -208,6 +227,7 @@ export class AskCards {
   // A press on one of this ask's strips: its card takes the keys (Esc; a questions card's arrows,
   // Tab, digits too).
   pressed(ask, plan = null) {
+    if(this.compactPermission(ask))return;
     this.keyed = ask;
     this.keyedFrame = plan ? {owner: plan.owner, scope: plan.scope} : null;
     this.focus.focus();
@@ -220,6 +240,7 @@ export class AskCards {
   }
 
   key(ask, e, cx) {
+    if(this.compactPermission(ask))return;
     if (e.key === "escape") { cx.stop_propagation(); this.dismiss(ask, cx); cx.notify(); return; }
     if (ask.words.kind !== "questions" || !ask.words.questions.length) return;
     const w = ask.words, q = this.state(ask), n = w.questions.length;

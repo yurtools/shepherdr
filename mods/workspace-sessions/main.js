@@ -143,17 +143,17 @@ export default class Sessions extends View {
         .child(v_flex().flex_1().min_w(0).gap(5)
           .child(div().truncate().font_medium().text_size(14).text_color(t.foreground).child(selected?.title ?? "Choose a conversation"))
           .when(Boolean(selected), el => el.child(muted(`${selected?.account} · ${selected?.model ?? "Saved model"}${selected?.effort ? ` · ${selected.effort}` : ""}`))))
-        .when(Boolean(selected), el => el.child(button("sessions-resume", selected?.terminal ? "Open" : "Resume", { kind: "primary", disabled: !token, onClick: () => this.open(selected, token, previewLane) }))
+        .when(Boolean(selected), el => el.child(button("sessions-resume", "Open", { kind: "primary", disabled: !token, onClick: () => this.open(selected, token, previewLane) }))
           .child(button("sessions-beside", "Beside", { kind: "secondary", disabled: !token || !props()?.pane, onClick: () => this.open(selected, token, previewLane, besidePane) })))
         .child(button("sessions-close", "×", { kind: "plain", onClick: () => closeOverlay(props()?.overlay) })))
       .child(v_flex().id("session-preview").flex_1().min_h(0).overflow_y_scroll().p(18).gap(14)
         .when(!!previewDetail, el => el.child(previewDetail))
-        .when(!selected, el => el.child(muted("Closed conversations stay available here. Resume uses the same account and conversation.")))
+        .when(!selected, el => el.child(muted("Closed conversations stay available here. Open reads the saved conversation without starting an agent.")))
         .children((selected ? this.messages : []).map((message, i) => v_flex().gap(6).p(10).rounded(8).when(message.role === "user", el => el.bg(t.raised))
           .child(div().text_size(11).text_color(t.dim).child(message.role === "user" ? "You" : "Codex"))
           .child(TextView.markdown(`history-${selected?.key}-${i}`, message.text).selectable(true))))
         .when(Boolean(selected) && this.previewLane?.phase === "ready" && !this.messages.length, el => el.child(muted("No recent messages in this preview.")))
-        .when(Boolean(selected) && this.previewLane?.phase === "ready", el => el.child(muted("Recent messages · read-only preview. Resume opens the saved conversation in Chat."))));
+        .when(Boolean(selected) && this.previewLane?.phase === "ready", el => el.child(muted("Recent messages · Open shows the saved conversation in read-only Chat with Find."))));
     return h_flex().id("space-sessions").track_focus(this.handle).size_full().min_h(0).rounded(12).border_1().border_color(t.border).bg(t.popover).overflow_hidden()
       .on_key_down((e) => { if (e.key === "escape") closeOverlay(props()?.overlay); })
       .child(left).child(right);

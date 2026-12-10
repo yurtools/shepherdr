@@ -7,9 +7,10 @@ settings override the global layer; roles set to Default inherit its mode.
 The default is **Ask me**, so installing this build does not enable automatic grants.
 
 For example, keep unfamiliar actions on **Ask me**, remember read-only `git status`
-requests with a project-scoped rule, and delegate other worker requests to the
-owning Feature Assistant. The reviewer decides allow, deny or ask; it does not
-execute the requested operation in its own process. If the reviewer is unavailable
+requests with a project-scoped rule, and delegate supported unmatched requests
+to an independent Reviewer using the originating space's Reviewer settings.
+The reviewer decides allow, deny or ask; it does not execute the requested
+operation in its own process. If the reviewer is unavailable
 or uncertain, the original request remains for you. Rules, review and history
 reduce repeated decisions without making the Assistant's access level a blanket
 permission grant to every worker.
@@ -20,7 +21,7 @@ permission grant to every worker.
 | --- | --- |
 | Ask me | Permission cards wait for Allow once or Deny. Saved command rules are paused, except for a task/session where you explicitly remembered a grant. |
 | Approved rules | Matching unexpired rules answer the request; unmatched requests still ask you. |
-| Assistant review | Matching rules apply first; other execution requests go to the owning Feature Assistant, or the space Assistant for work outside a feature, using the review policy. |
+| Independent review | Matching rules apply first; supported unmatched execution requests go to a fresh independent Reviewer configured for the original space. Unsupported requests or unavailable review return to you. |
 | Codex Auto-review | Matching rules apply first; remaining requests continue through Codex's native Auto-review when that agent was launched with it. Other agents, or an existing Codex not restarted with it, keep manual approval. |
 
 Execution **Permissions** in the composer determine sandbox/access options.
@@ -57,7 +58,10 @@ Execution permission cards provide:
   chain for this task/session for 24 hours and answer when covered.
 - **Create rule…**: choose a component command or a named tool, match, scope, lifetime,
   and allow or deny. **Forever** follows **1 year** in the lifetime choices.
-- **Delegate decision** (formerly **Ask Assistant**): have the existing owning Assistant decide this request once, without changing global defaults. It submits Allow, Deny, or a specific request for your judgment; a chat recommendation alone is not a decision.
+- **Delegate decision**: start an independent Reviewer using the original space’s
+  Reviewer settings to decide this request once, without changing global defaults.
+  The broker can record Allow, Deny, or a specific request for your judgment; a
+  chat recommendation alone is not a decision. No running Assistant is needed.
 - **Advice**: start a regular worker for an explanation of a redacted
   operation while keeping the permission request waiting. Advice uses your
   Worker settings and does not delegate a decision.
@@ -75,14 +79,14 @@ this key when restoring the approval store; losing it requires reopening a sourc
 editor. Source snapshots do not retain full tool-input payloads.
 
 Operation activity and a Permission Card are different presentations. A verified,
-finite rule check or active Assistant delegation shows a compact, neutral activity
-line (**Checking saved rules…**, **Requesting Assistant review…**, or **Waiting
-for Assistant review**), not an actionable Needs you card. The original request
+finite rule check or active independent review shows a compact, neutral activity
+line (**Checking saved rules…**, **Preparing independent review…**, or **Waiting
+for independent review**), not an actionable Needs you card. The original request
 remains bound to that activity. Once the policy needs your judgment, the full card
 shows **Waiting for your decision** with a yellow attention icon and its reason.
 Unknown, stale, expired, unavailable, failed or unsupported status stays visible;
 legacy metadata without a verified finite review lease cannot suppress attention.
-An active Assistant review offers **Decide myself** to reveal guarded manual
+An active independent review (including an admitted queued start) offers **Decide myself** to reveal guarded manual
 controls. This does not cancel the review or change the policy: the first valid
 answer wins. **Hide controls** returns to activity. Needs you and notifications
 follow the same verified presentation classification. A native Codex handoff
@@ -101,7 +105,7 @@ A copy in the Assistant's Chat or Needs you shares progress with the original
 card in the same app/browser. Changing views or reloading does not resend an
 operation. A delivery receipt is not evidence that a command ran successfully;
 **Decision recorded** means the request's answer was recorded, not its execution
-result. Advice and Assistant review receipts wait for request-bound status.
+result. Advice and independent review receipts wait for request-bound status.
 
 If delivery fails, times out, or cannot be confirmed, the card keeps its progress.
 It checks the exact original request again before offering a retry. A missing
@@ -163,7 +167,7 @@ stored scope; installation never promotes them automatically.
 
 Remembering a rule activates Approved rules in inherited **Ask me** mode only for
 the original task/session for at most 24 hours, or the rule's shorter lifetime.
-Configured Assistant review and Codex Auto-review keep their unmatched-request
+Configured Independent review and Codex Auto-review keep their unmatched-request
 fallback: they already check saved rules first. Explicit task/session mode choices
 are preserved. A **Forever** rule persists with JSON `expires: 0`; its task/session
 activation still expires. Global, space and role modes remain unchanged. After
@@ -174,7 +178,7 @@ New remembered-rule activations are distinguished from explicit session mode
 choices. Older unmarked temporary overrides retain their stored mode until they
 expire or you explicitly clear them; their origin cannot safely be guessed.
 An older Rules override can therefore still leave an unmatched request for you,
-even when the space default is Assistant review. **Delegate decision** reviews that
+even when the space default is Independent review. **Delegate decision** reviews that
 request once. To explicitly restore inheritance for a currently pending request's
 task/session, use the existing helper with that request's ID and original terminal:
 
@@ -230,7 +234,7 @@ When a complete literal prefix precedes such a boundary, **Save rule for future
 requests** can remember it. The editor explains the boundary; that prefix alone
 cannot answer the original complex request. Parsing stops at the first unsupported
 boundary and does not guess later actions. Saving a partial rule does not start
-Assistant review. Use Allow once or Delegate decision to decide the full request.
+independent review. Use Allow once or Delegate decision to decide the full request.
 
 A whole-chain allow payload hash, including an older stored hash, cannot bypass
 component checks. Exact whole-request denies keep their original scope, tool and
@@ -271,68 +275,72 @@ Rules, history and review tickets are local to the machine. The new rule/review
 buttons are disabled on remote permission cards; Allow once/Deny remain available.
 Install a compatible build on the requesting machine for its local policy hooks.
 
-## Assistant review
+## Independent review
 
-Choose **Assistant review** as a default/role override, or press **Delegate decision**
-on a permission card, including in Ask me or Approved rules mode. The running
-owning Feature Assistant, or space Assistant outside a feature, receives the
-exact request, account/folder/task/feature context and the review policy. Its
-existing CLI and model make the judgment; review does not start a new agent.
-It may allow, deny or ask you, and must provide a rationale. No saved allow rule
-or prefix match is required. It cannot review its own request. If it is not
-running, the request remains available for manual approval; review never starts
-another Assistant automatically.
+Choose **Independent review** as a default or role override, or press **Delegate
+decision** on a permission card, including in Ask me or Approved rules mode.
+The stored mode identifier remains `assistant`, so existing settings keep their
+selection without a migration. New requests start a separate, fresh Reviewer
+conversation using the original space’s resolved Reviewer settings, including
+its supported account, model and effort. They do not start, resume, interrupt or
+send a review message to an existing space or Feature Assistant. The requesting
+agent continues waiting for the original permission. Plans and product choices
+are never delegated as execution reviews.
 
-The review policy field describes what may be approved. The supplied default
-limits delegation to necessary reversible project work and asks you about
-publishing, deployments, credentials, destructive changes, financial actions,
-out-of-project changes and unclear intent. Customize it to your intended scope.
-The Assistant's model still makes a judgment; delegation is an explicit choice,
-not a deterministic replacement for command rules.
+Saved rules apply first in the configured mode, and an explicit delegation still
+checks saved denies and policy. The review-policy field defines what the
+reviewer may approve; the supplied default limits delegation to necessary,
+reversible project work and asks you about publishing, deployments, credentials,
+destructive changes, financial actions, out-of-project changes and unclear intent.
+Customize it within your intended scope. A model judgment is not a deterministic
+replacement for command rules.
 
-Each review has a private, ten-minute ticket bound to the exact request and the
-designated Assistant. Changed, closed, expired or already-answered requests cannot
-reuse its decision. The helper records its rationale and answers only that waiting
-permission hook; it does not execute the requested command or broaden the agent's
-sandbox. If review is unavailable, uncertain or cannot finish, use the original
-permission card to decide. An uncertain review shows its specific, bounded and
-redacted explanation on that card, with Allow/Deny and the yellow attention mark.
-The card distinguishes finding an owner, sending the request, and waiting for a
-review. A distinct eligible Assistant can receive a review while busy or blocked;
-the card shows its last reported activity, not a claim that it is reviewing.
-A successful send does not confirm the Assistant has started or acknowledged the
-review. When the designated Assistant explicitly requests the full review details,
-the card can report that access, but that is still not a decision. If activity or
-delivery is unknown, the card says so. Assistant allow/deny outcomes identify the
-Assistant and its rationale; an allow means permission was sent, not that execution
-succeeded. The original card remains the place to make a manual decision.
+The independent-review adapter can send only supported, bounded, exact safe
+request evidence. In this implementation that is a deliberately limited set of
+literal conventional read queries with unambiguous inputs and direct reads of
+known conventional project filenames (README.md, LICENSE, LICENSE.md and
+CHANGELOG.md). Local configuration and task necessity are not independently verified;
+private project paths are not disclosed. Unsupported tools,
+dynamic, sensitive, ambiguous or oversized evidence remains with you instead of
+sending a partial request to a model or guessing an approval. The Reviewer
+receives the exact supported input and applicable policy; it does not receive a
+permission ticket, original task identity, or a capability to write an answer.
+The adapter uses restrictive provider launch settings rather than inheriting
+broader task permissions. A valid first-turn reply may only be an allow, deny,
+or ask judgment and a bounded rationale; recorded tool use and extra turns are
+rejected. Neither reviewer nor broker executes the operation being judged.
 
-A poll already in flight cannot replace a newer Assistant hand-back with a
-waiting-for-review message. The specific explanation stays with the original
-request through card refresh and reopen in native Chat and the web app.
-Review timeout, unavailable Assistant, unconfirmed delivery, changed policy and unreadable policy have
-separate explanations; none claims the Assistant made a decision it did not make.
-The active review status carries the original bounded ten-minute ticket expiry.
-An ambiguous send receipt returns the request to visible human attention without
-replaying delivery or invalidating the sole exact ticket: its designated reviewer
-may still submit before expiry, unless a human answer already won. A positively
-failed delivery may retry once automatically without extending that deadline.
-An explicit retry after expiry or confirmed unavailability may create a new ticket;
-unknown delivery is never replayed automatically.
+Each review has one attempt and a three-minute deadline from admission, including
+startup. At most two independent review slots are reserved per machine; records
+requiring cleanup can occupy them too. The compact card distinguishes preparing
+an admitted attempt from waiting for a confirmed reviewer start. Neither label
+asserts a decision. **Decide myself** reveals ordinary manual controls while the
+review continues; the first valid answer wins. **Hide controls** restores compact
+activity. Unknown/failed launch, capacity, expiry, unusable result, unavailable
+configuration or a changed policy returns the full request to you. A valid
+reviewer ask returns its bounded redacted explanation. No ambiguous launch is
+replayed, and a failed review does not automatically retry. A fresh explicit
+review can be requested while the permission is still pending, subject to
+admission and capacity.
 
-Requests too large to inline are read in full through a private ticket-bound
-helper available only to the designated reviewer while the original request
-is pending. Review never silently truncates the action it asks the Assistant to
-judge. Saved denies and unreadable policy block delegation or approval; a policy
-change during review returns the choice to you. Review never creates a saved
-rule or changes an approval mode.
+The broker alone verifies the original request, file identity, context, deadline,
+current policy and absence of an earlier decision before attaching the exact
+reviewer’s result. It answers only the waiting permission hook, never broadens
+the requester’s sandbox, saves a rule or changes approval mode. The history
+identifies an accepted independent-review result and rationale. An Allow means
+permission was recorded, not that the operation succeeded.
+
+A pre-upgrade ticket already sent to a Feature or space Assistant retains its
+original owner binding and deadline until it settles or expires. Its card keeps
+the old Assistant-specific progress and its audit history is not relabeled. New
+independent attempts do not give those legacy reviewers fresh authority.
 
 ## Advice before deciding
 
 **Advice** appears beside the execution permission controls in native Chat and
 web/phone cards. It starts a fresh regular worker even when the requesting
 conversation and its existing Assistant are busy or blocked. It is separate
-from **Delegate decision**, which retains its existing delegated decision workflow.
+from **Delegate decision**, which requests an independent Reviewer’s actual decision on a supported execution request.
 The original permission card continues to wait. Advice shows an explanation
 and **More advice** with risks, unknowns and a recommendation; the result is
 text only, not an allow, deny, saved rule or tool call. Plans and product
@@ -420,19 +428,17 @@ unsupported syntax, a known literal prefix can still be saved for future matches
 the complete action needs its own decision. Dynamic command components cannot use a
 whole-chain exact payload to bypass component checks.
 
-Delegate decision reviews the complete request independently of whether it can become
-a command-prefix rule. Workers belonging to a named feature route that review to
-its Feature Assistant. Delegate decision finds the running owner by the original
-space and durable feature ID if its terminal address has changed. A restored
-shell is not an Assistant. Delegate decision does not start a new agent or send the
-request to another feature; reopen the feature to resume its conversation
-before retrying. Advice does not look up this owner. An expired or unavailable reviewer leaves the decision with the
-person; approval never executes the requested operation as the reviewer.
+Delegate decision does not depend on a reusable prefix or the current owning
+Assistant’s availability. It uses the Reviewer settings for the original space,
+with the original request identity checked by the broker. Unsupported complete
+actions remain manual; a saved partial rule cannot justify delegation or approval
+of an uncovered action. Advice remains a separate redacted informational
+explanation; neither independent agent executes the requested operation.
 
 ## History and future rules
 
 Approval history labels decisions by their source: You (once), You (saved rule),
-a matching saved rule, or Assistant review. A native Codex Auto-review handoff is
+a matching saved rule, Independent review, or legacy Assistant review. A native Codex Auto-review handoff is
 shown as **Sent for review**, with **final result not reported**; it is not recorded
 as an allow or deny because Codex owns that final decision.
 

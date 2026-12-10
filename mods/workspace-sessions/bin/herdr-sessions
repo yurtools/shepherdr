@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import stat
 import sys
 import tempfile
 
@@ -215,6 +216,15 @@ def sessions(folder, space, live=True):
             if truncated:
                 break
         for path in files:
+            # Never follow a transcript symlink outside its configured account.
+            # Keep the physical inode as part of the exact historical view.
+            resolved = path.resolve(strict=True)
+            if not any(inside(root / d, resolved) and (root / d).resolve() == root / d for d in ("sessions", "archived_sessions")):
+                raise ValueError("Session log outside its configured account.")
+            initial = resolved.stat()
+            if not stat.S_ISREG(initial.st_mode):
+                raise ValueError("Invalid session log file.")
+            path = resolved
             # A broken unrelated JSONL file was never a session. Real
             # rollout failures must fail the collection, not erase its row.
             try:
@@ -236,7 +246,10 @@ def sessions(folder, space, live=True):
             saved_title = saved.get("title")
             generic = {account["name"], "Codex", "Assistant", "Chat"}
             title = saved_title if saved_title and saved_title not in generic and not str(saved_title).isdigit() else titles.get(info["session"]) or saved_title or info.get("titleHint") or "Codex conversation"
-            row = {**info, "key": key, "kind": "codex", "home": str(root), "account": account["name"], "profile": account["id"],
+            final = path.stat()
+            if (initial.st_dev, initial.st_ino) != (final.st_dev, final.st_ino):
+                raise ValueError("Session log changed during collection.")
+            row = {**info, "identity": f"{final.st_dev}:{final.st_ino}", "key": key, "kind": "codex", "home": str(root), "account": account["name"], "profile": account["id"],
                    "path": str(path.resolve()), "space": space, "folder": folder,
                    "title": title, "tabTitle": saved_title,
                    "updated": int(path.stat().st_mtime * 1000), "argv": saved.get("argv") or [],

@@ -317,7 +317,7 @@ class IndependentAdvice(unittest.TestCase):
         A.hc_get.side_effect=lambda t:self.meta if t=='worker' else {'state':'live','pid':42,'argv':['claude'],
             'labels':{'herdr.role':'feature','herdr.coordinator.space':'space','herdr.feature':'fixture-feature'}}
         with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):
-            A.evaluate(self.path)
+            policy.legacy_request(self.path)
         ticket=A.store()/'pending'/self.path.name;review=A.read(ticket)
         paths=[self.path,self.path.with_suffix('.status'),self.base/'settings.json',ticket,
                *(A.store()/n for n in ('rules.json','overrides.json','history.json'))]

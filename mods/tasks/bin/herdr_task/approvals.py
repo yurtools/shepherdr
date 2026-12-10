@@ -196,13 +196,14 @@ def checking_metadata(req):
  # leave the person's permission hidden behind an indefinite checking state.
  return {'version':1,'request_hash':status_key(req),'state':'checking','reason':'','expires':time.time()+CHECKING_SECONDS}
 
-def status(path, req, state, reason='', reviewer='', stage=None, review_reason='', rule_note='', progress=None, expires=None):
+def status(path, req, state, reason='', reviewer='', stage=None, review_reason='', rule_note='', progress=None, expires=None, attempt=None):
  """Publish request-bound codes and sanitized review rationale, never private review data."""
  path=Path(path);answer=path.parent.parent/'ans'/path.name
  if read(path)!=req or answer.exists():return
  value=checking_metadata(req) if state=='checking' else {'version':1,'request_hash':status_key(req),'state':state,'reason':reason}
  if state in ('processing','assistant') and isinstance(expires,(int,float)) and not isinstance(expires,bool) and math.isfinite(expires):value['expires']=expires
- if reviewer in ('feature','space'):value['reviewer']=reviewer
+ if reviewer in ('feature','space','independent'):value['reviewer']=reviewer
+ if reviewer=='independent' and isinstance(attempt,str) and re.fullmatch(r'[a-f0-9]{32}',attempt):value['attempt']=attempt
  if isinstance(stage,int):value['stage']=stage
  if reason=='assistant-asked' and review_reason:value['review_reason']=review_reason
  if rule_note in ('deny-uncertain','rule-partial'):value['rule_note']=rule_note
@@ -306,6 +307,7 @@ def context(req, terminal=None, metadata=None):
          'agent':'codex' if codex else 'claude','reviewer':labels.get('herdr.owner') or labels.get('herdr.coordinator') or '', 'feature':labels.get('herdr.feature') or '',
          'native_review':any('approvals_reviewer' in str(a) and 'auto_review' in str(a) for a in argv),
          'task_mode':labels.get('herdr.approval.mode'),
+         **({'permission_review':labels.get('herdr.permission-review')} if 'herdr.permission-review' in labels else {}),
          **bound}
 
 def settings(ctx, reader=None):
@@ -356,13 +358,16 @@ def rule_seed(req,ctx):
  return {'context':{k:ctx.get(k,'') for k in ('terminal','space','task','session','account','cwd')},
          'tool':req.get('tool_name'),'words':words,'stages':stages,'analysis':analysis if len(json.dumps(analysis))<=8000 else None,'pipeline':pipeline_syntax(shell_value(req)),'action_key':action_key(req)}
 
-def audit(req,ctx,decision,reason,source):
+def audit_locked(req,ctx,decision,reason,source):
+ """Append under the caller's policy writer lock (no nested claim)."""
  row={'id':secrets.token_hex(8),'at':int(time.time()*1000),'key':request_key(req),'terminal':ctx.get('terminal'),'space':ctx.get('space'),
       'task':ctx.get('task'),'account':ctx.get('account'),'command':summary(req),'decision':decision,'reason':str(reason)[:1000],'source':source}
  seed=rule_seed(req,ctx)
  if seed:row['rule_seed']=seed
- with locked():
-  path=store()/'history.json';history=read(path,[]) or [];write(path,[*history[-499:],row])
+ path=store()/'history.json';history=read(path,[]) or [];write(path,[*history[-499:],row])
+
+def audit(req,ctx,decision,reason,source):
+ with locked():audit_locked(req,ctx,decision,reason,source)
 
 def response(action,reason='',source='policy'):
  return {'action':action,'reason':reason,'source':source,'response':{'hookSpecificOutput':{'hookEventName':'PermissionRequest','decision':{'behavior':action,**({'message':reason} if action=='deny' else {})}}}}
@@ -653,7 +658,7 @@ def grant_history(ident,scope='task',match='exact',prefix=None,hours=1,decision=
  rule=save_rule(seed['context'],seed['tool'],words,seed['action_key'],info['command'],scope,match,prefix,hours,decision)
  return {'rule':rule,'reason':'Rule saved for future matching requests. The original action was not run or answered.'}
 
-def review_guard(req,ctx):
+def review_guard(req,ctx,reviewer="Assistant",include_allows=False):
  # Explicit delegation does not waive saved denies, even in manual mode. Check
  # again at submission: settings/rules may change during the review.
  try:
@@ -661,7 +666,9 @@ def review_guard(req,ctx):
   if saved is None or opts.get('_read_error'):raise ValueError('unreadable policy')
   result,_=matching_decision(saved,req,ctx)
   if result and result.get('uncertain_deny'):return opts,('deny-uncertain',result['reason'])
-  if result and result['action']=='deny':return opts,('rule-denied','A saved deny rule blocks Assistant approval. You can decide here.')
+  if result and result['action']=='deny':return opts,('rule-denied',f'A saved deny rule blocks {reviewer} approval. You can decide here.')
+  if include_allows and result and result['action']=='allow' and opts.get('mode')!='manual':
+   return opts,('policy-changed','A saved rule now covers the request. The original policy evaluator remains authoritative.')
   return opts,None
  except (OSError,ValueError,TypeError,AttributeError,KeyError):
   return {},('policy-error','Approval policy could not be read. You can decide here.')
@@ -764,6 +771,8 @@ def note_review_progress(file,ticket,req,*,sent=False,input_read=False):
     status(path,req,'assistant','review-pending',current['reviewer_type'],progress=information_progress(current,old.get('owner_availability')),expires=current.get('expires'))
 
 def review_ticket(path, req, ctx, force=False):
+ # Legacy owner-ticket fixture/compatibility implementation. Production
+ # never creates new owner review tickets; it uses approval_review.request.
  ticket_path=store()/'pending'/(Path(path).stem+'.json')
  previous=read(ticket_path) if force and ctx.get('feature') else None
  stale=previous and previous.get('status')=='pending' and previous.get('delivery')!='unknown' and not reviewer_type(hc_get(previous.get('reviewer')),previous['context'],previous.get('reviewer'))
@@ -973,6 +982,7 @@ def audit_result(req,ctx,out):
 def _evaluate(path, terminal=None):
  req,ctx=request_context(path,terminal)
  if not is_permission(req):return {'action':'wait','reason':'Plans and questions require their own answer.'}
+ if 'permission_review' in ctx:return waiting(path,req,'review-worker-blocked','The independent reviewer was blocked. You can decide here.','independent')
  if own_feature_name(req,ctx):return response('allow','Feature Assistant may name its own feature.','feature-name')
  if own_review_command(req,ctx):return response('allow','Designated Assistant may submit this exact review decision.','review-control')
  saved=rules();opts=settings(ctx);missing=None
@@ -983,12 +993,18 @@ def _evaluate(path, terminal=None):
   if result:
    if result.get('uncertain_deny'):return waiting(path,req,'deny-uncertain',result['reason'])
    return result
- if opts['mode']=='assistant':return review_ticket(path,req,ctx)
+ if opts['mode']=='assistant':
+  from . import approval_review
+  return approval_review.request(path,req,ctx)
  if opts['mode']=='codex-review':
   if ctx['agent']=='codex' and ctx.get('native_review'):
    return {'action':'native','reason':'Continue through Codex native Auto-review.'}
  # A pending manual review can supply status for a wait without changing rule/native
  # decision precedence. A compatible native launch still hands off exactly as before.
+ if (store()/'review'/(Path(path).stem+'.json')).exists():
+  from . import approval_review
+  existing=approval_review.status(path,req,ctx)
+  if existing:return existing
  existing=review_status(path,req)
  if existing:return existing
  if opts['mode']=='codex-review':return waiting(path,req,'native-unavailable','Native Auto-review requires a new or restarted Codex agent. Other agents use manual approval.')

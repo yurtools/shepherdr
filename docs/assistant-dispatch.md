@@ -34,25 +34,23 @@ reason to wait or dispatch another copy.
 
 ## Approval delivery and limits
 
-A person's configured Assistant review, or an explicit Delegate decision action,
-creates the existing request-bound ticket. `approvals.py` sends it to the owning
-interactive Assistant via `hc send`. Feature review requires both the original
-space and feature ID. Space review excludes feature terminals. An ordinary worker
-cannot submit a ticket assigned to the Assistant. The exact-input hash, original
-account/folder/task context, token, expiry, saved-deny and policy rechecks,
-exclusive answer claim and audit record remain in force. Questions and plans stay
-with the person; this dispatch change adds no review authority or settings.
+A person's configured **Independent review**, or an explicit **Delegate decision**
+action, creates a bounded request-bound independent Reviewer attempt. It uses the
+original space's Reviewer settings and runs separately from the owning interactive
+Assistant. New attempts no longer send approval requests to an existing Assistant,
+resume its conversation or wait for its turn. The independent-review broker
+verifies supported exact request evidence, current policy, original context,
+deadline, exclusive answer claim and audit result; the requester’s permissions
+are unchanged. A blocked, unavailable or uncertain review leaves the decision
+visible to the person. Questions and plans remain with the person. See
+[Independent review](approvals.md#independent-review) for the scope and fallback.
 
-The transport sends input to one CLI conversation. It has no supported operation
-that runs two independent turns concurrently in that same CLI session. If the
-Assistant itself is still in a long tool call, folder-trust dialog, permission
-prompt, provider stall or other busy turn, `hc send` may queue or refuse the ticket;
-it cannot guarantee an immediate judgment. Tickets expire after ten minutes and
-retain the existing person-facing fallback. Dispatch plus ending the turn avoids
-holding that conversation for the worker's lifetime. Template instructions guide
-that choice; they cannot enforce model behavior or preempt an arbitrary CLI tool
-call. No parallel approval agent, copied Assistant session, worker self-approval or
-new automatic answer to a person's question is introduced.
+A pre-upgrade approval ticket already bound to an interactive Assistant is still
+handled by its original owner/token protocol until it settles or expires. Such a
+legacy send was not proof of an actual review turn and may wait on the Assistant;
+it must not silently acquire a new Reviewer or be replayed. Existing template
+instructions support only these already-issued tickets. The independent path
+does not use the Assistant's `hc send` transport for new review requests.
 
 `service/actions.ts` sends to the selected Assistant terminal and tests its own
 turn state, independently of child activity. `service/agents.ts` and `lib/agent.js`
@@ -64,7 +62,7 @@ continue to deliver events without an interactive wait loop.
 
 - `test/test_assistant_dispatch.py`: real throwaway task stores and scheduler
   passes; dependency/capacity retries, queue position, cancellation, feature
-  capture before queueing, stale/worker/wrong-space parents and review routing.
+  capture before queueing, stale/worker/wrong-space parents and legacy review routing.
 - `test/test_launch_settings.py`: launch arguments retain the Worker account,
   model and effort, use a fresh background session and carry task/space/feature
   ownership; the existing permission and account lifecycle checks still apply.
@@ -73,7 +71,7 @@ continue to deliver events without an interactive wait loop.
   worker stays active, including when the sender asks to hold messages for busy
   turns. The other feature receives nothing.
 - `test/test_assistant_responsiveness.py`: the real permission hook and decision
-  helper, using fake hc metadata/transport, deliver a valid ticket and a new chat
+  helper, using fake hc metadata/transport, deliver an already-issued owner-bound ticket and a new chat
   message while the fixture worker stays active. Only the designated owner can
   decide; replay is refused and exactly one audit decision is recorded.
 - Existing approval regressions cover changed/closed requests, expiry, policy

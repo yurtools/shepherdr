@@ -22,7 +22,7 @@ autosave independently. Clear removes just that role's space addition. Fresh
 conversations/tasks pick them up; resumed conversations keep their context.
 
 The Agents page also holds approval defaults and role overrides. Approved rules,
-Assistant review and Codex Auto-review have distinct semantics; Autopilot remains
+Independent review and Codex Auto-review have distinct semantics; Autopilot remains
 a scheduling feature. [Approval history](approvals.md#history-and-future-rules)
 shows decision sources and can create future rules from saved request context.
 [The workspace guide](workspace.md) describes these controls in full.
@@ -77,7 +77,7 @@ that worker's worktree. See [multiple repositories](workspace.md#changes-across-
 | Agents | Reactions (every agent reacts with an emoji; on) | Everywhere, space | A space may want a plainer chat |
 | Agents | Global role prompts (assistant.md, feature.md, worker.md, reviewer.md) | Everywhere | Shared starting instructions for each role |
 | Agents | Space instructions | Space, per role | Append local guidance to the current global role prompt; repository AGENTS.md / CLAUDE.md still applies |
-| Agents | Approval defaults and role overrides | Everywhere, space | Choose manual, rules, Assistant review or native Codex handoff; inspect decision history |
+| Agents | Approval defaults and role overrides | Everywhere, space | Choose manual, rules, Independent review or native Codex handoff; inspect decision history |
 | Tasks | Merge, Review, Must fix, Proof | Everywhere, space | How much care a repo needs differs |
 | Tasks | Tasks at once | Everywhere, space | It counts per folder already |
 | Tasks | Archive Done after | Everywhere, space | Some repos keep done work in view longer |

@@ -52,6 +52,20 @@ class SessionHistory(unittest.TestCase):
         self.assertEqual({r["home"] for r in rows}, {str(self.primary), str(self.second)})
         self.assertEqual({r["account"] for r in rows}, {"Codex", "Codex (Account 2)"})
         self.assertTrue(all(r["title"] == "A saved conversation" for r in rows))
+    def test_log_identity_binds_inode_and_refuses_account_escape(self):
+        log = self.log(self.primary)
+        first = self.rows()[0]
+        self.assertEqual(first["identity"], f"{log.stat().st_dev}:{log.stat().st_ino}")
+        old = log.with_suffix(".old")
+        log.rename(old)
+        log.write_bytes(old.read_bytes())
+        self.assertNotEqual(self.rows()[0]["identity"], first["identity"])
+        moved = self.root / "outside.jsonl"
+        log.rename(moved)
+        log.symlink_to(moved)
+        with self.assertRaisesRegex(ValueError, "outside"):
+            self.rows()
+
     def test_folder_backfill_includes_children_but_not_sibling_prefix(self):
         self.log(self.primary, "/project/subdir")
         self.log(self.second, "/project-other")

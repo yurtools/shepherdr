@@ -5,6 +5,7 @@ import { theme, shared } from "herdr";
 import { spaces, terminals } from "./live.js";
 import { spaces as currentSpaces } from "herdr";
 import { linkedFeatureListing, queueNativeFeature } from './native-feature-routing.js';
+import { runningFeatureAssistant } from './core/spaces.js';
 import { featureActivity } from './core/feature-state.js';
 import { historyScope, historyKey, historyRowKey, openHistory, requestSession } from "./session-history.js";
 import { button, segmented, plainError } from "./ui.js";
@@ -115,6 +116,10 @@ export default class Sidebar {
          .child(svg('mods/coordinator/network.svg').size(15).flex_none().text_color(color))
          .child(v_flex().flex_1().min_w(0).gap(4).child(div().truncate().text_size(12).font_medium().child(row.name))
           .child(div().text_size(11).text_color(color).child(activity.label)))
+         .when(!linked&&!all.some(k=>runningFeatureAssistant(k,row))&&(!row.started||!!row.session),el=>el.child(button(`feature-start-${row.id}`,row.session?'Resume':'Start',{
+          kind:'plain',disabled:!allowed,onClick:(_e,cx)=>{
+           cx.stop_propagation();if(!this.closed&&featureRowCurrent(row,authority))featureRequest(row.id,row.space,{row,authority},row.session?'resume':'start');
+          }})))
          .child(button(`feature-complete-${row.id}`,row.status==='completed'?'↶':'✓',{
           kind:'plain',disabled:!allowed||this.featureActions.has(row.id),onClick:(_e,cx)=>{
            cx.stop_propagation();this.changeFeatureStatus(space,row,authority,listing,cx);

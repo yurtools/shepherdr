@@ -259,7 +259,8 @@ class PipelineRules(unittest.TestCase):
  def test_unmatched_pipeline_uses_existing_assistant_or_native_fallback_and_manual_pauses_rules(self):
   self.seed('git status');self.command('git status | wc -l');A.write(A.store()/'overrides.json',{})
   self.mode('assistant')
-  with mock.patch.object(A,'review_ticket',return_value={'action':'wait','reason':'review'}) as review:
+  from herdr_task import approval_review as R
+  with mock.patch.object(R,'request',return_value={'action':'wait','reason':'review'}) as review:
    self.assertEqual(A.evaluate(self.path)['reason'],'review');review.assert_called_once()
   self.mode('codex-review');self.path.with_suffix('.context').unlink();self.meta['argv']+=['-c','approvals_reviewer="auto_review"']
   self.assertEqual(A.evaluate(self.path)['action'],'native')

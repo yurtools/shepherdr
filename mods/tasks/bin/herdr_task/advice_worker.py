@@ -13,7 +13,7 @@ from . import admission
 
 from . import advice_evidence as E
 from . import launch, settings, agents, sessions
-from .base import guard, Fail
+from .base import guard, Fail, terminal_name
 from .scheduler import SCHEDULER
 
 LABEL = 'herdr.advice'
@@ -27,7 +27,7 @@ class Unavailable(Fail):
 
 
 def name(attempt):
-    return 'advice-' + attempt[:24]
+    return terminal_name('advice-' + attempt[:24])
 
 
 def brief(req, attempt):
@@ -110,11 +110,11 @@ def matches(job, meta):
             (not job.get('address') or job['address'] == meta['address']))
 
 
-def inspect(job):
+def inspect_matching(job, label, lookup, matches_worker):
     """None = core unavailable/ambiguous, {} = absent, record = exact worker.
     Query the unique attempt label, not a current owner or whichever pane has focus.
     """
-    listing = hc('ls', '--label', f'{LABEL}={job["attempt"]}')
+    listing = lookup('ls', '--label', f'{label}={job["attempt"]}')
     if not isinstance(listing, dict) or not isinstance(listing.get('terminals'), list):
         return None
     rows = listing['terminals']
@@ -122,8 +122,12 @@ def inspect(job):
         return {}
     if len(rows) != 1 or not isinstance(rows[0], dict) or not re.fullmatch(r'[\w.-]+', str(rows[0].get('address', ''))):
         return None
-    meta = hc('get', rows[0]['address'])
-    return meta if isinstance(meta, dict) and matches(job, meta) else None
+    meta = lookup('get', rows[0]['address'])
+    return meta if isinstance(meta, dict) and matches_worker(job, meta) else None
+
+
+def inspect(job):
+    return inspect_matching(job, LABEL, hc, matches)
 
 
 def stop(job, meta):
@@ -192,7 +196,7 @@ def unique_object(pairs):
     return value
 
 
-def result(log, attempt, session=None):
+def marked_reply(log, attempt, session=None, marker_label="Advice assignment marker:", *, expected_prompt=None, strict=False):
     """Read the first marked assignment, not a subsequent or partial turn.
 
     Modern Codex records real prompts in response items (sometimes alongside
@@ -204,7 +208,8 @@ def result(log, attempt, session=None):
     rows = transcript_rows(log)
     if rows is None:
         return None
-    marker = f'Advice assignment marker: {attempt}'
+    marker = f'{marker_label} {attempt}'
+    session_seen = False
     prompt = None
     prompt_formats = set()
     reply = None
@@ -220,6 +225,25 @@ def result(log, attempt, session=None):
         if session and ((kind == 'session_meta' and payload.get('id') != session) or
                         (row.get('sessionId') is not None and row['sessionId'] != session)):
             return None
+        if session and ((kind == 'session_meta' and payload.get('id') == session) or row.get('sessionId') == session):
+            session_seen = True
+        # A reviewer cannot read through any tool evidence (including before
+        # the prompt), or treat an unfamiliar response item as inert context.
+        if strict:
+            if kind == 'response_item' and subtype not in ('message', 'reasoning'):
+                return None
+            if kind == 'event_msg' and subtype not in (
+                'task_started','task_complete','turn_aborted','user_message',
+                'agent_message','agent_reasoning','token_count','context_compacted','warning',
+            ):
+                return None
+            message = row.get('message')
+            content = message.get('content') if isinstance(message, dict) else None
+            if ('tool' in str(kind).lower() or isinstance(content, list) and any(
+                not isinstance(item, dict) or item.get('type') not in ('text','thinking','redacted_thinking')
+                for item in content
+            )):
+                return None
         if prompt_formats == {'claude'}:
             # The display reader intentionally discards tool content. Advice
             # cannot ignore a tool use/result and attach a later plain reply.
@@ -285,8 +309,8 @@ def result(log, attempt, session=None):
                         prompt_formats | {form} != {'event', 'response'}):
                     return None
             else:
-                markers = [line for line in user.splitlines() if line.startswith('Advice assignment marker:')]
-                if markers != [marker]:
+                markers = [line for line in user.splitlines() if line.startswith(marker_label)]
+                if markers != [marker] or expected_prompt is not None and user != expected_prompt:
                     return None
                 prompt = user
             prompt_formats.add(form)
@@ -322,10 +346,17 @@ def result(log, attempt, session=None):
             if closed or reply is not None:
                 return None
             reply = text
-    if not reply or (turn is not None or modern and 'event' not in prompt_formats) and not closed:
+    if not reply or strict and not session_seen or (turn is not None or modern and 'event' not in prompt_formats) and not closed:
         return None
     if len(reply) > 4096:
-        raise ValueError('Oversized advice')
+        raise ValueError('Oversized assignment reply')
+    return reply
+
+
+def result(log, attempt, session=None):
+    reply = marked_reply(log, attempt, session)
+    if reply is None:
+        return None
     value = json.loads(reply, object_pairs_hook=unique_object)
     if not isinstance(value, dict) or set(value) != set(FIELDS) or any(
             not isinstance(value[k], str) or not value[k].strip() or len(value[k]) > 600 for k in FIELDS):

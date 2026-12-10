@@ -1,0 +1,191 @@
+#!/usr/bin/env python3
+"""Read-only resolver for a Feature's exact recorded machine-local conversation."""
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+ID = r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}"
+ROLLOUT = re.compile(r"rollout-.*?(" + ID + r")(?:_(" + ID + r"))?\.jsonl$")
+MAX_ENTRIES = 32768  # same lineage inventory bound as the receipt reader
+MAX_META = 1024 * 1024
+
+
+def unique_pairs(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError('Ambiguous recording metadata.')
+        result[key] = value
+    return result
+
+
+def decode(raw):
+    value = json.loads(raw, object_pairs_hook=unique_pairs)
+    if not isinstance(value, dict):
+        raise ValueError('Invalid recording metadata.')
+    return value
+
+
+def identity(info):
+    return f'{info.st_dev}:{info.st_ino}'
+
+
+def stamp(info):
+    return (identity(info), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def canonical_dir(path):
+    if not path.is_absolute() or path.resolve(strict=True) != path or not path.is_dir():
+        raise ValueError('The original recorded account or project is unavailable.')
+    return path
+
+
+def regular(path, root):
+    if path.resolve(strict=True) != path or not path.is_relative_to(root):
+        raise ValueError('The original recording is outside its saved account.')
+    info = path.stat()
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError('The original recording is unavailable.')
+    return info
+
+
+def internal(source):
+    return isinstance(source, dict) and any(k in source for k in ('subagent','guardian','review')) or source in ('subagent','guardian','review')
+
+
+def folder_matches(value, folder):
+    return isinstance(value, str) and Path(value).is_absolute() and Path(value).resolve() == folder
+
+
+def candidates(root, kind, sid):
+    paths, visited = [], 0
+    dirs = ('sessions','archived_sessions') if kind=='codex' else ('projects',)
+    def failed(error):
+        raise error
+    for name in dirs:
+        directory = root/name
+        if not directory.exists() and not directory.is_symlink():
+            continue
+        canonical_dir(directory)
+        for parent, children, files in os.walk(directory, followlinks=False, onerror=failed):
+            visited += len(children)+len(files)
+            if visited > MAX_ENTRIES:
+                raise ValueError('The original account exceeds the recording scan budget.')
+            # A symlinked subtree is outside this exact account inventory.
+            # Refuse ambiguity instead of silently choosing another generation.
+            if any((Path(parent)/child).is_symlink() for child in children):
+                raise ValueError('The original account contains an ambiguous recording directory.')
+            for f in files:
+                if kind=='codex':
+                    match=ROLLOUT.fullmatch(f)
+                    if not match or match[1]!=sid:continue
+                    paths.append((Path(parent)/f, match[2] or match[1]))
+                elif f==sid+'.jsonl':
+                    path=Path(parent)/f
+                    if path.parent.parent != directory:
+                        raise ValueError('The original Claude recording location is ambiguous.')
+                    paths.append((path,sid))
+    return paths
+
+
+def codex(path, root, sid, folder):
+    before=regular(path,root)
+    with path.open('rb') as stream:
+        raw=stream.readline(MAX_META+1)
+        if len(raw)>MAX_META or not raw.endswith(b'\n'):
+            raise ValueError('Incomplete original Codex metadata.')
+        record=decode(raw)
+        payload=record.get('payload')
+        if record.get('type')!='session_meta' or not isinstance(payload,dict) or payload.get('id')!=sid or not folder_matches(payload.get('cwd'),folder) or internal(payload.get('source')):
+            raise ValueError('The saved Codex account, session or folder does not match its recording.')
+        if stamp(os.fstat(stream.fileno()))!=stamp(before):
+            raise ValueError('The original recording changed during observation.')
+    if stamp(regular(path,root))!=stamp(before):raise ValueError('The original recording changed during observation.')
+    base=payload.get('history_base')
+    if base is not None:
+        if (payload.get('history_mode')!='paginated' or not isinstance(base,dict) or not re.fullmatch(ID,str(base.get('thread_id',''))) or
+                type(base.get('end_byte_offset')) is not int or base['end_byte_offset']<0 or
+                type(base.get('end_ordinal_exclusive')) is not int or base['end_ordinal_exclusive']<0 or
+                record.get('ordinal')!=base['end_ordinal_exclusive']):
+            raise ValueError('Invalid original Codex generation metadata.')
+    return before, base['thread_id'] if base else None
+
+
+def claude(path, root, sid, folder):
+    before=regular(path,root)
+    budget=MAX_META; verified=False
+    with path.open('rb') as stream:
+        # Some Claude recordings start with a file-history record rather than
+        # a message. Find the first authoritative main-session record, with
+        # exact session ID and cwd; never use the filename alone as proof.
+        for _ in range(256):
+            raw=stream.readline(budget+1)
+            if not raw:break
+            if len(raw)>budget or not raw.endswith(b'\n'):
+                raise ValueError('Incomplete original Claude metadata.')
+            budget-=len(raw)
+            record=decode(raw)
+            if record.get('isSidechain') is True:continue
+            if record.get('sessionId') is None:continue
+            if record['sessionId']!=sid:
+                raise ValueError('The saved Claude session does not match its recording.')
+            if record.get('cwd') is None:continue
+            if not folder_matches(record['cwd'],folder):
+                raise ValueError('The saved Claude folder does not match its recording.')
+            verified=True;break
+        if not verified or stamp(os.fstat(stream.fileno()))!=stamp(before):
+            raise ValueError('The original Claude session could not be verified.')
+    if stamp(regular(path,root))!=stamp(before):raise ValueError('The original recording changed during observation.')
+    return before
+
+
+def resolve(data):
+    if not isinstance(data,dict) or set(data)!= {'kind','home','session','folder'} or data['kind'] not in ('codex','claude') or not re.fullmatch(ID,str(data['session'])) or not all(isinstance(data[k],str) and data[k] for k in data):
+        raise ValueError('The Feature has no complete recorded account and session.')
+    root=canonical_dir(Path(data['home']));folder=Path(data['folder'])
+    if not folder.is_absolute():raise ValueError('The Feature has no recorded project folder.')
+    folder=folder.resolve();kind=data['kind'];sid=data['session']
+    found=candidates(root,kind,sid)
+    if not found:raise ValueError('The Feature’s exact recorded conversation is unavailable.')
+    if kind=='claude':
+        if len(found)!=1:raise ValueError('The Feature’s Claude recording is ambiguous.')
+        path,_=found[0];before=claude(path,root,sid,folder)
+        if sorted(candidates(root,kind,sid))!=sorted(found) or stamp(regular(path,root))!=stamp(before):
+            raise ValueError('The Feature’s recording changed during observation.')
+    else:
+        # A paginated revert has one logical thread ID and several physical
+        # generations. Select only the unique leaf of a single verified
+        # same-thread chain, never the latest mtime. The shared LOG reader
+        # independently validates every parent/cut byte before any display.
+        entries={}
+        if len(found)>128:raise ValueError('The Feature’s Codex generation chain is too deep.')
+        for path,generation in found:
+            if generation in entries:raise ValueError('The Feature’s Codex generation is ambiguous.')
+            info,parent=codex(path,root,sid,folder)
+            entries[generation]=(path,info,parent)
+        used={parent for _,_,parent in entries.values() if parent in entries}
+        leaves=set(entries)-used
+        if len(leaves)!=1:raise ValueError('The Feature’s Codex history has ambiguous generations.')
+        leaf=next(iter(leaves));path,before,_=entries[leaf];seen=set();current=leaf
+        while current in entries:
+            if current in seen:raise ValueError('The Feature’s Codex history is cyclic.')
+            seen.add(current);current=entries[current][2]
+        if len(seen)!=len(entries):raise ValueError('The Feature’s Codex history has unrelated generations.')
+        # Do not publish a stale choice if another physical generation arrived
+        # or any candidate changed while the inventory was being verified.
+        if sorted(candidates(root,kind,sid))!=sorted(found) or any(stamp(regular(p,root))!=stamp(info) for p,info,_ in entries.values()):
+            raise ValueError('The Feature’s recording changed during observation.')
+    return {'kind':kind,'home':str(root),'session':sid,'path':str(path),'identity':identity(before)}
+
+
+if __name__=='__main__':
+    try:
+        if len(sys.argv)!=2:raise ValueError('Expected the exact recorded Feature identity.')
+        print(json.dumps(resolve(json.loads(sys.argv[1], object_pairs_hook=unique_pairs))))
+    except (ValueError,OSError,TypeError,KeyError,AttributeError):
+        # Do not disclose arbitrary provider metadata/path content on failure.
+        print(json.dumps({'error':'The Feature’s exact recorded conversation could not be verified. No agent was started.'}))
+        sys.exit(1)

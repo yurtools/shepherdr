@@ -17,7 +17,7 @@ import time
 
 from . import admission
 
-from .base import ASK_HOME, ENTRY, Fail, git, hc_json, now, run, WORKTREES
+from .base import ASK_HOME, ENTRY, Fail, git, hc_json, now, run, WORKTREES, terminal_name
 from .settings import agent_key, agent_index, ASSISTANT_TEMPLATES, trust_roots, bare, BRANCH_PATTERN, branch_pattern_problem, keep_review, notes, notes_part, review_limits, settings_block, settings_for, bind_account, validate_account, codex_launch, codex_home
 from .templates import instructions
 from .space_instructions import worker_instructions
@@ -854,6 +854,7 @@ def agent_process_command(cmd, folder, name, labels, rel, key=None, transient=Fa
     """The same interactive, low-priority worker process, with its lifecycle
     selected by the caller. A transient worker has no task browser or kept shell.
     """
+    name = terminal_name(name)  # Core names are limited to 32 ASCII characters.
     env = ["env", f"HERDR_BROWSER_TASK={key}"] if key else ["env", "-u", "HERDR_BROWSER_TASK"]
     return ["hc", "run", "--bg", "--json", "--rm" if transient else "--keep", "--cwd", folder, "--name", name,
             *labels, *rel, "--", *low_priority(clean_env([*env, *in_shell(cmd)]), name)]
@@ -1009,10 +1010,11 @@ def agent_name(s, task, suffix=None):
         base += f"-{suffix}"
     for n in range(1, 20):
         name = base if n == 1 else f"{base[:32 - len(str(n)) - 1].rstrip('-')}-{n}"
+        name = terminal_name(name)
         k = hc_json("get", name)
         if not k or k.get("state") != "live":
             return name
-    return f"{base[:24].rstrip('-')}-{secrets.token_hex(3)}"
+    return terminal_name(f"{base[:24].rstrip('-')}-{secrets.token_hex(3)}")
 
 
 def track(s, task, address):

@@ -106,7 +106,7 @@ import { dayLabel, dayOf } from "./days.js";
 import { CallScreen } from "./call-screen.js";
 import { on as addonOn } from "./addons.js";
 import { note } from "./usage.js";
-import { rememberChatSession } from "./session-history.js";
+import { rememberChatSession, historicalPane, verifySavedHistory, historicalLog } from "./session-history.js";
 import { popupBounds, popupAt } from "./popup.js";
 import { companionPane, companionAgent, companionRecords, boundAgent, closeCompanion } from "./companions.js";
 
@@ -404,7 +404,11 @@ export default class Chat extends View {
     }
     this.inner = _props?.inner === true;
     if (this.inner) { inner.chat = this; this.presentationMount = _props.presentationMount ?? null; }
-    const P = this.inner ? _props : props();
+    const raw = this.inner ? _props : props();
+    // A saved transcript has no agent or task authority, even if a stale
+    // host prop also names a terminal, role, companion or resume record.
+    this.savedHistory = raw?.savedHistory ?? null;
+    const P = this.savedHistory ? {thread:true,historical:true,title:raw.title} : raw;
     this.companion = P?.companion ?? null;
     this.nativeFeatureBinding=P?.featureBinding??(this.companion&&companionRecords()[this.companion]?.featureBinding)??null;
     this.origin = P?.terminal ?? null;
@@ -432,7 +436,7 @@ export default class Chat extends View {
     // Its task's id (HERD-12), for the box's "Message HERD-12".
     this.taskRef = P?.task ?? null;
     // Tells the Tasks panel threads can be asked for (shared "chat.threadreq").
-    if (shared("chat.threads.v") !== 1) setShared("chat.threads.v", 1);
+    if (!this.savedHistory && shared("chat.threads.v") !== 1) setShared("chat.threads.v", 1);
     if (!this.thread && this.role && this.slot && (!this.addr || this.role==='feature'&&!this.companion)) this.addr = this.slotAgent() ?? this.addr;
     this.machine = this.addr?.includes("/") ? this.addr.split("/")[0] : null;
     this.phase = "finding";
@@ -456,6 +460,7 @@ export default class Chat extends View {
     this.range = null;
     this.scroll = VirtualListScrollHandle.new();
     // Its placeholder is drawn by composer(): it changes while a card asks ("Reply instead…").
+    if (!this.savedHistory) {
     this.box = TextareaState.new({ placeholder: "" });
     // The retained native editor owns its layout from one to eight wrapped rows.
     this.box.set_auto_grow(1, 8);
@@ -467,6 +472,7 @@ export default class Chat extends View {
     // Older/native Paste actions with no text still arrive here. Keyboard and menu Paste
     // use the same transaction, including when the clipboard also advertises text/HTML.
     this.box.on("paste_other", (_e, cx) => this.pasteClipboard(cx));
+    }
     this.wasFocused = false;
     // Up/Down/Tab/Escape reach the textarea first, which keeps them. While the "/" list shows
     // (chat_slash) or the box is empty or showing a recalled message (chat_recall), these
@@ -590,6 +596,20 @@ export default class Chat extends View {
     this.findIdx = 0;
     this.findBox = InputState.new({ placeholder: WORDS.find });
     this.findBox.on("change", (_e, cx) => { this.findIdx = 0; this.findSelected = null; this.findJump = true; cx.notify(); });
+    if (this.savedHistory) {
+      this.uses={};
+      // No draft, composer, agent follower, requests, voice, role adoption,
+      // recovery or terminal operations are initialized in this mount.
+      cx.spawn(async cx=>this.readSavedHistory(cx));
+      cx.spawn(async cx=>{for(;;){
+        const c=await nextCommand();
+        if(this.historyClosed)return;
+        if(focused()?.pane!==this.myPane())continue;
+        if(c==="find")this.openFind(cx);
+        if(c==="focus"&&this.finding)this.findBox.focus();
+      }});
+      return;
+    }
     // "Show thinking" is gone: so is its stored setting.
     if (shared("chat.showThinking") != null) cx.timer.after(0, () => setShared("chat.showThinking", null));
     this.uses = {};
@@ -823,6 +843,11 @@ export default class Chat extends View {
     this.asyncCards?.keep([]);
     this.askWait?.dispose(); this.logWait?.dispose(); this.voiceWait?.dispose();
     if (this.host) return this.host.close(cx);
+    if(this.savedHistory){
+      this.clearHistory(true);this.chatRead?.dispose();this.askRead?.dispose();
+      this.findBox.release();this.scroll.release();
+      await this.clearLinkedMarkdown(true,cx);return;
+    }
     // Snapshot the exact exiting view before history and native handles are
     // retired. A local edit within the 400ms debounce must not be lost.
     let switching = false;
@@ -1526,6 +1551,7 @@ export default class Chat extends View {
   }
 
   log(args) {
+    if(this.savedHistory)return historicalLog(this.savedHistory,LOG,args);
     return exec("sh", ["-c", LOG, "log", ...args], { on: this.machine });
   }
 
@@ -1826,6 +1852,7 @@ export default class Chat extends View {
       if (readOnly) throw new Error("Conversation is changing. Try again.");
       return false;
     }
+    if(this.savedHistory)return this.locateSavedHistory(cx,read);
     if(this.gatedFeature()&&!this.historical)return this.locateNativeFeature(cx,readOnly,read);
     // A recorded history is not a live address, even if core has reused its name.
     if (this.historical) return this.locateRecordedTask(cx, read);
@@ -1990,6 +2017,38 @@ export default class Chat extends View {
   // fixed path after the worker ends (the LOG reader still verifies its bytes).
   // Prefer the path already located for this worker, otherwise the record
   // supplied by the exact task opening. Never discover by the reused address.
+  async locateSavedHistory(cx,read) {
+    const saved=this.savedHistory;
+    const verified=await verifySavedHistory(saved);
+    if(this.historyClosed||this.savedHistory!==saved||read&&!read.current())return false;
+    const finding=this.finding,q=this.findBox?.value();
+    this.acceptLog(verified.path,KINDS[verified.kind],read);
+    if(finding){this.finding=true;this.findBox.set_value(q??"");this.findJump=true;}
+    this.keepHistory=true;
+    this.timelineIdentity=JSON.stringify([saved.home,saved.session,saved.identity]);
+    return true;
+  }
+
+  // Reuse the normal reader and bounded earlier pages, not an agent process.
+  // Every successful page contributes to Find, including pages not on screen.
+  async readSavedHistory(cx,manual=false) {
+    if(this.historyClosed||this.savedReading)return;
+    this.savedReading=true;
+    if(manual)this.earlierError=null;
+    try {
+      await this.readLatest(cx,true,manual);
+      if(this.chatRead?.phase!=="ready")return;
+      while(!this.historyClosed&&this.start&&this.records.length<FIND_LIMITS.pageRecords&&!this.earlierError){
+        if(this.earlierRead){await this.earlierRead;continue;}
+        const before=this.start;
+        this.loadEarlier(cx);
+        if(!this.earlierRead)break;
+        await this.earlierRead;
+        if(this.start===before)break;
+      }
+    } finally {this.savedReading=false;if(!this.historyClosed)cx.notify();}
+  }
+
   locateRecordedTask(cx, read) {
     if (!this.historical) {
       this.historical = this.ended = true;
@@ -2205,6 +2264,8 @@ export default class Chat extends View {
         want:PAGE,keep:this.finding||this.keepHistory?FIND_LIMITS.pageRecords:KEEP});
       read?.mark?.("projection-read");
       if(!current())return false;
+      if(this.savedHistory&&(sample.retire||sample.byteReceipt?.identity.at(-1)?.[1]!==this.savedHistory.identity))
+        throw Error("The saved recording changed. Reopen it from history.");
       if(sample.retire){
         // A changed physical identity is never an append. A live writer
         // whose receipt changed must be rediscovered at the existing cadence.
@@ -2225,7 +2286,7 @@ export default class Chat extends View {
       if(sample.changed&&!next||!current())return false;
       // Forced reconciliation (and an automatically detected rewrite) checks
       // the sampled retained bytes again at the publication boundary.
-      if(forced||this.reconcileNeeded||sample.rewritten||this.replacement||read?.readOnly&&sample.verifyFull){
+      if(this.savedHistory||forced||this.reconcileNeeded||sample.rewritten||this.replacement||read?.readOnly&&sample.verifyFull){
         read?.mark?.("byte-check-start");
         await recordedCheck(log,this,sample);
         read?.mark?.("bytes-verified");
@@ -2440,6 +2501,7 @@ export default class Chat extends View {
   }
 
   refreshChat(cx) {
+    if(this.savedHistory){cx.spawn(async cx=>this.readSavedHistory(cx,true));return;}
     if(!this.addr||this.historyClosed)return;
     if(this.chatRead?.manual){if(this.chatRead.sampled)this.readLatest(cx,true,true);return;}
     if(this.refreshQueued)return;
@@ -2500,6 +2562,7 @@ export default class Chat extends View {
         await recordedCheck(args=>this.log(args),this,sample,true);
         if(this.machine&&JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,this.addr)))throw new Error("Remote link changed.");
         if(path!==this.path||before!==this.start||epoch!==this.readEpoch||previous!==this.records||end!==this.end||this.historyClosed)return;
+        if(this.savedHistory&&sample.byteReceipt.identity.at(-1)?.[1]!==this.savedHistory.identity)throw Error("The saved recording changed.");
         this.commitConversation(next,{start:sample.start,records:sample.records,byteReceipt:sample.byteReceipt,keepHistory:true});
         this.anchor = first ? { id: first, until: Date.now() + 3000 } : null;
         this.reanchor = true;
@@ -2630,6 +2693,7 @@ export default class Chat extends View {
   // Enter: now (while the agent works, it takes it mid-turn). Ctrl+Enter while it
   // works: held, and sent by itself once it is free.
   send(cx, hold = false) {
+    if(this.savedHistory)return;
     if (this.taskPanelHidden) return;
     if((this.machine||this.gatedFeature()) && this.phase!=="ready"){toast({title:"Remote conversation is not ready",body:REMOTE_UNREADY});return;}
     if (this.clipboardPaste) { toast({ title: 'Paste is still loading', body: 'Wait for the attachment to appear, then send.' }); return; }
@@ -2664,6 +2728,7 @@ export default class Chat extends View {
   // Enter (the textarea's submit and the key both say so; once is enough): takes the chosen
   // "/" command while the list shows, else sends (held with Ctrl).
   enter(cx, hold) {
+    if(this.savedHistory)return;
     if (Date.now() - (this.enterAt ?? 0) < 120) return;
     this.enterAt = Date.now();
     const list = this.suggestions();
@@ -2696,6 +2761,7 @@ export default class Chat extends View {
   }
 
   deliver(msg, cx, verified = false) {
+    if(this.savedHistory)return;
     if (this.taskPanelHidden) return;
     if(this.machine && this.addr && !verified){
       const address=this.addr,io=this.sendIo(cx,address,this.kind,msg.remoteTarget);
@@ -3178,7 +3244,7 @@ export default class Chat extends View {
   // ---- find (Ctrl+F) ----------------------------------------------------------------------------
 
   openFind(cx) {
-    note("feature", { type: "chat-find" });
+    if(!this.savedHistory)note("feature", { type: "chat-find" });
     this.finding = true;
     this.findJump = true;
     cx.timer.after(0, () => { if(this.finding&&!this.historyClosed&&focused()?.pane===this.myPane())this.findBox.focus(); });
@@ -3190,7 +3256,7 @@ export default class Chat extends View {
     this.finding = false;
     this.findBox.set_value("");
     this.findSnapshot=null;this.findSelected=null;this.findIdx=0;this.findJump=false;
-    this.box.focus();
+    if(!this.savedHistory)this.box.focus();
     cx.notify();
   }
 
@@ -3380,7 +3446,7 @@ export default class Chat extends View {
         .child(div().flex_none().text_size(11).text_color(t.dim).child(current.source?"Source match":"Match"))
         .child(div().flex_1().min_w(0).max_h(48).overflow_hidden().text_size(12).text_color(t.foreground).child(TextView.html("chat-find-context",`<span>${escapeHtml(context.before)}<mark color="${colors.active}">${escapeHtml(context.match.slice(0,160))}</mark>${escapeHtml(context.after)}</span>`).scrollable(false).selectable(true)))))
       .when(Boolean(this.start)||Boolean(plan?.findLimited), el=>el.child(h_flex().w_full().px(10).pb(5).gap(6).items_center()
-        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(plan?.findLimited?"Search limit reached; results are partial.":"Only loaded history is searched."))
+        .child(div().flex_1().min_w(0).text_size(11).text_color(t.dim).child(plan?.findLimited?"Search limit reached; results are partial.":this.savedHistory&&this.savedReading?"Loading earlier history; search updates as it arrives.":"Only loaded history is searched."))
         .when(!!this.start,el=>el.child(div().id("find-earlier").px(6).py(3).rounded(5).flex_none().text_size(12).text_color(t.accent)
           .when(!this.loadingEarlier&&(this.records?.length??0)<FIND_LIMITS.pageRecords, b=>b.cursor_pointer().hover(st=>st.bg(t.hover)).on_click((_e,cx)=>{cx.stop_propagation();this.loadEarlier(cx);}))
           .child(this.loadingEarlier?"Loading…":(this.records?.length??0)>=FIND_LIMITS.pageRecords?"History limit":WORDS.searchEarlier)))));
@@ -3672,6 +3738,7 @@ export default class Chat extends View {
   // Back to the terminal: the header's switch (pane-chat) puts the agent's terminal back in
   // this pane's spot. Route the exact pane and agent, without a focus + broadcast race.
   toTerminal() {
+    if(this.savedHistory)return;
     if (this.taskPanelHidden) return;
     // A thread's worker has no pane: the Tasks panel's header switches to its terminal there.
     if (this.thread) { if (!this.ended) requestWorkerTerminal(this.addr); return; }
@@ -3722,7 +3789,7 @@ export default class Chat extends View {
   restartAssistant(cx) {
     if(this.gatedFeature()){this.reopenRemoteChat(cx);return;}
     if(this.machine){this.reopenRemoteChat(cx);return;}
-    if(this.role==='feature'){featureRequest(this.feature);return;}
+    if(this.role==='feature'){featureRequest(this.feature,null,null,'resume');return;}
     const mine = this.myPane() ?? this.lastPane;
     if (this.restarting || !mine || !this.addr) return;
     this.restarting = true;
@@ -3755,6 +3822,7 @@ export default class Chat extends View {
     if (this.inner) { backToTasks(); return; }
     const mine = this.myPane() ?? this.lastPane;
     if(this.gatedFeature()&&!this.companion){try{queueNativeFeature({...nativeFeatureRef(mine,this.addr),type:'close'});}catch(e){toast({title:String(e.message??e),level:'info'});}return;}
+    if(this.savedHistory){if(mine)run("pane.close",{pane:mine});return;}
     if (mine) { if (this.companion) closeCompanion(mine); else if (!closeAssistantPane(mine)) run("pane.close", { pane: mine }); }
   }
 
@@ -3802,7 +3870,7 @@ export default class Chat extends View {
   }
 
   act(row, what, cx) {
-    if (!what) return;
+    if (!what||this.savedHistory&&what!=="copy") return;
     // row: a message's bar ({ id, of, target, text, side, acts }) or its footer row.
     if (what === "copy") this.copy(row.text, row.id, cx);
     if (what === "reply") {
@@ -4037,6 +4105,7 @@ export default class Chat extends View {
   }
 
   clipboardMenu(kind,e,cx,text='') {
+    if(this.savedHistory){cx.stop_propagation();if(text)cx.write_to_clipboard(text);return;}
     cx.stop_propagation(); this.pressMoved=kind!=='input';
     const range=this.box.selected_range();
     const request=`${Date.now()}-${Math.random()}`;
@@ -4536,7 +4605,7 @@ export default class Chat extends View {
   // Who the picker's Restart is for (chat-models' props.pane, back in shared "chat.restartreq"):
   // this chat's pane, or in a task's chat (the Tasks panel; no pane of its own) its worker.
   pickKey() {
-    return this.thread ? (this.addr ? `thread:${this.addr}` : null) : this.myPane();
+    return this.savedHistory ? null : this.thread ? (this.addr ? `thread:${this.addr}` : null) : this.myPane();
   }
 
   // Restarts the agent with what the picker chose; this chat follows the new one.
@@ -4688,7 +4757,7 @@ export default class Chat extends View {
   // conversation/route change may replace it with the Opening notice.
   historyIdentity() {
     return [this.addr,this.timelineIdentity??this.path,this.kind,this.role,this.feature,this.pickKey()??this.areaKey(),
-      this.machine,this.taskRef,
+      this.machine,this.taskRef,this.savedHistory?.view,
       this.t?.labels?.["herdr.task"],this.t?.labels?.["herdr.role"],this.t?.labels?.["herdr.space"],this.t?.labels?.["herdr.coordinator.space"]];
   }
 
@@ -5245,8 +5314,8 @@ export default class Chat extends View {
         if (x.paths?.length) out.push({ kind: "imgs", id: `i:${x.id}`, paths: x.paths });
         // Its actions belong only to the band row under the message's block.
         if (x.text) {
-          const bar = { id: `b:${x.id}`, of: x.id, target: x.text, text: x.text, side: "user", at: x.at, pills: this.pills(x.id),
-            acts: bandActs("user", x.text, { from: x.from, discard: discard?.id === x.id && !(i === first && ft) }),
+          const bar = { id: `b:${x.id}`, of: x.id, target: x.text, text: x.text, side: "user", at: x.at, pills: this.savedHistory?[]:this.pills(x.id),
+            acts: this.savedHistory?["copy"]:bandActs("user", x.text, { from: x.from, discard: discard?.id === x.id && !(i === first && ft) }),
             ...(discard?.id === x.id && !(i === first && ft) ? { discard: discard.token } : {}) };
           out.push({ kind: "band", id: `ab:${x.id}`, bar });
         }
@@ -5280,8 +5349,8 @@ export default class Chat extends View {
         // only the one it may still be writing (the newest, while working) waits. The actions go
         // under its last row.
         if (!(working && i === items.length - 1) && out.length > first) {
-          const bar = { id: `b:${x.id}`, of: x.id, target: x.text, text: x.text, side: "agent", at: x.at, pills: this.pills(x.id),
-            acts: [...bandActs("agent", x.text, { fork: Boolean(this.kind) }), ...(this.kind ? ["feature"] : [])] };
+          const bar = { id: `b:${x.id}`, of: x.id, target: x.text, text: x.text, side: "agent", at: x.at, pills: this.savedHistory?[]:this.pills(x.id),
+            acts: this.savedHistory?["copy"]:[...bandActs("agent", x.text, { fork: Boolean(this.kind) }), ...(this.kind ? ["feature"] : [])] };
           out.push({ kind: "band", id: `ab:${x.id}`, bar });
         }
         yield* block(first, x.id);
@@ -5401,11 +5470,12 @@ export default class Chat extends View {
   // the message with (text: "From HERD-76: …"), else "Another agent".
   sender(from, text = null) {
     // core/chat-view.js: the web app's chat names senders the same way.
-    return senderName(from, text, { find: (a) => terminals().find((x) => x.address === a), machine:this.machine, taskOf: (a) => this.workerTasks().get(a)?.ref ?? null, here: coreName(), machineName: this.names().machineName });
+    return senderName(from, text, { find: (a) => this.savedHistory?null:terminals().find((x) => x.address === a), machine:this.machine, taskOf: (a) => this.workerTasks().get(a)?.ref ?? null, here: this.savedHistory?null:coreName(), machineName: this.names().machineName });
   }
 
   // How another Assistant's machine is named (core/chat-view.js fromName): the person's name for it, as the sidebar's.
   names() {
+    if(this.savedHistory)return {machineName:()=>null,here:null};
     return { machineName: (m) => shared("spaces-chat")?.machines?.[m]?.name || null, here: this.machine ?? coreName() };
   }
 
@@ -6028,7 +6098,7 @@ export default class Chat extends View {
   // A press on a row: open a tools row, copy a code block, or a message action.
   clickRow(key, rows, cx, sizes) {
     const row = rows.find((r) => r.id === key);
-    if (!row) return;
+    if (!row||this.savedHistory&&!["band","tools","codehead","diagram","brief","fold","replyref","imgs","video"].includes(row.kind)) return;
     const bar = this.hitBar(row);
     if (bar) { this.act(row.bar, bar, cx); cx.notify(); return; }
     if (row.kind === "tools") {
@@ -6547,9 +6617,10 @@ export default class Chat extends View {
   // Where this chat is and whether its box has the keyboard, for Ctrl+K's artifacts (artview.js
   // chatArea()): its pane's, or "thread" for a task's chat in the Tasks panel. The area is noted
   // when the pointer's event bounds say it moved or resized (b), forgotten on a resize (null).
-  areaKey() { return this.inner || this.thread ? "thread" : this.myPane(); }
+  areaKey() { return this.savedHistory ? this.savedHistory.view : this.inner || this.thread ? "thread" : this.myPane(); }
 
   noteArea(b) {
+    if(this.savedHistory)return;
     if (b && this.area && ["x", "y", "width", "height"].every((k) => Math.abs(this.area[k] - b[k]) < 1)) return;
     if (!b && !this.area) return;
     this.area = b ? { x: b.x, y: b.y, width: b.width, height: b.height } : null;
@@ -6832,6 +6903,7 @@ export default class Chat extends View {
   }
 
   composer(t, st, cx = null) {
+    if(this.savedHistory)return div();
     if (this.call) return this.callComposer(t);
     // A thread whose worker ended: read-only now.
     if (this.thread && this.ended) return div().flex_none().w_full().max_w(this.column() + 28).mx_auto().px(14).pt(8)
@@ -6986,6 +7058,7 @@ export default class Chat extends View {
   column() { return shared("chat.width") === "comfortable" ? COMFORTABLE_COLUMN : Math.max(240, this.width - 36); }
 
   myPane() {
+    if(this.savedHistory)return historicalPane(this.savedHistory.view,this.savedHistory);
     if (this.companion) {
       const pane = companionPane(this.companion);
       if (pane && panes().some(p => p.pane === pane && p.mod === "chat")) this.lastPane = pane;
@@ -7099,6 +7172,8 @@ export default class Chat extends View {
   draw(cx) {
     if (this.taskPanelHidden) return div();
     if (this.host) return this.host.render(cx);
+    const mine=this.myPane();
+    if(!this.savedHistory){
     const resume=shared('workspace.feature.resume');
     if(this.role==='feature'&&!this.gatedFeature()&&!this.companion&&!this.thread&&resume?.record?.id&&resume.address&&resume.record.id===this.feature&&resume.nonce!==this.featureResumeNonce&&Date.now()-resume.at<15000){
       this.featureResumeNonce=resume.nonce;
@@ -7109,7 +7184,6 @@ export default class Chat extends View {
     const clip=shared("workspace.clipboard.request");
     if(clip?.target===(this.pickKey()??this.areaKey())&&clip.nonce!==this.clipboardNonce&&Date.now()-clip.at<5000){this.clipboardNonce=clip.nonce;cx.timer.after(30,cx=>this.takeClipboardRequest(clip,cx));}
     // The pane getting focus (opened, clicked, gone to) puts the keyboard in the message box.
-    const mine = this.myPane();
     const paneFocused = Boolean(mine && focused()?.pane === mine);
     // Herdr settles pane focus a moment later, so ask again after it (as the help mod does).
     // The box also comes back after a notice (opening, restarting): it gets the keyboard then too.
@@ -7226,6 +7300,7 @@ export default class Chat extends View {
     if (this.call && paneFocused && !this.callHadFocus) cx.timer.after(0, () => { if (this.call) this.callFocus.focus(); });
     this.callHadFocus = Boolean(this.call && paneFocused);
     this.alerts(cx);
+    }
     const t = theme();
     const st = this.status() ?? null;
     if (st === "working" && this.lastWorking !== "working") this.workingSince = Date.now();
@@ -7243,13 +7318,23 @@ export default class Chat extends View {
       })
       .on_mouse_move((e) => { if (e.bounds) this.noteArea(e.bounds); this.noteDrag(e.position); })
       // Where a press was, for the action buttons under messages (rows can't take handlers). A new press ends any selection.
-      .on_mouse_down("left", (e) => { this.notePress(e); holdKeys(this.areaKey()); this.pressWin = e.position; this.keepIcons = null; this.pressing = true; this.pressMoved = false; if (e.bounds) this.noteArea(e.bounds); })
+      .on_mouse_down("left", (e) => { this.notePress(e); holdKeys(this.savedHistory?mine:this.areaKey()); this.pressWin = e.position; this.keepIcons = null; this.pressing = true; this.pressMoved = false; if (e.bounds) this.noteArea(e.bounds); })
       .on_mouse_up("left", () => { this.pressing = false; })
       // Files dropped anywhere on the chat go with the next message.
-      .on_drop((e, cx) => { this.addFiles(attach.paths(e.paths ?? [])); this.saveSoon(cx); this.box.focus(); cx.notify(); });
+      .when(!this.savedHistory,el=>el.on_drop((e, cx) => { this.addFiles(attach.paths(e.paths ?? [])); this.saveSoon(cx); this.box.focus(); cx.notify(); }));
 
+    if(this.savedHistory){
+      root.child(h_flex().flex_none().h(38).px(12).gap(8).items_center().border_b(1).border_color(t.border)
+        .child(div().text_color(t.dim).text_size(12).child("View only · Saved conversation"))
+        .child(div().flex_1())
+        .child(this.button("history-find","Find",null,"secondary",t,cx=>this.openFind(cx))));
+      if(this.chatRead?.error&&!this.conv)return root.child(this.notice(t,"Saved conversation unavailable",this.chatRead.error,[this.button("history-refresh","Retry",null,"secondary",t,cx=>this.refreshChat(cx))]));
+      if(this.chatRead?.error||this.earlierError)root.child(h_flex().flex_none().px(12).py(6).gap(8).items_center().text_size(12).text_color(t.blocked)
+        .child(div().flex_1().child(this.chatRead?.error?"The recording changed or could not be read. Showing the last verified messages.":"Earlier history could not be verified. Search results are partial."))
+        .child(this.button("history-refresh","Retry",null,"secondary",t,cx=>this.refreshChat(cx))));
+    }
     if(this.addr&&!this.endedAssistant&&this.phase!=="ended")root.child(this.refreshBar(t));
-    const review = this.reviewReady(t);
+    const review = this.savedHistory ? null : this.reviewReady(t);
     if (review) root.child(review);
 
     // Starting (or the new agent's log not there yet): the person's message shows at once.
@@ -7257,7 +7342,7 @@ export default class Chat extends View {
     if (this.phase === "fresh") {
       return root.child(this.fresh(t)).child(this.composer(t, null, cx)).child(div().flex_none().h(12));
     }
-    if (!this.addr && !starting) return root.child(this.notice(t, WORDS.noAgent, WORDS.noAgentBody, [
+    if (!this.addr && !starting && !this.savedHistory) return root.child(this.notice(t, WORDS.noAgent, WORDS.noAgentBody, [
       this.button("chat-close", "Close", null, "secondary", t, () => this.closeSelf())]));
     // A thread whose worker ended before its conversation was read: the same quiet words.
     if (this.phase === "ended" && this.companion) return root.child(this.notice(t, WORDS.agentEnded, null, [
@@ -7277,7 +7362,7 @@ export default class Chat extends View {
     if(this.machine&&this.phase==="unsupported"&&!this.historical&&!this.conv)return root.child(this.notice(t,"Remote conversation is not ready",this.remoteError??"The agent is not verified. Your draft is kept; reopening never sends it.",[
       this.button("chat-reopen-remote",this.remoteReopening?"Reopening…":"Reopen conversation",null,"primary",t,cx=>this.reopenRemoteChat(cx)),open])).child(this.composer(t,this.status(),cx));
     if (this.phase === "unsupported"&&this.role==='feature'&&!this.conv) return root.child(this.notice(t,this.resumeMissing?'Couldn’t resume this conversation':'Feature Assistant is stopped',this.resumeMissing?'The saved session was not found. No new conversation was started.':'Resume its saved conversation with its original account.',[
-      this.button('chat-resume-feature','Resume Feature Assistant',null,'primary',t,()=>featureRequest(this.feature))]));
+      this.button('chat-resume-feature','Resume Feature Assistant',null,'primary',t,()=>featureRequest(this.feature,null,null,'resume'))]));
     if (this.phase === "unsupported"&&!this.conv) return root.child(this.notice(t, this.resumeMissing ? "Couldn’t resume this conversation" : WORDS.unsupported,
       this.resumeMissing ? "Codex couldn’t find the saved session in its original account. Open Terminal to inspect the error." : WORDS.unsupportedBody, [open]));
     if (this.phase === "none") return root.child(this.notice(t, WORDS.notFound, WORDS.notFoundBody, [open]));
@@ -7287,13 +7372,13 @@ export default class Chat extends View {
 
     this.syncPaneZoom();
     // An Assistant's chat: its tasks' workers' asks, before the rows (their live rows say so).
-    this.wasks = this.workerAsks(cx);
-    this.asyncAsks = this.asyncCodexAsks();
+    this.wasks = this.savedHistory?[]:this.workerAsks(cx);
+    this.asyncAsks = this.savedHistory?[]:this.asyncCodexAsks();
     // Secrets asked for: this agent's, and its workers' (shown with their asks); another machine's
     // agents using one are answered from here (secrets.js serveRemote()).
     this.sasks = this.addr && !this.historical ? this.secretCards.items(this.addr) : [];
     this.secretCards.prepare([...this.sasks, ...this.wasks.filter((a) => a.secret).map((a) => a.secret)], cx);
-    secrets.serveRemote(terminals());
+    if(!this.savedHistory)secrets.serveRemote(terminals());
     if (this.focusSecret) {
       const ask = this.sasks.find((a) => !a.kept) ?? this.wasks.find((a) => a.secret)?.secret;
       if (Date.now() - this.focusSecret > 5000) this.focusSecret = null;
@@ -7358,7 +7443,7 @@ export default class Chat extends View {
     if (this.pinned && this.listH) this.scrollTop = Math.max(0, prepared.total - (this.listH - 8));
     this.prepareLinkedMarkdown(rows,t,cx,rowIndex);
     const body = rows.length === 0
-      ? this.notice(t, "No messages", "Write to the agent below.")
+      ? this.notice(t, "No messages", this.savedHistory?"No messages are recorded in this conversation.":"Write to the agent below.")
       : v_flex().relative().flex_1().min_h(0).pt(8)
         .id("chat-body")
         .on_size_change(viewport((size, cx) => {
@@ -7462,11 +7547,11 @@ export default class Chat extends View {
       .when(this.finding, (el) => el.child(this.findBar(t, rows)))
       .child(body)
       .when(Boolean(this.error), (el) => el.child(div().flex_none().px(18).py(4).text_size(12).text_color(t.blocked).truncate().child(this.error)))
-      .child(this.statusLine(t, st) ?? div())
+      .when(!this.savedHistory,el=>el.child(this.statusLine(t, st) ?? div())
       .child(this.callBar(t) ?? div())
       .child(this.queued(t) ?? div())
       .child(this.background(t, st, cx) ?? div())
-      .child(this.composer(t, st))
+      .child(this.composer(t, st)))
       .child(div().flex_none().h(12));
   }
 

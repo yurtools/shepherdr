@@ -23,11 +23,11 @@ export const historyKey = scope => JSON.stringify([scope?.space, scope?.folder])
 export function historyRowKey(row) {
   // Exact decision context; timestamps alone do not change a Resume decision.
   return JSON.stringify([row.key, row.space, row.folder, row.home, row.session, row.path,
-    row.cwd, row.kind, row.profile, row.account, row.feature, row.terminal,
+    row.cwd, row.kind, row.identity, row.profile, row.account, row.feature, row.terminal,
     row.argv, row.model, row.effort, row.sandbox, row.approval, row.title]);
 }
 export function previewKey(row) {
-  return JSON.stringify([row.key, row.home, row.session, row.path]);
+  return JSON.stringify([row.key, row.home, row.session, row.path, row.identity]);
 }
 const text = x => typeof x === "string" && x.length > 0;
 const path = x => text(x) && x.startsWith("/");
@@ -35,7 +35,7 @@ const optionalText = x => x == null || typeof x === "string";
 function validRow(row, scope) {
   return row && row.space === scope.space && row.folder === scope.folder &&
     row.kind === "codex" && text(row.key) && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(row.session) &&
-    path(row.home) && path(row.path) && path(row.cwd) && text(row.title) && text(row.account) && text(row.profile) &&
+    path(row.home) && path(row.path) && /^\d+:\d+$/.test(row.identity) && path(row.cwd) && text(row.title) && text(row.account) && text(row.profile) &&
     Number.isFinite(row.updated) && Array.isArray(row.argv) && row.argv.every(a => typeof a === "string") &&
     ["terminal", "feature", "model", "effort", "sandbox", "approval", "tabTitle"].every(k => optionalText(row[k]));
 }
@@ -91,6 +91,119 @@ async function app(command, args) {
   if (r.code !== 0 || out.error) throw new Error(out.error || r.stderr || "Herdr didn't finish opening the session.");
   return out;
 }
+const HISTORICAL_VIEWS = "workspace.history-views";
+const historyIdentity = row => JSON.stringify([row.kind,row.home,row.session,row.path,row.identity,row.key??null,row.feature??null]);
+function savedLog(row) {
+  if (!row || !["codex","claude"].includes(row.kind) || !path(row.home) || !path(row.path) ||
+      !/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i.test(row.session) ||
+      !/^\d+:\d+$/.test(row.identity) || (!text(row.key) && !text(row.feature))) throw new Error("Invalid saved conversation identity.");
+  return {kind:row.kind,home:row.home,session:row.session,path:row.path,identity:row.identity,key:row.key??null,feature:row.feature??null};
+}
+const scopeIdentity = (scope,log) => JSON.stringify([historyKey(scope),historyIdentity(log)]);
+export function historicalPane(view,saved) {
+  const r=shared(HISTORICAL_VIEWS)?.[view];
+  return r && (!saved||r.identity===scopeIdentity(saved,saved)) && currentPanes().some(p=>p.pane===r.pane&&p.tab===r.tab&&p.mod==="chat"&&!p.terminal) ? r.pane : null;
+}
+// A stale shared pane receipt never by itself authorizes navigation. Resolve
+// the actual persisted mod props and exact pane/tab/space in the host tree.
+async function confirmedHistoryPane(view,saved,r) {
+  if(historicalPane(view,saved)!==r.pane)return false;
+  try {
+    const request=JSON.stringify({jsonrpc:"2.0",id:1,method:"doc.get",params:{name:"herdr-app"}})+"\n";
+    const result=await exec("sh",["-c",'printf "%s" "$1" | hc connect',"history-view",request],{timeout:3000});
+    if(result.code!==0)return false;
+    const doc=JSON.parse(result.stdout).result?.value;
+    const tab=doc?.spaces?.find(s=>s.id===saved.space)?.tabs?.find(t=>t.id===r.tab);
+    const find=node=>!node?[]:[...(node.id===r.pane?[node]:[]),...(node.children??[]).flatMap(find)];
+    const nodes=find(tab?.root);
+    const p=nodes[0]?.content?.props;
+    return nodes.length===1&&nodes[0].content?.mod==="chat"&&p?.thread===true&&p?.historical===true&&
+      p.savedHistory?.view===view&&scopeIdentity(p.savedHistory,p.savedHistory)===scopeIdentity(saved,saved)&&historicalPane(view,saved)===r.pane;
+  }catch{return false;}
+}
+export async function verifySavedHistory(saved) {
+  const log=savedLog(saved), scope=currentHistoryScope(saved.space);
+  if(scope.folder!==saved.folder) throw new Error("The saved conversation's project scope changed.");
+  const fresh=log.key ? (await historyRead("get",scope,log.key)).session :
+    await (await import("./features.js")).resolveFeatureHistory(scope,log.feature);
+  if(!fresh || fresh.terminal || historyIdentity(fresh)!==historyIdentity(log) || historyKey(currentHistoryScope(saved.space))!==historyKey(scope))
+    throw new Error("The saved conversation is no longer the exact closed session.");
+  return log;
+}
+// Every transcript read stays inside the same already-verified account and
+// regular-file generation. The normal receipt reader also verifies bytes;
+// this gate never forwards output if the nominated file was replaced.
+const SAVED_LOG_GATE = String.raw`
+import json,os,stat,subprocess,sys
+from pathlib import Path
+kind,home,session,expected,script,mode,path,*args=sys.argv[1:]
+p=Path(path)
+def checked():
+    if p.resolve(strict=True)!=p or not p.is_relative_to(Path(home)):
+        raise ValueError("Saved log left its account")
+    st=p.stat()
+    if not stat.S_ISREG(st.st_mode) or f"{st.st_dev}:{st.st_ino}"!=expected:
+        raise ValueError("Saved log identity changed")
+    with p.open('rb') as src:
+        # Codex's first record establishes the logical thread. Claude's
+        # first session-bearing nonsidechain row establishes its session.
+        remaining=2*1024*1024
+        while remaining>0:
+            line=src.readline(remaining+1);remaining-=len(line)
+            if not line or remaining<0 or not line.endswith(b'\n'): break
+            row=json.loads(line)
+            if kind=='codex':
+                if row.get('type')=='session_meta' and row.get('payload',{}).get('id')==session: return
+                break
+            if not row.get('isSidechain') and row.get('sessionId'):
+                if row['sessionId']==session:return
+                break
+    raise ValueError("Saved log session changed")
+try:
+    checked()
+    result=subprocess.run(['sh','-c',script,'log',mode,path,*args],capture_output=True)
+    checked()
+    sys.stdout.buffer.write(result.stdout);sys.stderr.buffer.write(result.stderr);sys.exit(result.returncode)
+except (OSError,ValueError,TypeError,AttributeError):
+    print("Saved recording is no longer the exact account/session",file=sys.stderr);sys.exit(1)
+`;
+export function historicalLog(saved, script, args) {
+  const log=savedLog(saved);
+  if(!Array.isArray(args)||args[1]!==log.path)throw new Error("Saved recording changed.");
+  return exec("python3",["-c",SAVED_LOG_GATE,log.kind,log.home,log.session,log.identity,script,...args]);
+}
+export async function openHistoricalChat(scope,row,beside=null,check=()=>{}) {
+  const current=(selected=true)=>{check(selected);if(historyKey(currentHistoryScope(scope.space))!==historyKey(scope))throw new Error("The original space changed.");};
+  current();
+  const saved={...savedLog(row),...scope};
+  if(row.terminal)throw new Error("The session is already open.");
+  const target=beside ? currentPanes().find(p=>p.pane===beside&&currentSpaces().some(s=>s.id===scope.space&&s.tabs.some(t=>t.id===p.tab))) : null;
+  if(beside&&!target)throw new Error("The original beside pane closed.");
+  await verifySavedHistory(saved);current();
+  if(target&&!currentPanes().some(p=>p.pane===target.pane&&p.tab===target.tab))throw new Error("The original beside pane closed.");
+  const identity=scopeIdentity(scope,saved);
+  const prior=Object.entries(shared(HISTORICAL_VIEWS)??{}).find(([id,v])=>v.identity===identity&&historicalPane(id,saved)&&(!target||v.tab===target.tab));
+  if(prior&&await confirmedHistoryPane(prior[0],saved,prior[1])){
+    current();const [id,v]=prior;
+    await app("tab.select",{id:v.tab});current(false);
+    if(!await confirmedHistoryPane(id,saved,v))throw new Error("The original history view closed.");
+    current(false);await app("pane.focus",{pane:v.pane});return v.pane;
+  }
+  current();
+  if(target&&!currentPanes().some(p=>p.pane===target.pane&&p.tab===target.tab))throw new Error("The original beside pane closed.");
+  const view=`history-${Date.now()}-${Math.random().toString(36).slice(2,12)}`;
+  const title=row.title==="Assistant"?"Assistant history":row.title||"Saved conversation";
+  const props={thread:true,historical:true,savedHistory:{...saved,view},title};
+  const out=target ? await app("pane.split",{pane:target.pane,direction:"right",mod:"chat",props}) :
+    await app("tab.new",{space:scope.space,name:title,mod:"chat",props});
+  const pane=out.pane??(out.tab&&currentPanes().find(p=>p.tab===out.tab&&p.mod==="chat"&&!p.terminal)?.pane);
+  const tab=out.tab??target?.tab??currentPanes().find(p=>p.pane===pane)?.tab;
+  if(!pane||!tab)throw new Error("Herdr didn't confirm the historical chat pane.");
+  const views=Object.fromEntries(Object.entries(shared(HISTORICAL_VIEWS)??{}).filter(([,v])=>currentPanes().some(p=>p.pane===v.pane&&p.tab===v.tab)));
+  setShared(HISTORICAL_VIEWS,{...views,[view]:{pane,tab,title,identity}});
+  return pane;
+}
+
 export async function openSavedSession(req) {
   const space = currentSpaces().find(s => s.id === req.space);
   const scope = historyScope(space);
@@ -107,12 +220,12 @@ export async function openSavedSession(req) {
   const row = result.session;
   if (req.expected && historyRowKey(row) !== req.expected) throw new Error("The session changed. Refresh its history first.");
   if (row.feature) {
-    const { openFeature } = await import("./features.js");
+    const { openFeatureView } = await import("./features.js");
     const record = await workspaceCall("feature-get", {id:row.feature,space:scope.space});
     check();
     if (record.id !== row.feature || record.space !== scope.space || record.session !== row.session || record.home !== row.home)
       throw new Error("The Feature's original session changed. Open its Feature record instead.");
-    return openFeature(record);
+    return openFeatureView(record,{beside:req.beside,check});
   }
   if((shared('workspace.features')??[]).some(r=>r.creation&&r.space===scope.space&&r.session===row.session&&r.home===row.home)||
      currentTerminals().some(t=>t.address===row.terminal&&t.labels?.['herdr.feature.start']))
@@ -138,34 +251,8 @@ export async function openSavedSession(req) {
     }
     return app("pane.focus", { pane: owner.pane });
   }
-  const argv = sessionArgv(row);
-  let opened;
-  if (req.beside) {
-    const target = currentPanes().find(p => p.pane === req.beside);
-    if (!target || !space.tabs.some(t => t.id === target.tab)) throw new Error("The pane beside which you were opening has closed.");
-    await app("tab.select", { id: target.tab });
-    check();
-    if (!currentPanes().some(p => p.pane === target.pane && p.tab === target.tab)) throw new Error("The original beside pane closed.");
-    await app("pane.focus", { pane: target.pane });
-    check();
-    if (!currentPanes().some(p => p.pane === target.pane && p.tab === target.tab) ||
-        req.expected && focused()?.pane !== target.pane) throw new Error("The original beside pane changed.");
-    const fresh = await historyRead("get", scope, req.key);
-    check();
-    if (historyRowKey(fresh.session) !== historyRowKey(row) ||
-        !currentPanes().some(p => p.pane === target.pane && p.tab === target.tab) ||
-        req.expected && focused()?.pane !== target.pane) throw new Error("The original session or beside pane changed.");
-    opened = await app("terminal.open", { argv, folder: row.cwd, name: row.title === "Assistant" ? "Assistant history" : row.title, place: "right" });
-  } else opened = await app("tab.new", { space: space.id, argv, folder: row.cwd, name: row.title === "Assistant" ? "Assistant history" : row.title });
-  const address = opened.terminal;
-  if (!address) throw new Error("Herdr didn't return the resumed agent. Check its new tab.");
-  await hc(["label", address, `herdr.session=${row.key}`, `herdr.chat.origin=history:${row.key}`]);
-  const terminalPane = opened.pane ?? currentPanes().find(p => p.terminal === address)?.pane;
-  if (!terminalPane) throw new Error("The resumed agent is open in Terminal mode.");
-  if (!req.expected || currentSpaces().some(s => s.active && s.id === req.space) &&
-      shared("sessions.openreq")?.nonce === req.nonce && currentPanes().some(p => p.pane === terminalPane && p.terminal === address))
-    await app("pane.focus", { pane: terminalPane });
-  return terminalPane;
+  return openHistoricalChat(scope, row, req.beside, check);
+
 }
 export function watchSessionHistory(cx, onError) {
   let seen = shared("sessions.openreq")?.nonce, busy = false;

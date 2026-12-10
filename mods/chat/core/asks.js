@@ -68,7 +68,7 @@ function reviewReason(v, limit = 400) {
 }
 export const ADVICE_NOTE = 'Advice only. The permission is still waiting; you can decide here.';
 export const DELEGATION_NOTE = 'Delegation continues while these controls are open. The first valid decision wins; opening the controls does not cancel the review or change policy.';
-export const INFORMATION_NOTE = 'Advice starts a regular worker with your Worker settings and an advice-only brief. Delegate decision requests an Assistant review that can allow, deny, or return the decision to you.';
+export const INFORMATION_NOTE = 'Advice starts a regular worker with your Worker settings and an advice-only brief. Delegate decision starts an independent Reviewer with your space’s Reviewer settings to allow, deny, or return the decision to you.';
 const ADVICE_STATES = {
   processing: 'Finding the owning Assistant for advice…',
   unavailable: 'Advice is unavailable. You can try again or decide here.',
@@ -139,7 +139,7 @@ export function permissionAdvice(req, metadata, id) {
     }
     const text = v.source === 'independent' ? knownLabel({
       processing:'Preparing advice…', pending:'Waiting for advice. The permission is still waiting.',
-      unavailable:'Advice is unavailable. You can still decide or ask the Assistant.',
+      unavailable:'Advice is unavailable. You can still decide or delegate the decision.',
       busy:'Advice capacity is busy. Try again shortly.', failed:'Advice did not return a usable explanation.',
       expired:'Advice timed out. Try again or decide here.', cancelled:'Advice cancelled. No decision was sent.',
     },state) : workerAdviceText(state,v);
@@ -172,6 +172,27 @@ function reviewProgress(v, who) {
   return { state:'assistant', text:sending ? `Sending review request to the ${who}…` : `Waiting for ${who} review`,
     detail:[outcome,activity,'You can decide here.'].filter(Boolean).join(' '), attention:false, expires:v.expires };
 }
+const INDEPENDENT_DETAILS = {
+  'assistant-asked': 'The independent reviewer asked you to decide.',
+  'review-expired': 'Independent review expired. You can decide or delegate again.',
+  'review-unavailable': 'Independent review is unavailable. Check the space’s Reviewer settings or decide here.',
+  'review-capacity': 'Independent review capacity is busy. You can decide or delegate again later.',
+  'policy-changed': 'The approval policy changed during review. You can decide or delegate again.',
+  'review-worker-blocked': 'The independent reviewer became blocked. No reply to its request was sent. You can decide here.',
+  'review-worker-ended': 'The independent reviewer ended without a usable decision. You can decide here.',
+  'review-invalid-result': 'The independent reviewer’s decision could not be verified. You can decide here.',
+  'review-observation-unavailable': 'Independent review progress or its result could not be verified. You can decide here.',
+  'rule-denied': 'A saved deny rule blocks independent review approval. You can decide here.',
+};
+function independentProgress(v) {
+  // Keep the existing presentation state so compact activity, manual reveal,
+  // feedback and copied cards use the same request-bound interaction contract.
+  const running = v.state === 'assistant' && v.delivery === 'sent';
+  return { state:'assistant', text:running ? 'Waiting for independent review' : 'Preparing independent review…',
+    detail:running ? 'Reviewer start confirmed; a decision is not yet verified. You can decide here.'
+      : 'Review request admitted; Reviewer start is not confirmed yet. You can decide here.',
+    attention:false, expires:v.expires };
+}
 function decisionStatus(req, metadata) {
   if (!req || ['request_user_input','request_user_input_async','EnterPlanMode'].includes(req.tool_name) || words(req).kind !== 'permission') return undefined;
   const unknown = { state: 'unknown', text: 'Approval status unavailable', detail: 'You can decide here.', attention: true };
@@ -183,10 +204,15 @@ function decisionStatus(req, metadata) {
   if (v.state === 'checking') {
     return liveExpiry(20000) ? { state:'checking', text:'Checking saved rules…', attention:false, expires:v.expires } : unknown;
   }
+  const independent = v.reviewer === 'independent';
   if (v.state === 'processing' || v.state === 'assistant') {
     if (Number.isFinite(v.expires) && v.expires*1000 <= Date.now())
-      return {state:'person',text:'Waiting for your decision',detail:STATUS_DETAILS['review-expired'],attention:true};
+      return {state:'person',text:'Waiting for your decision',detail:independent ? INDEPENDENT_DETAILS['review-expired'] : STATUS_DETAILS['review-expired'],attention:true};
     if (!liveExpiry(605000)) return unknown;
+    if (independent) {
+      if (v.state === 'processing' ? v.delivery !== undefined && !['not-sent','sending'].includes(v.delivery) : !['sending','sent'].includes(v.delivery)) return unknown;
+      return independentProgress(v);
+    }
     if (v.state === 'processing') {
       if (v.delivery && !['sending','sent'].includes(v.delivery)) return unknown;
       return {state:'processing',text:'Finding the owning Assistant for review…',attention:false,expires:v.expires};
@@ -195,11 +221,12 @@ function decisionStatus(req, metadata) {
     return reviewProgress(v,ownerName(v.reviewer));
   }
   if (v.state === 'person') {
-    const detail = v.reason === 'review-unavailable' && v.delivery === 'failed' ? 'Review delivery failed or timed out; receipt was not confirmed. You can decide here.'
+    const independentDetail = independent && (v.reason === 'assistant-asked' && reviewReason(v.review_reason) ? `Independent reviewer asks you: ${reviewReason(v.review_reason)}` : knownLabel(INDEPENDENT_DETAILS,v.reason));
+    const detail = independentDetail || (v.reason === 'review-unavailable' && v.delivery === 'failed' ? 'Review delivery failed or timed out; receipt was not confirmed. You can decide here.'
       : v.reason === 'review-unavailable' && v.delivery === 'not-sent' ? 'No other compatible owning Assistant available for review. You can decide here.'
       : v.reason === 'review-unavailable' && v.delivery === 'unknown' ? 'Review delivery could not be confirmed and may still arrive. You can decide here.'
       : v.reason === 'review-unavailable' && v.delivery === 'sent' ? (v.input_read === true ? 'Assistant requested the review details, but is now unavailable. You can decide here.' : 'Review request was sent, but the Assistant is now unavailable; acknowledgment not confirmed. You can decide here.')
-      : v.reason === 'assistant-asked' && reviewReason(v.review_reason) ? `Assistant asks you: ${reviewReason(v.review_reason)}` : v.reason === 'pipeline-stage' && Number.isInteger(v.stage) && v.stage >= 0 && v.stage < 1000 ? `Command ${v.stage+1} needs an allow rule. Every component command must be allowed, including conditional branches.` : STATUS_DETAILS[v.reason] ?? 'You can decide here.';
+      : v.reason === 'assistant-asked' && reviewReason(v.review_reason) ? `Assistant asks you: ${reviewReason(v.review_reason)}` : v.reason === 'pipeline-stage' && Number.isInteger(v.stage) && v.stage >= 0 && v.stage < 1000 ? `Command ${v.stage+1} needs an allow rule. Every component command must be allowed, including conditional branches.` : knownLabel(STATUS_DETAILS,v.reason) ?? 'You can decide here.');
     const note = ['deny-uncertain','rule-partial'].includes(v.rule_note) ? STATUS_DETAILS[v.rule_note] : '';
     return { state: 'person', text: 'Waiting for your decision', detail: note ? `${detail} ${note}` : detail, attention: true };
   }

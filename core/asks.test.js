@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { codexChoice, codexQuestions, codexOnScreen, codexSteps, words, howAnswered, allow, dismiss, permissionStatus, requestHash } from "./asks.js";
+import { codexChoice, codexQuestions, codexOnScreen, codexSteps, words, howAnswered, allow, dismiss, permissionStatus, permissionActivity, requestHash } from "./asks.js";
 
 // request_user_input's arguments as Codex 0.163 logs them (a made-up question)
 const ARGS = JSON.stringify({ questions: [
@@ -139,6 +139,44 @@ test('owner observations distinguish dispatch from acknowledgment and hand-back'
   const v=status({state:'person',reason,delivery,review_reason:'The target is unknown.'});
   expect(v.state).toBe('person');expect(v.attention).toBe(true);expect(v.detail).toContain(part);
  }
+});
+
+test('independent review displays queued, starting and verified running activity without inferring a decision',()=>{
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},expires=Date.now()/1000+120;
+ const base={version:1,request_hash:requestHash(req),reviewer:'independent',reason:'review-pending',expires};
+ for(const [state,delivery] of [['processing','not-sent'],['processing',undefined],['assistant','sending'],['assistant','sent']]){
+  const metadata={...base,state,delivery,token:'private-ticket',context:'private context',owner_availability:'busy'};
+  const status=permissionStatus(req,metadata);
+  expect(status).toMatchObject({state:'assistant',attention:false,expires});
+  expect(status.text).toBe(delivery==='sent'?'Waiting for independent review':'Preparing independent review…');
+  expect(status.detail).toContain(delivery==='sent'?'start confirmed':'start is not confirmed');
+  expect(JSON.stringify(status)).not.toMatch(/private|owning Assistant|Owner last/);
+  expect(permissionActivity(status)).toBe(true);
+  expect(permissionActivity(status,true)).toBe(false);expect(permissionActivity(status,false,true)).toBe(false);
+ }
+ const live={...base,state:'assistant',delivery:'sent'};
+ for(const bad of [{...live,delivery:'unknown'},{...live,delivery:undefined},{...live,expires:undefined},{...live,expires:Date.now()/1000+900},{...live,request_hash:'wrong'}]){
+  const status=permissionStatus(req,bad);expect(status).toMatchObject({attention:true,state:'unknown'});expect(permissionActivity(status)).toBe(false);
+ }
+ const expired=permissionStatus(req,{...live,expires:Date.now()/1000-1});
+ expect(expired).toMatchObject({state:'person',attention:true});expect(expired.detail).toContain('Independent review expired');
+ expect(permissionActivity(expired)).toBe(false);
+ expect(permissionStatus({...req,tool_input:{file_path:'another.txt'}},live).state).toBe('unknown');
+ for(const tool_name of ['AskUserQuestion','ExitPlanMode','request_user_input']) expect(permissionStatus({...req,tool_name},live)).toBeUndefined();
+});
+
+test('independent reviewer hand-back and bounded failure reasons restore attention and never expose private details',()=>{
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},base={version:1,request_hash:requestHash(req),state:'person',reviewer:'independent'};
+ const status=v=>permissionStatus(req,{...base,...v});
+ const asked=status({reason:'assistant-asked',review_reason:'The target is unknown. password=private-value'});
+ expect(asked).toMatchObject({state:'person',attention:true});expect(asked.detail).toContain('Independent reviewer asks you: The target is unknown.');expect(asked.detail).not.toContain('private-value');
+ for(const [reason,part] of [['assistant-asked','asked you to decide'],['review-expired','Independent review expired'],['review-unavailable','Reviewer settings'],['review-capacity','capacity'],['review-worker-blocked','became blocked'],['review-worker-ended','ended without'],['review-invalid-result','could not be verified'],['review-observation-unavailable','could not be verified'],['policy-changed','policy changed'],['rule-denied','saved deny'],['policy-error','could not be read']]){
+  const fallback=status({reason,delivery:'not-sent',review_reason:'x'.repeat(401),detail:'private-error'});
+  expect(fallback).toMatchObject({state:'person',attention:true});expect(fallback.detail).toContain(part);expect(JSON.stringify(fallback)).not.toMatch(/private-error|owning Assistant/);expect(permissionActivity(fallback)).toBe(false);
+ }
+ expect(status({reason:'private-error'}).detail).toBe('You can decide here.');
+ const legacy=status({reviewer:'space',reason:'review-unavailable',delivery:'not-sent'});
+ expect(legacy.detail).toContain('owning Assistant');
 });
 
 test('Advice exposes busy, unavailable, delivery failure, waiting and actual result independently',()=>{

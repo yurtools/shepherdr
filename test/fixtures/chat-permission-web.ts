@@ -23,7 +23,7 @@ const push=()=>{for(const ws of sockets)for(const chat of chats())ws.send(JSON.s
 Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
  const url=new URL(req.url),path=url.pathname;
  if(path==='/api/ws')return server.upgrade(req)?undefined:new Response('upgrade failed',{status:400});
- if(path==='/fixture/state')return Response.json({generation,closed,unreachable,failed,adviceState,reviewState,activity,connections,attempt});
+ if(path==='/fixture/state')return Response.json({generation,closed,unreachable,failed,adviceState,reviewState,reviewProgress,activity,connections,attempt});
  if(path==='/fixture/control'&&req.method==='POST'){
   const x=await req.json() as any;
   if(x.replace){generation++;closed=false;attempt='';adviceState='';reviewState='person';adviceProgress={};reviewProgress={};}
@@ -65,6 +65,14 @@ Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
    const sentHash=hash(),sentAttempt=attempt,error=cancelFailed;await Bun.sleep(cancelDelay);
    if(error)return new Response('Synthetic cancellation error',{status:400});
    if(!closed&&hash()===sentHash&&attempt===sentAttempt&&['processing','pending'].includes(adviceState)){adviceState='cancelled';push();}
+   return Response.json({ok:true});
+  }
+  if(x.type==='permission-info'&&x.question===id&&x.hash===hash()&&!closed&&x.command==='review'){
+   activity.push({type:x.type,command:x.command,at:Date.now()});
+   if(['processing','assistant'].includes(reviewState))return Response.json({ok:true});
+   // Receipt is not a decision: the test separately supplies the verified
+   // start, hand-back or failure status for this exact synthetic request.
+   reviewState='processing';reviewProgress={reviewer:'independent',reason:'review-requested',delivery:'not-sent',expires:Date.now()/1000+180};push();
    return Response.json({ok:true});
   }
   if(['answer','permission-info'].includes(x.type)&&x.question===id&&x.hash===hash()&&!closed){

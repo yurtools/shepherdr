@@ -302,7 +302,7 @@ def cmd_start(args):
             admission.check_intent(journal)
             admission_epoch = journal['epoch']
         attempt = secrets.token_hex(14)
-        r = dict(attempt=attempt, name='rev-' + attempt, at=base.now(), binding=binding,
+        r = dict(attempt=attempt, name=base.terminal_name('rev-' + attempt), at=base.now(), binding=binding,
                  round=args.round, head=head, agent=agent, launch='dispatching',
                  reviewer_command_sha256=hashlib.sha256(rv['command'].encode()).hexdigest())
         # A new review after Ready is deliberate further work, not an idle

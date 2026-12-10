@@ -132,7 +132,8 @@ def main(a):
   req,ctx=A.request_context(a.request,a.terminal)
   if a.hash and a.hash!=A.status_key(req):raise ValueError('This request changed. Refresh before asking for review.')
   if not A.is_permission(req):raise ValueError('Plans and questions need a human answer.')
-  return A.review_ticket(a.request,req,ctx,True)
+  from herdr_task import approval_review
+  return approval_review.request(a.request,req,ctx,True)
  if a.command=='decide':return A.decide(a.id,a.token,a.decision,a.reason)
  if a.command=='review-input':
   file,ticket,req=A.review_input(a.id,a.token)

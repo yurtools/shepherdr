@@ -3,6 +3,7 @@ import { fakeHerdr } from "./fake-herdr";
 import { fakeGpuiBase, fakeGpuiKit } from "./fake-gpui";
 let verified = true;
 let calls: any[] = [], row: any, ps: any[], ts: any[], ss: any[], viewProps: any;
+let document: any;
 let listRead: ((args: string[]) => Promise<any>) | null;
 let getRead: (() => Promise<any>) | null;
 const state = new Map<string, any>();
@@ -21,9 +22,15 @@ mock.module("herdr", () => fakeHerdr({
     if (bin === "python3" && args[1] === "list" && listRead) return listRead(args);
     if (bin === "python3" && args[1] === "get" && getRead) return getRead();
     if (bin === "python3") return { code: 0, stdout: JSON.stringify({ session: row, folder: row.folder, truncated: false, liveVerified: verified }), stderr: "" };
+    if(bin==="sh")return {code:0,stdout:JSON.stringify({result:{value:document}}),stderr:""};
     const name = args[1], data = JSON.parse(args[2]); calls.push([name, data]);
-    if (name === "tab.new" || name === "terminal.open") { ps.push({ pane: "old", terminal: "t5", tab: "tab" }); return { code: 0, stdout: JSON.stringify({ tab: "tab", terminal: "t5" }), stderr: "" }; }
-    if (name === "pane.split") { ps.push({ pane: "new", tab: "tab", mod: "chat" }); return { code: 0, stdout: '{"pane":"new"}', stderr: "" }; }
+    if (name === "tab.new" || name === "pane.split") {
+      const pane=`new-${ps.length}`, tab=name==="tab.new"?`tab-${ps.length}`:"tab";
+      ps.push({pane,tab,mod:data.mod});
+      if(name==="tab.new")ss[0].tabs.push({id:tab});
+      document={spaces:[{id:"space",tabs:[{id:tab,root:{id:pane,content:{mod:data.mod,props:data.props}}}]}]};
+      return {code:0,stdout:JSON.stringify({pane,tab}),stderr:""};
+    }
     return { code: 0, stdout: "{}", stderr: "" };
   },
 }));
@@ -35,8 +42,8 @@ const H = await import("../mods/tabs-tasks/session-history.js");
 beforeEach(() => {
   ss = [{ id: "space", name: "First space", active: true, folder: "/project", tabs: [{ id: "tab" }] }];
   viewProps = { overlay: "history-dialog" }; listRead = null; getRead = null;
-  verified = true; calls = []; ps = [{ pane: "target", tab: "tab" }]; ts = []; state.clear();storage.clear();
-  row = { kind: "codex", path: "/account-two/sessions/rollout.jsonl", account: "Account two", profile: "two",
+  verified = true; calls = []; document=null; ps = [{ pane: "target", tab: "tab" }]; ts = []; state.clear();storage.clear();
+  row = { kind: "codex", identity:"1:2", path: "/account-two/sessions/rollout.jsonl", account: "Account two", profile: "two",
     space: "space", folder: "/project", updated: 1, argv: [], home: "/account-two", session: "00000000-0000-0000-0000-000000000001", key: "key", cwd: "/project", title: "Saved chat", model: "model-one", effort: "high", sandbox: "workspace-write", approval: "on-request" };
 });
 test("a resumed folder-history session explicitly uses its own account and saved model/policy", () => {
@@ -56,13 +63,22 @@ test("missing original account/session information fails without a fallback acco
   expect(() => H.sessionArgv({ session: row.session })).toThrow();
   expect(() => H.sessionArgv({ ...row, session: "--last" })).toThrow();
 });
-test("resume opens the exact conversation in Terminal without ending existing agents", async () => {
-  await H.openSavedSession({ space: "space", key: "key" });
-  expect(calls.find(c => c[0] === "tab.new")[1]).toMatchObject({ space: "space", folder: "/project", name: "Saved chat" });
-  expect(calls.find(c => c[0] === "tab.new")[1].argv).toContain("CODEX_HOME=/account-two");
-  expect(calls.some(c => c[0] === "pane.split" || c[0] === "terminal.park")).toBe(false);
-  expect(calls).toContainEqual(["pane.focus", { pane: "old" }]);
-  expect(calls.some(c => /kill/.test(c[0]))).toBe(false);
+test("a closed session opens only a read-only Chat with exact account/session log", async () => {
+  const pane=await H.openSavedSession({space:"space",key:"key"});
+  expect(pane).toBe("new-1");
+  const opened=calls.find(c=>c[0]==="tab.new")[1];
+  expect(opened).toMatchObject({space:"space",name:"Saved chat",mod:"chat",props:{thread:true,historical:true,
+    savedHistory:{kind:"codex",home:row.home,session:row.session,path:row.path,identity:row.identity,key:row.key,space:"space",folder:"/project"}}});
+  expect(opened.argv).toBeUndefined();expect(opened.props.terminal).toBeUndefined();expect(opened.props.role).toBeUndefined();
+  expect(calls).toHaveLength(1);
+});
+test("repeat-open focuses only the exact verified history node, not reused pane IDs",async()=>{
+  await H.openSavedSession({space:"space",key:"key"});
+  await H.openSavedSession({space:"space",key:"key"});
+  expect(calls.map(c=>c[0])).toEqual(["tab.new","tab.select","pane.focus"]);
+  document.spaces[0].tabs[0].root.content.props={role:"coordinator"};
+  await H.openSavedSession({space:"space",key:"key"});
+  expect(calls.map(c=>c[0])).toEqual(["tab.new","tab.select","pane.focus","tab.new"]);
 });
 test("an already running session focuses its existing chat instead of launching a duplicate", async () => {
   row.terminal = "t2";
@@ -71,11 +87,12 @@ test("an already running session focuses its existing chat instead of launching 
   await H.openSavedSession({ space: "space", key: "key" });
   expect(calls).toEqual([["tab.select", { id: "tab" }], ["pane.focus", { pane: "owner" }]]);
 });
-test("resume beside validates the target before launching and uses the saved folder", async () => {
+test("opening read-only beside validates the target and never opens a terminal", async () => {
   await expect(H.openSavedSession({ space: "space", key: "key", beside: "missing" })).rejects.toThrow("closed");
   expect(calls.length).toBe(0);
   await H.openSavedSession({ space: "space", key: "key", beside: "target" });
-  expect(calls.find(c => c[0] === "terminal.open")[1]).toMatchObject({ place: "right", folder: "/project" });
+  expect(calls).toHaveLength(1);
+  expect(calls[0]).toMatchObject(["pane.split",{pane:"target",direction:"right",mod:"chat",props:{historical:true,savedHistory:{session:row.session}}}]);
 });
 
 test("resume is blocked when active sessions cannot be checked", async () => {
@@ -147,7 +164,7 @@ test("the posted row's exact account/folder/session decision is independently ch
   row={...row,home:"/account-two"};
   H.requestSession({space:"space",folder:"/project"},row);
   await H.openSavedSession(state.get("sessions.openreq"));
-  expect(calls.find(c=>c[0]==="tab.new")[1].argv).toContain("CODEX_HOME=/account-two");
+  expect(calls.find(c=>c[0]==="tab.new")[1].props.savedHistory.home).toBe("/account-two");
 });
 test("the queued original scope may change while the owner reads; no launch or navigation then", async () => {
   H.requestSession({space:"space",folder:"/project"},row);
@@ -159,4 +176,15 @@ test("the queued original scope may change while the owner reads; no launch or n
   resolve(original);
   await expect(pending).rejects.toThrow("original space changed");
   expect(calls).toEqual([]);
+});
+
+test("mount verification refuses a replaced recording or a newly live session",async()=>{
+  await H.openSavedSession({space:"space",key:"key"});
+  const saved=calls[0][1].props.savedHistory;
+  expect(await H.verifySavedHistory(saved)).toMatchObject({path:row.path,identity:"1:2"});
+  row={...row,identity:"1:3"};
+  await expect(H.verifySavedHistory(saved)).rejects.toThrow("exact closed session");
+  row={...row,identity:"1:2",terminal:"t9"};
+  await expect(H.verifySavedHistory(saved)).rejects.toThrow("exact closed session");
+  expect(calls.map(c=>c[0])).toEqual(["tab.new"]);
 });

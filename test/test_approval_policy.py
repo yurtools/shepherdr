@@ -6,6 +6,14 @@ ROOT=Path(__file__).resolve().parent.parent
 sys.path.insert(0,str(ROOT/'mods/tasks/bin'))
 from herdr_task import approvals as A
 from herdr_task import approval_advice as D
+
+# Create a ticket in the old owner protocol solely as a compatibility fixture.
+# Production request routing no longer calls this helper. Existing issued
+# tickets still support the original review-input/decide and status reads.
+def legacy_request(path,terminal=None,force=False):
+ req,ctx=A.request_context(path,terminal)
+ return A.review_ticket(path,req,ctx,force)
+
 class ApprovalPolicy(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.base=Path(self.tmp.name)
@@ -56,7 +64,7 @@ class ApprovalPolicy(unittest.TestCase):
  def test_assistant_review_is_request_bound_idempotent_and_audited(self):
   self.mode('assistant')
   with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as send:
-   self.assertEqual(A.evaluate(self.path)['action'],'wait');A.evaluate(self.path);self.assertEqual(send.call_count,1)
+   self.assertEqual(legacy_request(self.path)['action'],'wait');A.evaluate(self.path);self.assertEqual(send.call_count,1)
   ticket=A.read(A.store()/'pending/worker.1.json')
   with self.assertRaisesRegex(ValueError,'designated'):A.decide(ticket['id'],ticket['token'],'allow','Allowed',terminal='worker')
   with self.assertRaisesRegex(ValueError,'designated'):A.decide(ticket['id'],'wrong','allow','Allowed',terminal='assistant')
@@ -65,7 +73,7 @@ class ApprovalPolicy(unittest.TestCase):
   with self.assertRaisesRegex(ValueError,'already been answered'):A.decide(ticket['id'],ticket['token'],'allow','Again',terminal='assistant')
  def test_changed_requests_cannot_reuse_an_assistant_ticket(self):
   self.mode('assistant')
-  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):A.evaluate(self.path)
+  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):legacy_request(self.path)
   ticket=A.read(A.store()/'pending/worker.1.json');A.write(self.path,{**self.req,'tool_input':{'command':'git push'}})
   with self.assertRaisesRegex(ValueError,'changed'):A.decide(ticket['id'],ticket['token'],'allow','No',terminal='assistant')
  def test_task_flag_can_override_then_restore_inheritance(self):
@@ -75,7 +83,7 @@ class ApprovalPolicy(unittest.TestCase):
   set_opts(task,argparse.Namespace(approval_mode='inherit'));self.assertNotIn('approval_mode',task)
  def test_delegated_answer_does_not_replace_an_existing_human_decision(self):
   self.mode('assistant')
-  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):A.evaluate(self.path)
+  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):legacy_request(self.path)
   ticket=A.read(A.store()/'pending/worker.1.json');answer=A.app_home()/'data/chat-asks/ans/worker.1.json'
   A.write(answer,A.response('deny','By person')['response'])
   with self.assertRaisesRegex(ValueError,'already been answered'):A.decide(ticket['id'],ticket['token'],'allow','Late answer',terminal='assistant')
@@ -83,7 +91,7 @@ class ApprovalPolicy(unittest.TestCase):
  def test_expired_delegation_waits_for_the_person_instead_of_repeating_reviews(self):
   self.mode('assistant')
   with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as send:
-   A.evaluate(self.path);ticket_path=A.store()/'pending/worker.1.json';ticket=A.read(ticket_path);ticket['expires']=time.time()-1;A.write(ticket_path,ticket)
+   legacy_request(self.path);ticket_path=A.store()/'pending/worker.1.json';ticket=A.read(ticket_path);ticket['expires']=time.time()-1;A.write(ticket_path,ticket)
    out=A.evaluate(self.path);self.assertIn('expired',out['reason']);self.assertEqual(send.call_count,1)
  def test_native_review_removes_aliases_and_inline_config_overrides(self):
   out=A.launch_argv(['codex','--yolo','--config=approval_policy="never"','--config=sandbox_mode="read-only"'],'space','worker','/repo','codex-review')
@@ -105,6 +113,8 @@ class ApprovalInformation(unittest.TestCase):
  def click(self,command):
   spec=importlib.util.spec_from_file_location('feature_approval_ui',ROOT/'mods/chat/approval-policy.py');ui=importlib.util.module_from_spec(spec);spec.loader.exec_module(ui)
   return ui.main(ui.parser().parse_args([command,'--request',str(self.path),'--terminal','worker','--hash',A.status_key(A.read(self.path))]))
+ def legacy_click(self):
+  return legacy_request(self.path,'worker',True)
  def test_both_buttons_recover_after_requester_metadata_temporarily_disappears(self):
   self.owner(True)
   self.owner_meta.update(argv=['codex'],foreground={'name':'codex','pid':42,'argv':['codex']},status={'app':'codex','state':'done'})
@@ -123,7 +133,10 @@ class ApprovalInformation(unittest.TestCase):
    A.hc_get.side_effect=lookup
    self.assertEqual(self.click('advice')['state'],'processing')
    self.click('review')
-   self.assertEqual([c.args[0][:3] for c in hc.call_args_list],[['hc','send','assistant']])
+   from herdr_task import approval_review as R
+   self.assertEqual(A.read(R.ticket_path(self.path.stem))['status'],'processing')
+   self.assertEqual(A.read(self.path.with_suffix('.status'))['reviewer'],'independent')
+   hc.assert_not_called()
   ctx=A.read(self.path.with_suffix('.context'))
   self.assertEqual((ctx['feature'],ctx['space'],ctx['task'],ctx['reviewer']),('feature-one','space','TASK-1','assistant'))
   self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
@@ -155,7 +168,7 @@ class ApprovalInformation(unittest.TestCase):
    if args[1]=='ls':return mock.Mock(returncode=0,stdout=json.dumps({'terminals':[{'address':t} for t in ('assistant','other','restored')]}))
    sends.append(args[:3]);return mock.Mock(returncode=0,stdout='{}')
   with mock.patch.object(A.subprocess,'run',side_effect=hc):
-   self.click('review')
+   self.legacy_click()
   self.assertEqual(sends,[['hc','send','restored']])
   self.assertEqual(A.read(A.store()/'pending'/self.path.name)['reviewer'],'restored')
   self.assertEqual(A.read(self.path.with_suffix('.context')),ctx)
@@ -164,21 +177,21 @@ class ApprovalInformation(unittest.TestCase):
   self.owner_meta.update(argv=['claude'],foreground={'name':'bash','pid':42,'argv':['bash']},status=None)
   req,ctx=A.request_context(self.path,'worker')
   with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{"terminals":[{"address":"assistant"}]}')) as hc:
-   self.click('review')
+   self.legacy_click()
   self.assertEqual(A.read(A.store()/'pending'/self.path.name)['status'],'unavailable')
   self.assertTrue(all(c.args[0][1]=='ls' for c in hc.call_args_list))
   self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
  def test_explicit_retry_replaces_only_stale_feature_tickets_after_owner_recovery(self):
   self.owner(True)
   with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):
-   self.click('review')
+   self.legacy_click()
   old_review=A.read(A.store()/'pending'/self.path.name)
   shell={**self.owner_meta,'argv':['bash'],'foreground':{'name':'bash','pid':42,'argv':['bash']},'status':None}
   restored={**self.owner_meta,'pid':52}
   A.hc_get.side_effect=lambda t:{'assistant':shell,'restored':restored}.get(t,self.meta)
   def hc(args,**kwargs):return mock.Mock(returncode=0,stdout='{"terminals":[{"address":"restored"}]}' if args[1]=='ls' else '{}')
   with mock.patch.object(A.subprocess,'run',side_effect=hc):
-   self.click('review')
+   self.legacy_click()
   review=A.read(A.store()/'pending'/self.path.name)
   self.assertEqual(review['reviewer'],'restored')
   self.assertNotEqual(review['token'],old_review['token'])
@@ -192,7 +205,7 @@ class ApprovalInformation(unittest.TestCase):
     (A.store()/'pending'/self.path.name).unlink(missing_ok=True)
     self.owner_meta['status']=activity
     with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as calls:
-     self.click('review')
+     self.legacy_click()
     review=A.read(self.path.with_suffix('.status'))
     self.assertEqual((review['state'],review['delivery'],review['owner_availability']),('assistant','sent',expected))
     self.assertFalse(review.get('input_read'))
@@ -206,7 +219,7 @@ class ApprovalInformation(unittest.TestCase):
     if case=='self':self.meta['labels']['herdr.owner']='worker'
     else:self.owner_meta.clear()
     with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{"terminals":[]}')) as calls:
-     self.click('review')
+     self.legacy_click()
     self.assertTrue(all(c.args[0][1]=='ls' for c in calls.call_args_list))
     status=A.read(self.path.with_suffix('.status'))
     self.assertEqual((status['reason'],status['delivery']),('review-unavailable','not-sent'))
@@ -217,7 +230,7 @@ class ApprovalInformation(unittest.TestCase):
    status=A.read(self.path.with_suffix('.status'))
    self.assertEqual(status['delivery'],'sending');self.assertFalse(status.get('input_read'))
    return mock.Mock(returncode=0,stdout='{}')
-  with mock.patch.object(A.subprocess,'run',side_effect=send):self.click('review')
+  with mock.patch.object(A.subprocess,'run',side_effect=send):self.legacy_click()
   review=A.read(A.store()/'pending'/self.path.name)
   status=lambda:A.read(self.path.with_suffix('.status'))
   self.assertEqual(status()['delivery'],'sent')
@@ -234,11 +247,11 @@ class ApprovalInformation(unittest.TestCase):
    with self.subTest(failure=type(failure).__name__):
     (A.store()/'pending'/self.path.name).unlink(missing_ok=True)
     with mock.patch.object(A.subprocess,'run',side_effect=lambda *a,**kw: (_ for _ in ()).throw(failure) if isinstance(failure,Exception) else failure):
-     self.click('review')
+     self.legacy_click()
     status=A.read(self.path.with_suffix('.status'))
     self.assertEqual((status['reason'],status['delivery']),('review-unavailable','unknown' if isinstance(failure,A.subprocess.TimeoutExpired) else 'failed'))
   (A.store()/'pending'/self.path.name).unlink(missing_ok=True)
-  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):self.click('review')
+  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):self.legacy_click()
   review_path=A.store()/'pending'/self.path.name;review=A.read(review_path);review['expires']=time.time()-1;A.write(review_path,review)
   A.review_status(self.path,self.req);self.assertEqual(A.read(self.path.with_suffix('.status'))['reason'],'review-expired')
   self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
@@ -250,12 +263,12 @@ class ApprovalInformation(unittest.TestCase):
     ticket_path.unlink(missing_ok=True);answer=self.path.parent.parent/'ans'/self.path.name;answer.unlink(missing_ok=True)
     (self.path.parent.parent/'end'/self.path.stem).unlink(missing_ok=True)
     with mock.patch.object(A.subprocess,'run',side_effect=A.subprocess.TimeoutExpired('fixture',5)) as delivery:
-     self.click('review');delivery.assert_called_once()
+     self.legacy_click();delivery.assert_called_once()
     ticket=A.read(ticket_path);status=A.read(self.path.with_suffix('.status'))
     self.assertEqual((ticket['status'],ticket['delivery'],status['state'],status['delivery']),('pending','unknown','person','unknown'))
     self.assertFalse(answer.exists());self.assertNotIn('expires',status)
     with mock.patch.object(A.subprocess,'run',side_effect=AssertionError('Ambiguous delivery must never be replayed')):
-     self.click('review');A.evaluate(self.path);A.evaluate(self.path)
+     self.legacy_click();A.evaluate(self.path);A.evaluate(self.path)
     self.assertEqual(A.read(ticket_path),ticket)
     with self.assertRaisesRegex(ValueError,'designated'):
      A.decide(ticket['id'],ticket['token'],'deny','Inert fixture',terminal='worker')
@@ -280,7 +293,7 @@ class ApprovalInformation(unittest.TestCase):
    A.note_review_progress(file,current,req,input_read=True)
    return mock.Mock(returncode=1,stdout='')
   with mock.patch.object(A.subprocess,'run',side_effect=send) as delivery:
-   self.click('review');A.evaluate(self.path);delivery.assert_called_once()
+   self.legacy_click();A.evaluate(self.path);delivery.assert_called_once()
   ticket=A.read(path);status=A.read(self.path.with_suffix('.status'))
   self.assertEqual((ticket['status'],status['state'],status['delivery'],status['input_read']),('pending','assistant','sent',True))
   self.assertEqual(A.decide(ticket['id'],ticket['token'],'deny','Inert fixture decision',terminal='assistant')['decision'],'deny')
@@ -296,14 +309,14 @@ class ApprovalInformation(unittest.TestCase):
    self.assertEqual(status['expires'],ticket['expires']);self.assertEqual(status['state'],'assistant')
    expires.append(ticket['expires']);return mock.Mock(returncode=1,stdout='')
   with mock.patch.object(A,'resolve_reviewer',side_effect=lookup),mock.patch.object(A.subprocess,'run',side_effect=send) as delivery:
-   self.click('review');A.evaluate(self.path);A.evaluate(self.path);A.evaluate(self.path)
+   self.legacy_click();legacy_request(self.path);legacy_request(self.path);legacy_request(self.path)
    self.assertEqual(delivery.call_count,2)
    self.assertEqual(expires[0],expires[1])
    self.assertLessEqual(expires[0],time.time()+600)
   self.assertEqual(A.read(self.path.with_suffix('.status'))['state'],'person')
   old=A.read(path)
   with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as delivery:
-   self.click('review');delivery.assert_called_once();ticket=A.read(path)
+   self.legacy_click();delivery.assert_called_once();ticket=A.read(path)
   self.assertNotEqual(ticket['token'],old['token']);self.assertGreaterEqual(ticket['expires'],old['expires'])
   A.review_status(self.path,self.req);status=A.read(self.path.with_suffix('.status'))
   self.assertEqual((status['state'],status['expires']),('assistant',ticket['expires']))
@@ -314,7 +327,7 @@ class ApprovalInformation(unittest.TestCase):
  def test_review_reports_observed_activity_changes_without_resending(self):
   self.owner(True);self.owner_meta['status']='working'
   with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as send:
-   self.click('review');self.assertEqual(A.read(self.path.with_suffix('.status'))['owner_availability'],'busy')
+   self.legacy_click();self.assertEqual(A.read(self.path.with_suffix('.status'))['owner_availability'],'busy')
    self.owner_meta['status']={'state':'idle'};A.review_status(self.path,self.req)
    self.assertEqual(A.read(self.path.with_suffix('.status'))['owner_availability'],'idle')
    self.assertFalse(A.read(self.path.with_suffix('.status')).get('input_read'))
@@ -325,7 +338,7 @@ class ApprovalInformation(unittest.TestCase):
 
  def test_review_presentation_note_never_overwrites_successor(self):
   self.owner(True)
-  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):self.click('review')
+  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):self.legacy_click()
   file=A.store()/'pending'/self.path.name;review=A.read(file)
   with A.locked():A.note_review_progress(file,review,self.req,input_read=True)
   self.assertFalse(A.read(file).get('input_read'))
@@ -387,7 +400,7 @@ class ApprovalLifecycle(unittest.TestCase):
   with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=delivery,stdout='{}')):
    if mode=='manual':
     req,ctx=A.request_context(self.path);A.review_ticket(self.path,req,ctx,True)
-   else:A.evaluate(self.path)
+   else:legacy_request(self.path)
   return A.read(A.store()/'pending'/self.path.name),reviewer
  def test_new_request_is_checking_during_policy_work_then_becomes_manual_or_unmatched(self):
   def metadata(terminal):
@@ -412,11 +425,11 @@ class ApprovalLifecycle(unittest.TestCase):
   A.decide(ticket['id'],ticket['token'],'ask','Please decide',terminal='assistant')
   A.evaluate(self.path);self.assertEqual(self.state()['reason'],'assistant-asked')
   self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
- def test_failed_delivery_recovers_on_later_evaluation_without_a_new_person_prompt(self):
+ def test_legacy_failed_delivery_never_reissues_owner_ticket_on_poll(self):
   ticket,_=self.review(delivery=1);self.assertEqual(ticket['status'],'unavailable');self.assertEqual(self.state()['reason'],'review-unavailable')
-  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as send:
-   A.evaluate(self.path);A.evaluate(self.path);self.assertEqual(send.call_count,1)
-  self.assertEqual(self.state()['state'],'assistant');self.assertEqual(A.read(A.store()/'pending'/self.path.name)['status'],'pending')
+  with mock.patch.object(A.subprocess,'run',side_effect=AssertionError('No new legacy owner send')):
+   A.evaluate(self.path);A.evaluate(self.path)
+  self.assertEqual(self.state()['state'],'person');self.assertEqual(A.read(A.store()/'pending'/self.path.name),ticket)
   self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
  def test_reviewer_disappearing_recovers_but_expired_review_stays_with_person(self):
   ticket,reviewer=self.review();reviewer['state']='gone';A.evaluate(self.path);self.assertEqual(self.state()['reason'],'review-unavailable')
@@ -489,7 +502,7 @@ class AssistantReviewRegression(unittest.TestCase):
   A.hc_get.side_effect=lookup
   try:
    with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as send:
-    out=self.ui('review','--request',str(self.path),'--terminal','worker')
+    out=legacy_request(self.path,'worker',True)
    return out,A.read(A.store()/'pending'/self.path.name),send
   finally:A.hc_get.side_effect=original
  def test_poll_during_explicit_review_lookup_does_not_restore_no_rule(self):
@@ -528,7 +541,7 @@ class AssistantReviewRegression(unittest.TestCase):
  def test_explicit_review_does_not_delegate_around_an_unreadable_policy(self):
   self.mode('manual');(self.base/'settings.json').write_text('{broken')
   with mock.patch.object(A.subprocess,'run',side_effect=AssertionError('must not delegate')):
-   self.ui('review','--request',str(self.path),'--terminal','worker')
+   legacy_request(self.path,'worker',True)
   self.assertEqual(A.read(self.path.with_suffix('.status'))['reason'],'policy-error')
  def test_scripts_pipelines_and_named_tools_review_without_prefix_or_rule_grants(self):
   cases=[('Bash',{'command':'git status | wc -l'}),('Bash',{'command':'python3 -c "print(1)" > report.txt'}),('mcp__fixture__inspect',{'command':'this is tool data','path':'project'})]
@@ -555,13 +568,13 @@ class AssistantReviewRegression(unittest.TestCase):
   seen=[]
   def click():
    if not seen:
-    seen.append(None);seen[0]=self.ui('review','--request',str(self.path),'--terminal','worker')
+    seen.append(None);seen[0]=legacy_request(self.path,'worker',True)
   _,ticket,send=self.delegate(during=click)
   self.assertEqual(send.call_count,1);self.assertTrue(seen);self.assertEqual(ticket['status'],'pending')
  def test_saved_denies_and_later_policy_failures_cannot_be_overridden(self):
   self.mode('manual');A.grant(self.path,decision='deny');A.write(A.store()/'overrides.json',{})
   with mock.patch.object(A.subprocess,'run',side_effect=AssertionError('deny must not delegate')):
-   result=self.ui('review','--request',str(self.path),'--terminal','worker')
+   result=legacy_request(self.path,'worker',True)
   self.assertNotIn('Assistant asks you',result['reason'])
   self.assertEqual(A.read(self.path.with_suffix('.status'))['reason'],'rule-denied')
   A.write(A.store()/'rules.json',[])
@@ -615,7 +628,7 @@ class AssistantReviewRegression(unittest.TestCase):
    ticket=A.read(A.store()/'pending'/self.path.name)
    A.decide(ticket['id'],ticket['token'],'ask','Please choose the destination.',terminal='assistant')
    return mock.Mock(returncode=1,stdout='')
-  with mock.patch.object(A.subprocess,'run',side_effect=send):self.ui('review','--request',str(self.path),'--terminal','worker')
+  with mock.patch.object(A.subprocess,'run',side_effect=send):legacy_request(self.path,'worker',True)
   A.evaluate(self.path);self.assertEqual(A.read(self.path.with_suffix('.status'))['reason'],'assistant-asked')
   self.ui('answer','--request',str(self.path),'--hash',A.status_key(self.req),'--answer',json.dumps(A.response('deny')['response']))
   self.assertEqual(A.history_rows()[-1]['source'],'user')
@@ -628,7 +641,7 @@ class AssistantReviewRegression(unittest.TestCase):
     A.hc_get.side_effect=lambda terminal:owner if terminal=='feature-owner' else self.meta if terminal=='worker' else {'state':'gone'}
     self.mode('assistant')
     def hc(argv,**kwargs):return mock.Mock(returncode=0,stdout=json.dumps({'terminals':[{'address':'feature-owner'}]}) if argv[1]=='ls' else '')
-    with mock.patch.object(A.subprocess,'run',side_effect=hc) as calls:A.evaluate(self.path)
+    with mock.patch.object(A.subprocess,'run',side_effect=hc) as calls:legacy_request(self.path)
     ticket=A.read(A.store()/'pending'/self.path.name)
     self.assertEqual(ticket['reviewer'],'feature-owner');self.assertEqual(ticket['reviewer_type'],'feature')
     self.assertEqual(calls.call_args.args[0][:3],['hc','send','feature-owner'])
@@ -654,7 +667,7 @@ class AssistantReviewRegression(unittest.TestCase):
     self.meta['labels'].update({'herdr.feature':'owned','herdr.owner':'worker' if missing=='self' else 'assistant'})
     wrong={'state':'gone' if missing=='gone' else 'live','labels':{'herdr.role':'feature','herdr.feature':'other'}}
     A.hc_get.side_effect=lambda terminal:self.meta if terminal=='worker' else wrong
-    with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{"terminals":[]}')) as calls:A.evaluate(self.path)
+    with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{"terminals":[]}')) as calls:legacy_request(self.path)
     self.assertTrue(all(c.args[0][1]=='ls' for c in calls.call_args_list))
     self.assertEqual(A.read(self.path.with_suffix('.status'))['reason'],'review-unavailable')
  def test_request_closing_or_human_answer_during_lookup_cannot_be_delegated(self):
@@ -668,46 +681,20 @@ class AssistantReviewRegression(unittest.TestCase):
      elif not answer.exists():A.answer_once(answer,A.response('deny')['response'])
     with self.assertRaisesRegex(ValueError,'changed, closed or already'):self.delegate(during=close)
     if closure=='human':self.assertEqual(A.read(answer)['hookSpecificOutput']['decision']['behavior'],'deny')
- def test_real_permission_hook_consumes_the_assistant_answer_once_without_executing(self):
-  import subprocess
-  self.mode('assistant');fake=self.base/'fake-bin';fake.mkdir()
-  # The real hook/helper flow, with inert hc metadata/delivery only. No live
-  # agents, permissions or accounts are inspected, and the proposed command is
-  # never executed by the reviewer or this hook.
-  hc=fake/'hc';hc.write_text('#!'+sys.executable+'\n'+'''import json,os,subprocess,sys
-from pathlib import Path
-root=Path(os.environ['FIXTURE_ROOT']);args=sys.argv[1:]
-if args[0]=='get':
- print(json.dumps(json.loads((root/('worker.json' if args[1]=='worker' else 'assistant.json')).read_text())))
-elif args[0]=='send':
- ticket=json.loads(next((root/'app/data/approvals/pending').glob('worker.*.json')).read_text())
- with (root/'deliveries').open('a') as f:f.write('review\\n')
- result=subprocess.run([sys.executable,os.environ['FIXTURE_HELPER'],'decide','--id',ticket['id'],'--token',ticket['token'],'--decision','allow','--reason','Read-only project inspection needed for this task.'],env={**os.environ,'HC_TERMINAL_ID':'assistant'},capture_output=True)
- sys.exit(result.returncode)
-else:sys.exit(1)
-''');hc.chmod(0o755)
-  A.write(self.base/'worker.json',self.meta)
-  A.write(self.base/'assistant.json',{'state':'live','pid':42,'argv':['claude'],'labels':{'herdr.role':'coordinator','herdr.coordinator.space':'space'}})
-  req={**self.req,'tool_input':{'command':'git status | wc -l'}}
-  self.path.unlink()
-  env={**os.environ,'PATH':str(fake)+os.pathsep+os.environ['PATH'],'FIXTURE_ROOT':str(self.base),'FIXTURE_HELPER':str(ROOT/'mods/chat/approval-policy.py')}
-  result=subprocess.run(['bash',str(ROOT/'mods/chat/ask-hook.sh')],input=json.dumps(req),text=True,capture_output=True,env=env,timeout=15)
-  self.assertEqual(result.returncode,0,result.stderr)
-  self.assertEqual(json.loads(result.stdout),A.response('allow')['response'])
-  self.assertEqual((self.base/'deliveries').read_text(),'review\n')
-  self.assertFalse(list((A.app_home()/'data/chat-asks/req').glob('worker.*.json')))
-  history=A.history_rows();self.assertEqual(len(history),1);self.assertEqual(history[0]['source'],'assistant')
-  ends=list((A.app_home()/'data/chat-asks/end').glob('worker.*'))
-  self.assertEqual(len(ends),1);self.assertIn('Allowed by Assistant',ends[0].read_text())
+ def test_real_permission_hook_consumes_independent_answer_once_without_executing(self):
+  from test_assistant_responsiveness import run_hook_review
+  run_hook_review(self,'coordinator','allow')
 class RememberedReviewFallback(unittest.TestCase):
  setUp=ApprovalPolicy.setUp
  mode=ApprovalPolicy.mode
  def test_remembering_one_action_preserves_inherited_assistant_review_for_an_unmatched_script(self):
   self.mode('assistant');A.grant(self.path)
   script={**self.req,'tool_input':{'command':"python3 - <<'PY'\nprint('inert fixture')\nPY"}};A.write(self.path,script)
-  with mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')) as send:A.evaluate(self.path)
-  self.assertEqual(A.read(self.path.with_suffix('.status'))['state'],'assistant')
-  self.assertEqual(send.call_count,1)
+  from herdr_task import approval_review as R
+  with mock.patch.object(R,'request',wraps=R.request) as review:A.evaluate(self.path)
+  self.assertEqual(A.read(self.path.with_suffix('.status'))['state'],'processing')
+  self.assertEqual(A.read(self.path.with_suffix('.status'))['reviewer'],'independent')
+  self.assertEqual(review.call_count,1)
  def test_role_and_space_assistant_defaults_survive_a_bounded_rule_activation(self):
   A.write(self.base/'settings.json',{'everywhere':{'approvals':{'mode':'manual'}},'spaces':{'space':{'approvals':{role:'assistant' for role in ('coordinator','feature','worker','reviewer')}}}})
   A.grant(self.path);ctx=A.request_context(self.path)[1]

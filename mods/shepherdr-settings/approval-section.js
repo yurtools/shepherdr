@@ -16,11 +16,11 @@ export function approvalsSection(view,t,cx){
   .child(div().pt(18).pb(6).text_size(15).font_semibold().child('Approvals'))
   .child(view.row(t,'Default approval mode','Separate from execution Permissions. Ask me pauses saved rules; choosing Allow for this task activates its grants only.',choices('mode'),view.scoped('approvals','mode')))
   .children([['coordinator','Assistant'],['feature','Features'],['worker','Workers'],['reviewer','Reviewer']].map(([field,label])=>view.row(t,`${label} approvals`,'Inherit the default or choose how this role’s permission requests are resolved.',choices(field,true),view.scoped('approvals',field))))
-  .child(view.row(t,'Review policy','What the Assistant is allowed to approve. Unknown or unclear actions should reach you.',null,view.scoped('approvals','policy'),Textarea.new(view.approvalBox).w_full()))
+  .child(view.row(t,'Review policy','What the independent reviewer is allowed to approve. Unknown or unclear actions should reach you.',null,view.scoped('approvals','policy'),Textarea.new(view.approvalBox).w_full()))
   .child(h_flex().gap(8).py(10)
     .child(button('approval-rules','Manage rules…',{onClick:()=>approvalDialog('rules',null,view.scope)}))
     .child(button('approval-history','Approval history…',{onClick:()=>approvalDialog('history',null,view.scope)})))
-  .child(div().text_size(11).text_color(t.dim).child('Rules and history are local to this computer. Global / Everywhere rules cross accounts and folders; other scopes keep those boundaries. The Assistant reviews other agents, never itself. Codex Auto-review uses an interactive sandbox on new or restarted Codex agents and keeps read-only restrictions. Autopilot is independent.'));
+  .child(div().text_size(11).text_color(t.dim).child('Rules and history are local to this computer. Global / Everywhere rules cross accounts and folders; other scopes keep those boundaries. Independent review starts a separate Reviewer using this space’s Reviewer settings, not an existing Assistant. If review cannot decide, the request returns to you. Codex Auto-review uses an interactive sandbox on new or restarted Codex agents and keeps read-only restrictions. Autopilot is independent.'));
 }
 
 export function approvalsFlush(view){

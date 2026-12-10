@@ -95,7 +95,21 @@ try {
   const priorIntervention=(await fixture()).activity.length;await shot('phone-delegated-compact');
   await visible('Waiting for Feature Assistant review');await enabled('Decide myself');await button('Decide myself').click();await visible('busy or blocked');await visible('Delegation continues');assert.equal((await fixture()).activity.length,priorIntervention);await disabled('Delegate decision');await enabled('Advice');await enabled('Deny');await page.getByText('busy or blocked',{exact:false}).first().scrollIntoViewIfNeeded();await shot('phone-owner-busy');
   await fixture({review:'person',reviewProgress:{reason:'review-unavailable',delivery:'not-sent'}});await enabled('Delegate decision');await enabled('Deny');
+  // New review route: queued/running are quiet, human reveal is non-mutating,
+  // and a real verified ask/failure brings the full original decision back.
+  const beforeReview=await reset();await enabled('Delegate decision');await button('Delegate decision').click();
+  await visible('Preparing independent review');await enabled('Decide myself');await shot('phone-independent-queued');
+  await button('Decide myself').click();await visible('Reviewer start is not confirmed');await visible('Delegation continues');
+  await disabled('Delegate decision');await enabled('Allow once');await enabled('Deny');await enabled('Advice');
+  const queued=await fixture();assert.equal(queued.activity.length,beforeReview.activity.length+1);assert.equal(queued.activity.at(-1).command,'review');
+  await fixture({review:'assistant',reviewProgress:{reviewer:'independent',delivery:'sent',reason:'review-pending',expires:queued.reviewProgress.expires}});
+  await visible('Reviewer start confirmed');await enabled('Hide controls');await button('Hide controls').click();
+  await visible('Waiting for independent review');await enabled('Decide myself');await button('Allow once').waitFor({state:'detached'});await shot('phone-independent-reviewing');
+  await fixture({review:'person',reviewProgress:{reviewer:'independent',reason:'assistant-asked',review_reason:'The synthetic target is unknown.'}});
+  await visible('Independent reviewer asks you: The synthetic target is unknown.');await enabled('Delegate decision');await enabled('Allow once');await enabled('Deny');await shot('phone-independent-handback');
+  await reset({review:'person',reviewProgress:{reviewer:'independent',reason:'review-invalid-result'}});await visible('decision could not be verified');await enabled('Allow once');await enabled('Delegate decision');
+  await reset({review:'assistant',reviewProgress:{reviewer:'independent',delivery:'sent',reason:'review-pending',expires:Date.now()/1000-1}});await visible('Independent review expired');await enabled('Deny');
   // Check actual receipt history: only inert information requests, never answers.
   const state=await fixture(), activity=state.activity.slice(baseline);assert(activity.every((a:any)=>a.type==='permission-info'));
-  console.log(JSON.stringify({browser:'Chromium desktop and 390×844 viewport',clickToDomMs:latency.map(x=>Math.round(x*10)/10),transport:'inert fixture only',informationRequests:activity.length,answers:0,checks:'duplicate press, copied view, resize, delayed result, reconnect, cancellation, failure, expiry, replacement, closure, busy/missing owner, compact checking/delegation, expiry, non-mutating manual reveal'},null,2));
+  console.log(JSON.stringify({browser:'Chromium desktop and 390×844 viewport',clickToDomMs:latency.map(x=>Math.round(x*10)/10),transport:'inert fixture only',informationRequests:activity.length,answers:0,checks:'duplicate press, copied view, resize, delayed result, reconnect, cancellation, failure, expiry, replacement, closure, busy/missing owner, compact checking/delegation, expiry, non-mutating manual reveal, independent review receipt, queue/start/hand-back/failure'},null,2));
 } finally { await browser.close(); }

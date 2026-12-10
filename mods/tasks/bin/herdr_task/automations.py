@@ -1,6 +1,8 @@
 """Automations (a saved task added again by a time or an event), and the scheduler's loop."""
 
+import contextlib
 import datetime
+import importlib
 import fcntl
 import fnmatch
 import json
@@ -666,15 +668,16 @@ def one_pass(report):
     (SHEP-34: no autopilot or automations ran for as long as they stayed in step)."""
     # Advice jobs are bounded and have their own lock. They don't wait for
     # a busy Assistant or hold the task-list lock during worker lifecycle I/O.
-    try:
-        from .approval_advice import schedule_worker_pass, ordinary_round
-        schedule_worker_pass()
-    except Exception:
-        print("Advice worker pass could not finish; will reconcile next round.", flush=True)
-        return admitted_pass(report)
-    # The fast Advice observer yields new passes while ordinary scheduler
-    # work is underway. Never block the ordinary round on the Advice thread.
-    with ordinary_round():
+    # The fast observers yield new passes while ordinary scheduler work is
+    # underway. Import/schedule failures cannot stop the ordinary round.
+    with contextlib.ExitStack() as stack:
+        for name in ('approval_advice', 'approval_review'):
+            try:
+                broker = importlib.import_module('.' + name, __package__)
+                broker.schedule_worker_pass()
+                stack.enter_context(broker.ordinary_round())
+            except Exception:
+                print("Permission worker pass could not finish; will reconcile next round.", flush=True)
         return admitted_pass(report)
 
 
@@ -787,11 +790,12 @@ def cmd_scheduler(args):
     if not args.once:
         # Advice is time-sensitive and already has a bounded, independently
         # admitted pass. Observe it even while other automation work is slow.
-        try:
-            from .approval_advice import schedule_worker_pass
-            schedule_worker_pass(continuous=True)
-        except Exception:
-            print("Advice observer unavailable; will reconcile next round.", flush=True)
+        for name in ('approval_advice', 'approval_review'):
+            try:
+                broker = importlib.import_module('.' + name, __package__)
+                broker.schedule_worker_pass(continuous=True)
+            except Exception:
+                print("Permission observer unavailable; will reconcile next round.", flush=True)
     while True:
         report = {"started": [], "done": [], "attention": [], "fired": []}
         try:

@@ -5,6 +5,7 @@ const state=new Map();let writes:any[]=[],notices:any[]=[],approvalResult:any={r
 mock.module('herdr',()=>fakeHerdr({theme:()=>new Proxy({},{get:()=> '#111111'}),settings:()=>({}),shared:(k:string)=>state.get(k),setShared:(k:string,v:any)=>state.set(k,v),props:()=>({}),appHome:()=>'/test-app',openOverlay:(p:any)=>{commands.push(['overlay',p]);return 'fixture-overlay';},notify:(n:any)=>notices.push(n),exec:async(...args:any[])=>{commands.push(args);return{code:0,stdout:JSON.stringify(approvalResult),stderr:''}}}));
 mock.module('gpui-kit',()=>fakeGpuiKit());mock.module('gpui-base',()=>fakeGpuiBase());
 const { approvalsInit, approvalsSection, approvalsFlush }=await import('../mods/shepherdr-settings/approval-section.js');
+const { APPROVAL_MODES }=await import('../lib/approval.js');
 const { rememberedControls }=await import('../mods/chat/approval-cards.js');
 const { AskCards }=await import('../mods/chat/cards.js');
 const { words, permissionStatus, requestHash }=await import('../core/asks.js');
@@ -15,6 +16,7 @@ beforeEach(()=>{state.clear();writes=[];notices=[];commands=[];approvalResult={r
 test('Agents exposes a manual default plus role overrides without changing settings on render',()=>{
  const cx:any={timer:{after(){}}};const view:any={scope:null,chain(_section:string,key:string){return[{value:key==='mode'?'manual':key==='policy'?'':undefined}]},scoped(){return{}},set(...args:any[]){writes.push(args)},row(_t:any,title:string,_about:any,control:any,_scope:any,below:any){return element().child(title).when(Boolean(control),(e:any)=>e.child(control)).when(Boolean(below),(e:any)=>e.child(below))}};
  approvalsInit(view,cx);approvalsSection(view,{dim:'#111'},cx);expect(writes).toEqual([]);
+ expect(APPROVAL_MODES.find(([id])=>id==='assistant')).toEqual(['assistant','Independent review']);
  expect(byId('approval-mode-mode-manual')).toBeDefined();expect(byId('approval-mode-worker-inherit')).toBeDefined();
  handler(byId('approval-mode-worker-assistant'),'on_click')!({}, {stop_propagation(){},notify(){}});
  expect(writes[0].slice(0,3)).toEqual(['approvals','worker','assistant']);
@@ -32,7 +34,7 @@ test('remembered execution grants are absent for plans/questions and bind the re
 test('Delegate decision button delegates the original request through the explicit helper route',async()=>{
  const ask={id:'worker.123.4',terminal:'worker',words:{kind:'permission'},req:{tool_name:'Bash',tool_input:{command:'git status | wc -l'}}};
  const review=rememberedControls(ask,{terminal:()=> 'assistant',startPermission}).find((c:any)=>c.label==='Delegate decision')!;
- approvalResult={action:'wait',reason:'Requesting Assistant review.'};
+ approvalResult={action:'wait',reason:'Requesting independent review.'};
  await review.fn({spawn:async(fn:any)=>fn({notify(){}})});
  expect(commands).toHaveLength(1);
  expect(commands[0].slice(0,2)).toEqual(['python3',['/test-app/mods/chat/approval-policy.py','review','--request','/test-app/data/chat-asks/req/worker.123.4.json','--terminal','worker','--hash',requestHash(ask.req)]]);
@@ -91,6 +93,31 @@ test('Advice binds the original hash and keeps Allow Deny and Delegate decision 
  ask.approval=permissionStatus(req,metadata,{...advice,state:'ready',summary:'Copies the file.',detail:'The destination may already exist.'});
  const ready:any[]=cards.strips(ask);expect(ready.find((s:any)=>s.key==='status-detail').text).toContain(metadata.review_reason);
 });
+test('independent queued and running activity stays compact; manual reveal is local and fallback exposes full controls',()=>{
+ const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},id='fixture.1',expires=Date.now()/1000+120;
+ const base={version:1,request_hash:requestHash(req),reviewer:'independent',expires};
+ const inert=()=>{throw Error('fixture must not send');};
+ const cards=new AskCards({terminal:()=> 'worker',reply:inert,startPermission:inert},{});
+ const ask:any={id,req,words:words(req),approval:permissionStatus(req,{...base,state:'processing',delivery:'not-sent'})};
+ const compact:any[]=cards.strips(ask);expect(compact.find(s=>s.key==='status').text).toContain('Preparing independent review');
+ expect(compact.flatMap(s=>s.ctls??[]).map(c=>c.label)).toEqual(['Decide myself']);
+ compact.find(s=>s.key==='review-intervene').ctls[0].fn();
+ const expanded:any[]=cards.strips(ask);expect(expanded.find(s=>s.key==='delegation-note').text).toContain('first valid decision wins');
+ expect(expanded.find(s=>s.key==='review-action').ctls[0].disabled).toBe(true);
+ expect(expanded.find(s=>s.key==='actions').ctls.filter((c:any)=>['Allow once','Deny','Advice'].includes(c.label)).every((c:any)=>!c.disabled)).toBe(true);
+ ask.approval=permissionStatus(req,{...base,state:'assistant',delivery:'sent'});
+ const running:any[]=cards.strips(ask);expect(running.find(s=>s.key==='status-detail').text).toContain('start confirmed');
+ running[0].links.find((c:any)=>c.label==='Hide controls').fn();
+ const hidden:any[]=cards.strips(ask);expect(hidden.find(s=>s.key==='status').text).toBe('Waiting for independent review');
+ expect(hidden.flatMap(s=>s.ctls??[]).map(c=>c.label)).toEqual(['Decide myself']);
+ for(const [reason,detail] of [['assistant-asked','Independent reviewer asks you'],['review-invalid-result','could not be verified'],['review-expired','Independent review expired']]){
+  ask.approval=permissionStatus(req,{...base,state:'person',reason,review_reason:'The target is unknown.'});
+  const fallback:any[]=cards.strips(ask);expect(fallback.find(s=>s.key==='status-detail').text).toContain(detail);
+  expect(fallback.find(s=>s.key==='review-action').ctls[0].disabled).toBe(false);
+  expect(fallback.find(s=>s.key==='actions').ctls.filter((c:any)=>['Allow once','Deny','Advice'].includes(c.label)).every((c:any)=>!c.disabled)).toBe(true);
+ }
+});
+
 test('native cards visibly distinguish Advice not sent from review waiting on a busy owner',()=>{
  const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},base={version:1,request_hash:requestHash(req)};
  const review={...base,state:'assistant',reviewer:'feature',reason:'review-pending',delivery:'sent',owner_availability:'busy',expires:Date.now()/1000+300};

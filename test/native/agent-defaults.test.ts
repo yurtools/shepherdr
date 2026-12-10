@@ -30,6 +30,7 @@ async function fakeHc(args:string[]){
   return ok();
  }
 let admissionActive=false, switchFixture=false;
+let historicalCount=0,historyHold:any=null,releaseHistory:any=null;
 mock.module('gpui-kit',()=>fakeGpuiKit());mock.module('gpui-base',()=>fakeGpuiBase());
 mock.module('herdr',()=>fakeHerdr({
  appHome:()=>'/app',home:()=>'/person',shared:(k:string)=>state?.get(k),setShared:(k:string,v:any)=>state.set(k,v),
@@ -37,7 +38,7 @@ mock.module('herdr',()=>fakeHerdr({
  focused:()=>({...focus}),props:()=>props,layout:()=>tree,theme:()=>new Proxy({},{get:()=> '#444444'}),settings:()=>({zoom:1}),keys:()=>[],window:()=>({platform:'linux'}),
  knownAgents:async()=>[{key:'codex',name:'Codex',installed:true,run:['codex']}],
  readTextFile:async(path:string)=>path.endsWith('/task-fixture.json')?JSON.stringify({folder:'/project',prefix:'T',tasks:[{id:1,title:'One',space:'space',state:'running'},{id:2,title:'Two',space:'space',state:'running'}]}):path.endsWith('workspace-folders.json')?'{}':JSON.stringify(cfg),
- run:(name:string,data:any)=>{calls.push([name,data]);if(name==='space.select')focus.space=data.id;if(name==='pane.focus')focus.pane=data.pane;},
+ run:(name:string,data:any)=>{calls.push([name,data]);if(name==='space.select')focus.space=data.id;if(name==='pane.focus')focus.pane=data.pane;if(name==='tab.select')activate(data.id);},
  hc:fakeHc,
  exec:async(bin:string,args:string[])=>{
   if(bin==='sleep'){if(pendingMount&&--mountAfter<=0){const mount=pendingMount;pendingMount=null;mount();}await Bun.sleep(1);return ok();}
@@ -50,6 +51,7 @@ mock.module('herdr',()=>fakeHerdr({
   }
   if(bin==='test')return unavailableHomes.has(args[1])?{code:1,stdout:'',stderr:''}:ok();
   if(bin==='sh'){
+   if(args[2]==='history-view')return ok({result:{value:tree}});
    if(args[2]==='task-list'){
     return ok(taskProjection([{slug:'task-fixture',folder:'/project',prefix:'T',tasks:[{id:1,title:'One',space:'space',state:'running'},{id:2,title:'Two',space:'space',state:'running'}]}],args[4],args[5],JSON.parse(args[6])));
    }
@@ -61,6 +63,11 @@ mock.module('herdr',()=>fakeHerdr({
    return ok();
   }
   if(bin==='python3'){
+   if(args[0].endsWith('/feature-history')){
+    const p=JSON.parse(args[1]);calls.push(['feature-history',p]);
+    if(historyHold)await historyHold;
+    return unavailableHomes.has(p.home)?{code:1,stdout:'{}',stderr:''}:ok({kind:p.kind,home:p.home,session:p.session,path:savedLog,identity:'1:2'});
+   }
    if(args[1]==='launch'){calls.push(['approval',args]);return ok({argv:JSON.parse(args[args.indexOf('--argv')+1])});}
    calls.push(['workspace',args]);
    if(args[1]==='features')return ok({features:featureRows});
@@ -98,6 +105,14 @@ mock.module('herdr',()=>fakeHerdr({
    if(switchFixture){ps.push({pane:'role-pane',tab:focus.tab,terminal:data.terminal});focus.pane='role-pane';core.get(data.terminal).keep=true;}
    return ok({tab:'role-tab',pane:'role-pane',terminal:data.terminal});
   }
+  if(name==='tab.new'&&data.props?.historical){
+   const tab='history-tab-'+ ++historicalCount,pane='history-pane-'+historicalCount;
+   for(const t of ss[0].tabs)t.active=false;
+   ss[0].tabs.push({id:tab,name:data.name,active:true});ps.push({pane,tab,mod:'chat'});
+   tree={spaces:[{id:'space',tabs:ss[0].tabs.map(t=>({id:t.id,root:{id:ps.find(p=>p.tab===t.id)?.pane,content:{mod:'chat',props:t.id===tab?data.props:null}}}))}]};
+   return ok({tab,pane});
+  }
+  if(name==='tab.select')activate(data.id);
   if(name==='tab.new'&&data.mod==='chat')return ok({tab:'role-tab',pane:'role-pane'});
   if(name==='tab.rename'&&featureKeep&&!ps.some(p=>p.pane==='role-pane'&&p.tab===data.id))
    return {code:1,stdout:JSON.stringify({error:'The fixture tab is not mounted yet.'}),stderr:''};
@@ -122,7 +137,7 @@ const {openTaskThread}=await import('../../mods/chat/panel.js');
 const spec=()=>({slot:'slot',space:ss[0],folder:'/project',role:'coordinator',template:'assistant',settings:cfg.everywhere.coordinator});
 const launches=()=>calls.filter(c=>c[0]==='hc'&&c[1][0]==='run');
 beforeEach(()=>{
- admissionActive=false;switchFixture=false;serial=0;state=new Map();ps=[];ts=[];core=new Map();calls=[];files=[];props={};holdRun=null;runRelease=null;sent=true;failKeep=false;runTimeout=false;featureKeep="";pendingMount=null;mountAfter=2;failFeatureLabel=false;
+ historicalCount=0;historyHold=null;releaseHistory=null;admissionActive=false;switchFixture=false;serial=0;state=new Map();ps=[];ts=[];core=new Map();calls=[];files=[];props={};holdRun=null;runRelease=null;sent=true;failKeep=false;runTimeout=false;featureKeep="";pendingMount=null;mountAfter=2;failFeatureLabel=false;
  getResults=new Map();screen='';lookups=[];featureRows=[];unavailableHomes=new Set();
  ss=[{id:'space',folder:'/project',machine:null,active:true,tabs:[]}];focus={space:'original-space',pane:'original-pane'};
  tree={id:'tasks-thread-body',active:'tasks-thread-chat'};
@@ -191,7 +206,7 @@ test('a Feature start retains feature, slot, account, instructions and bounded p
 });
 test('opening a lazy Feature beside starts its exact slot and keeps the original Chat owner',async()=>{
  ss[0].tabs=[{id:'source-tab'},{id:'feature-tab'}];ps=[{pane:'source-pane',tab:'source-tab',terminal:'ordinary'},{pane:'feature-pane',tab:'feature-tab',mod:'chat'}];
- state.set('workspace.features',[{id:'feature-one',space:'space',folder:'/project',name:'One',settings:cfg.everywhere.coordinator,started:false}]);
+ featureRows=[{id:'feature-one',space:'space',folder:'/project',name:'One',settings:cfg.everywhere.coordinator,started:false}];state.set('workspace.features',featureRows);
  state.set('coordinator.slots',{'feature-feature-one':{space:'space',tab:'feature-tab',pane:'feature-pane',feature:'feature-one',folder:'/project'}});
  const choice=B.besideChoices('source-pane')[0];await B.openBeside('source-pane',choice);
  expect(launches()[0][1]).toContain('herdr.feature=feature-one');expect(core.get('t1').labels['herdr.chat']).toBe('feature-pane');
@@ -242,7 +257,7 @@ function restoredFeature(id:string, stateOfOwner='restart', active=false) {
  const tab=`tab-${id}`,pane=`pane-${id}`,terminal=`old-${id}`,slot=`feature-${id}`;
  const record={id,name:id,space:'space',folder:'/project',kind:'codex',session:savedSession,home:'/account-two',argv:['env','CODEX_HOME=/account-two','codex','--no-daemon'],tab,pane,terminal,started:true,view:'chat'};
  const labels={'herdr.feature':id,'herdr.role':'feature','herdr.coordinator.space':'space','herdr.chat.slot':slot,'herdr.chat':pane};
- const owner={address:terminal,labels,created_ms:1,...(stateOfOwner==='shell'?{state:'live',foreground:{name:'bash',pid:90},status:{app:'codex'}}:stateOfOwner==='healthy'?{state:'live',foreground:{name:'codex',pid:91}}:{state:'finished',reason:stateOfOwner==='restart'?'stopped_by_restart':stateOfOwner})};
+ const owner={address:terminal,labels,created_ms:1,pid:23,...(stateOfOwner==='shell'?{state:'live',foreground:{name:'bash',pid:90},status:{app:'codex'}}:stateOfOwner==='healthy'?{state:'live',foreground:{name:'codex',pid:91}}:{state:'finished',reason:stateOfOwner==='restart'?'stopped_by_restart':stateOfOwner})};
  if(stateOfOwner!=='missing'){core.set(terminal,owner);ts.push(owner);}
  else getResults.set(terminal,{code:1,stdout:'{"error":"not_found"}',stderr:''});
  featureRows.push(record);ss[0].tabs.push({id:tab,name:id,named:true,active});ps.push({pane,tab,mod:'chat'});
@@ -341,93 +356,81 @@ function assertRestored(f:ReturnType<typeof restoredFeature>,address='t1'){
  expect(calls.some(c=>['tab.new','terminal.keep','pane.close','terminal.park'].includes(c[0]))).toBe(false);
  expect(calls.some(c=>c[0]==='hc'&&['kill','rm','send'].includes(c[1][0]))).toBe(false);
 }
-test('restored Feature dialogs reconcile the initially selected tab and only later activated tabs',async()=>{
+const archives=()=>calls.filter(c=>c[0]==='tab.new'&&c[1].props?.historical);
+function assertArchive(f:ReturnType<typeof restoredFeature>){
+ const props=archives().find(c=>c[1].props.savedHistory.feature===f.record.id)?.[1].props;
+ expect(props).toMatchObject({thread:true,historical:true,savedHistory:{feature:f.record.id,kind:'codex',home:f.record.home,session:f.record.session,path:savedLog,identity:'1:2',space:'space',folder:'/project'}});
+ expect(props.terminal).toBeUndefined();expect(props.role).toBeUndefined();
+ expect(launches()).toEqual([]);
+ expect(calls.some(c=>c[0]==='hc'&&['kill','rm','send','label'].includes(c[1][0]))).toBe(false);
+ expect(calls.some(c=>['terminal.keep','pane.close','terminal.park'].includes(c[0]))).toBe(false);
+ expect(featureRows.find(r=>r.id===f.record.id)).toEqual(f.record);
+}
+test('restored inactive Features archive finished, retained-shell and missing owners, only upon selection',async()=>{
  const selected=restoredFeature('selected','restart',true),later=restoredFeature('later','shell'),absent=restoredFeature('absent','missing');
- // Re-read the JSON-shaped persisted state, with no in-memory request or role receipt.
- state=new Map(JSON.parse(JSON.stringify([...state])));featureRows=JSON.parse(JSON.stringify(featureRows));
- const w=await featureWatcher();
- expect(launches()).toHaveLength(1);assertRestored(selected);expect(w.errors).toEqual([]);
- expect(launches()[0][1]).toContain(savedSession);expect(launches()[0][1]).toContain('CODEX_HOME=/account-two');
- await w.tick();await w.tick(2000);expect(launches()).toHaveLength(1);
- activate(later.tab);await w.tick();expect(launches()).toHaveLength(2);assertRestored(later,'t2');
- activate(selected.tab);await w.tick();expect(launches()).toHaveLength(2);
- activate(absent.tab);await w.tick();expect(launches()).toHaveLength(3);assertRestored(absent,'t3');
- expect(calls.some(c=>['tab.select','space.select','pane.focus'].includes(c[0]))).toBe(false);
+ const w=await featureWatcher();expect(w.errors).toEqual([]);expect(archives()).toHaveLength(1);assertArchive(selected);
+ await w.tick();await w.tick(2000);expect(archives()).toHaveLength(1);
+ activate(selected.tab);await w.tick();expect(archives()).toHaveLength(1);expect(calls).toContainEqual(['tab.select',{id:'history-tab-1'}]);
+ activate(later.tab);await w.tick();expect(archives()).toHaveLength(2);assertArchive(later);
+ activate(absent.tab);await w.tick();expect(archives()).toHaveLength(3);assertArchive(absent);expect(w.errors).toEqual([]);
 });
-test('activation and the sidebar share the same exact resume command and existing Chat binding',async()=>{
- const auto=restoredFeature('one','restart',true);const w=await featureWatcher();assertRestored(auto);
- const command=launches()[0][1];
- core.delete('t1');core.set(auto.terminal,auto.owner);featureRows=[auto.record];state.delete('workspace.role.starts');
- // Explicit sidebar request, equivalent to clicking the Features list.
- state.set('workspace.feature.request',{id:auto.record.id,nonce:1,at:Date.now()});await w.tick();
- expect(launches()).toHaveLength(2);expect(launches()[1][1]).toEqual(command);assertRestored(auto,'t2');
- expect(calls).toContainEqual(['tab.select',{id:auto.tab}]);
+test('sidebar viewing the stopped Feature is read-only; explicit Resume separately starts exact saved session',async()=>{
+ const f=restoredFeature('one','restart');const w=await featureWatcher();
+ F.featureRequest(f.record.id,f.record.space);await w.tick();assertArchive(f);
+ F.featureRequest(f.record.id,f.record.space,null,'resume');await w.tick();
+ expect(launches()).toHaveLength(1);expect(launches()[0][1]).toContain(savedSession);
+ expect(launches()[0][1]).toContain('CODEX_HOME=/account-two');expect(w.errors).toEqual([]);
 });
-test('a healthy restored owner stays running; a deliberate stop is not undone by activation',async()=>{
- const live=restoredFeature('live','healthy',true),stopped=restoredFeature('stopped','killed'),exited=restoredFeature('exited','exited');
- const w=await featureWatcher();expect(launches()).toHaveLength(0);
- expect(core.get(live.terminal).foreground.pid).toBe(91);
- activate(stopped.tab);await w.tick();activate(exited.tab);await w.tick();expect(launches()).toHaveLength(0);expect(w.errors).toEqual([]);
- // The user deliberately stops the first agent after it has been reconciled.
- Object.assign(core.get(live.terminal),{state:'finished',reason:'killed',foreground:null});
- activate(live.tab);await w.tick();expect(launches()).toHaveLength(0);
- // Intentional reopen still resumes a stopped session, just as before.
- state.set('workspace.feature.request',{id:stopped.record.id,nonce:2,at:Date.now()});await w.tick();
- expect(launches()).toHaveLength(1);assertRestored(stopped);
+test('a completed Feature with a running owner preserves its live view without launching',async()=>{
+ const f=restoredFeature('live','healthy',true);Object.assign(f.record,{status:'completed'});
+ const w=await featureWatcher();expect(w.errors).toEqual([]);expect(launches()).toEqual([]);expect(archives()).toEqual([]);
+ expect(core.get(f.terminal).foreground.pid).toBe(91);assertRestored(f,f.terminal);
 });
-test('a core lookup failure leaves the original tab retryable, without polling launches or stealing focus',async()=>{
+test('core lookup failure and missing account fail visible, with no launch; activation can retry',async()=>{
  const bad=restoredFeature('retry','restart',true);ss[0].tabs.push({id:'ordinary',active:false});
  getResults.set(bad.terminal,{code:1,stdout:'',stderr:'core unavailable'});
- const w=await featureWatcher();expect(launches()).toHaveLength(0);expect(w.errors).toHaveLength(1);
+ const w=await featureWatcher();expect(archives()).toEqual([]);expect(w.errors).toHaveLength(1);
  await w.tick();await w.tick(2000);expect(w.errors).toHaveLength(1);
- getResults.delete(bad.terminal);activate('ordinary');await w.tick();activate(bad.tab);await w.tick();assertRestored(bad);
- expect(launches()).toHaveLength(1);
+ getResults.delete(bad.terminal);unavailableHomes.add('/account-two');activate('ordinary');await w.tick();activate(bad.tab);await w.tick();
+ expect(w.errors).toHaveLength(2);expect(archives()).toEqual([]);
+ unavailableHomes.clear();activate('ordinary');await w.tick();activate(bad.tab);await w.tick();assertArchive(bad);
 });
-test('an activation racing a sidebar reopen starts just one agent and leaves the tab intact',async()=>{
- const f=restoredFeature('race','restart');ss[0].tabs.push({id:'ordinary',active:true});const w=await featureWatcher();
- holdRun=new Promise(resolve=>{runRelease=resolve;});activate(f.tab);w.poll();
- for(let i=0;i<100&&!launches().length;i++)await Bun.sleep(1);
- expect(launches()).toHaveLength(1);
- state.set('workspace.feature.request',{id:f.record.id,nonce:1,at:Date.now()});w.poll();
- runRelease();await w.settle();await w.tick();expect(launches()).toHaveLength(1);assertRestored(f);
-});
-test('a Feature with no saved session and ordinary or companion tabs are not replaced on activation',async()=>{
- const missing=restoredFeature('missing-session','restart',true),extra=restoredFeature('companion','restart');
- delete (missing.record as any).session;state.set('workspace.companions',{extra:{pane:extra.pane}});
- const w=await featureWatcher();expect(launches()).toHaveLength(0);expect(w.errors[0]).toMatch(/session/i);
- activate(extra.tab);await w.tick();expect(launches()).toHaveLength(0);
-});
-
-test('initial selection waits for the restored native layout, and newly opened Feature tabs are not auto-started',async()=>{
- const saved=restoredFeature('delayed','restart',true);const layout=ps;ps=[];
- const w=await featureWatcher();expect(launches()).toHaveLength(0);
- ps=layout;await w.tick();expect(launches()).toHaveLength(1);assertRestored(saved);
- const later=restoredFeature('new-after-watch','shell');activate(later.tab);await w.tick();
- expect(launches()).toHaveLength(1);expect(w.errors).toEqual([]);
-});
-test('a temporarily unknown foreground or unavailable account does not authorize a launch',async()=>{
- const unknown=restoredFeature('unknown','healthy',true),account=restoredFeature('account','restart');
- Object.assign(unknown.owner,{foreground:null,status:{app:'codex'}});
- const w=await featureWatcher();expect(launches()).toHaveLength(0);expect(w.errors[0]).toMatch(/starting/i);
- unavailableHomes.add('/account-two');activate(account.tab);await w.tick();expect(launches()).toHaveLength(0);expect(w.errors[1]).toMatch(/original account is unavailable/i);
- Object.assign(unknown.owner,{foreground:{name:'codex',pid:91}});activate(unknown.tab);await w.tick();expect(launches()).toHaveLength(0);
- unavailableHomes.clear();activate(account.tab);await w.tick();expect(launches()).toHaveLength(1);assertRestored(account);
-});
-test('activation never launches into a Terminal view or another agent occupying the persisted Chat pane',async()=>{
- const terminal=restoredFeature('terminal','shell',true),unrelated=restoredFeature('unrelated','restart');
- Object.assign(ps[0],{mod:null,terminal:terminal.terminal});
- ts.push({address:'unrelated-agent',state:'live',foreground:{name:'codex'},labels:{'herdr.chat':unrelated.pane}});
- const w=await featureWatcher();expect(launches()).toHaveLength(0);activate(unrelated.tab);await w.tick();expect(launches()).toHaveLength(0);
- expect(w.errors).toEqual([]);
-});
-test('switching away or closing the dialog during recovery never creates or selects a replacement tab',async()=>{
+test('switching away or closing the old pane during history observation never opens replacement or starts',async()=>{
  const f=restoredFeature('closing','restart');ss[0].tabs.push({id:'ordinary',active:true});const w=await featureWatcher();
- holdRun=new Promise(resolve=>{runRelease=resolve;});activate(f.tab);w.poll();
- for(let i=0;i<100&&!launches().length;i++)await Bun.sleep(1);
- expect(launches()).toHaveLength(1);activate('ordinary');ps=[];ss[0].tabs=ss[0].tabs.filter(t=>t.id!==f.tab);w.poll();
- runRelease();await w.settle();await w.tick();expect(launches()).toHaveLength(1);
- expect(calls.some(c=>['tab.new','terminal.keep','tab.select','space.select','pane.focus'].includes(c[0]))).toBe(false);
- expect(core.get('t1').labels['herdr.feature']).toBe(f.record.id);
+ historyHold=new Promise(resolve=>{releaseHistory=resolve;});activate(f.tab);w.poll();
+ for(let i=0;i<100&&!calls.some(c=>c[0]==='feature-history');i++)await Bun.sleep(1);
+ expect(calls.some(c=>c[0]==='feature-history')).toBe(true);
+ activate('ordinary');ps=[];ss[0].tabs=ss[0].tabs.filter(t=>t.id!==f.tab);w.poll();
+ releaseHistory();await w.settle();await w.tick();expect(archives()).toEqual([]);expect(launches()).toEqual([]);
+});
+test('Beside on a retained-shell Feature opens its exact recorded Chat, not another agent',async()=>{
+ const f=restoredFeature('beside','shell');ss[0].tabs.push({id:'destination',active:true});ps.push({pane:'source-pane',tab:'destination',terminal:'ordinary'});
+ state.set('workspace.features',featureRows);
+ const choice=B.besideChoices('source-pane').find(r=>r.slot===f.slot);
+ expect(choice?.detail).toBe('Recorded conversation · read-only');
+ await B.openBeside('source-pane',choice);
+ expect(calls.find(c=>c[0]==='pane.split')?.[1]).toMatchObject({pane:'source-pane',mod:'chat',props:{historical:true,savedHistory:{feature:f.record.id,session:f.record.session,home:f.record.home}}});
+ expect(launches()).toEqual([]);expect(calls.some(c=>c[0]==='terminal.show')).toBe(false);
+});
+test('missing saved identity, unknown foreground, foreign owner or duplicate current owner never starts',async()=>{
+ const f=restoredFeature('bad','shell');delete (f.record as any).session;
+ await expect(F.openFeatureView(f.record)).rejects.toThrow(/recorded conversation/i);
+ f.record.session=savedSession;f.owner.foreground=null;
+ await expect(F.openFeatureView(f.record)).rejects.toThrow(/starting/i);
+ f.owner.foreground={name:'codex',pid:91};f.owner.labels['herdr.coordinator.space']='other';
+ await expect(F.openFeatureView(f.record)).rejects.toThrow(/ambiguous/i);
+ f.owner.labels['herdr.coordinator.space']='space';core.set('duplicate',{...f.owner,address:'duplicate'});
+ await expect(F.openFeatureView(f.record)).rejects.toThrow(/more than one/i);
+ expect(archives()).toEqual([]);expect(launches()).toEqual([]);
+});
+test('initial selection waits for restored layout; runtime stopped Features archive only on new selection',async()=>{
+ const saved=restoredFeature('delayed','restart',true),extra=restoredFeature('companion','restart');const layout=ps;ps=[];
+ state.set('workspace.companions',{extra:{pane:extra.pane}});
+ const w=await featureWatcher();expect(archives()).toEqual([]);
+ ps=layout;await w.tick();assertArchive(saved);
+ activate(extra.tab);await w.tick();expect(archives()).toHaveLength(1);
+ const later=restoredFeature('new-after-watch','shell');await w.tick(2000);activate(later.tab);await w.tick();
+ expect(archives()).toHaveLength(2);assertArchive(later);expect(launches()).toEqual([]);expect(w.errors).toEqual([]);
 });
 
 test('a restored slot with no session cannot silently start a different conversation',async()=>{

@@ -2,7 +2,7 @@ import type { WebFeatures } from "./web-features.ts";
 import { featureChat } from "../web/shared/feature-route.ts";
 import { taskOwner, scopedTask, addressMachine, liveTaskTerminal, bareSpace } from "../core/task-owner.js";
 import { FIND_LIMITS } from "../core/chat-find.js";
-import { artifactOwner } from "../core/artifact-owner.js";
+import { artifactOwner, artifactOwnerIndex } from "../core/artifact-owner.js";
 // The web app is Shepherdr 2.1's screen (its design, phone layout and motion, kept as they were), fed with
 // Shepherdr 3's data: this turns what the service builds with the shared core (spaces, tasks, chats) into the
 // shapes 2.1's screen reads (web/shared/types.ts: Snapshot, Chat), and its chat keys back into terminals.
@@ -177,9 +177,9 @@ export function unreadMarks(spaces: Space[], keyOf: (id: string) => string) {
   return { last, read };
 }
 
-export function artifactOf(a: any, spaces: Space[], program: (addr: string) => string | null = () => null, tasks: any[] = []): Artifact {
+export function artifactOf(a: any, spaces: Space[], program: (addr: string) => string | null = () => null, tasks: any[] | ReturnType<typeof artifactOwnerIndex> = []): Artifact {
   const m = a.machine ?? null;
-  const owner = artifactOwner(a, tasks);
+  const owner = typeof tasks === "function" ? tasks(a) : artifactOwner(a, tasks);
   const place = spaces.some((s) => s.id === owner && (s.machine ?? null) === m) ? owner! : "";
   // 3.0's row: "v3 · Claude Code · 2h ago": the program of the agent that published it while it runs, else nothing;
   // Mark up writes to that agent ("the agent" when it isn't known)
@@ -721,13 +721,14 @@ export class Compat {
 
 
     this.chats = chats;
+    const artifactOwnerOf = artifactOwnerIndex(rows);
     this.last = {
       terminalTransport: "core", taskReads: input.taskReads, spaceReads:input.spaceReads, artifactReads: input.artifactReads, name: "Shepherdr", host, user: input.user, places, machines, tasks, automations: automationsBySpace((input.automations ?? []).map(a => {
         if (!a.slug) return a;
         const hits = rows.filter(r => (r.machine ?? null) === (a.machine ?? null) && r.folder === a.folder && r.slug === a.slug && r.ref === a.last_task);
         return {...a, taskRoute: hits.length === 1 ? taskId(hits[0]) : null};
       }), spaces, (s) => places.find((p) => p.id === s.id)?.name ?? s.name), asks: {}, needs, settings: [...(input.settings ?? []), ...notify],
-      artifacts: (input.artifacts ?? []).map((a) => artifactOf(a, spaces, (addr) => { const k = kindOfTerm((this as any).terminalsOf?.(addr)); return k ? CLI_NAMES[k] ?? k : null; }, rows)),
+      artifacts: (input.artifacts ?? []).map((a) => artifactOf(a, spaces, (addr) => { const k = kindOfTerm((this as any).terminalsOf?.(addr)); return k ? CLI_NAMES[k] ?? k : null; }, artifactOwnerOf)),
       sections, last, read, off: input.offPlugins ?? [],
       // the Window page's look switches (shared keys the window reads too): the web follows the same ones
       look: lookOf((k) => this.shared?.value(k)),

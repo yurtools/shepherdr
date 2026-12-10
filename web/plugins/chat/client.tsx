@@ -1842,7 +1842,7 @@ export function PermissionInformation({ q, progress }: { q: Question; progress: 
       ? <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canStop} onClick={()=>{if(canStop)progress.stopAdvice()}}>Stop waiting for advice</button>
       : <button type="button" className="self-start text-xs text-fg2 aria-disabled:opacity-40" aria-disabled={!canCancel} onClick={cancel}>Cancel advice</button>}
     <p className="text-xs text-fg3">{INFORMATION_NOTE}</p>
-    {!local ? <p className="text-xs text-fg3">Advice and Assistant review require the original machine’s compatible permission card.</p> : null}
+    {!local ? <p className="text-xs text-fg3">Advice and independent review require the original machine’s compatible permission card.</p> : null}
   </div>
 }
 

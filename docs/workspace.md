@@ -11,10 +11,11 @@ Select a space in the left sidebar. **Features / Sessions** below it follows the
 selected space; the tab bar holds the open tabs. The **Files** button opens the
 project tree. File contents open in a separate document pane.
 
-New native agent views open in **Terminal**, including task workers, space
-Assistants, Feature Assistants, resumed sessions and **Beside** views. Use the
-existing **Chat / Terminal** switch to change views of the same running agent.
-Opening an already-open view focuses it and keeps its current selection.
+New native views of running agents open in **Terminal** where applicable. Use
+the existing **Chat / Terminal** switch to change views of the same running
+agent. Opening an already-open live view focuses it and keeps its current
+selection. Saved, inactive conversations open as view-only Chat, with Find
+and no running terminal, message composer, or automatic resume.
 
 Chat follows the running agent's recorded conversation automatically. If a
 message seems late, choose **Refresh** at the top of Chat (native or web).
@@ -117,22 +118,22 @@ in parallel; the feature's recorded project folder remains its starting context.
   Features inherit the space Assistant’s account until you configure a Feature
   Assistant agent/account override. The account picker is available alongside its model.
 - **Features** below Spaces lists the selected space's features with the
-  Assistant icon and existing status colors. Click to focus or resume one;
+  Assistant icon and existing status colors. Click to focus a running one or
+  view a saved, inactive conversation;
   **+** starts another. The check mark marks it Completed, and **All** includes
   completed features with a restore action. This changes organization, not task
   acceptance or merge status.
 - Closing a feature's Chat view leaves its record and workers available.
   Its recorded account, session, role and task ownership survive reopening.
-  If a reboot leaves a restored Feature Chat without its agent (or with only
-  a shell), selecting that tab resumes the saved conversation with its original
-  account in the same pane. The selected tab is checked at startup; other chats
-  wait until selected. A deliberately stopped agent stays stopped until Resume
-  or an explicit reopen. Reopening from Features also restores its last view
-  when known. A missing saved session or account is reported rather than replaced.
-  Older records with no recoverable session are not treated as newly created
-  features; creating a new feature is an explicit separate action.
-  Feature task news and delegated approval reviews return to the owning feature,
-  including after a feature agent restarts. Space Autopilot continues to belong
+  Opening an inactive Feature, including a restored Feature after a reboot,
+  does not automatically start or resume its agent. Its original saved
+  conversation remains available in view-only Chat with Find when the
+  exact recording can be verified. Explicit lifecycle actions are separate
+  from viewing history. Missing or ambiguous recordings are reported rather
+  than replaced; creating a new Feature is an explicit separate action.
+  Feature task news returns to the owning feature, including after a feature
+  agent restarts. Independent permission reviews use the original space’s Reviewer
+  settings, not the Feature Assistant’s interactive turn. Space Autopilot continues to belong
   to the main Assistant. Existing tasks are not transferred when a feature starts.
 
 Feature records are machine-local `data/workspace-features.json` in Herdr's app
@@ -570,7 +571,7 @@ interface cannot synthesize that pointer interaction.
 
 **Sessions** lives in the sidebar directly below **Spaces** and follows the selected
 space. Drag the divider to adjust their heights. Search or filter the list, then
-click a conversation to preview it and use its resume controls. The list refreshes
+click a conversation to preview it and use its Open or Beside controls. The list refreshes
 automatically about every 30 seconds; **Refresh** updates it immediately. Switching
 spaces also updates the list and clears its search. In a collapsed sidebar, the
 clock button opens session history.
@@ -580,11 +581,12 @@ still running. Search by conversation title, tab name, account or folder. Each
 row identifies its account and last activity; the right side previews recent
 messages without starting an agent or showing thinking/tool output.
 
-**Resume** opens the same conversation in a new Terminal tab using its original
-Codex account. **Beside** resumes it alongside the pane from which Sessions was
-opened. For an already-running conversation these actions focus its original
-chat or add an extra view, rather than launch another process. Resumed sessions
-are ordinary agent views and do not replace the space’s current Assistant.
+**Open** displays a closed conversation in a view-only Chat tab. **Beside**
+opens the same read-only conversation alongside the pane from which Sessions
+was opened. Use Find (Ctrl+F) to search the recorded conversation. Opening
+history never launches a new provider process or forwards input; it does not
+replace the space’s Assistant. For an already-running conversation, the
+actions still focus its original chat or add an extra view.
 
 History includes saved logs that predate this feature, from the primary Codex
 home and the named profiles configured for this machine. Folder history includes
@@ -620,3 +622,10 @@ Terminal mode remains available for deliberate manual inspection or input. Free-
 answers to a blocked remote Codex question use Terminal, because the core has no
 conditional send for that blocked state. These checks do not add remote Feature
 Assistant creation or account setup.
+
+## Workspace artifact filtering
+
+In Artifacts, choose **This workspace** to show only artifacts associated with
+the selected workspace. Different spaces that share a project folder remain
+separate. Choose **All** to inspect artifacts across workspaces. An artifact
+whose ownership cannot be verified is not attributed to the current workspace.

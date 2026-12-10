@@ -39,6 +39,7 @@ core/recipe.js: artifacts chat
 core/task-artifacts.js: chat task-artifacts task-pr
 core/newspace.js: newspace
 core/machine-add.js: machine-add-chat
+core/terminal-name.js: machine-add-chat spaces-chat
 core/keys.js: keybinds
 core/machines.js: spaces-chat shepherdr-settings
 core/slash.js: chat
@@ -79,10 +80,10 @@ pdf-view.js: workspace-document artifacts
 pdf-render.py: workspace-document artifacts
 
 popup.js: chat newspace shepherdr-settings pane-chat
-companions.js: chat pane-chat workspace-agents tabs-tasks workspace-sessions
-native-switch.js: chat pane-chat workspace-agents tabs-tasks workspace-sessions
+companions.js: chat pane-chat workspace-agents tabs-tasks workspace-sessions workspace-launchers new-menu-tasks
+native-switch.js: chat pane-chat workspace-agents tabs-tasks workspace-sessions workspace-launchers new-menu-tasks
 
-session-history.js: chat tabs-tasks workspace-sessions
+session-history.js: chat tabs-tasks workspace-sessions workspace-launchers new-menu-tasks pane-chat workspace-agents
 
 core/chat-layout.js: chat
 
@@ -91,11 +92,11 @@ core/syntax.js: workspace-document
 file-reference.js: workspace-file-search workspace-files workspace-document workspace-file-actions
 
 approval.js: chat chat-models coordinator newspace shepherdr-settings workspace-approvals menu-tasks new-menu-tasks spaces-chat tabs-tasks tasks workspace-sessions workspace-launchers pane-chat workspace-agents
-features.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks
+features.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks pane-chat workspace-agents
 workspace-browser.js: tabs-tasks
-workspace-store.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks menu-tasks pane-chat
-core/feature-catalog.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks menu-tasks pane-chat
-core/feature-launch.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks
+workspace-store.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks menu-tasks pane-chat workspace-agents
+core/feature-catalog.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks menu-tasks pane-chat workspace-agents
+core/feature-launch.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks pane-chat workspace-agents
 
 core/chat-links.js: chat workspace-document
 
@@ -141,15 +142,16 @@ core/reboot-control.js: spaces-chat
 core/reboot-ui.js: spaces-chat
 
 core/changes-diff.js: workspace-changes
-core/pane-refresh.js: workspace-status-chat tasks workspace-files workspace-changes chat artifacts task-pr workspace-sessions tabs-tasks workspace-launchers new-menu-tasks spaces-chat workspace-approvals
+core/pane-refresh.js: workspace-status-chat tasks workspace-files workspace-changes chat artifacts task-pr workspace-sessions tabs-tasks workspace-launchers new-menu-tasks spaces-chat workspace-approvals pane-chat workspace-agents
 pane-refresh-view.js: tasks workspace-files workspace-changes chat artifacts task-artifacts task-pr workspace-sessions spaces-chat workspace-approvals
 task-snapshot.js: tasks tasks-menu chat task-artifacts task-pr
 core/task-snapshot.js: tasks tasks-menu chat task-artifacts task-pr
 
+core/artifact-owner.js: artifacts
 core/detail-snapshot.js: artifacts chat task-artifacts task-pr tasks jump spaces-chat tabs-tasks workspace-status-chat
 detail-read.js: artifacts chat task-artifacts task-pr
 task-detail-read.js: chat task-artifacts task-pr
-feature-list-refresh.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks
+feature-list-refresh.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks pane-chat workspace-agents
 
 core/core-observation.js: chat tabs-tasks spaces-chat
 

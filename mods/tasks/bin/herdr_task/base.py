@@ -3,9 +3,11 @@
 
 import io
 import contextlib
+import hashlib
 import json
 import os
 import pwd
+import re
 import subprocess
 import time
 import zipfile
@@ -74,6 +76,25 @@ def addon_off(name):
     except (OSError, ValueError, AttributeError):
         return False
     return isinstance(off, list) and name in off
+
+
+TERMINAL_NAME_MAX = 32
+
+
+def terminal_name(value):
+    """Fit a generated display name to hc's 1–32 ASCII name contract.
+
+    Preserve already valid names. For altered names, keep a recognizable
+    prefix plus a deterministic digest of the complete original value.
+    This is a name, not an identity: callers must retain full exact labels.
+    """
+    if not isinstance(value, str):
+        raise TypeError("Generated terminal name must be text")
+    if re.fullmatch(r"[a-z0-9_-]{1,32}", value):
+        return value
+    prefix = re.sub(r"[^a-z0-9_-]+", "-", value.lower()).strip("-_") or "terminal"
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+    return prefix[:TERMINAL_NAME_MAX - len(digest) - 1] + "-" + digest
 
 
 def now():

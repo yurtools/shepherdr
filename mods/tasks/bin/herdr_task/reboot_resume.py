@@ -144,7 +144,7 @@ def resume_args(core, owner, root, t):
     label_args = [a for key,value in sorted(labels.items()) for a in ('--label',key+'='+value)]
     name = proof['name'] or 'managed-agent'
     name = re.sub(r'[^a-z0-9-]','-',name.lower())[:19].strip('-') or 'managed-agent'
-    name += '-r-'+t['identity'][:8]
+    name = base.terminal_name(name + '-r-' + t['identity'][:8])
     if info['role'] == 'worker':
         # Same worker launch wrapper, original options and exact session. No
         # new task, worktree, prompt, changed policy or approval setting.

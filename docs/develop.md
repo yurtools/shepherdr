@@ -31,6 +31,10 @@ RECIPE.md, preview.png   the herdr.dev listing (repo topic herdr-layout)
 - Nothing personal: no absolute home paths (use `home()`, `appHome()`, `$HOME`), no machine or account names, no
   live terminal or artifact ids in the layout. `test/test_repo.py` checks.
 - Version: `VERSION` in `bin/shepherdr`, the top of `CHANGELOG.md`, `RECIPE.md` and the README say the same.
+- Generated `hc run --name` values must fit the core’s 1–32 lowercase ASCII character contract. Use
+  Python `base.terminal_name` (also applied by the common agent launcher) or JS `boundedTerminalName`
+  before recording or starting a generated terminal. Valid names stay unchanged; overlong names retain
+  a readable prefix and deterministic suffix. Keep the full identity in labels and receipts, not the name.
 
 ## Ordinary task review
 

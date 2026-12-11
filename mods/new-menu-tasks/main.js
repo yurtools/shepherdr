@@ -38,7 +38,7 @@ export default class NewMenu extends View {
     // Browser shortcuts are separate from agent registration.
     cx.spawn(async cx => {
       try {
-        const catalog=await workspaceCall("catalog");
+        const catalog=await workspaceCall("chat-shortcuts");
         this.catalog={chats:catalog.chats??[]};
       } catch {}
       cx.notify();

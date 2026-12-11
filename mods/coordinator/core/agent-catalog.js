@@ -71,6 +71,26 @@ export function profileAgentChoice(p) {
     status==="Unverified · Verify to launch"?"Unverified":
     p.enabled&&p.adapter==="acp"&&p.executableAvailable!==false?"ACP not ready":status}:{})};
 }
+// A discovery receipt is only an editable draft source, never a profile or
+// executable/capability authorization. Keep it separate from profile-list.
+export function validateProfileDiscovery(value) {
+  const validPath=x=>typeof x==='string'&&x.startsWith('/')&&x.length<=4096&&!/[\x00-\x1f\x7f]/.test(x);
+  if(value?.version!==1||!Array.isArray(value.suggestions)||value.suggestions.length>32||
+    new Set(value.suggestions.map(p=>p?.key)).size!==value.suggestions.length||
+    value.suggestions.some(p=>!p||typeof p.key!=='string'||!/^[-\w.]+$/.test(p.key)||typeof p.name!=='string'||!p.name||
+      !PROFILE_ADAPTERS.some(a=>a.id===p.adapter)||!validPath(p.executable)||!(p.home===null||validPath(p.home))||
+      !Array.isArray(p.args)||p.args.some(a=>typeof a!=='string')))throw new Error('Invalid agent discovery result.');
+  return value;
+}
+// Suggestions populate only a new editable draft; choose a convenient unique
+// label and ID but let the registry enforce historical IDs and duplicate tuples.
+export function suggestedProfileDraft(suggestion, profiles=[]) {
+  const keys=new Set(profiles.map(p=>p.id)),names=new Set(profiles.map(p=>p.name.toLowerCase()));
+  let id=suggestion.key,name=suggestion.name,i=2;
+  while(keys.has(id))id=suggestion.key+'-'+i++;
+  i=2;while(names.has(name.toLowerCase()))name=suggestion.name+' '+i++;
+  return {id,name,adapter:suggestion.adapter,executable:suggestion.executable,home:suggestion.home,args:[...suggestion.args],enabled:true};
+}
 export function profileManifest(row){
   return {id:row.id,name:row.name,adapter:row.adapter,executable:row.executable,home:row.home??null,args:[...(row.args??[])],
     enabled:row.enabled!==false,...(row.features?{features:row.features}:{})};

@@ -21,3 +21,11 @@ test('missing helper and malformed catalog cannot produce a default account',asy
   await expect(readAgentCatalog(fixture({...catalog,profiles:[...catalog.profiles,...catalog.profiles]}).hub,null)).rejects.toThrow('Invalid agent catalog');
   await expect(catalogCommand(fixture({}).hub,null,'unknown',{})).rejects.toThrow('Unknown');
 });
+
+test('registration discovery is a distinct owner metadata lookup, not a launch or catalog write',async()=>{
+  const receipt={version:1,suggestions:[{key:'goose',name:'Goose',adapter:'terminal',executable:'/fixture/goose',home:null,args:[]}]};
+  const f=fixture(receipt);
+  expect(await catalogCommand(f.hub,'owner','profile-discover')).toEqual(receipt);
+  expect(f.calls[0].argv).toEqual(['herdr-task','agent-catalog','profile-discover']);
+  expect(f.calls[0].on).toBe('owner');
+});

@@ -41,6 +41,30 @@ test("actual Model list parser: equal watch skips build, failures retain exact r
   empty=true;await model.readLists(null);model.build();expect(rows).toEqual([]);
 });
 
+test("remote task receipt refresh preserves current pilot and refuses a mismatched unchanged response",async()=>{
+ const receipt="a".repeat(64),next="b".repeat(64),calls:any[]=[];
+ let mode="initial";
+ const hub:any={up:true,connectionEpoch:1,terminals:new Map(),async call(method:string,p:any){
+  if(method==="machine.list")return {machines:[{name:"peer",id:"peer-core",state:"connected",session:"one"}]};
+  if(method!=="machine.exec")throw Error("unexpected "+method);
+  calls.push(p.argv);
+  if(mode==="invalid")return out({version:1,store:baseStore,complete:true,unchanged:next});
+  if(mode==="same")return out({version:1,store:baseStore,complete:true,unchanged:receipt});
+  return out({version:1,store:baseStore,complete:true,receipt:mode==="changed"?next:receipt,
+    files:[["fixture.json",list],[".autopilot.json",{everywhere:{enabled:mode!=="changed"}}]]});
+ }};
+ const model:any=new Model(hub,{put(){}} as any);model.soon=()=>{};
+ model.taskSources.sync([{name:"peer",state:"connected",coreId:"peer-core"}]);
+ await model.readLists("peer");
+ const good=model.taskSources.good("peer");
+ expect(good.pilot).toEqual({everywhere:{enabled:true}});
+ mode="same";await model.readLists("peer");expect(calls.at(-1).at(-1)).toBe(receipt);
+ expect(model.taskSources.good("peer")).toBe(good);
+ mode="invalid";await model.readLists("peer");expect(model.taskSources.good("peer")).toBe(good);
+ mode="changed";await model.readLists("peer");
+ expect(model.taskSources.good("peer").pilot).toEqual({everywhere:{enabled:false}});
+});
+
 test("actual artifact index parser retains good list on partial/error and clears on valid empty",async()=>{
   const store=["/fixture/artifacts","1","2"];
   const art={id:"fixture-art",title:"Fixture",version:1,folder:"/fixture/project",at:1,files:[],versions:[{v:1,at:1}]};

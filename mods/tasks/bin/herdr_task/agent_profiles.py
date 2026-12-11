@@ -105,6 +105,25 @@ def generic_binary(spec):
         return None
 
 
+# Discovery is an explicit registration aid, not a catalog or launch source.
+# PATH lookup and file metadata only: never execute a CLI, inspect credentials,
+# persist a suggestion, or infer protocol support from a binary name.
+DISCOVERABLE = (
+    ('codex','Codex','codex-native'), ('claude','Claude Code','claude-native'),
+    ('kimi','Kimi','terminal'), ('opencode','OpenCode','terminal'), ('goose','Goose','terminal'),
+)
+
+
+def discover():
+    suggestions=[]
+    for key,name,adapter in DISCOVERABLE:
+        receipt=R.binary(key,key) if adapter in NATIVE else generic_binary(key)
+        if receipt is None:continue
+        suggestions.append({'key':key,'name':name,'adapter':adapter,'executable':receipt['path'],
+                            'home':R.default_home(key) if adapter in NATIVE else None,'args':[]})
+    return {'version':1,'suggestions':suggestions}
+
+
 def read_generic(data):
     rows=data.get('flatProfiles',[])
     if type(data.get('flatVersion',VERSION)) is not int or data.get('flatVersion',VERSION)!=VERSION or not isinstance(rows,list) or len(rows)>R.MAX_ROWS:
@@ -398,6 +417,7 @@ def resolve(root,key):
 
 def dispatch(command,payload,root=None):
     if command=='profile-list':R.fields(payload,());return catalog(root)
+    if command=='profile-discover':R.fields(payload,());return discover()
     if command in ('profile-verify','profile-resolve','profile-disable','profile-remove'):
         R.fields(payload,('id',));key=R.ident(payload.get('id'))
         if command=='profile-verify':return verify(root,key)

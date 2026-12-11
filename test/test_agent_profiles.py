@@ -25,6 +25,30 @@ class FlatProfiles(unittest.TestCase):
     def call(self,op,payload=None):return R.dispatch('profile-'+op,payload,self.app)
     def get(self,id,out=None):return next(r for r in (out or self.call('list'))['profiles'] if r['id']==id)
 
+    def test_discovery_only_finds_familiar_inert_executables_and_never_registers_or_probes(self):
+        for key in ('kimi','opencode','goose','proprietary'):
+            self.fake(self.bin/key,'not invoked',[])
+        with mock.patch.object(R.subprocess,'run',side_effect=AssertionError('Discovery must not run a CLI')) as run:
+            before=self.call('list')
+            found=self.call('discover')
+            self.assertEqual(found['version'],1)
+            rows={r['key']:r for r in found['suggestions']}
+            self.assertEqual(set(rows),{'codex','claude','kimi','opencode','goose'})
+            self.assertEqual(rows['codex']['home'],str(self.primary))
+            self.assertEqual(rows['claude']['adapter'],'claude-native')
+            self.assertEqual(rows['kimi'],{'key':'kimi','name':'Kimi','adapter':'terminal','executable':str(self.bin/'kimi'),'home':None,'args':[]})
+            self.assertEqual(self.call('list'),before)
+            self.assertFalse(R.registry_path(self.app).exists())
+            # The person explicitly overwrites the suggested path, name and
+            # arguments. An unknown proprietary executable is still accepted.
+            draft={k:v for k,v in rows['kimi'].items() if k!='key'}
+            draft.update(id='private-cli',name='Private Agent',executable=str(self.bin/'proprietary'),args=['--fixture','two words'],enabled=True)
+            self.call('add',draft);self.call('verify',{'id':'private-cli'})
+            self.assertEqual(self.call('resolve',{'id':'private-cli'})['prefix'],[str(self.bin/'proprietary'),'--fixture','two words'])
+            self.assertNotIn('kimi',{p['id'] for p in self.call('list')['profiles']})
+            self.assertRaises(R.RegistryError,self.call,'add',{**draft,'id':'duplicate','name':'Different name'})
+            run.assert_not_called()
+
     def test_flat_virtual_profiles_are_single_list_and_legacy_v2_unchanged(self):
         data=self.call('list');self.assertEqual(data['version'],3)
         self.assertEqual({r['id'] for r in data['profiles']},{'builtin-codex-default','builtin-claude-default'})

@@ -7,8 +7,9 @@ import { isTaskList } from "./tasklists.js";
 // The terminal success marker is inside a single JSON envelope: truncated
 // output cannot be mistaken for a complete (possibly empty) snapshot.
 export const SNAPSHOT_SCRIPT = `
-import json, os, stat, sys
-root, data, home = sys.argv[1:]
+import hashlib, json, math, os, stat, sys
+root, data, home = sys.argv[1:4]
+previous = sys.argv[4] if len(sys.argv) > 4 else ""
 store = None
 
 def check_layout():
@@ -53,7 +54,27 @@ def names():
         return []
 
 def emit(complete, files=None, error=None):
-    print(json.dumps(dict(version=1, store=store, complete=complete, files=files, error=error), allow_nan=False, sort_keys=True))
+    raw = json.dumps(dict(version=1, store=store, complete=complete, files=files, error=error),
+                     allow_nan=False, sort_keys=True, separators=(",", ":"))
+    if not complete:
+        print(raw)
+        return
+    # An unchanged receipt binds the exact validated collector output, including
+    # its store identity, all names, task bodies, usage and remote pilot data.
+    receipt = hashlib.sha256(raw.encode("utf8")).hexdigest()
+    if previous == receipt:
+        print(json.dumps(dict(version=1, store=store, complete=True, unchanged=receipt)))
+    else:
+        print(raw[:-1] + ',"receipt":"' + receipt + '"}')
+
+def finite_number(raw):
+    value = float(raw)
+    if not math.isfinite(value):
+        raise ValueError("Invalid JSON number")
+    return value
+
+def invalid_constant(raw):
+    raise ValueError("Invalid JSON constant")
 
 try:
     check_layout()
@@ -65,7 +86,16 @@ try:
         if not stat.S_ISREG(os.stat(path).st_mode):
             raise OSError("Not a regular file")
         with open(path, encoding="utf8") as f:
-            files.append([name, json.load(f)])
+            value = json.load(f, parse_float=finite_number, parse_constant=invalid_constant)
+        # Task, usage and remote pilot records retain their entire content.
+        # Other auxiliary files (.news, .seen, .held, etc.) never affect task
+        # projection. Keep their NAME so a formerly valid list replaced with
+        # a non-list still fails the client's cached-list validation, but do
+        # not transfer unrelated bodies or invalidate the exact raw cache.
+        # A dot-prefixed, potentially malformed list is not auxiliary.
+        if name not in (".task-usage.json", ".autopilot.json") and not (isinstance(value, dict) and ("folder" in value or "tasks" in value)):
+            value = None
+        files.append([name, value])
     check_layout()
     after = identity()
     if after != store or names() != before:
@@ -78,7 +108,7 @@ except (ValueError, UnicodeError):
 except OSError:
     emit(False, error="A task store file or directory could not be read.")
 `;
-export const READ_TASK_SNAPSHOT = SH + 'exec python3 -c "$1" "$SHEP_TASKS" "$SHEP_DATA" "$HOME"';
+export const READ_TASK_SNAPSHOT = SH + 'exec python3 -c "$1" "$SHEP_TASKS" "$SHEP_DATA" "$HOME" "${2-}"';
 
 const object = x => !!x && typeof x === "object" && !Array.isArray(x);
 const optionalArray = (x, predicate) => x == null || Array.isArray(x) && x.every(predicate);
@@ -110,19 +140,30 @@ export function taskSnapshot(result, cached = null) {
   try { envelope = JSON.parse(raw); } catch { return failure("Task list output is malformed or incomplete."); }
   if (envelope?.version !== 1) return failure("Task list source or output is invalid.");
   const store = validStore(envelope.store) ? JSON.stringify(envelope.store) : null;
+  const validReceipt = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
+  // The compact response can only reaffirm the exact already-verified full
+  // snapshot for the same store. It cannot introduce a row or rebind an owner.
+  if (Object.hasOwn(envelope, "unchanged")) {
+    if (store && envelope.complete === true && envelope.error == null && !Object.hasOwn(envelope,"files") &&
+      !Object.hasOwn(envelope,"receipt") && validReceipt(envelope.unchanged) && cached?.ok === true &&
+      cached.store === store && cached.receipt === envelope.unchanged) return cached;
+    return failure("Task list read is incomplete.", store);
+  }
+  if (Object.hasOwn(envelope,"receipt") && !validReceipt(envelope.receipt)) return failure("Task list source or output is invalid.",store);
   if (envelope.complete !== true || envelope.error != null || !Array.isArray(envelope.files)) return failure(
     ["Task store changed during the read.", "A task store file contains invalid JSON.", "A task store file or directory could not be read."].includes(envelope.error)
       ? envelope.error : "Task list read is incomplete.", store);
   if (!store) return failure("Task list source is invalid.");
   const lists = [], files = new Set(), folders = new Map();
   const known = new Set(cached?.store === store ? cached.lists.map(l => l.slug + ".json") : []);
-  let usage = null;
+  let usage = null, pilot = null;
   for (const pair of envelope.files) {
     if (!Array.isArray(pair) || pair.length !== 2) return failure("Task list entry is incomplete.", store);
     const [name, d] = pair;
     if (typeof name !== "string" || !name.endsWith(".json") || name.length <= 5 || /[/\\\\]/.test(name) || files.has(name))
       return failure("Task list file identity is invalid or repeated.", store);
     files.add(name);
+    if (name === ".autopilot.json") pilot = d;
     if (name === ".task-usage.json") {
       if (!object(d)) return failure("Task usage data is invalid.", store);
       usage = d;
@@ -157,5 +198,5 @@ export function taskSnapshot(result, cached = null) {
   // Usage updates drive presentation but are not authority to act on a
   // task. Unrelated sidecar changes are neither content nor authority.
   const authorityKey = JSON.stringify(lists);
-  return { ok: true, store, raw, lists, usage, authorityKey, contentKey: authorityKey + "\n" + JSON.stringify(usage) };
+  return { ok: true, store, raw, receipt: envelope.receipt ?? null, lists, usage, pilot, authorityKey, contentKey: authorityKey + "\n" + JSON.stringify(usage) };
 }

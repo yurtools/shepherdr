@@ -700,7 +700,7 @@ async function doAction(body: any): Promise<Response> {
     // Never auto-install an owner helper, pass a shell command or send credentials.
     try {
       const op=body.operation;
-      if(!["list","add-installation","add-account","save-installation","save-account","disable-installation","disable-account","remove-installation","remove-account","terminal-list","terminal-add","terminal-edit","terminal-remove","profile-list","profile-add","profile-edit","profile-disable","profile-remove","profile-verify","probe"].includes(op)||body.machine!=null)
+      if(!["list","add-installation","add-account","save-installation","save-account","disable-installation","disable-account","remove-installation","remove-account","terminal-list","terminal-add","terminal-edit","terminal-remove","profile-list","profile-discover","profile-add","profile-edit","profile-disable","profile-remove","profile-verify","probe"].includes(op)||body.machine!=null)
         throw new Error("Choose a local agent catalog operation.");
       if(op.startsWith("profile-"))return json({ok:true,catalog:await catalogCommand(hub,null,op,body.payload)});
       if(op.startsWith("terminal-"))return json({ok:true,terminal:await catalogCommand(hub,null,op,body.payload)});

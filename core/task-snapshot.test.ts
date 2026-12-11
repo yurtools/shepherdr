@@ -65,6 +65,50 @@ test("real read-only shell collector on a throwaway task store: absence, complet
 });
 
 
+test("real collector keeps auxiliary file identity without invalidating the task cache on irrelevant updates", () => {
+  const root=mkdtempSync(join(tmpdir(),"task-snapshot-sidecars-")),data=join(root,"data"),dir=join(data,"tasks");
+  const env={...process.env,HOME:root,SHEPHERDR_HOME:root};
+  const raw=(receipt?:string)=>{const r=Bun.spawnSync(["sh","-c",READ_TASK_SNAPSHOT,"sh",SNAPSHOT_SCRIPT,...(receipt?[receipt]:[])],{env});return {code:r.exitCode,stdout:r.stdout.toString(),stderr:r.stderr.toString()};};
+  try{
+    mkdirSync(dir,{recursive:true});writeFileSync(join(data,"LAYOUT"),"2\n");
+    writeFileSync(join(dir,".hidden.json"),JSON.stringify(list));
+    writeFileSync(join(dir,".news.json"),JSON.stringify({large:"AUXILIARY ONLY ".repeat(10000)}));
+    writeFileSync(join(dir,".task-usage.json"),JSON.stringify({"fixture#1":{at:1}}));
+    writeFileSync(join(dir,".autopilot.json"),JSON.stringify({everywhere:{enabled:true}}));
+    const first=raw(),cached=taskSnapshot(first) as any;
+    expect(cached.ok).toBe(true);expect(first.stdout).not.toContain("AUXILIARY ONLY");
+    expect(JSON.parse(first.stdout).files).toContainEqual([".news.json",null]);
+    writeFileSync(join(dir,".news.json"),JSON.stringify({different:"CHANGED ".repeat(10000)}));
+    const same=raw();expect(same.stdout).toBe(first.stdout);expect(taskSnapshot(same,cached)).toBe(cached);
+    expect(cached.pilot).toEqual({everywhere:{enabled:true}});
+    const compact=raw(cached.receipt);
+    expect(compact.stdout.length).toBeLessThan(160+cached.store.length); // path length varies by private test root
+    expect(JSON.parse(compact.stdout).unchanged).toBe(cached.receipt);
+    expect(taskSnapshot(compact,cached)).toBe(cached);
+    expect(taskSnapshot(compact,null).ok).toBe(false);
+    expect(taskSnapshot(compact,{...cached,receipt:"a".repeat(64)}).ok).toBe(false);
+    expect(taskSnapshot(compact,{...cached,store:'different'}).ok).toBe(false);
+    // A remote autopilot change affects its service presentation, not task authorization.
+    writeFileSync(join(dir,".autopilot.json"),JSON.stringify({everywhere:{enabled:false}}));
+    const pilot=taskSnapshot(raw(cached.receipt),cached) as any;
+    expect(pilot.receipt).not.toBe(cached.receipt);expect(pilot.authorityKey).toBe(cached.authorityKey);
+    expect(pilot.pilot).toEqual({everywhere:{enabled:false}});
+    writeFileSync(join(dir,".task-usage.json"),JSON.stringify({"fixture#1":{at:2}}));
+    const usage=taskSnapshot(raw(pilot.receipt),cached) as any;expect(usage.ok).toBe(true);
+    expect(usage.authorityKey).toBe(cached.authorityKey);expect(usage.contentKey).not.toBe(cached.contentKey);
+    writeFileSync(join(dir,".hidden.json"),"{}");
+    expect(taskSnapshot(raw(),cached).ok).toBe(false);
+    writeFileSync(join(dir,".hidden.json"),JSON.stringify(list));
+    for(const invalid of ["{","[NaN]","[1e309]"]){
+      writeFileSync(join(dir,".news.json"),invalid);expect(taskSnapshot(raw(cached.receipt),cached).ok).toBe(false);
+    }
+    writeFileSync(join(dir,".news.json"),"{}");
+    writeFileSync(join(dir,".hidden.json"),JSON.stringify({...list,tasks:[]}));
+    const changed=taskSnapshot(raw(),cached) as any;
+    expect(changed.ok).toBe(true);expect(changed.authorityKey).not.toBe(cached.authorityKey);
+  }finally{rmSync(root,{recursive:true,force:true});}
+});
+
 test("moved-list aliases keep separate slugs, prefixes and overlapping task IDs; unrelated rows survive", () => {
   const got = read([["old-location.json", { ...list, slug: "old-location", prefix: "OLD" }],
     ["current-location.json", { ...list, slug: "current-location", prefix: "NEW", tasks: [{ ...task, title: "Other task" }] }],

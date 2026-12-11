@@ -25,7 +25,7 @@ function method(name: string) {
 const names = ['rows', 'rowPlan', 'spaced', 'spacedPlan', 'foldOf', 'key', 'guess', 'guessBare', 'projectFind', 'findData', 'findMatches', 'findRow', 'findOccurrence', 'syncFind', 'findStep', 'refreshFindLink',
   'newsLines', 'newsPlan', 'resolveArts', 'resolveArtsPlan', 'timelineCards', 'timelinePlan', 'askTimelineCard',
   'assistant', 'workerTasks', 'follow_bottom', 'measurer', 'queueMeasurement', 'scheduleMeasurements', 'flushMeasurements', 'refocus', 'pull', 'historyTaskInputs', 'patchTaskNews', 'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory', 'presentationAbsent', 'render',
-  'askScope','copiedAskScope','decisionsReady','askDecisionCurrent','retryPreparation','permissionContextCurrent', 'permissionBindingCurrent', 'currentPermissionRow', 'permissionPresentation', 'noteHistoryPress', 'historyRowClick', 'historyKeyCurrent', 'notePress',
+  'askScope','copiedAskScope','decisionsReady','askDecisionCurrent','retryPreparation','permissionContextCurrent', 'permissionBindingCurrent', 'currentPermissionRow', 'permissionPaint', 'permissionAppearance', 'permissionPresentation', 'noteHistoryPress', 'historyRowClick', 'historyKeyCurrent', 'notePress',
   'row', 'bar', 'barLayout', 'edges', 'hitBar', 'act'];
 export function historyHost(items: any[], sharedRead: (key: string) => any = () => null, zoom = () => 1, native: Record<string, any> = {}) {
   const jobs: any[] = [], stats = { items: 0, keys: 0, guesses: 0, lookups: 0, notifies: 0 };

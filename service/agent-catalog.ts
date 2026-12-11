@@ -13,7 +13,7 @@ function validCatalog(v:any):v is AgentCatalog {
     v.installations.every((x:any)=>common(x)&&text(x.executable))&&v.profiles.every((x:any)=>common(x)&&id(x.installation)&&text(x.home)&&x.home.startsWith('/'))&&
     new Set(v.installations.map((x:any)=>x.id)).size===v.installations.length&&new Set(v.profiles.map((x:any)=>x.id)).size===v.profiles.length
 }
-const operations=new Set(['list','resolve','add-installation','add-account','save-installation','save-account','disable-installation','disable-account','remove-installation','remove-account','terminal-list','terminal-add','terminal-edit','terminal-remove','profile-list','profile-add','profile-edit','profile-verify','profile-disable','profile-remove','profile-resolve','probe','approval-argv'])
+const operations=new Set(['list','resolve','add-installation','add-account','save-installation','save-account','disable-installation','disable-account','remove-installation','remove-account','terminal-list','terminal-add','terminal-edit','terminal-remove','profile-list','profile-discover','profile-add','profile-edit','profile-verify','profile-disable','profile-remove','profile-resolve','probe','approval-argv'])
 export async function catalogCommand(hub:Hub,machine:string|null,operation:string,payload?:unknown):Promise<any>{
   if(!operations.has(operation))throw new Error('Unknown agent catalog operation.')
   const arg=payload===undefined?undefined:JSON.stringify(payload)

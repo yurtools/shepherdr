@@ -1,7 +1,7 @@
 import { useEffect,useRef,useState,type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
-import type { AgentProfile,ProfileCatalog,ProfileAdapter } from '@shared/agent-catalog.ts'
-import { PROFILE_ADAPTERS,adapterName,profileManifest,validateProfileCatalog,profileStatus } from '@core/agent-catalog.js'
+import type { AgentProfile,ProfileCatalog,ProfileAdapter,ProfileSuggestion } from '@shared/agent-catalog.ts'
+import { PROFILE_ADAPTERS,adapterName,profileManifest,validateProfileCatalog,profileStatus,validateProfileDiscovery,suggestedProfileDraft } from '@core/agent-catalog.js'
 import { act } from '../kernel.ts'
 
 type Draft={id:string;name:string;adapter:ProfileAdapter;executable:string;home:string|null;args:string[];enabled:boolean;features?:Record<string,unknown>}
@@ -21,7 +21,16 @@ function Popup({title,busy,onClose,children}:{title:string;busy:boolean;onClose:
 }
 export function AgentCatalogPanel(){
   const [catalog,setCatalog]=useState<ProfileCatalog|null>(null),[error,setError]=useState(''),[busy,setBusy]=useState(false),[edit,setEdit]=useState<Editor|null>(null)
-  const alive=useRef(false),pending=useRef(false)
+  const alive=useRef(false),pending=useRef(false),scan=useRef(0)
+  const [discovery,setDiscovery]=useState<{loading:boolean;failed?:boolean;suggestions:ProfileSuggestion[]}>({loading:false,suggestions:[]})
+  const discover=async(epoch:number)=>{
+    try{
+      const r=await act({type:'agent-catalog',operation:'profile-discover'} as never) as any
+      if(!r.ok)throw Error('Discovery unavailable')
+      const found=validateProfileDiscovery(r.catalog)
+      if(alive.current&&scan.current===epoch)setDiscovery({loading:false,suggestions:found.suggestions})
+    }catch{if(alive.current&&scan.current===epoch)setDiscovery({loading:false,failed:true,suggestions:[]})}
+  }
   const call=async(operation:string,payload?:unknown)=>{
     if(pending.current)return false
     pending.current=true;setBusy(true);setError('')
@@ -40,8 +49,11 @@ export function AgentCatalogPanel(){
     const draft=row?profileManifest(row) as Draft:{...blank}
     if(mode==='copy'){draft.id='';draft.name+=' copy';draft.enabled=true}
     setError('');setEdit({mode,draft,args:JSON.stringify(draft.args),builtin:mode==='edit'&&row?.builtin===true})
+    const epoch=++scan.current
+    setDiscovery({loading:mode==='add',suggestions:[]})
+    if(mode==='add')void discover(epoch)
   }
-  const close=()=>{if(!busy){setEdit(null);setError('')}}
+  const close=()=>{if(!busy){scan.current++;setEdit(null);setError('')}}
   const save=async()=>{
     if(!edit)return
     let op:string,payload:unknown
@@ -54,7 +66,7 @@ export function AgentCatalogPanel(){
         op=edit.mode==='edit'?'profile-edit':'profile-add';payload={...edit.draft,args}
       }
     }catch(e){setError((e as Error).message);return}
-    if(await call(op,payload))setEdit(null)
+    if(await call(op,payload)){scan.current++;setEdit(null)}
   }
   const copyJSON=async(row:AgentProfile)=>{try{await navigator.clipboard.writeText(JSON.stringify(profileManifest(row),null,2))}catch{setError('Clipboard unavailable. Use Export JSON instead.')}}
   const exportJSON=(row:AgentProfile)=>{const a=document.createElement('a'),url=URL.createObjectURL(new Blob([JSON.stringify(profileManifest(row),null,2)+'\n'],{type:'application/json'}));a.href=url;a.download=row.id+'.json';a.click();setTimeout(()=>URL.revokeObjectURL(url),1000)}
@@ -81,10 +93,19 @@ export function AgentCatalogPanel(){
       {edit.mode==='remove'?<p className="text-sm">Only the profile metadata is removed. Executables, account files and running conversations remain. Assigned roles may become unavailable.</p>:edit.mode==='import'?<>
         <label className="text-xs">Profile manifest<textarea required className={input+' min-h-48 font-mono'} value={edit.json} onChange={e=>setEdit({...edit,json:e.target.value})}/></label><p className="text-xs text-fg3">Choose a supported adapter. No credentials or arbitrary capability assertions.</p>
       </>:<>
+        {edit.mode==='add'?<div className="grid gap-1.5">
+          <p className="text-xs text-fg3">{discovery.loading?'Looking for familiar executables…':discovery.failed?'Executable suggestions unavailable. Enter your own values.':'Detected executables (optional) — choose one to fill editable fields.'}</p>
+          {!discovery.loading&&!discovery.failed&&!discovery.suggestions.length?<p className="text-xs text-fg3">None detected. Enter any executable manually.</p>:null}
+          {discovery.suggestions.map(s=><button type="button" key={s.key} className={button+' text-left break-all'} disabled={busy} onClick={()=>{
+            const draft=suggestedProfileDraft(s,catalog?.profiles??[]) as Draft
+            setEdit(current=>current?.mode==='add'?{...current,draft,args:JSON.stringify(draft.args)}:current)
+          }}>{s.name} · {s.executable}</button>)}
+        </div>:null}
         <label className="text-xs">ID<input className={input} required disabled={edit.mode==='edit'} value={edit.draft.id} onChange={e=>setEdit({...edit,draft:{...edit.draft,id:e.target.value}})}/></label>
         <label className="text-xs">Name<input className={input} required value={edit.draft.name} onChange={e=>setEdit({...edit,draft:{...edit.draft,name:e.target.value}})}/></label>
         <label className="text-xs">Adapter<select className={input} disabled={edit.mode==='edit'} value={edit.draft.adapter} onChange={e=>{
-          const adapter=e.target.value as ProfileAdapter,exe=adapter==='codex-native'?'codex':adapter==='claude-native'?'claude':'';
+          const adapter=e.target.value as ProfileAdapter,old=edit.draft.executable,prior=edit.draft.adapter
+          const exe=(!old||old==='codex'&&prior==='codex-native'||old==='claude'&&prior==='claude-native')?(adapter==='codex-native'?'codex':adapter==='claude-native'?'claude':''):old
           setEdit({...edit,args:adapter==='acp'?'["acp"]':'[]',draft:{...edit.draft,adapter,executable:exe,home:adapter==='terminal'?null:edit.draft.home,features:undefined}})
         }}>{PROFILE_ADAPTERS.map(a=><option key={a.id} value={a.id}>{a.name}</option>)}</select></label>
         <label className="text-xs">Executable<input className={input} required disabled={edit.builtin} value={edit.draft.executable} onChange={e=>setEdit({...edit,draft:{...edit.draft,executable:e.target.value}})}/></label>

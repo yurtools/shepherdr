@@ -340,6 +340,34 @@ test('first permission click survives a source-only redraw but refuses changed c
   h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);expect(h.f.sent).toHaveLength(1);
 });
 
+test('painting many strips reads each permission once while the next click rechecks the live pane', () => {
+  const h=host(),first=permission('fixture.1.1',{sourceEpoch:1}),second=permission('fixture.2.2',{sourceEpoch:1});
+  let presentation={supported:true,active:true,token:'current-pane'},reads=0,checks=0,journal=0;
+  h.v.presentationState=()=>{reads++;return presentation;};
+  h.v.presentationVerified=(p:any=h.v.presentationState())=>p.active&&p.token===h.v.presentationRead;
+  h.v.presentationBlocked=(p:any=h.v.presentationState())=>!p.active;
+  Object.assign(h.v,{presentationRead:presentation.token,presentationRequests:presentation.token,asks:[first,second],wasks:[],readEpoch:1});
+  first.words.detail='First synthetic line\n'.repeat(20);second.words.detail='Second synthetic line\n'.repeat(20);
+  h.v.cards.host.presentation=()=>{journal++;return null;};
+  h.update();const plan=h.v.history.snapshot;
+  const check=h.v.permissionBindingCurrent.bind(h.v);h.v.permissionBindingCurrent=(...args:any[])=>{checks++;return check(...args);};
+  const strips=plan.rows.filter((r:any)=>r.permission);
+  expect(strips.length).toBeGreaterThan(8);
+  reads=checks=journal=0;
+  const snapshot=h.v.presentationState(),context=h.v.historyContext(snapshot);
+  const paint=h.v.permissionPaint(plan,h.v.permissionContextCurrent(plan,snapshot,context),snapshot);
+  expect(strips.every((row:any)=>paint(row).live)).toBe(true);
+  expect([reads,checks,journal]).toEqual([1,2,2]);
+  const action=actionRow(plan,first,'Allow once');
+  down(h,plan,slot(h,action,'Allow once').center);
+  // The host switches after the paint and press. Cached paint eligibility
+  // must not authorize any click or keyboard action in the changed pane.
+  presentation={supported:true,active:false,token:'other-pane'};
+  h.v.historyRowClick(plan,action.id,h.cx,plan.sizes);
+  expect(h.f.sent).toHaveLength(0);
+  expect(h.v.currentPermissionRow(plan,action)).toBeNull();
+});
+
 test('worker permission buttons match the exact listed terminal, payload, current status and task, including before redraw', () => {
   const ask=permission('worker.1.1',{terminal:'worker',ref:'TASK-1',sourceAddress:undefined});
   const task=copiedTask(),terminal=copiedTerminal(task);

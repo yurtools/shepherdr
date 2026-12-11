@@ -27,6 +27,9 @@ mock.module('herdr',()=>fakeHerdr({
   const m=opts?.on??null;
   if(bin==='herdr-task'&&args[0]==='agent-catalog'){
    if(args[1]==='terminal-list')return okay({version:1,agents:[]});
+   if(args[1]==='profile-discover'){calls.push(['discovery',m]);await hold.get(m);
+    return okay({version:1,suggestions:[{key:'kimi',name:'Kimi',adapter:'terminal',executable:'/fixture/bin/kimi',home:null,args:[]}]});
+   }
    calls.push([args[1]==='list'?'catalog':args[1]==='profile-list'?'profile-list':'resolve',m]);await hold.get(m);
    if(failures.has(m))return {code:1,stdout:'{"error":"Could not check agents on this machine"}',stderr:''};
    const catalog=fixtureCatalog(catalogs.get(m)??[],profiles.get(m)??[]);
@@ -326,5 +329,23 @@ test('the dedicated Agents manager is machine-local and renders popup forms sepa
  built.length=0;agentRegistrySection(view,t,f.cx);handler(byId('registry-add')!,'on_click')!({},f.cx);
  built.length=0;agentRegistrySection(view,t,f.cx);expect(byId('registry-save')).toBeUndefined();
  agentRegistryDialog(view,t,f.cx);expect(byId('registry-popup')).toBeDefined();expect(byId('registry-save')).toBeDefined();
+ expect(runs).toEqual([]);
+});
+
+test('Add suggests executables on the selected owner but only an explicit edited draft is saved',async()=>{
+ p={registryOnly:true};const f=context(),view:any=Object.create(Settings.prototype);view.init({},f.cx);await f.settle();
+ const {agentRegistrySection,agentRegistryDialog}=await import('../../mods/shepherdr-settings/agent-registry-section.js');
+ expect(calls.some(c=>c[0]==='discovery')).toBe(false);
+ built.length=0;agentRegistrySection(view,t,f.cx);handler(byId('registry-add')!,'on_click')!({},f.cx);
+ const fields:any={};for(const k of ['id','name','executable','home','args']){let v=k==='name'?'Typed before scan':'';fields[k]={value:()=>v,set_value:(n:string)=>{v=n}}}
+ view.registryEdit.fields=fields;await f.settle();
+ expect(fields.name.value()).toBe('Typed before scan');
+ expect(calls).toContainEqual(['discovery',null]);
+ expect(calls.some(c=>c[0]==='mutation')).toBe(false);
+ built.length=0;agentRegistryDialog(view,t,f.cx);handler(byId('registry-suggestion-kimi')!,'on_click')!({},f.cx);
+ expect(fields.executable.value()).toBe('/fixture/bin/kimi');expect(view.registryEdit.adapter).toBe('terminal');
+ fields.id.set_value('private-cli');fields.name.set_value('Private CLI');fields.executable.set_value('/custom/proprietary');fields.args.set_value('["--custom","two words"]');
+ built.length=0;agentRegistryDialog(view,t,f.cx);handler(byId('registry-save')!,'on_click')!({},f.cx);await f.settle();
+ expect(calls).toContainEqual(['mutation',null,'profile-add',{id:'private-cli',name:'Private CLI',adapter:'terminal',executable:'/custom/proprietary',home:null,args:['--custom','two words'],enabled:true}]);
  expect(runs).toEqual([]);
 });

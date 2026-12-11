@@ -78,3 +78,17 @@ test('profile status separates executable verification, availability, and missin
  expect(profileStatus({...custom,adapter:'acp',probe:{protocolVerified:true}})).toBe('Handshake verified · managed transport pending');
  expect(profileStatus({...stock,adapter:'terminal',probe:{fresh:true}})).toBe('Available · Verified');
 });
+
+test('discovered executables are editable suggestion drafts, never catalog entries',async()=>{
+ const {validateProfileDiscovery,validateProfileCatalog,suggestedProfileDraft}=await import('./agent-catalog.js');
+ const s={key:'kimi',name:'Kimi',adapter:'terminal',executable:'/fixture/kimi',home:null,args:[]};
+ const result={version:1,suggestions:[s]};
+ expect(validateProfileDiscovery(result)).toEqual(result);
+ expect(()=>validateProfileCatalog(result)).toThrow('Invalid agent profile catalog');
+ expect(()=>validateProfileDiscovery({...result,suggestions:[s,s]})).toThrow('Invalid agent discovery');
+ expect(()=>validateProfileDiscovery({...result,suggestions:[{...s,executable:'./kimi'}]})).toThrow('Invalid agent discovery');
+ const d=suggestedProfileDraft(s,[{id:'kimi',name:'Kimi'}]);
+ expect(d).toEqual({id:'kimi-2',name:'Kimi 2',adapter:'terminal',executable:'/fixture/kimi',home:null,args:[],enabled:true});
+ d.executable='/custom/launcher';d.args.push('--custom');
+ expect(s).toEqual({key:'kimi',name:'Kimi',adapter:'terminal',executable:'/fixture/kimi',home:null,args:[]});
+});

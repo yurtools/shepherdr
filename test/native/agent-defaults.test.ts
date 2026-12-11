@@ -93,7 +93,8 @@ mock.module('herdr',()=>fakeHerdr({
    }
    if(args[1]==='launch'){calls.push(['approval',args]);return ok({argv:JSON.parse(args[args.indexOf('--argv')+1])});}
    calls.push(['workspace',args]);
-   if(args[1]==='catalog')return ok({chats:[],hidden_agents:['codex'],agents:[{key:'unregistered-cli',name:'Unregistered shortcut',installed:true,run:['not-registered']}]});
+   if(args[1]==='chat-shortcuts'){calls.push(['browser-shortcuts',args[1]]);return ok({chats:[]});}
+   if(args[1]==='catalog'){calls.push(['browser-shortcuts',args[1]]);return ok({chats:[],hidden_agents:['codex'],agents:[{key:'unregistered-cli',name:'Unregistered shortcut',installed:true,run:['not-registered']}]});}
    if(args[1]==='features')return ok({features:featureRows});
    if(args[1]==='feature-create'){
     const payload=JSON.parse(args[2]);
@@ -251,6 +252,7 @@ async function loadPlusMenu(){
 test('native + opens only registered profiles in the current space, independent of roles',async()=>{
  plusProfiles.push({...privateCli,id:'disabled-cli',enabled:false},...Array.from({length:4},(_,i)=>({...privateCli,id:'missing-'+i,available:false})),{...privateCli,id:'acp-cli',adapter:'acp',available:false});
  const menu=await loadPlusMenu();
+ expect(calls.filter(c=>c[0]==='browser-shortcuts')).toEqual([['browser-shortcuts','chat-shortcuts']]);
  expect(menu.agents.map((a:any)=>a.key)).toEqual(['profile:builtin-codex-default','profile:builtin-claude-default','profile:account-two','profile:private-registered','profile:disabled-cli','profile:missing-0','profile:missing-1','profile:missing-2','profile:missing-3','profile:acp-cli']);
  menu.draw();expect(byId('unregistered-cli')).toBeUndefined();expect(byId('codex')).toBeUndefined();
  for(const row of menu.agents)expect(byId(row.key)).toBeDefined();

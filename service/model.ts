@@ -249,11 +249,11 @@ export class Model {
 
   private async readLists(m: string | null, manual = false) {
     await this.taskSources.request(m, async cached => {
-      const r = await sh(this.hub, READ_TASK_SNAPSHOT, ["sh", SNAPSHOT_SCRIPT], m);
-      const snapshot: any = taskSnapshot(r, cached?.snapshot ?? null);
+      const previous = cached?.snapshot ?? null;
+      const r = await sh(this.hub, READ_TASK_SNAPSHOT, ["sh", SNAPSHOT_SCRIPT, ...(previous?.receipt ? [previous.receipt] : [])], m);
+      const snapshot: any = taskSnapshot(r, previous);
       if (!snapshot.ok) return snapshot;
-      const envelope = JSON.parse(snapshot.raw);
-      const pilot = m ? envelope.files.find((p: any[]) => p[0] === ".autopilot.json")?.[1] ?? {} : null;
+      const pilot = m ? snapshot.pilot ?? {} : null;
       const data = { snapshot, pilot, lists: snapshot.lists.map((d: any) => ({ ...d, usage: snapshot.usage, machine: m, prefix: d.prefix || autoPrefix(d.folder) })) };
       return { ok: true, store: snapshot.store, data, contentKey: snapshot.contentKey + "\n" + JSON.stringify(pilot), authorityKey: snapshot.authorityKey };
     }, manual);

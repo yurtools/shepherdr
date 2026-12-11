@@ -14,7 +14,7 @@ import { DEFAULTS, parseDefaults, agentAt, profileLaunch } from "./core/agents.j
 import { chatLabel } from "./core/spaces.js";
 import { managedCodexResume, restartRole } from './core/role-restart.js';
 import { terminalStamp } from './core/remote-session.js';
-import { validateCatalogResolution, validateProfileCatalog, validateFlatResolution } from "./core/agent-catalog.js";
+import { validateCatalogResolution, validateProfileCatalog, validateProfileDiscovery, validateFlatResolution } from "./core/agent-catalog.js";
 export * from "./core/agents.js";
 
 export async function defaults(kind, machine, opts = {}) {
@@ -57,7 +57,7 @@ export async function catalogCall(operation,payload=null,machine=null) {
   const r=await exec("herdr-task",["agent-catalog",operation,...(payload===null?[]:[JSON.stringify(payload)])],{on:machine,timeout:15000});
   let out;try{out=JSON.parse(r.stdout);}catch{}
   if(r.code!==0||!out||out.error)throw new Error(out?.error||"Cannot read the agent catalog on this machine.");
-  if(operation.startsWith("profile-")){if(operation==="profile-resolve")return out;return validateProfileCatalog(out);}
+  if(operation.startsWith("profile-")){if(operation==="profile-resolve")return out;if(operation==="profile-discover")return validateProfileDiscovery(out);return validateProfileCatalog(out);}
   if(operation.startsWith("terminal-")){if(out.version!==1||!Array.isArray(out.agents))throw new Error("Invalid terminal agent catalog.");return out;}
   if(operation!=="resolve"&&(out.version!==2||!Array.isArray(out.installations)||!Array.isArray(out.profiles)))
     throw new Error("Invalid agent catalog on this machine.");

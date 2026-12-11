@@ -34,6 +34,7 @@ def main(command,p):
  with (data/'workspace-state.lock').open('a') as lock:
   fcntl.flock(lock,fcntl.LOCK_EX)
   catpath=data/'workspace-launchers.json';cat=load(catpath,{'chats':[{'id':'chatgpt','name':'ChatGPT','url':'https://chatgpt.com/','profile':'default'}],'hidden_agents':[]})
+  if command=='chat-shortcuts':return {'chats':cat.get('chats',[])}
   if command=='catalog':
    programs=load(ROOT/'programs.json',{}).get('programs',{})
    import shutil

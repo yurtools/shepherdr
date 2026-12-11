@@ -1206,13 +1206,13 @@ export default class Chat extends View {
     try { this.askEnds = (JSON.parse(localStorage.getItem(`askends:${this.addr}`) ?? "[]") ?? []).map(e => ({...e, title: approvalTitle(e.title)})); } catch { this.askEnds = []; }
   }
 
-  decisionsReady() {
-    return !this.taskPanelHidden&&!this.historyClosed&&!this.historical&&this.phase==="ready"&&!this.preparationError&&
+  decisionsReady(presentation = this.presentationState?.()) {
+    return this.presentationVerified?.(presentation)!==false&&!(this.taskPanelHidden || this.presentationBlocked?.(presentation))&&!this.historyClosed&&!this.historical&&this.phase==="ready"&&!this.preparationError&&
       (this.chatRead?.phase==="ready"||this.logPending&&!this.path&&!this.chatRead?.good)&&!this.remoteUnavailable;
   }
 
-  askDecisionCurrent(ask,worker) {
-    if(!this.decisionsReady()||!ask?.req||(!this.machine&&approvalChecking(ask.approval)))return false;
+  askDecisionCurrent(ask,worker,presentation = this.presentationState?.()) {
+    if(!this.decisionsReady(presentation)||!ask?.req||(!this.machine&&approvalChecking(ask.approval)))return false;
     if(worker){
       const task=this.workerTasks().get(ask.terminal), state=inboxSnapshot(shared);
       const listed=state.rows.find(a=>a.id===ask.id&&a.terminal===ask.terminal);
@@ -1223,7 +1223,7 @@ export default class Chat extends View {
         taskMatchesRequest(listed,task,terminals().find(t=>t.address===ask.terminal))&&listed.receiptKey===ask.receiptKey&&
         JSON.stringify(listed.approval)===JSON.stringify(ask.approval);
     }
-    return this.askRead?.phase==="ready"&&this.askRead.scope===this.askScope()&&this.asks.includes(ask)&&
+    return (presentation?.supported!==true || this.presentationRequests===presentation.token)&&this.askRead?.phase==="ready"&&this.askRead.scope===this.askScope()&&this.asks.includes(ask)&&
       ask.sourceAddress===this.addr&&ask.sourceEpoch===this.readEpoch&&(ask.machine??null)===(this.machine??null);
   }
 
@@ -4885,11 +4885,12 @@ export default class Chat extends View {
     return this.historyTaskMemo;
   }
 
-  historyContext() {
+  historyContext(presentation = this.presentationState?.()) {
     const screens=shared("chat.screens")??{},by=this.workerTasks(), tasks=this.historyTaskInputs();
     const screenSig=JSON.stringify([this.addr,...by.keys()].filter(addr=>screens[addr]?.length).map(addr=>[addr,screens[addr]]));
     const machineSig=JSON.stringify(Object.entries(shared("spaces-chat")?.machines??{}).map(([id,m])=>[id,m.name]));
     return [this.addr,this.path,this.kind,this.role,this.feature,this.pickKey()??this.areaKey(),
+      presentation?.token ?? null,
       this.width,this.column(),zoomOf(),this.findQuery(),tasks.links,tasks.workers,this.reach,
       this.historyRevision??0,this.firstTask,this.taskRef,this.machine,this.remoteTaskError??false,this.historical,this.t?.template,this.t?.cwd,this.t?.foreground?.cwd,
       this.t?.labels?.["herdr.task"],this.t?.labels?.["herdr.role"],this.t?.labels?.["herdr.space"],this.t?.labels?.["herdr.coordinator.space"],
@@ -4912,12 +4913,12 @@ export default class Chat extends View {
       dayOf(Date.now())];
   }
 
-  historyCurrent(plan) {
-    return !this.replacement&&this.historyVisible(plan)&&this.history.snapshot===plan&&plan.context===this.history.context&&equal(plan.context,this.historyContext());
+  historyCurrent(plan,presentation = this.presentationState?.(), context) {
+    return !this.replacement&&this.historyVisible(plan,presentation)&&this.history.snapshot===plan&&plan.context===this.history.context&&equal(plan.context,context??this.historyContext(presentation));
   }
 
-  historyVisible(plan) {
-    return !this.taskPanelHidden&&!!plan?.owner&&!this.historyClosed&&this.history===plan.owner&&!plan.owner.closed&&equal(plan.scope,this.historyIdentity());
+  historyVisible(plan,presentation = this.presentationState?.()) {
+    return !(this.taskPanelHidden || this.presentationBlocked?.(presentation))&&!!plan?.owner&&!this.historyClosed&&this.history===plan.owner&&!plan.owner.closed&&equal(plan.scope,this.historyIdentity());
   }
 
   historyEvent(plan,fn) {
@@ -4927,14 +4928,14 @@ export default class Chat extends View {
   // A permission may survive a source-only history rebuild (e.g. new log
   // lines), but never a context invalidation, even if the values later return
   // to their old values. Preparation retains its context array in that epoch.
-  permissionContextCurrent(plan) {
-    return this.decisionsReady() && this.historyVisible(plan) &&
+  permissionContextCurrent(plan,presentation = this.presentationState?.(), context) {
+    return this.decisionsReady(presentation) && this.historyVisible(plan,presentation) &&
       plan.context === this.history.context && this.history.snapshot?.context === plan.context &&
-      equal(plan.context, this.historyContext());
+      equal(plan.context, context??this.historyContext(presentation));
   }
 
-  permissionBindingCurrent(binding) {
-    if (!binding||!this.askDecisionCurrent(binding.ask,binding.owner===this.workerCards)) return false;
+  permissionBindingCurrent(binding,presentation = this.presentationState?.()) {
+    if (!binding||!this.askDecisionCurrent(binding.ask,binding.owner===this.workerCards,presentation)) return false;
     const {ask, owner, id} = binding;
     if (owner === this.cards) {
       return ask.sourceAddress === this.addr && (ask.machine ?? null) === (this.machine ?? null)
@@ -4955,23 +4956,46 @@ export default class Chat extends View {
   // Do not run a closure from a replaced snapshot. A fresh press can survive
   // an ordinary log append, but a changed request, policy, route, layout or
   // card state requires the replacement presentation.
-  currentPermissionRow(plan, row, contextCurrent = this.permissionContextCurrent(plan)) {
-    if (!row?.permission || !contextCurrent || !this.paneMeasured || !this.permissionBindingCurrent(row.permission)) return null;
+  currentPermissionRow(plan, row, contextCurrent = this.permissionContextCurrent(plan), bindingCurrent = binding => this.permissionBindingCurrent(binding)) {
+    if (!row?.permission || !contextCurrent || !this.paneMeasured || !bindingCurrent(row.permission)) return null;
     const current = this.history.snapshot.index.get(row.id);
     if (!current?.permission || current.ask !== row.ask || current.owner !== row.owner) return null;
-    if (current !== row && (!this.permissionBindingCurrent(current.permission) || current.s.kind !== row.s.kind ||
+    if (current !== row && (!bindingCurrent(current.permission) || current.s.kind !== row.s.kind ||
         JSON.stringify(current.s.ctls?.map(c => [c.id,c.label,c.width,!!c.disabled,!!c.fn])) !==
         JSON.stringify(row.s.ctls?.map(c => [c.id,c.label,c.width,!!c.disabled,!!c.fn])))) return null;
     return current;
   }
 
-  permissionPresentation(plan, row, contextCurrent) {
+  // One paint callback can contain many strips of the same request. The
+  // host pane inventory and permission journal are expensive native copies;
+  // capture them once per paint, never reuse them for a press or a decision.
+  permissionPaint(plan, contextCurrent, presentation) {
+    const checks = new Map(), appearances = new Map();
+    const bindingCurrent = binding => {
+      if (!checks.has(binding)) checks.set(binding,this.permissionBindingCurrent(binding,presentation));
+      return checks.get(binding);
+    };
+    return row => {
+      if (!row.permission) return {presented:row,live:false};
+      const current = this.currentPermissionRow(plan,row,contextCurrent,bindingCurrent);
+      const binding = row.permission;
+      if (!appearances.has(binding)) appearances.set(binding,this.permissionAppearance(row));
+      return {presented:this.permissionPresentation(plan,row,contextCurrent,current,appearances.get(binding)),live:!!current};
+    };
+  }
+
+  permissionAppearance(row) {
+    return {entry:row.owner.host.presentation?.(row.ask),
+      stale:row.owner===this.workerCards ? inboxSnapshot(shared).phase!=="ready"||row.ask.stale : this.askRead?.phase==="stale"||this.askRead?.phase==="error"};
+  }
+
+  permissionPresentation(plan, row, contextCurrent, current, appearance) {
     if (!row.permission) return row;
-    const current = this.currentPermissionRow(plan,row,contextCurrent);
-    let s = presentPermissionStrip(row.s,row.owner.host.presentation?.(row.ask));
+    if (current === undefined) current = this.currentPermissionRow(plan,row,contextCurrent);
+    const {entry,stale} = appearance??this.permissionAppearance(row);
+    let s = presentPermissionStrip(row.s,entry);
     if (s.kind === 'permission-controls' && this.permissionOpening?.has(row.ask))
       s = {...s, ctls:s.ctls.map(c => /^ask-rule-/.test(c.id) ? {...c,label:"Opening…",disabled:true} : c)};
-    const stale=row.owner===this.workerCards ? inboxSnapshot(shared).phase!=="ready"||row.ask.stale : this.askRead?.phase==="stale"||this.askRead?.phase==="error";
     // Checking is a neutral status-only card, not a stale actionable card.
     if(!stale&&!this.machine&&approvalChecking(row.ask.approval)&&s.kind!=="permission-controls")return s===row.s?row:{...row,s};
     return !current ? {...row,s:unavailablePermissionStrip(s,stale)} : s === row.s ? row : {...row,s};
@@ -7612,10 +7636,13 @@ export default class Chat extends View {
           return inRender(()=>{
             // A deferred frame owes the host one element per requested row even
             // after a newer snapshot commits. Painting is not an approval action.
-            if(!this.historyVisible(prepared))return Array.from({length:range.end-range.start},(_,j)=>
+            const presentation = this.presentationState?.();
+            if(!this.historyVisible(prepared,presentation))return Array.from({length:range.end-range.start},(_,j)=>
               div().w_full().h(sizes[range.start+j]).overflow_hidden());
-            const permissionCurrent = paintedPermissions.get("authority")===this.decisionRevision&&this.permissionContextCurrent(prepared);
-            if(this.historyCurrent(prepared)){
+            const context = this.historyContext(presentation);
+            const permissionCurrent = paintedPermissions.get("authority")===this.decisionRevision&&this.permissionContextCurrent(prepared,presentation,context);
+            const paintPermission = this.permissionPaint(prepared,permissionCurrent,presentation);
+            if(this.historyCurrent(prepared,presentation,context)){
               this.range = range;
               if (rows.length && !(range.end > range.start)) this.blank = true;
               // Only the current layout may update the scroll estimate.
@@ -7625,11 +7652,10 @@ export default class Chat extends View {
             return rows.slice(range.start, range.end).map((x, j) => {
               try {
                 const flash = this.flash && (x.id === this.flash.id || String(x.id).startsWith(`${this.flash.id}:`));
-                const presented = this.permissionPresentation(prepared,x,permissionCurrent);
+                const {presented,live} = paintPermission(x);
                 if (x.permission) {
                   // Row eligibility is for a mouse press; the most recent paint
                   // of any strip in the same card is for its keyboard sink.
-                  const live = !!this.currentPermissionRow(prepared,x,permissionCurrent);
                   paintedPermissions.set(x.id,live);
                   paintedPermissions.set(x.blk,live);
                   if (presented.s.ctls) paintedPermissions.set(`${x.id}:actions`,presented.s.ctls.filter(c=>!c.disabled&&c.fn).map(c=>c.id));

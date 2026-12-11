@@ -47,8 +47,10 @@ export async function loadChoices(machine = null) {
   const claude=primary("claude")?.defaults??await legacyDefaults("claude"),codex=primary("codex")?.defaults??await legacyDefaults("codex");
   const icons=Object.fromEntries(["claude","codex"].map(k=>[k,{icon:prog(k)?.icon??null,tint:Boolean(prog(k)?.tint)}]));
   const {menus,permDefault,defaults}=choicesFrom({claude,codex},installed);
-  const selected=primary(defaults.agent);
-  return {catalog,menus,icons,installed,permDefault,defaults:selected?{...defaults,...catalogPick(selected)}:Object.keys(menus).length?defaults:null,profiles,codexDefaults:codex};
+  const selected=primary(defaults.agent)??available[0];
+  const exactDefault=selected?choicesFrom({[selected.agent]:selected.defaults},{claude:selected.agent==="claude",codex:selected.agent==="codex"}).defaults:null;
+  const choice=selected?{...exactDefault,...catalogPick(selected),installation:null}:null;
+  return {catalog,menus,icons,installed,permDefault,defaults:choice,profiles,codexDefaults:codex};
 
 }
 
@@ -91,7 +93,9 @@ function choose(coord, agentKey, id) {
   const { sel, data } = coord;
   const m = data.menus[agentKey]?.models?.find((x) => x.id === id);
   if (!m) return;
-  const next = { ...sel, agent: agentKey, model: id, ...(agentKey !== sel.agent ? { profile: null, installation:null } : {}) };
+  const primary=data.profiles?.find(p=>p.id===builtinProfile(agentKey)&&!catalogIssue(data.catalog,catalogPick(p)));
+  if(agentKey!==sel.agent&&!primary)return;
+  const next = { ...sel, agent: agentKey, model: id, ...(agentKey !== sel.agent ? { profile:primary.id, installation:null } : {}) };
   if (next.effort && !m.efforts.includes(next.effort)) next.effort = null;
   if (!m.fast) next.fast = false;
   if (agentKey !== sel.agent) next.perm = permAcross(sel.perm, agentKey, data.permDefault);
@@ -148,15 +152,15 @@ export function settingsRows(t, coord, opts = {}, cx = null) {
 // Shared account choices for Settings, New space and a not-yet-started Chat.
 export function accountOptions(data){
   return (data?.profiles??[]).filter(x=>!catalogIssue(data.catalog,catalogPick(x))).map(x=>({
-    id:x.id,label:`${agent.NAMES[x.agent]} · ${x.name??x.id} · ${data.catalog.installations.find(i=>i.id===x.installation)?.name??x.installation}`
+    id:x.id,label:`${agent.NAMES[x.agent]} · ${x.name??x.id}`
   }));
 }
 export function chooseProfile(data,previous,id){
   const profile=data?.profiles?.find(x=>x.id===id);
   if(!profile||catalogIssue(data.catalog,catalogPick(profile)))return previous;
   const changed=profile.agent!==previous.agent;
-  if(!changed&&choiceIssue(data,previous))return {...previous,...catalogPick(profile)};
-  return {...previous,...catalogPick(profile),model:profile.defaults?.model??profile.menu?.models[0]?.id??null,
+  if(!changed&&choiceIssue(data,previous))return {...previous,...catalogPick(profile),installation:null};
+  return {...previous,...catalogPick(profile),installation:null,model:profile.defaults?.model??profile.menu?.models[0]?.id??null,
     effort:profile.defaults?.effort??null,fast:false,
     perm:changed?permAcross(previous.perm,profile.agent,data.permDefault):previous.perm};
 }
@@ -167,7 +171,19 @@ function applyReply(coord, cx) {
   if (!reply || reply.key !== coord.key || reply.at === coord.pickAt || !cx) return;
   coord.pickAt = reply.at;
   cx.timer.after(0, (cx) => {
-    if (reply.field === "settings" && coord.data.menus[reply.value?.agent]) coord.sel = { ...reply.value };
+    if(reply.field==="settings"&&coord.data.menus[reply.value?.agent]){
+      const next={...reply.value},changed=next.agent!==coord.sel?.agent;
+      if(changed&&!next.profile){
+        const primary=coord.data.profiles?.find(p=>p.id===builtinProfile(next.agent)&&!catalogIssue(coord.data.catalog,catalogPick(p)));
+        if(primary){next.profile=primary.id;next.installation=null;coord.sel=next;}
+      }else if(!next.profile&&!coord.sel?.profile){
+        // A legacy selection is retained until the person deliberately
+        // configures it. Such a new model/permission choice uses an exact
+        // default profile only; never choose a different named account.
+        const primary=coord.data.profiles?.find(p=>p.id===builtinProfile(next.agent)&&!catalogIssue(coord.data.catalog,catalogPick(p)));
+        if(primary)coord.sel={...next,profile:primary.id,installation:null};
+      }else coord.sel=next;
+    }
     if (reply.field === "model") { const [a, ...id] = String(reply.value).split(":"); choose(coord, a, id.join(":")); }
     if(reply.field==="profile")coord.sel=chooseProfile(coord.data,coord.sel,reply.value);
     if (reply.field === "perm") coord.sel = { ...coord.sel, perm: reply.value };

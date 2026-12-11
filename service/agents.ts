@@ -124,18 +124,21 @@ export class Agents {
     const profiles: any[]=[];
     for(let i=0;i<catalog.profiles.length;i+=4) profiles.push(...await Promise.all(catalog.profiles.slice(i,i+4).map(async p=>{
       let available=p.available&&p.enabled&&p.capabilities.managed;
-      let menu=(data.menus as any)[p.agent]??null;
+      let menu=(data.menus as any)[p.agent]??null,defaultPick:any=null;
       if(available){
         const defaults=await sh(this.hub,DEFAULTS,['defaults',p.agent,p.home,''],machine).catch(()=>null);
-        if(defaults?.code===0)menu=menuFor(p.agent,parseDefaults(p.agent,defaults.stdout));
+        if(defaults?.code===0){const exact=parseDefaults(p.agent,defaults.stdout);menu=menuFor(p.agent,exact);defaultPick=choicesFrom({[p.agent]:exact},{claude:p.agent==="claude",codex:p.agent==="codex"}).defaults;}
         else available=false;
       }
-      const {home,...publicProfile}=p; return {...publicProfile,available,menu};
+      const {home,...publicProfile}=p; return {...publicProfile,available,menu,defaultPick};
     })));
     // Role selection needs IDs and capabilities, not local account or executable paths.
     const publicCatalog={version:catalog.version,installations:catalog.installations.map(i=>({id:i.id,name:i.name,agent:i.agent,available:i.available,enabled:i.enabled,capabilities:i.capabilities})),
-      profiles:profiles.map(({menu,...row})=>row)};
-    return {...data,defaults:installed.codex||installed.claude?data.defaults:null,catalog:publicCatalog,profiles,picks:this.picks()};
+      profiles:profiles.map(({menu,defaultPick,...row})=>row)};
+    const preferred=(k:string)=>profiles.find(p=>p.agent===k&&p.id===`builtin-${k}-default`&&p.available)??profiles.find(p=>p.agent===k&&p.available);
+    const selected=preferred(data.defaults.agent)??profiles.find(p=>p.available);
+    const defaults=selected?.defaultPick?{...selected.defaultPick,profile:selected.id,installation:null}:null;
+    return {...data,defaults,catalog:publicCatalog,profiles:profiles.map(({defaultPick,...p})=>p),picks:this.picks()};
   }
 
   /** What each CLI offers on a machine (null: here), as the restart sheet lists them. */

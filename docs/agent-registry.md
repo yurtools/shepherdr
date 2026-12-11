@@ -1,67 +1,98 @@
-# Agent installations and accounts
+# Agent profiles and adapters
 
-Open **Settings → Agents** to manage the machine-local catalog and pick accounts
-for the Assistant, Feature Assistant, Worker, Reviewer and backup roles. The
-catalog separates three things:
+Open **Agents** in the bottom-left sidebar (between Settings and Shepherdr)
+or the web sidebar footer. This is the machine-local catalog. The desktop
+manager can select a connected owner machine. **Shepherdr → Agents** and
+**Space settings → Agents** choose profiles for each managed role. The top-left
+`+` menu uses the same profile catalog.
 
-- **Provider:** a supported managed adapter (Codex or Claude Code).
-- **Installation:** a stable ID and display name for an executable; multiple
-  installations of a provider can exist.
-- **Account:** a stable ID, installation and existing provider configuration home.
-  Several accounts can use the same executable.
+## one profile, one selection
 
-## Setup
+A profile combines a stable ID, display name, explicit provider adapter,
+executable, optional configuration home, literal arguments and enabled state.
+There is no separate installation or account form. Copy prepares a new draft
+with a new ID; change the executable, home or arguments before saving. The
+catalog rejects duplicate canonical definitions and names. Verify does not
+start a working agent. Remove retires a profile ID and does not delete the
+executable, account home, credentials or conversation files. Built-ins may be
+disabled but not removed. Copy/Import/Export are available in the manager
+(native JSON export goes to the clipboard, web export also offers a file).
 
-1. Use the built-in installation, or add an installation with an absolute path
-   ending in the supported command name (`codex` or `claude`). Other launchers
-   remain terminal-only under **+ → Manage…**.
-2. Select **Probe metadata** (native) or **Verify** (web). This checks local
-   version/capability metadata in a private temporary home. It does not send a
-   task or sign in. A custom installation must pass verification for managed use.
-3. Add an account using its existing absolute configuration directory. Sign in
-   separately through the provider CLI for that directory; Herdr does not collect,
-   copy or manage credentials.
-4. Choose the account in a role's model menu, at Everywhere or the desired
-   space. The space's explicit selection overrides the inherited choice.
+Example native profile (the absolute folder must exist and be signed in
+separately through the provider):
 
-The catalog is stored in `~/.config/herdr-app/data/agent-profiles.json` (version
-2, with existing named Codex IDs retained). The role setting stores stable
-provider, installation and account IDs, not credentials or account paths.
-Linked spaces resolve on their owner; web catalog editing is local to the
-serving owner. Native settings can manage a connected owner when available.
+```json
+{
+  "id": "codex-work",
+  "name": "Codex Work",
+  "adapter": "codex-native",
+  "executable": "codex",
+  "home": "/path/to/codex-work",
+  "args": [],
+  "enabled": true
+}
+```
 
-Editing and disabling entries are non-destructive. Neither action starts or
-stops a session or deletes an account home. An unavailable explicit selection
-blocks affected new launches instead of silently using another login.
-Existing unmarked default launches retain their previous compatibility behavior.
+Native adapters do not accept arbitrary extra arguments: use the role model,
+reasoning and permission settings instead. Multiple distinct executable paths
+can use the same account home; distinct homes can share one executable.
 
-## Approval capabilities
+| Adapter | Availability in this slice |
+| --- | --- |
+| Codex (native) | Existing managed Chat, account, review, permissions and recovery paths |
+| Claude Code (native) | Existing managed Chat, account, hook and recovery paths |
+| ACP (generic) | Save a profile; Verify may negotiate protocol metadata in offline isolation. Managed runtime launch is not yet available. |
+| Terminal | Literal executable and argument vector; no managed question, account or review claims |
 
-**Native Auto-review** is distinct from **Independent review** and execution
-**Permissions**. It is offered for installations with verified native review
-capability. Codex verification checks its own generated approval schema for
-`auto_review`; a version string alone is insufficient. Claude Code currently
-has no verified native review adapter. A general/space default can express
-native review intent across mixed providers: unsupported registered installations
-apply matching saved rules, then ask the person for unmatched requests. The
-effective choice is shown per role. Native review is enabled at launch, not by
-changing settings on an already-running provider.
+Generic terminal profiles need no home. ACP profiles can record an existing
+home but this does not prove a provider-specific binding. Example:
 
-Independent review continues to use the original space's configured Reviewer
-with its isolated review policy, not the owning Assistant's running process.
+```json
+{
+  "id": "goose-local",
+  "name": "Goose Local",
+  "adapter": "acp",
+  "executable": "goose",
+  "home": "/path/to/goose-config",
+  "args": ["acp"],
+  "enabled": true
+}
+```
+
+ACP is one adapter, not the maximum native feature set. Profile feature requests
+are metadata; the actual implemented and negotiated provider capabilities remain
+authoritative. No JSON flag grants native Auto-review or changes permissions.
+Verify of ACP runs only the exact standard ACP metadata invocation in a private
+offline environment where supported. An ACP handshake does not establish that a
+real managed session, questions or permission routing work. See
+[ACP question pilot](acp-question-pilot.md).
+
+A proprietary agent can use the Terminal adapter immediately (home null) or a
+verified compatible adapter once supported. Native and web + resolve the
+selected profile from the workspace owner; unavailable profiles do not launch.
+Do not put credentials into exported JSON or arguments.
+
+## Legacy compatibility and approval capability
+
+The v3 *public* profile API bridges the existing owner-local
+`~/.config/herdr-app/data/agent-profiles.json` version 2 representation. It
+preserves legacy native profile IDs and exact installation bindings internally,
+and projects previous custom launcher manifests without rewriting their source
+files on read. New role choices reference a stable profile ID. An earlier role
+that specified an installation retains its exact historical constraint; if it
+changes, explicitly select the profile again. A running process retains its
+original launch identity, home and executable. No automatic cross-account or
+cross-executable resume. Old linked owners can still supply their v2 catalog.
+
+**Native Auto-review** remains separate from Independent review and execution
+Permissions. Verified native Codex metadata must advertise native review;
+Claude and generic adapters do not infer that capability. A general or space
+native intent for an unsupported registered launch checks saved rules and
+returns unmatched requests to the person. Changing a setting does not change
+a running agent. Existing pre-registry compatibility behavior is retained.
 See [approval modes](approvals.md).
 
-## Compatibility and recovery
-
-Registered starts bind the executable and provider configuration home explicitly
-(`CODEX_HOME` or `CLAUDE_CONFIG_DIR`). Managed history and recovery require the
-original account and session evidence; they do not resume into another account.
-A missing or changed binding fails visibly. Old automatic shell-paste recovery
-of a marked launch, and new registered linked Feature launches that cannot
-verify their binding end-to-end, are refused before dispatch. Legacy supported
-linked Feature paths remain unchanged. The Sessions view indexes local Codex and Claude recordings from exact account
-homes, including disabled entries whose logs remain available. Closed recordings
-open as view-only Chat with Find, without running the provider. Some live account proofs require Linux
-process metadata. Unsupported or unverifiable paths remain terminal/manual
-rather than silently guessing. This change does not migrate existing processes
-or authenticate provider accounts.
+Managed history and recovery continue to require exact native session evidence.
+Closed Codex and Claude recordings open read-only with Find. Disabled accounts
+can retain indexed history; removed accounts may no longer be indexed, but logs
+remain on disk. Recovery without proof fails visibly.

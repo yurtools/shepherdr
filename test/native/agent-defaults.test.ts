@@ -228,7 +228,7 @@ test('task opening selects Terminal through its header and focusing preserves an
  await openTaskThread('worker-two','T-2',null);expect(state.get('tasks.thread.termreq').terminal).toBe('worker-two');
 });
 test('ordinary and terminal-only launcher menu actions remain Terminal launches',()=>{
- const menu:any=Object.create(NewMenu.prototype);menu.agents=[{key:'codex',name:'Codex',installed:true,run:['codex']},{key:'goose',name:'Goose',installed:true,run:['goose']}];menu.catalog={chats:[],hidden_agents:[]};
+ const menu:any=Object.create(NewMenu.prototype);menu.agents=[{key:'codex',name:'Codex',installed:true,run:['codex']},{key:'goose',name:'Goose',installed:true,run:['goose']}];menu.catalog={chats:[],hidden_agents:[]};menu.menuSpace='space';
  menu.draw();handler(byId('codex')!,'on_click')!();handler(byId('goose')!,'on_click')!();
  expect(calls.filter(c=>c[0]==='tab.new').map(c=>c[1])).toEqual([{name:'Codex',space:'space',argv:['codex']},{name:'Goose',space:'space',argv:['goose']}]);
 });
@@ -675,4 +675,14 @@ test('focusing the current task in Terminal preserves its selection and pending 
  tree.active='tasks-thread-term';state.set('approval',{id:'pending',terminal:'worker-one'});
  await openTaskThread('worker-one','T-1',null);expect(calls.some(c=>c[1]?.stack==='tasks-thread-body')).toBe(false);
  expect(state.get('approval')).toEqual({id:'pending',terminal:'worker-one'});
+});
+
+test('registered + launch resolves the exact account before opening a terminal',async()=>{
+ const menu:any=Object.create(NewMenu.prototype);menu.menuSpace='space';
+ await menu.startAgent({name:'Codex Work',selection:{agent:'codex',profile:'account-two',installation:'builtin-codex'}},ss[0]);
+ const start=calls.find(c=>c[0]==='tab.new');
+ expect(start?.[1].argv).toContain('CODEX_HOME=/account-two');
+ expect(start?.[1].argv).toContain('SHEPHERDR_AGENT_PROFILE=account-two');
+ calls=[];await menu.startAgent({name:'Unavailable',selection:{agent:'codex',profile:'missing',installation:'builtin-codex'}},ss[0]);
+ expect(calls.some(c=>c[0]==='tab.new')).toBe(false);
 });

@@ -41,3 +41,39 @@ export function validateCatalogResolution(pick,result) {
     result.capabilities?.managed!==true)throw new Error('The assigned agent/account is unavailable on this machine.');
   return result;
 }
+
+// User-facing profiles use a single identity. The v2 native receipt remains an
+// internal compatibility binding until every persisted session has migrated.
+export const PROFILE_ADAPTERS = Object.freeze([
+  {id:'codex-native',name:'Codex (native)',native:true},
+  {id:'claude-native',name:'Claude Code (native)',native:true},
+  {id:'acp',name:'ACP (generic)',native:false},
+  {id:'terminal',name:'Terminal',native:false},
+]);
+export const adapterName=id=>PROFILE_ADAPTERS.find(a=>a.id===id)?.name??id;
+export function profileManifest(row){
+  return {id:row.id,name:row.name,adapter:row.adapter,executable:row.executable,home:row.home??null,args:[...(row.args??[])],
+    enabled:row.enabled!==false,...(row.features?{features:row.features}:{})};
+}
+export function validateProfileCatalog(value){
+  if(value?.version!==3||!Array.isArray(value.profiles)||value.profiles.length>512||
+    new Set(value.profiles.map(p=>p?.id)).size!==value.profiles.length||
+    value.profiles.some(p=>!p||typeof p.id!=='string'||!p.id||typeof p.name!=='string'||!PROFILE_ADAPTERS.some(a=>a.id===p.adapter)||
+      typeof p.executable!=='string'||!(p.home===null||typeof p.home==='string')||!Array.isArray(p.args)||p.args.some(a=>typeof a!=='string')||
+      typeof p.enabled!=='boolean'||typeof p.available!=='boolean'||!p.capabilities))throw new Error('Invalid agent profile catalog.');
+  return value;
+}
+export function validateFlatResolution(expected,result){
+  if(!result||result.id!==expected.id||result.adapter!==expected.adapter||result.enabled!==true||result.available!==true||
+    result.executable!==expected.executable||result.home!==expected.home||JSON.stringify(result.args)!==JSON.stringify(expected.args)||
+    typeof expected.resolvedExecutable!=='string'||!expected.resolvedExecutable.startsWith('/')||result.resolvedExecutable!==expected.resolvedExecutable||
+    !Array.isArray(result.prefix)||!result.prefix.length||!result.prefix.every(a=>typeof a==='string'))throw new Error('The selected profile changed or is unavailable.');
+  if(result.adapter==='acp')throw new Error('ACP sessions need the verified ACP integration; they cannot be launched as raw terminal input.');
+  if(result.adapter==='codex-native'||result.adapter==='claude-native'){
+    const agent=result.adapter==='codex-native'?'codex':'claude';
+    validateCatalogResolution({agent,profile:expected.profile??expected.id,installation:expected.installation},{...result,executable:result.resolvedExecutable});
+  }else if(result.adapter==='terminal'){
+    if(!result.prefix[0].startsWith('/')||result.resolvedExecutable!==result.prefix[0]||JSON.stringify(result.prefix.slice(1))!==JSON.stringify(expected.args))throw new Error('The terminal launch receipt is invalid.');
+  }else throw new Error('Unsupported agent profile adapter.');
+  return result;
+}

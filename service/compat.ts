@@ -24,6 +24,7 @@ import { mentionMatcher } from "../core/send.js";
 import * as MEc from "../core/mentions.js";
 import * as SCc from "../core/screens.js";
 import { codexChoice, permissionStatus, permissionActivity, requestHash } from "../core/asks.js";
+import { codexModalRequest } from "./codex-ask.ts";
 const { SCREEN } = SCc as any;
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -198,14 +199,16 @@ export function artifactOf(a: any, spaces: Space[], program: (addr: string) => s
 
 /** Codex's own questions (a log's ask item with its questions) as a question card: its id cq:<item id>, answered on
  *  Codex's screen (service/actions.ts, core/asks.js codexSteps). */
-export function codexQuestion(x: any, key: string): Question {
+export function codexQuestion(x: any, key: string, request?:ReturnType<typeof codexModalRequest>): Question {
   const qs: any[] = x.questions ?? [];
+  if(request===null||!qs.length)return {id:`cq:${x.id}`,title:"Answer in Terminal",kind:"Question",to:key,choices:[],terminal:true,terminalOnly:true,noNote:true};
+  const binding=request?{questionRevision:request.revision,questionRequest:request as Question["questionRequest"]}:{};
   const choices = (q: any) => q.choices.map(codexChoice);
   // no note: its picker has nowhere for one beside a pick
   if (qs.length > 1)
-    return { id: `cq:${x.id}`, title: `${qs.length} questions`, kind: "Question", to: key, choices: [], other: true, noNote: true,
+    return { ...binding,id: `cq:${x.id}`, title: `${qs.length} questions`, kind: "Question", to: key, choices: [], other: true, noNote: true,
       parts: qs.map((q) => ({ title: q.text, header: q.header || undefined, choices: choices(q) })) };
-  return { id: `cq:${x.id}`, title: qs[0].text, kind: "Question", to: key, other: true, noNote: true, choices: choices(qs[0]) };
+  return { ...binding,id: `cq:${x.id}`, title: qs[0].text, kind: "Question", to: key, other: true, noNote: true, choices: choices(qs[0]) };
 }
 
 // A snapshot is a complete task/space observation. Index its rows, never
@@ -466,13 +469,15 @@ export class Compat {
   question(a: any, key: string): Question {
     const w = a.words, freshness = { ...(a.stale ? { inventoryStale: true } : {}), ...(a.inventoryRevision ? { inventoryRevision: a.inventoryRevision } : {}) };
     if (w.kind === "questions") {
+      const binding={...(a.questionRevision?{questionRevision:a.questionRevision}:{}),...(a.question?{questionRequest:a.question}:{})};
+      if(w.terminalOnly||!w.questions?.length)return {...freshness,...binding,id:a.id,title:"Answer in Terminal",kind:"Question",to:key,choices:[],terminal:true,terminalOnly:true,noNote:true};
       const q = w.questions[0];
       const choices = (x: any) => x.options.map((o: any) => ({ label: o.name, ...(o.description ? { description: o.description } : {}), ...(o.recommended ? { recommended: true } : {}), ...(o.preview ? { preview: o.preview } : {}) }));
       // several questions: one card with a step for each, then one to check the answers (3.0's card)
       if (w.questions.length > 1)
-        return { ...freshness, id: a.id, title: `${w.questions.length} questions`, kind: "Question", to: key, choices: [], other: true,
+        return { ...freshness,...binding, id: a.id, title: `${w.questions.length} questions`, kind: "Question", to: key, choices: [], other: true,
           parts: w.questions.map((x: any) => ({ title: x.text, header: x.header || undefined, multi: x.multi, choices: choices(x) })) };
-      return { ...freshness, id: a.id, title: q.text, kind: "Question", to: key, multi: q.multi, other: true, choices: choices(q) };
+      return { ...freshness,...binding, id: a.id, title: q.text, kind: "Question", to: key, multi: q.multi, other: true, choices: choices(q) };
     }
     // the request word for word in a code block whose fence no run of backticks in it can close; one too long to show
     // whole says so (and can't be allowed from here: service/asks.ts)
@@ -496,6 +501,22 @@ export class Compat {
   }
 
   addrOf(key: string) { return featureChat(key) ? this.features?.addr(key) ?? null : this.chats.get(key) ?? null; }
+
+  /** Human questions retain the asking address, including the exact ordinary
+   * Worker copied into its Assistant's chat. A generic/native Feature
+   * route is never a substitute for its verified owner-specific transport. */
+  canAnswerQuestion(key:string,address:string) {
+    if(featureChat(key))return false;
+    const addr=this.addrOf(key);
+    if(!addr||addr.startsWith("log:"))return false;
+    if(/\/(worker|Agent)$/.test(key)&&this.taskOf(key.replace(/\/(worker|Agent)$/,""))?.featureOwner)return false;
+    const t=(this as any).terminalsOf?.(addr),target=(this as any).terminalsOf?.(address);
+    if([t,target].some(k=>k?.labels?.["herdr.feature.start"]||k?.labels?.["herdr.feature.binding"]))return false;
+    if(addr===address)return true;
+    if(addressMachine(addr)!==addressMachine(address))return false;
+    const {spaceRows}=this.chatScope(key,t,addressMachine(addr));
+    return spaceRows.filter(r=>r.worker===address&&r.ref&&!r.featureOwner).length===1;
+  }
 
   snapshot(input: { host: string; user: string; machines: { name: string; here: boolean; state: string; coreId?: string }[]; spaces: Space[]; sections: any[]; rows: Row[]; artifacts?: any[]; settings?: SettingSection[]; off?: string[]; offPlugins?: string[]; automations?: any[]; taskReads?: Snapshot["taskReads"]; spaceReads?: Snapshot["spaceReads"]; artifactReads?: Snapshot["artifactReads"] }): Snapshot {
     const { host, spaces, rows } = input;
@@ -931,11 +952,11 @@ export class Compat {
     }
     // what the agent asks now, as cards at the end of its chat
     for (const a of addr && !featureChat(key) && !scopedWorker ? this.asks?.of(addr) ?? [] : []) messages.push({ id: `ask:${a.id}`, who: "agent", at: a.at, question: this.question(a, key) });
-    if (codexCard) messages.push({ id: `ask:cq:${codexCard.id}`, who: "agent", at: codexCard.at ?? this.observedAt(reader, `ask:${codexCard.id}`), question: codexQuestion(codexCard, key) });
+    if (codexCard) messages.push({ id: `ask:cq:${codexCard.id}`, who: "agent", at: codexCard.at ?? this.observedAt(reader, `ask:${codexCard.id}`), question: codexQuestion(codexCard, key,codexModalRequest(addr??"",reader,t,codexCard)) });
     for(const row of this.codexQuestions?.snapshot().rows??[]) {
       if(row.address!==addr&&row.owner!==addr)continue;
       const question:Question={id:row.id,title:row.question.text,kind:'Question',to:key,choices:row.question.choices.map(codexChoice),
-        other:true,noNote:true,asyncCodex:true,...(row.address!==addr&&row.task?{by:{ref:row.task.ref,title:row.task.title,chat:`t:${row.address}`}}:{})};
+        other:true,noNote:true,asyncCodex:true,questionRevision:row.questionRevision,...(row.request?{questionRequest:row.request as Question["questionRequest"]}:{}),...(row.address!==addr&&row.task?{by:{ref:row.task.ref,title:row.task.title,chat:`t:${row.address}`}}:{})};
       if(row.state==='open')messages.push({id:`ask:${row.id}`,who:'agent',at:row.at,question});
       else messages.push({id:`ask:${row.id}`,who:'agent',at:row.at,ended:`${row.task?.ref??'Codex'} · ${row.question.text} · ${
         row.state==='sending'?'Sending reply…':row.state==='sent'?'Reply sent; waiting for Codex to record it.':row.state==='answered'?'Answered':row.state==='dismissed'?'Dismissed in Herdr':row.error??'Delivery uncertain; check the original conversation.'}`});

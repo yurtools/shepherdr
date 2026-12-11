@@ -75,6 +75,57 @@ class AgentRegistry(unittest.TestCase):
     def find(self, data, group, key):
         return next(r for r in data[group] if r['id']==key)
 
+    def test_create_is_not_an_upsert_and_duplicate_names_binaries_homes_are_rejected(self):
+        self.install();self.account()
+        before=R.registry_path(self.app).read_bytes()
+        for command,payload in [
+            ('add-installation',{'id':'nightly','name':'Different','agent':'codex','executable':str(self.exe)}),
+            ('add-installation',{'id':'another','name':'Other installation','agent':'codex','executable':str(self.stock_codex)}),
+            ('add-installation',{'id':'another','name':'Unique install','agent':'codex','executable':str(self.exe)}),
+            ('add-account',{'id':'nightly-account','name':'Different','agent':'codex','installation':'nightly','home':str(self.named)}),
+            ('add-account',{'id':'another-account','name':'Different','agent':'codex','installation':'nightly','home':str(self.named)}),
+            ('add-account',{'id':'another-account','name':'other ACCOUNT','agent':'codex','installation':'nightly','home':str(self.primary)}),
+        ]:
+            with self.subTest(command=command,payload=payload),self.assertRaises(R.RegistryError):R.dispatch(command,payload,self.app)
+            self.assertEqual(R.registry_path(self.app).read_bytes(),before)
+
+    def test_remove_is_metadata_only_and_retired_ids_never_rebind(self):
+        self.install();self.account()
+        kept=self.named/'recording.jsonl';kept.write_text('synthetic conversation')
+        before=R.registry_path(self.app).read_bytes()
+        for command,key in [('remove-installation','nightly'),('remove-installation','builtin-codex'),('remove-account','builtin-codex-default')]:
+            with self.assertRaises(R.RegistryError):R.dispatch(command,{'id':key},self.app)
+            self.assertEqual(R.registry_path(self.app).read_bytes(),before)
+        result=R.dispatch('remove-account',{'id':'nightly-account'},self.app)
+        self.assertFalse(any(p['id']=='nightly-account' for p in result['profiles']))
+        self.assertEqual(kept.read_text(),'synthetic conversation')
+        with self.assertRaises(R.RegistryError):self.account()
+        with self.assertRaises(R.RegistryError):R.resolve(self.pick(),self.app)
+        R.dispatch('remove-installation',{'id':'nightly'},self.app)
+        self.assertTrue(self.exe.exists())
+        with self.assertRaises(R.RegistryError):self.install()
+
+    def test_custom_json_manifest_uses_literal_argv_and_existing_programs_catalog(self):
+        self.app.mkdir()
+        marker=self.temp/'called'
+        exe=self.bin/'proprietary';exe.write_text('#!/bin/sh\ntouch '+str(marker)+'\n');exe.chmod(0o700)
+        programs=self.app/'programs.json';programs.write_text(json.dumps({'programs':{'legacy':{'name':'Legacy','run':['legacy']}},'unrelated':1}))
+        manifest={'id':'custom-work','name':'Proprietary agent','adapter':'terminal','executable':str(exe),'args':['--name','one two']}
+        result=R.dispatch('terminal-add',manifest,self.app);self.assertEqual(result['agents'][0]['args'],manifest['args'])
+        self.assertTrue(result['agents'][0]['available']);self.assertFalse(marker.exists())
+        self.assertEqual(json.loads(programs.read_text())['programs']['custom-work']['run'],[str(exe),'--name','one two'])
+        before=programs.read_bytes()
+        for value in [manifest,{**manifest,'id':'custom-duplicate'},{**manifest,'id':'custom-duplicate','name':'Another'},
+                      {**manifest,'id':'custom-false','adapter':'codex'},{**manifest,'id':'custom-false','capabilities':{'nativeReview':True}}]:
+            with self.assertRaises(R.RegistryError):R.dispatch('terminal-add',value,self.app)
+            self.assertEqual(programs.read_bytes(),before)
+        changed=R.dispatch('terminal-edit',{**manifest,'name':'Renamed'},self.app)
+        self.assertEqual(changed['agents'][0]['name'],'Renamed')
+        R.dispatch('terminal-remove',{'id':'custom-work'},self.app)
+        self.assertEqual(R.dispatch('terminal-list',{},self.app)['agents'],[])
+        self.assertEqual(json.loads(programs.read_text()),{'programs':{'legacy':{'name':'Legacy','run':['legacy']}},'unrelated':1})
+        self.assertFalse(marker.exists());self.assertTrue(exe.exists())
+
     def test_virtual_defaults_read_only_no_provider_or_auth_access(self):
         auth=self.primary/'auth.json';auth.write_text('synthetic unpublished data')
         with mock.patch.object(R.subprocess,'Popen',side_effect=AssertionError('list cannot probe')) as spawn:

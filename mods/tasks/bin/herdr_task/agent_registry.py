@@ -206,7 +206,20 @@ def read_store(root=None):
         all_keys.update(keys)
     data.setdefault('installations', [])
     data.setdefault('profiles', [])
+    retired=data.get('retiredIds', [])
+    if not isinstance(retired,list) or len(retired)>4096 or len(set(ident(x) for x in retired))!=len(retired) or all_keys.intersection(retired):
+        fail('Invalid retired registry IDs.')
+    validate_flat_store(data)
     return data
+
+
+def validate_flat_store(data):
+    if 'flatVersion' not in data and 'flatProfiles' not in data:return
+    from . import agent_profiles
+    generic=set(agent_profiles.read_generic(data))
+    installs,profiles=normalized_rows(data)
+    if generic.intersection(set(installs)|set(profiles)|set(data.get('retiredIds',[]))):
+        fail('A flat profile ID conflicts with the native catalog.')
 
 
 def stamp(st):
@@ -377,6 +390,7 @@ def locked(root):
 
 def write_store(data, root):
     path = registry_path(root)
+    validate_flat_store(data)
     data['version'] = VERSION
     # Materialize legacy defaults on an explicit registry write, preserving
     # original paths and unknown safe fields (no migration on reads).
@@ -420,18 +434,27 @@ def saved_row(data, group, key, fallback):
     return next((x for x in data[group] if x['id'] == key), fallback)
 
 
-def save_installation(data, payload):
+def save_installation(data, payload, adding=False):
     fields(payload, ('id', 'name', 'agent', 'executable', 'enabled'))
     key, agent = ident(payload.get('id')), provider(payload.get('agent'))
     installs, profiles = normalized_rows(data)
     previous = installs.get(key)
+    if key in data.get('retiredIds', []):fail('This ID was removed; choose a new ID.')
+    if adding and key in (installs.keys() | profiles.keys()):fail('That registry ID already exists. Edit it explicitly.')
     if previous and previous['agent'] != agent:
         fail('An installation ID cannot change providers.')
     raw = saved_row(data, 'installations', key, previous or {})
     updated = {**raw, **payload}
     row = check_installation(updated)
-    if not binary(agent, row['executable']):
-        fail('The selected executable is unavailable or not executable.')
+    receipt=binary(agent, row['executable'])
+    if not receipt:fail('The selected executable is unavailable or not executable.')
+    for other in installs.values():
+        if other['id']==key:continue
+        if other['name'].strip().casefold()==row['name'].strip().casefold() and (not previous or previous['name']!=row['name']):
+            fail('An installation with that name already exists.')
+        if other['agent']==agent and (not previous or previous['executable']!=row['executable']):
+            candidate=binary(agent,other['executable'])
+            if candidate and receipt['resolved']==candidate['resolved']:fail('That executable is already registered. Add an account instead.')
     if key in profiles:
         fail('An installation and account cannot share an ID.')
     if previous and row['executable'] != previous['executable']:
@@ -439,11 +462,13 @@ def save_installation(data, payload):
     upsert(data, 'installations', {**updated, **row})
 
 
-def save_account(data, payload):
+def save_account(data, payload, adding=False):
     fields(payload, ('id', 'name', 'agent', 'home', 'installation', 'enabled'))
     key, agent = ident(payload.get('id')), provider(payload.get('agent'))
     installs, profiles = normalized_rows(data)
     previous = profiles.get(key)
+    if key in data.get('retiredIds', []):fail('This ID was removed; choose a new ID.')
+    if adding and key in (installs.keys() | profiles.keys()):fail('That registry ID already exists. Edit it explicitly.')
     if previous and previous['agent'] != agent:
         fail('An account ID cannot change providers.')
     if key in installs:
@@ -455,6 +480,12 @@ def save_account(data, payload):
         fail('The account must belong to an installation for the same provider.')
     if not (os.path.isdir(row['home']) and os.access(row['home'], os.R_OK | os.X_OK)):
         fail('Choose an existing account directory. The registry does not create auth homes.')
+    for other in profiles.values():
+        if other['id']==key or other['agent']!=agent:continue
+        if other['name'].strip().casefold()==row['name'].strip().casefold() and (not previous or previous['name']!=row['name']):
+            fail('An account with that provider and name already exists.')
+        if other['installation']==row['installation'] and other['home']==row['home'] and (not previous or any(previous[k]!=row[k] for k in ('installation','home'))):
+            fail('That account directory is already registered for this installation.')
     upsert(data, 'profiles', {**raw, **row})
 
 
@@ -467,6 +498,22 @@ def disable(data, group, payload):
         fail('The registry entry is unavailable.')
     raw = saved_row(data, group, key, row)
     upsert(data, group, {**raw, 'enabled': False})
+
+
+def remove(data, group, payload):
+    fields(payload, ('id',))
+    key=ident(payload.get('id'))
+    installs,profiles=normalized_rows(data)
+    row=(installs if group=='installations' else profiles).get(key)
+    if not row:fail('The registry entry is unavailable.')
+    if key in {builtin(p) for p in PROVIDERS}|{default_profile(p) for p in PROVIDERS}:
+        fail('Built-in entries can be disabled, not removed.')
+    if group=='installations' and any(p['installation']==key for p in profiles.values()):
+        fail('Remove or reassign the installation’s accounts first.')
+    retired=data.setdefault('retiredIds',[])
+    if len(retired)>=4096:fail('The retired registry ID limit has been reached.')
+    retired.append(key)
+    data[group]=[r for r in data[group] if r['id']!=key]
 
 
 def version_banner(agent, output):
@@ -590,6 +637,14 @@ def probe(payload, root=None):
             fail('The installation changed during the probe. Try again.')
         raw = saved_row(data, 'installations', key, row)
         upsert(data, 'installations', {**raw, 'probe': result})
+        # One explicit metadata observation proves this exact binary
+        # fingerprint, independent of the account using it.
+        for other in normalized_rows(data)[0].values():
+            if other['id']==key or other['agent']!=row['agent']:continue
+            observed=binary(other['agent'],other['executable'])
+            if observed and observed['fingerprint']==receipt['fingerprint']:
+                raw=saved_row(data,'installations',other['id'],other)
+                upsert(data,'installations',{**raw,'probe':result})
         write_store(data, root)
     return catalog(root)
 
@@ -629,14 +684,36 @@ def dispatch(command, payload=None, root=None):
         return probe(payload, root)
     if command == 'approval-argv':
         return approval_argv(payload)
-    if command not in ('save-installation', 'save-account', 'disable-installation', 'disable-account'):
+    if command.startswith('profile-'):
+        from . import agent_profiles
+        return agent_profiles.dispatch(command,payload,root)
+    if command.startswith('terminal-'):
+        from . import terminal_agents,agent_profiles
+        if command=='terminal-list':return terminal_agents.dispatch(command,payload,root_path(root))
+        # Compatibility writes must not resurrect retired flat IDs or edit a
+        # legacy manifest already overlaid by the flat profile manager.
+        with locked(root):
+            data=read_store(root)
+            key=ident(payload.get('id')) if isinstance(payload,dict) else fail('Invalid launcher definition.')
+            installs,accounts=normalized_rows(data)
+            if key in set(installs)|set(accounts)|set(agent_profiles.read_generic(data))|set(data.get('retiredIds',[])):
+                fail('That launcher ID belongs to the flat profile registry or was retired.')
+            return terminal_agents.dispatch(command,payload,root_path(root))
+    if command not in ('add-installation','add-account','save-installation', 'save-account', 'disable-installation', 'disable-account','remove-installation','remove-account'):
         fail('Unknown agent registry operation.')
     with locked(root):
         data = read_store(root)
-        if command == 'save-installation':
-            save_installation(data, payload)
-        elif command == 'save-account':
-            save_account(data, payload)
+        if command in ('add-installation','save-installation','add-account','save-account'):
+            from . import terminal_agents
+            key=ident(payload.get('id')) if isinstance(payload,dict) else fail('Invalid registry definition.')
+            if key in terminal_agents.read(root_path(root)/'programs.json')['programs']:
+                fail('That ID belongs to an existing terminal launcher.')
+        if command in ('add-installation','save-installation'):
+            save_installation(data, payload, command=='add-installation')
+        elif command in ('add-account','save-account'):
+            save_account(data, payload, command=='add-account')
+        elif command.startswith('remove-'):
+            remove(data,'installations' if command=='remove-installation' else 'profiles',payload)
         else:
             disable(data, 'installations' if command == 'disable-installation' else 'profiles', payload)
         write_store(data, root)
@@ -646,7 +723,7 @@ def dispatch(command, payload=None, root=None):
 def cli(args):
     try:
         if not 1 <= len(args) <= 2 or len(args) == 2 and len(args[1].encode()) > MAX_REQUEST:
-            fail('Use agent-catalog <list|resolve|save-installation|save-account|disable-installation|disable-account|probe|approval-argv> [JSON].')
+            fail('Use agent-catalog <operation> [JSON].')
         payload = loads(args[1]) if len(args) == 2 else {}
         print(json.dumps(dispatch(args[0], payload), ensure_ascii=False, allow_nan=False))
         return 0

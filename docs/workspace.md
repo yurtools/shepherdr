@@ -214,7 +214,7 @@ not been automated or asserted by the local browser fixtures.
 Launchers and space roles have different support. **+** can open other installed CLIs
 in terminals, while full Chat and Assistant/Feature/Worker/Reviewer selection currently
 supports Codex and Claude Code. Kimi and OpenCode role adapters are not implemented;
-named accounts for Codex and Claude are managed in Settings → Agents. Adding a launcher does not add a space-role adapter.
+named accounts for Codex and Claude are managed in the standalone Agents entry. Adding a launcher does not add a space-role adapter.
 
 If a launcher says **Not installed** while its command works in a terminal, the desktop
 app may have a different executable search path. Set an absolute executable path in
@@ -282,9 +282,8 @@ at that line (and column, when given). Web links open in the system browser.
 
 ## Managed agent installations and accounts
 
-Use **Settings → Agents** to add or edit installations and named accounts for
-Codex and Claude Code. Choose an installed executable, verify metadata, then
-reference an existing provider configuration directory. Accounts stay on their
+Use the bottom-left **Agents** manager to add, copy, edit or remove profiles for
+Codex and Claude Code. Choose an adapter and executable, then reference an existing provider configuration directory and verify metadata. Accounts stay on their
 owning machine; credentials are never stored in the catalog. See the
 [agent registry guide](agent-registry.md) for setup and compatibility.
 

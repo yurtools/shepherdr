@@ -2,10 +2,12 @@ import { launcherAgents } from "./workspace-store.js";
 import { workspaceCall, startFeature, REMOTE_FEATURES_ENABLED } from "./features.js";
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { theme, knownAgents, run, setShared, openOverlay, closeOverlay, props, window, keys } from "herdr";
+import { theme, knownAgents, run, hc, setShared, openOverlay, closeOverlay, props, window, keys } from "herdr";
 import { spaces, panes, inRender } from "./live.js";
 import { coordinatorTab, hasRunningAssistant, requestCoordinator } from "./coordinator.js";
-import { H, TEXT, RADIUS } from "./ui.js";
+import { H, TEXT, RADIUS, toast } from "./ui.js";
+import { catalog, catalogCall, profilePick, flatCatalog, flatProfilePick } from "./agent.js";
+import { remoteConnection } from "./core/remote-session.js";
 // The rows' words, the Assistant's row and the agents offered: core/menus.js (the web app's + menu reads the same).
 import { NEW_MENU, assistantRow, agentChoices, agentHint } from "./core/menus.js";
 
@@ -32,11 +34,66 @@ export default class NewMenu extends View {
     this.handle = cx.focus_handle();
     this.handle.focus();
     cx.spawn(async cx => {
-      try { this.catalog = await workspaceCall("catalog"); this.agents = await knownAgents({ on: spaces().find(s => s.active)?.machine }); }
+      const space=spaces().find(s=>s.active),machine=space?.machine??null;
+      this.menuSpace=space?.id;
+      this.ownerLink=machine?await remoteConnection(hc,machine+"/t0").catch(()=>null):null;
+      try { this.catalog = await workspaceCall("catalog"); this.agents = await knownAgents({ on: machine }); }
       catch { this.failed = true; }
       this.agents=launcherAgents(this.agents,this.catalog);
+      // One v3 owner catalog drives registered rows; old linked helpers
+      // can still supply their v2/terminal compatibility projection.
+      const generic=this.agents.filter(a=>!a.shepherdrAgentManifest&&!["codex","claude"].includes(a.key));
+      this.agents=generic.filter(a=>!a.key?.startsWith("custom-"));
+      try{
+        if(machine&&(!this.ownerLink||JSON.stringify(this.ownerLink)!==JSON.stringify(await remoteConnection(hc,machine+"/t0"))))throw new Error("The selected owner changed.");
+        const flat=await flatCatalog(machine),all=flat.profiles,rows=all.filter(p=>p.enabled);
+        if(machine&&JSON.stringify(this.ownerLink)!==JSON.stringify(await remoteConnection(hc,machine+"/t0")))throw new Error("The selected owner changed.");
+        const legacy=new Set(flat.legacyKeys??[]),ids=new Set(all.map(p=>p.id));
+        const commands=new Set(all.filter(p=>p.adapter==="terminal").map(p=>JSON.stringify([p.executable,...p.args])));
+        this.agents=generic.filter(a=>!ids.has(a.key)&&(!a.key?.startsWith("custom-")||legacy.has(a.key))&&!commands.has(JSON.stringify(a.run)));
+        this.agents.unshift(...rows.map(p=>({key:"profile:"+p.id,name:p.name,icon:p.adapter==="codex-native"?"icons/codex.svg":p.adapter==="claude-native"?"icons/claude.svg":"icons/shell.svg",installed:p.available===true&&p.adapter!=="acp",flat:p})));
+      }catch{
+        try{
+          const terminal=await catalogCall("terminal-list",null,machine);
+          const legacy=new Set(terminal.legacyKeys??[]);
+          this.agents=generic.filter(a=>!a.key?.startsWith("custom-")||legacy.has(a.key));
+          const entries=terminal.agents.map(a=>({key:a.id,name:a.name,icon:"icons/shell.svg",installed:a.available===true,run:[a.executable,...a.args],manifest:true}));
+          const commands=new Set(entries.map(a=>JSON.stringify(a.run)));
+          this.agents=this.agents.filter(a=>!commands.has(JSON.stringify(a.run)));this.agents.push(...entries);
+        }catch{}
+        try{
+          const c=await catalog(machine);
+          const accounts=c.profiles.filter(p=>p.enabled&&c.installations.find(i=>i.id===p.installation)?.enabled);
+          this.agents.unshift(...accounts.map(p=>({key:"registered:"+p.id,name:(p.agent==="codex"?"Codex":"Claude Code")+" · "+p.name,
+            icon:p.agent==="codex"?"icons/codex.svg":"icons/claude.svg",installed:p.available===true,
+            selection:{agent:p.agent,profile:p.id,installation:p.installation}})));
+        }catch{this.registryFailed=true;}
+      }
+      if(this.menuSpace!==spaces().find(s=>s.active)?.id)this.agents=[];
       cx.notify();
     });
+  }
+  async startAgent(a,space){
+    try{
+      if(!space||space.id!==this.menuSpace||spaces().find(s=>s.active)?.id!==space.id)throw new Error("The selected workspace changed.");
+      const check=async()=>{if(space.machine&&(!this.ownerLink||JSON.stringify(this.ownerLink)!==JSON.stringify(await remoteConnection(hc,space.machine+"/t0"))))throw new Error("The selected owner changed.");};
+      if(space.machine)await check();
+      let argv=a.run;
+      if(a.flat){
+        const resolved=await flatProfilePick(a.flat,space.machine??null);
+        if(spaces().find(s=>s.active)?.id!==space.id)throw new Error("The selected workspace changed.");
+        argv=[...resolved.prefix,...(resolved.adapter==="codex-native"?["--no-daemon"]:[])];
+      }
+      if(a.selection){const pick=await profilePick(a.selection,space.machine??null);if(spaces().find(s=>s.active)?.id!==space.id)throw new Error("The selected workspace changed.");argv=[...pick.launch,...(pick.agent==="codex"?["--no-daemon"]:[])];}
+      if(a.manifest){
+        const current=(await catalogCall("terminal-list",null,space.machine??null)).agents.find(r=>r.id===a.key&&r.available);
+        if(!current||JSON.stringify([current.executable,...current.args])!==JSON.stringify(argv)||spaces().find(s=>s.active)?.id!==space.id)
+          throw new Error("The custom launcher changed. Reopen the + menu.");
+      }
+      if(!argv?.length)throw new Error("Agent unavailable.");
+      if(space.machine)await check();if(spaces().find(s=>s.active)?.id!==space.id)throw new Error("The selected workspace changed.");
+      run("tab.new",{name:a.name,space:space.id,argv});
+    }catch(e){toast({title:"Agent did not open",body:String(e.message??e),level:"error"});}
   }
   row(id, icon, name, action, hint = "", enabled = true) {
     const t = theme();
@@ -55,8 +112,9 @@ export default class NewMenu extends View {
   draw() {
     const t = theme();
     const space = spaces().find(s => s.active);
-    const installed = this.agents.filter(a => a.installed && !this.catalog.hidden_agents.includes(a.key));
-    const choices = agentChoices(this.agents.filter(a=>!this.catalog.hidden_agents.includes(a.key)));
+    const visible=a=>a.flat||a.selection||a.manifest||!this.catalog.hidden_agents.includes(a.key);
+    const installed = this.agents.filter(a => a.installed && visible(a));
+    const choices = agentChoices(this.agents.filter(visible));
     // One coordinator per space: once there is one, the row goes to it. On another machine it runs there.
     const coordTab = coordinatorTab(space);
     const coordinate = () => coordTab ? run("tab.select", { id: coordTab.id }) : requestCoordinator(space);
@@ -70,7 +128,7 @@ export default class NewMenu extends View {
         const agent = /^[1-9]$/.test(e.key) ? installed[Number(e.key) - 1] : null;
         if (!agent) return;
         closeOverlay(props().overlay);
-        run("tab.new", { name: agent.name, space: space?.id, argv: agent.run });
+        void this.startAgent(agent,space);
       })
       .child(this.row("terminal", svg("icons/shell.svg").size(14), NEW_MENU.terminal, () => run("tab.new", { space: space?.id }), shortcut("tab.new")))
       .child(this.row("coordinator", svg("mods/coordinator/network.svg").size(14), aRow.label, coordinate,
@@ -81,12 +139,13 @@ export default class NewMenu extends View {
       .child(div().h(28).flex_none().px(8).flex().items_center().text_size(TEXT.label).font_medium().text_color(t.dim).child(NEW_MENU.agents))
       .child(v_flex().flex_1().min_h(0).overflow_y_scrollbar()
         .children(choices.map((a, i) => this.row(a.key, a.tint ? svg(a.icon).size(14).text_color(t.foreground) : image(a.icon).size(14), a.name,
-          () => run("tab.new", { name: a.name, space: space?.id, argv: a.run }), agentHint(a, i), a.installed)))
+          () => void this.startAgent(a,space), a.flat?.adapter==="acp"&&!a.installed?"ACP not ready":agentHint(a, i), a.installed)))
         .when(this.agents.length === 0, el => el.child(div().px(8).py(6).text_color(t.dim).child(this.failed ? NEW_MENU.failed : NEW_MENU.loading))))
       .child(div().h(1).mx(8).my(5).bg(t.border))
       .child(this.row("space", svg("mods/workspace-chrome/plus.svg").size(14), NEW_MENU.space, () => run("tabs-tasks.newspace"), shortcut("tabs-tasks.newspace") || shortcut("space.new")))
       .child(this.row("worktree", svg("mods/workspace-chrome/branch.svg").size(14), NEW_MENU.worktreeNew, () => openOverlay({ mod: "worktree", kind: "dialog", width: 460, height: 280, props: { space: space?.id, folder: panes().find(p => p.focused)?.cwd, action: "new" } }), "", Boolean(space)))
       .child(this.row("worktree-open", svg("mods/workspace-chrome/branch.svg").size(14), NEW_MENU.worktreeOpen, () => openOverlay({ mod: "worktree", kind: "dialog", width: 560, height: 480, props: { space: space?.id, folder: panes().find(p => p.focused)?.cwd, action: "open" } }), "", Boolean(space)))
-      .child(this.row("manage-launchers", svg("mods/workspace-chrome/settings.svg").size(14), "Manage…", () => openOverlay({mod:"workspace-launchers",kind:"dialog",width:940,height:740,props:{mode:"manage"}})));
+      .child(this.row("manage-launchers", svg("mods/workspace-chrome/settings.svg").size(14), "Manage agents…", () => openOverlay({mod:"shepherdr-settings",kind:"dialog",frame:"none",width:800,height:0.86,props:{registryOnly:true}})))
+      .child(this.row("manage-shortcuts",svg("mods/workspace-chrome/settings.svg").size(14),"Manage other shortcuts…",()=>openOverlay({mod:"workspace-launchers",kind:"dialog",width:940,height:740,props:{mode:"manage"}})));
   }
 }

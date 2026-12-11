@@ -10,13 +10,14 @@ import { dirname, join } from "node:path";
 import { appHome, writable } from "./paths.ts";
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
 import { sendBody, steerNow, messageBody, refusal, reactionLine, mentionedIn, taskTag } from "../core/send.js";
 import { kindOf } from "../core/chat-reader.js";
 import { remoteChatIo, remoteConnection, remoteTerminal, reopenRemote, expectedStamp, foregroundKind, sameSession, remoteFailure, REMOTE_UNREADY } from "../core/remote-session.js";
 import { discardableTurn, FIND, LOG, records } from "../core/chat-log.js";
 import { WORDS } from "../core/chat-view.js";
 import * as AGa from "../core/agents.js";
-import { answerCodex } from "./codex-ask.ts";
+import { answerCodex, codexModalRequest } from "./codex-ask.ts";
 const { sessionOf, forkArgv, liveTaskAgent, FORK_LIVE } = AGa as any;
 import * as SP from "../core/spaces.js";
 const { READ, withMove, withSection, withoutSection, withSectionName, withIcon, withMachineLook, withOrder, withMachineOrder, DELETED, deletedSection, withRestoredSection } = SP as any;
@@ -25,6 +26,7 @@ import type { Compat } from "./compat.ts";
 import { worktreeAct } from "./worktrees.ts";
 import { layoutScript } from "./layout-scripts.ts";
 import { noteFailed, noteWithdrawn, once, onceFeature, wasWithdrawn } from "./send-once.ts";
+import { readAgentCatalog, resolveAgentCatalog, catalogCommand, readAgentProfiles, resolveAgentProfile } from "./agent-catalog.ts";
 import { execTemplate, homeOf } from "./spaces.ts";
 import { pathOf } from "../core/newspace.js";
 import * as MA from "../core/machine-add.js";
@@ -251,7 +253,7 @@ function taskOf(b: any) {
   return { ref, folder, machine };
 }
 
-type Known = { kind: string; name: string; installed: boolean; run?: string[] };
+type Known = { kind: string; name: string; installed: boolean; run?: string[]; flat?: import("../web/shared/agent-catalog.ts").AgentProfile };
 /** The agents a machine has, as the window's knownAgents() gives its + menu and Switch agent: the installed ones with
  *  their command, then the first two that aren't. Only the window can ask Herdr: it keeps them in its shared
  *  "machines.stats" (lib/machines.js). Without the window, Claude Code and Codex, looked for on that machine. */
@@ -364,20 +366,25 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     const a=chat(b.chat), row=registry?.snapshot().rows.find(r=>r.id===b.question);
     if(!registry||!row||(row.address!==a&&row.owner!==a))throw new Error('This question does not belong to the current conversation.');
     if(b.terminal===true||b.talk===true)return {ok:true};
-    if(b.dismiss===true){registry.dismiss(row.id);return {ok:true};}
-    const answer=typeof b.other==='string'&&b.other.trim()?b.other:
-      Number.isInteger(b.choice)&&b.choice>=0?row.question.choices[b.choice]?.label:null;
-    if(!answer)throw new Error('Choose an answer or enter your own.');
-    await registry.answer(row.id,answer);
+    if(b.dismiss===true){registry.dismiss(row.id,b.revision);return {ok:true};}
+    await registry.answerChoice(row.id,b,b.revision);
     return {ok:true};
   }
   if (b?.type === "answer" && typeof b.question === "string" && b.question.startsWith("cq:")) {
     // Codex's own questions (compat.ts codexQuestion): answered on its screen, as a person would
     const a = chat(b.chat);
-    const item = (compat.reader?.(a)?.conv?.items ?? []).find((x: any) => x.kind === "ask" && x.id === b.question.slice(3));
-    if (!item?.questions?.length || item.closed) throw new Error("That question was answered already.");
-    const io=chatIo(hub,a,hub.terminals.get(a),compat.reader?.(a));
-    const why = await answerCodex(io.hc, a, item.questions, b);
+    const reader=compat.reader?.(a), terminal=hub.terminals.get(a);
+    const item=(reader?.conv?.items??[]).find((x:any)=>x.kind==="ask"&&x.id===b.question.slice(3));
+    if(!item?.questions?.length||item.closed)throw new Error("That question was answered already.");
+    const request=codexModalRequest(a,reader,terminal,item);
+    if(!request||b.revision!==request.revision)throw new Error("That question changed. Refresh before answering.");
+    const current=()=>{
+      if(compat.addrOf(b.chat)!==a)return false;
+      const liveReader=compat.reader?.(a), liveItem=(liveReader?.conv?.items??[]).find((x:any)=>x.kind==="ask"&&x.id===item.id);
+      return codexModalRequest(a,liveReader,hub.terminals.get(a),liveItem)?.revision===request.revision;
+    };
+    const io=chatIo(hub,a,terminal,reader);
+    const why=await answerCodex(io.hc,a,item.questions,b,request,current);
     if (why) throw new Error(why);
     return { ok: true };
   }
@@ -385,7 +392,17 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     // a hook ask's card (its id is the request's): answered as the window's card answers it
     if (!compat.asks) throw new Error("No questions here.");
     const id = str(b.question,200), hash = typeof b.hash === "string" ? str(b.hash,64) : undefined;
-    const run = () => (compat.asks as any).answer(id, { hash, choice: typeof b.choice === "number" ? b.choice : undefined,
+    const ask=compat.asks.open?.get(id);
+    const human=ask?.words?.kind==="questions";
+    if(human){
+      const a=typeof b.chat==="string"?compat.addrOf(b.chat):null;
+      if(typeof compat.canAnswerQuestion==="function"?!compat.canAnswerQuestion(b.chat,ask.terminal):a!==ask.terminal)throw new Error("This question does not belong to the current conversation.");
+      if(typeof b.revision!=="string"||b.revision.length>256)throw new Error("Refresh the question card before answering.");
+      if(b.choices!==undefined&&(!Array.isArray(b.choices)||b.choices.some((x:unknown)=>!Number.isInteger(x)))||
+         b.answers!==undefined&&(!Array.isArray(b.answers)||b.answers.length>32||b.answers.some((x:unknown)=>typeof x!=="string"||x.length>4000)))
+        throw new Error("Invalid question answer.");
+    }
+    const run = () => (compat.asks as any).answer(id, { hash, ...(human?{revision:b.revision}:{}), choice: typeof b.choice === "number" ? b.choice : undefined,
       choices: Array.isArray(b.choices) ? b.choices.filter((n: unknown) => typeof n === "number") : undefined,
       note: typeof b.note === "string" ? b.note.slice(0, 4000) : undefined, other: typeof b.other === "string" ? b.other.slice(0, 4000) : undefined,
       answers: Array.isArray(b.answers) ? b.answers.slice(0, 20).map((x: unknown) => String(x ?? "").slice(0, 4000)) : undefined,
@@ -641,10 +658,55 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     // the tab bar's + (3.0's new-menu): a terminal, or an agent, as a new tab of the space, in its folder
     const sp = compat.spaceOf(b.place);
     if (!sp) throw new Error("That space isn't here any more.");
-    const known = await knownAgents(hub, compat, sp.machine ?? null);
-    if (b.type === "tab-agents") return { ok: true, agents: known.map(({ kind, name, installed }) => ({ kind, name, installed })) };
-    const a = typeof b.kind === "string" ? known.find((x) => x.kind === b.kind && x.installed && x.run?.length) : null;
+    const machine=sp.machine??null;
+    const epoch=hub.connectionEpoch;
+    const owner=async()=>{
+      if(!machine)return null;
+      if(!hub.connected||epoch!==hub.connectionEpoch)throw new Error("The selected machine is offline.");
+      const rows=(await hub.call<{machines:any[]}>("machine.list")).machines.filter(m=>m.name===machine&&m.state==="connected");
+      if(rows.length!==1||!rows[0].id)throw new Error("The selected machine changed or is offline.");
+      return [rows[0].id,rows[0].session??null];
+    };
+    const before=await owner();
+    const generic=(await knownAgents(hub,compat,machine)).filter(a=>!["claude","codex"].includes(a.kind));
+    let known=generic.filter(a=>!a.kind.startsWith("custom-")),c:Awaited<ReturnType<typeof readAgentCatalog>>|null=null;
+    const flat=await readAgentProfiles(hub,machine).catch(()=>null);
+    if(flat){
+      const all=flat.profiles,rows=all.filter(p=>p.enabled);
+      const ids=new Set(all.map(p=>p.id)),legacy=new Set(flat.legacyKeys??[]);
+      const commands=new Set(all.filter(p=>p.adapter==="terminal").map(p=>JSON.stringify([p.executable,...p.args])));
+      known=generic.filter(a=>!ids.has(a.kind)&&(!a.kind.startsWith("custom-")||legacy.has(a.kind))&&!commands.has(JSON.stringify(a.run)));
+      known.unshift(...rows.map(p=>({kind:"profile:"+p.id,name:p.name,installed:p.available===true&&p.adapter!=="acp",flat:p})));
+    }else{
+      c=await readAgentCatalog(hub,machine).catch(()=>null);
+      if(c)known.unshift(...c.profiles.filter(p=>p.enabled&&c!.installations.find(i=>i.id===p.installation)?.enabled).map(p=>({kind:"registered:"+p.id,name:(p.agent==="codex"?"Codex":"Claude Code")+" · "+p.name,installed:p.available})));
+      const terminal=await catalogCommand(hub,machine,"terminal-list").catch(()=>null);
+      if(Array.isArray(terminal?.agents)){
+        const custom=terminal.agents.filter((a:any)=>typeof a.id==="string"&&a.adapter==="terminal"&&typeof a.name==="string"&&typeof a.executable==="string"&&Array.isArray(a.args)&&a.args.every((v:unknown)=>typeof v==="string"));
+        const legacy=new Set(Array.isArray(terminal.legacyKeys)?terminal.legacyKeys:[]);
+        known.push(...generic.filter(a=>a.kind.startsWith("custom-")&&legacy.has(a.kind)));
+        const commands=new Set(custom.map((a:any)=>JSON.stringify([a.executable,...a.args])));
+        known=known.filter(a=>!commands.has(JSON.stringify(a.run)));known.push(...custom.map((a:any)=>({kind:a.id,name:a.name,installed:a.available===true,run:[a.executable,...a.args]})));
+      }
+    }
+    if(JSON.stringify(before)!==JSON.stringify(await owner()))throw new Error("The selected machine changed.");
+    const selectionStamp=(p:NonNullable<Known["flat"]>)=>createHash("sha256").update(JSON.stringify([sp.id,machine,before,sp.folder,p.id,p.adapter,p.executable,p.resolvedExecutable??null,p.home,p.args,p.installation??null,p.enabled,p.available])).digest("hex");
+    if (b.type === "tab-agents") return {ok:true,agents:known.map(({kind,name,installed,flat:p})=>({kind,name,installed,...(p?{selectionStamp:selectionStamp(p)}:{})}))};
+    let a = typeof b.kind === "string" ? known.find((x) => x.kind === b.kind && x.installed) : null;
+    if(a?.flat){
+      if(b.selectionStamp!==selectionStamp(a.flat))throw new Error("The selected agent profile changed. Reopen the + menu.");
+      const resolved=await resolveAgentProfile(hub,machine,a.flat);
+      a={...a,run:[...resolved.prefix,...(resolved.adapter==="codex-native"?["--no-daemon"]:[])]};
+    }
+    if(a?.kind.startsWith("registered:")){
+      const p=c?.profiles.find(p=>"registered:"+p.id===a!.kind);
+      if(!p)throw new Error("The selected registered account is unavailable.");
+      const resolved=await resolveAgentCatalog(hub,machine,{agent:p.agent,profile:p.id,installation:p.installation});
+      a={...a,run:[...resolved.prefix,...(p.agent==="codex"?["--no-daemon"]:[])]};
+    }
+    if(a&&!a.run?.length)a=null;
     if (b.kind != null && !a) throw new Error("Not an agent Shepherdr knows.");
+    if(JSON.stringify(before)!==JSON.stringify(await owner())||compat.spaceOf(b.place)?.machine!==sp.machine)throw new Error("The selected workspace changed.");
     const r = await run(["herdr-app", "do", "tab.new", "--space", sp.id, "--folder", sp.folder || "~", ...(a ? ["--name", a.name, "--argv", JSON.stringify(a.run)] : [])]);
     if (r.code !== 0) throw new Error("A new tab opens in the Herdr window: it needs the window open.");
     return { ok: true };

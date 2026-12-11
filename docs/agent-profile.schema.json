@@ -1,0 +1,156 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Yurherdr agent profile",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "id",
+    "name",
+    "adapter",
+    "executable",
+    "home",
+    "args"
+  ],
+  "properties": {
+    "id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 80
+    },
+    "adapter": {
+      "enum": [
+        "codex-native",
+        "claude-native",
+        "acp",
+        "terminal"
+      ]
+    },
+    "executable": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 4096
+    },
+    "home": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "maxLength": 4096
+    },
+    "args": {
+      "type": "array",
+      "maxItems": 64,
+      "items": {
+        "type": "string",
+        "maxLength": 4096
+      }
+    },
+    "enabled": {
+      "type": "boolean",
+      "default": true
+    },
+    "features": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "managed": {
+          "const": true
+        },
+        "chat": {
+          "const": true
+        },
+        "questions": {
+          "const": true
+        },
+        "permissionHooks": {
+          "const": true
+        },
+        "independentReviewer": {
+          "const": true
+        },
+        "nativeReview": {
+          "const": true
+        },
+        "resume": {
+          "const": true
+        },
+        "fork": {
+          "const": true
+        },
+        "models": {
+          "const": true
+        }
+      }
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": {
+          "adapter": {
+            "enum": [
+              "codex-native",
+              "claude-native"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "home": {
+            "type": "string"
+          },
+          "args": {
+            "maxItems": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "adapter": {
+            "const": "terminal"
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "home": {
+            "type": "null"
+          },
+          "features": {
+            "maxProperties": 0
+          }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": {
+          "adapter": {
+            "enum": [
+              "claude-native",
+              "acp",
+              "terminal"
+            ]
+          }
+        }
+      },
+      "then": {
+        "properties": {
+          "features": {
+            "properties": {
+              "nativeReview": false
+            }
+          }
+        }
+      }
+    }
+  ]
+}

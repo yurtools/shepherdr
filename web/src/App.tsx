@@ -210,6 +210,7 @@ function SideFoot({ drawer }: { drawer?: boolean }) {
         <CogIcon className="size-4 shrink-0 text-fg3 coarse:text-fg2 phone:size-5 phone:text-fg2" />
         <span className="truncate">Settings</span>
       </FootButton>
+      <FootButton onClick={()=>setUI({settings:{section:0,agentManager:true},drawer:false})} className="flex-1"><span className="truncate">Agents</span></FootButton>
       {registry.sideFoot.map(({ View }, i) => (
         <View key={i} />
       ))}

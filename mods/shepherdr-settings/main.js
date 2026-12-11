@@ -1,4 +1,4 @@
-import { agentRegistrySection } from "./agent-registry-section.js";
+import { agentRegistrySection, agentRegistryDialog } from "./agent-registry-section.js";
 import {initFolderEditor,resetFolderEditor,projectFolderEditor} from './project-folder-editor.js';
 import {projectFolder} from './project-folder.js';
 import {initSpaceInstructions,resetSpaceInstructions,flushSpaceInstructions,spaceInstructionButton,spaceInstructionEditor} from './space-instructions.js';
@@ -27,6 +27,7 @@ import { props, theme, machines, home, exec, readTextFile, writeTextFile, closeO
 import { spaces, inRender } from "./live.js";
 import { SHEPHERDR_FILE, SHEPHERDR_DEFAULTS, LOCAL_MACHINE, shepherdrFor, shepherdrLayers, machineOfSpace } from "./coordinator.js";
 import * as models from "./settings.js";
+import { catalogCall } from "./agent.js";
 import { layoutSection } from "./layout.js";
 import { manifest } from "./addons.js";
 import { note } from "./usage.js";
@@ -78,6 +79,12 @@ umask 077; printf '%s\n' "$1" > "$f.tmp" && mv "$f.tmp" "$f"`;
 export default class ShepherdrSettings extends View {
   init(_props, cx) {
     const p = props() ?? {};
+    if(p.registryOnly===true){
+      this.registryOnly=true;this.registryMachine=null;this.scope=null;this.section="agents";this.roleScopeBusy=false;
+      this.handle=cx.focus_handle();this.handle.focus();
+      this.approvalKeyHolder=`dialog:agents:${p.overlay??"agents"}`;keepKeys(this.approvalKeyHolder);cx.timer.every(1500,()=>keepKeys(this.approvalKeyHolder));
+      this.refreshRoleChoices(cx,true);return;
+    }
     // null: Everywhere; else the space whose own settings these are.
     // A linked space may disappear from the layout between the click and
     // dialog initialization. Never turn its settings into Everywhere.
@@ -360,7 +367,7 @@ export default class ShepherdrSettings extends View {
   // even if the remote layout disappears while the settings dialog is open.
   roleChoiceTarget() {
     const scope = this.scope;
-    const machine = spaceById(scope)?.machine ?? (scope?.includes("/") ? machineOfSpace(scope) : null);
+    const machine = this.registryOnly ? this.registryMachine : spaceById(scope)?.machine ?? (scope?.includes("/") ? machineOfSpace(scope) : null);
     const layout = machine ? machines().find(m => m.name === machine)?.layout ?? "unavailable" : "ready";
     return { machine, layout, key: JSON.stringify([scope, machine, layout]) };
   }
@@ -377,13 +384,17 @@ export default class ShepherdrSettings extends View {
     cx.notify();
     if (target.layout !== "ready") return;
     cx.spawn(async cx => {
-      let data;
-      try { data = await models.loadChoices(target.machine); }
+      let data,terminalRows=[],terminalError=null;
+      try {
+        if(this.registryOnly)data={catalog:await catalogCall("profile-list",null,target.machine)};
+        else data = await models.loadChoices(target.machine);
+      }
       catch { data = null; }
       if (this.roleCatalog !== request || this.roleChoiceTarget().key !== target.key) return;
       this.data = data;
+      if(this.registryOnly){this.terminalAgents=terminalRows;this.terminalError=terminalError;}
       request.status = data ? "ready" : "error";
-      this.resetRoles();
+      if(!this.registryOnly)this.resetRoles();
       cx.notify();
     });
   }
@@ -470,6 +481,7 @@ export default class ShepherdrSettings extends View {
   // Escape, a click beside the window, and Herdr's own close: a note typed a moment ago is
   // still saved.
   async close() {
+    if(this.registryOnly){dropKeys(this.approvalKeyHolder);closeOverlay(props().overlay);return;}
     // Keep the settings view alive until an explicit folder save has published
     // its roots and refreshed task metadata.
     if(this.folderWrites?.size)await Promise.allSettled([...this.folderWrites]);
@@ -574,7 +586,7 @@ export default class ShepherdrSettings extends View {
       .when(this.roleCatalog?.status === "error" || (this.roleCatalog?.status === "ready" && !Object.keys(this.data?.menus ?? {}).length),
         el => el.child(button("role-agents-retry", "Check agents again", { kind: "plain", onClick: (_e, cx) => this.refreshRoleChoices(cx, true) })))
       .children(ROLES.map((r) => this.roleRow(t, r, cx)))
-      .child(agentRegistrySection(this,t,cx))
+      .when(!this.scope,el=>el.child(button("open-agents-manager","Manage agent profiles…",{kind:"plain",onClick:()=>openOverlay({mod:"shepherdr-settings",kind:"dialog",frame:"none",width:800,height:0.86,props:{registryOnly:true}})})))
       .child(approvalsSection(this, t, cx))
       .child(this.backupRow(t))
       .child(this.reactionsRow(t))
@@ -759,6 +771,13 @@ export default class ShepherdrSettings extends View {
 
   draw(cx) {
     const t = theme();
+    if(this.registryOnly)return div().id("agents-manager").relative().size_full().rounded(12).bg(t.popover).border_1().border_color(t.border).track_focus(this.handle)
+      .on_key_down((e,cx)=>{if(e.key!=="escape")return;cx.stop_propagation();if(this.registryEdit){if(!this.registryBusy){this.registryEdit=null;cx.notify();}}else this.close();})
+      .child(v_flex().size_full().p(18).gap(8)
+        .child(h_flex().items_center().child(div().flex_1().font_semibold().text_size(19).child("Agents")).child(button("agents-close","Close",{disabled:Boolean(this.registryBusy),onClick:()=>this.close()})))
+        .child(h_flex().gap(5).flex_wrap().children([{name:null},...machines().filter(m=>m.name&&!m.temporary)].map(m=>button("agents-owner-"+(m.name??"local"),m.name??"This computer",{kind:this.registryMachine===m.name?"primary":"secondary",disabled:Boolean(this.registryBusy),onClick:(_e,cx)=>{this.registryMachine=m.name;this.registryEdit=null;this.registryError=null;this.refreshRoleChoices(cx,true);}}))))
+        .child(div().id("agents-scroll").flex_1().min_h(0).overflow_y_scrollbar().child(agentRegistrySection(this,t,cx))))
+      .child(agentRegistryDialog(this,t,cx));
     const navRow = (id, title, icon, on, onClick) => h_flex().id(`sh-s-${id}`).h(30).gap(10).px(10).flex_none()
       .items_center().rounded(RADIUS.card).bg(on ? t.raised : "#00000000")
       .when(!on, (el) => el.cursor_pointer().hover((st) => st.bg(t.hover)))

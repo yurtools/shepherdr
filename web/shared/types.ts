@@ -430,6 +430,18 @@ export interface Choice {
   preview?: string
 }
 
+/** Owner-bound human question, separate from permissions/plans. Only
+ * nonsecret compatible rows are projected by the legacy Chat bridge. */
+export interface HumanQuestionRequest {
+  kind: 'question'
+  owner:string
+  session:string
+  requestId:string
+  revision:string
+  mode:'blocking'|'background'
+  rows:{id:string;text:string;header:string;selection:'single'|'multiple'|'text';allowCustom:boolean;secret:boolean;
+    options:{id:string;label:string;description?:string}[]}[]
+}
 export interface Question {
   /** Nonblocking Codex question; navigation never dismisses it. */
   asyncCodex?: boolean
@@ -439,6 +451,9 @@ export interface Question {
   /** Execution permission lifecycle; absent on ordinary questions, plans and older sources. */
   approval?: { state: string; text: string; detail?: string; attention: boolean; expires?: number; advice?: { state: string; text: string; detail?: string; note: string; owner?: string; ownerType?: string; requestHash: string; source?: 'worker' | 'independent'; attempt?: string } }
   requestHash?: string
+  questionRevision?:string
+  questionRequest?:HumanQuestionRequest
+  terminalOnly?:boolean
   permissionLocal?: boolean
   /** Last verified hook row retained after an unavailable or incomplete inventory. */
   inventoryStale?: boolean
@@ -1121,7 +1136,7 @@ export interface Alert {
   /** one alert per task (its id) or coordinator question: a newer one with the same tag takes the old one's place */
   tag?: string
   /** the card it is about: where a device shows buttons on alerts, they answer it */
-  card?: { chat: string; question: string; choices: { label: string; choice: number }[] }
+  card?: { chat: string; question: string; revision?:string; choices: { label: string; choice: number }[] }
   /** a new message in a coordinator's chat, nothing more: it buzzes only where Notify is All */
   message?: true
   /** about a task (from its agent, or what it needs): it buzzes whatever its place's Notify, which is its coordinator's */
@@ -1317,7 +1332,7 @@ export type Action = (
   | { type: 'secret-saved'; chat: string; card: string; name: string; level: string }
   /** fromAlert: a notification's button, which answers only the card the chat still waits on (an old alert's can't
       answer what came after, or a card already settled in words) */
-  | { type: 'answer'; chat: string; question: string; choice: number; hash?: string; terminal?: boolean; dismiss?: boolean; choices?: number[]; note?: string; other?: string; fromAlert?: boolean }
+  | { type: 'answer'; chat: string; question: string; choice: number; hash?: string; revision?:string; terminal?: boolean; dismiss?: boolean; choices?: number[]; note?: string; other?: string; fromAlert?: boolean }
   | { type: 'page-send'; chat: string; page: string; text: string }
   | { type: 'page-note'; chat: string; page: string; note: string; target?: string }
   /** an artifact's page sent something, you noted on it, or wrote about it in its viewer: to its keeper. By its place,

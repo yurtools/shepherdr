@@ -751,7 +751,7 @@ function PageBody({ page, phone, set, refused, clear, hint }: { page: Page; phon
       </div>
       {page.vault && page.level ? <SecretsPage level={page.level} page={page} phone={phone} /> : null}
       {page.View ? <page.View phone={phone} /> : null}
-      {page.name === 'Agents' && page.level === 'all' ? <AgentCatalogPanel /> : null}
+      {page.name === 'Agents' && page.level === 'all' ? <button type="button" className="text-sm text-accent" onClick={()=>setUI({settings:{section:0,agentManager:true}})}>Manage agent profiles…</button> : null}
       {page.name === 'Agents' && page.level ? <ApprovalSettings key={page.level} level={page.level} roleKey={JSON.stringify(page.rows.filter(r=>r.agent).map(r=>r.agent?.sel))} /> : null}
       {groups.map(({ name, rows }, g) => {
         const Group = name === 'Access and limits' ? 'details' : 'div'
@@ -1107,7 +1107,14 @@ function SecretsPage({ level, page, phone }: { level: string; page: Page; phone:
   )
 }
 
-export default function Settings() {
+export default function Settings(){
+  const manager=useUI(u=>u.settings?.agentManager===true)
+  return manager?<div className="fixed inset-0 z-20 flex items-center justify-center bg-black/35 p-3"><div className="max-h-[90dvh] w-full max-w-3xl overflow-y-auto rounded-box bg-bg p-4 shadow-dialog">
+    <div className="mb-3 flex items-center justify-between"><h2 className="font-semibold">Agents</h2><button type="button" className="rounded-row border border-line px-3 py-1" onClick={()=>setUI({settings:null})}>Close</button></div><AgentCatalogPanel/>
+  </div></div>:<RoleSettings/>
+}
+
+function RoleSettings() {
   const ui = useUI()
   const snap = useSnap()!
   const s = ui.settings!

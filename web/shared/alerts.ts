@@ -61,7 +61,7 @@ export const sendsOnTap = (q: Question) => q.kind !== 'Plan' && !q.multi && q.no
  *  for good, never a terminal menu (its first choices all say yes, and an old alert's button would press keys in whatever menu is up then);
  *  two at most */
 export function quickChoices(q: Question): { label: string; choice: number }[] {
-  if (q.inventoryStale || permissionActivity(q.approval,q.inventoryStale,q.permissionLocal===false) || q.approval?.state === 'checking' || q.multi || q.id.startsWith('menu:')) return []
+  if (q.terminalOnly || q.inventoryStale || permissionActivity(q.approval,q.inventoryStale,q.permissionLocal===false) || q.approval?.state === 'checking' || q.multi || q.id.startsWith('menu:')) return []
   return q.choices
     .map((c, i) => ({ label: short(q, i), choice: i }))
     .filter((c) => c.choice !== q.noteRequiredFor && c.choice !== q.always)
@@ -120,7 +120,7 @@ export function taskAlert(
   if (open.length) {
     const q = open[0].question
     // a form of several questions is answered in the app, where all of them show
-    const card = { chat: chats.task!.key, question: q.id, choices: open.length > 1 ? [] : quickChoices(q) }
+    const card = { chat: chats.task!.key, question: q.id, ...(q.questionRevision?{revision:q.questionRevision}:{}), choices: open.length > 1 ? [] : quickChoices(q) }
     return { ...askText(t.id, q), go: { ...go, focus: q.id }, tag, task: true, card: card.choices.length ? card : undefined }
   }
   const last = lastReply(chats.task)
@@ -186,7 +186,7 @@ export interface PushPayload {
   /** nothing new: it only takes what no longer waits off the screen, quietly */
   clear?: true
   /** the card a button answers, and the buttons (devices that show them) */
-  answer?: { chat: string; question: string }
+  answer?: { chat: string; question: string; revision?:string }
   actions?: { action: string; title: string }[]
 }
 
@@ -209,7 +209,7 @@ export function pushPayload(a: Alert, w: { count: number; tags: string[] }): Pus
     open: w.tags,
     ...(a.clear ? { clear: true as const } : {}),
     ...(a.card?.choices.length
-      ? { answer: { chat: a.card.chat, question: a.card.question }, actions: a.card.choices.map((c) => ({ action: String(c.choice), title: clip(c.label, ACTION_MAX) })) }
+      ? { answer: { chat: a.card.chat, question: a.card.question, ...(a.card.revision?{revision:a.card.revision}:{}) }, actions: a.card.choices.map((c) => ({ action: String(c.choice), title: clip(c.label, ACTION_MAX) })) }
       : {}),
   }
 }

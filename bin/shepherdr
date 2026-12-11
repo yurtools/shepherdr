@@ -729,6 +729,9 @@ def move_layout_blocks(text, name):
                 if not any(c.get("id") == "agents" for c in n["children"] if isinstance(c, dict)):
                     n["children"].append({"id": "agents", "type": "block", "content": {"mod": "workspace-agents", "props": {"panel": True}}})
                     said.append("the Agents panel, keeping your layout sizes")
+            if name == "shepherdr" and n.get("id") == "sidebar-footer" and n.get("size") == {"px": 97} and (n.get("content") or {}).get("mod") == "workspace-chrome-shepherdr":
+                n["size"] = {"px": 125}
+                said.append("room for the Agents manager in the sidebar footer")
             for _, node, old, new, why in moves:
                 c = n.get("content")
                 if n.get("id") == node and isinstance(c, dict) and c.get("mod") == old:

@@ -50,7 +50,9 @@ def main(command,p):
    if not re.fullmatch(r'[a-zA-Z0-9_-]{1,80}',key):raise ValueError('Use letters, numbers, dashes or underscores for the agent ID.')
    argv=p.get('run') if isinstance(p.get('run'),list) else shlex.split(str(p.get('command') or ''))
    if not argv or not all(isinstance(a,str) and a and '\0' not in a for a in argv):raise ValueError('Enter a valid launch command.')
-   programs=load(ROOT/'programs.json',{});programs.setdefault('programs',{})[key]={**programs.get('programs',{}).get(key,{}),'name':str(p.get('name') or key)[:80],'icon':str(p.get('icon') or 'icons/codex.svg'),'run':argv}
+   programs=load(ROOT/'programs.json',{});existing=programs.get('programs',{}).get(key,{})
+   if existing.get('shepherdrAgentManifest')==1:raise ValueError('Edit this custom agent in the Agents manager.')
+   programs.setdefault('programs',{})[key]={**programs.get('programs',{}).get(key,{}),'name':str(p.get('name') or key)[:80],'icon':str(p.get('icon') or 'icons/codex.svg'),'run':argv}
    atomic(ROOT/'programs.json',programs)
    hidden=set(cat.get('hidden_agents',[]))
    if p.get('enabled'):hidden.discard(key)

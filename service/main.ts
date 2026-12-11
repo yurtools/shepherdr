@@ -700,8 +700,10 @@ async function doAction(body: any): Promise<Response> {
     // Never auto-install an owner helper, pass a shell command or send credentials.
     try {
       const op=body.operation;
-      if(!["list","save-installation","save-account","disable-installation","disable-account","probe"].includes(op)||body.machine!=null)
+      if(!["list","add-installation","add-account","save-installation","save-account","disable-installation","disable-account","remove-installation","remove-account","terminal-list","terminal-add","terminal-edit","terminal-remove","profile-list","profile-add","profile-edit","profile-disable","profile-remove","profile-verify","probe"].includes(op)||body.machine!=null)
         throw new Error("Choose a local agent catalog operation.");
+      if(op.startsWith("profile-"))return json({ok:true,catalog:await catalogCommand(hub,null,op,body.payload)});
+      if(op.startsWith("terminal-"))return json({ok:true,terminal:await catalogCommand(hub,null,op,body.payload)});
       if(op==="list")return json({ok:true,catalog:await readAgentCatalog(hub,null)});
       await catalogCommand(hub,null,op,body.payload);
       return json({ok:true,catalog:await readAgentCatalog(hub,null)});
@@ -795,9 +797,11 @@ const server = Bun.serve<{ who: string }>({
         if(req.method!=='POST')return json({error:'Method not supported.'},405);
         const body=await req.json();
         if(typeof body?.id!=='string'||body.id.length>100)throw new Error('Choose a current Codex question.');
-        if(body.op==='dismiss'){codexQuestions.dismiss(body.id);return json(codexQuestions.snapshot(typeof body.viewAddress==='string'?body.viewAddress:undefined));}
+        if(typeof body.revision!=='string'||body.revision.length>256||typeof body.viewAddress!=='string'||
+          !codexQuestions.snapshot(body.viewAddress).rows.some(r=>r.id===body.id))throw new Error('Refresh the original question before replying.');
+        if(body.op==='dismiss'){codexQuestions.dismiss(body.id,body.revision);return json(codexQuestions.snapshot(body.viewAddress));}
         if(body.op!=='answer'||typeof body.answer!=='string'||body.answer.length>16000)throw new Error('Enter a supported question answer.');
-        await codexQuestions.answer(body.id,body.answer);
+        await codexQuestions.answer(body.id,body.answer,body.revision);
         return json(codexQuestions.snapshot(typeof body.viewAddress==='string'?body.viewAddress:undefined));
       }catch(error){return json({error:(error as Error).message},409);}
     }

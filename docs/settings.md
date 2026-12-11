@@ -14,7 +14,7 @@ Yurherdr's role and workspace configuration; the module ID remains
 The highest-impact choices are the Assistant and Feature Assistant account,
 model, thinking level and permissions. Workers and Reviewer settings are shared
 by both coordinating roles. Account selection retains independent Codex and Claude configuration homes
-and logins; managed installations and accounts are edited on **Agents**. Terminal-only launcher definitions remain under **+ → Manage…**.
+and logins; the combined executable/account **Agent profiles** are edited under the standalone **Agents** sidebar entry. Terminal-only launcher definitions remain under **+ → Manage…**.
 
 Per-space **Space instructions** append text to the current global prompt for
 each of Assistant, Feature Assistant, Workers and Reviewer. These additions
@@ -70,7 +70,7 @@ that worker's worktree. See [multiple repositories](workspace.md#changes-across-
 
 | Page | Setting | Level | Why |
 |---|---|---|---|
-| Agents | Installations and accounts | Machine-local | Manage executable references, verify capabilities and choose existing account homes |
+| Agents | Agent profiles | Machine-local | Combine executable, account home and adapter; verify capabilities |
 | Agents | Assistant (CLI, account, model, effort, fast, permissions) | Everywhere, space | A repo may want a stronger model or another CLI |
 | Agents | Feature Assistant (account/profile, model, effort, permissions) | Everywhere, space | Independent feature conversations; space account inherited by default |
 | Agents | Workers | Everywhere, space | The same: what a task in this space runs on |

@@ -7,12 +7,14 @@ import { sessionOf } from '../core/agents.js';
 import { kindOf } from '../core/chat-reader.js';
 import { terminalStamp } from '../core/remote-session.js';
 import { questionReply } from '../core/codex-questions.js';
+import { projectedCodexRows, legacyQuestionCompatible, normalizeQuestionRequest, legacyQuestionAnswer, legacyAnswerText } from '../core/questions.js';
 import { where, writable } from './paths.ts';
 import type { Hub } from './hub.ts';
 import type { Chats, Watcher } from './chats.ts';
 
 export type CodexQuestion = {
   id: string; address: string; questionItemId: string;
+  questionRevision:string;
   question: {text:string;header:string;choices:{label:string;description?:string}[]}; at:number;
   state:'open'|'sending'|'sent'|'answered'|'uncertain'|'dismissed'; error?:string;
   notify:boolean; owner?:string; task?:any;
@@ -23,6 +25,11 @@ type Options = { file?:string; now?:()=>number; changed?:()=>void; binding?:(t:a
 const digest = (x:unknown) => createHash('sha256').update(JSON.stringify(x)).digest('hex');
 const MAX_ROWS=500, MAX_AGE=7*24*3600_000;
 const stamp = (t:any) => JSON.stringify(terminalStamp(t));
+function questionRequest(row:CodexQuestion) {
+  const rows=projectedCodexRows([row.question]);
+  return legacyQuestionCompatible(rows,"codex")?normalizeQuestionRequest({owner:row.address,session:row.source.session,
+    requestId:row.id,revision:row.questionRevision,mode:"background",rows}):null;
+}
 
 export class CodexQuestions {
   private entries=new Map<string,Entry>();
@@ -102,19 +109,29 @@ export class CodexQuestions {
     const binding=this.options.binding?.(t)??{}, now=this.now();let changed=false;
     for(const item of reader.conv?.items??[]) {
       if(!item.async||item.kind!=='ask'||!item.questionItemId||item.questions?.length!==1)continue;
-      const question=item.questions[0];
+      const original=item.questions[0];
       const id='ca:'+digest([source.account,session,item.questionItemId]);
       const old=this.entries.get(id);
+      const normalized=projectedCodexRows([original]);
+      if(!legacyQuestionCompatible(normalized,"codex")){
+        if(old?.verifiedAt){old.verifiedAt=0;changed=true;}
+        continue; // no secret/ambiguous/unsupported question or value is persisted
+      }
+      const q=normalized![0],question={text:q.text,header:q.header,choices:q.options.map(o=>({label:o.label,...(o.description?{description:o.description}:{})}))};
+      const questionRevision=digest([address,source,stamp(t),reader.path,reader.logIdentity??null,item.questionItemId,normalized]);
       if(!old&&this.entries.size>=MAX_ROWS) {
         const evict=[...this.entries.values()].find(row=>!['sending','sent','uncertain'].includes(row.state));
         if(!evict)continue;
         this.entries.delete(evict.id);
       }
       // A resumed CLI can display history but must not inherit an in-flight send's authority.
-      const next:Entry={id,address,questionItemId:item.questionItemId,question,at:item.at??now,source,stamp:stamp(t),path:reader.path,
+      const next:Entry={id,address,questionItemId:item.questionItemId,questionRevision,question,at:item.at??now,source,stamp:stamp(t),path:reader.path,
         state:item.closed==='answered'?'answered':old?.state??'open',notify:old?.notify??(!!item.at&&item.at>=this.started-5000),
         ...binding,updated:old?.updated??now,verifiedAt:now,...(old?.error?{error:old.error}:{})};
       if(old&&old.stamp!==next.stamp&&old.state==='sending'){next.state='uncertain';next.error='The agent changed during delivery. Check its conversation.';}
+      if(old?.questionRevision&&old.questionRevision!==next.questionRevision&&['sending','sent','uncertain'].includes(old.state)){
+        next.state='uncertain';next.error='The question or its source changed during delivery. Check its original conversation.';
+      }
       if(next.state==='answered')delete next.error;
       if(!old||!old.verifiedAt||now-old.verifiedAt>=15000||JSON.stringify({...old,updated:0,verifiedAt:0})!==JSON.stringify({...next,updated:0,verifiedAt:0})) {
         next.updated=now;this.entries.set(id,next);changed=true;
@@ -152,12 +169,29 @@ export class CodexQuestions {
     this.options.changed?.();
   }
   snapshot(address?:string) {
-    return {ready:this.hub.connected,generation:this.generation,revision:this.revision,rows:[...this.entries.values()].filter(row=>this.observed(row)&&(!address||row.address===address||row.owner===address)).map(({stamp,path,updated,verifiedAt,...row})=>row)};
+    return {ready:this.hub.connected,generation:this.generation,revision:this.revision,rows:[...this.entries.values()].filter(row=>this.observed(row)&&(!address||row.address===address||row.owner===address)).map(({stamp,path,updated,verifiedAt,...row})=>({...row,request:questionRequest(row)}))};
   }
-  async answer(id:string,answer:string) {
+  private openQuestion(id:string,revision:string|undefined) {
     const row=this.entries.get(id);
     if(!row||!this.observed(row))throw new Error('The asking Codex session is unavailable. Refresh or open its terminal.');
     if(row.state!=='open')throw new Error(row.state==='uncertain'?'Check the original conversation: a previous reply may have arrived.':'A reply was already submitted for this question.');
+    if(!revision||row.questionRevision!==revision||!questionRequest(row))throw new Error('The question changed. Refresh before replying.');
+    return row;
+  }
+  async answerChoice(id:string,body:unknown,revision?:string) {
+    const row=this.openQuestion(id,revision),request=questionRequest(row)!;
+    const answer=legacyQuestionAnswer(request,body),got=answer&&legacyAnswerText(request,answer,{rawLabels:true});
+    if(!got)throw new Error('Choose a valid answer or enter your own words.');
+    return this.deliver(row,got[0]);
+  }
+  async answer(id:string,answer:string,revision?:string) {
+    const row=this.openQuestion(id,revision),request=questionRequest(row)!;
+    const checked=legacyQuestionAnswer(request,{other:answer}),got=checked&&legacyAnswerText(request,checked,{rawLabels:true});
+    if(!got)throw new Error('Enter an answer within the supported length.');
+    return this.deliver(row,got[0]);
+  }
+  private async deliver(row:Entry,answer:string) {
+    const id=row.id, revision=row.questionRevision;
     const body=questionReply(row.questionItemId,row.question.text,answer);
     if(!body)throw new Error('Enter an answer within the supported length.');
     const connection=this.hub.connectionEpoch,expected=row.stamp;
@@ -171,7 +205,9 @@ export class CodexQuestions {
       const t=await this.hub.call('terminal.get',{terminal:row.address});
       const item=this.chats.reader(row.address)?.conv?.items.find((x:any)=>x.async&&x.questionItemId===row.questionItemId);
       if(connection!==this.hub.connectionEpoch||stamp(t)!==expected||!this.observed(current)||current.state==='answered'||
-        !item||item.closed||item.questions?.[0]?.text!==row.question.text)throw new Error('The question or its Codex session changed. Refresh before replying.');
+        current.questionRevision!==revision||!item||item.closed||
+        JSON.stringify(projectedCodexRows(item.questions))!==JSON.stringify(projectedCodexRows([row.question])))
+        throw new Error('The question or its Codex session changed. Refresh before replying.');
       attempted=true;
       // No Escape, force paste, permission decision, or speculative retry. The CLI recognizes this exact reply envelope.
       const result=await this.hub.send(row.address,body);
@@ -181,6 +217,7 @@ export class CodexQuestions {
         throw new Error(result.stderr||'The reply could not be confirmed.');
       }
       const delivered=this.entries.get(id)!;
+      if(delivered.questionRevision!==revision)throw new Error("The question changed during delivery.");
       if(delivered.state!=='answered')delivered.state='sent';
       delivered.updated=this.now();this.save();
       await this.chats.refresh(row.address).catch(()=>{});
@@ -188,16 +225,17 @@ export class CodexQuestions {
     } catch(error) {
       const current=this.entries.get(id)!;
       if(current.state!=='answered') {
-        current.state=attempted?'uncertain':'open';
-        current.error=attempted?'Delivery could not be confirmed. Check the original conversation before replying again.':String((error as Error).message);
+        current.state=attempted||current.questionRevision!==revision?'uncertain':'open';
+        // Provider/transport errors may include input text. Store only a
+        // bounded constant, never the person's answer or raw stderr.
+        current.error=current.state==='uncertain'?'Delivery could not be confirmed. Check the original conversation before replying again.':'The question could not be verified or sent. Refresh before replying.';
         current.updated=this.now();this.save();
       }
       throw new Error(current.error??'The question was answered in its original conversation.');
     }
   }
-  dismiss(id:string) {
-    const row=this.entries.get(id);
-    if(!row||!this.observed(row)||row.state!=='open')throw new Error('This question is no longer available to dismiss.');
+  dismiss(id:string,revision?:string) {
+    const row=this.openQuestion(id,revision);
     row.state='dismissed';row.updated=this.now();this.save();return this.snapshot();
   }
 }

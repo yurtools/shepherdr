@@ -21,7 +21,7 @@ const cx:any={notify(){},timer:{after(_ms:number,fn:Function){fn(cx);}},spawn(fn
 const flush=async()=>{while(jobs.length)await Promise.all(jobs.splice(0));};
 const methods=["codexCard","asyncQuestionRows","asyncQuestionInScope","asyncQuestionBinding","asyncCodexAsks","asyncQuestionCurrent","refreshAsyncCodex","navigateAsyncCodex","answerAsyncCodex","asyncCodexCard"].map(method).join("\n");
 const Controller=new Function("words","linkCtl","openTaskThread",`return class {${methods}}`)(asks.words,(id:string,label:string,fn:Function)=>({id,label,fn}),(...a:any[])=>navigations.push(a));
-const row=(id="q-a",address="worker-a",state="open")=>({id,address,questionItemId:"call-a:0",question:{text:"Which mode?",header:"Mode",choices:[{label:"Keep"},{label:"Change"}]},at:1000,state,
+const row=(id="q-a",address="worker-a",state="open")=>({id,address,questionItemId:"call-a:0",questionRevision:"fixture-revision",question:{text:"Which mode?",header:"Mode",choices:[{label:"Keep"},{label:"Change"}]},at:1000,state,
  owner:"owner-a",task:{ref:"TEST-1",title:"One task",space:"space-a",feature:"feature-a",slug:"test",id:1}});
 function host(own=false){
  jobs=[];navigations=[];

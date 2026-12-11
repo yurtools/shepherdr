@@ -1403,17 +1403,18 @@ function questionCurrent(chat: Chat, q: Question) {
 
 function askHead(q: Question, chat: Chat, progress?: PermissionProgress, current = () => true) {
   const controlled = !!progress?.key
-  const dismiss = q.press ? undefined : () => {
+  const dismiss = q.press || q.terminalOnly ? undefined : () => {
     if (!questionCurrent(chat,q)) return
     if (controlled) void progress!.start('dismiss',{type:'answer',chat:chat.key,question:q.id,hash:q.requestHash,choice:-1,dismiss:true})
-    else void act({ type:'answer',chat:chat.key,question:q.id,dismiss:true } as never).catch(()=>undefined)
+    else void act({ type:'answer',chat:chat.key,question:q.id,revision:q.questionRevision,dismiss:true } as never).catch(()=>undefined)
   }
   const last = dismiss ? [{label:'Dismiss',fn:dismiss,disabled:controlled && progress!.blocked('dismiss')}] : []
   if (q.by) return {who:q.by.ref,links:[{label:'Open chat',fn:()=>goChat(q.by!.chat)},...last],dismiss}
   const terminal = () => {
     if (!questionCurrent(chat,q)) return
     if (controlled) void progress!.start('terminal',{type:'answer',chat:chat.key,question:q.id,hash:q.requestHash,choice:-1,terminal:true}).then(ok=>{if(ok && current())openTerminal(chat.key)})
-    else void act({type:'answer',chat:chat.key,question:q.id,terminal:true} as never).then(()=>openTerminal(chat.key),()=>undefined)
+    else if(q.terminalOnly&&!q.questionRevision)openTerminal(chat.key)
+    else void act({type:'answer',chat:chat.key,question:q.id,revision:q.questionRevision,terminal:true} as never).then(()=>openTerminal(chat.key),()=>undefined)
   }
   return {who:chat.cli==='codex'?'Codex':'Claude',links:[{label:'Answer in terminal',fn:terminal,disabled:controlled && progress!.blocked('terminal')},...last],dismiss}
 }
@@ -1423,7 +1424,7 @@ function askHead(q: Question, chat: Chat, progress?: PermissionProgress, current
 function ChatAbout({ q, chat }: { q: Question; chat: Chat }) {
   return (
     <div className="flex flex-col gap-0.5">
-      <button type="button" onClick={() => questionCurrent(chat,q) && void act({ type: 'answer', chat: chat.key, question: q.id, talk: true } as never).then(() => (q.by ? goChat(q.by.chat) : setUI({ focus: chat.key })), () => undefined)}
+      <button type="button" onClick={() => questionCurrent(chat,q) && void act({ type: 'answer', chat: chat.key, question: q.id, revision:q.questionRevision, talk: true } as never).then(() => (q.by ? goChat(q.by.chat) : setUI({ focus: chat.key })), () => undefined)}
         className="self-start text-[0.8125rem] font-medium text-fg2 hover:text-fg hover:underline">
         Chat about this
       </button>
@@ -1522,7 +1523,7 @@ function StepsCard({ q, chat, source, steady }: { q: Question & { parts: NonNull
     setBusy(true); setErr('')
     try {
       if (!questionCurrent(chat,q)) return
-      const r = await act({ type: 'answer', chat: chat.key, question: q.id, answers: q.parts.map((_, i) => answerOf(i)) } as never)
+      const r = await act({ type: 'answer', chat: chat.key, question: q.id, revision:q.questionRevision, answers: q.parts.map((_, i) => answerOf(i)) } as never)
       if ((r as { ok?: boolean })?.ok === false) { setErr((r as { error?: string }).error ?? "That didn't go through."); setBusy(false) }
     } catch (e) { setErr(reasonOf(e)); setBusy(false) }
   }
@@ -1611,7 +1612,8 @@ export function QuestionCard(props: { q: Question; chat: Chat; msg: string; from
         {q.approval!.state==='assistant' ? <button type="button" className="text-fg3 underline" onClick={()=>setManual(reviewKey)}>Decide myself</button> : null}
       </div>
     </div>)
-  const card = q.parts && q.parts.length > 1 ? <StepsCard {...props} q={{ ...q, parts: q.parts }} /> : <OneQuestionCard key={q.requestHash ?? q.id} {...props} />
+  const card = q.terminalOnly ? <CardShell title={q.title} source={props.source} head={askHead(q,chat)}><p className="text-fg2 text-sm">This question needs the original Terminal. No answer is stored in Chat.</p></CardShell>
+    : q.parts && q.parts.length > 1 ? <StepsCard key={q.questionRevision??q.id} {...props} q={{ ...q, parts: q.parts }} /> : <OneQuestionCard key={q.questionRevision??q.requestHash??q.id} {...props} />
   return <div className="min-w-0 max-w-full">{activity && manual===reviewKey && <div className="flex flex-col gap-1 px-2 text-xs text-fg2"><p>{DELEGATION_NOTE}</p><button type="button" className="self-start text-fg3 underline" onClick={()=>setManual('')}>Hide controls</button></div>}{stale && !q.closed && q.sent === undefined && <p role="status" className="py-1 text-xs text-need-fg">Decision not verified. Refresh the conversation.</p>}
     <fieldset className="w-full min-w-0 max-w-full border-0 p-0 [&_button:disabled]:opacity-50" disabled={(stale || checking) && !q.closed && q.sent === undefined}>{card}</fieldset></div>
 }
@@ -1623,8 +1625,8 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
   const permission = !!progress.key
   const [sel, setSel] = useState<number[]>([])
   // half-typed notes survive a reload
-  const [note, setNote] = useDraft(`card:${chat.key}:${q.id}${q.requestHash ? `:${q.requestHash}` : ""}`)
-  const [other, setOther] = useDraft(`card-other:${chat.key}:${q.id}${q.requestHash ? `:${q.requestHash}` : ""}`)
+  const [note, setNote] = useDraft(`card:${chat.key}:${q.id}${q.questionRevision||q.requestHash ? `:${q.questionRevision??q.requestHash}` : ""}`)
+  const [other, setOther] = useDraft(`card-other:${chat.key}:${q.id}${q.questionRevision||q.requestHash ? `:${q.questionRevision??q.requestHash}` : ""}`)
   const [localBusy, setBusy] = useState(false)
   const busy = localBusy || permission && progress.blocked('deny')
   const sending = useRef(false)
@@ -1652,7 +1654,7 @@ function OneQuestionCard({ q, chat, msg, from, source, steady }: { q: Question; 
     setErr('')
     let accepted = false
     try {
-      const r = await act({ type: 'answer', chat: chat.key, question: q.id, choice: reject ? -1 : choice, choices: q.multi ? (reject ? [] : sel) : undefined, note: note.trim() || undefined, other: other.trim() || undefined })
+      const r = await act({ type: 'answer', chat: chat.key, question: q.id, revision:q.questionRevision, choice: reject ? -1 : choice, choices: q.multi ? (reject ? [] : sel) : undefined, note: note.trim() || undefined, other: other.trim() || undefined })
       if (r?.ok === false) setErr(r.error ?? "That didn't go through.")
       else {
         accepted = true

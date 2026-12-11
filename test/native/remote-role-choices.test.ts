@@ -26,10 +26,16 @@ mock.module('herdr',()=>fakeHerdr({
  exec:async (bin:string,args:string[],opts:any)=>{
   const m=opts?.on??null;
   if(bin==='herdr-task'&&args[0]==='agent-catalog'){
-   calls.push([args[1]==='list'?'catalog':'resolve',m]);await hold.get(m);
+   if(args[1]==='terminal-list')return okay({version:1,agents:[]});
+   calls.push([args[1]==='list'?'catalog':args[1]==='profile-list'?'profile-list':'resolve',m]);await hold.get(m);
    if(failures.has(m))return {code:1,stdout:'{"error":"Could not check agents on this machine"}',stderr:''};
    const catalog=fixtureCatalog(catalogs.get(m)??[],profiles.get(m)??[]);
    if(args[1]==='list')return okay(catalog);
+   if(args[1].startsWith('profile-')){
+    const flat={version:3,profiles:catalog.profiles.map(p=>({...p,adapter:p.agent==='codex'?'codex-native':'claude-native',executable:catalog.installations.find(i=>i.id===p.installation)?.executable??p.agent,args:[],builtin:p.id.startsWith('builtin-'),profile:p.id}))};
+    if(args[1]!=='profile-list')calls.push(['mutation',m,args[1],JSON.parse(args[2])]);
+    return okay(flat);
+   }
    if(args[1]!=='resolve'){calls.push(['mutation',m,args[1],JSON.parse(args[2])]);return okay(catalog);}
    const result=fixtureResolve(catalog,JSON.parse(args[2]));
    return result?okay(result):{code:1,stdout:'{"error":"Assigned agent/account unavailable"}',stderr:''};
@@ -120,7 +126,7 @@ test('missing account is visible, cancellation makes no write, explicit primary 
  expect(texts(S.modelButton(t,c,{},cx))).toContain('Assigned account unavailable');
  const profile=byId('profile-'+c.key)!;
  handler(profile,'on_click')!({},cx);
- expect(overlays.at(-1).props.options).toEqual([{id:'builtin-codex-default',label:'Codex · codex default · codex'}]);
+ expect(overlays.at(-1).props.options).toEqual([{id:'builtin-codex-default',label:'Codex · codex default'}]);
  // Merely opening and dismissing the popup is not a new assignment.
  view.saveRoles(cx);await settle();expect(cfg.spaces[manager.id].coordinator).toEqual(missing);
  state.set('newspace.pick',{key:c.key,field:'profile',value:'local-account',at:1});
@@ -129,7 +135,7 @@ test('missing account is visible, cancellation makes no write, explicit primary 
  state.set('newspace.pick',{key:c.key,field:'profile',value:'builtin-codex-default',at:2});
  S.modelButton(t,c,{},cx);after.splice(0).forEach(f=>f(cx));view.saveRoles(cx);await settle();
  const selected=cfg.spaces[manager.id]?.coordinator??cfg.everywhere.coordinator;
- expect(selected).toEqual({...missing,profile:'builtin-codex-default',installation:'builtin-codex'});
+ expect(selected).toEqual({...missing,profile:'builtin-codex-default',installation:null});
  expect(cfg.everywhere.coordinator).toEqual(primary);
  expect(await C.openCoordinator(manager,true)).toBe('remote-a/tab');
  expect(runs).toHaveLength(1);
@@ -275,30 +281,28 @@ test('local initial instructions keep their existing deferred delivery receipt',
 });
 
 
-test('registry management is machine-scoped and sends only explicit metadata mutations',async()=>{
- const {view,settle,cx}=begin();await settle();
- const {agentRegistrySection}=await import('../../mods/shepherdr-settings/agent-registry-section.js');
+test('flat profile management is machine-scoped, copy/import use explicit metadata-only operations',async()=>{
+ p={registryOnly:true};const f=context(),view:any=Object.create(Settings.prototype);view.init({},f.cx);await f.settle();
+ const {cx,settle}=f;
+ view.registryMachine='remote-a';view.refreshRoleChoices(cx,true);await settle();
+ const {agentRegistrySection,agentRegistryDialog}=await import('../../mods/shepherdr-settings/agent-registry-section.js');
  built.length=0;agentRegistrySection(view,t,cx);
- const probe=handler(byId('registry-probe-builtin-codex')!,'on_click')!;
- probe({},cx);await settle();
- expect(calls).toContainEqual(['mutation','remote-a','probe',{id:'builtin-codex'}]);
+ handler(byId('registry-probe-builtin-codex-default')!,'on_click')!({},cx);await settle();
+ expect(calls).toContainEqual(['mutation','remote-a','profile-verify',{id:'builtin-codex-default'}]);
  built.length=0;agentRegistrySection(view,t,cx);
- const disable=handler(byId('registry-disable-builtin-codex-default')!,'on_click')!;
- const oldAdd=handler(byId('registry-add-account')!,'on_click')!;
- disable({},cx);await settle();
- expect(calls).toContainEqual(['mutation','remote-a','disable-account',{id:'builtin-codex-default'}]);
- view.pickScope(other.id,cx);await settle();oldAdd({},cx);
+ const oldAdd=handler(byId('registry-add')!,'on_click')!;
+ view.registryMachine='remote-b';view.refreshRoleChoices(cx,true);await settle();oldAdd({},cx);
  expect(view.registryEdit).toBeFalsy();
- built.length=0;agentRegistrySection(view,t,cx);handler(byId('registry-add-account')!,'on_click')!({},cx);
- const values={id:'work',name:'Claude work',home:'/fake/claude',executable:''};
- for(const [key,value] of Object.entries(values))view.registryEdit.fields[key]={value:()=>value};
- built.length=0;agentRegistrySection(view,t,cx);
- handler(byId('registry-install-pick-builtin-claude')!,'on_click')!({},cx);
- built.length=0;agentRegistrySection(view,t,cx);handler(byId('registry-save')!,'on_click')!({},cx);await settle();
- expect(calls).toContainEqual(['mutation','remote-b','save-account',{id:'work',name:'Claude work',agent:'claude',enabled:true,home:'/fake/claude',installation:'builtin-claude'}]);
+ built.length=0;agentRegistrySection(view,t,cx);handler(byId('registry-add')!,'on_click')!({},cx);
+ const values={id:'work',name:'Claude work',home:'/fake/claude',executable:'/fake/claude-bin/claude',args:'[]'};
+ for(const [key,value] of Object.entries(values))view.registryEdit.fields[key]={value:()=>value,set_value(){}};
+ built.length=0;agentRegistrySection(view,t,cx);expect(byId('registry-save')).toBeUndefined();agentRegistryDialog(view,t,cx);
+ handler(byId('profile-adapter-dropdown')!,'on_click')!({},cx);
+ built.length=0;agentRegistryDialog(view,t,cx);handler(byId('profile-adapter-claude-native')!,'on_click')!({},cx);
+ built.length=0;agentRegistryDialog(view,t,cx);handler(byId('registry-save')!,'on_click')!({},cx);await settle();
+ expect(calls).toContainEqual(['mutation','remote-b','profile-add',{id:'work',name:'Claude work',adapter:'claude-native',enabled:true,home:'/fake/claude',executable:'/fake/claude-bin/claude',args:[]}]);
  expect(runs).toEqual([]);
 });
-
 
 test('Native Auto-review controls use exact role capability and show inherited unsupported status',async()=>{
  const {view,settle,cx}=begin(local.id);await settle();
@@ -313,4 +317,14 @@ test('Native Auto-review controls use exact role capability and show inherited u
  expect(handler(byId('approval-mode-worker-codex-review')!,'on_click')).toBeUndefined();
  expect(handler(byId('approval-mode-feature-codex-review')!,'on_click')).toBeUndefined();
  expect(texts(section).some(text=>text.includes('Native Auto-review is unavailable for:')&&text.includes('worker')&&text.includes('feature'))).toBe(true);
+});
+
+test('the dedicated Agents manager is machine-local and renders popup forms separately from the list',async()=>{
+ p={registryOnly:true};const f=context(),view:any=Object.create(Settings.prototype);view.init({},f.cx);await f.settle();
+ expect(view.scope).toBeNull();expect(view.registryOnly).toBe(true);expect(calls).toContainEqual(['profile-list',null]);
+ const {agentRegistrySection,agentRegistryDialog}=await import('../../mods/shepherdr-settings/agent-registry-section.js');
+ built.length=0;agentRegistrySection(view,t,f.cx);handler(byId('registry-add')!,'on_click')!({},f.cx);
+ built.length=0;agentRegistrySection(view,t,f.cx);expect(byId('registry-save')).toBeUndefined();
+ agentRegistryDialog(view,t,f.cx);expect(byId('registry-popup')).toBeDefined();expect(byId('registry-save')).toBeDefined();
+ expect(runs).toEqual([]);
 });

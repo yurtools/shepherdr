@@ -51,3 +51,11 @@ test('Claude defaults and finder honor the named config directory in a synthetic
   expect(pathResult.stdout.toString().trim()).toBe(path);
  }finally{proc.kill();await proc.exited;rmSync(root,{recursive:true,force:true});}
 });
+
+test('flat-profile launch receipt requires the exact resolved executable, not just a PATH alias',async()=>{
+ const {validateFlatResolution}=await import('./agent-catalog.js');
+ const row={id:'terminal-demo',adapter:'terminal',name:'Demo',executable:'demo',resolvedExecutable:'/fixture/one/demo',home:null,args:['--name','test'],enabled:true,available:true,capabilities:{}};
+ expect(validateFlatResolution(row,{...row,prefix:['/fixture/one/demo','--name','test']})).toBeTruthy();
+ expect(()=>validateFlatResolution(row,{...row,resolvedExecutable:'/fixture/two/demo',prefix:['/fixture/two/demo','--name','test']})).toThrow('profile changed');
+ expect(()=>validateFlatResolution(row,{...row,prefix:['/fixture/two/demo','--name','test']})).toThrow('receipt');
+});

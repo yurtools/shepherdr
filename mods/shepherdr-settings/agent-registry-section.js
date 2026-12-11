@@ -1,21 +1,28 @@
-// Native management uses the same machine-local metadata API as role launch.
-// Never reads credentials or creates/removes account homes.
+// One user-facing profile list. Native-provider legacy installation IDs are
+// only owner-side compatibility details; selecting an adapter is explicit.
 import { div } from "gpui-kit";
-import { h_flex,v_flex,InputState,Input } from "gpui-base";
+import { h_flex,v_flex,InputState,Input,TextareaState,Textarea } from "gpui-base";
 import { button } from "./ui.js";
 import { catalogCall } from "./agent.js";
+import { PROFILE_ADAPTERS,adapterName,profileManifest } from "./core/agent-catalog.js";
 
-const kinds=["codex","claude"];
-const capabilityNames={managed:"Managed roles",chat:"Chat",permissionHooks:"Permission hooks",independentReviewer:"Independent review",nativeReview:"Native Auto-review"};
-const capabilities=row=>Object.entries(capabilityNames).filter(([k])=>row.capabilities?.[k]===true).map(([,label])=>label).join(" · ")||"No supported capabilities";
-const status=row=>!row.enabled?"Disabled":row.available?"Available":"Unavailable";
+const capabilityNames={managed:"Managed roles",chat:"Chat",questions:"Questions",permissionHooks:"Permission requests",independentReviewer:"Independent review",nativeReview:"Native Auto-review",resume:"Resume",fork:"Fork",models:"Models"};
+const capabilities=row=>Object.entries(capabilityNames).filter(([k])=>row.capabilities?.[k]===true).map(([,label])=>label).join(" · ")||"No verified managed features";
+const status=row=>!row.enabled?"Disabled":row.available?"Available":row.adapter==="acp"?(row.probe?.protocolVerified?"Handshake verified · managed transport pending":"ACP integration not verified"):"Unavailable";
 const line=(t,text)=>div().text_size(11.5).text_color(t.dim).child(text);
+const stock={id:"",name:"",adapter:"codex-native",executable:"codex",home:"",args:[],enabled:true};
 
-function begin(view,target,kind,row,cx){
-  if(target.key!==view.roleChoiceTarget().key||target.layout!=="ready")return;
-  const fields=Object.fromEntries(["id","name","executable","home"].map(k=>[k,InputState.new({placeholder:k})]));
-  for(const [k,field] of Object.entries(fields))if(row?.[k])field.set_value(row[k]);
-  view.registryEdit={kind,fields,agent:row?.agent??"codex",installation:row?.installation??null,enabled:row?.enabled??true,existing:row?.id??null,builtin:row?.builtin===true,key:target.key};
+function begin(view,target,mode,row,cx){
+  if(view.registryBusy||target.key!==view.roleChoiceTarget().key||target.layout!=="ready")return;
+  if(mode==="remove"){view.registryEdit={mode,row,key:target.key};view.registryError=null;cx.notify();return;}
+  const draft=row?profileManifest(row):{...stock};
+  if(mode==="copy"){draft.id="";draft.name+=" copy";draft.enabled=true;}
+  const fields=Object.fromEntries(["id","name","executable","home","args"].map(k=>{
+    const box=InputState.new({placeholder:k});box.set_value(k==="args"?JSON.stringify(draft.args):String(draft[k]??""));return [k,box];
+  }));
+  const manifest=TextareaState.new({placeholder:"Agent profile JSON"});
+  manifest.set_value(JSON.stringify(mode==="import"?{id:"",name:"",adapter:"acp",executable:"",home:null,args:["acp"],enabled:true}:draft,null,2));manifest.set_auto_grow(8,14);
+  view.registryEdit={mode,fields,manifest,adapter:draft.adapter,features:draft.features,enabled:draft.enabled,existing:mode==="edit"?row.id:null,builtin:mode==="edit"&&row.builtin===true,key:target.key,dropdown:false,row};
   view.registryError=null;cx.notify();
 }
 function perform(view,target,op,data,cx){
@@ -29,52 +36,82 @@ function perform(view,target,op,data,cx){
     finally{if(view.registryBusy===work)view.registryBusy=null;cx.notify();}
   });
 }
-function editForm(view,t,cx,catalog,target){
+function editForm(view,t,cx,target){
   const edit=view.registryEdit;
-  if(!edit||edit.key!==target.key)return div();
-  const field=(k,label)=>v_flex().gap(3).child(line(t,label))
-    .child(Input.new(edit.fields[k]).w_full().text_size(12).when(k==="id"&&Boolean(edit.existing),el=>el.opacity(0.5)));
-  const action=edit.kind==="installation"?"save-installation":"save-account";
+  const cancel=(_e,cx)=>{if(!view.registryBusy){view.registryEdit=null;view.registryError=null;cx.notify();}};
+  const disabled=Boolean(view.registryBusy);
+  if(edit.mode==="remove")return v_flex().gap(12)
+    .child(div().font_semibold().text_size(16).child("Remove "+edit.row.name+"?"))
+    .child(line(t,"Only this profile is removed. Existing conversations, binaries and credentials stay on disk. Assigned roles become unavailable; this ID cannot be reused."))
+    .child(h_flex().gap(8).child(button("registry-remove-confirm","Remove",{kind:"primary",disabled,onClick:(_e,cx)=>perform(view,target,"profile-remove",{id:edit.row.id},cx)})).child(button("registry-cancel","Cancel",{disabled,onClick:cancel})));
   const read=k=>edit.fields[k].value().trim();
-  const save=(_e,cx)=>{
-    const data={id:edit.existing??read("id"),name:read("name"),agent:edit.agent,enabled:edit.enabled};
-    if(!edit.existing&&[...catalog.installations,...catalog.profiles].some(r=>r.id===data.id)){view.registryError="That registry ID already exists. Edit it explicitly.";cx.notify();return;}
-    if(edit.kind==="installation")data.executable=edit.builtin?edit.agent:read("executable");
-    else Object.assign(data,{home:read("home"),installation:edit.installation});
-    perform(view,target,action,data,cx);
+  const draft=()=>{
+    const args=JSON.parse(read("args")||"[]");
+    if(!Array.isArray(args)||args.some(x=>typeof x!=="string"))throw Error("Arguments must be a JSON array of strings.");
+    return {id:edit.existing??read("id"),name:read("name"),adapter:edit.adapter,executable:read("executable"),home:read("home")||null,args,enabled:edit.enabled,...(edit.features?{features:edit.features}:{})};
   };
-  return v_flex().gap(6).p(8).rounded(6).border_1().border_color(t.input)
-    .child(div().font_medium().child(edit.existing?"Edit "+edit.kind:"Add "+edit.kind))
-    .child(edit.existing?line(t,"ID: "+edit.existing):field("id","Stable ID"))
-    .child(field("name","Display name"))
-    .when(edit.kind==="installation",el=>el.child(h_flex().gap(5).children(kinds.map(k=>button("registry-provider-"+k,k,{kind:edit.agent===k?"primary":"secondary",disabled:Boolean(edit.existing)||Boolean(view.registryBusy),onClick:(_e,cx)=>{edit.agent=k;cx.notify();}})))).child(edit.builtin?line(t,"Built-in executable: "+edit.agent):field("executable","Absolute executable path (codex or claude)")))
-    .when(edit.kind==="account",el=>el.child(line(t,"Installation")).children(catalog.installations.filter(i=>(i.enabled||i.id===edit.installation)&&(!edit.existing||i.agent===edit.agent)&&(!edit.builtin||i.id===edit.installation)).map(i=>button("registry-install-pick-"+i.id,i.name+" · "+i.agent,{kind:edit.installation===i.id?"primary":"secondary",disabled:Boolean(view.registryBusy),onClick:(_e,cx)=>{edit.installation=i.id;edit.agent=i.agent;cx.notify();}}))).child(edit.builtin?line(t,"Built-in home: "+edit.fields.home.value()):field("home","Existing account/config home (absolute path)")))
-    .child(h_flex().gap(6).child(button("registry-enabled",edit.enabled?"Enabled":"Disabled",{disabled:Boolean(view.registryBusy),onClick:(_e,cx)=>{edit.enabled=!edit.enabled;cx.notify();}}))
-      .child(button("registry-save","Save",{kind:"primary",disabled:Boolean(view.registryBusy)||edit.kind==="account"&&!edit.installation,onClick:save}))
-      .child(button("registry-cancel","Cancel",{disabled:Boolean(view.registryBusy),onClick:(_e,cx)=>{view.registryEdit=null;cx.notify();}})));
+  const save=(_e,cx)=>{
+    try{
+      let data=edit.mode==="import"?JSON.parse(edit.manifest.value()):draft();
+      if(edit.existing&&data.id!==edit.existing)throw Error("An existing ID cannot change.");
+      perform(view,target,edit.mode==="edit"?"profile-edit":"profile-add",data,cx);
+    }catch(e){view.registryError=String(e.message??e);cx.notify();}
+  };
+  const field=(k,label)=>v_flex().gap(3).child(line(t,label)).child(Input.new(edit.fields[k]).w_full().text_size(12));
+  const title=edit.mode==="import"?"Import profile JSON":edit.mode==="copy"?"Copy agent profile":edit.mode==="edit"?"Edit agent profile":"Add agent profile";
+  return v_flex().gap(8)
+    .child(div().font_semibold().text_size(16).child(title))
+    .when(edit.mode==="import",el=>el.child(Textarea.new(edit.manifest).w_full().text_size(12)).child(line(t,"Choose a registered adapter ID. Declared capabilities are not automatically trusted. Do not include credentials.")))
+    .when(edit.mode!=="import",el=>el
+      .child(edit.existing?line(t,"ID: "+edit.existing):field("id","Stable ID"))
+      .child(field("name","Display name"))
+      .child(line(t,"Adapter"))
+      .child(button("profile-adapter-dropdown",adapterName(edit.adapter)+"  ⌄",{disabled:disabled||Boolean(edit.existing),onClick:(_e,cx)=>{edit.dropdown=!edit.dropdown;cx.notify();}}))
+      .when(edit.dropdown,e=>e.children(PROFILE_ADAPTERS.map(a=>button("profile-adapter-"+a.id,a.name,{kind:edit.adapter===a.id?"primary":"secondary",onClick:(_e,cx)=>{
+        edit.adapter=a.id;edit.dropdown=false;edit.features=undefined;
+        edit.fields.executable.set_value(a.id==="codex-native"?"codex":a.id==="claude-native"?"claude":"");
+        edit.fields.args.set_value(a.id==="acp"?'["acp"]':'[]');
+        if(a.id==="terminal")edit.fields.home.set_value("");cx.notify();
+      }}))))
+      .child(edit.builtin?line(t,"Executable: "+read("executable")):field("executable","Executable (absolute path or supported command)"))
+      .when(edit.adapter!=="terminal",e=>e.child(edit.builtin?line(t,"Configuration home: "+read("home")):field("home","Existing configuration folder (absolute path)")))
+      .when(edit.adapter==="terminal"||edit.adapter==="acp",e=>e.child(field("args","Literal arguments (JSON array)")))
+      .child(button("registry-enabled",edit.enabled?"Enabled":"Disabled",{disabled,onClick:(_e,cx)=>{edit.enabled=!edit.enabled;cx.notify();}}))
+      .child(line(t,edit.adapter==="acp"?"ACP capability discovery and managed session support are separate. An unverified profile cannot launch as a managed agent.":"Feature support is determined by the selected adapter and verified executable. No credentials are stored here.")))
+    .child(h_flex().gap(8).child(button("registry-save","Save",{kind:"primary",disabled,onClick:save})).child(button("registry-cancel","Cancel",{disabled,onClick:cancel})));
 }
 export function agentRegistrySection(view,t,cx){
   const target=view.roleChoiceTarget(),catalog=view.data?.catalog;
-  // Form and errors are scoped to the machine; a late reply never populates another space's UI.
   if(view.registryKey!==target.key){view.registryKey=target.key;view.registryEdit=null;view.registryError=null;}
-  const busy=Boolean(view.registryBusy),available=!!catalog&&view.roleCatalog?.key===target.key;
-  const row=(kind,r,detail)=>v_flex().gap(3).py(6).border_b_1().border_color(t.input)
+  const busy=Boolean(view.registryBusy),available=catalog?.version===3&&view.roleCatalog?.key===target.key;
+  const row=r=>v_flex().gap(4).py(8).border_b_1().border_color(t.input)
     .child(h_flex().gap(6).items_center().child(div().flex_1().font_medium().child(r.name)).child(line(t,status(r))))
-    .child(line(t,detail)).child(line(t,capabilities(r)))
+    .child(line(t,adapterName(r.adapter)+" · "+r.executable+(r.probe?.version?" · "+r.probe.version:"")))
+    .when(Boolean(r.home),el=>el.child(line(t,r.home)))
+    .child(line(t,capabilities(r)))
+    .when(Boolean(r.reason),el=>el.child(line(t,r.reason)))
     .child(h_flex().gap(5).flex_wrap()
-      .when(kind==="installation",el=>el.child(button("registry-probe-"+r.id,"Probe metadata",{disabled:busy||!r.enabled,onClick:(_e,cx)=>perform(view,target,"probe",{id:r.id},cx)})))
-      .child(button("registry-edit-"+r.id,"Edit",{disabled:busy,onClick:(_e,cx)=>begin(view,target,kind,r,cx)}))
-        .child(button("registry-disable-"+r.id,"Disable",{disabled:busy||!r.enabled,onClick:(_e,cx)=>perform(view,target,"disable-"+kind,{id:r.id},cx)})));
-  return v_flex().gap(5).py(10).child(div().font_semibold().text_size(15).child("Agent installations and accounts"))
-    .child(line(t,`Machine: ${target.machine??"This computer"}. Manage executable and existing account-home references only. Login is performed outside this dialog. Disabling a referenced agent/account does not delete data or silently choose another.`))
-    .when(!available,el=>el.child(line(t,"Registry unavailable. Existing assignments are kept.")))
-    .when(available,el=>el
-      .child(h_flex().gap(8).child(button("registry-add-install","Add installation…",{disabled:busy,onClick:(_e,cx)=>begin(view,target,"installation",null,cx)}))
-        .child(button("registry-add-account","Add account…",{disabled:busy,onClick:(_e,cx)=>begin(view,target,"account",null,cx)})))
-      .child(div().font_medium().child("Installations"))
-      .children(catalog.installations.map(r=>row("installation",r,r.executable+(r.probe?.version?" · "+r.probe.version:""))))
-      .child(div().font_medium().child("Accounts"))
-      .children(catalog.profiles.map(r=>row("account",r,`${catalog.installations.find(i=>i.id===r.installation)?.name??r.installation} · ${r.home}`)))
-      .child(editForm(view,t,cx,catalog,target)))
-    .when(Boolean(view.registryError),el=>el.child(div().text_size(12).text_color(t.foreground).child(view.registryError)));
+      .child(button("registry-probe-"+r.id,"Verify",{disabled:busy||!r.enabled,onClick:(_e,cx)=>perform(view,target,"profile-verify",{id:r.id},cx)}))
+      .child(button("registry-edit-"+r.id,"Edit",{disabled:busy,onClick:(_e,cx)=>begin(view,target,"edit",r,cx)}))
+      .child(button("registry-copy-"+r.id,"Copy…",{disabled:busy,onClick:(_e,cx)=>begin(view,target,"copy",r,cx)}))
+      .child(button("registry-export-"+r.id,"Export JSON (copy)",{disabled:busy,onClick:(_e,cx)=>cx.write_to_clipboard(JSON.stringify(profileManifest(r),null,2))}))
+      .child(button("registry-disable-"+r.id,"Disable",{disabled:busy||!r.enabled,onClick:(_e,cx)=>perform(view,target,"profile-disable",{id:r.id},cx)}))
+      .when(!r.builtin,el=>el.child(button("registry-remove-"+r.id,"Remove",{disabled:busy,onClick:(_e,cx)=>begin(view,target,"remove",r,cx)}))));
+  return v_flex().gap(8).py(8)
+    .child(line(t,`Machine: ${target.machine??"This computer"}. Each profile combines executable, configuration folder and adapter. Space roles choose profiles with verified managed capabilities.`))
+    .child(h_flex().gap(8).child(button("registry-refresh","Refresh",{disabled:busy,onClick:(_e,cx)=>view.refreshRoleChoices(cx,true)}))
+      .child(button("registry-add","Add profile…",{kind:"primary",disabled:busy||!available,onClick:(_e,cx)=>begin(view,target,"add",null,cx)}))
+      .child(button("registry-import","Import JSON…",{disabled:busy||!available,onClick:(_e,cx)=>begin(view,target,"import",null,cx)})))
+    .when(!available,el=>el.child(line(t,"Profile manager unavailable on this machine. Existing role assignments are unchanged.")))
+    .when(available,el=>el.children(catalog.profiles.map(row)))
+    .when(Boolean(view.registryError)&&!view.registryEdit,el=>el.child(line(t,view.registryError)));
+}
+export function agentRegistryDialog(view,t,cx){
+  const target=view.roleChoiceTarget(),catalog=view.data?.catalog;
+  if(!view.registryEdit||catalog?.version!==3||view.registryEdit.key!==target.key)return div();
+  return div().id("registry-modal").absolute().inset_0().bg("#00000080").flex().items_center().justify_center()
+    .on_click((_e,cx)=>cx.stop_propagation()).child(v_flex().id("registry-popup").w(510).max_w(600).max_h(700).overflow_y_scrollbar()
+      .p(20).gap(10).rounded(12).bg(t.popover).border_1().border_color(t.border).shadow_lg()
+      .on_click((_e,cx)=>cx.stop_propagation()).child(editForm(view,t,cx,target))
+      .when(Boolean(view.registryError),el=>el.child(line(t,view.registryError))));
 }

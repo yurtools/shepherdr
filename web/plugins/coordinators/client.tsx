@@ -227,7 +227,7 @@ function StatusMark({ place }: { place: Place }) {
 
 /* ---------- the tab bar's + (3.0's new-menu) ---------- */
 
-type Agent = { kind: string; name: string; installed: boolean }
+type Agent = { kind: string; name: string; installed: boolean; selectionStamp?:string }
 
 /** the agents the space's machine has, looked up as a menu opens (the window's knownAgents) */
 function useAgents(place: Place) {
@@ -273,7 +273,8 @@ function PlusItems({ place, done }: { place: Place; done: () => void }) {
   const installed = choices.filter((a) => a.installed)
   const newTab = (kind?: string) => {
     done()
-    void act({ type: 'tab-new', place: place.id, ...(kind ? { kind } : {}) } as never).catch(failed("The tab didn't open"))
+    const selectionStamp=kind?choices.find(a=>a.kind===kind)?.selectionStamp:undefined
+    void act({ type: 'tab-new', place: place.id, ...(kind ? { kind } : {}), ...(selectionStamp?{selectionStamp}:{}) } as never).catch(failed("The tab didn't open"))
   }
   // the space's Assistant is its chat: shown here (the window's opens its tab; its chat starts it on the first message)
   const assistant = () => {

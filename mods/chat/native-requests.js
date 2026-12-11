@@ -1,6 +1,6 @@
 // Native-only request observation. No policy helper, answers, flags or cleanup.
 // A shared snapshot contains correlation metadata, not the original request payload.
-import { permissionStatus, requestHash } from './core/asks.js';
+import { permissionStatus, requestHash, words } from './core/asks.js';
 import { liveTaskTerminal } from './core/task-owner.js';
 
 export const INBOX_REQUESTS = 'inbox.requests';
@@ -14,7 +14,7 @@ export const pendingEnd = e => e?.how===UNKNOWN_END || e?.how===HANDOFF_END;
 export const END_WINDOW = 120000;
 const MAX_ENDS = 64;
 export const sameRequestValue = (a, b) => JSON.stringify(a) === JSON.stringify(b);
-export const requestIdentity = row => JSON.stringify([row.id, row.terminal, row.requestHash, row.owner]);
+export const requestIdentity = row => JSON.stringify([row.id,row.terminal,row.requestHash,row.owner,...(row.fileReceipt?[row.fileReceipt]:[])]);
 export const requestOwner = t => t && typeof t.address === 'string' && t.state === 'live' && (t.created_ms != null || t.pid != null) ? {
   address: t.address, created: t.created_ms ?? null, pid: t.pid ?? null, folder: t.cwd ?? null,
   task: t.labels?.['herdr.task'] ?? null, taskSpace: t.labels?.['herdr.task.space'] ?? null,
@@ -102,7 +102,9 @@ def sample():
         text = optional(base + '.json')
         if text is None:
             raise ValueError('Request changed')
-        rows.append([ident, text, optional(base + '.status'), optional(base + '.advice')])
+        st=os.stat(base+'.json')
+        receipt=[str(x) for x in (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)]
+        rows.append([ident, text, optional(base + '.status'), optional(base + '.advice'), receipt])
     if ended:
         os.listdir(enddir)
     ends = [[ident, optional(os.path.join(enddir, ident))] for ident in ended if pattern.fullmatch(ident)]
@@ -128,18 +130,19 @@ export function parseNativeRequests(result, ended) {
   if (data?.complete !== true || !Array.isArray(data.rows) || !Array.isArray(data.ends) || !Array.isArray(data.handed)) fail();
   const ids = new Set(), rows = [], ends = new Map(), handed = new Map();
   for (const row of data.rows) {
-    if (!Array.isArray(row) || row.length !== 4) fail();
-    const [id,text,status,advice] = row, match = typeof id === 'string' && idPattern.exec(id);
+    if (!Array.isArray(row) || ![4,5].includes(row.length)) fail();
+    const [id,text,status,advice,fileReceipt] = row, match = typeof id === 'string' && idPattern.exec(id);
     if (!match || +match[3] <= 0 || ids.has(id) || typeof text !== 'string' || [status,advice].some(v => v !== null && typeof v !== 'string')) fail();
     ids.add(id);
-    const req = payload(text), hash = requestHash(req);
+    const req = payload(text), hash = requestHash(req),question=words(req).kind==="questions";
+    if(question&&(!Array.isArray(fileReceipt)||fileReceipt.length!==5||fileReceipt.some(v=>typeof v!=="string"||!/^\d+$/.test(v))))fail();
     for (const receipt of [status,advice]) {
       if (receipt === null) continue;
       let value;
       try { value = JSON.parse(receipt); } catch { fail(); }
       if (value?.version !== 1 || value.request_hash !== hash) fail();
     }
-    rows.push({id,terminal:match[1],req,requestHash:hash,status,advice,receiptKey:receiptKey(status,advice)});
+    rows.push({id,terminal:match[1],req,requestHash:hash,status,advice,receiptKey:receiptKey(status,advice),...(question?{fileReceipt}:{})});
   }
   for (const row of data.ends) {
     if (!Array.isArray(row) || row.length !== 2 || !ended.includes(row[0]) || ends.has(row[0]) || row[1] !== null && typeof row[1] !== 'string') fail();
@@ -173,19 +176,19 @@ export function projectNativeRequests(sample, previous, owners, hidden, reason, 
     // or replacement payload is not. Never attribute that later close/end
     // to the original row. Missing optional summary fields alone aren't a
     // contradictory observation.
-    const conflicted=!!old?.conflicted||laterOwner||!!old&&old.requestHash!==r.requestHash||stampConflicts(identity,owner);
+    const conflicted=!!old?.conflicted||laterOwner||!!old&&(old.requestHash!==r.requestHash||!sameRequestValue(old.fileReceipt,r.fileReceipt))||stampConflicts(identity,owner);
     const verified=!conflicted&&stampMatches(identity,owner);
     if(old&&!verified)return {...old,unverified:true,conflicted};
     const firstSeen=old?.firstSeen??now, approval=nativeApproval(r.req,r.status,r.advice,r.id,firstSeen,now);
     return {id:r.id,terminal:r.terminal,requestHash:r.requestHash,receiptKey:r.receiptKey,owner:identity,
-      firstSeen,approval,reason:reason(r.req),codex:Object.hasOwn(r.req,'turn_id'),hidden:verified&&hidden(r.terminal),unverified:!verified,conflicted};
+      ...(r.fileReceipt?{fileReceipt:r.fileReceipt}:{}),firstSeen,approval,reason:reason(r.req),codex:Object.hasOwn(r.req,'turn_id'),hidden:verified&&hidden(r.terminal),unverified:!verified,conflicted};
   });
   const open = new Set(rows.map(r=>r.id));
   let closed = previous.closed.filter(e=>now-e.endedAt<END_WINDOW && !open.has(e.id));
   for (const old of previous.rows) {
     if (open.has(old.id) || !old.owner || old.conflicted) continue;
     const how = sample.ends.get(old.id) || (sample.handed.get(old.id)===old.requestHash ? HANDOFF_END : UNKNOWN_END);
-    closed.push({id:old.id,terminal:old.terminal,requestHash:old.requestHash,owner:old.owner,endedAt:now,how});
+    closed.push({id:old.id,terminal:old.terminal,requestHash:old.requestHash,owner:old.owner,...(old.fileReceipt?{fileReceipt:old.fileReceipt}:{}),endedAt:now,how});
   }
   closed = closed.map(e => pendingEnd(e) && sample.ends.get(e.id) ? {...e,how:sample.ends.get(e.id)} : e).slice(-MAX_ENDS);
   return {rows,closed};

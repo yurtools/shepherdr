@@ -8,6 +8,7 @@ import { watch, readdirSync, readFileSync, writeFileSync, renameSync, existsSync
 import { join } from "node:path";
 import { DATA, appHome, writable } from "./paths.ts";
 import * as A from "../core/asks.js";
+import { claudeQuestionRows, normalizeQuestionRequest, legacyQuestionAnswer, legacyAnswerText } from "../core/questions.js";
 import { permissionKey, permissionLane } from "../core/permission-presentation.js";
 import { RefreshLane } from "../core/pane-refresh.js";
 import type { Hub } from "./hub.ts";
@@ -53,11 +54,13 @@ def sample():
         if not os.path.isfile(base + ".json"):
             raise ValueError("Invalid request record")
         with open(base + ".json", encoding="utf-8") as f:
-            at = os.fstat(f.fileno()).st_mtime * 1000
+            st = os.fstat(f.fileno())
+            at = st.st_mtime * 1000
+            receipt = [str(x) for x in (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)]
             text = f.read()
         if name in answered and not os.path.isfile(os.path.join(ans, name)):
             raise ValueError("Invalid answer record")
-        rows.append([ident, text, at, name in answered, optional(base + ".status"), optional(base + ".advice")])
+        rows.append([ident, text, at, name in answered, optional(base + ".status"), optional(base + ".advice"), receipt])
     receipts = []
     for ident in ended:
         if not re.fullmatch(r"[\w.-]+", ident):
@@ -87,6 +90,11 @@ const LIMIT = 200;
 type Receipt = { how: string; at: number };
 const utf8 = new TextDecoder("utf-8", {fatal:true});
 const readText = (path:string) => utf8.decode(readFileSync(path));
+const fileReceipt = (path:string) => {
+  const st=statSync(path,{bigint:true});
+  if(!st.isFile())throw Error(UNAVAILABLE);
+  return [st.dev,st.ino,st.size,st.mtimeNs,st.ctimeNs].map(String);
+};
 type Sample = { source?: string; rows: Ask[]; answered: Set<string>; receipts: Map<string, Receipt> };
 const optional = (path: string) => {
   try { if(!statSync(path).isFile())throw Error(UNAVAILABLE); return readText(path); }
@@ -103,7 +111,7 @@ function localSample(ended: string[]) {
       const id=n.slice(0,-5), base=join(req,id), path=join(req,n);
       const st=statSync(path);
       if (!st.isFile() || answered.has(n) && !statSync(join(ans,n)).isFile()) throw Error(UNAVAILABLE);
-      return [id,readText(path),st.mtimeMs,answered.has(n),optional(base+'.status'),optional(base+'.advice')];
+      return [id,readText(path),st.mtimeMs,answered.has(n),optional(base+'.status'),optional(base+'.advice'),fileReceipt(path)];
     });
     const ends = ended.map(id => {
       const path=join(end,id), text=optional(path);
@@ -124,19 +132,25 @@ function decodeSample(value: any, ended: string[], machine?: string, source?: st
   }
   const rows: Ask[]=[], answered=new Set<string>(), ids=new Set<string>(), receipts=new Map<string,Receipt>(), slots=new Set<string>();
   for(const row of value.rows) {
-    if(!Array.isArray(row)||row.length!==6)throw Error(UNAVAILABLE);
-    const [local,text,fileAt,closed,status,advice]=row;
+    if(!Array.isArray(row)||row.length!==7)throw Error(UNAVAILABLE);
+    const [local,text,fileAt,closed,status,advice,receipt]=row;
     if(typeof local!=='string'||!ID.test(local)||!names.has(local+'.json')||ids.has(local)||typeof text!=='string'||!Number.isFinite(fileAt)||typeof closed!=='boolean'||
-       [status,advice].some(x=>x!==null&&typeof x!=='string'))throw Error(UNAVAILABLE);
+       [status,advice].some(x=>x!==null&&typeof x!=='string')||!Array.isArray(receipt)||receipt.length!==5||receipt.some(x=>typeof x!=='string'||!/^\d+$/.test(x)))throw Error(UNAVAILABLE);
     const req=JSON.parse(text);
     if(!req||typeof req!=='object'||Array.isArray(req)||typeof req.tool_name!=='string'||!req.tool_name.trim())throw Error(UNAVAILABLE);
     const w=words(req);
-    if(w.kind==='questions'&&!w.questions?.length)throw Error(UNAVAILABLE);
+    if(w.kind==='questions'&&!w.terminalOnly&&!w.questions?.length)throw Error(UNAVAILABLE);
     ids.add(local);
     const id=machine?`${machine}/${local}`:local;
     if(closed)answered.add(id);
     const approval=permissionStatus(req,status??undefined,advice??undefined,local);
-    rows.push({id,terminal:machine?`${machine}/${local.split('.')[0]}`:local.split('.')[0],at:machine?askAt(local):fileAt,fileAt,req,words:w,approval,source,
+    const terminal=machine?`${machine}/${local.split('.')[0]}`:local.split('.')[0];
+    const owner=JSON.stringify([source??"local",terminal]),session=typeof req.session_id==="string"&&req.session_id?req.session_id:`legacy:${id}`;
+    const questionRevision=w.kind==="questions"?requestHash({owner,session,id,receipt,hash:requestHash(req)}):undefined;
+    const normalized=questionRevision&&!w.terminalOnly?normalizeQuestionRequest({owner,session,requestId:id,revision:questionRevision,mode:"blocking",rows:claudeQuestionRows(req.tool_input)}):null;
+    const projected=questionRevision&&!normalized&&!w.terminalOnly?{kind:"questions",title:"Answer in Terminal",detail:"This question cannot be safely represented in Chat.",questions:[],cut:false,terminalOnly:true}:w;
+    rows.push({id,terminal,at:machine?askAt(local):fileAt,fileAt,req,words:projected,approval,source,
+      ...(questionRevision?{questionRevision,question:normalized,fileReceipt:receipt}:{}),
       ...(settle&&approval?.attention===false&&Number.isFinite(approval.expires)?{settlingUntil:approval.expires*1000}:{}),...(machine?{machine,local}:{})});
   }
   if(ids.size!==names.size)throw Error(UNAVAILABLE);
@@ -153,22 +167,33 @@ function decodeSample(value: any, ended: string[], machine?: string, source?: st
 function sampleKey(s: Sample) {return JSON.stringify([s.source,s.rows,[...s.answered],[...s.receipts]]);}
 // An answer there, as answer() writes one here: how it went (end/<id>), then the answer (stdin) in place at once.
 const ANSWER = `${THERE}; mkdir -p "$d/ans" "$d/end"; [ -f "$d/req/$1.json" ] || exit 3
-python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])) == json.loads(sys.argv[2]) else 3)' "$d/req/$1.json" "$3" || exit 3
+python3 -c 'import json,os,sys
+p=sys.argv[1]
+with open(p) as f:
+ s=os.fstat(f.fileno()); receipt=[str(x) for x in (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)]
+ valid=json.load(f)==json.loads(sys.argv[2]) and (not sys.argv[3] or receipt==json.loads(sys.argv[3]))
+sys.exit(0 if valid else 3)' "$d/req/$1.json" "$3" "$4" || exit 3
 tmp="$d/ans/$1.$$.tmp"; cat > "$tmp" || exit 1
+python3 -c 'import json,os,sys
+p=sys.argv[1]
+s=os.stat(p); receipt=[str(x) for x in (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)]
+sys.exit(0 if not sys.argv[2] or receipt==json.loads(sys.argv[2]) else 3)' "$d/req/$1.json" "$4" || { rm -f "$tmp"; exit 3; }
 ln "$tmp" "$d/ans/$1.json"; result=$?; rm -f "$tmp"; [ "$result" = 0 ] || exit 3
 [ -z "$2" ] || printf '%s\\n' "$2" > "$d/end/$1"`;
 
 /** machine and local: another machine's ask, by that machine's name and its own id there (its id here: <machine>/<local>) */
 export type Ask = { id: string; terminal: string; at: number; req: any; words: any; approval?: any; machine?: string; local?: string;
-  fileAt?: number; source?: string; stale?: boolean; inventoryRevision?: string; settlingUntil?: number };
+  fileAt?: number; source?: string; questionRevision?:string; question?:any; fileReceipt?:string[]; stale?: boolean; inventoryRevision?: string; settlingUntil?: number };
 
 /** Creation order and observed closure are different clocks. The latter
  * bounds late receipt reads even for a request that waited half an hour. */
 export type AskEnd = { id: string; terminal: string; title: string; how: string; at: number; kind: string;
-  endedAt?: number; requestHash?: string; fileAt?: number; source?: string; ambiguous?: boolean };
+  endedAt?: number; requestHash?: string; questionRevision?:string; fileAt?: number; source?: string; ambiguous?: boolean };
 const ENDS = join(DATA, "ask-ends.json");
 const askAt = (id: string) => { const p = id.split("."); const s = Number(p[p.length - 2]); return Number.isFinite(s) && s > 1e9 ? s * 1000 + 999 : Date.now(); };
-const identity = (a: Ask, e: AskEnd) => e.id===a.id && e.requestHash===requestHash(a.req) && e.source===a.source;
+const identity = (a: Ask, e: AskEnd) => e.id===a.id && e.requestHash===requestHash(a.req) && e.source===a.source &&
+  (!a.questionRevision||e.questionRevision===a.questionRevision);
+const sameAsk=(a:Ask,b:Ask)=>requestHash(a.req)===requestHash(b.req)&&a.source===b.source&&a.questionRevision===b.questionRevision;
 
 export class Asks {
   open = new Map<string, Ask>();
@@ -247,7 +272,7 @@ export class Asks {
     if (this.ends.some(e=>identity(a,e))) return false;
     const how=known||UNKNOWN_END, endedAt=Date.now();
     this.ends=[...this.ends,{id:a.id,terminal:a.terminal,title:a.words?.title??"",kind:a.words?.kind??"",how,at:a.at,endedAt,
-      requestHash:requestHash(a.req),fileAt:a.fileAt,source:a.source,...(ambiguous?{ambiguous:true}:{})}].slice(-LIMIT);
+      requestHash:requestHash(a.req),...(a.questionRevision?{questionRevision:a.questionRevision}:{}),fileAt:a.fileAt,source:a.source,...(ambiguous?{ambiguous:true}:{})}].slice(-LIMIT);
     this.saveEnds();
     noteUsage("ask",{type:a.words?.kind||undefined,ms:Math.max(0,endedAt-a.at),...(/terminal/i.test(how)?{from:"terminal"}:{})});
     return true;
@@ -400,20 +425,20 @@ export class Asks {
     // attach a receipt to a different request/account/session.
     for(const e of this.ends) {
       const a=rows.get(e.id);
-      if(a&&e.source===a.source&&e.requestHash&&e.requestHash!==requestHash(a.req)&&!e.ambiguous){e.ambiguous=true;journalChanged=true;}
+      if(a&&e.source===a.source&&e.requestHash&&(e.requestHash!==requestHash(a.req)||!!a.questionRevision&&e.questionRevision!==a.questionRevision)&&!e.ambiguous){e.ambiguous=true;journalChanged=true;}
     }
     for(const a of sample.rows) {
       if(sample.answered.has(a.id)||this.ends.some(e=>identity(a,e)))continue;
       const old=this.open.get(a.id);
-      kept.set(a.id,old&&requestHash(old.req)===requestHash(a.req)&&old.source===a.source?{...a,at:old.at,fileAt:old.fileAt,inventoryRevision}:{...a,inventoryRevision});
+      kept.set(a.id,old&&sameAsk(old,a)?{...a,at:old.at,fileAt:old.fileAt,inventoryRevision}:{...a,inventoryRevision});
     }
     for(const a of previous) {
       if(machine&&a.source!==sample.source) {
         this.open.delete(a.id);changed=true;continue;
       }
       const candidate=rows.get(a.id), next=kept.get(a.id);
-      if(next&&requestHash(a.req)===requestHash(next.req)&&a.source===next.source)continue;
-      const ambiguous=!!candidate&&requestHash(candidate.req)!==requestHash(a.req)||this.ends.some(e=>e.id===a.id&&e.source===a.source&&e.requestHash&&e.requestHash!==requestHash(a.req));
+      if(next&&sameAsk(a,next))continue;
+      const ambiguous=!!candidate&&!sameAsk(candidate,a)||this.ends.some(e=>e.id===a.id&&e.source===a.source&&e.requestHash&&e.requestHash!==requestHash(a.req));
       this.ended(a,ambiguous?undefined:this.receiptFor(a,sample.receipts.get(a.id)),ambiguous);
       this.open.delete(a.id);changed=true;
     }
@@ -454,12 +479,15 @@ export class Asks {
   }
 
   /** Answers it as the window's card would: a permission or plan allowed or declined, a question's pick. */
-  async answer(id: string, a: { choice?: number; choices?: number[]; note?: string; other?: string; answers?: string[]; terminal?: boolean; talk?: boolean; dismiss?: boolean; hash?: string }) {
+  async answer(id: string, a: { revision?:string; choice?: number; choices?: number[]; note?: string; other?: string; answers?: string[]; terminal?: boolean; talk?: boolean; dismiss?: boolean; hash?: string }) {
     const ask = this.open.get(id);
     if (!ask) throw new Error("That question was answered already.");
     if(ask.stale)throw new Error("Current requests could not be verified. Refresh the card.");
     const w = ask.words;
     if (w.kind === "permission" && a.hash !== undefined && a.hash !== requestHash(ask.req)) throw new Error("That request changed. Refresh before deciding.");
+    if(w.kind==="questions"&&(!ask.questionRevision||a.revision!==ask.questionRevision))
+      throw new Error("That question changed. Refresh before answering.");
+    if(w.terminalOnly&&a.terminal!==true)throw new Error("Answer this question in Terminal.");
     let out: string;
     // the window's card links: "Answer in terminal" (no decision: the CLI asks in its terminal) and a questions card's
     // "Chat about this" (Claude hears the person wants to talk it over first)
@@ -467,19 +495,12 @@ export class Asks {
     // "Dismiss" (or Esc): closed without an answer; the agent hears it was declined and carries on
     else if (a.dismiss) out = dismiss(w.kind);
     else if (a.talk && w.kind === "questions") out = chatAbout();
-    else if (w.kind === "questions" && w.questions.length > 1) {
-      // the multi-step card: each question's answer in order, all of them
-      const got = (a.answers ?? []).map((x) => String(x ?? "").trim());
-      if (got.length !== w.questions.length || got.some((x) => !x)) throw new Error("Answer every question first.");
-      const map = Object.fromEntries(w.questions.map((q: any, i: number) => [q.text, got[i]]));
-      out = answers(ask.req, map, annotationsOf(w, map, a.note));
-    } else if (w.kind === "questions") {
-      const q = w.questions[0];
-      const picked = a.other ? [a.other] : (a.choices ?? (a.choice != null ? [a.choice] : [])).map((i) => q.options[i]?.name).filter(Boolean);
-      if (!picked.length) throw new Error("Pick an answer first.");
-      const map = { [q.text]: picked.join(", ") };
-      // the picked option's preview and the person's note go with it, as Claude's prompt gives them (SHEP-139)
-      out = answers(ask.req, map, annotationsOf(w, map, a.note));
+    else if (w.kind === "questions") {
+      const checked=ask.question&&legacyQuestionAnswer(ask.question,a);
+      const got=checked&&legacyAnswerText(ask.question,checked);
+      if(!got)throw new Error(w.questions.length>1?"Answer every question first.":"Pick a valid answer first.");
+      const map=Object.fromEntries(ask.question.rows.map((q:any,i:number)=>[q.text,got[i]]));
+      out=answers(ask.req,map,annotationsOf(w,map,a.note));
     } else if (a.choice === 0) {
       // never allowed unseen: a request too long for the card is answered where it shows whole, the terminal
       if (w.cut) throw new Error("Too long to show here in full: answer it in the terminal.");
@@ -489,21 +510,29 @@ export class Asks {
     // As the window's answerAsk(): first how it went (end/<id>, for every other copy of the card), then the answer.
     const how = howAnswered(ask, out, "on the web");
     if (ask.machine) {
-      const r = await this.hub?.call<{ code: number }>("machine.exec", { on: ask.machine, argv: ["sh", "-c", ANSWER, "sh", ask.local!, how ?? "", JSON.stringify(ask.req)], input: Buffer.from(out).toString("base64"), timeout: 10 }, 15_000).catch(() => null);
+      const epoch=this.hub?.connectionEpoch;
+      if(ask.questionRevision&&(!ask.source||ask.source!==await this.ownerOf(ask.machine)||epoch!==this.hub?.connectionEpoch||
+        !this.open.get(id)||!sameAsk(this.open.get(id)!,ask)||this.open.get(id)!.stale))
+        throw new Error("The original question owner changed. Refresh the card.");
+      const r = await this.hub?.call<{ code: number }>("machine.exec", { on: ask.machine, argv: ["sh", "-c", ANSWER, "sh", ask.local!, how ?? "", JSON.stringify(ask.req),ask.fileReceipt?JSON.stringify(ask.fileReceipt):""], input: Buffer.from(out).toString("base64"), timeout: 10 }, 15_000).catch(() => null);
       if (r?.code === 3) throw new Error("That request may have changed or been answered already. Refresh before deciding.");
       if (r?.code !== 0) throw new Error(`Delivery to ${ask.machine} was not confirmed.`);
+      if(ask.questionRevision&&(epoch!==this.hub?.connectionEpoch||ask.source!==await this.ownerOf(ask.machine)))
+        throw new Error("Question delivery could not be confirmed on the original owner. Refresh before trying again.");
       const current = this.open.get(id);
-      if (current && requestHash(current.req) === requestHash(ask.req)) {
+      if (current && sameAsk(current,ask)) {
         this.open.delete(id); this.ended(ask, how || (a.terminal ? "Handed back to the terminal · final result not reported" : undefined));
         for (const fn of this.listeners) fn();
       }
       return;
     }
     let fresh; try { fresh = JSON.parse(readFileSync(join(dir(), "req", `${id}.json`), "utf8")); } catch {}
-    if (!fresh || requestHash(fresh) !== requestHash(ask.req)) throw new Error("That request changed or closed. Refresh it before deciding.");
+    const path=join(dir(),"req",`${id}.json`);
+    const receiptCurrent=()=>!ask.fileReceipt||JSON.stringify(fileReceipt(path))===JSON.stringify(ask.fileReceipt);
+    if (!fresh || requestHash(fresh) !== requestHash(ask.req) || !receiptCurrent()) throw new Error("That request changed or closed. Refresh it before deciding.");
     const file = writable(join(dir(), "ans", `${id}.json`));
     const tmp = `${file}.${crypto.randomUUID()}.tmp`;
-    try { writeFileSync(tmp, out); linkSync(tmp, file); }
+    try { writeFileSync(tmp, out,{mode:0o600}); if(!receiptCurrent())throw new Error("That question changed. Refresh before answering."); linkSync(tmp, file); }
     finally { if (existsSync(tmp)) unlinkSync(tmp); }
     if (how) writeFileSync(writable(join(dir(), "end", id)), `${how}\n`);
     this.open.delete(id);

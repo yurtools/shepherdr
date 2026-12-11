@@ -58,7 +58,7 @@ import { FIND, LOG, Conversation, records, verifiedRecords, foundLog, logOwner, 
 import { BgJobs } from "./core/bg-jobs.js";
 import { ChatReader } from "./core/chat-reader.js";
 import { preview } from "./core/recipe.js";
-import { words, permissionStatus, permissionActivity, requestHash, howAnswered, codexOnScreen, codexSteps } from "./core/asks.js";
+import { words, permissionStatus, permissionActivity, requestHash, howAnswered, codexOnScreen, codexSteps, chatAbout } from "./core/asks.js";
 // The rows' words and rules the web app's chat draws by too (core/chat-view.js).
 import { taskHelpers } from "./core/task-helpers.js";
 import { WORDS, clock, bgGroups, subagentsOf, subagentWord, senderName, briefLabel, firstUser, firstKeys, literal, fromName, sentTo, selfName, initialOf, newsWords, newsEventsPlan, newsDateTime, recordedNewsAt, resolveArtifacts, resolveArtifactPlan, unsigned, ownWords, fitThumbs, bandActs, bandOrder, imagesLine, questionsBelow, notSent, published, artifactLine, videoLine, mediaIn, elapsed, reportMsg, doingWords, LOST, lostMessage, shellWord, sessionStarted, sessionFailed, DISCARD_TITLE, discardDetail } from "./core/chat-view.js";
@@ -220,7 +220,8 @@ const threadOf = (terminal) => Object.entries(threads()).find(([, v]) => v?.term
 // An answer to a waiting hook (ask-hook.sh prints it as Claude's decision), the one way every
 // copy of a card delivers. First how it went (the hook's end/<id>), for the ask's other copies:
 // they read it once the request is gone.
-async function answerAsk(dir, id, text, how, req) {
+async function answerAsk(dir, id, text, how, req, fileReceipt) {
+  if(req&&words(req).kind==="questions")return answerHumanHook(null,dir,id,text,how,req,fileReceipt);
   if (req && words(req).kind === "permission") return answerPermission(`${dir}/req/${id}.json`, requestHash(req), text, how);
   if (how) await writeTextFile(`${dir}/end/${id}`, `${how}\n`, null).catch(() => {});
   await writeTextFile(`${dir}/ans/${id}.json`, text, null).catch(() => {});
@@ -271,7 +272,9 @@ def sample():
         req = optional(base + ".json")
         if req is None:
             raise ValueError("Request changed")
-        rows.append([ident, req, optional(base + ".status"), optional(base + ".advice")])
+        st=os.stat(base+".json")
+        receipt=[str(x) for x in (st.st_dev,st.st_ino,st.st_size,st.st_mtime_ns,st.st_ctime_ns)]
+        rows.append([ident, req, optional(base + ".status"), optional(base + ".advice"), receipt])
     receipts = [[ident, optional(os.path.join(root, "end", ident))] for ident in ended
                 if re.fullmatch(r"[\w.-]+", ident)]
     return [rows, receipts]
@@ -287,9 +290,39 @@ python3 -c 'import json,sys; sys.exit(0 if json.load(open(sys.argv[1])) == json.
 tmp="$d/ans/$1.$$.tmp"; printf '%s' "$3" > "$tmp" || exit 1
 ln "$tmp" "$d/ans/$1.json"; result=$?; rm -f "$tmp"; [ "$result" = 0 ] || exit 3
 [ -z "$2" ] || printf '%s\\n' "$2" > "$d/end/$1"`;
-async function answerRemote(machine, id, text, how, req) {
+async function answerRemote(machine, id, text, how, req, fileReceipt) {
+  if(req&&words(req).kind==="questions")return answerHumanHook(machine,null,id,text,how,req,fileReceipt);
   const r = await exec("hc", ["exec", "--on", machine, "sh", "-c", REMOTE_ANSWER, "x", id, how ?? "", text, JSON.stringify(req)], {timeout:15000});
   if (r.code !== 0) throw new Error('The request closed or could not be answered.');
+}
+// Human question wire only. Exact observed file identity and request payload,
+// exclusive answer claim; no permission helper or automated decision.
+const QUESTION_ANSWER = String.raw`
+import json,os,re,sys,tempfile
+root,ident,payload,receipt,text,how=sys.argv[1:]
+if not re.fullmatch(r"[\w.-]+",ident):raise ValueError("Invalid request identity")
+def stamp(s):return [str(x) for x in (s.st_dev,s.st_ino,s.st_size,s.st_mtime_ns,s.st_ctime_ns)]
+req=os.path.join(root,"req",ident+".json");ans=os.path.join(root,"ans",ident+".json")
+expected=json.loads(receipt)
+with open(req) as f:
+    if stamp(os.fstat(f.fileno()))!=expected or json.load(f)!=json.loads(payload):raise ValueError("Question changed")
+    if stamp(os.fstat(f.fileno()))!=expected:raise ValueError("Question changed")
+fd,tmp=tempfile.mkstemp(prefix=".question-",dir=os.path.dirname(ans))
+try:
+    with os.fdopen(fd,"w") as f:f.write(text)
+    if stamp(os.stat(req))!=expected:raise ValueError("Question changed")
+    os.link(tmp,ans)
+finally:
+    os.unlink(tmp)
+if how:
+    with open(os.path.join(root,"end",ident),"w") as f:f.write(how+"\n")
+`;
+async function answerHumanHook(machine,dir,id,text,how,req,fileReceipt){
+  if(!Array.isArray(fileReceipt)||fileReceipt.length!==5)throw new Error("The original question is not verified. Refresh first.");
+  const args=[id,JSON.stringify(req),JSON.stringify(fileReceipt),text,how??""];
+  const r=machine?await exec("hc",["exec","--on",machine,"sh","-c",REMOTE_LIST,"question",QUESTION_ANSWER,...args],{timeout:15000}):
+    await exec("python3",["-c",QUESTION_ANSWER,dir,...args],{timeout:15000});
+  if(r.code!==0)throw new Error("The question changed or was answered already. Refresh first.");
 }
 // The person's words keep the line breaks they typed: markdown joins single lines, so each one
 // becomes a hard break (outside code fences, which keep theirs). A "<word>" they typed shows as
@@ -532,6 +565,7 @@ export default class Chat extends View {
     this.replied = [];
     // Question cards: their state per ask, and the keyboard for their arrows and digits.
     this.cards = new AskCards({
+      retainDraft:true,navAfterReply:true,
       terminal: () => this.addr, machine: () => this.machine,
       presentation: ask => nativePermission(ask,this.machine),
       startPermission: (ask,action,cx,run) => this.startVerifiedPermission(ask,this.machine,action,cx,run),
@@ -543,6 +577,7 @@ export default class Chat extends View {
     // An Assistant's chat: its tasks' workers' asks on the same cards (workerAsks()). Shown ones
     // by id, the requests being read, those answered here (until the hook lets them go).
     this.workerCards = new AskCards({
+      retainDraft:true,navAfterReply:true,
       presentation: ask => nativePermission(ask,null),
       startPermission: (ask,action,cx,run) => this.startVerifiedPermission(ask,null,action,cx,run,true),
       stopAdvice: ask => stopNativeAdvice(ask,null),
@@ -553,6 +588,7 @@ export default class Chat extends View {
     // Codex's own questions (request_user_input, no hook): the same question card, its answer
     // pressed on Codex's screen (codexCard(), answerCodex()).
     this.codexCards = new AskCards({
+      navigateTerminal:()=>this.toTerminal(),
       reply: (ask, text, cx) => this.answerCodex(ask, text, cx),
       toTerminal: () => this.toTerminal(),
       chatAbout: () => this.box.focus(),
@@ -1045,8 +1081,8 @@ export default class Chat extends View {
     if(data?.complete!==true||!Array.isArray(data.rows)||!Array.isArray(data.ends))fail();
     const ids=new Set(), rows=[];
     for(const row of data.rows){
-      if(!Array.isArray(row)||row.length!==4)fail();
-      const [id,text,status,advice]=row;
+      if(!Array.isArray(row)||![4,5].includes(row.length))fail();
+      const [id,text,status,advice,fileReceipt]=row;
       if(typeof id!=="string"||!id.startsWith(local+".")||!/^[\w.-]+$/.test(id)||ids.has(id)||only&&id!==only||
           typeof text!=="string"||[status,advice].some(x=>x!==null&&typeof x!=="string"))fail();
       ids.add(id);
@@ -1062,7 +1098,9 @@ export default class Chat extends View {
         try{value=JSON.parse(receipt);}catch{fail();}
         if(!value||typeof value!=="object"||value.version!==1||value.request_hash!==hash)fail();
       }
-      rows.push({id,req,words:words(req),approval:permissionStatus(req,status,advice,id),requestHash:hash,
+      const w=words(req);
+      if(w.kind==="questions"&&(!Array.isArray(fileReceipt)||fileReceipt.length!==5||fileReceipt.some(v=>typeof v!=="string"||!/^\d+$/.test(v))))fail();
+      rows.push({id,req,words:w,...(w.kind==="questions"?{fileReceipt}:{}),approval:permissionStatus(req,status,advice,id),requestHash:hash,
         receipt:JSON.stringify([status,advice]),...(machine?{machine}:{}),sourceAddress:address});
     }
     const ends=new Map();
@@ -1219,7 +1257,9 @@ export default class Chat extends View {
     if(machine&&JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,address)))refused();
     const sample=rows[0];
     if(!current()||rows.length!==1||sample.requestHash!==hash||JSON.stringify(sample.approval)!==approval||
-        (worker?receiptKey(...JSON.parse(sample.receipt))!==ask.receiptKey:sample.receipt!==ask.receipt))refused();
+        (worker?receiptKey(...JSON.parse(sample.receipt))!==ask.receiptKey:sample.receipt!==ask.receipt)||
+        ask.words?.kind==="questions"&&(!ask.fileReceipt||JSON.stringify(sample.fileReceipt)!==JSON.stringify(ask.fileReceipt)))refused();
+    return sample.fileReceipt;
   }
 
   startVerifiedPermission(ask,machine,action,cx,run,worker=false) {
@@ -1259,11 +1299,44 @@ export default class Chat extends View {
       if (!this.asks.includes(ask)) return false;
       return this.submitPermission(ask,text,where,cx,false);
     }
+    if(ask.words.kind==="questions")return this.submitHumanQuestion(ask,text,where,cx,false);
     this.asks = this.asks.filter((a) => a !== ask);
     const how = howAnswered(ask, text, "in the chat");
     if (how) this.askEnded(ask, how);
     cx.notify();
     cx.spawn(async () => ask.machine ? answerRemote(ask.machine, ask.id, text, where, ask.req) : answerAsk(this.askDir, ask.id, text, where, ask.req));
+    return true;
+  }
+
+  submitHumanQuestion(ask,text,how,cx,worker){
+    if(!this.askDecisionCurrent(ask,worker)||ask.words.kind!=="questions"||ask.words.terminalOnly&&text)return false;
+    const hash=requestHash(ask.req),revision=this.decisionRevision,approval=JSON.stringify(ask.approval);
+    const key=JSON.stringify([ask.id,hash,ask.fileReceipt,ask.sourceEpoch,ask.inboxIdentity]);
+    this.questionAnswers??=new Set();
+    if(this.questionAnswers.has(key))return false;
+    this.questionAnswers.add(key);
+    const address=this.addr,epoch=this.readEpoch,presentation=this.presentationState?.().token??null;
+    const machine=ask.machine??this.machine;
+    cx.spawn(async workCx=>{
+      try{
+        const receipt=await this.verifyAskDecision(ask,worker,revision,approval,hash,ask.inboxRevision);
+        if(this.presentationCurrent?.(presentation)===false||revision!==this.decisionRevision||!this.askDecisionCurrent(ask,worker))throw new Error("The question changed. Refresh first.");
+        if(machine)await answerRemote(machine,ask.id,text,how,ask.req,receipt);
+        else await answerAsk(this.askDir,ask.id,text,how,ask.req,receipt);
+        if(this.addr===address&&this.readEpoch===epoch&&!this.historyClosed){
+          if(!text){if(worker)this.workerCards.host.toTerminal(ask);else this.toTerminal();}
+          else if(text===chatAbout()){if(worker)this.workerCards.host.chatAbout(ask);else this.box.focus();}
+        }
+      }catch(error){toast({title:"Question",body:String(error?.message??"The question could not be sent."),level:"alert"});}
+      finally{
+        this.questionAnswers.delete(key);
+        try{
+          setShared(INBOX_REFRESH,{at:Date.now(),id:ask.id,origin:this.myPane?.()});
+          if(!worker&&!this.historyClosed&&this.addr===address&&this.readEpoch===epoch)await this.readRequests(workCx);
+        }catch{}
+        workCx.notify();
+      }
+    });
     return true;
   }
 
@@ -1374,7 +1447,7 @@ export default class Chat extends View {
             this.historyClosed||scope!==this.copiedAskScope()||binding!==copiedTaskBinding(nowTask)||
             !taskMatchesRequest(row,nowTask,terminals().find(t=>t.address===a.terminal)))continue;
         this.shownAsks.set(a.id,{id:a.id,terminal:a.terminal,owner:a.owner,req,requestHash:a.requestHash,words:words(req),approval:row.approval,
-          receiptKey:row.receiptKey,inboxIdentity:requestIdentity(row),inboxRevision:latest.revision,copiedScope:scope,taskBinding:binding,
+          receiptKey:row.receiptKey,fileReceipt:row.fileReceipt,inboxIdentity:requestIdentity(row),inboxRevision:latest.revision,copiedScope:scope,taskBinding:binding,
           ref:task.ref,title:task.title,at:askAt(a.id)});
       }
       this.workerCards.refreshPermissionFocus?.([...this.shownAsks.values()]);
@@ -1400,6 +1473,7 @@ export default class Chat extends View {
       if (this.shownAsks.get(ask.id) !== ask || !this.wasks?.includes(ask)) return false;
       return this.submitPermission(ask,text,where,cx,true);
     }
+    if(ask.words.kind==="questions")return this.submitHumanQuestion(ask,text,where,cx,true);
     this.answeredAsks.add(ask.id);
     ask.answered = true;
     const how = howAnswered(ask, text, "here");
@@ -1601,7 +1675,7 @@ export default class Chat extends View {
   }
 
   asyncQuestionBinding(row) {
-    return JSON.stringify([row.id,row.address,row.questionItemId,row.question,row.task,row.owner]);
+    return JSON.stringify([row.id,row.address,row.questionItemId,row.questionRevision,row.question,row.task,row.owner]);
   }
 
   asyncCodexAsks() {
@@ -1645,7 +1719,7 @@ export default class Chat extends View {
     const row = this.asyncQuestionRows().find(row => row.id === ask.questionId);
     if (!row || this.asyncQuestionBinding(row) !== ask.binding) return false;
     return !actionable || this.asyncQuestionSnapshot.ready && Date.now() - (this.asyncQuestionRefreshedAt ?? 0) < 6500 &&
-      row.state === "open" && !this.asyncQuestionBusy.has(row.id);
+      row.state === "open" && typeof row.questionRevision==="string" && !this.asyncQuestionBusy.has(row.id);
   }
 
   async refreshAsyncCodex(cx) {
@@ -1696,8 +1770,8 @@ export default class Chat extends View {
     cx.spawn(async cx => {
       try {
         if (this.presentationCurrent?.(presentation) === false || !this.asyncQuestionCurrent(ask,false)) return;
-        if (dismiss) await this.codexQuestions.dismiss(id,cx);
-        else await this.codexQuestions.answer(id,answer,cx);
+        if (dismiss) await this.codexQuestions.dismiss(id,cx,ask.row.questionRevision);
+        else await this.codexQuestions.answer(id,answer,cx,ask.row.questionRevision);
         if (!this.historyClosed && this.copiedAskScope() === ask.scope) {
           // A concurrent refresh may still be in flight. Publish the action's
           // authoritative client snapshot before dropping the local send guard.
@@ -1742,20 +1816,48 @@ export default class Chat extends View {
   answerCodex(ask, text, cx) {
     let d = null;
     try { d = JSON.parse(text).hookSpecificOutput?.decision; } catch {}
-    if (!d) return;
+    if (!d || this.codexAnswerBusy || this.presentationVerified?.()===false) return;
+    const presentation=this.presentationState?.().token ?? null;
     const qs = ask.item.questions, map = d.updatedInput?.answers;
+    const address = this.addr;
+    // Append replay forks open question objects. Bind to their stable exact
+    // payload and recording/agent lifetime, never the mutable object's address.
+    const owner = () => JSON.stringify([this.addr, this.machine, this.kind, this.path,
+      this.logIdentity, this.logOwnerStamp, this.readEpoch, terminalStamp(this.t)]);
+    const expectedOwner = owner(), question = JSON.stringify([ask.item.id, ask.item.text, qs]);
+    const current = () => {
+      const item = this.codexCard()?.item;
+      return this.presentationCurrent?.(presentation)!==false && !this.historyClosed && !this.swapping && owner() === expectedOwner && item && !item.closed &&
+        JSON.stringify([item.id, item.text, item.questions]) === question;
+    };
+    const claim=JSON.stringify([expectedOwner,question]);
+    if (!this.t?.created_ms || !this.t?.pid || !this.t?.foreground?.pid || !current()||this.codexAnsweredQuestion===claim) return;
+    const ticket = {};
+    this.codexAnswerBusy = ticket;
     cx.spawn(async (cx) => {
-      const address=this.addr,io=this.sendIo(cx);
-      const screen = (await io.hc(["read", address]).catch(() => null))?.stdout ?? "";
-      if (!codexOnScreen(screen, qs)) { toast({ title: "Codex", body: "Its screen shows something else now: answer it in the terminal.", level: "alert" }); return; }
-      const steps = map ? codexSteps(qs, qs.map((q) => map[q.text] ?? "")) : [{ keys: ["esc"] }];
-      if(this.machine&&steps?.some(st=>st.paste!==undefined)){toast({title:"Answer in Terminal",body:"Free text cannot be safely pasted into a blocked remote agent. Your answer is kept."});return;}
-      for (const st of steps ?? []) {
-        if (st.paste !== undefined) await hc(["send", "--force", address, st.paste]).catch(() => null);
-        else {const r=await io.hc(["keys", address, ...st.keys]).catch(() => null);if(this.machine&&r?.code!==0)return;}
-        await cx.sleep(150);
+      const failed = (body) => toast({ title: "Codex", body, level: "alert" });
+      try {
+        const io = this.sendIo(cx);
+        const screen = await io.hc(["read", address]).catch(() => null);
+        if (!current()) return;
+        if (!screen || screen.code !== 0) { failed("Its terminal can't be read: answer it there."); return; }
+        if (!codexOnScreen(screen.stdout, qs)) { failed("Its screen shows something else now: answer it in the terminal."); return; }
+        const steps = map ? codexSteps(qs, qs.map((q) => map[q.text] ?? "")) : [{ keys: ["esc"] }];
+        if (!steps) { failed("Answer every question first."); return; }
+        if (this.machine && steps.some(st => st.paste !== undefined)) { failed("Free text cannot be safely pasted into a blocked remote agent. Answer it in Terminal."); return; }
+        for (const st of steps) {
+          if (!current()) return;
+          this.codexAnsweredQuestion=claim;
+          const r = await io.hc(st.paste !== undefined ? ["send", "--force", address, st.paste] : ["keys", address, ...st.keys]).catch(() => null);
+          if (!r || r.code !== 0) { failed("It didn't go through: answer it in the terminal."); return; }
+          await cx.sleep(150);
+        }
+      } catch {
+        if (current()) failed("Its question could not be sent: answer it in the terminal.");
+      } finally {
+        if (this.codexAnswerBusy === ticket) this.codexAnswerBusy = null;
+        cx.notify();
       }
-      cx.notify();
     });
   }
 

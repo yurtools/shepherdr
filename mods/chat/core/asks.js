@@ -4,6 +4,9 @@
 // Shared core: the source is core/asks.js (the window's mods, the service and the web app all use it);
 // bin/sync-shared copies it into each mod in lib/COPIES. Edit core/asks.js, never a copy, then run bin/sync-shared.
 
+import { claudeQuestionRows, codexQuestionRows, legacyQuestionCompatible, normalizeQuestionRequest,
+  legacyQuestionAnswer, legacyAnswerText, displayedOption, projectedCodexRows, validateQuestionAnswer } from "./questions.js";
+
 // A card shows up to this many lines (the whole of any real request), each up to LINE characters.
 const SHOWN = 2000, LINE = 2000;
 // An option's preview, at most this many characters.
@@ -270,18 +273,21 @@ export function words(req) {
   const cwd = String(req?.cwd ?? "");
   switch (tool) {
     case "AskUserQuestion": {
-      // Each question with its options: the chat's question card answers them all at once.
-      const questions = (Array.isArray(v.questions) ? v.questions : []).map((q) => ({
-        text: String(q?.question ?? ""), header: String(q?.header ?? ""), multi: q?.multiSelect === true,
-        options: (Array.isArray(q?.options) ? q.options : []).map((o) => {
-          const label = typeof o === "string" ? o : String(o?.label ?? "");
-          // its preview (SHEP-139): a mockup, code or a diagram the agent drew to compare the options, as its prompt shows it
-          const preview = typeof o === "object" && typeof o?.preview === "string" ? clip(o.preview, PREVIEW) : "";
-          return { label, name: label.replace(/\s*\(recommended\)\s*$/i, ""), recommended: /\(recommended\)\s*$/i.test(label), description: typeof o === "object" ? o?.description ?? "" : "", ...(preview ? { preview } : {}) };
-        }).filter((o) => o.label),
-      })).filter((q) => q.text);
-      return { kind: "questions", title: questions[0]?.text ?? "A question", detail: "", questions, cut: false };
+      const rows=claudeQuestionRows(v);
+      if(!legacyQuestionCompatible(rows,"claude"))return {kind:"questions",title:"Answer in Terminal",detail:"This question cannot be safely represented in Chat.",questions:[],cut:false,terminalOnly:true};
+      const questions=rows.map((q,i)=>({
+        text:q.text,header:q.header,multi:q.selection==="multiple",
+        options:q.options.map((o,j)=>{
+          const raw=v.questions[i].options[j];
+          const preview=typeof raw==="object"&&typeof raw?.preview==="string"?clip(raw.preview,PREVIEW):"";
+          return {label:o.label,name:displayedOption(o),recommended:/\(recommended\)\s*$/i.test(o.label),description:o.description??"",...(preview?{preview}:{})};
+        })
+      }));
+      return {kind:"questions",title:questions[0].text,detail:"",questions,cut:false};
     }
+    case "request_user_input": case "request_user_input_async":
+      // These are Codex question transports, never execution permissions.
+      return {kind:"questions",title:"Answer in Terminal",detail:"Use the original Codex question transport.",questions:[],cut:false,terminalOnly:true};
     case "ExitPlanMode": {
       const l = lines(v.plan);
       return { kind: "plan", title: "Plan to approve", ...l };
@@ -308,13 +314,20 @@ const out = (decision) => JSON.stringify({ hookSpecificOutput: { hookEventName: 
 export const allow = () => out({ behavior: "allow" });
 export const deny = (message = "The person declined this in the chat.") => out({ behavior: "deny", message });
 // A question's answer goes back as the tool's input with `answers`; Claude then goes on.
-export const answer = (req, label) => out({ behavior: "allow", updatedInput: { ...(req.tool_input ?? {}), answers: { [String(req.tool_input?.questions?.[0]?.question ?? "")]: label } } });
-// All of a question card's answers: { [question text]: answer } (several picks joined with ", ",
-// "Other" as written), as Claude's own prompt would give them.
-// annotations (SHEP-139): { [question text]: { preview?, notes? } }, as Claude's prompt adds them: the preview of the
-// option picked, and the person's note.
-export const answers = (req, map, annotations) => out({ behavior: "allow", updatedInput: { ...(req.tool_input ?? {}), answers: map,
-  ...(annotations && Object.keys(annotations).length ? { annotations } : {}) } });
+export const answer = (req, label) => answers(req,{[String(req.tool_input?.questions?.[0]?.question??"")]:label});
+// All question answers, preserving Claude's native updatedInput wire format.
+// The hook's question-text map cannot represent duplicate text or secret rows.
+export function answers(req,map,annotations) {
+  const rows=claudeQuestionRows(req?.tool_input);
+  const q=legacyQuestionCompatible(rows,"claude")&&normalizeQuestionRequest({owner:"legacy-card",session:"legacy-hook",requestId:"question",revision:"exact-map",mode:"blocking",rows});
+  if(req?.tool_name!=="AskUserQuestion"||!q||!map||typeof map!=="object"||Array.isArray(map)||
+      Object.keys(map).length!==rows.length||rows.some(r=>!Object.hasOwn(map,r.text)))throw new Error("The question cannot be answered safely in Chat.");
+  const checked=legacyQuestionAnswer(q,{answers:rows.map(r=>map[r.text])});
+  const got=checked&&legacyAnswerText(q,checked);
+  if(!got)throw new Error("Answer every question with a valid choice or your own words.");
+  return out({behavior:"allow",updatedInput:{...(req.tool_input??{}),answers:Object.fromEntries(rows.map((r,i)=>[r.text,got[i]])),
+    ...(annotations&&Object.keys(annotations).length?{annotations}:{})}});
+}
 // The annotations of a question card's answers: each question's picked option's preview (one pick), and a note for the
 // first question when the person wrote one. w: words(req); map: as answers() takes it.
 export function annotationsOf(w, map, note) {
@@ -362,14 +375,10 @@ export function howAnswered(ask, text, where) {
 
 /** request_user_input's arguments as the card's questions: [{ text, header, choices: [{ label, description? }] }]. */
 export function codexQuestions(args) {
-  let a = args;
-  try { a = typeof a === "string" ? JSON.parse(a) : a; } catch { return []; }
-  return (Array.isArray(a?.questions) ? a.questions : []).map((q) => ({
-    text: String(q?.question ?? q?.title ?? ""), header: String(q?.header ?? ""),
-    choices: (Array.isArray(q?.options) ? q.options : []).map((o) => (typeof o === "string" ? { label: o } : { label: String(o?.label ?? ""), ...(o?.description ? { description: String(o.description) } : {}) })).filter((o) => o.label),
-  })).filter((q) => q.text);
+  const rows=codexQuestionRows(args);
+  if(!legacyQuestionCompatible(rows,"codex"))return [];
+  return rows.map(q=>({text:q.text,header:q.header,choices:q.options.map(o=>({label:o.label,...(o.description?{description:o.description}:{})}))}));
 }
-
 /** A choice as the card shows it: "(Recommended)" as its tag, as Claude's. */
 export const codexChoice = (c) => {
   const rec = /\s*\(recommended\)\s*$/i.test(c.label);
@@ -389,16 +398,22 @@ export function codexOnScreen(screen, questions) {
 /** The steps that answer them: [{ keys: [...] } | { paste: words }], one answer per question, each its choice's label
  *  or the person's own words. null when an answer is missing. */
 export function codexSteps(questions, answers) {
-  if (!Array.isArray(answers) || answers.length !== questions.length) return null;
-  const steps = [];
-  for (const [i, q] of questions.entries()) {
-    const said = String(answers[i] ?? "").trim();
-    if (!said) return null;
-    const k = q.choices.findIndex((c) => c.label === said || codexChoice(c).label === said);
-    if (k >= 0 && k < 9) steps.push({ keys: [String(k + 1)] });
-    else if (k >= 0) steps.push({ keys: [...Array(k).fill("down"), "enter"] });
-    // "None of the above", its notes: the words pasted, then Enter (Codex hears "None of the above" and the note)
-    else steps.push({ keys: [...Array(q.choices.length).fill("down"), "tab"] }, { paste: said });
+  const rows=projectedCodexRows(questions);
+  const request=legacyQuestionCompatible(rows,"codex")&&normalizeQuestionRequest({owner:"legacy-picker",session:"legacy-screen",requestId:"question",revision:"exact-picker",mode:"blocking",rows});
+  const checked=request&&legacyQuestionAnswer(request,{answers});
+  return checked?codexStepsFor(request,checked):null;
+}
+export function codexStepsFor(request,answer) {
+  const checked=validateQuestionAnswer(request,answer);
+  if(!checked||!legacyQuestionCompatible(request.rows,"codex"))return null;
+  const steps=[];
+  for(const [i,q] of request.rows.entries()){
+    const a=checked.answers[i];
+    const k=a.optionIds.length?q.options.findIndex(o=>o.id===a.optionIds[0]):-1;
+    if(k>=0&&k<9)steps.push({keys:[String(k+1)]});
+    else if(k>=0)steps.push({keys:[...Array(k).fill("down"),"enter"]});
+    else if(a.text!==undefined)steps.push({keys:[...Array(q.options.length).fill("down"),"tab"]},{paste:a.text});
+    else return null;
   }
   return steps;
 }

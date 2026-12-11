@@ -59,3 +59,22 @@ test('flat-profile launch receipt requires the exact resolved executable, not ju
  expect(()=>validateFlatResolution(row,{...row,resolvedExecutable:'/fixture/two/demo',prefix:['/fixture/two/demo','--name','test']})).toThrow('profile changed');
  expect(()=>validateFlatResolution(row,{...row,prefix:['/fixture/two/demo','--name','test']})).toThrow('receipt');
 });
+
+test('profile status separates executable verification, availability, and missing account or binary',async()=>{
+ const {profileStatus,profileAgentChoice}=await import('./agent-catalog.js');
+ const stock={id:'stock',name:'Stock',adapter:'codex-native',available:true,enabled:true,homeAvailable:true,executableAvailable:true,installationEnabled:true};
+ expect(profileStatus(stock)).toBe('Available · Unverified');
+ expect(profileStatus({...stock,probe:{fresh:false}})).toBe('Available · Unverified');
+ expect(profileStatus({...stock,probe:{fresh:true}})).toBe('Available · Verified');
+ const custom={...stock,available:false,probe:{fresh:false}};
+ expect(profileStatus(custom)).toBe('Unverified · Verify to launch');
+ expect(profileAgentChoice(custom)).toEqual({kind:'profile:stock',name:'Stock',installed:false,unavailableHint:'Unverified'});
+ expect(profileAgentChoice(stock).installed).toBe(true);
+ expect(profileStatus({...custom,enabled:false})).toBe('Disabled');
+ expect(profileStatus({...custom,installationEnabled:false})).toBe('Installation disabled');
+ expect(profileStatus({...custom,homeAvailable:false})).toBe('Account unavailable');
+ expect(profileStatus({...custom,executableAvailable:false})).toBe('Executable unavailable');
+ expect(profileStatus({...custom,adapter:'acp'})).toBe('Unverified · ACP transport pending');
+ expect(profileStatus({...custom,adapter:'acp',probe:{protocolVerified:true}})).toBe('Handshake verified · managed transport pending');
+ expect(profileStatus({...stock,adapter:'terminal',probe:{fresh:true}})).toBe('Available · Verified');
+});

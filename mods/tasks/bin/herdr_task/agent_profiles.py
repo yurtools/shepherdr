@@ -151,7 +151,9 @@ def native_public(data):
         if p['builtin'] and name=='Default account':name='Codex' if p['agent']=='codex' else 'Claude Code'
         row={'id':p['id'],'name':name,'adapter':p['agent']+'-native','executable':exe,'home':p['home'],'args':[],
              'enabled':p['enabled'],'builtin':p['builtin'],'available':p['available'],'capabilities':advertised_caps(p['capabilities'],p['agent']+'-native'),
-             'agent':p['agent'],'profile':p['id'],'installation':p['installation']}
+             'agent':p['agent'],'profile':p['id'],'installation':p['installation'],
+             'homeAvailable':p['homeAvailable'],'executableAvailable':bool(exe and install['executableAvailable'])}
+        if exe:row['installationEnabled']=install['enabled']
         if not exe:row['reason']='The recorded installation is unavailable. Choose its exact executable.'
         if install and 'resolvedExecutable' in install:row['resolvedExecutable']=install['resolvedExecutable']
         if install and 'probe' in install:row['probe']=install['probe']
@@ -186,7 +188,7 @@ def protocol_metadata(value):
 def generic_public(row):
     receipt=generic_binary(row['executable'])
     public={k:row[k] for k in FIELDS if k in row}
-    public.update(builtin=False,available=bool(row['enabled'] and receipt and row['adapter']=='terminal'),capabilities=advertised_caps({},row['adapter']))
+    public.update(builtin=False,executableAvailable=bool(receipt),available=bool(row['enabled'] and receipt and row['adapter']=='terminal'),capabilities=advertised_caps({},row['adapter']))
     if receipt:public['resolvedExecutable']=receipt['path']
     if row['adapter']=='acp':
         # Initialize-only proof does not establish a managed transport or

@@ -1,7 +1,7 @@
 import { useEffect,useRef,useState,type ReactNode } from 'react'
 import { createPortal } from 'react-dom'
 import type { AgentProfile,ProfileCatalog,ProfileAdapter } from '@shared/agent-catalog.ts'
-import { PROFILE_ADAPTERS,adapterName,profileManifest,validateProfileCatalog } from '@core/agent-catalog.js'
+import { PROFILE_ADAPTERS,adapterName,profileManifest,validateProfileCatalog,profileStatus } from '@core/agent-catalog.js'
 import { act } from '../kernel.ts'
 
 type Draft={id:string;name:string;adapter:ProfileAdapter;executable:string;home:string|null;args:string[];enabled:boolean;features?:Record<string,unknown>}
@@ -11,7 +11,6 @@ const input='w-full min-w-0 rounded-row border border-line bg-bg px-2 py-1.5 tex
 const button='press-dim rounded-row border border-line px-2 py-1.5 text-sm hover:bg-hover disabled:opacity-40'
 const features:Record<string,string>={managed:'Managed roles',chat:'Chat',questions:'Questions',permissionHooks:'Permission requests',independentReviewer:'Independent review',nativeReview:'Native Auto-review',resume:'Resume',fork:'Fork',models:'Models'}
 const capText=(p:AgentProfile)=>Object.entries(features).filter(([k])=>p.capabilities[k]===true).map(([,label])=>label).join(' · ')||'No verified managed features'
-const status=(p:AgentProfile)=>!p.enabled?'Disabled':p.available?'Available':p.adapter==='acp'?(p.probe?.protocolVerified?'Handshake verified · managed transport pending':'ACP integration not verified'):'Unavailable'
 function Popup({title,busy,onClose,children}:{title:string;busy:boolean;onClose:()=>void;children:ReactNode}){
   const dialog=useRef<HTMLDialogElement>(null)
   useEffect(()=>{const d=dialog.current;d?.showModal();return()=>d?.close()},[])
@@ -65,10 +64,10 @@ export function AgentCatalogPanel(){
       <button className={button} disabled={busy||!catalog} onClick={()=>open('add')}>Add profile…</button>
       <button className={button} disabled={busy||!catalog} onClick={()=>{setError('');setEdit({mode:'import',json:JSON.stringify({id:'',name:'',adapter:'acp',executable:'',home:null,args:['acp'],enabled:true},null,2)})}}>Import JSON…</button>
     </div>
-    <p className="text-xs text-fg3">A profile combines an executable, configuration folder and adapter. Managed capabilities depend on the verified adapter, not the provider name. Editing or removing a profile never restarts an existing agent.</p>
+    <p className="text-xs text-fg3">A profile combines an executable, configuration folder and adapter. Verify checks local executable identity and capability metadata, not account login. Stock profiles can start while optional capabilities are unverified. Editing or removing a profile never restarts an existing agent.</p>
     {error&&!edit?<p role="alert" className="text-sm text-need-fg">{error}</p>:null}
     {!catalog?<p role="status" className="text-sm text-fg3">{busy?'Loading…':'Profile catalog unavailable'}</p>:catalog.profiles.map(p=><div key={p.id} className="flex flex-wrap items-center gap-2 border-t border-line pt-3">
-      <div className="min-w-48 flex-1"><div className="font-medium">{p.name}</div><div className="break-all text-xs text-fg3">{adapterName(p.adapter)} · {p.executable} · {status(p)}{p.probe?.version?' · '+p.probe.version:''}</div>{p.home?<div className="break-all text-xs text-fg3">{p.home}</div>:null}<p className="text-xs text-fg3">{capText(p)}</p>{p.reason?<p className="text-xs text-fg3">{p.reason}</p>:null}</div>
+      <div className="min-w-48 flex-1"><div className="font-medium">{p.name}</div><div className="break-all text-xs text-fg3">{adapterName(p.adapter)} · {p.executable} · {profileStatus(p)}{p.probe?.version?' · '+p.probe.version:''}</div>{p.home?<div className="break-all text-xs text-fg3">{p.home}</div>:null}<p className="text-xs text-fg3">{capText(p)}</p>{p.reason?<p className="text-xs text-fg3">{p.reason}</p>:null}</div>
       <button className={button} disabled={busy||!p.enabled} onClick={()=>void call('profile-verify',{id:p.id})}>Verify</button>
       <button className={button} disabled={busy} onClick={()=>open('edit',p)}>Edit</button>
       <button className={button} disabled={busy} onClick={()=>open('copy',p)}>Copy…</button>

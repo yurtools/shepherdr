@@ -2,6 +2,9 @@
 import home_guard  # noqa:F401
 import json
 import os
+import platform
+import shutil
+import time
 from pathlib import Path
 import subprocess
 import sys
@@ -72,6 +75,84 @@ class RegistryRuntime(unittest.TestCase):
                 'argv':['/bin/sh','-c','inert-launch','fixture',*argv],
                 'foreground':{'name':'codex','pid':pid,'cwd':str(self.project),'argv':['/fixture/native/codex','-c','approvals_reviewer="auto_review"']},
                 'status':{'app':'codex','state':'blocked'}}
+
+
+    def npm_process(self):
+        # Reproduce the npm layout and a same-PID POSIX exec using ONLY a
+        # local inert executable. No provider or network interaction.
+        machine=platform.machine()
+        cpu={'x86_64':'x64','aarch64':'arm64'}.get(machine)
+        if sys.platform!='linux' or cpu is None:self.skipTest('Linux npm runtime fixture')
+        package=self.root/'lib/node_modules/@openai/codex'
+        launcher=package/'bin/codex.js';launcher.parent.mkdir(parents=True)
+        companion=package/'node_modules/@openai'/('codex-linux-'+cpu)
+        native=companion/'vendor'/(machine+'-unknown-linux-musl')/'bin/codex'
+        native.parent.mkdir(parents=True)
+        shutil.copy2(shutil.which('sleep'),native)
+        version='0.175.0';native_version=version+'-linux-'+cpu
+        (package/'package.json').write_text(json.dumps({'name':'@openai/codex','version':version,
+            'bin':{'codex':'bin/codex.js'},'optionalDependencies':{'@openai/codex-linux-'+cpu:'npm:@openai/codex@'+native_version}}))
+        (companion/'package.json').write_text(json.dumps({'name':'@openai/codex','version':native_version,'os':['linux'],'cpu':[cpu]}))
+        launcher.write_text('#!/bin/sh\nexec "'+str(native)+'" 15\n');launcher.chmod(0o700)
+        (self.bin/'codex').unlink();(self.bin/'codex').symlink_to(launcher)
+        argv=S.argv_for(self.pick)
+        p=subprocess.Popen(G.resolve(self.pick)['prefix'],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,text=True)
+        self.addCleanup(self.stop,p)
+        until=time.monotonic()+2
+        while time.monotonic()<until:
+            if p.poll() is not None:self.fail('Inert npm process ended')
+            if os.readlink(f'/proc/{p.pid}/exe')==str(native):break
+            time.sleep(.01)
+        else:self.fail('Inert npm process did not exec')
+        meta={'address':'worker','state':'live','created_ms':1,'pid':p.pid,'cwd':str(self.project),
+            'labels':{'herdr.role':'worker','herdr.task.space':'space'},
+            'argv':['/bin/sh','-c','inert-launch','fixture',*argv],
+            'foreground':{'name':'codex','pid':p.pid,'cwd':str(self.project),'argv':[str(native),'-c','approvals_reviewer="auto_review"']},
+            'status':{'app':'codex','state':'blocked'}}
+        return meta,package,companion,native
+
+    def test_exact_same_pid_npm_exec_observation(self):
+        with self.capability(native=True):
+            meta,_,_,native=self.npm_process()
+            self.assertEqual(G.codex_npm_runtime(str(self.bin/'codex')),str(native))
+            with mock.patch.object(sessions,'session_of',return_value=(SID,str(self.log))):
+                self.assertEqual(S.observed_registry(meta,SID),G.resolve(self.pick))
+                ctx=A.context(self.req,'worker',meta)
+                self.assertFalse(ctx.get('registry_error'))
+                self.assertTrue(A.native_review_supported(ctx))
+            with mock.patch.object(sessions,'session_of',return_value=('wrong-session',str(self.log))):
+                with self.assertRaises(Fail):S.observed_registry(meta,SID)
+
+    def test_same_pid_npm_exec_rejects_unverified_replacements(self):
+        meta,package,companion,native=self.npm_process()
+        with mock.patch.object(sessions,'session_of',return_value=(SID,str(self.log))):
+            # An unrelated executable with the right basename cannot match.
+            wrong={**meta,'foreground':{**meta['foreground'],'argv':['/fixture/other/codex']}}
+            with self.assertRaises(Fail):S.observed_registry(wrong,SID)
+            # Claiming an approved path without executable evidence fails closed.
+            real_stat=os.stat
+            def unavailable(path,*args,**kwargs):
+                if str(path)==f"/proc/{meta['pid']}/exe":raise PermissionError('fixture')
+                return real_stat(path,*args,**kwargs)
+            with mock.patch.object(S.os,'stat',side_effect=unavailable),self.assertRaises(Fail):
+                S.observed_registry(meta,SID)
+            # Even an exact argv and package path cannot excuse a different inode.
+            replacement=native.with_name('replacement')
+            shutil.copy2(native,replacement);os.replace(replacement,native)
+            with self.assertRaises(Fail):S.observed_registry(meta,SID)
+        manifest=companion/'package.json'
+        data=json.loads(manifest.read_text())
+        manifest.write_text(json.dumps({**data,'version':'0.0.0-linux-x64'}))
+        self.assertIsNone(G.codex_npm_runtime(str(self.bin/'codex')))
+        manifest.write_text(json.dumps(data))
+        manifest=package/'package.json'
+        data=json.loads(manifest.read_text())
+        manifest.write_text(json.dumps({**data,'optionalDependencies':{}}))
+        self.assertIsNone(G.codex_npm_runtime(str(self.bin/'codex')))
+        manifest.write_text(json.dumps(data))
+        other=native.with_name('other')
+        native.rename(other);native.symlink_to(other)
+        self.assertIsNone(G.codex_npm_runtime(str(self.bin/'codex')))
 
     @staticmethod
     def stop(p):

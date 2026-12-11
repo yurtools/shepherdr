@@ -450,6 +450,26 @@ class ApprovalLifecycle(unittest.TestCase):
   before=self.state();A.write(self.path,{**self.req,'tool_input':{'command':'different'}})
   A.status(self.path,self.req,'assistant',reviewer='feature');self.assertEqual(self.state(),before)
   self.path.unlink();A.status(self.path,self.req,'checking');self.assertEqual(self.state(),before)
+
+ def test_unchanged_status_does_not_wake_request_watchers(self):
+  self.mode('codex-review');A.evaluate(self.path)
+  side=self.path.with_suffix('.status');before=side.stat()
+  with mock.patch.object(A,'write',wraps=A.write) as write:
+   for _ in range(3):self.assertEqual(A.evaluate(self.path)['action'],'wait')
+   write.assert_not_called()
+  after=side.stat()
+  self.assertEqual((before.st_ino,before.st_mtime_ns),(after.st_ino,after.st_mtime_ns))
+  A.status(self.path,self.req,'person','context-unavailable')
+  self.assertEqual(A.read(side)['reason'],'context-unavailable')
+  # A closure during the idempotent branch still removes the orphan.
+  read=A.read
+  def closing(path,*args,**kw):
+   result=read(path,*args,**kw)
+   if path==side:self.path.unlink()
+   return result
+  with mock.patch.object(A,'read',side_effect=closing):
+   A.status(self.path,self.req,'person','context-unavailable')
+  self.assertFalse(side.exists())
  def test_hook_answer_claim_rejects_a_closed_native_handoff_and_preserves_manual_takeover(self):
   import importlib.util
   spec=importlib.util.spec_from_file_location('approval_ui',ROOT/'mods/chat/approval-policy.py');ui=importlib.util.module_from_spec(spec);spec.loader.exec_module(ui)

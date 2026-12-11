@@ -293,10 +293,26 @@ def _selected_environment(pid,binding):
     return found==wanted
 
 
+def _npm_exec_identity(binding, pid, argv0):
+    from . import agent_registry
+    if binding["agent"] != "codex":
+        raise ValueError("Unknown provider replacement")
+    runtime = agent_registry.codex_npm_runtime(binding["executable"])
+    if not runtime or os.path.realpath(argv0) != runtime:
+        raise ValueError("Unknown npm provider replacement")
+    # A forged argv is insufficient. Both the actual process executable and
+    # the selected package file must still identify the same native inode.
+    proc = f"/proc/{pid}/exe"
+    actual, expected = os.stat(proc), os.stat(runtime)
+    if os.readlink(proc) != runtime or (actual.st_dev, actual.st_ino) != (expected.st_dev, expected.st_ino):
+        raise ValueError("Different npm provider executable")
+    return runtime, actual.st_dev, actual.st_ino
+
+
 def observed_registry(meta, session=None):
     """Prove a selected provider foreground. A stock npm shim may exec a
-    native child; accept only a same-generation descendant with the selected
-    noncredential identity environment and exact home-owned session.
+    native child or replace itself with its exact bundled native binary.
+    Keep the same-generation, selected identity and exact session checks.
     Other wrappers/platforms without proof remain visibly unavailable.
     """
     raw=meta.get("argv") or []
@@ -317,9 +333,13 @@ def observed_registry(meta, session=None):
             raise ValueError("Missing core generation")
         root,pid=meta.get("pid"),fg.get("pid")
         direct=os.path.realpath(argv[0])==os.path.realpath(binding["executable"])
-        if not direct and (os.path.basename(argv[0]) not in ("codex","claude","claude-code") or root==pid):
-            raise ValueError("Unknown provider child")
         chain=_descendant_chain(root,pid)
+        replacement=None
+        if not direct:
+            if os.path.basename(argv[0]) not in ("codex","claude","claude-code"):
+                raise ValueError("Unknown provider child")
+            if root==pid:
+                replacement=_npm_exec_identity(binding,pid,argv[0])
         if not _selected_environment(pid,binding):raise ValueError("Selected account changed")
         from . import sessions
         sid,log=sessions.session_of(pid,strict=True,kind=kind,home=binding["home"])
@@ -329,6 +349,8 @@ def observed_registry(meta, session=None):
             raise ValueError("Exact selected session is unavailable")
         if _descendant_chain(root,pid)!=chain or not _selected_environment(pid,binding):
             raise ValueError("Process identity changed during observation")
+        if replacement is not None and _npm_exec_identity(binding,pid,argv[0])!=replacement:
+            raise ValueError("Provider executable changed during observation")
         return binding
     except (OSError,ValueError,TypeError,KeyError,AttributeError,IndexError) as error:
         raise Fail("The selected installation is not the verified foreground process") from error

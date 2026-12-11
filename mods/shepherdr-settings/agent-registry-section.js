@@ -4,11 +4,10 @@ import { div } from "gpui-kit";
 import { h_flex,v_flex,InputState,Input,TextareaState,Textarea } from "gpui-base";
 import { button } from "./ui.js";
 import { catalogCall } from "./agent.js";
-import { PROFILE_ADAPTERS,adapterName,profileManifest } from "./core/agent-catalog.js";
+import { PROFILE_ADAPTERS,adapterName,profileManifest,profileStatus } from "./core/agent-catalog.js";
 
 const capabilityNames={managed:"Managed roles",chat:"Chat",questions:"Questions",permissionHooks:"Permission requests",independentReviewer:"Independent review",nativeReview:"Native Auto-review",resume:"Resume",fork:"Fork",models:"Models"};
 const capabilities=row=>Object.entries(capabilityNames).filter(([k])=>row.capabilities?.[k]===true).map(([,label])=>label).join(" · ")||"No verified managed features";
-const status=row=>!row.enabled?"Disabled":row.available?"Available":row.adapter==="acp"?(row.probe?.protocolVerified?"Handshake verified · managed transport pending":"ACP integration not verified"):"Unavailable";
 const line=(t,text)=>div().text_size(11.5).text_color(t.dim).child(text);
 const stock={id:"",name:"",adapter:"codex-native",executable:"codex",home:"",args:[],enabled:true};
 
@@ -85,7 +84,7 @@ export function agentRegistrySection(view,t,cx){
   if(view.registryKey!==target.key){view.registryKey=target.key;view.registryEdit=null;view.registryError=null;}
   const busy=Boolean(view.registryBusy),available=catalog?.version===3&&view.roleCatalog?.key===target.key;
   const row=r=>v_flex().gap(4).py(8).border_b_1().border_color(t.input)
-    .child(h_flex().gap(6).items_center().child(div().flex_1().font_medium().child(r.name)).child(line(t,status(r))))
+    .child(h_flex().gap(6).items_center().child(div().flex_1().font_medium().child(r.name)).child(line(t,profileStatus(r))))
     .child(line(t,adapterName(r.adapter)+" · "+r.executable+(r.probe?.version?" · "+r.probe.version:"")))
     .when(Boolean(r.home),el=>el.child(line(t,r.home)))
     .child(line(t,capabilities(r)))
@@ -98,7 +97,7 @@ export function agentRegistrySection(view,t,cx){
       .child(button("registry-disable-"+r.id,"Disable",{disabled:busy||!r.enabled,onClick:(_e,cx)=>perform(view,target,"profile-disable",{id:r.id},cx)}))
       .when(!r.builtin,el=>el.child(button("registry-remove-"+r.id,"Remove",{disabled:busy,onClick:(_e,cx)=>begin(view,target,"remove",r,cx)}))));
   return v_flex().gap(8).py(8)
-    .child(line(t,`Machine: ${target.machine??"This computer"}. Each profile combines executable, configuration folder and adapter. Space roles choose profiles with verified managed capabilities.`))
+    .child(line(t,`Machine: ${target.machine??"This computer"}. Each profile combines executable, configuration folder and adapter. Space roles choose profiles with managed capabilities. Verify checks local executable and capability metadata, not account login. Stock profiles can start while optional capabilities are unverified.`))
     .child(h_flex().gap(8).child(button("registry-refresh","Refresh",{disabled:busy,onClick:(_e,cx)=>view.refreshRoleChoices(cx,true)}))
       .child(button("registry-add","Add profile…",{kind:"primary",disabled:busy||!available,onClick:(_e,cx)=>begin(view,target,"add",null,cx)}))
       .child(button("registry-import","Import JSON…",{disabled:busy||!available,onClick:(_e,cx)=>begin(view,target,"import",null,cx)})))

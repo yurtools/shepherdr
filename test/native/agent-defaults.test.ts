@@ -31,6 +31,14 @@ async function fakeHc(args:string[]){
   return ok();
  }
 let admissionActive=false, switchFixture=false;
+const privateCli={id:'private-registered',name:'Private CLI',adapter:'terminal',home:null,args:['--name','one two'],executable:'/fixture/private',resolvedExecutable:'/fixture/private',enabled:true,available:true,builtin:false,capabilities:{managed:false,chat:false,permissionHooks:false,independentReviewer:false,nativeReview:false}};
+let plusProfiles:any[], plusCatalogUnavailable:boolean;
+function fixtureFlat(catalog:any){
+ return [...catalog.profiles.map((p:any)=>{
+  const i=catalog.installations.find((row:any)=>row.id===p.installation);
+  return {...p,adapter:p.agent+'-native',profile:p.id,executable:i.executable,resolvedExecutable:'/fixture/bin/'+i.executable,args:[],builtin:p.id.endsWith('-default')};
+ }),...plusProfiles];
+}
 let historicalCount=0,historyHold:any=null,releaseHistory:any=null;
 mock.module('gpui-kit',()=>fakeGpuiKit());mock.module('gpui-base',()=>fakeGpuiBase());
 mock.module('herdr',()=>fakeHerdr({
@@ -45,6 +53,13 @@ mock.module('herdr',()=>fakeHerdr({
   if(bin==='herdr-task'&&args[0]==='agent-catalog'){
    const catalog=fixtureCatalog([{key:'codex',installed:true}],[{id:'account-two',name:'Second',agent:'codex',home:'/account-two'}],unavailableHomes);
    if(args[1]==='list')return ok(catalog);
+   if(args[1]==='profile-list')return plusCatalogUnavailable?{code:1,stdout:'{}',stderr:'unavailable'}:ok({version:3,profiles:fixtureFlat(catalog),legacyKeys:['unregistered-cli']});
+   if(args[1]==='profile-resolve'){
+    const row=fixtureFlat(catalog).find(r=>r.id===JSON.parse(args[2]).id);
+    if(!row?.enabled||!row.available||row.adapter==='acp')return {code:1,stdout:'{}',stderr:'unavailable'};
+    const prefix=row.adapter==='terminal'?[row.resolvedExecutable,...row.args]:fixtureResolve(catalog,{agent:row.agent,profile:row.id,installation:row.installation})?.prefix;
+    return prefix?ok({...row,prefix}):{code:1,stdout:'{}',stderr:'unavailable'};
+   }
    const result=fixtureResolve(catalog,JSON.parse(args[2]));
    return result?ok(result):{code:1,stdout:'{"error":"The assigned agent/account is unavailable."}',stderr:''};
   }
@@ -78,6 +93,7 @@ mock.module('herdr',()=>fakeHerdr({
    }
    if(args[1]==='launch'){calls.push(['approval',args]);return ok({argv:JSON.parse(args[args.indexOf('--argv')+1])});}
    calls.push(['workspace',args]);
+   if(args[1]==='catalog')return ok({chats:[],hidden_agents:['codex'],agents:[{key:'unregistered-cli',name:'Unregistered shortcut',installed:true,run:['not-registered']}]});
    if(args[1]==='features')return ok({features:featureRows});
    if(args[1]==='feature-create'){
     const payload=JSON.parse(args[2]);
@@ -146,7 +162,7 @@ const spec=()=>({slot:'slot',space:ss[0],folder:'/project',role:'coordinator',te
 const launches=()=>calls.filter(c=>c[0]==='hc'&&c[1][0]==='run');
 beforeEach(()=>{
  historicalCount=0;historyHold=null;releaseHistory=null;admissionActive=false;switchFixture=false;serial=0;state=new Map();ps=[];ts=[];core=new Map();calls=[];files=[];props={};holdRun=null;runRelease=null;sent=true;failKeep=false;runTimeout=false;featureKeep="";pendingMount=null;mountAfter=2;failFeatureLabel=false;
- getResults=new Map();screen='';lookups=[];featureRows=[];unavailableHomes=new Set();
+ getResults=new Map();screen='';lookups=[];featureRows=[];unavailableHomes=new Set();plusProfiles=[privateCli];plusCatalogUnavailable=false;
  ss=[{id:'space',folder:'/project',machine:null,active:true,tabs:[]}];focus={space:'original-space',pane:'original-pane'};
  tree={id:'tasks-thread-body',active:'tasks-thread-chat'};
  cfg={everywhere:{coordinator:{agent:'codex',profile:'account-two',model:'chosen-model',effort:'high',perm:'auto'}},spaces:{space:{instructions:{coordinator:'Only this space.',feature:'Only this feature.'}}}};
@@ -227,10 +243,31 @@ test('task opening selects Terminal through its header and focusing preserves an
  expect(state.has('tasks.thread.termreq')).toBe(false);expect(calls.some(c=>c[1]?.stack==='tasks-thread-body')).toBe(false);
  await openTaskThread('worker-two','T-2',null);expect(state.get('tasks.thread.termreq').terminal).toBe('worker-two');
 });
-test('ordinary and terminal-only launcher menu actions remain Terminal launches',()=>{
- const menu:any=Object.create(NewMenu.prototype);menu.agents=[{key:'codex',name:'Codex',installed:true,run:['codex']},{key:'goose',name:'Goose',installed:true,run:['goose']}];menu.catalog={chats:[],hidden_agents:[]};menu.menuSpace='space';
- menu.draw();handler(byId('codex')!,'on_click')!();handler(byId('goose')!,'on_click')!();
- expect(calls.filter(c=>c[0]==='tab.new').map(c=>c[1])).toEqual([{name:'Codex',space:'space',argv:['codex']},{name:'Goose',space:'space',argv:['goose']}]);
+async function loadPlusMenu(){
+ const menu:any=Object.create(NewMenu.prototype),work:Promise<any>[]=[];
+ const cx:any={focus_handle:()=>({focus(){}}),spawn:(f:any)=>work.push(f(cx)),notify(){}};
+ menu.init({},cx);await Promise.all(work);return menu;
+}
+test('native + opens only registered profiles in the current space, independent of roles',async()=>{
+ plusProfiles.push({...privateCli,id:'disabled-cli',enabled:false},...Array.from({length:4},(_,i)=>({...privateCli,id:'missing-'+i,available:false})),{...privateCli,id:'acp-cli',adapter:'acp',available:false});
+ const menu=await loadPlusMenu();
+ expect(menu.agents.map((a:any)=>a.key)).toEqual(['profile:builtin-codex-default','profile:builtin-claude-default','profile:account-two','profile:private-registered','profile:disabled-cli','profile:missing-0','profile:missing-1','profile:missing-2','profile:missing-3','profile:acp-cli']);
+ menu.draw();expect(byId('unregistered-cli')).toBeUndefined();expect(byId('codex')).toBeUndefined();
+ for(const row of menu.agents)expect(byId(row.key)).toBeDefined();
+ const starts:Promise<any>[]=[],start=menu.startAgent.bind(menu);
+ menu.startAgent=(...args:any[])=>{const work=start(...args);starts.push(work);return work;};
+ handler(byId('profile:private-registered')!,'on_click')!();
+ handler(byId('profile:disabled-cli')!,'on_click')!();handler(byId('profile:acp-cli')!,'on_click')!();
+ await Promise.all(starts);
+ expect(calls.filter(c=>c[0]==='tab.new').map(c=>c[1])).toEqual([{name:'Private CLI',space:'space',folder:'/project',argv:['/fixture/private','--name','one two']}]);
+});
+test('native + shows no discovered agents when registry lookup fails',async()=>{
+ plusCatalogUnavailable=true;
+ const menu=await loadPlusMenu();menu.draw();
+ expect(menu.agents).toEqual([]);expect(menu.registryFailed).toBe(true);expect(byId('unregistered-cli')).toBeUndefined();
+ expect(byId('codex')).toBeUndefined();
+ handler(byId('terminal')!,'on_click')!();
+ expect(calls.filter(c=>c[0]==='tab.new').map(c=>c[1])).toEqual([{space:'space'}]);
 });
 
 test('a Terminal-only Feature saves the exact process log and owning account without opening Chat',async()=>{
@@ -677,12 +714,15 @@ test('focusing the current task in Terminal preserves its selection and pending 
  expect(state.get('approval')).toEqual({id:'pending',terminal:'worker-one'});
 });
 
-test('registered + launch resolves the exact account before opening a terminal',async()=>{
- const menu:any=Object.create(NewMenu.prototype);menu.menuSpace='space';
- await menu.startAgent({name:'Codex Work',selection:{agent:'codex',profile:'account-two',installation:'builtin-codex'}},ss[0]);
+test('registered + resolves exact account and rejects removed, forged, or relocated choices',async()=>{
+ const menu=await loadPlusMenu();
+ const account=menu.agents.find((a:any)=>a.key==='profile:account-two');
+ await menu.startAgent(account,ss[0]);
  const start=calls.find(c=>c[0]==='tab.new');
  expect(start?.[1].argv).toContain('CODEX_HOME=/account-two');
  expect(start?.[1].argv).toContain('SHEPHERDR_AGENT_PROFILE=account-two');
- calls=[];await menu.startAgent({name:'Unavailable',selection:{agent:'codex',profile:'missing',installation:'builtin-codex'}},ss[0]);
+ const custom=menu.agents.find((a:any)=>a.key==='profile:private-registered');
+ plusProfiles=[];calls=[];await menu.startAgent(custom,ss[0]);await menu.startAgent({name:'Unknown',run:['not-registered']},ss[0]);
+ ss[0].folder='/different';await menu.startAgent(account,ss[0]);
  expect(calls.some(c=>c[0]==='tab.new')).toBe(false);
 });

@@ -161,6 +161,63 @@ class AgentRegistry(unittest.TestCase):
         self.assertEqual(stored['profiles'][0]['installation'],'builtin-codex')
         self.assertEqual(R.resolve({'agent':'codex','profile':'old-account'},self.app)['home'],str(self.named))
 
+    def test_stock_update_preserves_managed_named_account_but_not_stale_native_review(self):
+        self.account(key='stock-named',install='builtin-codex')
+        pick={'agent':'codex','profile':'stock-named'}
+        R.dispatch('probe',{'id':'builtin-codex'},self.app)
+        before=R.resolve(pick,self.app)
+        self.assertTrue(before['capabilities']['nativeReview'])
+        # A nightly updater replaces the PATH executable, potentially by a
+        # symlink to a new versioned launcher (all programs are inert fixtures).
+        release=self.temp/'release-0.177.1';release.mkdir()
+        updated=self.fake(release/'codex.js','codex-cli 0.177.1',['user','auto_review'])
+        self.stock_codex.unlink();self.stock_codex.symlink_to(updated)
+        with mock.patch.object(R.subprocess,'Popen',side_effect=AssertionError('resolve cannot probe')) as spawn:
+            catalog=R.catalog(self.app)
+            install=self.find(catalog,'installations','builtin-codex')
+            self.assertTrue(install['available']);self.assertFalse(install['probe']['fresh'])
+            self.assertFalse(install['capabilities']['nativeReview'])
+            after=R.resolve(pick,self.app)
+            self.assertEqual(after['prefix'],before['prefix'])  # exact account/stock invocation remains
+            self.assertEqual(after['home'],str(self.named));self.assertEqual(after['executable'],str(self.stock_codex))
+            self.assertEqual(after['capabilities'],R.static_caps(False));spawn.assert_not_called()
+        # The affected workspace explicitly uses Native Auto-review. The
+        # existing policy adapter must turn this stale optional proof into
+        # a real on-request human fallback, not a CLI bypass or stale native handoff.
+        from herdr_task import approvals as A
+        effective=A.launch_argv([*after['prefix'],'--dangerously-bypass-approvals-and-sandbox'],
+                                'fixture-space','feature',str(self.temp),'codex-review',lambda _name,default:default)
+        self.assertNotIn('approvals_reviewer="auto_review"',effective)
+        self.assertNotIn('--dangerously-bypass-approvals-and-sandbox',effective)
+        self.assertEqual(effective[effective.index('-a')+1],'on-request')
+        R.dispatch('probe',{'id':'builtin-codex'},self.app)
+        self.assertTrue(R.resolve(pick,self.app)['capabilities']['nativeReview'])
+        R.dispatch('disable-account',{'id':'stock-named'},self.app)
+        with self.assertRaises(R.RegistryError):R.resolve(pick,self.app)
+        R.dispatch('save-account',{'id':'stock-named','agent':'codex','enabled':True},self.app)
+        self.named.rmdir()
+        with self.assertRaises(R.RegistryError):R.resolve(pick,self.app)
+        self.named.mkdir();self.stock_codex.unlink()
+        with self.assertRaises(R.RegistryError):R.resolve(pick,self.app)
+
+    def test_malformed_stock_probe_is_not_treated_as_a_stale_valid_receipt(self):
+        self.account(key='stock-named',install='builtin-codex')
+        R.dispatch('probe',{'id':'builtin-codex'},self.app)
+        path=R.registry_path(self.app);data=json.loads(path.read_text())
+        install=self.find(data,'installations','builtin-codex');probe=install['probe']
+        # An invalid shape is not an optional stale observation, even if the
+        # executable and account are otherwise present.
+        self.fake(self.stock_codex,'codex-cli 0.177.1',['user'])
+        corruptions=[{**probe,'fingerprint':'broken'},{**probe,'schema':True},{**probe,'agent':'claude'},
+                     {**probe,'version':'unverified'},{**probe,'checkedAt':0},{**probe,'nativeReview':'yes'},
+                     {**probe,'evidence':None},{k:v for k,v in probe.items() if k!='evidence'}]
+        for broken in corruptions:
+            with self.subTest(broken=broken):
+                install['probe']=broken;path.write_text(json.dumps(data))
+                r=self.find(R.catalog(self.app),'installations','builtin-codex')
+                self.assertFalse(r['available']);self.assertFalse(any(r['capabilities'].values()))
+                with self.assertRaises(R.RegistryError):R.resolve({'agent':'codex','profile':'stock-named'},self.app)
+
     def test_custom_exact_install_probe_symlink_and_stale_fingerprint(self):
         self.install();self.account()
         data=R.catalog(self.app);r=self.find(data,'installations','nightly')

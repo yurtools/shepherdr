@@ -10,6 +10,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import resource
 import shutil
@@ -254,14 +255,84 @@ def binary(agent, spec):
         return None
 
 
-def valid_probe(probe, receipt, agent):
+def _package_manifest(path):
+    # Only read bounded, regular package manifests in the selected npm tree.
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, 'rb') as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_BYTES:
+            fail('Invalid npm package manifest.')
+        raw = stream.read(MAX_BYTES + 1)
+    if len(raw) > MAX_BYTES:
+        fail('Invalid npm package manifest.')
+    data = loads(raw)
+    if not isinstance(data, dict):
+        fail('Invalid npm package manifest.')
+    return data
+
+
+def codex_npm_runtime(executable):
+    """Identify the exact Linux binary bundled with a selected npm launcher.
+
+    Newer launchers exec this binary in place rather than spawning a child.
+    A basename, arbitrary wrapper, or unrelated installation is not proof.
+    """
+    if sys.platform != 'linux':
+        return None
+    arch = {'x86_64': ('x64', 'x86_64'), 'aarch64': ('arm64', 'aarch64')}.get(platform.machine())
+    if arch is None:
+        return None
+    cpu, triple = arch
+    try:
+        launcher = Path(executable).resolve(strict=True)
+        if launcher.parts[-4:] != ('@openai', 'codex', 'bin', 'codex.js'):
+            return None
+        package = launcher.parent.parent
+        if package.parent.parent.name != 'node_modules':
+            return None
+        manifest = _package_manifest(package / 'package.json')
+        version = manifest.get('version')
+        if (manifest.get('name') != '@openai/codex' or manifest.get('bin') != {'codex': 'bin/codex.js'}
+                or not isinstance(version, str) or not re.fullmatch(r'[0-9]+\.[0-9]+\.[0-9]+(?:[-+][\w.-]+)?', version)):
+            return None
+        alias = 'codex-linux-' + cpu
+        native_version = version + '-linux-' + cpu
+        if manifest.get('optionalDependencies', {}).get('@openai/' + alias) != 'npm:@openai/codex@' + native_version:
+            return None
+        companion = package / 'node_modules' / '@openai' / alias
+        if companion.resolve(strict=True) != companion:
+            return None
+        native = _package_manifest(companion / 'package.json')
+        if (native.get('name') != '@openai/codex' or native.get('version') != native_version
+                or native.get('os') != ['linux'] or native.get('cpu') != [cpu]):
+            return None
+        runtime = companion / 'vendor' / (triple + '-unknown-linux-musl') / 'bin' / 'codex'
+        if (runtime.resolve(strict=True) == runtime and stat.S_ISREG(runtime.stat().st_mode)
+                and os.access(runtime, os.X_OK)):
+            return str(runtime)
+    except (OSError, ValueError, AttributeError, TypeError, RuntimeError):
+        pass
+    return None
+
+
+def valid_probe_shape(probe, agent):
+    """Recognize a previous genuine metadata receipt even after an update.
+
+    Its shape is not current capability proof: only a matching fingerprint
+    can authorize optional native review (or a custom managed installation).
+    """
     return (isinstance(probe, dict) and type(probe.get('schema')) is int and probe['schema'] == PROBE_VERSION and probe.get('agent') == agent and
             isinstance(probe.get('version'), str) and len(probe['version']) <= 100 and
             version_banner(agent, probe['version']) is not None and
-            probe.get('fingerprint') == receipt['fingerprint'] and type(probe.get('checkedAt')) is int and 0 < probe['checkedAt'] < 10**14 and
-            type(probe.get('nativeReview')) is bool and
-            probe.get('evidence') == ('codex-thread-start-schema:auto_review' if probe['nativeReview'] else None) and
+            isinstance(probe.get('fingerprint'), str) and re.fullmatch(r'[0-9a-f]{64}', probe['fingerprint']) is not None and
+            type(probe.get('checkedAt')) is int and 0 < probe['checkedAt'] < 10**14 and
+            type(probe.get('nativeReview')) is bool and 'evidence' in probe and
+            probe['evidence'] == ('codex-thread-start-schema:auto_review' if probe['nativeReview'] else None) and
             (agent == 'codex' or not probe.get('nativeReview')))
+
+
+def valid_probe(probe, receipt, agent):
+    return valid_probe_shape(probe, agent) and probe['fingerprint'] == receipt['fingerprint']
 
 
 def normalized_rows(data):
@@ -284,10 +355,13 @@ def catalog_data(data):
     for key, row in installs.items():
         receipt = binary(row['agent'], row['executable'])
         fresh = receipt is not None and valid_probe(row.get('probe'), receipt, row['agent'])
-        # A builtin with no cached probe retains established stock behavior.
-        # An explicit stale/malformed probe is not ignored. Custom binaries
-        # require their own positive, current metadata observation.
-        stock = key == builtin(row['agent']) and row['executable'] == row['agent'] and 'probe' not in row
+        # Verifying optional metadata must not turn an established stock
+        # adapter into a custom installation that fails on every CLI update.
+        # A well-formed stale stock receipt keeps only the baseline adapter
+        # capabilities; nativeReview still requires a fresh exact receipt.
+        # Malformed receipts and stale custom binaries remain fail-closed.
+        stock = (key == builtin(row['agent']) and row['executable'] == row['agent'] and
+                 ('probe' not in row or valid_probe_shape(row['probe'], row['agent'])))
         available = bool(row['enabled'] and receipt and (stock or fresh))
         public = {k: row[k] for k in ('id', 'name', 'agent', 'executable', 'enabled')}
         public.update(builtin=key == builtin(row['agent']), executableAvailable=bool(receipt), available=available,

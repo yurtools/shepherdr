@@ -208,10 +208,13 @@ def status(path, req, state, reason='', reviewer='', stage=None, review_reason='
  if reason=='assistant-asked' and review_reason:value['review_reason']=review_reason
  if rule_note in ('deny-uncertain','rule-partial'):value['rule_note']=rule_note
  if progress:value.update(information_progress(progress))
- write(path.with_suffix('.status'),value)
+ side=path.with_suffix('.status')
+ # The hook polls while a request is open. Identical status is not a new
+ # presentation event; avoid waking every request-folder watcher on each poll.
+ if read(side)!=value:write(side,value)
  # A late callback must not leave a live-looking status after the hook has closed.
  if read(path)!=req or answer.exists():
-  with contextlib.suppress(FileNotFoundError):path.with_suffix('.status').unlink()
+  with contextlib.suppress(FileNotFoundError):side.unlink()
 
 def waiting(path, req, reason, detail, reviewer='', stage=None, review_reason='', progress=None, expires=None):
  if reason in ('deny-uncertain','rule-partial'):

@@ -51,6 +51,26 @@ export const PROFILE_ADAPTERS = Object.freeze([
   {id:'terminal',name:'Terminal',native:false},
 ]);
 export const adapterName=id=>PROFILE_ADAPTERS.find(a=>a.id===id)?.name??id;
+// Executable verification is not login or launch availability. A stock
+// provider can retain baseline support while its optional proof is stale.
+export function profileStatus(p) {
+  if (!p.enabled) return "Disabled";
+  if (p.installationEnabled === false) return "Installation disabled";
+  if (p.executableAvailable === false) return "Executable unavailable";
+  if (p.homeAvailable === false) return "Account unavailable";
+  if (p.adapter === "acp") return p.probe?.protocolVerified ? "Handshake verified · managed transport pending" : "Unverified · ACP transport pending";
+  if (p.available) return p.probe?.fresh === true ? "Available · Verified" : "Available · Unverified";
+  if (p.executableAvailable === true && p.homeAvailable === true && p.installationEnabled === true && p.probe?.fresh !== true)
+    return "Unverified · Verify to launch";
+  return "Unavailable";
+}
+export function profileAgentChoice(p) {
+  const installed=p.enabled===true&&p.available===true&&p.adapter!=="acp";
+  const status=profileStatus(p);
+  return {kind:"profile:"+p.id,name:p.name,installed,...(!installed?{unavailableHint:
+    status==="Unverified · Verify to launch"?"Unverified":
+    p.enabled&&p.adapter==="acp"&&p.executableAvailable!==false?"ACP not ready":status}:{})};
+}
 export function profileManifest(row){
   return {id:row.id,name:row.name,adapter:row.adapter,executable:row.executable,home:row.home??null,args:[...(row.args??[])],
     enabled:row.enabled!==false,...(row.features?{features:row.features}:{})};

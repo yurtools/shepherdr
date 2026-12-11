@@ -26,7 +26,9 @@ import type { Compat } from "./compat.ts";
 import { worktreeAct } from "./worktrees.ts";
 import { layoutScript } from "./layout-scripts.ts";
 import { noteFailed, noteWithdrawn, once, onceFeature, wasWithdrawn } from "./send-once.ts";
-import { readAgentCatalog, resolveAgentCatalog, catalogCommand, readAgentProfiles, resolveAgentProfile } from "./agent-catalog.ts";
+import { readAgentProfiles, resolveAgentProfile } from "./agent-catalog.ts";
+import { profileAgentChoice } from "../core/agent-catalog.js";
+import type { AgentProfile } from "../web/shared/agent-catalog.ts";
 import { execTemplate, homeOf } from "./spaces.ts";
 import { pathOf } from "../core/newspace.js";
 import * as MA from "../core/machine-add.js";
@@ -253,8 +255,8 @@ function taskOf(b: any) {
   return { ref, folder, machine };
 }
 
-type Known = { kind: string; name: string; installed: boolean; run?: string[]; flat?: import("../web/shared/agent-catalog.ts").AgentProfile };
-/** The agents a machine has, as the window's knownAgents() gives its + menu and Switch agent: the installed ones with
+type Known = { kind: string; name: string; installed: boolean; run?: string[] };
+/** The agents a machine has, as the window's knownAgents() gives Switch agent: the installed ones with
  *  their command, then the first two that aren't. Only the window can ask Herdr: it keeps them in its shared
  *  "machines.stats" (lib/machines.js). Without the window, Claude Code and Codex, looked for on that machine. */
 async function knownAgents(hub: Hub, compat: Compat, machine: string | null): Promise<Known[]> {
@@ -654,11 +656,16 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (r.code !== 0) throw new Error("Tabs are the Herdr window's: it needs the window open.");
     return { ok: true };
   }
+  if (b?.type==="tab-switch-agents" && typeof b.place==="string") {
+    const sp=compat.spaceOf(b.place);
+    if(!sp)throw new Error("That space isn't here any more.");
+    return {ok:true,agents:(await knownAgents(hub,compat,sp.machine??null)).map(({kind,name,installed})=>({kind,name,installed}))};
+  }
   if ((b?.type === "tab-agents" || b?.type === "tab-new") && typeof b.place === "string") {
     // the tab bar's + (3.0's new-menu): a terminal, or an agent, as a new tab of the space, in its folder
     const sp = compat.spaceOf(b.place);
     if (!sp) throw new Error("That space isn't here any more.");
-    const machine=sp.machine??null;
+    const machine=sp.machine??null, spaceId=sp.id, folder=sp.folder;
     const epoch=hub.connectionEpoch;
     const owner=async()=>{
       if(!machine)return null;
@@ -668,46 +675,32 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       return [rows[0].id,rows[0].session??null];
     };
     const before=await owner();
-    const generic=(await knownAgents(hub,compat,machine)).filter(a=>!["claude","codex"].includes(a.kind));
-    let known=generic.filter(a=>!a.kind.startsWith("custom-")),c:Awaited<ReturnType<typeof readAgentCatalog>>|null=null;
-    const flat=await readAgentProfiles(hub,machine).catch(()=>null);
-    if(flat){
-      const all=flat.profiles,rows=all.filter(p=>p.enabled);
-      const ids=new Set(all.map(p=>p.id)),legacy=new Set(flat.legacyKeys??[]);
-      const commands=new Set(all.filter(p=>p.adapter==="terminal").map(p=>JSON.stringify([p.executable,...p.args])));
-      known=generic.filter(a=>!ids.has(a.kind)&&(!a.kind.startsWith("custom-")||legacy.has(a.kind))&&!commands.has(JSON.stringify(a.run)));
-      known.unshift(...rows.map(p=>({kind:"profile:"+p.id,name:p.name,installed:p.available===true&&p.adapter!=="acp",flat:p})));
-    }else{
-      c=await readAgentCatalog(hub,machine).catch(()=>null);
-      if(c)known.unshift(...c.profiles.filter(p=>p.enabled&&c!.installations.find(i=>i.id===p.installation)?.enabled).map(p=>({kind:"registered:"+p.id,name:(p.agent==="codex"?"Codex":"Claude Code")+" · "+p.name,installed:p.available})));
-      const terminal=await catalogCommand(hub,machine,"terminal-list").catch(()=>null);
-      if(Array.isArray(terminal?.agents)){
-        const custom=terminal.agents.filter((a:any)=>typeof a.id==="string"&&a.adapter==="terminal"&&typeof a.name==="string"&&typeof a.executable==="string"&&Array.isArray(a.args)&&a.args.every((v:unknown)=>typeof v==="string"));
-        const legacy=new Set(Array.isArray(terminal.legacyKeys)?terminal.legacyKeys:[]);
-        known.push(...generic.filter(a=>a.kind.startsWith("custom-")&&legacy.has(a.kind)));
-        const commands=new Set(custom.map((a:any)=>JSON.stringify([a.executable,...a.args])));
-        known=known.filter(a=>!commands.has(JSON.stringify(a.run)));known.push(...custom.map((a:any)=>({kind:a.id,name:a.name,installed:a.available===true,run:[a.executable,...a.args]})));
-      }
-    }
-    if(JSON.stringify(before)!==JSON.stringify(await owner()))throw new Error("The selected machine changed.");
-    const selectionStamp=(p:NonNullable<Known["flat"]>)=>createHash("sha256").update(JSON.stringify([sp.id,machine,before,sp.folder,p.id,p.adapter,p.executable,p.resolvedExecutable??null,p.home,p.args,p.installation??null,p.enabled,p.available])).digest("hex");
-    if (b.type === "tab-agents") return {ok:true,agents:known.map(({kind,name,installed,flat:p})=>({kind,name,installed,...(p?{selectionStamp:selectionStamp(p)}:{})}))};
-    let a = typeof b.kind === "string" ? known.find((x) => x.kind === b.kind && x.installed) : null;
-    if(a?.flat){
+    // Only the owner machine's Agents registry supplies independent launch
+    // choices. A failed/old catalog must never fall back to discovered CLIs
+    // or cached shortcut commands. A plain Terminal needs no profile.
+    const current=()=>{
+      const now=compat.spaceOf(b.place);
+      return !!now && now.id===spaceId && (now.machine??null)===machine && now.folder===folder;
+    };
+    const checkOwner=async()=>{
+      if(JSON.stringify(before)!==JSON.stringify(await owner())||!current())throw new Error("The selected workspace changed.");
+    };
+    const selectionStamp=(p:AgentProfile)=>createHash("sha256").update(JSON.stringify([spaceId,machine,before,folder,p.id,p.adapter,p.executable,p.resolvedExecutable??null,p.home,p.args,p.installation??null,p.enabled,p.available])).digest("hex");
+    let argv:string[]|null=null,name:string|undefined;
+    if(b.type==="tab-agents"||b.kind!=null){
+      const catalog=await readAgentProfiles(hub,machine);
+      await checkOwner();
+      const known=catalog.profiles.map(p=>({...profileAgentChoice(p),flat:p}));
+      if(b.type==="tab-agents")return {ok:true,agents:known.map(({flat:p,...choice})=>({...choice,selectionStamp:selectionStamp(p)}))};
+      const a=known.find(x=>x.kind===b.kind&&x.installed);
+      if(!a)throw new Error("Not a registered available agent. Reopen the + menu.");
       if(b.selectionStamp!==selectionStamp(a.flat))throw new Error("The selected agent profile changed. Reopen the + menu.");
       const resolved=await resolveAgentProfile(hub,machine,a.flat);
-      a={...a,run:[...resolved.prefix,...(resolved.adapter==="codex-native"?["--no-daemon"]:[])]};
+      argv=[...resolved.prefix,...(resolved.adapter==="codex-native"?["--no-daemon"]:[])];
+      name=a.name;
     }
-    if(a?.kind.startsWith("registered:")){
-      const p=c?.profiles.find(p=>"registered:"+p.id===a!.kind);
-      if(!p)throw new Error("The selected registered account is unavailable.");
-      const resolved=await resolveAgentCatalog(hub,machine,{agent:p.agent,profile:p.id,installation:p.installation});
-      a={...a,run:[...resolved.prefix,...(p.agent==="codex"?["--no-daemon"]:[])]};
-    }
-    if(a&&!a.run?.length)a=null;
-    if (b.kind != null && !a) throw new Error("Not an agent Shepherdr knows.");
-    if(JSON.stringify(before)!==JSON.stringify(await owner())||compat.spaceOf(b.place)?.machine!==sp.machine)throw new Error("The selected workspace changed.");
-    const r = await run(["herdr-app", "do", "tab.new", "--space", sp.id, "--folder", sp.folder || "~", ...(a ? ["--name", a.name, "--argv", JSON.stringify(a.run)] : [])]);
+    await checkOwner();
+    const r = await run(["herdr-app", "do", "tab.new", "--space", spaceId, "--folder", folder || "~", ...(argv ? ["--name", name!, "--argv", JSON.stringify(argv)] : [])]);
     if (r.code !== 0) throw new Error("A new tab opens in the Herdr window: it needs the window open.");
     return { ok: true };
   }

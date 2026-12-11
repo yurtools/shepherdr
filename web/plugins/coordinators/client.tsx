@@ -227,16 +227,21 @@ function StatusMark({ place }: { place: Place }) {
 
 /* ---------- the tab bar's + (3.0's new-menu) ---------- */
 
-type Agent = { kind: string; name: string; installed: boolean; selectionStamp?:string }
+type Agent = { kind: string; name: string; installed: boolean; selectionStamp?:string; unavailableHint?:string }
 
-/** the agents the space's machine has, looked up as a menu opens (the window's knownAgents) */
-function useAgents(place: Place) {
-  const [agents, setAgents] = useState<Agent[] | null>(null)
-  const [failed, setFailed] = useState(false)
+/** The + menu reads the owner registry on each opening. Switching an
+ * existing tab is a distinct legacy action with its own accepted keys. */
+function useAgents(place: Place, mode: 'start' | 'switch' = 'start') {
+  const key = JSON.stringify([place.id,place.machine,mode])
+  const [result, setResult] = useState<{key:string;agents:Agent[]|null;failed:boolean}|null>(null)
   useEffect(() => {
-    act({ type: 'tab-agents', place: place.id } as never).then((r: { agents?: Agent[] }) => setAgents(r.agents ?? []), () => setFailed(true))
-  }, [place.id])
-  return { agents, failed }
+    let current=true
+    act({ type: mode==='start'?'tab-agents':'tab-switch-agents', place: place.id } as never).then(
+      (r: { agents?: Agent[] }) => { if(current)setResult({key,agents:r.agents??[],failed:false}) },
+      () => { if(current)setResult({key,agents:null,failed:true}) })
+    return () => { current=false }
+  }, [key])
+  return result?.key===key?result:{agents:null,failed:false}
 }
 
 /** keys a menu answers while it is open, as the window's (C, 1 to 9): before the app's own */
@@ -262,8 +267,8 @@ const assistantOpen = (p: Place) => !!(p.assistantTab?.id || p.assistantTab?.liv
 const Quiet = ({ children }: { children: ReactNode }) => <div className="px-2 py-1.5 pl-8 text-fg3 phone:px-3 phone:pl-10">{children}</div>
 
 /** 3.0's + menu (core/menus.js NEW_MENU): Terminal; the Assistant (Show Assistant once the space has its tab; on another
- *  machine's space it runs there); Start an agent: the installed ones (1 to 9), then up to two that aren't ("Not
- *  installed"); then New space, New worktree…, Open worktree… */
+ *  machine's space it runs there); Start an agent: every registered profile, with available ones first (1 to 9);
+ *  then New space, New worktree…, Open worktree… */
 function PlusItems({ place, done }: { place: Place; done: () => void }) {
   const { agents, failed: off } = useAgents(place)
   const row = MN.assistantRow({ open: assistantOpen(place) })
@@ -295,12 +300,14 @@ function PlusItems({ place, done }: { place: Place; done: () => void }) {
       </MenuItem>
       {place.featureCatalog ? <><MenuItem icon={<PlusIcon className={ic} />} disabled={place.featureCatalog.status==='offline'} onClick={()=>{done();openFeature(place)}}>{hasPendingFeature(place)?'Reconcile Feature creation':'New Feature Assistant'}</MenuItem>{place.featureCatalog.stale ? <Quiet>{place.featureCatalog.error??'Checking Features on this owner…'}</Quiet>:null}</>:null}
       <MenuLabel>{N.agents}</MenuLabel>
+      <div className="max-h-[min(50dvh,22rem)] overflow-y-auto overscroll-contain" role="group" aria-label={N.agents}>
       {choices.map((a, i) => (
         <MenuItem key={a.kind} icon={<ModelIcon className={ic} />} disabled={!a.installed} hint={(a.installed && !keys ? '' : MN.agentHint(a, i)) || undefined} onClick={() => newTab(a.kind)} className="disabled:text-fg3">
           {a.name}
         </MenuItem>
       ))}
-      {choices.length ? null : <Quiet>{off ? N.failed : N.loading}</Quiet>}
+      {choices.length ? null : <Quiet>{off ? N.failed : agents===null ? N.loading : N.empty}</Quiet>}
+      </div>
       <MenuSeparator />
       <MenuItem icon={<PlusIcon className={ic} />} onClick={() => { done(); openAddSpace(place.machine) }}>{N.space}</MenuItem>
       <MenuItem icon={<SplitIcon className={ic} />} onClick={() => { done(); openWorktree({ place: place.id, name: place.name, op: 'new' }) }}>{N.worktreeNew}</MenuItem>
@@ -532,7 +539,7 @@ const MENU_ICONS: Record<string, (p: { className?: string }) => ReactNode> = { '
  *  the menu's place */
 export function TabMenuItems({ place, tab, close }: { place: Place; tab: BarTab; close: () => void }) {
   const snap = useSnap()!
-  const { agents } = useAgents(place)
+  const { agents } = useAgents(place, 'switch')
   const [sub, setSub] = useState(false)
   // 1–9 pick an agent from the keys: their hints only where there are keys
   const keys = useUI((u) => u.device === 'desktop' || u.kb)

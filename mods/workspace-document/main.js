@@ -689,6 +689,19 @@ export default class Document extends View {
     const request = shared('workspace.document.open');
     if (this.pane && request?.pane === this.pane && request.at !== this.requestAt) { this.requestAt = request.at; cx.timer.after(0, cx => this.open(request.file, request.on ?? null, cx, request)); }
     const t = theme(), doc = this.docs.get(this.active);
+    if (this.pane && doc?.root && doc?.space) {
+      const tab = panes().find(p => p.pane === this.pane)?.tab;
+      const key = JSON.stringify([tab, doc.root, doc.path, doc.space, doc.on ?? null]);
+      if (tab && this.reportedFile !== key) {
+        this.reportedFile = key;
+        cx.timer.after(0, () => {
+          if (this.reportedFile === key && this.docs.get(this.active) === doc) {
+            const active = shared("workspace.document.active") ?? {};
+            setShared("workspace.document.active", { ...active, [tab]: { path: doc.path, root: doc.root, space: doc.space, on: doc.on ?? null } });
+          }
+        });
+      }
+    }
     return v_flex().id('document').size_full().min_h(0).bg(t.background).text_color(t.foreground)
       .child(h_flex().h(32).flex_none().overflow_x_scrollbar().gap(3).px(5).items_center().children([...this.docs].map(([key, d]) => this.fileTab(key, d, t))))
       .when(Boolean(doc), el => el.child(h_flex().min_h(38).flex_none().px(8).gap(6).items_center().flex_wrap()

@@ -13,7 +13,7 @@ export const DIRECTORY_SCRIPT = [
   'test -d "$1" && test -r "$1" && test -x "$1" || exit 1',
   'n=0; for p in "$1"/* "$1"/.[!.]* "$1"/..?*; do [ -e "$p" ] || [ -L "$p" ] || continue; name=${p##*/}; [ "$name" = .git ] && continue; if [ -d "$p" ]; then kind=d; else kind=f; fi; printf "%s\\0%s\\0" "$kind" "$name" || exit 1; n=$((n+1)); [ "$n" -gt 500 ] && break; done',
   'test -d "$1" && test -r "$1" && test -x "$1" || exit 1',
-  'if [ "$2" = git ]; then (if [ -n "$GIT_DIR" ] || [ -n "$GIT_WORK_TREE" ]; then printf "git\\0unknown\\0"; exit; fi; if ! cd -P "$1" >/dev/null 2>&1; then printf "git\\0unknown\\0"; exit; fi; while :; do if [ ! -r . ] || [ ! -x . ]; then printf "git\\0unknown\\0"; break; fi; if [ -e .git ] || [ -L .git ]; then printf "git\\0present\\0"; break; fi; if [ "$PWD" = / ]; then printf "git\\0absent\\0"; break; fi; if ! cd -P .. >/dev/null 2>&1; then printf "git\\0unknown\\0"; break; fi; done) || exit 1; fi',
+  'if [ "$2" = git ]; then (if ! command -v git >/dev/null 2>&1; then printf "git\\0missing\\0"; exit; fi; if [ -n "$GIT_DIR" ] || [ -n "$GIT_WORK_TREE" ]; then printf "git\\0unknown\\0"; exit; fi; if ! cd -P "$1" >/dev/null 2>&1; then printf "git\\0unknown\\0"; exit; fi; while :; do if [ ! -r . ] || [ ! -x . ]; then printf "git\\0unknown\\0"; break; fi; if [ -e .git ] || [ -L .git ]; then printf "git\\0present\\0"; break; fi; if [ "$PWD" = / ]; then printf "git\\0absent\\0"; break; fi; if ! cd -P .. >/dev/null 2>&1; then printf "git\\0unknown\\0"; break; fi; done) || exit 1; fi',
   'printf "end\\0"',
 ].join('\n');
 
@@ -24,6 +24,7 @@ const complete = (r, label) => {
     throw Error(`${label} output is incomplete or invalid.`);
   return r.stdout;
 };
+const GIT_HINTS = ["present", "absent", "unknown", "missing"];
 
 function checkedEntries(entries, windows) {
   if (!Array.isArray(entries) || entries.length > PER_FOLDER + 1) throw Error("Incomplete folder listing.");
@@ -44,7 +45,7 @@ export function parseDirectory(r, windows = false, checkGit = false) {
     try { value = JSON.parse(stdout); } catch { throw Error("Incomplete folder listing."); }
     if (value?.complete !== true) throw Error("Incomplete folder listing.");
     const entries = checkedEntries(value.entries, true);
-    if (checkGit && !["present", "absent", "unknown"].includes(value.gitHint)) throw Error("Incomplete Git context.");
+    if (checkGit && !GIT_HINTS.includes(value.gitHint)) throw Error("Incomplete Git context.");
     return checkGit ? { entries, gitHint: value.gitHint } : entries;
   }
   const fields = stdout.split("\0");
@@ -52,7 +53,7 @@ export function parseDirectory(r, windows = false, checkGit = false) {
   let gitHint;
   if (checkGit) {
     gitHint = fields.pop();
-    if (fields.pop() !== "git" || !["present", "absent", "unknown"].includes(gitHint)) throw Error("Incomplete Git context.");
+    if (fields.pop() !== "git" || !GIT_HINTS.includes(gitHint)) throw Error("Incomplete Git context.");
   }
   if (fields.length % 2) throw Error("Incomplete folder listing.");
   const entries = [];
@@ -78,7 +79,8 @@ export async function directory(path, on, checkGit = false) {
         });
         if (-not (Test-Path -LiteralPath $p -PathType Container)) { throw 'Folder unavailable' };
         $hint='unknown';
-        if ($checkGit -eq 'git' -and -not $env:GIT_DIR -and -not $env:GIT_WORK_TREE) {
+        if ($checkGit -eq 'git' -and -not (Get-Command git -CommandType Application -ErrorAction SilentlyContinue)) { $hint='missing' }
+        elseif ($checkGit -eq 'git' -and -not $env:GIT_DIR -and -not $env:GIT_WORK_TREE) {
           try {
             $d=Get-Item -LiteralPath $p -Force -ErrorAction Stop;
             while ($d) {
@@ -154,18 +156,42 @@ export function gitMarks(r, top) {
   return marks;
 }
 
-export async function readMarks(context, current, gitHint) {
+export async function readMarks(context, current, gitHint, publishHead = async () => {}) {
   const { cwd, on } = context;
-  const git = async args => {
-    try { return await exec("git", args, { cwd, on }); }
-    catch { throw Error("Git is unavailable."); }
-  };
-  const top = gitTop(await git(["rev-parse", "--show-toplevel"]));
-  if (!current()) throw Error("File read was replaced.");
-  if (top === null) {
-    if (gitHint !== "absent") throw Error("Git repository could not be verified.");
+  if (gitHint === "missing") {
+    await publishHead(null);
     return Object.create(null);
   }
+  const git = async args => {
+    try {
+      const result = await exec("git", args, { cwd, on });
+      if (result.code === 127 && /git.*(?:not found|not recognized)/i.test(result.stderr ?? "")) return null;
+      return result;
+    } catch (e) {
+      if (/cannot start (?:.*[\\/])?git(?:\.exe)?: (?:program not found|no such file)/i.test(String(e))) return null;
+      throw Error("Git is unavailable.");
+    }
+  };
+  const discovered = await git(["rev-parse", "--show-toplevel"]);
+  if (!current()) throw Error("File read was replaced.");
+  if (!discovered) {
+    await publishHead(null);
+    return Object.create(null);
+  }
+  const top = gitTop(discovered);
+  if (top === null) {
+    if (gitHint !== "absent") throw Error("Git repository could not be verified.");
+    await publishHead(null);
+    return Object.create(null);
+  }
+  const symbolic = await git(["symbolic-ref", "--quiet", "--short", "HEAD"]);
+  if (!current()) throw Error("File read was replaced.");
+  const detached = symbolic?.code === 1 && !symbolic.stdout && !symbolic.stderr;
+  const head = detached ? await git(["rev-parse", "--short", "HEAD"]) : symbolic;
+  const branch = complete(head, "Git branch").trimEnd();
+  if (!current() || !branch || /[\r\n\0]/.test(branch)) throw Error("Git branch could not be verified.");
+  await publishHead({ top, branch, detached });
+  if (!current()) throw Error("File read was replaced.");
   // Writes nothing under .git (index lock, fsmonitor cookie): that would
   // trigger the folder watch again.
   const r = await git(["--no-optional-locks", "-c", "core.fsmonitor=false", "status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"]);

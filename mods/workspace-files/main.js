@@ -1,13 +1,14 @@
 import { projectFolder, saveProjectFolder } from "./project-folder.js";
 // Derived from Herdr files (Apache-2.0; LICENSE-herdr). This clone keeps the tree visible and opens a separate document pane.
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex, ScrollHandle } from "gpui-base";
-import { spaces, panes, focused, exec, hc, machines, watchFolder, theme, run, shared, setShared, appHome, pickFolder, openOverlay } from "herdr";
+import { v_flex, h_flex, Input, InputState, ScrollHandle } from "gpui-base";
+import { spaces, hc, machines, watchFolder, theme, run, shared, setShared, appHome, pickFolder, openOverlay } from "herdr";
 import * as fs from "fs/promises";
 import { fileLocation } from "./core/documents.js";
 import { RefreshLane } from "./core/pane-refresh.js";
 import { remoteConnection } from "./core/remote-session.js";
-import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
+import { refreshButton } from "./pane-refresh-view.js";
+import { fileTab, openWorkspaceFile } from "./workspace-file-open.js";
 import { directory, folderSnapshot, readMarks, TOTAL } from "./tree-read.js";
 
 function location() {
@@ -38,6 +39,10 @@ export default class Files extends View {
     try { this.saved = new Map(JSON.parse(localStorage.getItem("tree-state") ?? "[]")); } catch { this.saved = new Map(); }
     this.folders = new Set(); this.marks = {};
     this.scroll = ScrollHandle.new();
+    this.treeFocus = cx.focus_handle?.();
+    this.filter = InputState.new({ placeholder: "Filter by name" });
+    this.filter.on("change", (_e, cx) => this.setFilter(this.filter.value(), cx));
+    this.filter.on("submit", (_e, cx) => { this.treeFocus?.focus(); cx.notify(); });
     this.resetProjection();
     cx.spawn(async cx => {
       try { setShared("workspace.roots", JSON.parse(await fs.readFile(`${appHome()}/data/workspace-folders.json`, "utf8"))); } catch {}
@@ -59,16 +64,20 @@ export default class Files extends View {
     this.watching?.cancel(); this.watching = null; this.watched = null;
   }
 
-  startContext(next, loc) {
+  startContext(next, loc, cx) {
     if (this.context) {
-      this.saved.set(this.context.key, { folders: [...this.folders], file: this.file });
+      this.rememberTree();
       this.retire(this.context);
     }
     const saved = this.saved.get(next);
-    const context = { ...loc, key: next, link: null, scan: new RefreshLane(next), dirs: new Map(), paths: [""], issues: new Set(), git: new RefreshLane(next + ":git") };
+    const context = { ...loc, key: next, link: null, scan: new RefreshLane(next), dirs: new Map(), paths: [""],
+      reads: new Map(), expanding: new Set(), issues: new Set(), head: null, git: new RefreshLane(next + ":git") };
     this.context = context;
     this.root = loc.cwd; this.on = loc.on;
     this.resetProjection(); this.marks = {}; this.actionError = null;
+    this.filterText = ""; this.filterAnchor = null; this.fullProjection = this.projection;
+    cx?.spawn(() => { if (this.current(context)) this.filter?.set_value(""); });
+    this.focusedPath = saved?.focusedPath ?? null; this.openAnchor = saved?.anchor ?? null;
     this.folders = new Set(Array.isArray(saved?.folders) ? saved.folders.filter(path => relativePath(path, loc.cwd)).slice(0, TOTAL) : []);
     this.file = relativePath(saved?.file, loc.cwd) ? saved.file : null; this.selectionRevision = 0;
     this.folderLane(context, "");
@@ -85,6 +94,59 @@ export default class Files extends View {
     return context.dirs.get(path);
   }
 
+  sortedFolders() { return ["", ...this.folders].sort(folderOrder); }
+
+  async linkFor(context) {
+    if (!readable(context.on)) throw Error("Machine is not available.");
+    return context.on ? JSON.stringify(await remoteConnection(hc, context.on + "/files")) : null;
+  }
+
+  async readFolder(context, path, lane) {
+    const active = context.reads.get(path);
+    if (active?.lane === lane) return active.result;
+    // A closed/reopened folder must do a new read, but still serialize with a
+    // retired read of the same directory on this core.
+    if (active) await active.result.catch(() => {});
+    if (!this.current(context) || context.dirs.get(path) !== lane || lane.disposed)
+      throw Error("Folder read was replaced.");
+    if (context.reads.has(path)) return this.readFolder(context, path, lane);
+    const attempt = { lane, result: directory(fullPath(context.cwd, path), context.on, !path) };
+    context.reads.set(path, attempt);
+    try { return await attempt.result; }
+    finally { if (context.reads.get(path) === attempt) context.reads.delete(path); }
+  }
+
+  async expandFolder(path, context, lane, cx) {
+    const parent = parentOf(path);
+    const source = context.dirs.get(parent), authority = source?.authority();
+    const scope = () => this.current(context) && this.folders.has(path) && context.dirs.get(path) === lane;
+    const current = () => scope() && source === context.dirs.get(parent) && source?.permits(authority);
+    if (!current()) { this.refresh(cx); return; }
+    context.expanding.add(lane);
+    let repaint = false, replaced = false;
+    try {
+      await lane.request(async ticket => {
+        const verify = async () => {
+          if (!context.on) return true;
+          const same = await this.linkFor(context) === context.link;
+          replaced ||= !same;
+          return same;
+        };
+        if (!await verify() || !current() || !lane.current(ticket)) return failed("Folder read was replaced.");
+        const value = await this.readFolder(context, path, lane);
+        if (!await verify() || !current() || !lane.current(ticket)) return failed("Parent folder could not be verified.");
+        return verified(folderSnapshot(value, TOTAL));
+      }, delta => { repaint ||= delta.status || delta.content; });
+    } finally { context.expanding.delete(lane); }
+    if (!scope()) return;
+    if (replaced) {
+      this.startContext(context.key, location(), cx);
+      cx.notify(); this.refresh(cx); return;
+    }
+    if (lane.error) context.issues.add(path); else context.issues.delete(path);
+    if (repaint) await this.prepare(context, context.limit ?? this.limited, cx);
+  }
+
   // Keep the existing local watch and fallback. The watch is armed before
   // scanning so an event during a read latches a trailing scan, including
   // the first read. A closed/replaced watch can never refresh its successor.
@@ -97,7 +159,7 @@ export default class Files extends View {
           const watching = watchFolder(context.cwd);
           this.watching = watching;
           const paths = await watching;
-          if (this.current(context) && paths?.length) this.refresh(cx);
+          if (this.current(context) && paths?.length) this.watchedChange(context, paths, cx);
         }
       } catch {
         if (this.watched === context) this.watched = null; // next fallback retries
@@ -107,19 +169,34 @@ export default class Files extends View {
     });
   }
 
+  watchedChange(context, paths, cx) {
+    const prefix = context.cwd.replace(/\/$/, "") + "/";
+    const changed = paths.map(path => typeof path === "string" && path.startsWith(prefix) ? path.slice(prefix.length) : "");
+    // A root, ambiguous batch, or change to an expanded folder itself can
+    // alter the tree's topology. Keep the full scan for those observations.
+    const parent = parentOf(changed[0] ?? "");
+    const lane = context.dirs.get(parent);
+    if (!parent || context.scan.flight || lane?.flight || !lane?.authority() ||
+      changed.some(path => !relativePath(path, context.cwd) || parentOf(path) !== parent || this.folders.has(path)))
+      return this.refresh(cx);
+    cx.spawn(async cx => {
+      await this.expandFolder(parent, context, lane, cx);
+      if (this.current(context)) this.refreshGit(context, context.gitHint, cx);
+    });
+  }
+
   refresh(cx, manual = false, drawing = false) {
     if (this.closed) return;
     const loc = location(), next = JSON.stringify(loc);
     const changed = this.context?.key !== next;
     const old = this.context;
-    const context = changed ? this.startContext(next, loc) : old;
+    const context = changed ? this.startContext(next, loc, cx) : old;
     if (changed && old && !drawing) cx.notify();
     if (!context.cwd) return;
     if (!readable(context.on)) return this.unavailable(context, cx);
     this.watch(context, cx);
-    // The scheduling lane owns the entire sequential scan; the directory
-    // and Git lanes below own independently validated content. No new reads
-    // overlap on expansion, watch, timer or manual refresh.
+    // Batch refreshes coalesce. A folder's first read can run alongside the
+    // batch, and the per-path transport serializes reads of the same folder.
     cx.spawn(async cx => {
       if (!this.current(context)) return;
       return context.scan.request(ticket => this.scan(context, ticket, cx), () => {
@@ -158,6 +235,7 @@ export default class Files extends View {
     context.git.dispose();
     context.dirs = new Map(); this.folderLane(context, "");
     context.git = new RefreshLane(JSON.stringify([context.key, link, "git"]));
+    context.head = null;
     context.projectionRequest = null; context.projectionError = null; context.paths = [""]; context.issues.clear(); context.limit = false;
     this.resetProjection(); this.marks = {};
     context.needsPrepare = false; context.needsNotify = false;
@@ -166,18 +244,14 @@ export default class Files extends View {
 
   async scan(context, ticket, cx) {
     const current = () => this.current(context) && context.scan.current(ticket);
-    const readLink = async () => {
-      if (!readable(context.on)) throw Error("Machine is not available.");
-      return context.on ? JSON.stringify(await remoteConnection(hc, context.on + "/files")) : null;
-    };
     // Capture the exact expanded folder lanes. Closing and reopening one
     // disposes its old lane; the trailing scan reads the new expansion.
     let results = [], omitted = [], limited = false, gitHint, paths;
     try {
-      const link = await readLink();
+      const link = await this.linkFor(context);
       if (!current()) return failed("File read was replaced.");
       this.bindLink(context, ticket, link, cx);
-      paths = ["", ...this.folders].sort(folderOrder);
+      paths = this.sortedFolders();
       const existing = new Set(context.dirs.values());
       const dirs = paths.map(path => [path, this.folderLane(context, path)]);
       const seen = new Map();
@@ -197,7 +271,7 @@ export default class Files extends View {
         if (path && parent.error) result = failed("Parent folder could not be verified.");
         else {
           try {
-            const value = await directory(fullPath(context.cwd, path), context.on, !path);
+            const value = await this.readFolder(context, path, lane);
             if (!path) gitHint = value.gitHint;
             result = verified(folderSnapshot(path ? value : value.entries, remaining));
           }
@@ -212,19 +286,7 @@ export default class Files extends View {
         remaining -= rows.length;
         limited ||= !!data?.limited || (data?.rows.length ?? 0) > rows.length;
       }
-      // A failed root cannot establish Git status. An independently failed
-      // child does not turn a verified root or its siblings into stale rows.
-      const git = context.git;
-      let marks = failed("Project folder could not be verified.");
-      if (!seen.get("")?.error) {
-        try {
-          const data = await readMarks(context, current, gitHint);
-          marks = verified(Object.fromEntries(Object.entries(data).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
-        } catch (e) { marks = failed(e.message); }
-      }
-      if (!current()) return failed("File read was replaced.");
-      results.push([git, marks]);
-      const after = context.on ? await readLink() : link;
+      const after = context.on ? await this.linkFor(context) : link;
       if (!current()) return failed("File read was replaced.");
       if (after !== link) {
         this.bindLink(context, ticket, after, cx);
@@ -236,7 +298,6 @@ export default class Files extends View {
       if (!current()) return failed("File read was replaced.");
       const failure = failed("Machine or file source could not be reached.");
       results = [...context.dirs].map(([path, lane]) => [lane, failure, path]);
-      results.push([context.git, failure]);
       omitted = []; paths = undefined;
       limited = context.limit ?? this.limited;
     }
@@ -254,7 +315,7 @@ export default class Files extends View {
       }
       for (const [lane, result, path] of results) {
         if (!current()) return failed("File read was replaced.");
-        if (lane.disposed) continue;
+        if (lane.disposed || context.expanding.has(lane)) continue;
         allGood &&= result.ok;
         await lane.request(async () => result, delta => {
           if (path !== undefined && delta.status) {
@@ -268,9 +329,10 @@ export default class Files extends View {
       }
     } finally { context.committing = false; }
     if (!current()) return failed("File read was replaced.");
-    if (paths) context.paths = paths; // already sorted by the read/admission order
-    this.marks = context.git.good?.data ?? {};
-    allGood &&= [...context.dirs.values(), context.git].every(lane => lane.phase === "ready");
+    context.paths = this.sortedFolders();
+    context.gitHint = gitHint;
+    this.refreshGit(context, gitHint, cx);
+    allGood &&= [...context.dirs.values()].every(lane => lane.phase === "ready");
     if (allGood && this.actionError === REFUSAL) {
       this.actionError = null; context.needsNotify = true;
     }
@@ -284,6 +346,42 @@ export default class Files extends View {
     // Aggregate completion is the scheduling lane's only payload. Never
     // use its authority for rows; each folder/mark lane owns its data.
     return allGood ? { ok: true, data: true, contentKey: "complete" } : failed("Some file data could not be verified.");
+  }
+
+  refreshGit(context, gitHint, cx) {
+    const lane = context.git, link = context.link;
+    const current = () => this.current(context) && lane === context.git && link === context.link;
+    if (!gitHint || context.dirs.get("")?.error) {
+      lane.unavailable("Project folder could not be verified.", () => {});
+      return;
+    }
+    cx.spawn(async cx => {
+      if (!current()) return;
+      let marks = this.marks, error = lane.error;
+      await lane.request(async ticket => {
+        const valid = () => current() && lane.current(ticket);
+        const verify = async () => {
+          if ((context.on && await this.linkFor(context) !== link) || !valid()) throw Error("Git source changed.");
+        };
+        await verify();
+        const data = await readMarks(context, valid, gitHint, async head => {
+          await verify();
+          if (JSON.stringify(context.head ?? null) !== JSON.stringify(head)) {
+            context.head = head;
+            cx.notify();
+          }
+        });
+        await verify();
+        return verified(Object.fromEntries(Object.entries(data).sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)));
+      }, delta => {
+        if (current()) {
+          this.marks = lane.good?.data ?? {};
+          if (delta.content && !Object.keys(this.marks).length && !Object.keys(marks).length) marks = this.marks;
+          if (error === "Project folder could not be verified." && !lane.error) error = null;
+        }
+      });
+      if (current() && (this.marks !== marks || lane.error !== error)) cx.notify();
+    });
   }
 
   resetProjection() {
@@ -307,7 +405,7 @@ export default class Files extends View {
         const all = good.data.rows, admitted = all.length > remaining ? all.slice(0, remaining) : all;
         entries.set(path, admitted); sources.set(path, { lane, good });
         remaining -= admitted.length;
-        limited ||= all.length > admitted.length;
+        limited ||= good.data.limited || all.length > admitted.length;
       }
       if (++work === PREP_CHUNK) { work = 0; yield; }
     }
@@ -355,6 +453,12 @@ export default class Files extends View {
         this.publishProjection(step.value);
         context.projectionRequest = null; context.projectionError = null;
         context.preparing = false;
+        const reveal = context.reveal;
+        context.reveal = null;
+        if (reveal && this.tab(context) === reveal.tab) {
+          const row = this.projection.byPath.get(reveal.path);
+          if (row) this.focusRow(row, context, reveal.tab, cx);
+        }
         cx.notify();
         return;
       }
@@ -375,6 +479,8 @@ export default class Files extends View {
   // The scroll handle retains native in-page scrolling; page changes reset
   // it explicitly, without inventing a pixel offset or a virtual click.
   publishProjection(next) {
+    this.fullProjection = next;
+    if (this.filterText) next = this.filtered(next);
     const previous = this.projection, start = this.pageStart;
     // A page turn/reveal can precede the next native layout. Until its
     // description has been drawn, the handle still reports the old page.
@@ -396,16 +502,47 @@ export default class Files extends View {
     }
     this.projection = next; this.entries = next.entries; this.limited = next.limited;
     this.pageRevision++;
-    if (!anchor) {
-      const selectedIndex = next.byPath.get(this.file)?.index ?? 0;
+    if (!anchor || this.openAnchor !== null && this.openAnchor !== undefined) {
+      const selectedIndex = next.byPath.get(this.openAnchor ?? this.file)?.index ?? 0;
+      this.openAnchor = null;
       this.pageStart = Math.floor(selectedIndex / PAGE_ROWS) * PAGE_ROWS;
       this.scrollAnchorOffset = selectedIndex - this.pageStart;
-      this.scroll.scroll_to_item(this.scrollAnchorOffset);
+      if (this.scrollAnchorOffset !== offset) this.scroll.scroll_to_item(this.scrollAnchorOffset);
     } else {
       this.pageStart = row ? Math.max(0, row.index - offset) : Math.min(start, Math.max(0, next.rows.length - PAGE_ROWS));
       this.scrollAnchorOffset = row ? row.index - this.pageStart : 0;
-      this.scroll.scroll_to_item(this.scrollAnchorOffset);
+      if (this.scrollAnchorOffset !== offset) this.scroll.scroll_to_item(this.scrollAnchorOffset);
     }
+  }
+
+  filtered(projection) {
+    const paths = new Set();
+    for (const row of projection.rows) {
+      if (!row.entry.name.toLowerCase().includes(this.filterText)) continue;
+      for (let path = row.path; path && !paths.has(path); path = parentOf(path)) paths.add(path);
+    }
+    const rows = projection.rows.filter(row => paths.has(row.path)).map((row, index) => ({ ...row, index }));
+    return { ...projection, rows, byPath: new Map(rows.map(row => [row.path, row])) };
+  }
+
+  anchorPath() {
+    const offset = this.drawnPageRevision === this.pageRevision
+      ? Math.max(0, Math.floor(((this.scroll.offset()?.y ?? 0) - TREE_PADDING) / ROW_HEIGHT))
+      : this.scrollAnchorOffset;
+    return this.projection.rows[this.pageStart + Math.min(PAGE_ROWS - 1, offset)]?.path
+      ?? this.projection.rows[this.pageStart]?.path ?? null;
+  }
+
+  setFilter(value, cx) {
+    if (!this.context) return;
+    const query = (value ?? "").trim().toLowerCase();
+    if (query === this.filterText) return;
+    if (query && !this.filterText) this.filterAnchor = this.anchorPath();
+    this.openAnchor = query ? "" : this.filterAnchor ?? "";
+    this.filterText = query;
+    if (!query) this.filterAnchor = null;
+    this.publishProjection(this.fullProjection ?? this.projection);
+    cx.notify();
   }
 
   toggle(path, context, cx) {
@@ -417,11 +554,109 @@ export default class Files extends View {
       }
     } else {
       this.folders.add(path);
-      this.folderLane(context, path);
-      this.refresh(cx);
+      const lane = this.folderLane(context, path);
+      cx.spawn(cx => this.expandFolder(path, context, lane, cx));
     }
+    context.paths = this.sortedFolders();
     this.saveTree();
+    cx.notify();
     cx.spawn(cx => this.prepare(context, context.limit ?? this.limited, cx));
+  }
+
+  collapseAll(context, cx) {
+    if (!this.current(context) || !this.folders.size) return;
+    for (const [path, lane] of context.dirs) if (path) { lane.dispose(); context.dirs.delete(path); }
+    this.folders.clear();
+    context.issues = new Set([...context.issues].filter(path => path === ""));
+    context.paths = [""];
+    context.limit = context.dirs.get("")?.good?.data.limited ?? false;
+    this.saveTree();
+    cx.spawn(cx => this.prepare(context, context.limit, cx));
+  }
+
+  selectedPath(context, tab) {
+    const record = shared("workspace.document.active")?.[tab];
+    if (record?.root === context.cwd && record?.on === context.on && record?.space === context.space) {
+      const prefix = context.cwd.replace(/[\\/]$/, "") + "/";
+      if (record.path?.startsWith(prefix)) {
+        const path = record.path.slice(prefix.length);
+        if (relativePath(path, context.cwd)) return path;
+      }
+    }
+    return this.file;
+  }
+
+  reveal(context, tab, cx) {
+    const path = this.selectedPath(context, tab);
+    if (!this.current(context) || !tab || !relativePath(path, context.cwd)) return;
+    this.filter?.set_value("");
+    this.setFilter("", cx);
+    const ancestors = [];
+    for (let p = parentOf(path); p; p = parentOf(p)) ancestors.unshift(p);
+    cx.spawn(async cx => {
+      for (const folder of ancestors) {
+        if (!this.current(context) || this.tab(context) !== tab) return;
+        const source = context.dirs.get(parentOf(folder));
+        if (!source?.authority() || !source.good.data.rows.some(row => row.dir && row.name === nameOf(folder)))
+          return this.refuse(cx, context);
+        this.folders.add(folder);
+        const lane = this.folderLane(context, folder);
+        context.paths = this.sortedFolders();
+        if (!lane.authority() && !lane.flight) await this.expandFolder(folder, context, lane, cx);
+      }
+      if (!this.current(context) || this.tab(context) !== tab) return;
+      const source = context.dirs.get(parentOf(path));
+      if (!source?.authority() || !source.good.data.rows.some(row => !row.dir && row.name === nameOf(path)))
+        return this.refuse(cx, context);
+      this.file = path;
+      this.selectionRevision++;
+      this.focusedPath = path;
+      context.reveal = { path, tab };
+      await this.prepare(context, context.limit ?? this.limited, cx);
+      if (this.current(context)) this.saveTree();
+    });
+  }
+
+  focusRow(row, context, tab, cx) {
+    this.focusedPath = row.path;
+    const start = this.pageStart;
+    if (row.index < start || row.index >= start + PAGE_ROWS)
+      this.page(context, tab, this.pageRevision, Math.floor(row.index / PAGE_ROWS) * PAGE_ROWS, cx, row.index);
+    else { this.scroll.scroll_to_item(row.index - start); cx.notify(); }
+  }
+
+  treeKey(e, context, tab, cx) {
+    if (!this.current(context) || this.tab(context) !== tab || e.modifiers?.control || e.modifiers?.platform || e.modifiers?.alt) return;
+    const { rows, byPath } = this.projection;
+    const row = byPath.get(this.focusedPath) ?? byPath.get(this.file) ?? rows[this.pageStart];
+    if (!row) return;
+    let next;
+    switch (e.key) {
+      case "up": next = rows[row.index - 1]; break;
+      case "down": next = rows[row.index + 1]; break;
+      case "home": next = rows[0]; break;
+      case "end": next = rows.at(-1); break;
+      case "left":
+        if (row.open) this.toggle(row.path, context, cx); else next = byPath.get(parentOf(row.path));
+        break;
+      case "right":
+        if (row.entry.dir && !row.open) this.toggle(row.path, context, cx);
+        else if (row.open && parentOf(rows[row.index + 1]?.path ?? "") === row.path) next = rows[row.index + 1];
+        break;
+      case "enter": this.rowClick(this.rowGuard(row, context, tab), row.open, e, cx); break;
+      default: {
+        if (e.key.length !== 1 || e.key === " ") return;
+        const now = Date.now();
+        const letter = e.key.toLowerCase();
+        const prefix = this.typeAhead?.until > now && this.typeAhead.prefix !== letter
+          ? this.typeAhead.prefix + letter : letter;
+        this.typeAhead = { prefix, until: now + 700 };
+        next = rows.slice(row.index + 1).find(r => r.entry.name.toLowerCase().startsWith(prefix))
+          ?? rows.find(r => r.entry.name.toLowerCase().startsWith(prefix));
+      }
+    }
+    cx.stop_propagation();
+    if (next) this.focusRow(next, context, tab, cx);
   }
 
   // The descriptor is stamped with the exact accepted parent lane payload.
@@ -484,7 +719,7 @@ export default class Files extends View {
       // Known replacement is not stale data from the same root. Retire all
       // old tickets and rows, then read the newly observed source; do not
       // replay the file action.
-      this.startContext(context.key, location());
+      this.startContext(context.key, location(), cx);
       cx.notify(); this.refresh(cx);
       return false;
     }
@@ -493,17 +728,13 @@ export default class Files extends View {
   }
 
   tab(context) {
-    const space = spaces().find(s => s.active);
-    if (!space || space.id !== context.space || (space.machine ?? null) !== context.on) return null;
-    // Prefer the selected tab in the owner layout. Focus can still report
-    // the previous tab during a structural switch.
-    const active = space.tabs?.find(t => t.active);
-    if (active) return active.id;
-    const focus = focused();
-    return focus?.space === space.id && space.tabs?.some(t => t.id === focus.tab) ? focus.tab : null;
+    return fileTab(context);
   }
 
   rowClick(guard, open, e, cx) {
+    if (!this.rowCurrent(guard, false)) return this.refuse(cx, guard.context);
+    this.focusedPath = guard.path;
+    this.treeFocus?.focus();
     if (guard.entry.dir) {
       if (this.rowCurrent(guard, false) && this.folders.has(guard.path) === open) this.toggle(guard.path, guard.context, cx);
     } else {
@@ -547,24 +778,15 @@ export default class Files extends View {
   async show(path, context, tab, cx, another = false) {
     if (!path || !this.current(context) || this.tab(context) !== tab) return;
     this.file = path; this.selectionRevision++; this.saveTree();
-    const all = panes(), target = !another && all.find(p => p.tab === tab && p.mod === "workspace-document");
-    if (target) {
-      setShared("workspace.document.open", { pane: target.pane, file: fullPath(context.cwd, path), root: context.cwd, space: context.space, on: context.on, at: Date.now() });
-      run("pane.focus", { pane: target.pane });
-    } else {
-      const anchor = all.find(p => p.tab === tab && p.focused) ?? all.find(p => p.tab === tab);
-      const slot = `doc-${Date.now()}-${Math.random().toString(36).slice(2)}`;
-      const props = { file: fullPath(context.cwd, path), root: context.cwd, space: context.space, on: context.on, slot };
-      const args = anchor ? { pane: anchor.pane, direction: "right", mod: "workspace-document", props }
-        : { space: context.space, name: nameOf(path), mod: "workspace-document", props };
-      try {
-        const r = await exec("herdr-app", ["do", anchor ? "pane.split" : "tab.new", JSON.stringify(args)]);
-        const out = JSON.parse(r.stdout || "{}");
-        if (r.code !== 0 || !out.pane) throw new Error(out.error ?? r.stderr ?? "Document pane did not open");
-        setShared("workspace.documents", { ...(shared("workspace.documents") ?? {}), [slot]: out.pane });
-      } catch (e) { if (this.current(context)) this.actionError = String(e.message ?? e); }
-    }
+    try { await openWorkspaceFile(context, tab, path, another); }
+    catch (e) { if (this.current(context)) this.actionError = String(e.message ?? e); }
     if (this.current(context)) cx.notify();
+  }
+
+  findFile(context, tab) {
+    if (!this.current(context) || !context.cwd || !tab || this.tab(context) !== tab) return;
+    openOverlay({ mod: "workspace-file-search", kind: "dialog", frame: "none", width: 680, height: 0.7,
+      props: { intent: "open", space: context.space, root: context.cwd, on: context.on, tab } });
   }
 
   chooseRoot(context, tab, cx) {
@@ -584,28 +806,45 @@ export default class Files extends View {
   }
 
   saveTree() {
-    if (this.context) this.saved.set(this.context.key, { folders: [...this.folders], file: this.file });
+    this.rememberTree();
     const states = [...this.saved].map(([key, value]) => [key, { ...value, folders: [...value.folders] }]);
     localStorage.setItem("tree-state", JSON.stringify(states));
   }
-  close() { this.saveTree(); this.closed = true; this.retire(this.context); this.scroll.release(); }
+  rememberTree() {
+    if (this.context) this.saved.set(this.context.key, { folders: [...this.folders], file: this.file,
+      anchor: this.filterText ? this.filterAnchor : this.anchorPath(), focusedPath: this.focusedPath });
+  }
+  close() { this.saveTree(); this.closed = true; this.retire(this.context); this.scroll.release(); this.filter?.release(); this.treeFocus?.release(); }
 
   rows(t, context, tab) {
     return this.projection.rows.slice(this.pageStart, this.pageStart + PAGE_ROWS).map(row => {
-      const { path, entry, depth, open, lane } = row;
+      const { path, entry, depth, lane } = row;
+      const open = entry.dir && this.folders.has(path);
       const stale = lane.good !== row.good || lane.phase === "stale" || lane.disposed;
       const mark = this.marks[markPath(this.root, path)];
       const guard = this.rowGuard(row, context, tab);
       const childLane = entry.dir && open ? context.dirs.get(path) : null;
-      return h_flex().id(`file-${path}`).h(ROW_HEIGHT).flex_none().pl(8 + depth * 18).pr(8).gap(7).items_center().rounded(7).cursor_pointer().hover(s => s.bg(t.hover))
+      const document = !entry.dir && /\.(?:md|pdf|docx?|xlsx?|csv|txt)$/i.test(entry.name);
+      const icon = document ? "mods/workspace-chrome-shepherdr/file-text.svg"
+        : `mods/workspace-files/${entry.dir ? "folder" : "file"}.svg`;
+      const indent = Math.min(depth, 12) * 14;
+      return h_flex().id(`file-${path}`).h(ROW_HEIGHT).flex_none().pl(7).pr(8).gap(5).items_center().rounded(5)
+        .cursor_pointer().hover(s => s.bg(t.hover)).tooltip(path)
+        .accessibility_label((entry.dir ? (open ? "Expanded folder " : "Collapsed folder ") : "File ") + path + (mark ? ", Git " + mark : ""))
         .when(this.file === path && !entry.dir, el => el.bg(t.selected))
+        .when((this.focusedPath ?? this.file ?? this.projection.rows[this.pageStart]?.path) === path &&
+          !!this.treeFocus?.is_focused?.(), el => el.border_1().border_color(t.accent))
         .on_click((e, cx) => this.rowClick(guard, open, e, cx))
         .on_mouse_down("right", (e, cx) => this.rowMenu(guard, e, cx))
+        .when(indent > 0, el => el.child(div().w(indent).h(ROW_HEIGHT - 6).flex_none().border_l(1).border_color(t.border)))
         .child(entry.dir ? svg(`mods/workspace-files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
-        .child(svg(`mods/workspace-files/${entry.dir ? "folder" : "file"}.svg`).size(14).flex_none().text_color(t.muted))
+        .child(svg(icon).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().text_color(stale ? t.dim : t.foreground).child(entry.name))
-        .when(!!childLane?.error, el => el.child(div().text_size(11).text_color(t.blocked).child(childLane.good ? "Stale" : "Not read")))
-        .when(Boolean(mark), el => el.child(div().text_size(11).text_color(context.git.error ? t.dim : mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked).child(context.git.error ? mark + "?" : mark)));
+        .when(!!childLane && (!childLane.good || childLane.error), el => el.child(div().text_size(11)
+          .text_color(childLane.error ? t.blocked : t.dim).child(childLane.error ? (childLane.good ? "Stale" : "Not read") : "Loading…")))
+        .child(div().w(23).flex_none().text_right().text_size(11)
+          .text_color(context.git.error ? t.dim : mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked)
+          .child(mark ? (context.git.error ? mark + "?" : mark) : ""));
     });
   }
 
@@ -622,7 +861,8 @@ export default class Files extends View {
     const count = this.projection.rows.length, start = this.pageStart, end = Math.min(start + PAGE_ROWS, count);
     const selectionRow = this.projection.byPath.get(this.file), revision = this.pageRevision, selection = this.selectionRevision;
     const selected = selectionRow && !selectionRow.entry.dir ? selectionRow : null;
-    if (count <= PAGE_ROWS && !selected) return null;
+    const revealPath = this.selectedPath(context, tab);
+    const pages = count > PAGE_ROWS;
     const last = Math.max(0, Math.floor((count - 1) / PAGE_ROWS) * PAGE_ROWS);
     const go = (to, cx, reveal = null) => this.page(context, tab, revision, to, cx, reveal);
     const button = (id, label, name, enabled, action) => {
@@ -638,15 +878,18 @@ export default class Files extends View {
           else if (e.key === "pagedown" && end < count) { cx.stop_propagation(); go(end, cx); }
         }).child(label);
     };
-    return h_flex().id("files-pager").px(6).gap(3).flex_none().items_center().text_size(11)
-      .child(button("files-first", "«", "First file page", start > 0, cx => go(0, cx)))
-      .child(button("files-prev", "‹", "Previous file page", start > 0, cx => go(Math.max(0, start - PAGE_ROWS), cx)))
-      .child(div().flex_1().min_w(0).truncate().text_color(t.muted).child(`${count ? start + 1 : 0}–${end} / ${count}`))
-      .child(button("files-next", "›", "Next file page", end < count, cx => go(end, cx)))
-      .child(button("files-last", "»", "Last file page", end < count, cx => go(last, cx)))
-      .when(!!selected, el => el.child(button("files-reveal", "Reveal", "Reveal selected file", true, cx => {
-        if (this.selectionRevision !== selection || this.file !== selected.path) return;
-        go(selected.index >= start && selected.index < end ? start : Math.floor(selected.index / PAGE_ROWS) * PAGE_ROWS, cx, selected.index);
+    return h_flex().id("files-pager").w_full().px(8).gap(3).flex_none().items_center().text_size(11)
+      .when(pages, el => el.child(button("files-first", "«", "First file page", start > 0, cx => go(0, cx)))
+        .child(button("files-prev", "‹", "Previous file page", start > 0, cx => go(Math.max(0, start - PAGE_ROWS), cx))))
+      .child(div().flex_1().min_w(0).truncate().text_color(t.muted)
+        .child(pages ? `${count ? start + 1 : 0}–${end} / ${count}` : `${count} ${this.filterText ? "visible" : count === 1 ? "item" : "items"}`))
+      .when(pages, el => el.child(button("files-next", "›", "Next file page", end < count, cx => go(end, cx)))
+        .child(button("files-last", "»", "Last file page", end < count, cx => go(last, cx))))
+      .when(!!revealPath, el => el.child(button("files-reveal", "Reveal", "Reveal active file", true, cx => {
+        if (this.selectionRevision !== selection || this.selectedPath(context, tab) !== revealPath) return;
+        if (!selected || selected.path !== revealPath || this.filterText) return this.reveal(context, tab, cx);
+        go(selected.index >= start && selected.index < end ? start : Math.floor(selected.index / PAGE_ROWS) * PAGE_ROWS,
+          cx, selected.index);
       })));
   }
 
@@ -668,18 +911,18 @@ export default class Files extends View {
       if (lane) statuses.push({ key: "folder-" + path, label: path || "Project files", ...lane.status });
       if (context.issues.has(path)) otherIssues--;
     }
-    statuses.push({ key: "git", label: "Git marks", ...context.git.status });
-    if (context.scan.manual) {
-      const affected = statuses.filter(s => s.phase !== "ready");
-      if (affected.length) for (const s of affected) s.manual = true;
-      else statuses.push({ key: "manual", phase: "refreshing", manual: true, hasGood: true });
-    }
-    const detail = refreshDetail("files-refresh-detail", statuses, t);
-    if (!otherIssues) return detail;
-    return v_flex().flex_none()
-      .when(!!detail, el => el.child(detail))
-      .child(div().px(8).py(3).text_size(11).text_color(t.blocked)
-        .child(`${otherIssues} other folder ${otherIssues === 1 ? "read needs" : "reads need"} attention · details on their pages`));
+    if (context.git.error && context.dirs.get("")?.good && !context.dirs.get("")?.error)
+      statuses.push({ key: "git", label: "Git marks", ...context.git.status });
+    const lines = statuses.filter(s => s.error).map(s =>
+      `${s.label}: ${s.hasGood ? "Last verified data" : "Not read"} · ${s.error}`);
+    if (otherIssues) lines.push(`${otherIssues} other folder ${otherIssues === 1 ? "read needs" : "reads need"} attention`);
+    const issue = this.actionError ?? context.projectionError;
+    if (issue) lines.unshift(issue);
+    const pending = context.scan.manual ? (lines.length ? "Retrying…" : "Refreshing…") : context.preparing ? "Updating file list…" :
+      !context.dirs.get("")?.good ? "Reading project files…" : "";
+    const text = [...lines, pending].filter(Boolean).join(" · ");
+    return text ? div().id("files-refresh-detail").flex_1().min_w(0).truncate()
+      .text_color(lines.length ? t.blocked : t.dim).accessibility_label(text).tooltip(text).child(text) : null;
   }
 
   render(cx) {
@@ -695,22 +938,50 @@ export default class Files extends View {
     const guard = row && !row.entry.dir ? this.rowGuard(row, context, tab) : null;
     const pager = this.pager(context, t, tab);
     const rootLane = context.dirs.get(""), rootToken = rootLane?.authority();
+    const button = (id, label, title, enabled, action) => {
+      const click = (e, cx) => { if (enabled) { cx.stop_propagation(); action(cx); } };
+      return div().id(id).h(24).px(4).flex().items_center().rounded(4).text_size(11)
+        .accessibility_label(title).tooltip(title).text_color(enabled ? t.muted : t.dim)
+        .when(enabled, el => el.tab_stop(true).cursor_pointer().hover(s => s.bg(t.hover)))
+        .on_click(click).on_key_down((e, cx) => { if (["enter", "space", " "].includes(e.key)) click(e, cx); }).child(label);
+    };
+    const branch = context.head;
+    const changes = (e, cx) => {
+      cx.stop_propagation();
+      if (this.current(context)) run("layout.select", { stack: "panel-body", child: "changes" });
+    };
     return v_flex().id("files").size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
-      .child(h_flex().h(42).flex_none().px(8).gap(4).items_center().border_b(1).border_color(t.border)
-        .child(div().font_semibold().child("Files"))
-        .when(Boolean(selected), el => el.child(div().id("another-document").px(5).text_size(11).cursor_pointer().text_color(t.muted)
-          .on_click((_e, cx) => this.anotherDocument(context, selected, tab, selection, guard, rootLane, rootToken, cx)).child("+ Pane")))
-        .child(div().id("project-folder").px(5).text_size(11).cursor_pointer().text_color(t.muted).on_click((_e, cx) => this.chooseRoot(context, tab, cx)).child("Folder…"))
-        .child(refreshButton("files-refresh", "Refresh files", t, context.refreshClick, context.refreshKey))
-        .child(div().flex_1().min_w(0).truncate().text_right().text_size(12).text_color(t.dim).child(this.root?.split(/[\\/]/).pop() ?? "")))
-      .when(!!detail, el => el.child(detail))
-      .when(!!context.projectionRequest && context.preparing, el => el.child(div().px(8).text_size(11).text_color(t.dim).child("Updating file list…")))
-      .when(!!context.projectionError, el => el.child(div().px(8).text_size(11).text_color(t.blocked).child(context.projectionError)))
-      .when(!!pager, el => el.child(pager))
-      .when(!!this.actionError, el => el.child(div().px(8).py(4).text_size(12).text_color(t.blocked).child(this.actionError)))
-      .child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).p(TREE_PADDING).children(this.rows(t, context, tab))
+      .on_key_down((e, cx) => {
+        if (e.keystroke === "ctrl-p" || e.keystroke === "cmd-p") { cx.stop_propagation(); this.findFile(context, tab); }
+      })
+      .child(h_flex().h(36).flex_none().px(8).gap(3).items_center().border_b(1).border_color(t.border)
+        .child(div().flex_1().min_w(0).truncate().font_semibold().child("Files"))
+        .child(button("files-find", "Find file", "Find and open a file in this workspace", !!context.cwd, () => this.findFile(context, tab)))
+        .child(button("files-collapse", "Collapse", "Collapse all folders", !!this.folders.size, cx => this.collapseAll(context, cx)))
+        .child(button("another-document", "+ Pane", "Open selected file in a new pane", !!selected, cx =>
+          this.anotherDocument(context, selected, tab, selection, guard, rootLane, rootToken, cx)))
+        .child(button("project-folder", "Folder…", "Choose the project folder", !context.on, cx => this.chooseRoot(context, tab, cx)))
+        .child(refreshButton("files-refresh", "Refresh files", t, context.refreshClick, context.refreshKey)))
+      .child(h_flex().h(25).flex_none().px(8).gap(6).items_center().text_size(11)
+        .child(div().min_w(0).truncate().text_color(t.muted).tooltip(this.root ?? "").child(this.root?.split(/[\\/]/).pop() ?? ""))
+        .child(detail ?? div().flex_1())
+        .when(!!branch, el => el.child(div().min_w(0).truncate().text_color(context.git.error ? t.dim : t.foreground).cursor_pointer()
+          .tooltip(`${branch.top} · ${branch.branch}`).accessibility_label(`Open Changes for ${branch.branch}`)
+          .tab_stop(true).on_click(changes)
+          .on_key_down((e, cx) => { if (["enter", "space", " "].includes(e.key)) changes(e, cx); })
+          .child(branch.detached ? `Detached · ${branch.branch}` : branch.branch))))
+      .when(!!this.filter, el => el.child(h_flex().h(32).flex_none().px(8).items_center()
+        .child(div().flex_1().h(26).px(6).rounded(4).border_1().border_color(t.border).bg(t.raised)
+          .child(Input.new(this.filter).w_full()))))
+      .child(v_flex().id("files-tree").flex_1().min_h(0).overflow_y_scrollbar().track_scroll(this.scroll).p(TREE_PADDING)
+        .when(!!this.treeFocus, el => el.track_focus(this.treeFocus).tab_stop(true)
+          .on_key_down((e, cx) => this.treeKey(e, context, tab, cx)))
+        .children(this.rows(t, context, tab))
+        .when(!!this.filterText && !!rootLane?.good && !this.projection.rows.length, el => el.child(div().p(8).text_size(12)
+          .text_color(t.dim).child("No matches in the tree. Use Find file to search the workspace.")))
         .when(!this.root || (rootLane?.good && this.entries.has("") && !this.entries.get("").length), el => el.child(div().p(8).text_size(12).text_color(t.dim)
           .child(!this.root ? "No folder" : rootLane.error ? "Last verified list is empty" : "No files")))
-        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total"))));
+        .when(this.limited, el => el.child(div().p(8).text_size(11).text_color(t.dim).child("File list limited to 500 entries per folder and 5,000 total"))))
+      .child(h_flex().h(26).flex_none().items_center().border_t(1).border_color(t.border).child(pager));
   }
 }

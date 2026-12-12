@@ -3,6 +3,7 @@
 # core/<file>: the shared core (core/ beside lib/), copied to mods/<mod>/core/<file>; the service and the web app
 # load the same file from core/.
 coordinator.js: coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks chat workspace-sessions workspace-launchers pane-chat workspace-agents
+core/role-profiles.js: coordinator menu-tasks new-menu-tasks newspace shepherdr-settings spaces-chat tabs-tasks tasks chat workspace-sessions workspace-launchers pane-chat workspace-agents
 inbox.js: spaces-chat tabs-tasks tasks workspace-status-chat
 native-requests.js: chat spaces-chat tabs-tasks tasks workspace-status-chat
 core/voice.js: chat

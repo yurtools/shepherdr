@@ -6,7 +6,7 @@ import { act, useSnap } from '../kernel.ts'
 
 const ROLES=[['coordinator','Assistant'],['feature','Features'],['worker','Workers'],['reviewer','Reviewer']] as const
 const MODES=[['manual','Ask me'],['rules','Approved rules'],['assistant','Independent review'],['codex-review','Native Auto-review']] as const
-type State={catalog:AgentCatalog;readOnly:boolean;approvals:{values:Record<string,string>;own:Record<string,boolean>;policy:string;roles:Record<string,AgentPick|null>};defaults?:AgentPick|null}
+type State={catalog:AgentCatalog;readOnly:boolean;approvals:{values:Record<string,string>;own:Record<string,boolean>;policy:string;roles:Record<string,AgentPick|null>;profileName?:string|null};defaults?:AgentPick|null}
 export function ApprovalSettings({level,roleKey}:{level:string;roleKey:string}){
   const snap=useSnap(),place=snap?.places.find(p=>p.id===level),machine=place&&place.machine!==snap?.host?place.machine:null
   const owner=machine?snap?.machines.find(m=>m.machine===machine)?.coreId:undefined
@@ -28,7 +28,7 @@ export function ApprovalSettings({level,roleKey}:{level:string;roleKey:string}){
     return()=>{generation.current++;window.removeEventListener('shep-agent-catalog-changed',refresh)};
   },[level,owner,machine,roleKey])
   const save=async(field:string,value:string|null)=>{
-    if(!data||data.readOnly||pending.current)return
+    if(!data||data.readOnly||data.approvals.profileName||pending.current)return
     pending.current=true;setBusy(true);setError('')
     const g=generation.current
     try{
@@ -46,7 +46,7 @@ export function ApprovalSettings({level,roleKey}:{level:string;roleKey:string}){
     <h3 className="font-semibold">Approval modes</h3>
     <p className="text-xs text-fg3">Separate from execution Permissions. Native Auto-review is available only on a verified installation; unsupported roles use saved rules, then ask you. Independent review uses the space’s configured Reviewer.</p>
     {error?<p role="alert" className="text-sm text-need-fg">{error}</p>:null}
-    {!data?<p className="text-xs text-fg3">Approval capabilities not verified.</p>:data.readOnly?<p className="text-xs text-fg3">This owner keeps its own approval settings. View or edit those settings on that machine.</p>:<>
+    {!data?<p className="text-xs text-fg3">Approval capabilities not verified.</p>:data.readOnly?<p className="text-xs text-fg3">This owner keeps its own approval settings. View or edit those settings on that machine.</p>:data.approvals.profileName?<p className="text-xs text-fg3">Configured by {data.approvals.profileName}. Edit its approval modes in Herdr under Agents → Profiles.</p>:<>
       {[['mode','Default'],...ROLES].map(([role,label])=><div key={role} className="flex items-center gap-2">
         <label className="flex-1 text-sm">{label}</label>
         <select aria-label={label+' approval mode'} disabled={busy||data.readOnly} className="min-w-0 rounded-row border border-line bg-bg px-2 py-1 text-sm" value={value(role)} onChange={e=>void save(role,e.target.value)}>

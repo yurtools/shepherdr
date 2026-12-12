@@ -80,8 +80,8 @@ function workerFixture(read:()=>Promise<string|null>=async()=>JSON.stringify(req
  let state:any={phase:'ready',revision:1,rows:[{id,terminal:'worker',requestHash:hash,owner,receiptKey:'receipt',approval:{state:'assistant',text:'Waiting for Feature Assistant review',attention:false}}],closed:[]};
  let pending=Promise.resolve(),ends:any[]=[];
  const deps={...nativeRequests,shared:()=>state,terminals:()=>[terminal],requestHash,words,readTextFile:read,askAt:()=>123000};
- const C=new Function(...Object.keys(deps),`return class {${['copiedAskScope','workerAsks'].map(method).join('\n')}}`)(...Object.values(deps));
- const v:any=Object.assign(new C(),{addr:'assistant',readEpoch:1,feature:'feature',assistant:()=> 'space',workerTasks:()=>new Map([['worker',task]]),spaceTasks:[task],answeredAsks:new Set(),shownAsks:new Map(),readingAsks:new Set(),workerCards:{keep(){}},secretCards:{items:()=>[]},askDir:'/synthetic',loadAskEnds(){},askEnds:ends,workerAskEnded(a:any,how:string,at:number){ends.push({a,how,at});}});
+ const C=new Function(...Object.keys(deps),`return class {${['copiedAskScope','workerTasks','workerAsks'].map(method).join('\n')}}`)(...Object.values(deps));
+ const v:any=Object.assign(new C(),{addr:'assistant',readEpoch:1,feature:'feature',assistant:()=> 'space',spaceTasks:[task],answeredAsks:new Set(),shownAsks:new Map(),readingAsks:new Set(),workerCards:{keep(){}},secretCards:{items:()=>[]},askDir:'/synthetic',loadAskEnds(){},askEnds:ends,workerAskEnded(a:any,how:string,at:number){ends.push({a,how,at});}});
  const cx={notify(){},timer:{after:(_n:number,fn:any)=>fn({...cx,spawn:(f:any)=>{pending=f(cx)}})}};
  return {v,task,terminal,id,hash,get state(){return state;},set state(value){state=value;},ends,project:()=>v.workerAsks(cx),done:()=>pending};
 }
@@ -109,6 +109,22 @@ test('a worker card in its Feature Assistant chat refreshes from the inbox statu
  const h=workerFixture();h.project();await h.done();expect(h.project()[0].approval.state).toBe('assistant');
  h.state={...h.state,revision:2,rows:[{...h.state.rows[0],approval:{state:'person',text:'Waiting for your decision',attention:true}}]};
  expect(h.project()[0].approval.state).toBe('person');
+});
+
+test('a hidden child permission reaches only its space and Feature owner and closes once',async()=>{
+ const h=workerFixture();
+ for (const [space,feature] of [['other-space','feature'],['space','sibling-feature'],['space',null]]) {
+  h.v.assistant=()=>space;h.v.feature=feature;
+  expect(h.project()).toEqual([]);await h.done();expect(h.v.shownAsks.size).toBe(0);
+ }
+ h.v.assistant=()=> 'space';h.v.feature='feature';
+ h.project();await h.done();
+ const copied=h.project()[0];
+ expect(copied).toMatchObject({id:h.id,terminal:'worker',requestHash:h.hash});
+ h.state={...h.state,revision:2,rows:[],closed:[{...h.state.rows[0],how:'Denied',endedAt:123999}]};
+ expect(h.project()).toEqual([]);expect(h.project()).toEqual([]);
+ expect(h.ends).toEqual([{a:copied,how:'Denied',at:123999}]);
+ h.v.assistant=()=> 'other-space';expect(h.project()).toEqual([]);
 });
 
 test('a late native transport error cannot invent an outcome; the reader reports the handoff',async()=>{

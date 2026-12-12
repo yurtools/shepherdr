@@ -7,6 +7,7 @@ from herdr_task import approvals as A
 
 class RuleSources(unittest.TestCase):
  setUp=fixtures.ApprovalPolicy.setUp
+ mode=fixtures.ApprovalPolicy.mode
  def cli(self,*args):return rules.UI.main(rules.UI.parser().parse_args(list(args)))
  def capture(self):return self.cli('rule-source','--request',str(self.path),'--terminal','worker','--hash',A.status_key(self.req))
  def test_captured_rule_survives_answer_deletion_and_terminal_reuse_without_answering(self):
@@ -27,6 +28,31 @@ class RuleSources(unittest.TestCase):
   saved=self.cli('source-grant','--source',info['rule_source'])['rule']
   self.assertEqual(saved['pattern'],['git','status','--short']);self.assertEqual(saved['account'],info['context']['account'])
   self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
+ def test_future_rule_does_not_answer_existing_matching_hooks(self):
+  self.mode('rules')
+  concurrent=self.path.with_name('worker.2.json')
+  A.write(concurrent,self.req)
+  saved=self.cli('source-grant','--source',self.capture()['rule_source'],'--scope','space','--decision','deny')
+  for path in (self.path,concurrent):
+   self.assertEqual(self.cli('evaluate','--request',str(path),'--terminal','worker','--respond')['action'],'wait')
+   self.assertFalse((path.parent.parent/'ans'/path.name).exists())
+  later=self.path.with_name('worker.3.json');A.write(later,self.req)
+  cutoff=int(saved['rule']['after_request_ns'])
+  os.utime(later,ns=(cutoff+1,cutoff+1))
+  self.assertEqual(self.cli('evaluate','--request',str(later),'--terminal','worker','--respond')['action'],'answered')
+  self.assertEqual(A.read(later.parent.parent/'ans'/later.name)['hookSpecificOutput']['decision']['behavior'],'deny')
+
+ def test_history_rule_fences_other_pending_requests(self):
+  self.mode('rules')
+  req,ctx=A.request_context(self.path)
+  A.audit(req,ctx,'deny','Fixture history','user')
+  A.grant_history(A.history_rows()[-1]['id'],decision='allow')
+  self.assertEqual(A.evaluate(self.path)['action'],'wait')
+  later=self.path.with_name('worker.4.json');A.write(later,self.req)
+  cutoff=int(A.rules()[-1]['after_request_ns'])
+  os.utime(later,ns=(cutoff+1,cutoff+1))
+  self.assertEqual(A.evaluate(later)['action'],'allow')
+
  def test_tampered_sources_and_other_stores_cannot_create_rules(self):
   info=self.capture();token=info['rule_source']
   for invalid in ('',token[:-1]+('0' if token[-1]!='0' else '1'),'not-a-source'):

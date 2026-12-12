@@ -122,7 +122,7 @@ export function agentRegistrySection(view,t,cx){
   return v_flex().gap(8).py(8)
     .child(line(t,`Machine: ${target.machine??"This computer"}. Each profile combines executable, configuration folder and adapter. Space roles choose profiles with managed capabilities. Verify checks local executable and capability metadata, not account login. Stock profiles can start while optional capabilities are unverified.`))
     .child(h_flex().gap(8).child(button("registry-refresh","Refresh",{disabled:busy,onClick:(_e,cx)=>view.refreshRoleChoices(cx,true)}))
-      .child(button("registry-add","Add profile…",{kind:"primary",disabled:busy||!available,onClick:(_e,cx)=>begin(view,target,"add",null,cx)}))
+      .child(button("registry-add","Add agent…",{kind:"primary",disabled:busy||!available,onClick:(_e,cx)=>begin(view,target,"add",null,cx)}))
       .child(button("registry-import","Import JSON…",{disabled:busy||!available,onClick:(_e,cx)=>begin(view,target,"import",null,cx)})))
     .when(!available,el=>el.child(line(t,"Profile manager unavailable on this machine. Existing role assignments are unchanged.")))
     .when(available,el=>el.children(catalog.profiles.map(row)))

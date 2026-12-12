@@ -364,11 +364,17 @@ def native_review_supported(ctx):
 
 
 def settings(ctx, reader=None):
+ from .base import Fail
  from .layout import Where
+ from .settings import role_profile_layers
  path=os.environ.get('HERDR_TASK_SETTINGS') or Where().path('settings')
  cfg=read(path);unread=cfg is None and Path(path).exists();cfg=cfg or {};out={'mode':'manual','policy':DEFAULT_POLICY}
  if unread:out['_read_error']=True
- for layer in [cfg.get('everywhere',{}),cfg.get('spaces',{}).get(ctx.get('space'),{})]:out.update(layer.get('approvals') or {})
+ try:
+  layers=role_profile_layers(cfg,(cfg.get('everywhere') or {},(cfg.get('spaces') or {}).get(ctx.get('space')) or {}))
+ except Fail:
+  return {**out,'_read_error':True,'_profile_error':True}
+ for layer in layers:out.update(layer.get('approvals') or {})
  role=out.get(ctx.get('role'))
  if role and role!='inherit':out['mode']=role
  if ctx.get('task_mode') in MODES:out['mode']=ctx['task_mode']
@@ -456,6 +462,14 @@ def _matches(rule,req,ctx,words=None,pipeline=False,*,payload_facts=None):
  if not words:return False
  pattern=rule.get('pattern') or []
  return words==pattern if rule.get('match')=='exact' else rule.get('match')=='prefix' and bool(pattern) and not unsafe_prefix(pattern) and words[:len(pattern)]==pattern
+
+def rules_for_request(saved, path):
+ if all('after_request_ns' not in rule for rule in saved):return saved
+ try:published=Path(path).stat().st_mtime_ns
+ except OSError:published=0
+ return [rule for rule in saved if 'after_request_ns' not in rule or
+         isinstance(rule['after_request_ns'],str) and re.fullmatch(r'[0-9]{1,20}',rule['after_request_ns']) and
+         0 < int(rule['after_request_ns']) < published]
 
 def matching_decision(saved,req,ctx):
  parsed=request_analysis(req);stages=parsed['stages'];shell=req.get('tool_name') in SHELL_TOOLS
@@ -597,7 +611,7 @@ def grant_task(path,terminal=None):
  audit(req,ctx,'saved','Saved exact rules for this task/session','user-rule')
  return created[-1]
 
-def save_rule(ctx,tool,words,action,command,scope='task',match='exact',prefix=None,hours=1,decision='allow'):
+def save_rule(ctx,tool,words,action,command,scope='task',match='exact',prefix=None,hours=1,decision='allow',*,future_only=False):
  if not registry_current(ctx):raise ValueError('The requesting installation or account could not be verified. Use Allow once or Deny.')
  if not execution_tool(tool):raise ValueError('Plans and questions cannot receive execution approval rules.')
  tool_match=match=='tool' and tool not in SHELL_TOOLS
@@ -615,6 +629,9 @@ def save_rule(ctx,tool,words,action,command,scope='task',match='exact',prefix=No
        'space':ctx['space'] if scope in ('task','space') else '', 'task':ctx['task'] if scope=='task' else '', 'session':ctx['session'] if scope=='task' and not ctx['task'] else ''}
  with locked():
   saved=for_update('rules.json',[]);overrides=for_update('overrides.json',{})
+  # Requests are staged before publication. Their immutable payload mtime
+  # also fences requests already in flight when this future rule is saved.
+  if future_only:rule['after_request_ns']=str(time.time_ns())
   write(store()/'rules.json',[r for r in saved if not expired(r,now)]+[rule])
   # Distinguish bounded rule activation from a person's explicit mode selection.
   # Preserve active explicit/legacy records byte-for-field; their origin cannot
@@ -698,7 +715,7 @@ def inspect_rule_source(token):
 def grant_rule_source(token,scope='task',match='exact',prefix=None,hours=1,decision='allow',stage=None):
  info=inspect_rule_source(token);seed=info['seed']
  words=rule_words(info['analysis'],match,stage if stage is not None else info['stage'],seed.get('pipeline'))
- rule=save_rule(seed['context'],seed['tool'],words,seed['action_key'],info['command'],scope,match,prefix,hours,decision)
+ rule=save_rule(seed['context'],seed['tool'],words,seed['action_key'],info['command'],scope,match,prefix,hours,decision,future_only=True)
  ctx=seed['context']
  row={'id':secrets.token_hex(8),'at':int(time.time()*1000),'key':info['request_key'],
       **{k:ctx.get(k) for k in ('terminal','space','task','account')},'command':info['command'],
@@ -710,10 +727,10 @@ def grant_rule_source(token,scope='task',match='exact',prefix=None,hours=1,decis
 def grant_history(ident,scope='task',match='exact',prefix=None,hours=1,decision='allow',stage=None):
  info=history_inspect(ident);seed=info['seed']
  words=rule_words(info['analysis'],match,stage,seed.get('pipeline'))
- rule=save_rule(seed['context'],seed['tool'],words,seed['action_key'],info['command'],scope,match,prefix,hours,decision)
+ rule=save_rule(seed['context'],seed['tool'],words,seed['action_key'],info['command'],scope,match,prefix,hours,decision,future_only=True)
  return {'rule':rule,'reason':'Rule saved for future matching requests. The original action was not run or answered.'}
 
-def review_guard(req,ctx,reviewer="Assistant",include_allows=False):
+def review_guard(req,ctx,reviewer="Assistant",request_path=None):
  if not registry_current(ctx):return {},('policy-error','The requesting installation or account changed. You can decide here.')
  # Explicit delegation does not waive saved denies, even in manual mode. Check
  # again at submission: settings/rules may change during the review.
@@ -723,8 +740,11 @@ def review_guard(req,ctx,reviewer="Assistant",include_allows=False):
   result,_=matching_decision(saved,req,ctx)
   if result and result.get('uncertain_deny'):return opts,('deny-uncertain',result['reason'])
   if result and result['action']=='deny':return opts,('rule-denied',f'A saved deny rule blocks {reviewer} approval. You can decide here.')
-  if include_allows and result and result['action']=='allow' and opts.get('mode')!='manual':
-   return opts,('policy-changed','A saved rule now covers the request. The original policy evaluator remains authoritative.')
+  if request_path is not None and result and result['action']=='allow' and opts.get('mode')!='manual':
+   eligible=rules_for_request(saved,request_path)
+   if eligible is not saved:result,_=matching_decision(eligible,req,ctx)
+   if result and result['action']=='allow':
+    return opts,('policy-changed','A saved rule now covers the request. The original policy evaluator remains authoritative.')
   return opts,None
  except (OSError,ValueError,TypeError,AttributeError,KeyError):
   return {},('policy-error','Approval policy could not be read. You can decide here.')
@@ -1046,7 +1066,7 @@ def _evaluate(path, terminal=None):
  if opts.get('_read_error') or saved is None:
   return waiting(path,req,'policy-error','Approval policy could not be read. You can decide here.')
  if opts['mode']!='manual':
-  result,missing=matching_decision(saved or [],req,ctx)
+  result,missing=matching_decision(rules_for_request(saved or [],path),req,ctx)
   if result:
    if result.get('uncertain_deny'):return waiting(path,req,'deny-uncertain',result['reason'])
    return result
@@ -1079,6 +1099,8 @@ def launch_argv(argv, space='', role='worker', cwd='', mode=None, reader=None):
     at=S.agent_index(argv)
     ctx=context({'cwd':cwd or os.getcwd()},metadata={'argv':argv,'labels':{'herdr.space':space,'herdr.role':role}})
     opts=settings(ctx, reader)
+    if opts.get('_profile_error'):
+        raise Fail(S.PROFILE_UNAVAILABLE)
     native=(mode or opts['mode'])=='codex-review'
     if binding and not binding[2]['capabilities']['permissionHooks']:
         raise Fail('The selected installation cannot provide verified permission hooks')
@@ -1131,13 +1153,20 @@ def feature_launch_capability(argv, space, role, cwd):
     Assistant compatibility, missing/invalid policy support is not optional."""
     from .layout import Where
     from .features import bare
+    from .settings import role_profile_layers
+    from .base import Fail
     if role != "feature" or not bare(space) or not isinstance(argv, list) or not argv:
         raise ValueError("Expected a scoped Feature launch.")
     path = Path(os.environ.get("HERDR_TASK_SETTINGS") or Where().path("settings"))
     cfg = read(path, {} if not path.exists() else None)
     if not isinstance(cfg, dict):
         raise ValueError("Approval settings could not be read.")
-    for layer in (cfg.get("everywhere", {}), (cfg.get("spaces") or {}).get(space, {})):
+    layers = (cfg.get("everywhere") or {}, (cfg.get("spaces") or {}).get(space) or {})
+    try:
+        layers = role_profile_layers(cfg, layers)
+    except (Fail, AttributeError) as error:
+        raise ValueError("Invalid Feature approval settings.") from error
+    for layer in layers:
         opts = layer.get("approvals", {})
         if not isinstance(opts, dict) or any(opts.get(k, "inherit") not in (*MODES, "inherit") for k in ("mode", "feature")):
             raise ValueError("Invalid Feature approval settings.")

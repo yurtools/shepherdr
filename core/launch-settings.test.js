@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { argvFor, profileLaunch, resumeArgv, freshArgv, forkArgv } from './agents.js';
+import { PROFILE_ROLES, selectedRoleProfile } from './role-profiles.js';
 
 test('fresh default Codex clears an ambient named account through resume, recovery and fork', () => {
   const root = mkdtempSync(join(tmpdir(), 'shep-default-account-'));
@@ -33,7 +34,8 @@ const source = readFileSync(join(import.meta.dir, '../lib/coordinator.js'), 'utf
 const layersSource = source.slice(source.indexOf('export function shepherdrLayers'), source.indexOf('// What applies in a scope:')).replace('export ', '');
 const layers = new Function('machineOfSpace', layersSource + '; return shepherdrLayers;')(id => id.includes('/') ? id.split('/')[0] : 'local');
 const resolveSource = source.slice(source.indexOf('export function shepherdrFor'), source.indexOf('// One app command')).replace('export ', '');
-const resolve = new Function('shepherdrLayers', 'SHEPHERDR_DEFAULTS', resolveSource + '; return shepherdrFor;')(layers, { tasks: {}, agents: {}, automations: {} });
+const resolve = new Function('shepherdrLayers', 'SHEPHERDR_DEFAULTS', 'PROFILE_ROLES', 'selectedRoleProfile', resolveSource + '; return shepherdrFor;')(
+  layers, { tasks: {}, agents: {}, automations: {} }, PROFILE_ROLES, selectedRoleProfile);
 const settingsSource = readFileSync(join(import.meta.dir, '../mods/shepherdr-settings/main.js'), 'utf8');
 const setMethod = settingsSource.slice(settingsSource.indexOf('  set(key, field, value, cx) {'), settingsSource.indexOf('  // Reset:'));
 const set = new Function('return ({' + setMethod + '}).set')();

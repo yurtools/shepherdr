@@ -74,6 +74,7 @@ def selection(root, space):
         unsupported("invalid role configuration.")
     if any("machines" in (layer.get("off") or []) for layer in layers):
         unsupported("Other machines is disabled.")
+    layers = S.role_profile_layers(cfg, layers)
     for layer in layers:
         for key in ("feature", "coordinator"):
             if layer.get(key) is not None and not isinstance(layer[key], dict):

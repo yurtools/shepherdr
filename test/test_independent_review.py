@@ -120,6 +120,24 @@ class IndependentReview(unittest.TestCase):
         self.assertEqual(A.evaluate(self.path)['action'],'allow')
         self.assertFalse([row for row in A.history_rows() if row['source']=='independent-review'])
 
+    def test_future_allow_does_not_take_over_an_existing_review(self):
+        self.launch(automatic=True)
+        captured=A.capture_rule_source(self.path,'worker',A.status_key(self.req))
+        A.grant_rule_source(captured['rule_source'],decision='allow')
+        self.observe.return_value=DENY
+        R.worker_pass()
+        self.assertEqual(A.read(self.ans)['hookSpecificOutput']['decision']['behavior'],'deny')
+        self.assertEqual(A.history_rows()[-1]['source'],'independent-review')
+
+    def test_future_deny_returns_existing_review_to_the_person_without_answering(self):
+        self.launch(automatic=True)
+        captured=A.capture_rule_source(self.path,'worker',A.status_key(self.req))
+        A.grant_rule_source(captured['rule_source'],decision='deny')
+        R.worker_pass()
+        self.assertFalse(self.ans.exists())
+        self.assertEqual(self.state()['reason'],'rule-denied')
+        self.observe.assert_not_called()
+
     def test_policy_text_changed_while_observing_blocks_allow_or_deny(self):
         self.launch()
         def changed(*_):

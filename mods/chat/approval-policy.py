@@ -105,7 +105,7 @@ def main(a):
   # delegating the newly saved, potentially partial rule to an Assistant.
   saved=A.rules()
   if saved is None:raise ValueError('Approval rules could not be read. The request is still waiting.')
-  result,_=A.matching_decision(saved,req,ctx)
+  result,_=A.matching_decision(A.rules_for_request(saved,a.request),req,ctx)
   covered=result and result['action'] in ('allow','deny');answered=False
   if a.respond:
    fresh=A.read(a.request)

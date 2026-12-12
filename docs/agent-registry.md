@@ -1,14 +1,28 @@
-# Agent profiles and adapters
+# Registered agents and Agent Profiles
 
 Open **Agents** in the bottom-left sidebar (between Settings and Shepherdr)
-or the web sidebar footer. This is the machine-local catalog. The desktop
-manager can select a connected owner machine. **Shepherdr → Agents** and
-**Space settings → Agents** choose profiles for each managed role. The top-left
-`+` menu uses the same profile catalog.
+or the web sidebar footer. The desktop window has **Agents** for machine-local
+registrations and **Profiles** for reusable space settings. The top-left `+`
+menu uses the registered agents for the current machine.
 
-## one profile, one selection
+## Agent Profiles
 
-A profile combines a stable ID, display name, explicit provider adapter,
+Each profile stores the account, model, reasoning, execution permissions, and
+approval settings for the Assistant, Feature Assistant, Workers, and Reviewer.
+Choose a default profile in **Shepherdr → Agents**. In **Space settings → Agents**,
+choose one profile or follow the Shepherdr default. Role instructions, approval
+rules, and approval history remain in their existing scope settings.
+
+**Convert current settings** creates the default and groups existing spaces
+by their effective role and approval settings. It keeps the previous settings
+on disk for compatibility. Linked machines need a profile-aware task helper to
+use these assignments. The web settings show profile-backed role values and
+direct profile edits to the desktop. Session restart and recovery retain their
+existing behavior.
+
+## Agent registrations
+
+A registration combines a stable ID, display name, explicit provider adapter,
 executable, optional configuration home, literal arguments and enabled state.
 There is no separate installation or account form. Copy prepares a new draft
 with a new ID; change the executable, home or arguments before saving. The

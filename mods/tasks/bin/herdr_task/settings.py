@@ -119,7 +119,7 @@ def settings_layers(s, space=None):
     # (even deleted) space with another space that happens to share this folder.
     pick = spaces.get(bare(space)) if space else (mine[0] if len(mine) == 1 else None)
     machine = (d.get("machines") or {}).get(d.get("here") or LOCAL_MACHINE)
-    return d.get("everywhere") or {}, machine or {}, pick or {}
+    return role_profile_layers(d, (d.get("everywhere") or {}, machine or {}, pick or {}))
 
 
 def settings_for(s, space=None):
@@ -132,7 +132,58 @@ def settings_for(s, space=None):
     return resolve_layers((everywhere, machine, pick))
 
 
-ROLE_KEYS = ("coordinator", "feature", "worker", "reviewer", "backup")
+PROFILE_ROLES = ("coordinator", "feature", "worker", "reviewer")
+ROLE_KEYS = (*PROFILE_ROLES, "backup")
+PROFILE_APPROVAL_FIELDS = (*PROFILE_ROLES, "mode", "policy")
+PROFILE_APPROVAL_MODES = ("manual", "rules", "assistant", "codex-review")
+PROFILE_UNAVAILABLE = "The assigned Agent Profile is missing or invalid. Choose an available profile in Settings."
+
+
+def selected_role_profile(cfg, space_layer):
+    """Resolve an explicitly selected four-role bundle; never fall back from a broken assignment."""
+    selected = space_layer.get("roleProfile")
+    if selected is None:
+        selected = (cfg.get("everywhere") or {}).get("roleProfile")
+    if selected is None:
+        return None
+
+    registry = cfg.get("roleProfiles")
+    profile = registry.get(selected) if isinstance(registry, dict) and isinstance(selected, str) else None
+    roles = profile.get("roles") if isinstance(profile, dict) else None
+    approvals = profile.get("approvals") if isinstance(profile, dict) else None
+    if (not selected or not isinstance(profile, dict) or not isinstance(profile.get("name"), str)
+            or not profile["name"].strip() or not isinstance(roles, dict)
+            or any(role not in roles or (roles[role] is not None and not isinstance(roles[role], dict))
+                   for role in PROFILE_ROLES) or not isinstance(approvals, dict)
+            or any(key not in PROFILE_APPROVAL_FIELDS or not (
+                isinstance(value, str) if key == "policy"
+                else value in PROFILE_APPROVAL_MODES or key in PROFILE_ROLES and value == "inherit"
+            ) for key, value in approvals.items())):
+        raise Fail(PROFILE_UNAVAILABLE)
+    return profile
+
+
+def role_profile_layers(cfg, layers):
+    """Project the selected profile into the existing least-to-most-specific settings layers."""
+    layers = tuple(layers)
+    profile = selected_role_profile(cfg, layers[-1])
+    if profile is None:
+        return layers
+
+    projected = []
+    for layer in layers:
+        own = {key: value for key, value in layer.items() if key not in PROFILE_ROLES}
+        if isinstance(own.get("approvals"), dict):
+            own["approvals"] = {key: value for key, value in own["approvals"].items()
+                                if key not in PROFILE_APPROVAL_FIELDS}
+        else:
+            own.pop("approvals", None)
+        projected.append(own)
+    # Keep the source of an inherited profile visible in settings notes.
+    target = projected[-1] if layers[-1].get("roleProfile") is not None else projected[0]
+    target.update({role: profile["roles"][role] for role in PROFILE_ROLES})
+    target["approvals"] = {**(target.get("approvals") or {}), **profile["approvals"]}
+    return tuple(projected)
 
 
 def resolve_layers(layers):

@@ -9,7 +9,7 @@ function fixture(independent=false){
  const control:any={id:independent?'ask-stop-advice-fixture':'ask-rule-fixture',label:'Create rule…',independent,fn:independent?()=>opened++:async()=>{await wait;opened++}};
  const row:any={permission:{},ask,owner:{host:{presentation:()=>null},pressed(){}},s:{kind:'permission-controls',ctls:[control]}};
  const plan:any={index:new Map([['row',row]])};const deps={presentPermissionStrip,permissionInner:()=>({left:0,right:500}),columnEdges:()=>({}),permissionHit:()=>control,exactPayload:()=>true,requestHash:()=> 'hash',zoomOf:()=>1,inboxSnapshot:()=>({phase:'ready'}),approvalChecking:()=>false,unavailablePermissionStrip:(s:any)=>s,toast(){}};
- const C=new Function(...Object.keys(deps),`return class {${method('historyRowClick')} ${method('permissionPresentation')}}`)(...Object.values(deps));
+ const C=new Function(...Object.keys(deps),`return class {${method('historyRowClick')} ${method('permissionPresentation')} ${method('permissionAppearance')}}`)(...Object.values(deps));
  const v:any=Object.assign(new C(),{width:500,decisionRevision:1,column:()=>500,currentPermissionRow:()=>row,history:{snapshot:{}},verifyAskDecision:async()=>{verified++;await wait;}});
  const cx={notify(){notified++},spawn(fn:Function){jobs.push(fn)}};
  const click=()=>{v.permissionPress={plan,enabled:new Set(['row']),revision:1,width:500,column:500,zoom:1,x:50};v.historyRowClick(plan,'row',cx)};

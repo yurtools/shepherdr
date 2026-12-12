@@ -9,7 +9,7 @@ export function approvalsInit(view,cx){
  view.approvalBox=TextareaState.new({placeholder:DEFAULT});view.approvalBox.set_auto_grow(3,8);view.approvalGeneration=0;
  view.approvalBox.on('change',(_e,cx)=>{if(view.approvalBoxScope!==(view.scope??'everywhere'))return;if(view.approvalBox.value().trim()===String(value(view,'policy','')).trim())return;const gen=++view.approvalGeneration,scope=view.scope;cx.timer.after(600,cx=>{if(gen!==view.approvalGeneration||scope!==view.scope)return;view.set('approvals','policy',view.approvalBox.value().trim()||null,cx);});});
 }
-export function approvalsSection(view,t,cx){
+export function approvalsSection(view,t,cx,profiled=false){
  const key=view.scope??'everywhere',rawPolicy=value(view,'policy',''),policy=typeof rawPolicy==='string'?rawPolicy:'';
  if(view.approvalScope!==key){view.approvalScope=key;view.approvalGeneration++;cx.timer.after(0,cx=>{if((view.scope??'everywhere')!==key)return;view.approvalBox.set_value(policy);view.approvalBoxScope=key;cx.notify();});}
  const capable=field=>catalogCapabilities(view.data?.catalog,view.roles?.[field]?.sel).nativeReview===true;
@@ -19,10 +19,11 @@ export function approvalsSection(view,t,cx){
  const unsupported=roles.filter(field=>effective(field)==='codex-review'&&!capable(field));
  return v_flex().gap(4)
   .child(div().pt(18).pb(6).text_size(15).font_semibold().child('Approvals'))
-  .child(view.row(t,'Default approval mode','Separate from execution Permissions. Ask me pauses saved rules; choosing Allow for this task activates its grants only.',choices('mode'),view.scoped('approvals','mode')))
-  .children([['coordinator','Assistant'],['feature','Features'],['worker','Workers'],['reviewer','Reviewer']].map(([field,label])=>view.row(t,`${label} approvals`,'Inherit the default or choose how this role’s permission requests are resolved.',choices(field,true),view.scoped('approvals',field))))
-  .when(unsupported.length>0,el=>el.child(div().text_size(11).text_color(t.dim).child(`Native Auto-review is unavailable for: ${unsupported.join(', ')}. Saved rules still apply; unmatched requests need your decision.`)))
-  .child(view.row(t,'Review policy','What the independent reviewer is allowed to approve. Unknown or unclear actions should reach you.',null,view.scoped('approvals','policy'),Textarea.new(view.approvalBox).w_full()))
+  .when(!profiled,el=>el
+    .child(view.row(t,'Default approval mode','Separate from execution Permissions. Ask me pauses saved rules; choosing Allow for this task activates its grants only.',choices('mode'),view.scoped('approvals','mode')))
+    .children([['coordinator','Assistant'],['feature','Features'],['worker','Workers'],['reviewer','Reviewer']].map(([field,label])=>view.row(t,`${label} approvals`,'Inherit the default or choose how this role’s permission requests are resolved.',choices(field,true),view.scoped('approvals',field))))
+    .when(unsupported.length>0,v=>v.child(div().text_size(11).text_color(t.dim).child(`Native Auto-review is unavailable for: ${unsupported.join(', ')}. Saved rules still apply; unmatched requests need your decision.`)))
+    .child(view.row(t,'Review policy','What the independent reviewer is allowed to approve. Unknown or unclear actions should reach you.',null,view.scoped('approvals','policy'),Textarea.new(view.approvalBox).w_full())))
   .child(h_flex().gap(8).py(10)
     .child(button('approval-rules','Manage rules…',{onClick:()=>approvalDialog('rules',null,view.scope)}))
     .child(button('approval-history','Approval history…',{onClick:()=>approvalDialog('history',null,view.scope)})))

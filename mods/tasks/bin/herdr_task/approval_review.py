@@ -139,7 +139,7 @@ def legacy_status(path, req, force=False):
 
 
 def policy_guard(req, ctx, ticket):
-    opts, blocked = A.review_guard(req, ctx, reviewer='independent reviewer',include_allows=True)
+    opts, blocked = A.review_guard(req, ctx, reviewer='independent reviewer',request_path=ticket['request'])
     if not blocked and (ticket['policy'] != (opts.get('policy') or A.DEFAULT_POLICY)
                         or not ticket['explicit'] and opts.get('mode') != 'assistant'):
         blocked = ('policy-changed', REASONS['policy-changed'])
@@ -188,7 +188,7 @@ def request(path, req, ctx, force=False):
                 return public(path, req, old)
             return A.waiting(path, req, 'review-unavailable', REASONS['review-unavailable'], 'independent')
         with A.locked():
-            opts, blocked = A.review_guard(req, ctx, reviewer='independent reviewer',include_allows=True)
+            opts, blocked = A.review_guard(req, ctx, reviewer='independent reviewer',request_path=path)
             D.pending(path, req, identity, ctx)
         now = time.time()
         ticket = {'id': path.stem, 'attempt': secrets.token_hex(16), 'request': str(path),

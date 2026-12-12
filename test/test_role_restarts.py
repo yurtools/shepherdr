@@ -12,6 +12,7 @@ import test_reboot_inventory as fixtures
 from test_reboot_inventory import CORE, FakeCore
 from herdr_task import admission as A, features as F, reboot as B, reboot_control as C
 from herdr_task import revive as R, role_restarts as RR
+from herdr_task import settings as S
 
 ATOMIC, WRITER, WRITE_RECORD = F.atomic, F.writer, R.write_record
 
@@ -122,6 +123,26 @@ class Restarts(unittest.TestCase):
         self.assertEqual(self.core.stops, ['t1'])
         self.assertFalse(self.core.launches)
         self.assertEqual(restart_claim()['phase'], 'uncertain')
+
+    def test_profile_change_does_not_redirect_exact_session_recovery(self):
+        settings_file = self.root / 'settings.json'
+        new_pick = {'agent': 'codex', 'profile': 'new-account', 'model': 'new-model'}
+        profile = {'name': 'Next rollout', 'roles': {role: new_pick if role == 'coordinator' else None
+                   for role in S.PROFILE_ROLES}, 'approvals': {'mode': 'manual'}}
+        settings_file.write_text(json.dumps({'everywhere': {'roleProfile': 'new'}, 'roleProfiles': {'new': profile}}))
+        self.patch(S, 'SETTINGS', str(settings_file))
+        self.assertEqual(S.settings_for(mock.Mock(loc={'folder': self.cwd}), 's1')['coordinator'], new_pick)
+
+        previous_session = self.sessions[101][0]
+        self.start()
+        result = self.execute()
+        self.assertEqual(result['phase'], 'completed', result)
+        self.assertEqual(len(self.core.launches), 1)
+        argv = self.core.launches[0]
+        self.assertIn(f'CODEX_HOME={self.home}', argv)
+        self.assertIn(previous_session, argv)
+        self.assertNotIn('new-account', argv)
+        self.assertNotIn('new-model', argv)
 
     def test_lost_launch_ack_recovers_exact_one_invocation(self):
         self.start()

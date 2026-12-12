@@ -14,9 +14,9 @@ const execute = async (_bin: string, args: string[]) => {
   let result: any;
   if (args[0] === 'list') result = [{ folder: '/repo', tasks: rows }];
   if (args[0] === 'show') result = rows.find(x => x.ref === args[1]);
-  if (args[0] === 'accept') {
+  if (args[0] === '_local-action' && args[1] === 'accept') {
     await Promise.resolve();
-    if (args[1] === 'APP-2') return { code: 1, stderr: 'The worker resumed', stdout: '' };
+    if (args[2] === 'APP-2') return { code: 1, stderr: 'The worker resumed', stdout: '' };
     result = { state: 'done', accept_receipt: { token: evidence.decision_token } };
   }
   if (args[0] === 'later') result = { state: 'ready' };
@@ -45,8 +45,10 @@ test('native scoped list selects active work only and preserves the exact select
   expect([...card.selected]).toEqual(card.items.slice(0, 2).map(reviewKey));
   rows.push(row(6));
   card.acceptBatch(cx); card.acceptBatch(cx); await settle();
-  expect(calls.filter(x => x[0] === 'accept').map(x => x[1])).toEqual(['APP-1', 'APP-2']);
-  expect(calls.filter(x => x[0] === 'accept')[1]).toContain('--after-accept');
+  const accepts = calls.filter(x => x[0] === '_local-action' && x[1] === 'accept');
+  expect(accepts.map(x => x[2])).toEqual(['APP-1', 'APP-2']);
+  expect(accepts[1]).toContain('--after-accept');
+  expect(accepts.map(x => x[x.indexOf('--task-key') + 1])).toEqual(['repo#1', 'repo#2']);
   expect(card.results.map((r: any) => r.state)).toEqual(['success', 'refused']);
   handler(byId('review-all')!, 'on_click')!({}, cx);
   expect([...card.selected]).toEqual([reviewKey(card.items[1])]);

@@ -255,7 +255,13 @@ class PipelineRules(unittest.TestCase):
   rule=self.cli('history-grant','--id',row['id'],'--stage','1','--scope','global','--hours','0')['rule']
   self.assertEqual(rule['pattern'],['wc','-l']);self.assertEqual(rule['expires'],0)
   self.assertFalse((self.path.parent.parent/'ans'/self.path.name).exists())
-  self.assertEqual(A.evaluate(self.path)['action'],'allow');self.assertEqual(A.request_key(A.read(self.path)),key)
+  self.assertEqual(A.evaluate(self.path)['action'],'wait')
+  self.assertEqual(A.request_key(A.read(self.path)),key)
+  later=self.path.with_name('worker.2.json')
+  A.write(later,req)
+  cutoff=int(rule['after_request_ns'])
+  os.utime(later,ns=(cutoff+1,cutoff+1))
+  self.assertEqual(A.evaluate(later)['action'],'allow')
  def test_unmatched_pipeline_uses_existing_assistant_or_native_fallback_and_manual_pauses_rules(self):
   self.seed('git status');self.command('git status | wc -l');A.write(A.store()/'overrides.json',{})
   self.mode('assistant')

@@ -11,6 +11,28 @@ process.env.HERDR_TASK_SETTINGS = file;
 const { Settings } = await import("./settings.ts");
 const CORE: any = await import("../core/settings.js");
 
+test('web settings consume the complete assigned bundle and keep its role edits in Profiles', async () => {
+  const previous = readFileSync(file);
+  const scope = { id: 'peer/sp', name: 'Linked', machine: 'peer', folder: '/repo' };
+  const worker = { agent: 'codex', profile: 'account', installation: 'registered', model: 'worker-model' };
+  const profile = { name: 'Shared', roles: { coordinator: null, feature: null, worker, reviewer: null }, approvals: { worker: 'assistant' } };
+  const settings = { everywhere: { roleProfile: 'shared', reviewer: { agent: 'claude' } }, spaces: { [scope.id]: { roleProfile: 'shared' } }, roleProfiles: { shared: profile } };
+  try {
+    writeFileSync(file, JSON.stringify(settings));
+    const s = new Settings();
+    s.start();
+    expect(s.role(scope.id, 'worker')).toEqual(worker);
+    expect(s.role(scope.id, 'reviewer')).toBeNull();
+    expect(s.approvalSelections(scope.id)).toMatchObject({ values: { mode: 'manual', worker: 'assistant' }, profileName: 'Shared' });
+    expect(() => s.set('role.worker', null, scope.id, scope)).toThrow('assigned Agent Profile');
+    expect(() => s.set('approvals.worker', 'manual', scope.id, scope)).toThrow('assigned Agent Profile');
+    const { pushBody } = await import('./settings.ts');
+    expect(JSON.parse(pushBody(settings, 'peer'))).toMatchObject({ spaces: { sp: { roleProfile: 'shared' } }, roleProfiles: { shared: profile } });
+  } finally {
+    writeFileSync(file, previous);
+  }
+});
+
 test("the Tasks rows say the window's words, and a change keeps the rest of the file", () => {
   const s = new Settings();
   s.start();

@@ -16,7 +16,8 @@ from pathlib import Path
 from . import admission
 
 from .base import addon_off, hc_json, MAX_RUNNING, now, run, STORE
-from .settings import DEFAULTS, LOCAL_MACHINE, MUST_WORDS, SETTINGS, agent_key, bare, read_settings, resolve_layers
+from .settings import (DEFAULTS, LOCAL_MACHINE, MUST_WORDS, SETTINGS, agent_key, bare,
+                       read_settings, resolve_layers, role_profile_layers)
 from .launch import coordinators, is_coordinator
 from . import reactions, feature_tasks as FT
 from .base import Fail
@@ -52,7 +53,8 @@ def layers(d, space):
         return x
     machine = obj(obj(d.get("machines")).get(d.get("here") or LOCAL_MACHINE))
     own = obj(obj(d.get("spaces")).get(bare(space))) if space else {}
-    return [("everywhere", obj(d.get("everywhere"))), ("machine", machine), ("space", own)]
+    effective = role_profile_layers(d, (obj(d.get("everywhere")), machine, own))
+    return list(zip(("everywhere", "machine", "space"), effective))
 
 
 def resolve(ls):

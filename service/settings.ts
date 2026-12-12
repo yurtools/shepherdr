@@ -12,6 +12,7 @@ import { SH } from "../core/paths.js";
 import * as M from "../core/machines.js";
 import * as HC from "../core/host.js";
 import * as APc from "../core/autopilot.js";
+import { PROFILE_ROLES, PROFILE_APPROVALS, roleProfileId, selectedRoleProfile } from "../core/role-profiles.js";
 import type { SettingRow, SettingSection } from "../web/shared/types.ts";
 
 const { TASK_ROWS, DEFAULTS, wordFor, valueFor, ROLES: CORE_ROLES, NOTES: CORE_NOTES, ABOUT, BACKUP, REACTIONS, SUGGESTIONS, FEEDBACK, feedbackRepo, upgradeReactions, BASE, BRANCH, branchPattern, MACHINES, OLD_NAMES, SECTIONS,
@@ -67,7 +68,8 @@ export const ROLE_PUSH = `actual=$(hc server status --json | python3 -c 'import 
 /** What one other machine is sent. */
 export function pushBody(file: any, m: string) {
   const spaces = Object.fromEntries(Object.entries(file.spaces ?? {}).filter(([id]) => id.startsWith(`${m}/`)).map(([id, v]) => [id.split("/").pop(), v]));
-  return JSON.stringify({ version: 1, pushed_from: "herdr-app", here: m, everywhere: file.everywhere ?? {}, machines: file.machines?.[m] ? { [m]: file.machines[m] } : {}, spaces }, null, 2);
+  return JSON.stringify({ version: 1, pushed_from: "herdr-app", here: m, everywhere: file.everywhere ?? {}, machines: file.machines?.[m] ? { [m]: file.machines[m] } : {}, spaces,
+    ...(file.roleProfiles ? { roleProfiles: file.roleProfiles } : {}) }, null, 2);
 }
 
 /** Writes the whole file as the window does (version 1), then tells whoever pushes it to other machines. */
@@ -118,6 +120,12 @@ export class Settings {
   /** A field as a scope sees it, as the window's chain: its own, else what its machine set for its spaces before
    *  (the old machine scope), else Everywhere's, else the default; whether the scope sets it; and what it follows. */
   private pick(scope: string | null, section: string, field: string | null) {
+    const profiled = PROFILE_ROLES.includes(section) && field === null || section === 'approvals' && field !== null && PROFILE_APPROVALS.includes(field);
+    const profile = profiled ? selectedRoleProfile(this.file, scope) : null;
+    if (profile) {
+      const value = section === 'approvals' ? profile.approvals[field!] ?? null : profile.roles[section];
+      return { value, own: false, parent: value, level: 'everywhere', machine: null };
+    }
     const at = (l: any) => { const v = field ? l?.[section]?.[field] : l?.[section]; return v === null ? undefined : v; };
     const m = scope ? (scope.includes("/") ? scope.split("/")[0] : LOCAL) : null;
     const own = scope ? at(this.layer(scope)) : undefined, mach = m ? at(this.file.machines?.[m]) : undefined, every = at(this.file.everywhere);
@@ -149,6 +157,7 @@ export class Settings {
     const own=Object.fromEntries(fields.map(k=>[k,this.pick(scope,'approvals',k).own]));
     const coordinator=this.role(scope,'coordinator');
     return {values,own,policy:this.pick(scope,'approvals','policy').value??'',
+      profileName:selectedRoleProfile(this.file,scope)?.name??null,
       roles:{coordinator,feature:this.role(scope,'feature')??coordinator,worker:this.role(scope,'worker')??coordinator,reviewer:this.role(scope,'reviewer')}};
   }
 
@@ -216,9 +225,14 @@ export class Settings {
 
   private agents(s: Scope | null): SettingSection {
     const scope = s?.id ?? null;
+    try { selectedRoleProfile(this.file, scope); }
+    catch (error) {
+      return { name: title('agents'), level: scope ?? 'all', rows: [{ key: 'role-profile', label: 'Agent Profile', value: String((error as Error).message) }] };
+    }
     const worker = this.pick(scope, "worker", null).value?.agent ?? "claude";
     const choices=s?.machine?null:this.choices;
     const menus = choices?.menus;
+    const profile = selectedRoleProfile(this.file, scope);
     const rows: SettingRow[] = ROLES.map((r) => {
       const p = this.pick(scope, r.id, null);
       // as the window's model button: what it runs, "Opus 5.5 · 1M · High"; an unset Reviewer says "Other CLI (Codex)"
@@ -231,8 +245,10 @@ export class Settings {
       const { sel, unset } = roleSel(r.id, r.id==='feature'?this.role(scope,'feature'):p.value ?? null, choices, worker);
       // on Everywhere its row has "Edit instructions" too (the same for every space), and a set Reviewer "Use other CLI"
       return { label: r.title, key: `role.${r.id}`, value: button(p.value), hint: r.about,
-        agent: { role: r.id, pick: p.value ?? null, sel, unset:r.id==='feature'?!p.value:unset, other: !s && r.id === "reviewer" && !unset },
-        ...(s ? {} : { file: r.file }), ...this.follows(s, p, button, r.id, null) } as SettingRow;
+        ...(profile ? { hint: `Agent Profile · ${profile.name}. Edit in Herdr's Agents menu.` } : {
+          agent: { role: r.id, pick: p.value ?? null, sel, unset:r.id==='feature'?!p.value:unset, other: !s && r.id === "reviewer" && !unset },
+          ...this.follows(s, p, button, r.id, null),
+        }), ...(s ? {} : { file: r.file }) } as SettingRow;
     });
     // Backup: the other CLI takes over a task once when its agent can't go on (on: unset or a CLI; off: "off"); a
     // machine where the other CLI can't is one more line under it
@@ -424,6 +440,8 @@ export class Settings {
     };
 
     const [section, field] = key.split(".");
+    if (roleProfileId(file, space) !== null && (section === "role" || section === "approvals" && PROFILE_APPROVALS.includes(field)))
+      throw new Error("Edit the assigned Agent Profile in Herdr's Agents menu.");
     const task = TASK_ROWS.find(([s, f]: any) => `${s}.${f}` === key);
     if (machine !== null || key.startsWith("machine.")) {
       if (!key.startsWith("machine.")) throw new Error("That setting can't be changed here.");

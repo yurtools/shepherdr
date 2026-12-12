@@ -20,6 +20,7 @@ import { logSpace } from "./spacelog.js";
 import { toast, plainError } from "./ui.js";
 import { startRole, withRoleView } from './role-launch.js';
 import { remoteTerminal, reopenRemote, foregroundKind } from './core/remote-session.js';
+import { PROFILE_ROLES, selectedRoleProfile } from './core/role-profiles.js';
 
 // "vm/tb12" -> ["vm", "tb12"]; this machine's ids have no prefix.
 const split = (id) => (id?.includes("/") ? [id.split("/")[0], id.split("/").slice(1).join("/")] : ["", id]);
@@ -148,10 +149,13 @@ export function shepherdrLayers(cfg, scope = null) {
 }
 // What applies in a scope: the most specific layer that sets it wins, else the defaults.
 // Agents are whole choices; tasks and automations merge key by key.
-export function shepherdrFor(cfg, scope = null) {
+export function shepherdrFor(cfg, scope = null, includeRoles = true) {
   const layers = shepherdrLayers(cfg, scope).reverse();
   const out = {};
-  for (const role of ["coordinator", "feature", "worker", "reviewer"]) out[role] = layers.reduce((v, l) => l.obj[role] ?? v, null);
+  if (includeRoles) {
+    const profile = selectedRoleProfile(cfg, scope);
+    for (const role of PROFILE_ROLES) out[role] = profile ? profile.roles[role] : layers.reduce((v, l) => l.obj[role] ?? v, null);
+  }
   // agents: Reactions set before they were for every agent (SHEP-42's assistant.reactions) count where a layer has no agents'
   const own = (l, k) => (k === "agents" && typeof l.obj.assistant?.reactions === "boolean" ? { reactions: l.obj.assistant.reactions, ...l.obj.agents } : l.obj[k] ?? {});
   for (const k of ["tasks", "automations", "agents"]) out[k] = Object.assign({ ...SHEPHERDR_DEFAULTS[k] }, ...layers.map((l) => own(l, k)));

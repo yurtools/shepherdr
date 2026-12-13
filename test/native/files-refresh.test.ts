@@ -54,11 +54,13 @@ const nonrepo = { code: 128, stdout: "", stderr: "fatal: not a git repository (o
 const err = { code: 1, stdout: "", stderr: "fixture error" };
 const file = (name: string) => ({ name, dir: false });
 const dir = (name: string) => ({ name, dir: true });
+const repository = (name: string) => ({ ...dir(name), repository: true });
 const space = (folder = "/synthetic", machine: string | null = null, id = "owner") =>
   ({ id, folder, machine, name: "Fixture", active: true, tabs: [{ id: id + "-tab", active: true }] });
 let c: Clock, wait: number, linkWait: number, active: any, machineState: string, link: string;
 let trees: Map<string, any[]>, faults: Map<string, any>, git: Map<string, any>, gitHints: Map<string, string>, gitFault: any;
 let gitMissing: boolean, gitDelay: number, branch: string | null;
+let explorerDelay: number, explorerRepos: Map<string, any>;
 let shared: Map<string, any>, storage: Map<string, string>, calls: any[], actions: any[], overlays: any[];
 let watchCount: number, watchPeak: number, watchActive: number, watchResolve: ((v: any) => void) | null, prepares: number, rowBuilds: number, draws: number;
 let activeReads: Map<string, number>, peakReads: number, opened: any[], focus: any;
@@ -66,7 +68,7 @@ let scrollOffset: number, scrollRequests: number[], scrollReleased: boolean;
 
 const source = (path: string, on: string | null = null) => `${on ?? ""}:${path}`;
 const put = (path: string, rows: any[], on: string | null = null) => trees.set(source(path, on), rows);
-const wire = (rows: any[], hint?: string) => rows.map(row => (row.dir ? "d" : "f") + "\0" + row.name + "\0").join("") + (baseline ? "" : (hint ? "git\0" + hint + "\0" : "") + "end\0");
+const wire = (rows: any[], hint?: string) => rows.map(row => (row.repository ? "r" : row.dir ? "d" : "f") + "\0" + row.name + "\0").join("") + (baseline ? "" : (hint ? "git\0" + hint + "\0" : "") + "end\0");
 
 mock.module("gpui-kit", () => fakeGpuiKit());
 mock.module("gpui-base", () => fakeGpuiBase({ ScrollHandle: { new: () => ({
@@ -78,6 +80,7 @@ mock.module("herdr", () => fakeHerdr({
   spaces: () => active ? [active] : [], focused: () => focus, panes: () => opened, theme: () => t,
   machines: () => [{ name: null, layout: "ready" }, { name: "remote", layout: machineState }, { name: "other", layout: "ready" }],
   window: () => ({ platform: "linux" }), appHome: () => "/fixture/never-read",
+  readTextFile: async () => "fixture explorer source",
   shared: (k: string) => shared.get(k), setShared: (k: string, v: any) => { shared.set(k, v); actions.push(["shared", k, v]); },
   run: (name: string, args: any) => actions.push([name, args]),
   openOverlay: (spec: any) => overlays.push(spec), pickFolder: () => { throw Error("Unexpected folder picker"); },
@@ -116,6 +119,15 @@ mock.module("herdr", () => fakeHerdr({
         calls.push({ at: c.t, kind: "marks", on }); return c.read(gitDelay, gitFault ?? ok(marks));
       }
     }
+    if (bin === "python3" && args[1] === "fixture explorer source") {
+      const { groups, folder } = JSON.parse(args[2]);
+      calls.push({ at: c.t, kind: "git-details", groups, on });
+      const repos = explorerRepos.get(source(folder, on));
+      return c.read(explorerDelay, !repos ? err : ok(JSON.stringify({ repos: groups.flatMap((g: any) => {
+        const repo = repos.find((r: any) => r.path === g.path);
+        return repo ? [{ ...repo, files: repo.files.filter((f: any) => g.files.includes(f.path)) }] : [];
+      }) })));
+    }
     // Record intended navigation, never actually dispatch any host process.
     if (bin === "herdr-app" && args[0] === "do") {
       actions.push([args[1], JSON.parse(args[2])]); return ok('{"pane":"new-document"}');
@@ -133,6 +145,7 @@ const readers: any = baseline ? null : await import("../../mods/workspace-files/
 beforeEach(() => {
   c = new Clock(); wait = 30; linkWait = 1; active = space(); machineState = "ready"; link = "remote-id";
   gitMissing = false; gitDelay = 1; branch = "main";
+  explorerDelay = 1; explorerRepos = new Map();
   trees = new Map(); faults = new Map(); git = new Map(); gitHints = new Map(); gitFault = null; shared = new Map(); storage = new Map();
   calls = []; actions = []; overlays = []; watchCount = watchPeak = watchActive = 0; watchResolve = null;
   scrollOffset = 0; scrollRequests = []; scrollReleased = false;
@@ -168,6 +181,68 @@ const refresh = (p: any, manual = false) => p.refresh(c.cx, manual);
 async function settle(p: any, ms = 200) { refresh(p); await c.run(c.t + ms); }
 const watch = (paths: any) => watchResolve?.(paths);
 const noActions = () => { expect(actions).toEqual([]); expect(overlays).toEqual([]); };
+
+test("folder badges and file icons refresh independently in a non-repository workspace", async () => {
+  const p = panel();
+  put("/synthetic", [repository("api"), repository("client"), dir("notes")]);
+  put("/synthetic/api", [file("changed.txt"), file("pushed.txt"), file("unpushed.txt")]);
+  const api = { path: "api", branch: "backend", detached: false, behind: 2, files: [
+    { path: "api/changed.txt", state: "modified" }, { path: "api/pushed.txt", state: "pushed" },
+    { path: "api/unpushed.txt", state: "ahead" },
+  ] };
+  const client = { path: "client", branch: "frontend", detached: false, behind: 0, files: [] };
+  explorerRepos.set(source("/synthetic"), [api, client]);
+  await settle(p); render(p);
+  expect(words(byId("file-api"))).toContain("backend ↓2");
+  expect(words(byId("file-client"))).toContain("frontend");
+  expect(words(byId("file-notes")).trim()).toBe("notes");
+  expect(calls.find(call => call.kind === "git-details").groups).toEqual([{ path: "api", files: [] }, { path: "client", files: [] }]);
+  explorerDelay = 300;
+  click("file-api");
+  await c.run(c.t + 130); render(p);
+  expect(words(byId("file-api/changed.txt"))).toContain("changed.txt");
+  expect(words(byId("file-api/changed.txt"))).not.toContain("●");
+  await c.run(c.t + 700); render(p);
+  expect(words(byId("file-api/changed.txt"))).toContain("●");
+  expect(words(byId("file-api/pushed.txt"))).toContain("✓");
+  expect(words(byId("file-api/unpushed.txt"))).toContain("↑");
+  const projection = p.projection;
+  const scrolls = scrollRequests.length;
+  const notifications = c.notifications;
+  await settle(p, 700);
+  expect(c.notifications).toBe(notifications);
+  explorerRepos.set(source("/synthetic"), [{ ...api, branch: "release", behind: 0, files: [] }, client]);
+  await settle(p, 700); render(p);
+  expect(words(byId("file-api"))).toContain("release");
+  expect(words(byId("file-api"))).not.toContain("↓");
+  expect(p.projection).toBe(projection);
+  expect(scrollRequests.length).toBe(scrolls);
+  gitMissing = true;
+  const reads = calls.filter(call => call.kind === "git-details").length;
+  await settle(p); render(p);
+  expect(calls.filter(call => call.kind === "git-details").length).toBe(reads);
+  expect(words(byId("file-api"))).not.toContain("release");
+  p.close();
+});
+
+test("a late Git details reply cannot decorate a replacement remote core", async () => {
+  const p = panel();
+  active = space("/synthetic", "remote");
+  put("/synthetic", [repository("api")], "remote");
+  const key = source("/synthetic", "remote");
+  explorerDelay = 500;
+  explorerRepos.set(key, [{ path: "api", branch: "replaced-branch", detached: false, behind: 3, files: [] }]);
+  await settle(p, 100);
+  expect(calls.filter(c => c.kind === "git-details")).toHaveLength(1);
+  link = "new-core";
+  explorerDelay = 1;
+  explorerRepos.set(key, [{ path: "api", branch: "current-branch", detached: false, behind: 0, files: [] }]);
+  await settle(p, 700); render(p);
+  expect(words(byId("file-api"))).toContain("current-branch");
+  expect(words(byId("file-api"))).not.toContain("replaced-branch");
+  expect(words(byId("file-api"))).not.toContain("↓");
+  p.close();
+});
 
 for (const lag of [false, true]) test(`SHEP-107 Files schedule: ${lag ? "delayed" : "idle"}`, async () => {
   c = new Clock(lag ? 250 : 16); wait = lag ? 750 : 30;

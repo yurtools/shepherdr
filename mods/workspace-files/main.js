@@ -9,7 +9,7 @@ import { RefreshLane } from "./core/pane-refresh.js";
 import { remoteConnection } from "./core/remote-session.js";
 import { refreshButton } from "./pane-refresh-view.js";
 import { fileTab, openWorkspaceFile } from "./workspace-file-open.js";
-import { directory, folderSnapshot, readMarks, TOTAL } from "./tree-read.js";
+import { directory, explorerGit, FILE_GIT_LABELS, folderSnapshot, readMarks, TOTAL } from "./tree-read.js";
 
 function location() {
   return fileLocation(spaces().find(s => s.active), shared("workspace.roots") ?? {});
@@ -29,6 +29,10 @@ const readable = on => !on || machines().some(m => m.name === on && m.layout !==
 // secondary-press handlers, with a bounded page of the flattened tree.
 export const PAGE_ROWS = 40, PREP_CHUNK = 64;
 const ROW_HEIGHT = 28, TREE_PADDING = 6;
+const FILE_GIT_ICONS = {
+  modified: "●", staged: "+", untracked: "?", conflict: "!", ahead: "↑", pushed: "✓", different: "↔", tracked: "○",
+};
+const behindLabel = repo => repo?.behind ? `${repo.behind} ${repo.behind === 1 ? "commit" : "commits"} behind upstream` : "";
 const emptyProjection = () => ({ entries: new Map(), rows: Object.freeze([]), byPath: new Map(), limited: false });
 const REFUSAL = "File selection is no longer verified. Refresh and try again.";
 const failed = error => ({ ok: false, error });
@@ -61,6 +65,7 @@ export default class Files extends View {
     context.scan.dispose();
     for (const lane of context.dirs.values()) lane.dispose();
     context.git.dispose();
+    context.gitDetails.dispose();
     this.watching?.cancel(); this.watching = null; this.watched = null;
   }
 
@@ -71,7 +76,8 @@ export default class Files extends View {
     }
     const saved = this.saved.get(next);
     const context = { ...loc, key: next, link: null, scan: new RefreshLane(next), dirs: new Map(), paths: [""],
-      reads: new Map(), expanding: new Set(), issues: new Set(), head: null, git: new RefreshLane(next + ":git") };
+      reads: new Map(), expanding: new Set(), issues: new Set(), head: null,
+      git: new RefreshLane(next + ":git"), gitDetails: new RefreshLane(next + ":git-details") };
     this.context = context;
     this.root = loc.cwd; this.on = loc.on;
     this.resetProjection(); this.marks = {}; this.actionError = null;
@@ -145,6 +151,7 @@ export default class Files extends View {
     }
     if (lane.error) context.issues.add(path); else context.issues.delete(path);
     if (repaint) await this.prepare(context, context.limit ?? this.limited, cx);
+    return repaint;
   }
 
   // Keep the existing local watch and fallback. The watch is armed before
@@ -180,8 +187,11 @@ export default class Files extends View {
       changed.some(path => !relativePath(path, context.cwd) || parentOf(path) !== parent || this.folders.has(path)))
       return this.refresh(cx);
     cx.spawn(async cx => {
-      await this.expandFolder(parent, context, lane, cx);
-      if (this.current(context)) this.refreshGit(context, context.gitHint, cx);
+      const prepared = await this.expandFolder(parent, context, lane, cx);
+      if (this.current(context)) {
+        this.refreshGit(context, context.gitHint, cx);
+        if (!prepared) this.refreshGitDetails(context, cx);
+      }
     });
   }
 
@@ -220,6 +230,7 @@ export default class Files extends View {
         changed ||= delta.status || delta.content;
       });
     context.git.unavailable(reason, delta => { changed ||= delta.status || delta.content; });
+    context.gitDetails.unavailable(reason, delta => { changed ||= delta.status || delta.content; });
     if (changed) cx.notify();
   }
 
@@ -233,9 +244,11 @@ export default class Files extends View {
     const hadState = [...context.dirs.values(), context.git].some(lane => lane.good || lane.error);
     for (const lane of context.dirs.values()) lane.dispose();
     context.git.dispose();
+    context.gitDetails.dispose();
     context.dirs = new Map(); this.folderLane(context, "");
     context.git = new RefreshLane(JSON.stringify([context.key, link, "git"]));
-    context.head = null;
+    context.gitDetails = new RefreshLane(JSON.stringify([context.key, link, "git-details"]));
+    context.head = null; context.gitHint = undefined;
     context.projectionRequest = null; context.projectionError = null; context.paths = [""]; context.issues.clear(); context.limit = false;
     this.resetProjection(); this.marks = {};
     context.needsPrepare = false; context.needsNotify = false;
@@ -342,7 +355,10 @@ export default class Files extends View {
     if (prepare) {
       context.needsNotify = false; // publication notifies, even if no layout is mounted
       await this.prepare(context, limited, cx);
-    } else if (context.needsNotify) { context.needsNotify = false; cx.notify(); }
+    } else {
+      this.refreshGitDetails(context, cx);
+      if (context.needsNotify) { context.needsNotify = false; cx.notify(); }
+    }
     // Aggregate completion is the scheduling lane's only payload. Never
     // use its authority for rows; each folder/mark lane owns its data.
     return allGood ? { ok: true, data: true, contentKey: "complete" } : failed("Some file data could not be verified.");
@@ -381,6 +397,50 @@ export default class Files extends View {
         }
       });
       if (current() && (this.marks !== marks || lane.error !== error)) cx.notify();
+    });
+  }
+
+  repositoryOf(path, context) {
+    for (let parent = parentOf(path); parent; parent = parentOf(parent)) {
+      if (this.fullProjection?.byPath.get(parent)?.entry.repository) return parent;
+    }
+    return context.gitHint === "absent" ? null : "";
+  }
+
+  gitGroups(context) {
+    const groups = new Map();
+    if (context.gitHint === "present") groups.set("", { path: "", files: [] });
+    for (const row of this.projection.rows.slice(this.pageStart, this.pageStart + PAGE_ROWS)) {
+      if (row.lane.phase !== "ready" || row.lane.good !== row.good) continue;
+      const { entry, path } = row;
+      const root = entry.dir ? (entry.repository ? path : null) : this.repositoryOf(path, context);
+      if (root === null) continue;
+      if (!groups.has(root)) groups.set(root, { path: root, files: [] });
+      if (!entry.dir) groups.get(root).files.push(path);
+    }
+    return [...groups.values()];
+  }
+
+  refreshGitDetails(context, cx) {
+    if (!this.current(context) || !context.gitHint || context.gitHint === "missing" || context.dirs.get("")?.error ||
+      !this.gitGroups(context).length) return;
+    const lane = context.gitDetails, link = context.link;
+    const current = () => this.current(context) && lane === context.gitDetails && link === context.link;
+    cx.spawn(async cx => {
+      if (!current()) return;
+      await lane.request(async ticket => {
+        const groups = this.gitGroups(context), request = JSON.stringify(groups);
+        const verify = async () => {
+          if ((context.on && await this.linkFor(context) !== link) || !current() || !lane.current(ticket) ||
+            !context.gitHint || context.gitHint === "missing" || request !== JSON.stringify(this.gitGroups(context)))
+            throw Error("File Git details source changed.");
+        };
+        if (!groups.length) return verified({ branches: {}, files: {} });
+        await verify();
+        const data = await explorerGit(context.cwd, context.on, groups);
+        await verify();
+        return verified(data);
+      }, delta => { if (current() && (delta.content || (delta.status && lane.good))) cx.notify(); });
     });
   }
 
@@ -459,6 +519,7 @@ export default class Files extends View {
           const row = this.projection.byPath.get(reveal.path);
           if (row) this.focusRow(row, context, reveal.tab, cx);
         }
+        this.refreshGitDetails(context, cx);
         cx.notify();
         return;
       }
@@ -542,6 +603,7 @@ export default class Files extends View {
     this.filterText = query;
     if (!query) this.filterAnchor = null;
     this.publishProjection(this.fullProjection ?? this.projection);
+    this.refreshGitDetails(this.context, cx);
     cx.notify();
   }
 
@@ -821,7 +883,16 @@ export default class Files extends View {
       const { path, entry, depth, lane } = row;
       const open = entry.dir && this.folders.has(path);
       const stale = lane.good !== row.good || lane.phase === "stale" || lane.disposed;
-      const mark = this.marks[markPath(this.root, path)];
+      const details = !stale && context.gitHint && context.gitHint !== "missing" && !context.gitDetails?.error
+        ? context.gitDetails?.good?.data : null;
+      const branch = entry.repository ? details?.branches[path] : null;
+      const status = !entry.dir ? details?.files[path] : null;
+      const owner = this.repositoryOf(path, context);
+      const state = status?.repo === owner ? status?.state : null;
+      const mark = !entry.repository && !owner ? this.marks[markPath(this.root, path)] : null;
+      const gitLabel = state ? FILE_GIT_LABELS[state] : mark ? `Git ${mark}${context.git.error ? " · last verified" : ""}` : "";
+      const branchLabel = branch ? (branch.detached ? `Detached · ${branch.branch}` : branch.branch) : "";
+      const behind = behindLabel(branch);
       const guard = this.rowGuard(row, context, tab);
       const childLane = entry.dir && open ? context.dirs.get(path) : null;
       const document = !entry.dir && /\.(?:md|pdf|docx?|xlsx?|csv|txt)$/i.test(entry.name);
@@ -829,8 +900,8 @@ export default class Files extends View {
         : `mods/workspace-files/${entry.dir ? "folder" : "file"}.svg`;
       const indent = Math.min(depth, 12) * 14;
       return h_flex().id(`file-${path}`).h(ROW_HEIGHT).flex_none().pl(7).pr(8).gap(5).items_center().rounded(5)
-        .cursor_pointer().hover(s => s.bg(t.hover)).tooltip(path)
-        .accessibility_label((entry.dir ? (open ? "Expanded folder " : "Collapsed folder ") : "File ") + path + (mark ? ", Git " + mark : ""))
+        .cursor_pointer().hover(s => s.bg(t.hover)).tooltip([path, branchLabel, behind, gitLabel].filter(Boolean).join(" · "))
+        .accessibility_label([(entry.dir ? (open ? "Expanded folder " : "Collapsed folder ") : "File ") + path, branchLabel, behind, gitLabel].filter(Boolean).join(", "))
         .when(this.file === path && !entry.dir, el => el.bg(t.selected))
         .when((this.focusedPath ?? this.file ?? this.projection.rows[this.pageStart]?.path) === path &&
           !!this.treeFocus?.is_focused?.(), el => el.border_1().border_color(t.accent))
@@ -838,13 +909,19 @@ export default class Files extends View {
         .on_mouse_down("right", (e, cx) => this.rowMenu(guard, e, cx))
         .when(indent > 0, el => el.child(div().w(indent).h(ROW_HEIGHT - 6).flex_none().border_l(1).border_color(t.border)))
         .child(entry.dir ? svg(`mods/workspace-files/chevron-${open ? "down" : "right"}.svg`).size(12).flex_none().text_color(t.dim) : div().w(12).flex_none())
+        .when(!entry.dir, el => el.child(div().w(17).flex_none().text_center().text_size(12)
+          .text_color(state === "pushed" || state === "tracked" ? t.dim : state === "ahead" ? t.accent :
+            state === "conflict" || mark === "D" || mark === "U" ? t.ansi1 : state === "staged" || mark === "A" ? t.ansi2 :
+            context.git.error && !state ? t.dim : t.blocked)
+          .child(state ? FILE_GIT_ICONS[state] : mark ? mark + (context.git.error ? "?" : "") : "")))
         .child(svg(icon).size(14).flex_none().text_color(t.muted))
         .child(div().flex_1().min_w(0).truncate().text_color(stale ? t.dim : t.foreground).child(entry.name))
         .when(!!childLane && (!childLane.good || childLane.error), el => el.child(div().text_size(11)
           .text_color(childLane.error ? t.blocked : t.dim).child(childLane.error ? (childLane.good ? "Stale" : "Not read") : "Loading…")))
-        .child(div().w(23).flex_none().text_right().text_size(11)
-          .text_color(context.git.error ? t.dim : mark === "A" ? t.ansi2 : mark === "D" || mark === "U" ? t.ansi1 : t.blocked)
-          .child(mark ? (context.git.error ? mark + "?" : mark) : ""));
+        .when(!!branch, el => el.child(h_flex().min_w(0).max_w(132).gap(3).items_center().px(4).rounded(4).bg(t.raised)
+          .child(svg("mods/workspace-chrome-shepherdr/git-branch.svg").size(11).flex_none().text_color(t.muted))
+          .child(div().min_w(0).truncate().text_size(11).text_color(t.muted).child(branchLabel))
+          .when(!!behind, badge => badge.child(div().flex_none().text_size(11).text_color(t.accent).child(`↓${branch.behind}`)))));
     });
   }
 
@@ -854,6 +931,7 @@ export default class Files extends View {
     this.pageRevision++;
     this.scrollAnchorOffset = reveal === null ? 0 : reveal - start;
     this.scroll.scroll_to_item(this.scrollAnchorOffset);
+    this.refreshGitDetails(context, cx);
     cx.notify();
   }
 
@@ -946,6 +1024,8 @@ export default class Files extends View {
         .on_click(click).on_key_down((e, cx) => { if (["enter", "space", " "].includes(e.key)) click(e, cx); }).child(label);
     };
     const branch = context.head;
+    const rootDetails = context.gitDetails?.error ? null : context.gitDetails?.good?.data.branches[""];
+    const behind = rootDetails?.branch === branch?.branch ? behindLabel(rootDetails) : "";
     const changes = (e, cx) => {
       cx.stop_propagation();
       if (this.current(context)) run("layout.select", { stack: "panel-body", child: "changes" });
@@ -966,10 +1046,11 @@ export default class Files extends View {
         .child(div().min_w(0).truncate().text_color(t.muted).tooltip(this.root ?? "").child(this.root?.split(/[\\/]/).pop() ?? ""))
         .child(detail ?? div().flex_1())
         .when(!!branch, el => el.child(div().min_w(0).truncate().text_color(context.git.error ? t.dim : t.foreground).cursor_pointer()
-          .tooltip(`${branch.top} · ${branch.branch}`).accessibility_label(`Open Changes for ${branch.branch}`)
+          .tooltip([branch.top, branch.branch, behind].filter(Boolean).join(" · "))
+          .accessibility_label([`Open Changes for ${branch.branch}`, behind].filter(Boolean).join(", "))
           .tab_stop(true).on_click(changes)
           .on_key_down((e, cx) => { if (["enter", "space", " "].includes(e.key)) changes(e, cx); })
-          .child(branch.detached ? `Detached · ${branch.branch}` : branch.branch))))
+          .child((branch.detached ? `Detached · ${branch.branch}` : branch.branch) + (behind ? ` ↓${rootDetails.behind}` : "")))))
       .when(!!this.filter, el => el.child(h_flex().h(32).flex_none().px(8).items_center()
         .child(div().flex_1().h(26).px(6).rounded(4).border_1().border_color(t.border).bg(t.raised)
           .child(Input.new(this.filter).w_full()))))

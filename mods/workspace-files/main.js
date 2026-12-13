@@ -33,6 +33,17 @@ const FILE_GIT_ICONS = {
   modified: "●", staged: "+", untracked: "?", conflict: "!", ahead: "↑", pushed: "✓", different: "↔", tracked: "○",
 };
 const behindLabel = repo => repo?.behind ? `${repo.behind} ${repo.behind === 1 ? "commit" : "commits"} behind upstream` : "";
+const branchTitle = branch => branch.detached ? `Detached · ${branch.branch}` : branch.branch;
+
+function branchBadge(t, branch, stale = false) {
+  const title = branchTitle(branch), behind = behindLabel(branch);
+  return h_flex().h(22).min_w(0).max_w("60%").gap(5).items_center().px(6).rounded(5).bg(t.raised)
+    .tooltip([title, behind, branch.top].filter(Boolean).join("\n"))
+    .when(!!behind, el => el.child(div().flex_none().text_size(12).font_semibold().text_color(t.accent).child(`↓${branch.behind}`)))
+    .child(svg("mods/workspace-chrome-shepherdr/git-branch.svg").size(13).flex_none().text_color(t.muted))
+    .child(div().min_w(0).truncate().text_ellipsis_middle().text_size(14).font_semibold()
+      .text_color(stale ? t.dim : t.foreground).child(title));
+}
 const emptyProjection = () => ({ entries: new Map(), rows: Object.freeze([]), byPath: new Map(), limited: false });
 const REFUSAL = "File selection is no longer verified. Refresh and try again.";
 const failed = error => ({ ok: false, error });
@@ -891,7 +902,7 @@ export default class Files extends View {
       const state = status?.repo === owner ? status?.state : null;
       const mark = !entry.repository && !owner ? this.marks[markPath(this.root, path)] : null;
       const gitLabel = state ? FILE_GIT_LABELS[state] : mark ? `Git ${mark}${context.git.error ? " · last verified" : ""}` : "";
-      const branchLabel = branch ? (branch.detached ? `Detached · ${branch.branch}` : branch.branch) : "";
+      const branchLabel = branch ? branchTitle(branch) : "";
       const behind = behindLabel(branch);
       const guard = this.rowGuard(row, context, tab);
       const childLane = entry.dir && open ? context.dirs.get(path) : null;
@@ -900,7 +911,8 @@ export default class Files extends View {
         : `mods/workspace-files/${entry.dir ? "folder" : "file"}.svg`;
       const indent = Math.min(depth, 12) * 14;
       return h_flex().id(`file-${path}`).h(ROW_HEIGHT).flex_none().pl(7).pr(8).gap(5).items_center().rounded(5)
-        .cursor_pointer().hover(s => s.bg(t.hover)).tooltip([path, branchLabel, behind, gitLabel].filter(Boolean).join(" · "))
+        .cursor_pointer().hover(s => s.bg(t.hover))
+        .when(!branch, el => el.tooltip([path, gitLabel].filter(Boolean).join(" · ")))
         .accessibility_label([(entry.dir ? (open ? "Expanded folder " : "Collapsed folder ") : "File ") + path, branchLabel, behind, gitLabel].filter(Boolean).join(", "))
         .when(this.file === path && !entry.dir, el => el.bg(t.selected))
         .when((this.focusedPath ?? this.file ?? this.projection.rows[this.pageStart]?.path) === path &&
@@ -915,13 +927,11 @@ export default class Files extends View {
             context.git.error && !state ? t.dim : t.blocked)
           .child(state ? FILE_GIT_ICONS[state] : mark ? mark + (context.git.error ? "?" : "") : "")))
         .child(svg(icon).size(14).flex_none().text_color(t.muted))
-        .child(div().flex_1().min_w(0).truncate().text_color(stale ? t.dim : t.foreground).child(entry.name))
+        .child(div().flex_1().min_w(0).truncate().text_color(stale ? t.dim : t.foreground)
+          .when(!!branch, el => el.tooltip(path)).child(entry.name))
         .when(!!childLane && (!childLane.good || childLane.error), el => el.child(div().text_size(11)
           .text_color(childLane.error ? t.blocked : t.dim).child(childLane.error ? (childLane.good ? "Stale" : "Not read") : "Loading…")))
-        .when(!!branch, el => el.child(h_flex().min_w(0).max_w(132).gap(3).items_center().px(4).rounded(4).bg(t.raised)
-          .child(svg("mods/workspace-chrome-shepherdr/git-branch.svg").size(11).flex_none().text_color(t.muted))
-          .child(div().min_w(0).truncate().text_size(11).text_color(t.muted).child(branchLabel))
-          .when(!!behind, badge => badge.child(div().flex_none().text_size(11).text_color(t.accent).child(`↓${branch.behind}`)))));
+        .when(!!branch, el => el.child(branchBadge(t, branch).id(`git-branch-${path}`)));
     });
   }
 
@@ -1023,9 +1033,9 @@ export default class Files extends View {
         .when(enabled, el => el.tab_stop(true).cursor_pointer().hover(s => s.bg(t.hover)))
         .on_click(click).on_key_down((e, cx) => { if (["enter", "space", " "].includes(e.key)) click(e, cx); }).child(label);
     };
-    const branch = context.head;
     const rootDetails = context.gitDetails?.error ? null : context.gitDetails?.good?.data.branches[""];
-    const behind = rootDetails?.branch === branch?.branch ? behindLabel(rootDetails) : "";
+    const branch = context.head && { ...context.head,
+      behind: rootDetails?.branch === context.head.branch ? rootDetails.behind : 0 };
     const changes = (e, cx) => {
       cx.stop_propagation();
       if (this.current(context)) run("layout.select", { stack: "panel-body", child: "changes" });
@@ -1045,12 +1055,10 @@ export default class Files extends View {
       .child(h_flex().h(25).flex_none().px(8).gap(6).items_center().text_size(11)
         .child(div().min_w(0).truncate().text_color(t.muted).tooltip(this.root ?? "").child(this.root?.split(/[\\/]/).pop() ?? ""))
         .child(detail ?? div().flex_1())
-        .when(!!branch, el => el.child(div().min_w(0).truncate().text_color(context.git.error ? t.dim : t.foreground).cursor_pointer()
-          .tooltip([branch.top, branch.branch, behind].filter(Boolean).join(" · "))
-          .accessibility_label([`Open Changes for ${branch.branch}`, behind].filter(Boolean).join(", "))
+        .when(!!branch, el => el.child(branchBadge(t, branch, !!context.git.error).id("files-root-branch").cursor_pointer()
+          .accessibility_label([`Open Changes for ${branchTitle(branch)}`, behindLabel(branch)].filter(Boolean).join(", "))
           .tab_stop(true).on_click(changes)
-          .on_key_down((e, cx) => { if (["enter", "space", " "].includes(e.key)) changes(e, cx); })
-          .child((branch.detached ? `Detached · ${branch.branch}` : branch.branch) + (behind ? ` ↓${rootDetails.behind}` : "")))))
+          .on_key_down((e, cx) => { if (["enter", "space", " "].includes(e.key)) changes(e, cx); }))))
       .when(!!this.filter, el => el.child(h_flex().h(32).flex_none().px(8).items_center()
         .child(div().flex_1().h(26).px(6).rounded(4).border_1().border_color(t.border).bg(t.raised)
           .child(Input.new(this.filter).w_full()))))

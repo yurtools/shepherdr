@@ -190,11 +190,15 @@ test("folder badges and file icons refresh independently in a non-repository wor
     { path: "api/changed.txt", state: "modified" }, { path: "api/pushed.txt", state: "pushed" },
     { path: "api/unpushed.txt", state: "ahead" },
   ] };
-  const client = { path: "client", branch: "frontend", detached: false, behind: 0, files: [] };
+  const client = { path: "client", branch: "feature/frontend-branch-with-a-really-long-name/final-review", detached: false, behind: 0, files: [] };
   explorerRepos.set(source("/synthetic"), [api, client]);
   await settle(p); render(p);
-  expect(words(byId("file-api"))).toContain("backend ↓2");
-  expect(words(byId("file-client"))).toContain("frontend");
+  expect(words(byId("git-branch-api"))).toContain("↓2");
+  expect(words(byId("git-branch-api"))).toContain("backend");
+  expect(byId("git-branch-api")?.calls).toContainEqual(["tooltip", ["backend\n2 commits behind upstream"]]);
+  expect(words(byId("file-client"))).toContain(client.branch);
+  expect(byId("git-branch-client")?.calls).toContainEqual(["tooltip", [client.branch]]);
+  expect(byId("file-client")?.calls).toContainEqual(["accessibility_label", [`Collapsed folder client, ${client.branch}`]]);
   expect(words(byId("file-notes")).trim()).toBe("notes");
   expect(calls.find(call => call.kind === "git-details").groups).toEqual([{ path: "api", files: [] }, { path: "client", files: [] }]);
   explorerDelay = 300;
@@ -915,6 +919,9 @@ test("branch context updates for a checkout and a detached HEAD without rebuildi
   await settle(p); expect(p.context.head).toMatchObject({ branch: "a1b2c3d", detached: true });
   expect(p.projection).toBe(tree);
   expect(words(render(p))).toContain("Detached · a1b2c3d");
+  expect(byId("files-root-branch")?.calls).toContainEqual(["tooltip", ["Detached · a1b2c3d\n/synthetic"]]);
+  click("files-root-branch");
+  expect(actions).toContainEqual(["layout.select", { stack: "panel-body", child: "changes" }]);
   click("files-find");
   expect(overlays.at(-1)?.props).toMatchObject({ intent: "open", root: "/synthetic", tab: "owner-tab" });
   p.close();

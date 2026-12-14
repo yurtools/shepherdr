@@ -5,6 +5,9 @@ import { taskOwner } from './core/task-owner.js';
 
 export const PREP_CHUNK = 128;
 export const LARGE_LIST = 300;
+// Keep queued rows alongside running and ready work while the background
+// plan is rebuilding. Their wait reason uses the current worker count.
+export const projectInFrame = task => task.state === 'queued' || task.state === 'running' || task.state === 'ready';
 export const terminalKey = (machine, label) => JSON.stringify([machine ?? null, label]);
 export const route = p => `${p.list.machine ?? ''}:${p.list.folder}:${refOf(p.list, p.task)}`;
 export const exactRoute = p => `${route(p)}|${p.list.slug}#${p.task.id}`;
@@ -57,14 +60,14 @@ export function* buildIndex(lists) {
     add(byFolder, `${list.machine ?? ''}:${list.folder}`, list);
     add(byPrefix, `${list.machine ?? ''}:${list.folder}:${list.prefix}-`, ids);
     for (const [index, task] of list.tasks.entries()) {
-      const live = task.state === 'running' || task.state === 'ready';
-      const p = live ? null : place(list, task);
+      const inFrame = projectInFrame(task);
+      const p = inFrame ? null : place(list, task);
       const entry = { list, task, index, p };
       if (task.state === 'scheduled' && typeof task.scheduled_for === 'number') scheduled.push(task.scheduled_for);
       ids.set(task.id, entry); taskById.set(task.id, task);
-      if (live) dynamic.push(entry);
+      if (inFrame) dynamic.push(entry);
       if (task.state === 'done' && task.archived) { archived.push(p); history.set(task.id, entry); }
-      else { active.push(entry); if (!live) statics.push(entry); }
+      else { active.push(entry); if (!inFrame) statics.push(entry); }
       if (++count % PREP_CHUNK === 0 || performance.now() - started >= 2) { yield; started = performance.now(); }
     }
     if (history.size) add(bySlug, terminalKey(list.machine, list.slug), history);

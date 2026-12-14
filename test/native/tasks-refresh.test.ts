@@ -499,6 +499,43 @@ function visibleTaskIds() {
 }
 const handlerIfPresent = (id: string) => byId(id) ? handler(byId(id), "on_click") : undefined;
 
+test("a queued task stays visible in All statuses while an unrelated snapshot is indexed and prepared", async () => {
+  const p=panel(); shared.set("tasks.group", "status");
+  const queued=task(1,"queued",{title:"Waiting on the fixture"});
+  const others=Array.from({length:330},(_,i)=>task(i+2,i%2===0?"todo":"done",i%2===0?{}:{archived:wall-1000}));
+  put([queued,...others]); await once(p); await c.run(c.t+70);
+  expect(p.filters).toEqual([]);
+  render(p); expect(visibleTaskIds()).toContain("task-:/synthetic#1");
+
+  const merge=p.merge.bind(p);
+  let duringIndex: string[] | null=null;
+  p.merge=(cx:any)=>{
+    merge(cx);
+    expect(p.archiveIndex.lists).not.toBe(p.lists);
+    render(p); duringIndex=visibleTaskIds();
+    expect(words(byId("tasks"))).toContain("Preparing tasks");
+  };
+  const current=[queued,...others.slice(0,-1),{...others.at(-1),summary:"An unrelated task changed"}];
+  put(current); await once(p); await c.run(c.t+70);
+  expect(duringIndex).toContain("task-:/synthetic#1");
+  render(p); expect(visibleTaskIds()).toContain("task-:/synthetic#1");
+
+  // All statuses with a large current list takes a second deferred pass
+  // after indexing. The queued row still comes from the current snapshot.
+  put(current.map((row,i)=>i?{...row,state:"todo",archived:undefined}:row));
+  await once(p); await c.run(c.t+70);
+  p.planResult=null;
+  render(p);
+  expect(words(byId("tasks"))).toContain("Preparing tasks");
+  expect(visibleTaskIds()).toContain("task-:/synthetic#1");
+  await c.run(c.t+70); render(p);
+  expect(visibleTaskIds().filter(id=>id==="task-:/synthetic#1")).toHaveLength(1);
+  put(current.slice(1)); await once(p);
+  expect(duringIndex).not.toContain("task-:/synthetic#1");
+  render(p);expect(visibleTaskIds()).not.toContain("task-:/synthetic#1");
+  expect(commands).toEqual([]);
+});
+
 test("large For you, Space and Status lists: complete pages, chip totals, pins and bounded native builders", async () => {
   const p = panel(), n = 240; p.width = 2000;
   const records = Array.from({ length: n }, (_, i) => task(i + 1, i % 6 === 0 ? "ready" : i % 6 === 1 ? "queued" : "todo",
@@ -727,7 +764,8 @@ test("static/live overlay preserves exact counts, order, owner groups and archiv
     // suppresses only its own list. No accidental same-folder deduplication.
     const staticTask=lists[0].tasks[4];named.add(P.exactRoute({list:lists[0],task:staticTask}));
     for(const [q,here] of [["",null],["fixture",null],["",ownerSpaces[1]],["tail needle",null]] as any){
-      const liveMatches=new Set([...live.values()].filter((p:any)=>!q||T.matches(q,p.task.title)).map((p:any)=>p.task));
+      const liveMatches=new Set([...live.values()].filter((p:any)=>!q||T.matches(q,p.task.title,
+        p.section==='queued'?T.queueReason(p.list,p.task,running.get(p.list),index.records.get(p.list).taskById):null)).map((p:any)=>p.task));
       const input={index,visibleLists:lists,live,revived,here,q,pins,named,asking,unique,spaces:ownerSpaces,now:wall,running,history:null,partialEntries,liveMatches};
       const full=P.finish(P.preparePlan(input));
       const current=P.finish(P.preparePlan({...input,partial:true}));

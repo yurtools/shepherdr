@@ -452,6 +452,17 @@ test('sidebar viewing the stopped Feature is read-only; explicit Resume separate
  expect(launches()).toHaveLength(1);expect(launches()[0][1]).toContain(savedSession);
  expect(launches()[0][1]).toContain('CODEX_HOME=/account-two');expect(w.errors).toEqual([]);
 });
+test('Resume after a recent session returns to its bound shell bypasses startup grace',async()=>{
+ const f=restoredFeature('recent-shell','shell');
+ state.set('workspace.role.starts',{[`:${f.slot}`]:{token:'recent-start',address:f.terminal,at:Date.now()}});
+ const w=await featureWatcher();
+ F.featureRequest(f.record.id,f.record.space,null,'resume');await w.tick();
+ expect(w.errors).toEqual([]);
+ expect(launches()).toHaveLength(1);
+ expect(launches()[0][1]).toContain(savedSession);
+ expect(launches()[0][1]).toContain('CODEX_HOME=/account-two');
+ expect(featureRows[0]).toMatchObject({terminal:'t1',session:savedSession});
+});
 test('a completed Feature with a running owner preserves its live view without launching',async()=>{
  const f=restoredFeature('live','healthy',true);Object.assign(f.record,{status:'completed'});
  const w=await featureWatcher();expect(w.errors).toEqual([]);expect(launches()).toEqual([]);expect(archives()).toEqual([]);

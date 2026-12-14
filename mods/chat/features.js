@@ -13,7 +13,7 @@ import { toast } from './ui.js';
 import { FeatureListReader, featureListRequest, featureRowCurrent, verifyFeatureRow } from './feature-list-refresh.js';
 import { linkedFeatureListing, queueNativeFeature, selectionStamp } from './native-feature-routing.js';
 export { REMOTE_FEATURES_ENABLED, REMOTE_FEATURES_GATED, linkedFeatureScope };
-import { startRole, stoppedRoleShell, withRoleView } from './role-launch.js';
+import { startRole, stoppedRoleShell, waitForRoleForeground, withRoleView } from './role-launch.js';
 import { foregroundKind } from './core/remote-session.js';
 export { workspaceCall } from './workspace-store.js';
 export function featureSettings(cfg) {
@@ -358,9 +358,12 @@ export async function openFeature(record, restore = null, born = null, existingO
  const launchRecord=stopped?{...record,session:null,autoName:false}:record;
  const settings=stopped?featureSettings(shepherdrFor(await readShepherdr(),space.id)):record.settings;
  if(stopped){await sameFeature(record);viewCheck();}
+ const resuming = born !== null && !restore && Boolean(launchRecord.session);
+ if(resuming)viewCheck();
  const spec={role:'feature',template:'feature',space,folder:record.folder,slot,settings,featureRecord:launchRecord,...(stopped?{stopped}:{}),...(restore?{restore:true}:{}) ,...(born!==null?{born}: {})};
  const terminal=existingOwner?await activeFeatureOwner(record,existingOwner):await startRole({...spec,...(existing?.mod==='chat'?{pane:existing.pane,tab:existing.tab}:{})});
  if(!terminal)return true; // An explicitly ended agent stays stopped until Resume.
+ if(resuming){await waitForRoleForeground(terminal,record.kind??'codex');viewCheck();}
  if(restore&&!panes().some(p=>p.mod==='chat'&&p.pane===restore.pane&&p.tab===restore.tab))return false;
  // The core may just have repaired a legacy feature slot before the native
  // list catches up. Use its verified address, not a saved pane ID.
@@ -384,6 +387,7 @@ export async function openFeature(record, restore = null, born = null, existingO
  await withRoleView(async()=>{
  const pending=placement(record.id);
  if(pending){if(existingOwner)return false;return finishPlacement(record,pending,candidates);}
+ if(resuming)viewCheck();
  if(existingOwner){await activeFeatureOwner(record,existingOwner);await sameFeature(record);viewCheck();}
  await app('space.select',{id:space.id});
  if(existingOwner)await activeFeatureOwner(record,existingOwner);
@@ -413,7 +417,13 @@ async function bindFeature(record,terminal,slot,view,chat,candidates,fresh=false
   const info=await hc(['get',old.address,'--json']);let current;
   try{current=JSON.parse(info.stdout);}catch{}
   if(info.code||!featureOwner({...current,address:old.address},record)||!current.foreground?.name||runningFeatureAssistant({...current,address:old.address},record))continue;
-  await hc(['label',old.address,'herdr.chat=','herdr.chat.slot=','herdr.chat.origin=','herdr.feature=','herdr.role=','herdr.coordinator.space=','herdr.coordinator.tab=']);
+  const cleared=await hc(['label',old.address,'herdr.chat=','herdr.chat.slot=','herdr.chat.origin=','herdr.feature=','herdr.role=','herdr.coordinator.space=','herdr.coordinator.tab=']);
+  if(!cleared.code&&old.address===record.terminal&&stoppedRoleShell(current)){
+   const ps=panes(),shell=ps.find(p=>p.terminal===old.address);
+   const tab=shell&&spaces().find(s=>s.id===record.space)?.tabs.find(t=>t.id===shell.tab);
+   if(tab&&tab.name===record.name&&ps.filter(p=>p.tab===tab.id).length===1)
+    await app('tab.rename',{id:tab.id,name:'Terminal'}).catch(()=>{});
+  }
  }
 }
 // Terminal-first Features must be resumable even if Chat has never been opened. Read the
@@ -599,7 +609,7 @@ export function watchFeatures(cx,onError) {
     if(req&&(shared('workspace.feature.request')?.nonce!==req.nonce||Date.now()-req.at>15000||
         (selected&&req.expected&&!featureRowCurrent(rec,req.expected.authority))))throw new Error('The original Feature request changed.');
    };
-   await (deliberate?openFeature(rec,restore,req?.at??null):openFeatureView(rec,{restore,check,restartStopped:Boolean(req)}));
+   await (deliberate?openFeature(rec,restore,req?.at??null,null,check):openFeatureView(rec,{restore,check,restartStopped:Boolean(req)}));
    await refresh();
   }catch(e){onError(e);}finally{busy=false;cx.notify();}});
  };

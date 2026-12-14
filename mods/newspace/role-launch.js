@@ -32,6 +32,17 @@ export async function readRoleTerminal(address) {
   return t;
 }
 
+export async function waitForRoleForeground(address, expected = null) {
+  for (let i = 0; i <= 40; i++) {
+    const terminal = await readRoleTerminal(address);
+    if (terminal.state !== 'live') throw Error('The agent exited before its view opened. Try opening it again.');
+    const kind = foregroundKind(terminal);
+    if (kind && (!expected || kind === expected)) return terminal;
+    if (i < 40) await exec('sleep', ['0.1']);
+  }
+  throw Error('The agent has not reached its terminal yet. Open it again to check its status.');
+}
+
 async function checkStoppedRole(expected) {
   const t = await readRoleTerminal(expected.address);
   if (!stoppedRoleShell(t) || JSON.stringify(terminalStamp(t)) !== JSON.stringify(terminalStamp(expected)))
@@ -143,7 +154,11 @@ export async function startRole(spec) {
       let t; try { t = JSON.parse(r.stdout); } catch {}
       const replacing = spec.stopped?.address === prior.address;
       if (!replacing&&!r.code&&!t?.error&&t?.state === 'live' && (!spec.featureRecord || runningFeatureAssistant({...t,address:prior.address},spec.featureRecord)&&(!spec.restore||t.foreground?.name))) return prior.address;
-      if (!replacing&&spec.featureRecord&&featureOwner({...t,address:prior.address},spec.featureRecord)&&Date.now()-prior.at<30000)
+      // A verified shell in the Feature's last bound terminal is past startup.
+      // Keep the grace period for a launch that has not owned that view yet.
+      const savedShell = !r.code && spec.featureRecord?.session && !spec.restore &&
+        spec.featureRecord.terminal === prior.address && stoppedRoleShell(t);
+      if (!replacing&&!savedShell&&spec.featureRecord&&featureOwner({...t,address:prior.address},spec.featureRecord)&&Date.now()-prior.at<30000)
         throw new Error('The Feature Assistant may still be starting. Try again in a moment.');
       const gone = /not_found|no terminal|not found/i.test(`${r.stdout}\n${r.stderr}`);
       if ((!t || t.error || r.code) && !gone) throw new Error('Cannot check the previous role yet. Try opening it again once connected.');

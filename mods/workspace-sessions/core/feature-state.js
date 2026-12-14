@@ -1,3 +1,5 @@
+import { runningFeatureAssistant } from './spaces.js';
+
 // Native Herdr exposes status as a word; hc get exposes { app, state }.
 export function terminalState(terminal) {
   return typeof terminal?.status === 'string' ? terminal.status
@@ -16,7 +18,8 @@ export function featureActivity(record, terminals) {
   const blocked=members.some(k=>terminalState(k)==='blocked');
   const working=members.some(k=>terminalState(k)==='working');
   const active=workers.filter(k=>['working','blocked'].includes(terminalState(k))).length;
-  const state=blocked?'blocked':working?'working':terminalState(owner)??(record.session?'paused':'new');
+  const present=runningFeatureAssistant(owner,record);
+  const state=blocked?'blocked':working?'working':terminalState(owner)??(present?'idle':record.session?'paused':'new');
   const label={blocked:'Needs you',working:'Working',done:'Idle',idle:'Idle',paused:'Paused',new:'New'}[state]??state;
   return {state,label:label+(active?` · ${active} worker${active===1?'':'s'}`:''),workers:active};
 }

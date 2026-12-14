@@ -25,6 +25,7 @@ mock.module('herdr',()=>fakeHerdr({
  knownAgents:async (opts:any)=>{const m=opts?.on??null;if(failures.has(m))throw Error('disconnected');return catalogs.get(m)??[];},
  exec:async (bin:string,args:string[],opts:any)=>{
   const m=opts?.on??null;
+  if(bin==='herdr-task'&&args[0]==='backup-status'){calls.push(['backup-status',m,args[2]]);return okay({used:state.get('fixture.backup-used')??null});}
   if(bin==='herdr-task'&&args[0]==='agent-catalog'){
    if(args[1]==='terminal-list')return okay({version:1,agents:[]});
    if(args[1]==='profile-discover'){calls.push(['discovery',m]);await hold.get(m);
@@ -144,6 +145,30 @@ test('an open space can find and assign a profile saved after the first page of 
  expect(cfg.spaces[local.id].roleProfile).toBe('new');
  expect(cfg.everywhere.roleProfile).toBe('existing-0');
  expect(calls.filter(c=>c[0]==='catalog')).toEqual([['catalog',null]]);
+});
+
+test('Backup starts off, selects a saved Worker profile and can be rearmed after use', async()=>{
+ cfg.roleProfiles={recovery:{name:'Recovery',roles:{coordinator:null,feature:null,worker:missing,reviewer:null},approvals:{}}};
+ const {view,settle,cx,ticks}=begin(local.id);await settle();
+ const draw=()=>{built.length=0;return texts(view.backupRow(t));};
+ expect(draw()).toContain('Off ⌄');
+ handler(byId('backup-picker')!,'on_click')!({},cx);
+ expect(draw()).toContain('Recovery');
+ expect(draw().join(' ')).not.toContain('Automatic');
+ handler(byId('backup-profile-recovery')!,'on_click')!({},cx);await settle();
+ const first=cfg.spaces[local.id].backup.arm;
+ expect(cfg.spaces[local.id].backup.roleProfile).toBe('recovery');
+ expect(typeof first).toBe('string');
+ state.set('fixture.backup-used',first);
+ view.refreshBackupStatus(cx);await settle();
+ expect(calls).toContainEqual(['backup-status',null,local.id]);
+ expect(view.backupStatus).toEqual({scope:local.id,used:first});
+ expect(draw()).toContain('Off ⌄');
+ expect(draw()).toContain('Backup was used. Choose a profile to enable it again.');
+ handler(byId('backup-picker')!,'on_click')!({},cx);draw();
+ handler(byId('backup-profile-recovery')!,'on_click')!({},cx);await settle();
+ expect(cfg.spaces[local.id].backup.arm).not.toBe(first);
+ expect(draw()).toContain('Recovery ⌄');
 });
 
 test('missing account is visible, cancellation makes no write, explicit primary selection repairs only this role',async()=>{

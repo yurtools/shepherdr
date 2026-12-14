@@ -9,7 +9,7 @@ import { readShepherdr } from './coordinator.js';
 import { appendInstructions, spaceInstructions } from './core/instructions.js';
 import { cleanCommand } from './core/clean-env.js';
 import { asPerson } from './core/person.js';
-import { remoteTerminal, remoteConnection, foregroundKind, REMOTE_UNREADY } from './core/remote-session.js';
+import { remoteTerminal, remoteConnection, foregroundKind, terminalStamp, REMOTE_UNREADY } from './core/remote-session.js';
 import { withOwnerAdmission, roleAdmissionScope } from './core/managed-admission.js';
 import { FIND } from './core/session-find.js';
 
@@ -18,6 +18,37 @@ const FIRST = 'workspace.role.first';
 const personHc = asPerson({ hc, exec });
 export const nativeAdmission = (spec, work) => withOwnerAdmission({hc,invoke:(argv,on)=>exec(argv[0],argv.slice(1),{on,timeout:30000})},spec,work);
 const quote = a => /^[\w@%+=:,./-]+$/.test(a) ? a : `'${String(a).replace(/'/g, "'\\''")}'`;
+
+const SHELLS = new Set(['bash', 'dash', 'fish', 'ksh', 'nu', 'pwsh', 'sh', 'tcsh', 'zsh']);
+export function stoppedRoleShell(t) {
+  return t?.state === 'live' && SHELLS.has(t.foreground?.name) &&
+    [t.created_ms, t.pid, t.foreground?.pid].every(n => Number.isInteger(n) && n > 0);
+}
+
+export async function readRoleTerminal(address) {
+  const r = await hc(['get', address, '--json']);
+  let t; try { t = JSON.parse(r.stdout); } catch {}
+  if (r.code || t?.address !== address || t?.error) throw Error('The original Assistant terminal could not be verified.');
+  return t;
+}
+
+async function checkStoppedRole(expected) {
+  const t = await readRoleTerminal(expected.address);
+  if (!stoppedRoleShell(t) || JSON.stringify(terminalStamp(t)) !== JSON.stringify(terminalStamp(expected)))
+    throw Error('The original Assistant terminal changed. Open it again to check its status.');
+  return t;
+}
+
+export async function retireStoppedRole(expected) {
+  // Leave the old shell intact. The new session alone owns this role.
+  const current = await readRoleTerminal(expected.address);
+  if (current.labels?.['shepherdr.role.retired'] && current.created_ms === expected.created_ms && current.pid === expected.pid) return;
+  if (!stoppedRoleShell(current) || JSON.stringify(terminalStamp(current)) !== JSON.stringify(terminalStamp(expected)))
+    throw Error('The original Assistant terminal changed.');
+  const result = await hc(['label', expected.address, 'herdr.role=', 'herdr.feature=', 'herdr.coordinator.space=',
+    'herdr.coordinator.tab=', 'herdr.chat=', 'herdr.chat.slot=', 'herdr.chat.origin=', 'shepherdr.assistant.hidden=', 'shepherdr.role.retired=1']);
+  if (result.code) throw Error('The new Assistant opened, but the old shell could not be detached from it.');
+}
 
 export function featureTask(record, task = '') {
   if (!record || record.session) return task;
@@ -45,10 +76,11 @@ export async function roleTemplate({ template, settings, space, role, folder }) 
   const command = argv ? argv.map(quote).join(' ') : own;
   if (!body.trim() || !command) throw new Error(`The ${template} template has no launch command or instructions.`);
   const name = `herdr-${template}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
-  const file = `---\nname: ${name}\ndescription: A one-off ${template} start, removed after use.\ncommand: ${cleanCommand(command)}\n---\n${body}`;
+  const launchCommand = cleanCommand(command);
+  const file = `---\nname: ${name}\ndescription: A one-off ${template} start, removed after use.\ncommand: ${launchCommand}\n---\n${body}`;
   const written = await exec('sh', ['-c', TEMPLATE + 'printf "%s" "$2" > "$dir/$1.md"', 'x', name, file], on);
   if (written.code) throw new Error('The role instructions could not be applied.');
-  return { name, words: body.trim(), done: () => exec('sh', ['-c', TEMPLATE + 'rm -f "$dir/$1.md"', 'x', name], on).catch(() => {}) };
+  return { name, launchCommand, words: body.trim(), done: () => exec('sh', ['-c', TEMPLATE + 'rm -f "$dir/$1.md"', 'x', name], on).catch(() => {}) };
 }
 
 // A shared receipt bridges different mod copies and delayed native snapshots. A resolved
@@ -109,8 +141,9 @@ export async function startRole(spec) {
       if(spec.space?.machine){if(!prior.core)throw new Error(REMOTE_UNREADY);return verifyRemoteRole(spec,prior.address,prior.core);}
       const r = await hc(['get', prior.address, '--json']);
       let t; try { t = JSON.parse(r.stdout); } catch {}
-      if (!r.code&&!t?.error&&t?.state === 'live' && (!spec.featureRecord || runningFeatureAssistant({...t,address:prior.address},spec.featureRecord)&&(!spec.restore||t.foreground?.name))) return prior.address;
-      if (spec.featureRecord&&featureOwner({...t,address:prior.address},spec.featureRecord)&&Date.now()-prior.at<30000)
+      const replacing = spec.stopped?.address === prior.address;
+      if (!replacing&&!r.code&&!t?.error&&t?.state === 'live' && (!spec.featureRecord || runningFeatureAssistant({...t,address:prior.address},spec.featureRecord)&&(!spec.restore||t.foreground?.name))) return prior.address;
+      if (!replacing&&spec.featureRecord&&featureOwner({...t,address:prior.address},spec.featureRecord)&&Date.now()-prior.at<30000)
         throw new Error('The Feature Assistant may still be starting. Try again in a moment.');
       const gone = /not_found|no terminal|not found/i.test(`${r.stdout}\n${r.stderr}`);
       if ((!t || t.error || r.code) && !gone) throw new Error('Cannot check the previous role yet. Try opening it again once connected.');
@@ -150,7 +183,13 @@ export async function startRole(spec) {
 async function findRole(spec, hadPreviousStart) {
   const { slot, space, folder, role, featureRecord: record } = spec;
   const machine = space?.machine ?? null;
-  const existing = () => terminals().find(k => k.state === 'live' && k.labels?.['herdr.chat.slot'] === slot &&
+  if (spec.stopped) {
+    const shell = await checkStoppedRole(spec.stopped);
+    if (machine || shell.labels?.['herdr.task'] || (record ? !featureOwner(shell, record) :
+      shell.labels?.['herdr.feature'] || ![shell.labels?.['herdr.coordinator.space'], shell.labels?.['herdr.space']].includes(space.id)))
+      throw Error('The stopped Assistant does not own this space.');
+  }
+  const existing = () => terminals().find(k => k.state === 'live' && k.address !== spec.stopped?.address && k.labels?.['herdr.chat.slot'] === slot &&
     k.labels?.['herdr.role'] === role && (record ? k.labels?.['herdr.feature'] === record.id : !k.labels?.['herdr.feature']) &&
     (k.address.includes('/') ? k.address.split('/')[0] : null) === machine);
   // For a Feature, query the core, not the native snapshot or a saved receipt.
@@ -210,7 +249,7 @@ async function findRole(spec, hadPreviousStart) {
       const latest=[...owners,...history].sort((a,b)=>(b.created_ms??0)-(a.created_ms??0)||Number(b.address===record.terminal)-Number(a.address===record.terminal))[0];
       if(latest?.state==='finished'&&latest.reason!=='stopped_by_restart')return {stopped:true};
     }
-    if (!running.length && !record.session && (spec.restore || record.started!==false || owners.length || record.terminal || record.tab || record.pane || hadPreviousStart))
+    if (!running.length && !record.session && !spec.stopped && (spec.restore || record.started!==false || owners.length || record.terminal || record.tab || record.pane || hadPreviousStart))
       throw Object.assign(new Error('This feature has no saved session to resume. Its conversation will not be replaced.'),{hadPreviousStart:true});
     if(running[0]?.restoreLabels){
       const result=await hc(['label',running[0].address,'herdr.role=feature',`herdr.feature=${record.id}`]);
@@ -249,14 +288,17 @@ async function launchRole(spec, hadPreviousStart, permit) {
       const selected=await agent.restartPick({agent:kind},kind,prefix,record.home,machine);
       resume=[...(selected.launch??prefix),...resume.slice(at+1)];
     }
+    // Reopening a stopped role only launches the program here. Give the prompt
+    // to the new, verified foreground through the normal deferred-delivery lane.
+    const start = resume ? ['--', ...resume] : spec.stopped ? ['--', 'sh', '-c', tpl.launchCommand] : [tpl.name, ...(task ? [task] : [])];
     const r = await permit.run(['run', '--bg', '--json', '--no-parent', '--keep',
       ...(folder ? ['--cwd', folder] : []), ...Object.entries(labels).flatMap(([k, v]) => ['--label', `${k}=${v}`]),
-      ...(resume ? ['--', ...resume] : [tpl.name, ...(task ? [task] : [])])]).catch(e => {throw Object.assign(e,{uncertain:true});});
+      ...start]).catch(e => {throw Object.assign(e,{uncertain:true});});
     let out = {}; try { out = JSON.parse(r.stdout || '{}'); } catch {}
     if (!out.address || r.code) throw Object.assign(new Error(r.stderr || 'The owner launch receipt is uncertain.'), {uncertain:true});
     const address = machine && !out.address.includes('/') ? `${machine}/${out.address}` : out.address;
     if(machine)try{await verifyRemoteRole(spec,address,link.id);}catch(e){throw Object.assign(e,{uncertain:true});}
-    if (!machine && !resume && out.first_message?.sent === false) setShared(FIRST, { ...(shared(FIRST) ?? {}), [address]: {text:[tpl.words, task].filter(Boolean).join('\n\n'),at:Date.now(),epoch:permit.epoch} });
+    if (!machine && !resume && (spec.stopped || out.first_message?.sent === false)) setShared(FIRST, { ...(shared(FIRST) ?? {}), [address]: {text:[tpl.words, task].filter(Boolean).join('\n\n'),at:Date.now(),epoch:permit.epoch} });
     return { address, started: true, firstSent:out.first_message?.sent,core:link?.id };
   } finally { await tpl.done(); }
 }
@@ -275,10 +317,12 @@ export async function deliverRoleInstructions() {
     let t; try { t = JSON.parse(r.stdout); } catch { continue; }
     if (t.state === 'live' && !(t.turn > 0)) {
       if ((t.status?.state ?? t.status) !== 'idle') continue;
+      const kind = foregroundKind(t);
+      if (!kind) continue;
       const sent = await nativeAdmission({kind:'role-first',scope:`terminal:${address}:${t.created_ms}`,terminal:address,created:t.created_ms,lane:'first-send',born:pending.at??0,epoch:pending.epoch,pending:pending.epoch===undefined},async permit=>{
         const current=await hc(['get',address,'--json']);
         let latest;try{latest=JSON.parse(current.stdout);}catch{}
-        if(current.code||!latest||latest.state!=='live'||latest.turn>0||latest.created_ms!==t.created_ms||latest.pid!==t.pid||latest.foreground?.pid!==t.foreground?.pid||(latest.status?.state??latest.status)!=='idle')return null;
+        if(current.code||!latest||foregroundKind(latest)!==kind||latest.turn>0||latest.created_ms!==t.created_ms||latest.pid!==t.pid||latest.foreground?.pid!==t.foreground?.pid||(latest.status?.state??latest.status)!=='idle')return null;
         if(JSON.stringify(shared(FIRST)?.[address])!==JSON.stringify(pending))return null;
         const sent=await permit.effect(()=>personHc(['send', address, text]));
         clear();

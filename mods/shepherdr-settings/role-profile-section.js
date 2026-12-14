@@ -1,11 +1,13 @@
 import { randomUUID } from "crypto";
 import { div } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, TextareaState, Textarea } from "gpui-base";
+import { machines } from "herdr";
 import { APPROVAL_MODES } from "./approval.js";
 import { catalogCapabilities } from "./core/agent-catalog.js";
 import { ROLES } from "./core/settings.js";
 import { profileNameKey } from "./core/role-profiles.js";
 import { choiceIssue, modelButton, settingsLabel } from "./settings.js";
+import { spaces } from "./live.js";
 import { button, segmented } from "./ui.js";
 
 const title = label => div().text_size(14).font_semibold().child(label);
@@ -14,14 +16,32 @@ const isRecord = value => value !== null && typeof value === "object" && !Array.
 const profiles = cfg => isRecord(cfg.roleProfiles) ? cfg.roleProfiles : {};
 const nameOf = row => typeof row?.name === "string" ? row.name : "";
 
-function assignments(cfg, id) {
-  const spaces = Object.values(cfg.spaces ?? {}).filter(scope => scope?.roleProfile === id).length;
-  return { defaultProfile: cfg.everywhere?.roleProfile === id, spaces };
+function assignmentLayout() {
+  return {
+    openSpaces: new Set(spaces().map(space => space.id)),
+    ready: new Set(machines().filter(machine => machine.layout === "ready").map(machine => machine.name ?? null)),
+  };
 }
 
-function usedBy(cfg, id) {
-  const { defaultProfile, spaces } = assignments(cfg, id);
-  return [defaultProfile && "Shepherdr default", spaces > 0 && `${spaces} space${spaces === 1 ? "" : "s"} assigned`]
+function assignments(cfg, id, { openSpaces, ready } = assignmentLayout()) {
+  const active = [], closed = [], unavailable = [];
+  for (const [space, scope] of Object.entries(cfg.spaces ?? {})) {
+    const primary = scope?.roleProfile === id, backup = scope?.backup?.roleProfile === id;
+    if (!primary && !backup) continue;
+    const machine = space.includes("/") ? space.split("/")[0] : null;
+    const rows = openSpaces.has(space) ? active : ready.has(machine) ? closed : unavailable;
+    rows.push({ space, name: scope.name || scope.folder || space, primary, backup });
+  }
+  const defaultProfile = cfg.everywhere?.roleProfile === id;
+  const defaultBackup = [cfg.everywhere, ...Object.values(cfg.machines ?? {})]
+    .some(scope => scope?.backup?.roleProfile === id);
+  return { active, closed, unavailable, defaultProfile, defaultBackup,
+    blocked: defaultProfile || defaultBackup || active.length > 0 || unavailable.length > 0 };
+}
+
+function usedBy({ defaultProfile, defaultBackup, active, closed, unavailable }) {
+  const label = (rows, status) => rows.length > 0 && `${rows.length} ${status} space${rows.length === 1 ? "" : "s"}`;
+  return [defaultProfile && "Shepherdr default", defaultBackup && "Default backup", label(active, "open"), label(closed, "closed"), label(unavailable, "unavailable")]
     .filter(Boolean).join(" · ");
 }
 
@@ -29,9 +49,10 @@ function begin(view, mode, id, cx) {
   if (view.roleProfileBusy || view.roleProfileEdit) return;
   const original = id ? profiles(view.cfg)[id] : null;
   if (id && !original) return;
-  if (mode === "remove" && usedBy(view.cfg, id)) return;
+  const usage = mode === "remove" ? assignments(view.cfg, id) : null;
+  if (usage?.blocked) return;
   view.roleProfileError = null;
-  const edit = { mode, id: mode === "edit" || mode === "remove" ? id : `role-${randomUUID()}`, original };
+  const edit = { mode, id: mode === "edit" || mode === "remove" ? id : `role-${randomUUID()}`, original, closed: usage?.closed };
   if (mode !== "remove") {
     edit.name = InputState.new({ placeholder: "Profile name" });
     const name = nameOf(original);
@@ -93,7 +114,16 @@ function save(view, edit, cx) {
           throw Error("This profile ID is already in use. Open a new profile.");
         }
         if (remove) {
-          if (usedBy(cfg, edit.id)) throw Error("Change this profile’s assignments before removing it.");
+          const current = assignments(cfg, edit.id);
+          if (current.unavailable.length) throw Error("Reconnect the profile’s unavailable machines to check their spaces.");
+          if (current.blocked) throw Error("Change this profile’s open-space and default assignments before removing it.");
+          if (JSON.stringify(current.closed) !== JSON.stringify(edit.closed))
+            throw Error("The closed-space assignments changed. Reopen the confirmation to review them.");
+          for (const { space, primary, backup } of current.closed) {
+            const scope = cfg.spaces[space];
+            if (primary) delete scope.roleProfile;
+            if (backup) scope.backup = {};
+          }
           delete rows[edit.id];
           return;
         }
@@ -124,12 +154,13 @@ export function roleProfileSection(view, t, cx) {
   const rows = Object.entries(profiles(view.cfg)).filter(([, row]) => isRecord(row))
     .sort(([, a], [, b]) => nameOf(a).localeCompare(nameOf(b)));
   const busy = Boolean(view.roleProfileBusy);
+  const layout = assignmentLayout();
   return v_flex().gap(10).py(8)
     .child(h_flex().items_center().gap(8)
       .child(button("role-profile-add", "Add profile…", { kind: "primary", disabled: busy, onClick: (_e, cx) => begin(view, "add", null, cx) })))
     .when(rows.length === 0, el => el.child(hint(t, "Create a profile to share role settings across spaces.")))
     .children(rows.map(([id, row]) => {
-      const usage = usedBy(view.cfg, id);
+      const assigned = assignments(view.cfg, id, layout), usage = usedBy(assigned);
       return v_flex().gap(6).py(10).border_b_1().border_color(t.input)
         .child(h_flex().gap(8).items_center().justify_between().child(title(nameOf(row) || "Unnamed profile"))
           .when(Boolean(usage), el => el.child(hint(t, usage))))
@@ -142,7 +173,7 @@ export function roleProfileSection(view, t, cx) {
         .child(h_flex().gap(6).flex_wrap()
           .child(button(`role-profile-edit-${id}`, "Edit…", { disabled: busy, onClick: (_e, cx) => begin(view, "edit", id, cx) }))
           .child(button(`role-profile-copy-${id}`, "Copy…", { disabled: busy, onClick: (_e, cx) => begin(view, "copy", id, cx) }))
-          .child(button(`role-profile-remove-${id}`, "Remove…", { disabled: busy || Boolean(usage), onClick: (_e, cx) => begin(view, "remove", id, cx) })));
+          .child(button(`role-profile-remove-${id}`, "Remove…", { disabled: busy || assigned.blocked, onClick: (_e, cx) => begin(view, "remove", id, cx) })));
     }));
 }
 
@@ -202,7 +233,12 @@ export function roleProfileDialog(view, t, cx) {
       .on_click((_e, cx) => cx.stop_propagation())
       .child(div().id("role-profile-form-scroll").min_h(0).overflow_y_scrollbar()
         .when(!remove, el => el.flex_1())
-        .child(remove ? title(`Remove ${nameOf(edit.original) || "this profile"}?`) : profileForm(view, t, cx, edit, busy)))
+        .child(remove ? v_flex().gap(8).child(title(`Remove ${nameOf(edit.original) || "this profile"}?`))
+          .when(edit.closed.length > 0, el => el
+            .child(hint(t, "This clears the profile from these closed spaces and turns off their backups that use it."))
+            .child(v_flex().id("role-profile-closed-assignments").max_h(200).overflow_y_scrollbar()
+              .children(edit.closed.map(row => hint(t, `${row.name}${row.backup && !row.primary ? " · Backup" : ""}`)))))
+          : profileForm(view, t, cx, edit, busy)))
       .when(Boolean(view.roleProfileError), el => el.child(hint(t, view.roleProfileError)))
       .child(h_flex().gap(8)
         .child(button("role-profile-save", remove ? "Remove" : "Save", { kind: "primary", disabled: busy, onClick: (_e, cx) => save(view, edit, cx) }))

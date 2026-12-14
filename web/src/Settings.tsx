@@ -676,7 +676,7 @@ function CopyButton({ text }: { text: string }) {
 }
 
 /** a value set here that is what the row would follow anyway unsets it: it follows again */
-const follows = (row: SettingRow, value: string) => (row.inherits && value === row.inherits.value ? null : value)
+const follows = (row: SettingRow, value: string) => (row.key !== 'backup.agent' && row.inherits && value === row.inherits.value ? null : value)
 
 /** the rows whose few short choices sit side by side, as the window's segmented controls */
 const SEGMENTS = new Set(['notify', 'tasks.merge', 'tasks.review_rounds', 'tasks.must_fix', 'tasks.archive_after', 'autopilot.events'])

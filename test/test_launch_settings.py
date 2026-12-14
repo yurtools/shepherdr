@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'mods/tasks/bin'))
-from herdr_task import settings as S, launch as L, commands as C, revive, takeover
+from herdr_task import settings as S, launch as L, commands as C, revive, takeover, backups
 from herdr_task.base import Fail
 
 
@@ -46,6 +46,7 @@ class LaunchSettings(unittest.TestCase):
         self.task = {'id': 1, 'title': 'fixture', 'space': 'sp1', 'mode': 'here', 'agents': []}
         self.save()
         for p in (mock.patch.object(S, 'SETTINGS', str(self.file)),
+                  mock.patch.object(takeover, 'BACKUP_USED', str(self.root / '.backup-used.json')),
                   mock.patch.dict(os.environ, {'HERDR_APP_HOME': str(self.app),'PATH':str(self.root)+os.pathsep+os.environ['PATH']})):
             p.start(); self.addCleanup(p.stop)
 
@@ -141,12 +142,63 @@ class LaunchSettings(unittest.TestCase):
         plain = S.reviewer_command('codex')
         self.assertEqual(self.execute(shlex.split(plain))['home'], str(Path(S.HOME) / '.codex'))
 
-    def test_backup_honors_its_complete_selection(self):
-        self.cfg['everywhere']['backup'] = {'agent': 'codex', 'profile': 'two', 'model': 'backup-model', 'fast': True}
+    def backup_profile(self):
+        self.cfg['roleProfiles'] = {'backup-profile': {'name': 'Recovery', 'approvals': {}, 'roles': {
+            **dict.fromkeys(S.PROFILE_ROLES), 'worker': {'agent': 'codex', 'profile': 'two', 'model': 'backup-model', 'fast': True}}}}
+        self.cfg['everywhere']['backup'] = {'roleProfile': 'backup-profile', 'arm': 'first'}
         self.save()
-        argv = takeover.backup_argv(self.s, self.task, 'codex')
+
+    def test_backup_honors_its_complete_selection_and_never_uses_the_same_account(self):
+        self.assertEqual(takeover.backup_for(self.s, self.task, 'sp1', 'claude'), (None, 'backup is off'))
+        self.backup_profile()
+        primary = S.argv_for({'agent': 'codex'})
+        selected, why = takeover.backup_for(self.s, self.task, 'sp1', 'codex', primary)
+        self.assertIsNone(why)
+        argv, kind, arm = selected
+        self.assertEqual((kind, arm), ('codex', 'first'))
         self.assertEqual(self.execute(argv)['home'], str(self.account))
         self.assertIn('backup-model', argv)
+        self.assertEqual(takeover.backup_for(self.s, self.task, 'sp1', 'codex', argv), (None, 'backup uses the same account'))
+        self.assertEqual(takeover.backup_for(self.s, self.task, 'sp1', 'codex'), (None, 'worker account could not be verified'))
+
+    def test_recent_spaces_prefer_an_actual_close_path_and_include_earlier_backups(self):
+        backup = self.root / '2026-12-14T14-00-00Z'
+        backup.mkdir()
+        (backup / 'this-computer.json').write_text(json.dumps({'machine': None, 'doc': {'spaces': [
+            {'id': 'sp1', 'name': 'Before move', 'folder': '/before'}, {'id': 'sp2', 'name': 'Old', 'folder': '/older'}]}}))
+        (self.root / 'space-log.jsonl').write_text(json.dumps({
+            'action': 'close', 'machine': None, 'space': 'sp1', 'name': 'Moved', 'folder': '/after'}) + '\n')
+        cfg = {'spaces': {'sp1': {'name': 'Stale settings', 'folder': '/stale'},
+                          'sp3': {'name': 'Saved settings only', 'folder': '/saved'},
+                          'other/sp3': {'name': 'Linked settings', 'folder': '/linked'}}}
+        rows = backups.recent_spaces(root=self.root, cfg=cfg)
+        self.assertEqual([(r['space'], r['name'], r['folder']) for r in rows],
+                         [('sp1', 'Moved', '/after'), ('sp2', 'Old', '/older'), ('sp3', 'Saved settings only', '/saved')])
+        self.assertEqual([r['space'] for r in backups.recent_spaces('other', self.root, cfg)], ['other/sp3'])
+
+    def test_takeover_uses_the_selection_once_for_this_space(self):
+        self.backup_profile()
+        self.task['agents'] = [{'address': 't-old', 'argv': S.argv_for({'agent': 'codex'}), 'agent': 'codex'}]
+        self.s.ref = lambda t: 'TEST#1'
+        worker = {'address': 't-old', 'labels': {'herdr.task.space': 'sp1', 'herdr.agent': 'codex'}}
+        with mock.patch.object(takeover.admission, 'prepared_terminal', return_value=False), \
+             mock.patch.object(takeover.admission, 'prepared_worker', return_value=False), \
+             mock.patch.object(takeover, 'task_parent', return_value=None), \
+             mock.patch.object(takeover, 'handover', return_value='handover'), \
+             mock.patch.object(takeover, 'brief', return_value='brief'), \
+             mock.patch.object(takeover, 'launch', return_value={'address': 't-new'}) as launch, \
+             mock.patch.object(takeover, 'stop_note'), mock.patch.object(takeover, 'run') as run:
+            report = {}
+            self.assertIsNone(takeover.takeover.__wrapped__(self.s, self.task, worker, {'reason': 'Out of allowance'}, None, report))
+            self.assertIn('CODEX_HOME=' + str(self.account), launch.call_args.args[2])
+            run.assert_called_once_with(['hc', 'kill', 't-old'])
+            self.assertEqual(self.task['backup']['state'], 'started')
+            self.assertEqual(takeover.used_backups(), {'sp1': 'first'})
+            self.assertEqual(takeover.backup_for(self.s, self.task, 'sp1', 'claude'), (None, 'backup already used for this space'))
+            self.assertIsNotNone(takeover.backup_for(self.s, self.task, 'sp2', 'claude')[0])
+            self.cfg['spaces']['sp1']['backup'] = {'roleProfile': 'backup-profile', 'arm': 'second'}
+            self.save()
+            self.assertIsNotNone(takeover.backup_for(self.s, self.task, 'sp1', 'claude')[0])
 
     def test_saved_session_keeps_account_and_new_account_gets_a_handoff(self):
         old = S.argv_for({'agent': 'codex', 'profile': 'two'})

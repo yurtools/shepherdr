@@ -54,7 +54,7 @@ import { dirs } from "./dirs.js";
 // into its starting prompt; Herdr runs nothing itself.
 import { SECTIONS, ROLES, NOTES, MERGE, MUST_FIX, ROUNDS, ARCHIVE, ABOUT, BACKUP, REACTIONS, upgradeReactions, NOTIFY_ABOUT, TITLE, SPACE_TITLE,
   EVERYWHERE, CHANGED_HERE, RESET, EDIT_INSTRUCTIONS, USE_OTHER_CLI, LOADING_AGENTS, SAVED, sameAs as sameAsWords,
-  spacesOwn, otherCliWords, backupProblem, notifyMachineAbout, machineLabel, TASK_ROWS, LEVEL } from "./core/settings.js";
+  spacesOwn, otherCliWords, notifyMachineAbout, machineLabel, TASK_ROWS, LEVEL } from "./core/settings.js";
 
 const I = (name) => `mods/shepherdr-settings/${name}.svg`;
 // A page's title, and a Tasks row's (by its key, section.field).
@@ -63,7 +63,6 @@ const rowTitle = (key) => TASK_ROWS.find(([s, f]) => `${s}.${f}` === key)[2];
 // Pages that moved: older openers still name them.
 const MOVED = { layout: "window", instructions: "agents", automations: "tasks" };
 const TEMPLATES = () => `${home()}/.config/herdr-core/templates`;
-const CLI_CHECK = () => dirs()["cli-check"];
 const tilde = (p) => (p && p.startsWith(home() + "/") ? "~" + p.slice(home().length) : p ?? "");
 const machineKeys = () => [LOCAL_MACHINE, ...machines().filter((m) => m.name && !m.temporary).map((m) => m.name)];
 const spaceById = (id) => spaces().find((s) => s.id === id);
@@ -165,6 +164,7 @@ export default class ShepherdrSettings extends View {
     this.profileEvent = shared('settings.role-profiles.changed');
     cx.timer.every(2000, cx => {
       this.refreshRoleChoices(cx);
+      this.refreshBackupStatus(cx);
       const event=shared('settings.role-profiles.changed');
       if(event===this.profileEvent||this.roleScopeBusy||this.profileSelectionBusy)return;
       this.profileEvent=event;
@@ -185,8 +185,6 @@ export default class ShepherdrSettings extends View {
     try { this.cfg = this.raw ? JSON.parse(this.raw) : {}; } catch { this.cfg = {}; }
     // SHEP-42's assistant.reactions read as agents.reactions: the next change writes it there
     upgradeReactions(this.cfg);
-    // Each machine's CLIs, installed and signed in: herdr-task's scheduler checks every 15 minutes.
-    try { this.clis = JSON.parse((await readTextFile(CLI_CHECK())) ?? "{}")?.machines ?? {}; } catch { this.clis = {}; }
   }
 
   // Changes the file as an agent would: read, change, write only if nobody changed it meanwhile.
@@ -337,6 +335,7 @@ export default class ShepherdrSettings extends View {
     const saving = Promise.all([this.flushNotes(), flushSpaceInstructions(this), autopilotFlush(this), approvalsFlush(this)]);
     this.promptScope=null;this.promptOpen=null;
     this.profileSelectOpen=false;this.profileSelectionError=null;
+    this.backupOpen = false;
     this.scope = id;
     const revision = ++this.scopeRevision;
     this.roleScopeBusy = true;
@@ -710,28 +709,67 @@ export default class ShepherdrSettings extends View {
       toggleSwitch("reactions", on, (next, _e, cx) => this.set("agents", "reactions", next, cx)), this.scoped("agents", "reactions"));
   }
 
-  // Backup (herdr-task's takeover.py): the other CLI takes over a task, once, when its agent
-  // can't go on. One switch: on is unset (the other CLI), off is "off". A value set before to a
-  // named CLI still applies, and shows as on. A machine where the other CLI can't is one dim line.
+  backupPick() { return this.chain("backup", null).find(x => x.value !== undefined)?.value ?? {}; }
+
+  refreshBackupStatus(cx) {
+    const scope = this.scope, pick = this.backupPick();
+    if (!scope || !pick.arm || this.roleScopeBusy || this.section !== "agents") return;
+    const target = this.roleChoiceTarget();
+    if (target.layout !== "ready" || this.backupStatusRead) return;
+    this.backupStatusRead = true;
+    cx.spawn(async cx => {
+      try {
+        const r = await exec("herdr-task", ["backup-status", "--space", scope.split("/").at(-1)], { on: target.machine, timeout: 4000 });
+        if (r.code !== 0 || this.scope !== scope || this.roleChoiceTarget().key !== target.key) return;
+        const { used } = JSON.parse(r.stdout);
+        if (used !== null && typeof used !== "string") return;
+        if (this.backupStatus?.scope !== scope || this.backupStatus?.used !== used) {
+          this.backupStatus = { scope, used }; cx.notify();
+        }
+      } catch {} finally { this.backupStatusRead = false; }
+    });
+  }
+
   backupRow(t) {
-    const chain = this.chain("backup", "agent");
-    const value = chain.find((x) => x.value !== undefined)?.value ?? null;
-    const on = value !== "off";
-    const other = value && value !== "off" ? value : this.otherCli();
-    // The machines this scope reaches (the check names this computer ""): all of them for Everywhere.
-    const m = this.scope ? machineOfSpace(this.scope) : null;
-    const problem = on ? backupProblem(this.clis, m, other) : "";
-    const about = BACKUP.about;
-    // Turning it on follows what it would get anyway when that is on, else names the other CLI.
-    const flip = (_next, _e, cx) => {
-      if (on) return this.set("backup", "agent", "off", cx);
-      const inh = this.inherited("backup", "agent").value;
-      this.set("backup", "agent", inh !== "off" ? inh : this.otherCli(), cx);
+    const pick = this.backupPick(), registry = this.cfg.roleProfiles ?? {};
+    const consumed = !!pick.arm && this.backupStatus?.scope === this.scope && this.backupStatus.used === pick.arm;
+    const selected = !consumed && pick.arm ? registry[pick.roleProfile] : null;
+    const label = selected?.name ?? (pick.roleProfile && !consumed ? "Unavailable profile" : "Off");
+    const worker = selected?.roles?.worker ?? selected?.roles?.coordinator;
+    const problem = consumed ? "Backup was used. Choose a profile to enable it again."
+      : worker ? models.choiceIssue(this.data, worker) : "";
+    const profiles = Object.entries(registry).filter(([, p]) => typeof p?.name === "string")
+      .sort(([, a], [, b]) => a.name.localeCompare(b.name));
+    const choose = (id, cx) => {
+      this.backupOpen = false;
+      const scope = this.scope;
+      this.changeProfileSelection(next => {
+        if (id) {
+          const profile = selectedRoleProfile({ roleProfiles: next.roleProfiles, everywhere: { roleProfile: id } }, null);
+          if (!(profile.roles.worker ?? profile.roles.coordinator)?.profile) throw Error("Set a registered Worker account in this Agent Profile.");
+        }
+        this.target(next, scope).backup = id ? { roleProfile: id, arm: randomUUID() } : {};
+      }, cx);
     };
-    return this.row(t, BACKUP.title, problem ? v_flex().gap(2)
-      .child(div().text_size(TEXT.label).line_height("17px").text_color(t.dim).child(about))
-      .child(div().text_size(TEXT.label).line_height("17px").text_color(t.dim).child(problem)) : about,
-      toggleSwitch("backup", on, flip), this.scoped("backup", "agent"));
+    const about = "An Agent Profile supplies the Worker account and model for one takeover.";
+    return v_flex().w_full()
+      .child(this.row(t, BACKUP.title, problem ? v_flex().gap(2)
+        .child(div().text_size(TEXT.label).text_color(t.dim).child(about))
+        .child(div().text_size(TEXT.label).text_color(t.dim).child(problem)) : about,
+        button("backup-picker", `${label} ⌄`, { disabled: this.roleScopeBusy || this.profileSelectionBusy, onClick: (_e, cx) => {
+          this.backupOpen = !this.backupOpen; this.refreshBackupStatus(cx); cx.notify();
+        } }),
+        this.scoped("backup", null)))
+      .when(Boolean(this.backupOpen), el => el.child(div().relative().mb(6).rounded(RADIUS.card).border_1().border_color(t.input)
+        .child(v_flex().id("backup-options").max_h(260).overflow_y_scroll().p(5).pr(10).gap(3)
+          .child(menuRow("backup-off", "Off", { check: !selected, onClick: (_e, cx) => choose(null, cx) }))
+          .children(profiles.map(([id, profile]) => {
+            const role = profile.roles?.worker ?? profile.roles?.coordinator;
+            return menuRow(`backup-profile-${id}`, profile.name, { check: !!selected && id === pick.roleProfile,
+              hint: role?.profile ? role.model || null : "Set a Worker account", disabled: this.roleScopeBusy || !role?.profile,
+              onClick: (_e, cx) => choose(id, cx) });
+          })))
+        .child(Scrollbar.vertical("backup-options").absolute().inset_0())));
   }
 
   tasks(t) {

@@ -11,6 +11,7 @@ import { appHome, exec, spaces } from "herdr";
 // action: "close" | "rename"; id: the space (remote ones "vm/sp…"); by: what did it, in words.
 export function logSpace(action, id, by, extra = {}) {
   const s = spaces().find((x) => x.id === id);
-  const line = JSON.stringify({ at: new Date().toISOString(), machine: s?.machine ?? null, space: id, name: s?.name ?? null, action, ...extra, by });
+  const line = JSON.stringify({ at: new Date().toISOString(), machine: s?.machine ?? null, space: id, name: s?.name ?? null,
+    ...(action === 'close' && s?.folder ? { folder: s.folder } : {}), action, ...extra, by });
   exec("sh", ["-c", 'mkdir -p "$1" && printf "%s\\n" "$2" >> "$1/space-log.jsonl"', "spacelog", `${appHome()}/data/backups`, line]).catch(() => {});
 }

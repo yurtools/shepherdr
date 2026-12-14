@@ -21,10 +21,11 @@ from .commands import (
     cmd_switch, cmd_unarchive, cmd_where,
 )
 from .tick import cmd_tick
-from .backups import cmd_backup, cmd_restore_spaces
+from .backups import cmd_backup, cmd_recent_spaces, cmd_restore_spaces
 from .automations import auto_list, cmd_auto, cmd_scheduler, cmd_track, EVENTS, HOW
 from .machines import cmd_assistants, cmd_machines, cmd_sync_auto, cmd_tell
 from .autopilot import cmd_autopilot, cmd_complete, cmd_progress
+from .takeover import cmd_backup_status
 from .home import cmd_home
 from .assistant_settings import cmd_session_note
 from .feedback import cmd_feedback
@@ -470,6 +471,12 @@ def main():
     auto_cmd("feed", "this folder's tasks as events read them, as JSON (asked by another machine's --from)", id=False)
     auto_cmd("pause", "stop it firing")
     auto_cmd("resume", "let it fire again")
+    backup_status = sub.add_parser("backup-status", help="show the backup selection already used in a space")
+    backup_status.add_argument("--space", required=True)
+    backup_status.set_defaults(fn=cmd_backup_status)
+    recent = sub.add_parser("recent-spaces", help="list space folders from the close log and recent layout backups")
+    recent.add_argument("--machine")
+    recent.set_defaults(fn=cmd_recent_spaces)
     ap = sub.add_parser("autopilot", help="a space's Assistant woken on a schedule or by events, with the heartbeat "
                         "(Everywhere's schedule, events and heartbeat, unless a space sets its own; each space switches it on)").add_subparsers(dest="autopilot")
 

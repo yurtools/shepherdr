@@ -5,6 +5,7 @@ import {spaceInstructions} from '../core/instructions.js';
 // Levels as the window's scopes: Everywhere ("everywhere"), a space ("spaces"[its id], with its repo folder, which is
 // how herdr-task finds it), and for the Machines page each machine ("machines"[its name, "local" here]).
 import { existsSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { HOME, settingsFile, where, writableSettings } from "./paths.ts";
 import * as C from "../core/settings.js";
@@ -16,15 +17,13 @@ import { PROFILE_ROLES, PROFILE_APPROVALS, roleProfileId, selectedRoleProfile } 
 import type { SettingRow, SettingSection } from "../web/shared/types.ts";
 
 const { TASK_ROWS, DEFAULTS, wordFor, valueFor, ROLES: CORE_ROLES, NOTES: CORE_NOTES, ABOUT, BACKUP, REACTIONS, SUGGESTIONS, FEEDBACK, feedbackRepo, upgradeReactions, BASE, BRANCH, branchPattern, MACHINES, OLD_NAMES, SECTIONS,
-  WEB, modelLabel, roleSel, otherCli, otherCliWords, backupProblem, homeAbout, webState, fromWord, LOADING_AGENTS, RESET, machineLabel } = C as any;
+  WEB, modelLabel, roleSel, otherCli, otherCliWords, homeAbout, webState, fromWord, LOADING_AGENTS, RESET, machineLabel } = C as any;
 const AP = APc as any;
 /** Autopilot as Everywhere has it now (herdr-task's view: what Settings keeps, else what it kept before, else the
  *  defaults): its schedule's words, events, heartbeat words and what wakes it in plain words */
 export type PilotEverywhere = { every: string | null; events: string[]; words: string; trigger?: string };
 const { HOLD } = M as any;
 const TEMPLATES = join(HOME, ".config", "herdr-core", "templates");
-// herdr-task's check of each machine's CLIs (installed, signed in), and its home round (each machine's home space)
-const CLI_CHECK = where()["cli-check"];
 const HOME_ROUND = join(where().tasks, ".home.json");
 const LOCAL = "local";
 const { SERVE } = HC as any;
@@ -176,10 +175,10 @@ export class Settings {
     this.host = host;
     this.scopes = spaces;
     this.machineNames = machines;
-    // herdr-task's CLI check and home round, read again at most every 10 s (the snapshot is built often)
+    // Owner-local state is read at most every 10 s (the snapshot is built often).
     if (Date.now() - this.readAt > 10_000) {
       this.readAt = Date.now();
-      this.checks = readJson(CLI_CHECK)?.machines ?? {};
+      this.usedBackups = readJson(join(where().tasks, ".backup-used.json")) ?? {};
       this.homes = readJson(HOME_ROUND)?.machines ?? {};
     }
     const out: SettingSection[] = [];
@@ -189,7 +188,7 @@ export class Settings {
     out.push(this.web(typeof web === "string" ? { on: true, link: web, why: null } : web ?? { on: true, link: null, why: "Tailscale isn't running here" }));
     return out;
   }
-  private checks: Record<string, any> = {};
+  private usedBackups: Record<string, string> = {};
   private readAt = 0;
   private homes: Record<string, any> | null = null;
 
@@ -250,13 +249,15 @@ export class Settings {
           ...this.follows(s, p, button, r.id, null),
         }), ...(s ? {} : { file: r.file }) } as SettingRow;
     });
-    // Backup: the other CLI takes over a task once when its agent can't go on (on: unset or a CLI; off: "off"); a
-    // machine where the other CLI can't is one more line under it
-    const b = this.pick(scope, "backup", "agent");
-    const on = b.value !== "off";
-    const problem = on ? backupProblem(this.checks, s ? b.machine : null, b.value && b.value !== "off" ? b.value : otherCli(worker)) : "";
-    rows.push({ label: BACKUP.title, key: "backup.agent", value: ON(on), options: ["on", "off"], hint: problem ? `${BACKUP.about}\n${problem}` : BACKUP.about,
-      ...this.follows(s, b, (v) => ON(v !== "off"), "backup", "agent") });
+    const backup = this.pick(scope, "backup", null);
+    const name = (pick: any) => pick?.arm && this.file.roleProfiles?.[pick.roleProfile]?.name;
+    const selected = name(backup.value);
+    const used = scope && !s?.machine && backup.value?.arm && this.usedBackups[scope] === backup.value.arm;
+    rows.push({ label: BACKUP.title, key: "backup.agent", value: selected && !used ? `Profile · ${selected}` : "Off",
+      options: ["Off", ...Object.values(this.file.roleProfiles ?? {}).filter((p: any) =>
+        typeof p?.name === "string" && (p.roles?.worker ?? p.roles?.coordinator)?.profile).map((p: any) => `Profile · ${p.name}`).sort()],
+      hint: used ? "Backup was used. Choose a profile to enable it again." : "An Agent Profile supplies the Worker account and model for one takeover.",
+      ...this.follows(s, backup, v => name(v) ? `Profile · ${name(v)}` : "Off", "backup", null) });
     // Reactions, for every agent: each reacts to some of your messages with an emoji (herdr-task's reactions.py)
     const re = this.pick(scope, "agents", "reactions");
     rows.push({ label: REACTIONS.title, key: "agents.reactions", value: ON(re.value !== false), options: ["on", "off"], hint: REACTIONS.about,
@@ -541,10 +542,15 @@ export class Settings {
       if (repo === null) throw new Error(FEEDBACK.bad);
       put("agents", "feedback_repo", repo || null);
     } else if (key === "backup.agent") {
-      // off is "off"; on follows what it would get anyway when that is on, else names the other CLI (as the window's)
-      const parent = space ? file.everywhere?.backup?.agent ?? null : null;
-      const worker = (space ? file.spaces?.[space]?.worker?.agent : null) ?? file.everywhere?.worker?.agent ?? "claude";
-      put("backup", "agent", word === null ? null : word === "off" ? "off" : parent === "off" ? (worker === "codex" ? "claude" : "codex") : null);
+      if (word === null) put("backup", null, null);
+      else if (word === "Off" || word === "off") put("backup", null, {});
+      else {
+        const entry = Object.entries(file.roleProfiles ?? {}).find(([, p]: [string, any]) => word === `Profile · ${p?.name}`);
+        if (!entry) throw new Error("Choose an Agent Profile for backup.");
+        const profile = selectedRoleProfile({ roleProfiles: file.roleProfiles, everywhere: { roleProfile: entry[0] } }, null);
+        if (!(profile.roles.worker ?? profile.roles.coordinator)?.profile) throw new Error("Set a registered Worker account in this Agent Profile.");
+        put("backup", null, { roleProfile: entry[0], arm: randomUUID() });
+      }
     } else throw new Error("That setting can't be changed here.");
 
     writeSettings(next,file,roleTarget);

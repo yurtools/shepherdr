@@ -9,7 +9,9 @@ const field = { new: () => {
 } };
 mock.module("gpui-kit", () => fakeGpuiKit());
 mock.module("gpui-base", () => fakeGpuiBase({ InputState: field, TextareaState: field }));
-mock.module("herdr", () => fakeHerdr({ theme: () => new Proxy({}, { get: () => "#445566" }) }));
+let openSpaces: { id: string }[] = [];
+mock.module("herdr", () => fakeHerdr({ theme: () => new Proxy({}, { get: () => "#445566" }),
+  spaces: () => openSpaces, machines: () => [{ name: null, layout: "ready" }, { name: "linked", layout: "offline" }] }));
 
 const { roleProfileDialog, roleProfileSection } = await import("../../mods/shepherdr-settings/role-profile-section.js");
 const pick = { agent: "codex", profile: "account-two", installation: "builtin-codex", model: "fixture-model", effort: "high", fast: false, perm: "auto" };
@@ -33,6 +35,7 @@ const click = async (id: string) => { handler(byId(id), "on_click")!({}, cx); aw
 
 beforeEach(() => {
   pending = [];
+  openSpaces = [];
   view = {
     data,
     cfg: { roleProfiles: { team: structuredClone(row) }, everywhere: {}, spaces: {} },
@@ -80,9 +83,36 @@ test("removal rechecks assignment and leaves a referenced profile intact", async
   render();
   await click("role-profile-remove-team");
   view.cfg.spaces.work = { roleProfile: "team" };
+  openSpaces = [{ id: "work" }];
   render();
   await click("role-profile-save");
-  expect(view.roleProfileError).toBe("Change this profile’s assignments before removing it.");
+  expect(view.roleProfileError).toBe("Change this profile’s open-space and default assignments before removing it.");
   expect(view.cfg.roleProfiles.team).toEqual(row);
   expect(handler(byId("role-profile-remove-team"), "on_click")).toBeUndefined();
+});
+
+test("removal clears closed-space references while retaining their other settings", async () => {
+  const saved = { name: "Old work", folder: "/fixture/old", tasks: { merge: "ask" } };
+  view.cfg.spaces.closed = { ...saved, roleProfile: "team", backup: { roleProfile: "team", arm: "armed" } };
+  render();
+  await click("role-profile-remove-team");
+  expect(view.roleProfileEdit.closed).toEqual([{ space: "closed", name: "Old work", primary: true, backup: true }]);
+  render();
+  await click("role-profile-save");
+  expect(view.cfg.spaces.closed).toEqual({ ...saved, backup: {} });
+  expect(view.cfg.roleProfiles).toEqual({});
+});
+
+test("an offline owner's assignments remain protected and a newly closed assignment requires confirmation", async () => {
+  view.cfg.spaces["linked/work"] = { backup: { roleProfile: "team" } };
+  render();
+  expect(handler(byId("role-profile-remove-team"), "on_click")).toBeUndefined();
+  delete view.cfg.spaces["linked/work"];
+  render();
+  await click("role-profile-remove-team");
+  view.cfg.spaces.closed = { roleProfile: "team" };
+  render();
+  await click("role-profile-save");
+  expect(view.roleProfileError).toBe("The closed-space assignments changed. Reopen the confirmation to review them.");
+  expect(view.cfg.roleProfiles.team).toEqual(row);
 });

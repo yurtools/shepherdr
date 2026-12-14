@@ -13,6 +13,7 @@ import time
 from .base import APP_HOME, Fail, guard, hc_json, not_real, now, SHELLS
 from .store import read_list
 from .output import say
+from .settings import read_settings
 
 
 # ---- backups --------------------------------------------------------------------------------
@@ -82,6 +83,69 @@ def backups():
         return sorted(n for n in os.listdir(BACKUPS) if BACKUP_NAME.match(n) and os.path.isdir(os.path.join(BACKUPS, n)))
     except OSError:
         return []
+
+
+def recent_spaces(machine=None, root=None, cfg=None):
+    """The latest folder and name saved for each space."""
+    if machine and not re.fullmatch(r"[\w.-]+", machine):
+        raise Fail("Invalid machine name")
+    root = root or BACKUPS
+    rows = {}
+
+    def remember(space, stamp):
+        sid, folder = space.get("id"), space.get("folder")
+        if not isinstance(sid, str) or not sid or not isinstance(folder, str) or not (
+                folder.startswith("/") or re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", folder)) or "\0" in folder:
+            return
+        name = space.get("name")
+        full_id = f"{machine}/{sid}" if machine else sid
+        rows.setdefault(full_id, {"space": full_id, "name": name if isinstance(name, str) and name else folder,
+                                   "folder": folder, "at": stamp})
+
+    try:
+        with open(os.path.join(root, "space-log.jsonl"), "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - 524288))
+            if size > 524288:
+                f.readline()
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(row, dict) or row.get("action") != "close" or row.get("machine") != machine:
+            continue
+        sid = row.get("space")
+        if isinstance(sid, str):
+            remember({**row, "id": sid.rsplit("/", 1)[-1]}, row.get("at"))
+
+    try:
+        folders = sorted((name for name in os.listdir(root) if BACKUP_NAME.fullmatch(name)), reverse=True)[:BACKUP_KEEP]
+    except OSError:
+        folders = []
+    for folder in folders:
+        path = os.path.join(root, folder, f"{machine or THIS}.json")
+        snapshot = read_list(path) or {}
+        if not isinstance(snapshot, dict) or snapshot.get("machine") != machine or not isinstance(snapshot.get("doc"), dict):
+            continue
+        saved = snapshot["doc"].get("spaces")
+        for space in saved if isinstance(saved, list) else []:
+            if isinstance(space, dict):
+                remember(space, folder)
+    config = read_settings() if cfg is None else cfg
+    saved = config.get("spaces")
+    for full_id, space in (saved.items() if isinstance(saved, dict) else []):
+        owner, _, sid = full_id.rpartition("/")
+        if (owner or None) == machine and isinstance(space, dict):
+            remember({**space, "id": sid}, None)
+    return list(rows.values())[:200]
+
+
+def cmd_recent_spaces(args):
+    print(json.dumps({"spaces": recent_spaces(args.machine)}))
 
 
 def backup_pass(report=None, force=False):

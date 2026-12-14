@@ -105,14 +105,10 @@ def reactions_on(space=None, d=None):
     return DEFAULTS["agents"]["reactions"]
 
 
-def settings_layers(s, space=None):
+def settings_layers(s, space=None, cfg=None):
     """(Everywhere's, this machine's, this folder's) raw settings, least specific first: the
     folder's are those of the space working in it (--space's when several do)."""
-    try:
-        with open(SETTINGS) as f:
-            d = json.load(f)
-    except (OSError, ValueError):
-        d = {}
+    d = read_settings() if cfg is None else cfg
     spaces = d.get("spaces") or {}
     mine = [v for v in spaces.values() if isinstance(v, dict) and v.get("folder") == s.loc["folder"]]
     # Space identity survives project-root changes and worktrees. Never replace an explicit
@@ -122,13 +118,13 @@ def settings_layers(s, space=None):
     return role_profile_layers(d, (d.get("everywhere") or {}, machine or {}, pick or {}))
 
 
-def settings_for(s, space=None):
+def settings_for(s, space=None, cfg=None):
     """The settings for this folder's tasks: Shepherdr settings' Everywhere, then this machine's,
     then the override of the space working in this folder (--space's when several do): the most
     specific wins. The window no longer writes agent or task values for a machine (only its
     machine-only rows, read by machine_limits/machine_option); ones set before still apply here. Written by the settings window (~/.config/shepherdr/settings.json); herdr-task only
     reads them."""
-    everywhere, machine, pick = settings_layers(s, space)
+    everywhere, machine, pick = settings_layers(s, space, cfg)
     return resolve_layers((everywhere, machine, pick))
 
 

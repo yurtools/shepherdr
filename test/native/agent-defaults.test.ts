@@ -223,6 +223,17 @@ test('folder trust keeps instructions pending across view disposal and sends the
  core.get('t1').status.state='idle';await OtherR.deliverRoleInstructions();await R.deliverRoleInstructions();
  const sends=calls.filter(c=>c[0]==='hc'&&c[1][0]==='send');expect(sends).toHaveLength(1);expect(sends[0][1][2]).toContain('Only this space.');
 });
+test('a retained shell never receives the pending Assistant prompt, and explicit re-open starts fresh',async()=>{
+ sent=false;await R.startRole(spec());
+ const stopped=core.get('t1');
+ stopped.foreground={name:'bash',pid:stopped.pid};stopped.status.state='idle';
+ await R.deliverRoleInstructions();
+ expect(calls.filter(c=>c[0]==='hc'&&c[1][0]==='send')).toEqual([]);
+ const nextSpec={...spec(),stopped};
+ await OtherR.startRole(nextSpec);
+ expect(launches()).toHaveLength(2);
+ expect(launches().at(-1)[1]).not.toContain('resume');
+});
 test('a Feature start retains feature, slot, account, instructions and bounded parent context',async()=>{
  const record={id:'feature-one',name:'Feature one',space:'space',context:'Parent handoff',autoName:true,started:false};
  await R.startRole({...spec(),role:'feature',template:'feature',slot:'feature-feature-one',featureRecord:record});
@@ -312,6 +323,19 @@ function restoredFeature(id:string, stateOfOwner='restart', active=false) {
  return {record,owner,tab,pane,terminal,slot};
 }
 function activate(tab:string){for(const t of ss[0].tabs)t.active=t.id===tab;}
+test('explicitly opening a hidden stopped Terminal Feature starts fresh; its history remains read-only',async()=>{
+ const {record,owner,tab}=restoredFeature('terminal-stopped','shell');
+ record.view='terminal';
+ ss[0].tabs=ss[0].tabs.filter(t=>t.id!==tab);ps=[];
+ featureKeep='pending';
+ await F.openFeatureView(record);
+ expect(launches()).toHaveLength(0);
+ await F.openFeatureView(record,{restartStopped:true});
+ expect(launches()).toHaveLength(1);
+ expect(launches()[0][1]).not.toContain('resume');
+ expect(featureRows[0]).toMatchObject({terminal:'t1',view:'terminal',session:null});
+ expect(owner.labels['herdr.role']).toBe('');
+});
 async function featureWatcher(){
  const timers=new Map<number,any>(),jobs:Promise<any>[]=[],errors:string[]=[];
  const cx:any={timer:{every:(ms:number,f:any)=>timers.set(ms,f)},notify(){},spawn(f:any){const p=Promise.resolve(f(cx));jobs.push(p);return p;}};

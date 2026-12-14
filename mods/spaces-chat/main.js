@@ -37,8 +37,9 @@ import { MachineLinks } from "./machine-links.js";
 import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { connectionRow, LoginBar, openLoginTerminal } from "./machine-connection-row.js";
 import { RebootDialog, rebootButton, rebootScope, readRecordedPreparation, CleanupDialog, cleanupButton, readCleanup, cleanupChange } from "./reboot.js";
+import { RecentSpaces } from "./recent-spaces.js";
 
-const POPUPS = { add: Menu, space: Menu, section: Menu, icon: IconPicker, rename: Rename, machine: MachinePopup, "login-bar": LoginBar, reboot: RebootDialog, "reboot-cleanup": CleanupDialog };
+const POPUPS = { add: Menu, space: Menu, section: Menu, icon: IconPicker, rename: Rename, machine: MachinePopup, "login-bar": LoginBar, reboot: RebootDialog, "reboot-cleanup": CleanupDialog, "recent-spaces": RecentSpaces };
 
 // Spaces with agents showing as a chat counted in their status.
 const spaces = spacesWithChats;

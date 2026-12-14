@@ -1,6 +1,6 @@
 import { agentRegistrySection, agentRegistryDialog } from "./agent-registry-section.js";
 import { roleProfileSection, roleProfileDialog } from "./role-profile-section.js";
-import { migrateRoleProfiles, roleProfileId, selectedRoleProfile } from "./core/role-profiles.js";
+import { migrateRoleProfiles, profileNameKey, roleProfileId, selectedRoleProfile } from "./core/role-profiles.js";
 import { randomUUID } from "crypto";
 import {initFolderEditor,resetFolderEditor,projectFolderEditor} from './project-folder-editor.js';
 import {projectFolder} from './project-folder.js';
@@ -104,6 +104,8 @@ export default class ShepherdrSettings extends View {
     this.levelOpen = false;
     this.levelFind = InputState.new({ placeholder: LEVEL.find });
     this.levelFind.on("change", (_e, cx) => cx.notify());
+    this.profileFind = InputState.new({ placeholder: "Find a profile by name" });
+    this.profileFind.on("change", (_e, cx) => cx.notify());
     this.kept = {}; // machine -> true: it keeps its own settings file, so pushes skip it
     this.cfg = {};
     this.raw = null;
@@ -635,7 +637,10 @@ export default class ShepherdrSettings extends View {
 
   profileSelector(t) {
     const scope=this.scope, id=roleProfileId(this.cfg,scope);
-    const profiles=Object.entries(this.cfg.roleProfiles??{}).filter(([,row])=>typeof row?.name==='string');
+    const profiles = Object.entries(this.cfg.roleProfiles ?? {}).filter(([, row]) => typeof row?.name === 'string')
+      .sort(([, a], [, b]) => a.name.localeCompare(b.name));
+    const query = this.profileSelectOpen ? profileNameKey(this.profileFind.value()) : '';
+    const shown = query ? profiles.filter(([, row]) => profileNameKey(row.name).includes(query)) : profiles;
     let selected=null;
     try { selected=selectedRoleProfile(this.cfg,scope); } catch {}
     const disabled=this.roleScopeBusy||!!this.profileSelectionBusy;
@@ -652,15 +657,33 @@ export default class ShepherdrSettings extends View {
     };
     const follows=scope&&!this.cfg.spaces?.[scope]?.roleProfile;
     const label=selected ? `${selected.name}${follows?' · Shepherdr default':''}` : id ? 'Unavailable profile' : 'Choose a profile';
+    const toggle = (_e, cx) => {
+      this.profileSelectOpen = !this.profileSelectOpen;
+      if (this.profileSelectOpen) {
+        this.profileFind.set_value('');
+        this.profileFind.focus();
+      }
+      cx.notify();
+    };
     return v_flex().w_full().gap(4)
       .child(this.row(t,scope?'Agent Profile':'Default Agent Profile',scope?'Applies to all four roles in this space.':'Applies to spaces that follow the default.',
         h_flex().gap(8).flex_wrap()
-          .when(profiles.length>0, el=>el.child(button('role-profile-selector',label,{disabled,onClick:(_e,cx)=>{this.profileSelectOpen=!this.profileSelectOpen;cx.notify();}})))
+          .when(profiles.length>0, el=>el.child(button('role-profile-selector',label,{disabled,onClick:toggle})))
           .when(!this.cfg.everywhere?.roleProfile,el=>el.child(button('role-profile-migrate','Convert current settings',{disabled,onClick:(_e,cx)=>this.migrateProfiles(cx)})))
           .child(button('role-profile-manager','Manage profiles…',{disabled,onClick:manage}))))
-      .when(this.profileSelectOpen,el=>el.child(v_flex().id('role-profile-options').max_h(240).overflow_y_scrollbar().gap(3).p(5)
-        .when(!!scope&&!!this.cfg.everywhere?.roleProfile,menu=>menu.child(menuRow('role-profile-default','Use Shepherdr default',{check:!!follows,onClick:(_e,cx)=>choose(null,cx)})))
-        .children(profiles.map(([pid,row])=>menuRow(`role-profile-use-${pid}`,row.name,{check:pid===id&&!follows,onClick:(_e,cx)=>choose(pid,cx)})))))
+      .when(this.profileSelectOpen, el => el.child(v_flex().gap(4).p(6).rounded(RADIUS.card).border_1().border_color(t.input)
+        .child(h_flex().gap(8).items_center()
+          .child(div().flex_1().min_w(0).child(Input.new(this.profileFind).w_full()))
+          .child(div().flex_none().text_size(TEXT.label).text_color(t.muted)
+            .child(query ? `${shown.length} of ${profiles.length}` : `${profiles.length} ${profiles.length === 1 ? 'profile' : 'profiles'}`)))
+        .when(!query && !!scope && !!this.cfg.everywhere?.roleProfile, menu => menu.child(menuRow('role-profile-default', 'Use Shepherdr default',
+          { check: !!follows, disabled, onClick: (_e, cx) => choose(null, cx) })))
+        .when(!shown.length, menu => menu.child(div().p(8).text_size(TEXT.label).text_color(t.muted).child('No matching profiles')))
+        .when(!!shown.length, menu => menu.child(div().relative()
+          .child(v_flex().id('role-profile-options').max_h(240).overflow_y_scroll().gap(3).pr(9)
+            .children(shown.map(([pid, row]) => menuRow(`role-profile-use-${pid}`, row.name,
+              { check: pid === id && !follows, disabled, onClick: (_e, cx) => choose(pid, cx) }))))
+          .child(Scrollbar.vertical('role-profile-options').absolute().inset_0())))))
       .when(!!this.profileSelectionError,el=>el.child(div().text_size(TEXT.label).text_color(t.dim).child(this.profileSelectionError)));
   }
 

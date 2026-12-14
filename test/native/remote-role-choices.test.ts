@@ -123,6 +123,29 @@ const t:any=new Proxy({},{get:()=> '#404040'});
 function texts(e:any):string[]{return typeof e==='string'?[e]:e?.kids?.flatMap(texts)??[];}
 const request=(settings:any,space=manager)=>({slot:'assistant-'+space.machine,space,folder:space.folder,role:'coordinator',template:'assistant',settings});
 
+test('an open space can find and assign a profile saved after the first page of choices',async()=>{
+ const roleProfile=(name:string)=>({name,roles:{coordinator:null,feature:null,worker:null,reviewer:null},approvals:{}});
+ cfg.roleProfiles=Object.fromEntries(Array.from({length:10},(_,i)=>[`existing-${i}`,roleProfile(`Existing ${i}`)]));
+ cfg.everywhere.roleProfile='existing-0';
+ const {view,settle,cx,ticks}=begin(local.id);await settle();
+ const draw=()=>{built.length=0;return view.profileSelector(t);};
+ draw();handler(byId('role-profile-selector')!,'on_click')!({},cx);
+ expect(texts(draw())).toContain('10 profiles');
+ cfg.roleProfiles.new=roleProfile('New account setup');
+ state.set('settings.role-profiles.changed','new profile');
+ ticks.forEach(tick=>tick(cx));await settle();
+ expect(texts(draw())).toContain('11 profiles');
+ view.profileFind={value:()=> '  NEW account  '};
+ const matching=texts(draw());
+ expect(matching).toContain('1 of 11');
+ expect(matching).toContain('New account setup');
+ expect(matching).not.toContain('Existing 9');
+ handler(byId('role-profile-use-new')!,'on_click')!({},cx);await settle();
+ expect(cfg.spaces[local.id].roleProfile).toBe('new');
+ expect(cfg.everywhere.roleProfile).toBe('existing-0');
+ expect(calls.filter(c=>c[0]==='catalog')).toEqual([['catalog',null]]);
+});
+
 test('missing account is visible, cancellation makes no write, explicit primary selection repairs only this role',async()=>{
  const {view,settle,cx,after}=begin();await settle();
  const c=view.roles.coordinator;

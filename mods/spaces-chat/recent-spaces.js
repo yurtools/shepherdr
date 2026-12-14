@@ -155,7 +155,7 @@ export class RecentSpaces {
           .filter(Boolean).join(' · ');
         return v_flex().id(`closed-space-${row.space}`).rounded(RADIUS.card).px(8).py(5).gap(3).flex_none()
           .child(h_flex().items_center().gap(4)
-            .child(div().flex_1().min_w(0).truncate().tooltip(row.name).child(row.name))
+            .child(div().flex_1().min_w(0).truncate().accessibility_label(row.name).child(row.name))
             .when(!confirm, el => el
               .child(action(`closed-reopen-${row.space}`, receipt ? 'Save settings' : 'Reopen', busy || !canReopen,
                 (_e, cx) => this.act(row, true, cx)))
@@ -164,7 +164,7 @@ export class RecentSpaces {
                 this.error = null;
                 cx.notify();
               }, 'plain'))))
-          .child(div().truncate().tooltip(detail).text_size(TEXT.label).text_color(t.muted).child(detail))
+          .child(div().truncate().accessibility_label(detail).text_size(TEXT.label).text_color(t.muted).child(detail))
           .when(confirm, el => el
             .child(div().text_size(TEXT.label).text_color(t.muted).child('Remove this space’s saved Shepherdr settings? Its folder, files and history stay on disk.'))
             .child(h_flex().gap(6)

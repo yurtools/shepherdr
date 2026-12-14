@@ -543,7 +543,12 @@ export function watchNewSpaces(spaces) {
   // A new space's first tab appears with it: once it has one, the coordinator goes in front. The
   // person lands in it when the new space is the one they're looking at; a space made elsewhere
   // (an agent's) leaves the view where it was.
-  for (const s of fresh) if (s.tabs.length && !coordinatorTab(s)) openCoordinator(s, s.active, null, Date.now());
+  const reopening = shared('spaces.closed.opening');
+  for (const s of fresh) {
+    if (reopening && Date.now() - reopening.at < 15000 && (s.machine ?? null) === reopening.machine &&
+        s.folder === reopening.folder && s.name === reopening.name) continue;
+    if (s.tabs.length && !coordinatorTab(s)) openCoordinator(s, s.active, null, Date.now());
+  }
 }
 
 // Other machines' new spaces, as watchNewSpaces does this computer's: shared

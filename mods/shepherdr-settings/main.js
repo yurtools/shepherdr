@@ -46,7 +46,7 @@ import { NOTIFY, NOTIFY_DEFAULT, notifyMachine, notifyMachineOwn, notifyOf, noti
 import { machinesSection } from "./machines-section.js";
 import { TEXT, RADIUS, H, button, link, toggleSwitch, segmented, menuRow } from "./ui.js";
 import { webSection } from "./web-section.js";
-import { SH } from "./core/paths.js";
+import { PUSH, pushBody } from "./core/settings-mirror.js";
 import { dirs } from "./dirs.js";
 // Every page's, row's and button's words, and the rows' choices: core/settings.js, shared with the web app.
 // herdr-task's merge policy (MERGE): "ask" waits for the person's Accept (which merges), the others merge without it.
@@ -71,13 +71,6 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const withValue = (opts, v, words) => (opts.some(([k]) => k === v) ? opts : [...opts, [v, words(v)]].sort((a, b) => a[0] - b[0]));
 const daysWord = (d) => plural(d, "day", "days");
 const roundsWord = (n) => plural(n, "round", "rounds");
-// A pushed copy's mark: a machine whose file lacks it keeps its own settings, and is left alone.
-// Its settings file wherever that machine keeps it (its Shepherdr folders, or ~/.herdr on an older one: core/paths.js SH).
-const PUSH = `${SH}f="$SHEP_SETTINGS"; mkdir -p "$(dirname "$f")" || exit 1
-if [ -f "$f" ] && ! grep -q '"pushed_from"' "$f"; then echo own; exit 0; fi
-if [ -f "$f" ] && [ "$(cat "$f")" = "$1" ]; then exit 0; fi
-umask 077; printf '%s\n' "$1" > "$f.tmp" && mv "$f.tmp" "$f"`;
-
 export default class ShepherdrSettings extends View {
   init(_props, cx) {
     const p = props() ?? {};
@@ -88,6 +81,13 @@ export default class ShepherdrSettings extends View {
       this.approvalKeyHolder=`dialog:agents:${p.overlay??"agents"}`;keepKeys(this.approvalKeyHolder);cx.timer.every(1500,()=>keepKeys(this.approvalKeyHolder));
       this.refreshRoleChoices(cx,true);
       cx.spawn(async cx=>{await this.load();this.profileStoreReady=true;cx.notify();});
+      let event=shared('settings.role-profiles.changed');
+      cx.timer.every(2000,cx=>{
+        const next=shared('settings.role-profiles.changed');
+        if(next===event||!this.profileStoreReady||this.roleProfileBusy||this.roleProfileEdit)return;
+        event=next;
+        cx.spawn(async cx=>{await this.load();cx.notify();});
+      });
       return;
     }
     // null: Everywhere; else the space whose own settings these are.
@@ -200,12 +200,7 @@ export default class ShepherdrSettings extends View {
   pushRemotes() {
     if (this.pushing) { this.pushAgain = true; return this.pushing; }
     this.pushing = Promise.all(machineKeys().filter((m) => m !== LOCAL_MACHINE).map(async (m) => {
-      const spacesThere = Object.fromEntries(Object.entries(this.cfg.spaces ?? {})
-        .filter(([id]) => machineOfSpace(id) === m).map(([id, v]) => [id.split("/").pop(), v]));
-      const body = JSON.stringify({ version: 1, pushed_from: "herdr-app", here: m, everywhere: this.cfg.everywhere ?? {},
-        machines: this.cfg.machines?.[m] ? { [m]: this.cfg.machines[m] } : {}, spaces: spacesThere,
-        ...(this.cfg.roleProfiles ? {roleProfiles:this.cfg.roleProfiles} : {}) }, null, 2);
-      const r = await exec("sh", ["-c", PUSH, "sh", body], { on: m }).catch(() => null);
+      const r = await exec('sh',['-c',PUSH,'sh',pushBody(this.cfg,m)],{on:m}).catch(() => null);
       if (r?.code === 0) this.kept[m] = r.stdout.trim() === "own";
     })).finally(() => {
       this.pushing = null;

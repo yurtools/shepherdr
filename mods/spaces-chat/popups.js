@@ -18,7 +18,6 @@ import { logSpace } from "./spacelog.js";
 import { menuRow, segmented, TEXT, openSettings } from "./ui.js";
 import { addMenu, spaceMenu, machineMenu, sectionMenu } from "./core/menus.js";
 import { requestCoordinator } from "./coordinator.js";
-import { openRecentSpaces } from "./recent-spaces.js";
 
 const ROW = 32, PAD = 5, SEP = 9, W = 210;
 // The Notify setting (a space's menu): its labeled row, then a small note under it. A menu with it
@@ -63,8 +62,7 @@ const MENU_ICON = { "check-check": "mods/spaces-chat/check-check.svg", "arrow-up
 const built = (list, acts) => list.map((it) => (it.sep ? it : it.setting ? { ...acts[it.id], note: it.note } : { label: it.label, icon: MENU_ICON[it.icon] ?? it.icon, act: acts[it.id] }));
 const ITEMS = {
   // The machine header's +.
-  add: (p) => [...built(addMenu(), { "new-space": () => newSpace(p.machine), "new-section": () => openNewSection(p.machine) }),
-    { label: "Recently closed spaces…", act: () => openRecentSpaces(p.machine) }],
+  add: (p) => built(addMenu(), { "new-space": () => newSpace(p.machine), "new-section": () => openNewSection(p.machine) }),
   space: (p) => built(spaceMenu({ unread: p.unread, pinned: isPinned(p.space), git: p.git, assistant: p.assistant !== false }), {
     // No Assistant's tab yet (on any machine): the tab bar opens it, on the space's machine, taking
     // one already running there (coordinator.js openCoordinator); the view goes to it.

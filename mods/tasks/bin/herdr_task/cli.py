@@ -474,8 +474,10 @@ def main():
     backup_status = sub.add_parser("backup-status", help="show the backup selection already used in a space")
     backup_status.add_argument("--space", required=True)
     backup_status.set_defaults(fn=cmd_backup_status)
-    recent = sub.add_parser("recent-spaces", help="list space folders from the close log and recent layout backups")
-    recent.add_argument("--machine")
+    recent = sub.add_parser("recent-spaces", help="list saved spaces from settings, the close log and recent layout backups")
+    recent_owner = recent.add_mutually_exclusive_group()
+    recent_owner.add_argument("--machine")
+    recent_owner.add_argument("--all-machines", action="store_true")
     recent.set_defaults(fn=cmd_recent_spaces)
     ap = sub.add_parser("autopilot", help="a space's Assistant woken on a schedule or by events, with the heartbeat "
                         "(Everywhere's schedule, events and heartbeat, unless a space sets its own; each space switches it on)").add_subparsers(dest="autopilot")

@@ -85,22 +85,36 @@ def backups():
         return []
 
 
-def recent_spaces(machine=None, root=None, cfg=None):
+def recent_spaces(machine=None, root=None, cfg=None, all_machines=False):
     """The latest folder and name saved for each space."""
     if machine and not re.fullmatch(r"[\w.-]+", machine):
         raise Fail("Invalid machine name")
     root = root or BACKUPS
     rows = {}
+    config = read_settings() if cfg is None else cfg
+    hidden = config.get("hiddenClosedSpaces")
+    hidden = hidden if isinstance(hidden, dict) else {}
 
-    def remember(space, stamp):
+    def remember(space, owner, stamp, settings=False):
         sid, folder = space.get("id"), space.get("folder")
-        if not isinstance(sid, str) or not sid or not isinstance(folder, str) or not (
-                folder.startswith("/") or re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", folder)) or "\0" in folder:
+        if not isinstance(sid, str) or not sid or "/" in sid or (owner is not None and (
+                not isinstance(owner, str) or not re.fullmatch(r"[\w.-]+", owner))):
             return
+        if not all_machines and owner != machine:
+            return
+        valid_folder = isinstance(folder, str) and "\0" not in folder and (
+            folder.startswith("/") or re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", folder))
+        if not valid_folder and not settings:
+            return
+        full_id = f"{owner}/{sid}" if owner else sid
+        if hidden.get(full_id):
+            return
+        saved_folder = folder if valid_folder else None
         name = space.get("name")
-        full_id = f"{machine}/{sid}" if machine else sid
-        rows.setdefault(full_id, {"space": full_id, "name": name if isinstance(name, str) and name else folder,
-                                   "folder": folder, "at": stamp})
+        if not isinstance(name, str) or not name:
+            name = saved_folder or full_id
+        rows.setdefault(full_id, {"space": full_id, "machine": owner, "name": name,
+                                  "folder": saved_folder, "at": stamp})
 
     try:
         with open(os.path.join(root, "space-log.jsonl"), "rb") as f:
@@ -116,36 +130,42 @@ def recent_spaces(machine=None, root=None, cfg=None):
             row = json.loads(line)
         except (ValueError, UnicodeError):
             continue
-        if not isinstance(row, dict) or row.get("action") != "close" or row.get("machine") != machine:
+        if not isinstance(row, dict) or row.get("action") != "close":
             continue
         sid = row.get("space")
         if isinstance(sid, str):
-            remember({**row, "id": sid.rsplit("/", 1)[-1]}, row.get("at"))
+            remember({**row, "id": sid.rsplit("/", 1)[-1]}, row.get("machine"), row.get("at"))
 
     try:
         folders = sorted((name for name in os.listdir(root) if BACKUP_NAME.fullmatch(name)), reverse=True)[:BACKUP_KEEP]
     except OSError:
         folders = []
     for folder in folders:
-        path = os.path.join(root, folder, f"{machine or THIS}.json")
-        snapshot = read_list(path) or {}
-        if not isinstance(snapshot, dict) or snapshot.get("machine") != machine or not isinstance(snapshot.get("doc"), dict):
+        directory = os.path.join(root, folder)
+        try:
+            files = sorted(os.listdir(directory)) if all_machines else [f"{machine or THIS}.json"]
+        except OSError:
             continue
-        saved = snapshot["doc"].get("spaces")
-        for space in saved if isinstance(saved, list) else []:
-            if isinstance(space, dict):
-                remember(space, folder)
-    config = read_settings() if cfg is None else cfg
+        for name in files:
+            if name == "sidebar.json" or not name.endswith(".json"):
+                continue
+            snapshot = read_list(os.path.join(directory, name)) or {}
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get("doc"), dict):
+                continue
+            saved, owner = snapshot["doc"].get("spaces"), snapshot.get("machine")
+            for space in saved if isinstance(saved, list) else []:
+                if isinstance(space, dict):
+                    remember(space, owner, folder)
     saved = config.get("spaces")
     for full_id, space in (saved.items() if isinstance(saved, dict) else []):
         owner, _, sid = full_id.rpartition("/")
-        if (owner or None) == machine and isinstance(space, dict):
-            remember({**space, "id": sid}, None)
-    return list(rows.values())[:200]
+        if isinstance(space, dict):
+            remember({**space, "id": sid}, owner or None, None, settings=True)
+    return list(rows.values())
 
 
 def cmd_recent_spaces(args):
-    print(json.dumps({"spaces": recent_spaces(args.machine)}))
+    print(json.dumps({"spaces": recent_spaces(args.machine, all_machines=args.all_machines)}))
 
 
 def backup_pass(report=None, force=False):

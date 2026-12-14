@@ -39,7 +39,7 @@ import { connectionRow, LoginBar, openLoginTerminal } from "./machine-connection
 import { RebootDialog, rebootButton, rebootScope, readRecordedPreparation, CleanupDialog, cleanupButton, readCleanup, cleanupChange } from "./reboot.js";
 import { RecentSpaces } from "./recent-spaces.js";
 
-const POPUPS = { add: Menu, space: Menu, section: Menu, icon: IconPicker, rename: Rename, machine: MachinePopup, "login-bar": LoginBar, reboot: RebootDialog, "reboot-cleanup": CleanupDialog, "recent-spaces": RecentSpaces };
+const POPUPS = { add: Menu, space: Menu, section: Menu, icon: IconPicker, rename: Rename, machine: MachinePopup, "login-bar": LoginBar, reboot: RebootDialog, "reboot-cleanup": CleanupDialog };
 
 // Spaces with agents showing as a chat counted in their status.
 const spaces = spacesWithChats;
@@ -125,6 +125,7 @@ export default class Spaces extends View {
       this.popup.init(cx);
       return;
     }
+    this.recentSpaces = new RecentSpaces(cx);
     cx.spawn(async cx=>{await readRecordedPreparation();cx.notify();});
     // If startup initially found a busy owner or lost connection, the
     // local scheduler may reconcile later. Read the local controller's
@@ -923,6 +924,7 @@ export default class Spaces extends View {
           (e,cx)=>{if(["enter","space"," "].includes(e.key)){cx.stop_propagation();retry(e,cx);}})))
       .child(v_flex().flex_1().min_h(0).px(8).pb(14).overflow_y_scrollbar().mode("always")
         .on_mouse_up("left", (_e, cx) => this.release(cx))
-        .children(this.grouped(t, collapsed, cleanupView)));
+        .children(this.grouped(t, collapsed, cleanupView))
+        .when(!collapsed, el => el.child(this.recentSpaces.render(t))));
   }
 }

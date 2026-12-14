@@ -9,7 +9,7 @@ import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
 import { HOME, settingsFile, where, writableSettings } from "./paths.ts";
 import * as C from "../core/settings.js";
-import { SH } from "../core/paths.js";
+import { PUSH, pushBody } from "../core/settings-mirror.js";
 import * as M from "../core/machines.js";
 import * as HC from "../core/host.js";
 import * as APc from "../core/autopilot.js";
@@ -51,25 +51,13 @@ const FIELDS = ["start_memory", "start_load", "start_disk", "low_priority", "wor
 const MACHINE_DEFAULTS: Record<string, unknown> = { ...HOLD, low_priority: true, worker_memory: 0 };
 const ON = (v: unknown) => (v ? "on" : "off");
 
-// the window's push to other machines (mods/shepherdr-settings): each gets Everywhere, its machine's and its spaces'
-// (by their ids there), marked so it knows which machine it is; a file there without the mark is that machine's own
-// (its settings file wherever that machine keeps it: Shepherdr's folders, or ~/.herdr on an older one: core/paths.js SH)
-export const PUSH = `${SH}f="$SHEP_SETTINGS"; mkdir -p "$(dirname "$f")" || exit 1
-if [ -f "$f" ] && ! grep -q '"pushed_from"' "$f"; then echo own; exit 0; fi
-if [ -f "$f" ] && [ "$(cat "$f")" = "$1" ]; then exit 0; fi
-umask 077; printf '%s\\n' "$1" > "$f.tmp" && mv "$f.tmp" "$f"`;
+export { PUSH, pushBody };
 // A remote role edit may wait behind other pushes. Check the core again on
 // the receiving machine before its existing protected PUSH, not only when the
 // picker opened. A failure changes no destination file.
 export const ROLE_PUSH = `actual=$(hc server status --json | python3 -c 'import json,sys; print(json.load(sys.stdin)["core"]["id"])') || exit 1
 [ "$actual" = "$2" ] || exit 1
 ` + PUSH;
-/** What one other machine is sent. */
-export function pushBody(file: any, m: string) {
-  const spaces = Object.fromEntries(Object.entries(file.spaces ?? {}).filter(([id]) => id.startsWith(`${m}/`)).map(([id, v]) => [id.split("/").pop(), v]));
-  return JSON.stringify({ version: 1, pushed_from: "herdr-app", here: m, everywhere: file.everywhere ?? {}, machines: file.machines?.[m] ? { [m]: file.machines[m] } : {}, spaces,
-    ...(file.roleProfiles ? { roleProfiles: file.roleProfiles } : {}) }, null, 2);
-}
 
 /** Writes the whole file as the window does (version 1), then tells whoever pushes it to other machines. */
 /** The file as it is: {} only when there is none yet. Unreadable (half-written, hand-broken) refuses, so a change

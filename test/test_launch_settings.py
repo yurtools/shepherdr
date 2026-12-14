@@ -176,6 +176,18 @@ class LaunchSettings(unittest.TestCase):
                          [('sp1', 'Moved', '/after'), ('sp2', 'Old', '/older'), ('sp3', 'Saved settings only', '/saved')])
         self.assertEqual([r['space'] for r in backups.recent_spaces('other', self.root, cfg)], ['other/sp3'])
 
+    def test_closed_space_list_hides_removed_ids_and_can_show_settings_without_folders(self):
+        directory = self.root / '2026-12-14T14-00-00Z'
+        directory.mkdir()
+        (directory / 'peer.json').write_text(json.dumps({'machine': 'peer', 'doc': {'spaces': [
+            {'id': 'sp-hidden', 'name': 'Removed', 'folder': '/old'}, {'id': 'sp2', 'name': 'On peer', 'folder': '/peer'}]}}))
+        cfg = {'spaces': {'sp1': {'name': 'Missing folder'}, 'peer/sp-hidden': {'folder': '/old'}},
+               'hiddenClosedSpaces': {'peer/sp-hidden': True}}
+        rows = backups.recent_spaces(root=self.root, cfg=cfg, all_machines=True)
+        self.assertEqual([(r['space'], r['machine'], r['folder']) for r in rows],
+                         [('peer/sp2', 'peer', '/peer'), ('sp1', None, None)])
+        self.assertIn('sp-hidden', (directory / 'peer.json').read_text())
+
     def test_takeover_uses_the_selection_once_for_this_space(self):
         self.backup_profile()
         self.task['agents'] = [{'address': 't-old', 'argv': S.argv_for({'agent': 'codex'}), 'agent': 'codex'}]

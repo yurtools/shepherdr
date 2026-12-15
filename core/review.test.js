@@ -1,5 +1,5 @@
 import { expect, test } from 'bun:test';
-import { deferred, inReviewScope, reviewBatch, reviewKey, reviewLabel } from './review.js';
+import { deferred, inReviewScope, reviewBatch, reviewEligible, reviewKey, reviewLabel } from './review.js';
 import { place } from './tasks.js';
 
 test('Later survives harmless updates, surfaces new cycles and never hides questions/errors', () => {
@@ -53,4 +53,30 @@ test('select-all excludes Deferred, failed evidence, and already accepted result
   expect([...activeReviewSelection(retryableReview(items, results))]).toEqual([reviewKey(items[3])]);
   expect(reviewResultsLine(results)).toBe('1 completed · 0 waiting · 1 refused');
   expect(reviewLabel([])).toBe('Choose tasks');
+});
+
+test('batch accepts the loaded plan revision and refuses incomplete or conflicting planning evidence', async () => {
+  const doc = { kind: 'plan', phase: 'submitted', revision: 2, body: 'Proposed implementation' };
+  const plan = { ref: 'PLAN-1', folder: '/a', status: 'ready', planning: { ...doc }, evidence: { planning: { ...doc }, decision_token: 'plan2' } };
+  const spec = { ...plan, ref: 'PLAN-2', planning: { ...doc, kind: 'spec' } };
+  const missing = { ...plan, ref: 'PLAN-3', evidence: { ...plan.evidence, planning: { ...doc, body: '' } } };
+  const inconsistent = { ...plan, ref: 'PLAN-4', planning: { ...doc, revision: 3 } };
+  const waiting = { ...plan, ref: 'PLAN-5', evidence: { ...plan.evidence, decision_error: 'Waiting for Reviewer' } };
+  const merge = { ref: 'APP-1', folder: '/a', status: 'ready', evidence: { decision_token: 'merge1', merges: true } };
+
+  expect([plan, spec, missing, inconsistent, waiting].map(reviewEligible)).toEqual([true, false, false, false, false]);
+  expect(reviewLabel([merge, plan])).toBe('Accept 1 plan · Merge 1 task');
+  const calls = [];
+  const results = await reviewBatch([merge, plan, spec, missing, inconsistent, waiting], async item => {
+    calls.push([item.ref, item.evidence.decision_token, item.evidence.planning?.revision]);
+    if (item.ref === 'APP-1') {
+      plan.planning.revision = 3;
+      plan.evidence.planning.revision = 3;
+      plan.evidence.decision_token = 'plan3';
+    }
+    return { state: 'done' };
+  });
+  expect(calls).toEqual([['APP-1', 'merge1', undefined], ['PLAN-1', 'plan2', 2]]);
+  expect(results.map(result => result.state)).toEqual(['success', 'success', 'refused', 'refused', 'refused', 'refused']);
+  expect(results[1].text).toBe('Plan approved');
 });

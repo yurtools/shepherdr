@@ -69,20 +69,30 @@ test('Later is a separate native command and rapid clicks issue it once', async 
   expect(calls[0]).not.toContain('accept');
 });
 
-test('planning documents open the exact revision and stay out of batch acceptance', async () => {
+test('native batch accepts a ready plan with its exact revision and keeps incomplete evidence disabled', async () => {
   const document = (kind: 'spec' | 'plan' | 'work', body?: string) => ({
     ...evidence, merges: kind === 'work', planning: { kind, phase: 'submitted', revision: 2, body },
   });
+  const planToken = 'b'.repeat(64);
   rows = [
     row(1, { evidence: document('spec', 'Exact spec revision') }),
     row(2, { evidence: document('plan') }),
     row(3, { evidence: document('work', 'Worker plan') }),
+    row(4, { evidence: { ...document('plan', 'Exact plan revision'), decision_token: planToken } }),
   ];
   const batch: any = native(); batch.readBatch(cx); await settle();
   batch.renderBatch({ foreground: '#fff', muted: '#aaa', border: '#555', popover: '#222' });
+  expect(handler(byId(`select-${reviewKey(batch.items[1])}`)!, 'on_click')).toBeUndefined();
+  handler(byId(`select-${reviewKey(batch.items[3])}`)!, 'on_click')!({}, cx);
+  expect([...batch.selected]).toEqual([reviewKey(batch.items[3])]);
   handler(byId('review-all')!, 'on_click')!({}, cx);
-  expect([...batch.selected]).toEqual([reviewKey(batch.items[2])]);
+  expect([...batch.selected]).toEqual(batch.items.slice(2).map(reviewKey));
+  batch.acceptBatch(cx); await settle();
+  expect(detached.filter(x => x[1] === 'accept').map(x => x[2])).toEqual(['APP-3', 'APP-4']);
+  expect(detached.find(x => x[1] === 'accept' && x[2] === 'APP-4')).toContain(planToken);
+  expect(batch.results[1].text).toBe('Plan approved');
 
+  calls = []; detached = [];
   properties = { ref: 'APP-1', folder: '/repo', key: 'repo#1' };
   const card = Object.assign(native(), { scope: null, t: rows[0], close() {} });
   card.render(cx);

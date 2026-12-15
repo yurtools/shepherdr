@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { branch, leaf, leaves, split, remove, type Node } from "../fixtures/native-switch-geometry";
 import { fakeHerdr } from "../../service/fake-herdr";
 import { fakeGpuiKit, fakeGpuiBase, byId, built, handler } from "../../service/fake-gpui";
+import { rememberChatRead } from "../../mods/chat/resume-cache.js";
 
 const KEY = "workspace.native-switches";
 const LABEL = "herdr.chat";
@@ -578,7 +579,7 @@ function draftHarness() {
   let waitWrite:null|(()=>Promise<void>)=null, released=false;
   const fs={exists:async(p:string)=>files.has(p),unlink:async(p:string)=>{files.delete(p);},mkdir:async()=>{},
     writeFile:async(p:string,d:string)=>{trace.push(["write-start",JSON.parse(d).text]);if(waitWrite)await waitWrite();files.set(p,d);trace.push(["write-done",JSON.parse(d).text]);}};
-  const C=new Function("fs","appHome","exec",`return class {${["close","saveSoon","saveDraft"].map(method).join("\n")}}`)(fs,()=>"/fictional",async()=>{trace.push(["inert handback"]);});
+  const C=new Function("fs","appHome","exec","rememberChatRead",`return class {${["close","saveSoon","saveDraft"].map(method).join("\n")}}`)(fs,()=>"/fictional",async()=>{trace.push(["inert handback"]);},rememberChatRead);
   const chat=new C();Object.assign(chat,{addr:"agent",machine:null,companion:null,historical:false,askDir:"/fixture",draftFile:"/fictional/draft.json",files:[],quote:null,queue:[],pending:[],
     box:{value:()=>{if(released)throw Error("released textarea read");return value;},release:()=>{released=true;trace.push(["release"]);}},findBox:{release(){}},scroll:{release(){}},dict:{cancel(){}},
     markTyping:()=>{},gatedFeature:()=>false,clearHistory:()=>{},clearLinkedMarkdown:async()=>{},rememberSwitchView:()=>true});
@@ -843,16 +844,16 @@ test('read-only geometry has a bounded budget that tolerates an observed slow co
  expect(count('label')).toBe(0);expect(count('terminal.park')).toBe(0);untouched();
 });
 
-test("transcript following arms its next read while process inspection is still pending",async()=>{
+for(const growing of [false,true])test(`transcript following stays bounded while process inspection is pending (${growing?"growing":"still"})`,async()=>{
   const chat:any=Object.create(Chat.prototype),events:string[]=[],jobs:Promise<any>[]=[];
   let finish!:()=>void;const blocked=new Promise<void>(yes=>finish=yes);
   Object.assign(chat,{historyClosed:false,taskPanelHidden:false,machine:"peer",addr:"peer/agent",readEpoch:1,
     phase:"ready",path:null,pending:[],chatRead:{phase:"ready"},
-    readLatest:async()=>{events.push("transcript");},lookJobs:async()=>{events.push("jobs-start");await blocked;events.push("jobs-end");},
+    readLatest:async(_cx:any,locate:boolean)=>{events.push(locate?"locate transcript":"follow transcript");chat.tailAhead=growing;},lookJobs:async()=>{events.push("jobs-start");await blocked;events.push("jobs-end");},
     flag:async()=>{events.push("heartbeat");},ownTerminal:()=>null,status:()=>"idle",alerts:()=>events.push("alerts"),drainQueue:()=>events.push("queue")});
   const cx:any={notify:()=>{},spawn:(fn:any)=>{const job=fn(cx);jobs.push(job);return job;},sleep:async()=>{events.push("next-read-wait");chat.historyClosed=true;}};
   await chat.follow(cx);
-  expect(events).toEqual(["transcript","jobs-start","heartbeat","alerts","queue","next-read-wait"]);
+  expect(events).toEqual(["locate transcript",...(growing?["follow transcript"]:[]),"jobs-start","heartbeat","alerts","queue","next-read-wait"]);
   finish();await Promise.all(jobs);expect(events.at(-1)).toBe("jobs-end");
 });
 

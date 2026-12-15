@@ -7,8 +7,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeHerdr } from "../../service/fake-herdr";
 import { element, fakeGpuiBase, fakeGpuiKit, handler } from "../../service/fake-gpui";
-import { Conversation, FIND, LOG, records } from "../../core/chat-log.js";
+import { Conversation, FIND, LOG, logOwner, records } from "../../core/chat-log.js";
 import { bindChatMount, layoutMount } from "../../mods/chat/presentation.js";
+import { takeChatRead } from "../../mods/chat/resume-cache.js";
 
 const t = { foreground: "#fff", background: "#111", dim: "#aaa", muted: "#aaa", border: "#444", surface: "#222", hover: "#333" };
 const tree = () => JSON.parse(readFileSync(new URL("../../layouts/shepherdr.json", import.meta.url), "utf8"));
@@ -531,6 +532,46 @@ test("reconciling a retained worker rewrites one row, keeps verified row refs an
   const reads=f.reads,checks=f.checks,notifies=h.notifications.count;
   await chat.readLatest(cx,false);expect(chat.history.snapshot).toBe(after);
   expect(f.reads).toBe(reads+1);expect(f.checks).toBe(checks);expect(h.notifications.count).toBe(notifies);
+});
+
+for (const role of ["coordinator", "feature"]) test(`switching back to ${role} reuses a verified transcript and projects just the suffix`,async()=>{
+  const f=await setup();
+  const props={terminal:`${role}-owner`,role,space:"fixture-space",feature:role==="feature"?"fixture-feature":null};
+  f.want=props;
+  f.terminal={address:props.terminal,state:"live",created_ms:100,pid:42,cwd:"/fixture",
+    foreground:{pid:f.writer.pid,name:"codex",cwd:"/fixture"},status:{state:"idle",app:"codex"},
+    labels:{"herdr.role":role,"herdr.feature":props.feature,"herdr.coordinator.space":props.space}};
+  if(props.feature)values.set("workspace.features",[{id:props.feature,space:props.space}]);
+  appendFileSync(f.path,Array.from({length:120},(_,i)=>message("Synthetic prior reply "+i)).join(""));
+  const newChat=(h:ReturnType<typeof cxFor>)=>{
+    f.props=props;
+    try{return inertChat(Chat,props,h);}finally{f.props=null;}
+  };
+  const initial=cxFor(), original=newChat(initial);
+  await original.readLatest(initial.cx,true,true);
+  const source=original.sourceReceipt, owner=logOwner(original.t), previous=original.records;
+  expect(previous.length).toBeGreaterThan(100);
+  Object.assign(original,{presentationObserved:"chat",presentationActive:true,
+    presentationState:()=>({supported:true,active:false,token:"terminal"})});
+  original.syncPresentation(initial.cx);
+
+  appendFileSync(f.path,message("Appended in Terminal"));
+  f.benchmark=true;f.events=[];
+  const target=cxFor(), resumed=newChat(target);
+  expect(takeChatRead(resumed,[...source.slice(0,6),"different:inode",...source.slice(7)],owner)).toBeNull();
+  const accept=resumed.acceptLog.bind(resumed);
+  resumed.acceptLog=(...args:any[])=>{
+    accept(...args);
+    expect(resumed.conv.items.some((item:any)=>item.text==="Synthetic worker reply")).toBe(true);
+    expect(resumed.decisionsReady()).toBe(false);
+  };
+  await resumed.readLatest(target.cx,true,true);
+  expect(resumed.chatRead.phase).toBe("ready");
+  expect(resumed.conv.items.at(-1).text).toBe("Appended in Terminal");
+  expect(resumed.records[0]).toBe(previous[0]);
+  expect(f.events[0].op).toBe("FIND");
+  expect(f.events.find((entry:any)=>entry.op==="reconcile")?.trace?.parsedRecords).toBe(1);
+  expect(f.events.some((entry:any)=>entry.op==="page")).toBe(false);
 });
 
 // Opt-in measurement only. Copy this fixture into an exact accepted archive

@@ -105,6 +105,7 @@ const DICT_SLOW = 5000;
 const UNREAD_APPROVAL = "Approval request details unavailable";
 const approvalTitle = title => title === "Claude asks for something the chat can't read" ? UNREAD_APPROVAL : title;
 import { viewTrace, diagnosticError } from "./view-diagnostics.js";
+import { rememberChatRead, takeChatRead } from "./resume-cache.js";
 import { openWorkerView, checkedTaskCore, taskChatFailed } from "./task-view.js";
 import { activeTaskThread, updateTaskThread, threadIdentity } from "./task-thread-state.js";
 import { liveTaskTerminal } from "./core/task-owner.js";
@@ -883,6 +884,7 @@ export default class Chat extends View {
     this.askRead?.dispose(); this.askRead = null;
     this.jobObservation?.invalidate();
     if (!state.active) {
+      rememberChatRead(this);
       this.logWait?.clear(); this.askWait?.clear();
       this.historyTask?.cancel(); this.historyTask = null;
       this.history?.suspend(); this.preparingHistory = null;
@@ -972,6 +974,7 @@ export default class Chat extends View {
       this.findBox.release();this.scroll.release();
       await this.clearLinkedMarkdown(true,cx);return;
     }
+    rememberChatRead(this);
     // Snapshot the exact exiting view before history and native handles are
     // retired. A local edit within the 400ms debounce must not be lost.
     let switching = false;
@@ -2335,6 +2338,13 @@ export default class Chat extends View {
     }
     this.sourceReceipt=source;this.logOwnerStamp=owner;
     if(source)this.timelineIdentity=JSON.stringify([owner,...source.slice(0,5),...source.slice(7)]);
+    const cached=!this.conv && !this.replacement && takeChatRead(this,source,owner);
+    if(cached){
+      Object.assign(this,cached);
+      this.reconcileNeeded=true;
+      this.phase="ready";
+      read?.showCached?.();
+    }
     read?.rebase();
   }
 
@@ -2673,6 +2683,7 @@ export default class Chat extends View {
       lane.sampled=false;
       const transaction={
         readOnly,reconcile,mark,
+        showCached:()=>cx.notify(),
         sample:()=>{lane.sampled=true;},
         current:()=>this.presentationCurrent?.(presentation)!==false&&this.chatRead===lane&&lane.current(ticket)&&!this.historyClosed&&this.addr===address,
         rebase:()=>lane.rebase(ticket,this.readScope(),changed),

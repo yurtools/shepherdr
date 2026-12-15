@@ -3,7 +3,7 @@
 import os
 import re
 
-from . import admission
+from . import admission, planning
 
 from .base import hc_json, now
 from .settings import settings_for
@@ -66,13 +66,17 @@ def archive_pass(report, folder=None):
                     and t0 - max(t["done_at"], t.get("unarchived") or 0) >= ms and f"{slug}#{t['id']}" not in busy)
 
         def back(t):
-            return not admission.pinned_task(f"{slug}#{t['id']}",t) and t.get("archived") and (t.get("state") != "done" or f"{slug}#{t['id']}" in busy)
+            return (not (t.get("planning") or {}).get("spec_superseded_by")
+                    and not admission.pinned_task(f"{slug}#{t['id']}",t) and t.get("archived")
+                    and (t.get("state") != "done" or f"{slug}#{t['id']}" in busy))
 
         if busy is None:
             busy = busy_task_keys()
-        if not any(due(t) or back(t) for t in tasks):
+        if not any(due(t) or back(t) for t in tasks) and not any(planning.superseded_plans(tasks)):
             continue
         with Store(locate(d["folder"])) as s:
+            if s.path == p:
+                planning.retire_superseded_plans(s)
             for t in s.data["tasks"]:
                 if back(t):
                     unarchive(s, t)

@@ -64,12 +64,16 @@ test("published specs and plans are projected independently of current settings 
     id, kind, title: kind, space: "A", state: "done", created: id,
     planning: { approval: { revision: 1, digest }, revisions: [{ revision: 1, digest, at: id + 10, body: "PRIVATE TASK BODY" }] },
   });
+  const retiredPlan = { ...document(4, "plan"), archived: 40, planning: {
+    spec_superseded_by: { ref: "FIX-1" }, revisions: [{ revision: 2, digest, at: 14, body: "PRIVATE TASK BODY" }],
+  } };
   try {
     mkdirSync(tasks, { recursive: true }); writeFileSync(join(root, "data", "LAYOUT"), "2\n");
     for (const specs of [false, true]) for (const plans of [false, true]) {
       writeFileSync(join(tasks, "work.json"), JSON.stringify({
         slug: "work", folder: "/work", prefix: "FIX", config: { planning: { enable_spec: specs, require_plan: plans } },
-        tasks: [document(1, "spec"), { ...document(2, "plan"), proof: { id: "evidence-1" } }, { id: 3, title: "Small task", state: "done" }],
+        tasks: [document(1, "spec"), { ...document(2, "plan"), proof: { id: "evidence-1" } },
+          { id: 3, title: "Small task", state: "done" }, retiredPlan],
       }));
       const r = Bun.spawnSync(["sh", "-c", READ_DETAIL, "sh", DETAIL_SCRIPT, "all", "", '"documents"'], { env });
       const stdout = r.stdout.toString(), parsed = detailEnvelope({ code: r.exitCode, stdout });
@@ -79,6 +83,7 @@ test("published specs and plans are projected independently of current settings 
         ok: true, documents: [
           { ref: "FIX-1", proof: null, planning: { kind: "spec", phase: "approved", revision: 1, digest } },
           { ref: "FIX-2", proof: "evidence-1", planning: { kind: "plan", phase: "approved", revision: 1, digest } },
+          { ref: "FIX-4", proof: null, planning: { kind: "plan", phase: "superseded", revision: 2, digest } },
         ],
       });
     }

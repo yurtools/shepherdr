@@ -10,7 +10,7 @@ from unittest.mock import patch
 import test_herdr_task as fixtures
 
 sys.path.insert(0, fixtures.BIN)
-from herdr_task import decisions, planning, proof
+from herdr_task import archive, decisions, planning, proof, queues
 
 
 class Planning(unittest.TestCase):
@@ -129,6 +129,97 @@ class Planning(unittest.TestCase):
                                   archived=False, read_only=True, **options)["tasks"]}
         self.assertEqual(refs(), set())
         self.assertEqual(refs(include_archived_documents=True), {spec, plan})
+
+    def test_approved_replacement_spec_retires_open_plans_and_preserves_worker_holds(self):
+        self.settings.update(spec_approval="ready", approve="auto")
+        spec = self.add("Spec", kind="spec", space="sp1")["ref"]
+        self.publish(spec, "## Original scope")
+        self.command("submit", spec, revision=1)
+        original = self.add("Approved plan", kind="plan", spec=spec, space="sp1")["ref"]
+        self.publish(original, "## Approved assignment")
+        self.command("submit", original, revision=1)
+        worker = self.add("Worker", plan=original, space="sp1")["ref"]
+
+        self.settings["approve"] = "ask"
+        draft = self.add("Draft", kind="plan", revises=original, spec=spec, affects=worker, space="sp1")["ref"]
+        self.publish(draft, "## Draft revision")
+        ready = self.add("Ready plan", kind="plan", spec=spec, space="sp1")["ref"]
+        self.publish(ready, "## Submitted revision")
+        self.command("submit", ready, revision=1)
+        token = self.token(ready)
+        after = self.add("Waiting after the plan", after=ready, space="sp1")["ref"]
+        unrelated = self.add("Unrelated plan", kind="plan", space="sp2")["ref"]
+
+        self.settings["spec_approval"] = "ask"
+        revised = self.add("Replacement spec", kind="spec", revises=spec, space="sp1")["ref"]
+        self.publish(revised, "## Changed scope")
+        self.command("submit", revised, revision=1)
+        self.assertEqual(self.task(ready)["state"], "ready")
+        self.accept(revised, self.token(revised))
+
+        for ref, markdown in [(draft, "## Draft revision"), (ready, "## Submitted revision")]:
+            task = self.task(ref)
+            with self.store(write=False) as s:
+                key = s.key(task)
+            document = self.command("show", ref, task_key=key)
+            self.assertTrue(task["archived"])
+            self.assertEqual(document["phase"], "superseded")
+            self.assertEqual(document["spec_superseded_by"]["ref"], revised)
+            self.assertEqual(document["body"], markdown)
+            self.assertNotIn("decision", document)
+            self.assertNotIn("accept_receipt", task)
+        with self.assertRaisesRegex(self.Fail, "no longer Ready"):
+            self.accept(ready, token)
+        self.assertEqual(self.command("show", original)["phase"], "approved")
+        self.assertEqual(self.command("show", unrelated)["phase"], "draft")
+        with self.store(write=False) as s:
+            self.assertEqual(queues.waiting_for(s, s.find(after)), [s.find(ready)["id"]])
+            self.assertEqual(queues.dependency_state(s.find(ready)), "superseded")
+            with self.assertRaisesRegex(self.Fail, "held for revised plan"):
+                planning.check_start(s, s.find(worker))
+
+        self.settings["approve"] = "auto"
+        other = self.add("Plan without revised spec", kind="plan", space="sp1")["ref"]
+        self.publish(other, "## Other scope")
+        self.command("submit", other, revision=1)
+        with self.assertRaisesRegex(self.Fail, "replacement spec"):
+            self.command("rebrief", worker, plan=other, prompt="Other assignment")
+        replacement = self.add("Plan for replacement spec", kind="plan", spec=revised, space="sp1")["ref"]
+        self.publish(replacement, "## Revised assignment")
+        self.command("submit", replacement, revision=1)
+        self.command("rebrief", worker, plan=replacement, prompt="Use the revised assignment")
+        self.assertEqual(self.task(worker)["planning"]["parent_plan"]["ref"], replacement)
+        self.assertNotIn("hold", self.task(worker)["planning"])
+
+    def test_archive_pass_reconciles_legacy_draft_even_with_auto_archive_disabled(self):
+        self.settings["spec_approval"] = "ready"
+        spec = self.add("Spec", kind="spec", space="sp1")["ref"]
+        self.publish(spec, "## Original scope")
+        self.command("submit", spec, revision=1)
+        draft = self.add("Old plan", kind="plan", space="sp1", spec=spec)["ref"]
+        self.publish(draft, "## First draft")
+        self.command("submit", draft, revision=1)
+        self.publish(draft, "## Revised draft")
+        revised = self.add("Replacement spec", kind="spec", revises=spec, space="sp1")["ref"]
+        self.publish(revised, "## Changed scope")
+        with patch.object(planning, "retire_superseded_plans"):
+            self.command("submit", revised, revision=1)
+        self.assertEqual(self.task(draft)["state"], "running")
+
+        with self.store(write=False) as s:
+            key = s.key(s.find(draft))
+        with patch.object(archive, "settings_for", return_value={"tasks": {"archive_after": "off"}}), \
+                patch.object(archive, "busy_task_keys", return_value={key}):
+            archive.archive_pass({}, self.folder)
+            retired = self.task(draft)
+            archive.archive_pass({}, self.folder)
+            self.assertEqual(self.task(draft), retired)
+        self.assertTrue(retired["archived"])
+        self.assertEqual(self.command("show", draft, revision=1)["body"], "## First draft")
+        view = self.command("show", draft, revision=2, task_key=key)
+        self.assertEqual(view["body"], "## Revised draft")
+        self.assertEqual(view["phase"], "superseded")
+        self.assertNotIn("decision", view)
 
     def test_replan_holds_only_affected_implementation_and_requires_new_local_plan(self):
         self.settings["approve"] = "auto"

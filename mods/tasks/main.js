@@ -1011,7 +1011,8 @@ export default class Tasks extends View {
   // it, and it's back (herdr-task's next tick makes that stick).
   shelved(p) {
     if (!p.task.archived || p.task.state !== "done") return false;
-    return !this.live(p.list, p.task).some((a) => a.status === "working" || a.status === "blocked");
+    return Boolean(p.task.planning?.spec_superseded_by)
+      || !this.live(p.list, p.task).some((a) => a.status === "working" || a.status === "blocked");
   }
 
   archiveTicket(index, q) {
@@ -1477,12 +1478,14 @@ export default class Tasks extends View {
     const key = taskKey(list, task), pins = this.pins(), pinKey = taskPinKey(list, task, pins);
     const token = this.authority(list);
     const document = publishedDocument(task);
+    const hasAction = document || !task.planning?.spec_superseded_by
+      && (planningRow(task) || ["ready", "deferred"].includes(section));
     const go = document && !list.folderCollision ? () => this.openDocument(p, document) : this.guardedTarget(p, token, this.rowThreadAvailable());
     return this.line(`task-${key}`, {
       go, glyph: this.glyph(p, w), ref: refOf(list, task), title: task.title,
       sub: list.folderCollision ? ["Multiple lists for this folder", token ? sub : "Last verified"].filter(Boolean).join(" · ") : token ? sub : "Last verified" + (sub ? ` · ${sub}` : ""), usage, left, leftColor: section === "scheduled" ? t.dim : null,
       dim: section === "done", selected: focused, where: bare ? null : this.whereOf(list.machine, placeName(list, task)),
-      action: planningRow(task) || ["ready", "deferred"].includes(section) ? this.acceptButton(p, t, token) : null,
+      action: hasAction ? this.acceptButton(p, t, token) : null,
       pin: this.shelved(p) ? null : { key: pinKey, on: pins.has(pinKey), status: section, token, p, machine: list.machine ?? null, folder: list.folder,
         ref: refOf(list, task), featureOwner:task.featureOwner, taskKey:`${list.slug}#${task.id}`, sub: section === "scheduled" ? sub : null },
     }, t);
@@ -1585,7 +1588,7 @@ export default class Tasks extends View {
     const document = planningRow(p.task);
     const documentAction = planningActionLabel(document, ["ready", "deferred"].includes(p.section));
     const plan = publishedDocument(p.task);
-    const viewPlan = plan && !p.list.folderCollision && (!verified || plan.phase === "approved");
+    const viewPlan = plan && !p.list.folderCollision && (!verified || plan.phase !== "submitted");
     // Soft, as the chat header's Review: there is one per Ready row, so never the solid look.
     return h_flex().id(`accept-${key}${p.list.folderCollision ? "@" + encodeURIComponent(p.list.slug) : ""}`).h(24).px(10).flex_none().items_center().rounded(12).whitespace_nowrap()
       .text_size(TEXT.label).font_medium().text_color(t.foreground).bg(t.hover)

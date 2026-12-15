@@ -220,7 +220,10 @@ export function holdingItems(items, truth) {
 // Why a queued task waits: the tasks it comes after that aren't done, else the folder is full.
 // running: how many of the list's tasks run with a live agent now.
 export function queueReason(list, task, running, byId = new Map(list.tasks.map((x) => [x.id, x]))) {
-  const wait = (task.after ?? []).filter((i) => byId.has(i) && byId.get(i).state !== "done");
+  const wait = (task.after ?? []).filter((i) => {
+    const after = byId.get(i);
+    return after && (after.state !== "done" || after.planning?.spec_superseded_by);
+  });
   // Another folder's or machine's task (herdr-task --after WEB-2, vm-b:HAT-12): its state as
   // herdr-task last read it ("gone": removed, it holds nothing up).
   const ext = (task.after_ext ?? []).filter((x) => !["done", "gone"].includes(x.state)).map((x) => x.ref);
@@ -297,6 +300,8 @@ export const short = (n) => (n < 1 ? "<1m" : n < 60 ? `${n}m` : `${Math.round(n 
 // doing (w: reportOf); Queued, what it waits for (queued: queueReason's words); Ready, since when.
 export function secondLine(p, w, queued = null, now = Date.now()) {
   const { section } = p;
+  const replacement = p.task.planning?.spec_superseded_by?.ref;
+  if (replacement) return `Spec superseded by ${replacement}`;
   return section === "needs" || section === "merging" ? p.why : section === "working" ? p.why ?? w?.text ?? null
     : section === "queued" ? queued
     : section === "scheduled" ? startsLine(p.task.scheduled_for, now)

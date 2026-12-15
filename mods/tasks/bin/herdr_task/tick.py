@@ -693,7 +693,12 @@ def managed_tick(args):
         except ValueError:
             pass
     try:
-        # First: an Assistant or worker the core gave a plain shell (a crash, a reboot) gets its agent back.
+        # Retire plans for replaced specs before retry or recovery can resume them.
+        archive_pass(report, args.folder)
+    except Exception as e:  # never stops the queue
+        report["archive_error"] = str(e)
+    try:
+        # An Assistant or worker the core gave a plain shell (a crash, a reboot) gets its agent back.
         revive_pass(report)
     except Exception as e:  # never stops the queue
         report["revive_error"] = str(e)
@@ -701,10 +706,6 @@ def managed_tick(args):
         retry_pass(report)
     except Exception as e:  # never stops the queue
         report["retry_error"] = str(e)
-    try:
-        archive_pass(report, args.folder)
-    except Exception as e:  # never stops the queue
-        report["archive_error"] = str(e)
     for p in store_files(args.folder):
         d = read_list(p)
         tasks = (d or {}).get("tasks") or []

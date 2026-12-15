@@ -93,14 +93,20 @@ def project_document(t):
     revisions = record.get("revisions")
     if not isinstance(approval, dict) or not isinstance(revisions, list):
         return None
+    if record.get("abandoned"):
+        return None
     revision = approval.get("revision") or record.get("submitted")
-    if not task_id(revision) or record.get("abandoned"):
+    phase = "approved" if approval else "submitted"
+    if t["kind"] == "plan" and record.get("spec_superseded_by") and not approval:
+        revision = revisions[-1].get("revision") if revisions and isinstance(revisions[-1], dict) else None
+        phase = "superseded"
+    if not task_id(revision):
         return None
     item = next((r for r in revisions if isinstance(r, dict) and r.get("revision") == revision), None)
     if not item or not isinstance(item.get("digest"), str) or not re.fullmatch("[a-f0-9]{64}", item["digest"]):
         return None
     return dict(title=t["title"], created=t.get("created"), feature=t.get("feature"), featureOwner=t.get("featureOwner"),
-                at=item.get("at"), planning=dict(kind=t["kind"], phase="approved" if approval else "submitted",
+                at=item.get("at"), planning=dict(kind=t["kind"], phase=phase,
                 revision=revision, digest=item["digest"]))
 
 def project_artifact_owners(name, d, documents_only=False):
@@ -432,7 +438,7 @@ export function artifactOwnerSnapshot(d, machine = null) {
       const doc = t.document, p = doc?.planning;
       if (typeof doc?.title === "string" && positiveInt(doc.created) && optionalString(doc.feature)
           && optionalNumber(doc.at) && (doc.featureOwner == null || object(doc.featureOwner))
-          && ["plan", "spec"].includes(p?.kind) && ["submitted", "approved"].includes(p.phase)
+          && ["plan", "spec"].includes(p?.kind) && ["submitted", "approved", "superseded"].includes(p.phase)
           && positiveInt(p.revision) && typeof p.digest === "string" && /^[a-f0-9]{64}$/.test(p.digest)) {
         documents.push({ ...owner, title: doc.title, created: doc.created, feature: doc.feature, featureOwner: doc.featureOwner,
           at: doc.at ?? doc.created, planning: { kind: p.kind, phase: p.phase, revision: p.revision, digest: p.digest } });

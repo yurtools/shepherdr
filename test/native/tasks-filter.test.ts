@@ -141,3 +141,20 @@ test('approved legacy feature documents open from a task row without mutation au
     expect(overlays.at(-1)?.props).toMatchObject({ key: 'shop#8', created: 12, readDocument: true, planning: { kind, revision: 1, digest } });
   }
 });
+
+test('a plan for a superseded spec stays archived and opens its exact document', () => {
+  const p = panel(), list = p.lists[0], digest = 'b'.repeat(64);
+  const task = { id: 8, title: 'Old plan', created: 12, kind: 'plan', state: 'done', archived: 20, space: 's1',
+    planning: { spec_superseded_by: { ref: 'SHOP-9' }, revisions: [{ revision: 2, digest }] } };
+  p.live = () => [{ address: 't8', status: 'working' }];
+  expect(p.shelved({ list, task })).toBe(true);
+  list.tasks.push(task);
+  expect(draw(p)).not.toContain('Old plan');
+  p.archivedOpen = true;
+  expect(draw(p)).toContain('Old plan');
+  const action = p.acceptButton({ list, task, section: 'done' }, t, null);
+  expect(words(action)).toBe('Open plan');
+  handler(action, 'on_click')!({}, cx);
+  expect(overlays.at(-1)?.props).toMatchObject({ key: 'shop#8', readDocument: true,
+    planning: { kind: 'plan', phase: 'superseded', revision: 2, digest } });
+});

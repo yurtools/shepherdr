@@ -693,6 +693,10 @@ def admitted_pass(report):
         lock.close()
         return
     try:
+        try:
+            archive_pass(report)
+        except Exception as e:  # never stops the scheduler
+            print(f"{time.strftime('%H:%M:%S')} archive: {e}", flush=True)
         seen_all = read_list(SEEN) or {}
         lists = [d for d in map(read_list, store_files()) if d and os.path.isdir(d.get("folder") or "")]
         feeds = feeds_for(lists)
@@ -709,10 +713,6 @@ def admitted_pass(report):
             retry_pass(report)
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} retries: {e}", flush=True)
-        try:
-            archive_pass(report)
-        except Exception as e:  # never stops the scheduler
-            print(f"{time.strftime('%H:%M:%S')} archive: {e}", flush=True)
         try:
             news_pass(report)
         except Exception as e:  # never stops the scheduler

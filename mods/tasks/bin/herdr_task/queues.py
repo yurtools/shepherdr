@@ -18,6 +18,12 @@ REMOTE = re.compile(r"(.+?)[:/]([A-Za-z]+[0-9]*-[0-9]+)")
 EXT_EVERY = 60000  # how often a queue asks another machine about a task it waits for (ms)
 
 
+def dependency_state(task):
+    if (task.get("planning") or {}).get("spec_superseded_by"):
+        return "superseded"
+    return task.get("state")
+
+
 def parse_after(s, text):
     """--after "HAT-3, HAT-5" (or 3,5): (this folder's task numbers, other tasks). Another task is
     another folder's on this machine by its prefix ("WEB-2"), or another machine's with the
@@ -51,7 +57,7 @@ def ext_state(x):
         d = read_list(store_path(folder)[1])
         if d is None:
             raise Fail(f"Couldn't read {ref}'s list.")
-        return next((t.get("state") for t in d.get("tasks") or [] if t.get("id") == x["id"]), None)
+        return next((dependency_state(t) for t in d.get("tasks") or [] if t.get("id") == x["id"]), None)
     args = [sys.executable, ENTRY, "--on", x["machine"], "show", ref, "--json"]
     guard(["hc"])
     try:
@@ -63,7 +69,7 @@ def ext_state(x):
     except ValueError:
         d = None
     if isinstance(d, dict) and d.get("state"):
-        return d["state"]
+        return dependency_state(d)
     err = (d or {}).get("error") if isinstance(d, dict) else None
     if err and ("No task" in err or "isn't a task" in err):
         return None
@@ -143,7 +149,7 @@ def set_after(s, task, ids, ext=()):
 def waiting_for(s, task):
     """The tasks it comes after that aren't done yet (removed ones don't hold it up)."""
     known = {t["id"]: t for t in s.data["tasks"]}
-    return [i for i in task.get("after") or [] if i in known and known[i]["state"] != "done"]
+    return [i for i in task.get("after") or [] if i in known and dependency_state(known[i]) != "done"]
 
 
 def working(s, task):

@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import tempfile
 
-from . import base, feature_tasks as FT
+from . import admission, base, feature_tasks as FT
 from .base import Fail, STORE, now
 from .settings import settings_for
 
@@ -165,12 +165,12 @@ def summary(s, task, *, body=False, revision=None):
     approval = record.get("approval")
     review = next((r for r in reversed(record["reviews"]) if r["revision"] == number), None)
     phase = "approved" if approval and approval["revision"] == number else (
-        "abandoned" if record.get("abandoned") else
+        "abandoned" if record.get("abandoned") else "superseded" if record.get("spec_superseded_by") else
         "submitted" if number is not None and record.get("submitted") == number else "draft")
     out = {"kind": kind(task), "phase": phase, "revision": number, "digest": chosen.get("digest"),
            "at": chosen.get("at"), "author": chosen.get("author"), "approval": approval,
            "review": review, "policy": record["policy"]}
-    for field in ("spec", "parent_plan", "revises", "hold", "superseded_by", "abandoned"):
+    for field in ("spec", "parent_plan", "revises", "hold", "superseded_by", "spec_superseded_by", "abandoned"):
         if field in record:
             out[field] = record[field]
     if body and number is not None:
@@ -220,7 +220,7 @@ def check_start(s, task):
         raise Fail("The Feature Assistant writes the spec; a spec does not launch a worker.")
     if kind(task) == "plan":
         record = task.get("planning") or {}
-        if record.get("approval") or record.get("abandoned"):
+        if record.get("approval") or record.get("abandoned") or record.get("spec_superseded_by"):
             raise Fail("This planning task is closed. Create a revision task to continue.")
     check_implementation(s, task)
 
@@ -375,6 +375,36 @@ def approval_problem(s, task):
     return None
 
 
+def superseded_plans(tasks):
+    specs = {t["id"]: t for t in tasks if kind(t) == "spec" and t.get("state") == "done"
+             and (t.get("planning") or {}).get("superseded_by")}
+    if not specs:
+        return
+    for task in tasks:
+        if kind(task) != "plan" or task.get("state") == "done":
+            continue
+        record = task.get("planning") or {}
+        link = record.get("spec") or {}
+        source = specs.get(link.get("id"))
+        if not source or record.get("approval") or not same_scope(task, source):
+            continue
+        approval = source["planning"].get("approval")
+        if approval and link.get("created") == source.get("created") and all(
+            approval.get(field) == link.get(field) for field in ("revision", "digest")
+        ):
+            yield task, source["planning"]["superseded_by"]
+
+
+def retire_superseded_plans(s):
+    for task, replacement in superseded_plans(s.data["tasks"]):
+        if admission.pinned_task(s.key(task), task):
+            continue
+        at = now()
+        task["planning"]["spec_superseded_by"] = replacement.copy()
+        close_draft(s, task, at)
+        task["archived"] = at
+
+
 def approve(s, task, source, token):
     error = approval_problem(s, task)
     if error:
@@ -388,6 +418,8 @@ def approve(s, task, source, token):
     if record.get("revises"):
         previous = s.find(record["revises"]["id"])
         previous["planning"]["superseded_by"] = {"id": task["id"], "ref": s.ref(task), "revision": item["revision"]}
+        if kind(task) == "spec":
+            retire_superseded_plans(s)
     s.dirty = True
     s.save(durable=True)
 
@@ -461,6 +493,16 @@ def submit(s, task, revision, proof=None):
     return "The exact revision is Ready for the person's Accept."
 
 
+def replaces_spec(s, task, current, original):
+    # Every revision task links to an earlier one in this list.
+    while current and original and current["id"] > original["id"]:
+        previous = scoped_task(s, task, current["id"], "spec")["planning"].get("revises")
+        if not previous or previous["id"] >= current["id"]:
+            return False
+        current = previous
+    return bool(current and current == original)
+
+
 def rebrief(s, task, plan, prompt):
     require_assistant(task)
     record = task.get("planning") or {}
@@ -469,9 +511,14 @@ def rebrief(s, task, plan, prompt):
     if not prompt.strip():
         raise Fail("Give the Worker's updated brief.")
     updated = approved_link(s, task, plan, "plan")
+    replacement = scoped_task(s, task, plan, "plan")
     if updated["id"] != record["hold"]["id"]:
-        raise Fail("Choose the approved revision this task was held for.")
-    check_source(s, scoped_task(s, task, plan, "plan"))
+        retired = scoped_task(s, task, record["hold"]["id"], "plan")["planning"]
+        if not retired.get("spec_superseded_by") or not replaces_spec(
+            s, task, replacement["planning"].get("spec"), retired.get("spec")
+        ):
+            raise Fail("Choose the approved revision this task was held for or a plan for its replacement spec.")
+    check_source(s, replacement)
     record["parent_plan"] = updated
     record.pop("hold", None)
     record.pop("submitted", None)
@@ -485,6 +532,15 @@ def rebrief(s, task, plan, prompt):
     s.dirty = True
 
 
+def close_draft(s, task, at):
+    task["planning"].pop("submitted", None)
+    task.update(state="done", done_at=at)
+    for field in ("ready_at", "ready_turns", "deferred_ready_at", "deferred_at", "deferred_evidence",
+                  "attention", "queue", "queued_at", "scheduled_for"):
+        task.pop(field, None)
+    s.dirty = True
+
+
 def abandon(s, task, reason):
     from .review_attempts import pending
     require_assistant(task)
@@ -493,6 +549,8 @@ def abandon(s, task, reason):
         raise Fail("Only an outstanding replacement spec or plan can be abandoned.")
     if record.get("abandoned"):
         return False
+    if record.get("spec_superseded_by"):
+        raise Fail("This plan was closed when its spec was superseded.")
     if task.get("state") == "done" or record.get("approval"):
         raise Fail("This replacement has already been approved.")
     if pending(task):
@@ -503,17 +561,12 @@ def abandon(s, task, reason):
     check_source(s, scoped_task(s, task, prior["id"], kind(task)))
     at = now()
     record["abandoned"] = {"at": at, "reason": reason}
-    record.pop("submitted", None)
-    task.update(state="done", done_at=at)
-    for field in ("ready_at", "ready_turns", "deferred_ready_at", "deferred_at", "deferred_evidence",
-                  "attention", "queue", "queued_at", "scheduled_for"):
-        task.pop(field, None)
+    close_draft(s, task, at)
     held = {"id": task["id"], "ref": s.ref(task)}
     for worker in s.data["tasks"]:
         worker_record = worker.get("planning") or {}
         if same_scope(task, worker) and worker_record.get("hold") == held and worker_record.get("parent_plan") == prior:
             worker_record.pop("hold")
-    s.dirty = True
     s.save(durable=True)
     return True
 

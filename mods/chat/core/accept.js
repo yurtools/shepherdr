@@ -55,7 +55,7 @@ export function planningRow(task) {
   const revision = p.approval?.revision ?? p.submitted ?? p.revisions?.at(-1)?.revision;
   if (!Number.isInteger(revision) || revision < 1) return null;
   const kind = task.kind === "spec" || task.kind === "plan" ? task.kind : "work";
-  const phase = p.abandoned ? "abandoned" : p.approval ? "approved" : p.submitted ? "submitted" : "draft";
+  const phase = p.abandoned ? "abandoned" : p.approval ? "approved" : p.spec_superseded_by ? "superseded" : p.submitted ? "submitted" : "draft";
   return { kind, phase, revision };
 }
 
@@ -64,13 +64,15 @@ export function planningRow(task) {
 export function publishedDocument(task) {
   const record = task?.planning;
   const plan = record?.phase ? record : planningRow(task);
-  if (!planningNeedsReview(plan) || !["submitted", "approved"].includes(plan.phase) || !Number.isSafeInteger(plan.revision) || plan.revision < 1) return null;
+  if (!planningNeedsReview(plan) || !["submitted", "approved", "superseded"].includes(plan.phase) || !Number.isSafeInteger(plan.revision) || plan.revision < 1) return null;
   const digest = plan.digest ?? record.revisions?.find(r => r.revision === plan.revision)?.digest;
   if (!/^[a-f0-9]{64}$/.test(digest ?? "")) return null;
   return { kind: plan.kind, phase: plan.phase, revision: plan.revision, digest };
 }
 
-export const documentBadge = (plan) => `${planningName(plan)} · ${plan.phase === "approved" ? "Approved" : "Submitted"} revision ${plan.revision}`;
+export const documentBadge = (plan) => plan.phase === "superseded"
+  ? `${planningName(plan)} · Spec superseded · Revision ${plan.revision}`
+  : `${planningName(plan)} · ${plan.phase === "approved" ? "Approved" : "Submitted"} revision ${plan.revision}`;
 
 export const planningHasBody = (p) => Number.isInteger(p?.revision) && p.revision > 0 && typeof p.body === "string" && p.body.trim().length > 0;
 export const canAcceptEvidence = (e, current = e?.planning) => !planningNeedsReview(current)
@@ -85,6 +87,7 @@ export function planningStatus(p) {
   if (p?.phase === "abandoned") return "Abandoned";
   if (p?.hold?.ref) return `Waiting on ${p.hold.ref}`;
   if (p?.superseded_by?.ref) return `Superseded by ${p.superseded_by.ref}`;
+  if (p?.spec_superseded_by?.ref) return `Spec superseded by ${p.spec_superseded_by.ref}`;
   if (p?.phase === "approved") return p.approval?.source === "setting" ? "Approved automatically" : "Approved";
   if (p?.review?.revision === p?.revision) {
     if (p?.review?.decision === "revise") return "Revision requested";

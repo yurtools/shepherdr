@@ -143,3 +143,27 @@ test('a plan reader checks the exact revision and maximizes the same review', as
  expect(changed.t).toBeNull();
  expect(changed.error).toContain('exact document revision');
 });
+
+test('Open plan accepts the exact submitted revision shown in the Markdown viewer', async () => {
+ const planning = { kind: 'plan', phase: 'submitted', revision: 2, digest: 'd'.repeat(64) };
+ viewProps = { overlay: 'original', ref: 'SHOP-8', folder: '/b', key: 'shop#8',
+   feature: 'legacy-feature', space: 'B', created: 12, readDocument: true, planning };
+ record = { ...planning, body: '## Assignments',
+   task: { ...viewProps, state: 'ready', title: 'Integration plan' },
+   decision: { decision_token: 'exact-plan-token', decision_error: null } };
+ const context = Object.assign(Object.create(cx), { focus_handle: () => ({ focus() {} }), stop_propagation() {} });
+ const viewer: any = Object.create(Accept.prototype);
+ viewer.init({}, context);
+ await Promise.all(work);
+ built.length = 0;
+ viewer.render(context);
+ expect(byId('planning-body').kids[0].kids).toEqual(['## Assignments']);
+ expect(byId('accept')).toBeDefined();
+ expect(byId('accept-later')).toBeUndefined();
+ handler(byId('accept'), 'on_click')!({}, context);
+ await Promise.all(work);
+ expect(actions.find(a => a[1]?.[0] === '_local-action')?.[1]).toEqual([
+   '_local-action', 'accept', 'SHOP-8', '--expect', 'exact-plan-token',
+   '--task-key', 'shop#8', '--folder', '/b', '--json',
+ ]);
+});

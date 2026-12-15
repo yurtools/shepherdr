@@ -68,6 +68,30 @@ class Planning(unittest.TestCase):
         self.assertEqual(self.command("show", ref, revision=1)["body"], "## First spec")
         self.assertNotIn("## Revised spec", Path(self.store().path).read_text())
 
+    def test_plan_viewer_can_accept_only_the_latest_ready_revision(self):
+        ref = self.add("Plan", kind="plan", space="sp1")["ref"]
+        with self.store(write=False) as s:
+            key = s.key(s.find(ref))
+
+        self.publish(ref, "## First plan")
+        self.command("submit", ref, revision=1)
+        first = self.command("show", ref, revision=1, task_key=key)
+        self.assertEqual(first["decision"]["decision_token"], self.token(ref))
+
+        self.publish(ref, "## Revised plan")
+        self.command("submit", ref, revision=2)
+        historical = self.command("show", ref, revision=1, task_key=key)
+        self.assertEqual(historical["body"], "## First plan")
+        self.assertNotIn("decision", historical)
+        with self.assertRaisesRegex(self.Fail, "revision changed"):
+            self.accept(ref, first["decision"]["decision_token"])
+
+        current = self.command("show", ref, revision=2, task_key=key)
+        self.assertFalse(self.accept(ref, current["decision"]["decision_token"])["replayed"])
+        approved = self.command("show", ref, revision=2, task_key=key)
+        self.assertEqual(approved["phase"], "approved")
+        self.assertNotIn("decision", approved)
+
     def test_plan_waits_for_spec_and_configured_review(self):
         self.settings.update(spec_approval="ready", approve="auto", review_rounds=1)
         spec = self.add("Spec", kind="spec", space="sp1")["ref"]

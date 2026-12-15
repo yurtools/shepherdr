@@ -150,14 +150,14 @@ export default class AcceptCard extends View {
     }
     cx.spawn(async (cx) => {
       try {
-        let x;
         if (p.readDocument) {
-          const { task: record, ...planning } = await task(p, ["planning", "show", p.ref, "--revision", String(p.planning.revision)]);
-          x = { ...record, evidence: { planning, proof: record?.proof } };
-        } else x = await task(p, ["show", p.ref, "--evidence"]);
+          this.t = await this.readDocument(p);
+          return;
+        }
+        const x = await task(p, ["show", p.ref, "--evidence"]);
         if (p.key && x.key !== p.key) throw new Error("The task list changed. Refresh Review.");
         if (p.featureOwner && (!sameFeatureBinding(p.featureOwner,x.featureOwner) || x.folder!==p.folder || x.feature!==p.feature)) throw new Error("The task's recorded owner changed. Refresh Review.");
-        if (p.readDocument || p.expectDocument) {
+        if (p.expectDocument) {
           const plan = x.evidence?.planning;
           if (x.folder !== p.folder || x.created !== p.created || bareSpace(x.space) !== bareSpace(p.space)
               || (x.feature ?? null) !== (p.feature ?? null) || plan?.kind !== p.planning.kind
@@ -167,8 +167,27 @@ export default class AcceptCard extends View {
         this.t=x;
       }
       catch (e) { this.error = String(e?.message ?? e); }
-      cx.notify();
+      finally { cx.notify(); }
     });
+  }
+
+  async readDocument(p) {
+    const { task: record, decision, ...planning } = await task(p, ["planning", "show", p.ref, "--revision", String(p.planning.revision)]);
+    if (record?.key !== p.key || record.folder !== p.folder || record.created !== p.created
+        || bareSpace(record.space) !== bareSpace(p.space) || (record.feature ?? null) !== (p.feature ?? null)
+        || !sameFeatureBinding(p.featureOwner, record.featureOwner)
+        || planning.kind !== p.planning.kind || planning.revision !== p.planning.revision
+        || planning.digest !== p.planning.digest || !planningHasBody(planning)) {
+      throw new Error("This exact document revision is unavailable. Refresh and open it again.");
+    }
+    return { ...record, evidence: { ...decision, planning, proof: record.proof } };
+  }
+
+  readyForReview(p) {
+    const x = this.t;
+    if (x?.state !== "ready" || x.status && !["ready", "deferred"].includes(x.status)) return false;
+    const plan = x.evidence?.planning;
+    return !p.readDocument || plan?.kind === "plan" && plan.phase === "submitted";
   }
 
   close() {
@@ -188,9 +207,9 @@ export default class AcceptCard extends View {
   }
 
   accept(cx) {
-    if (props()?.readDocument || this.busy || !this.t || this.t.state !== "ready" || !this.t.evidence?.decision_token
-        || this.t.evidence.decision_error || !canAcceptEvidence(this.t.evidence, props()?.planning ?? this.t.evidence.planning)) return;
     const p = props() ?? {};
+    if (this.busy || !this.readyForReview(p) || !this.t.evidence?.decision_token
+        || this.t.evidence.decision_error || !canAcceptEvidence(this.t.evidence, p.planning ?? this.t.evidence.planning)) return;
     note("act", { type: "accept", task: p.ref });
     this.busy = true;
     this.error = null;
@@ -212,10 +231,18 @@ export default class AcceptCard extends View {
         mark(false);
         this.error = String(e?.message ?? e);
         // Accepted (or changed) from elsewhere meanwhile: show where it is now, not the refusal.
-        const now = await task(p, ["show", p.ref]).catch(() => null);
-        if (now && now.state !== "ready") {
-          this.t = { ...now, evidence: this.t.evidence };
-          this.error = null;
+        if (p.readDocument) {
+          // Refresh only the revision that was actually shown. If it moved,
+          // leave the old preview readable without its previous authority.
+          const now = await this.readDocument(p).catch(() => null);
+          this.t = now ?? { ...this.t, evidence: { ...this.t.evidence, decision_token: null } };
+          if (now?.evidence?.planning?.phase === "approved") this.error = null;
+        } else {
+          const now = await task(p, ["show", p.ref]).catch(() => null);
+          if (now && now.state !== "ready") {
+            this.t = { ...now, evidence: this.t.evidence };
+            this.error = null;
+          }
         }
         this.busy = false;
       }
@@ -434,8 +461,8 @@ export default class AcceptCard extends View {
     if (this.scope) return this.renderBatch(t);
     const x = this.t, e = x?.evidence ?? {};
     const plan = e.planning ?? p.planning, document = planningNeedsReview(plan), reviewReason = planningReviewReason(plan);
-    const ready = !p.readDocument && x?.state === "ready" && (!x.status || ["ready", "deferred"].includes(x.status));
-    const settled = p.readDocument || Boolean(x && !ready);
+    const ready = this.readyForReview(p);
+    const settled = Boolean((p.readDocument || x) && !ready);
     const w = words(e);
     const body = !x
       ? div().text_color(this.error ? red() : t.dim).child(this.error ?? ACCEPT.reading)
@@ -476,7 +503,7 @@ export default class AcceptCard extends View {
       .child(v_flex().flex_none().gap(10)
         .when(Boolean(x && this.error), (el) => el.child(div().text_color(red()).child(this.error)))
         .when(settled && !document, (el) => el.child(this.where(t, x)))
-        .when(ready, el => el.child(button("accept-later", x.status === "deferred" ? "Restore to review" : "Later", { disabled: this.busy, onClick: (_e, cx) => this.later(cx, x.status === "deferred") })))
+        .when(ready && !p.readDocument, el => el.child(button("accept-later", x.status === "deferred" ? "Restore to review" : "Later", { disabled: this.busy, onClick: (_e, cx) => this.later(cx, x.status === "deferred") })))
         // The dialog's one footer (ui.js): Cancel, then Accept; only Close once there's nothing
         // to accept.
         .child(settled ? dialogFooter({ onCancel: () => this.close(), cancelLabel: ACCEPT.close })

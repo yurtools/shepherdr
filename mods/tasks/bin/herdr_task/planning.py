@@ -557,6 +557,12 @@ def cmd_planning(args):
             out["task"] = {"key": s.key(task), "folder": s.loc["folder"], "title": task["title"], "state": task["state"],
                            "created": task.get("created"), "space": task.get("space"), "feature": task.get("feature"),
                            "featureOwner": task.get("featureOwner"), "proof": task.get("proof")}
+            # A viewer can open any historical revision. Only the current
+            # Ready plan gets permission evidence for the revision on screen.
+            if (out["kind"] == "plan" and out["phase"] == "submitted" and task["state"] == "ready"
+                    and not task.get("archived") and out["revision"] == latest(task["planning"])["revision"]):
+                from .decisions import decision
+                out["decision"] = decision(s, task)
         if action == "status":
             linked = []
             for child in s.data["tasks"]:

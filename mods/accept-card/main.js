@@ -156,6 +156,8 @@ export default class AcceptCard extends View {
         }
         const x = await task(p, ["show", p.ref, "--evidence"]);
         if (p.key && x.key !== p.key) throw new Error("The task list changed. Refresh Review.");
+        if (p.created != null && (x.created !== p.created || (x.feature ?? null) !== (p.feature ?? null)
+            || bareSpace(x.space) !== bareSpace(p.space))) throw new Error("The task changed. Refresh Review.");
         if (p.featureOwner && (!sameFeatureBinding(p.featureOwner,x.featureOwner) || x.folder!==p.folder || x.feature!==p.feature)) throw new Error("The task's recorded owner changed. Refresh Review.");
         if (p.expectDocument) {
           const plan = x.evidence?.planning;

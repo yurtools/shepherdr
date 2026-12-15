@@ -240,7 +240,7 @@ test.skipIf(baseline)("nonzero, malformed, partial, repeated error, equal recove
     failures.set("", problem); await once(p);
     expect(p.lists[0]).toBe(good); expect(p.sources.get("").lane.phase).toBe("stale");
     const text = words(render(p)); expect(text).toContain("Last verified"); expect(text).toContain("Fixture task 1");
-    expect(handler(byId("accept-:/synthetic:FIX-1"), "on_click")).toBeUndefined();
+    expect(byId("accept-:/synthetic:FIX-1")).toBeUndefined();
     expect(p.permits(token)).toBe(false);
     const n = c.notifications; await once(p); expect(c.notifications).toBe(n);
     failures.clear(); const prep = prepares; await once(p);
@@ -353,6 +353,37 @@ test.skipIf(baseline)("retained Review, row-menu lease, stale pin timer and actu
   const before = reads.length; p.close(); p.refresh(c.cx); await c.run(c.t + 100); expect(reads).toHaveLength(before);
 });
 
+test.skipIf(baseline)("local legacy task review and archived Close use fresh exact records", async () => {
+  const p = panel();
+  const digest = "a".repeat(64);
+  const feature = "legacy-feature";
+  shared.set("workspace.features", [{ id: feature, space: "owner" }]);
+  put([
+    task(1, "ready", { feature }),
+    task(2, "ready", { feature, kind: "plan", planning: { submitted: 1, revisions: [{ revision: 1, digest }] } }),
+    task(3, "done", { feature, archived: wall - 1000 }),
+  ]);
+  await once(p);
+  render(p);
+  expect(words(byId("accept-:/synthetic:FIX-1"))).toBe("Review");
+  click("accept-:/synthetic:FIX-1"); await c.run(c.t + 200);
+  expect(overlays.at(-1)).toMatchObject({ mod: "accept-card", props: { key: "fixture#1", created: wall - 600000, feature } });
+  render(p);
+  click("accept-:/synthetic:FIX-2"); await c.run(c.t + 200);
+  expect(overlays.at(-1)).toMatchObject({ mod: "accept-card", props: { key: "fixture#2", readDocument: true,
+    planning: { kind: "plan", phase: "submitted", revision: 1, digest } } });
+
+  p.archivedOpen = true;
+  render(p);
+  click("task-:/synthetic#3-menu");
+  props = { ...overlays.at(-1).props, overlay: "row" };
+  expect(props).toMatchObject({ pinnable: false, closable: true, ref: "FIX-3" });
+  const menu = new TasksMenu(); menu.init(props, c.cx); menu.render(c.cx);
+  click("tm-close-task:0"); await c.run(c.t + 200);
+  expect(overlays.at(-1)).toMatchObject({ mod: "tasks-menu", props: { menu: "close-task", key: "fixture#3", completed: true } });
+  expect(commands).toEqual([]);
+});
+
 test.skipIf(baseline)("usage refresh does not revoke unchanged task authority; unverified Feature and loading owner cannot act", async () => {
   const p = panel();
   put([task(1, "ready"), task(2, "ready", { feature: "old-feature-without-binding" })]);
@@ -360,7 +391,7 @@ test.skipIf(baseline)("usage refresh does not revoke unchanged task authority; u
   const token = p.authority(p.lists[0]);
   render(p);
   expect(handler(byId("accept-:/synthetic:FIX-1"), "on_click")).toBeDefined();
-  expect(handler(byId("accept-:/synthetic:FIX-2"), "on_click")).toBeUndefined();
+  expect(byId("accept-:/synthetic:FIX-2")).toBeUndefined();
   files.get("")!.push([".task-usage.json", { "fixture#1": { at: wall + c.t } }]);
   await once(p); expect(p.permits(token)).toBe(true);
   ms.push({ name: "peer", layout: "loading" }); links.set("peer", "core-a");
@@ -452,8 +483,8 @@ test("same-folder moved-list aliases stay visible, open by slug, and refuse stal
   expect(byId("task-:/synthetic#1@fixture")).toBeDefined();
   expect(byId("task-:/synthetic#1@moved")).toBeDefined();
   expect(byId("task-:/elsewhere#1")).toBeDefined();
-  expect(handler(byId("accept-:/synthetic:FIX-1@fixture"),"on_click")).toBeUndefined();
-  expect(handler(byId("accept-:/synthetic:OLD-1@moved"),"on_click")).toBeUndefined();
+  expect(byId("accept-:/synthetic:FIX-1@fixture")).toBeUndefined();
+  expect(byId("accept-:/synthetic:OLD-1@moved")).toBeUndefined();
   expect(handler(byId("accept-:/elsewhere:ELSE-1"),"on_click")).toBeDefined();
   expect(shared.get("tasks.pinned")).toEqual([":/synthetic#1"]); // don't attach or prune an ambiguous old pin
   click("task-:/synthetic#1@fixture"); await c.run(c.t + 100);
@@ -705,7 +736,7 @@ test("large plan is coalesced; live status and exact Review stay current while p
   await once(p);expect(words(render(p))).toContain("CPU 25%");expect(p.planResult).toBe(plan);expect(p.archiveIndex).toBe(index);
   failures.set("","partial");await once(p);expect(words(render(p))).toContain("Last verified");
   expect(p.planResult).toBe(plan);expect(p.archiveIndex).toBe(index);
-  expect(handler(byId("accept-:/synthetic:FIX-2"),"on_click")).toBeUndefined();
+  expect(byId("accept-:/synthetic:FIX-2")).toBeUndefined();
   failures.clear();await once(p);render(p);expect(p.planResult).toBe(plan);expect(p.archiveIndex).toBe(index);
   // Query supersession happens before the first deferred continuation.
   p.query.set_value("Fixture task 1499");render(p);const abandoned=p.planWanted;

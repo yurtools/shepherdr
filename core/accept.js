@@ -55,7 +55,7 @@ export function planningRow(task) {
   const revision = p.approval?.revision ?? p.submitted ?? p.revisions?.at(-1)?.revision;
   if (!Number.isInteger(revision) || revision < 1) return null;
   const kind = task.kind === "spec" || task.kind === "plan" ? task.kind : "work";
-  const phase = p.approval ? "approved" : task.closure ? "closed" : p.abandoned ? "abandoned" : p.spec_superseded_by ? "superseded" : p.submitted ? "submitted" : "draft";
+  const phase = p.approval ? "approved" : p.abandoned ? "abandoned" : p.spec_superseded_by ? "superseded" : task.closure ? "closed" : p.submitted ? "submitted" : "draft";
   return { kind, phase, revision };
 }
 
@@ -79,6 +79,7 @@ export const documentBadge = (plan) => {
 };
 
 export function closureLabel(closure) {
+  if (closure?.outcome === "closed") return "Closed";
   if (closure?.outcome === "superseded") return closure.replacement?.ref ? `Superseded by ${closure.replacement.ref}` : "Superseded";
   if (closure?.outcome === "cancelled") return "Cancelled";
   return "Completed outside Shepherdr";

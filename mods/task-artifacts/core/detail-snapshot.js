@@ -97,7 +97,7 @@ def project_document(t):
         return None
     revision = approval.get("revision") or record.get("submitted")
     phase = "approved" if approval else "submitted"
-    retired_phase = "closed" if t.get("closure") else "superseded" if record.get("spec_superseded_by") else None
+    retired_phase = "superseded" if record.get("spec_superseded_by") else "closed" if t.get("closure") else None
     if retired_phase and not approval:
         revision = revisions[-1].get("revision") if revisions and isinstance(revisions[-1], dict) else None
         phase = retired_phase

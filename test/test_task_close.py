@@ -73,6 +73,25 @@ class TaskClose(unittest.TestCase):
                 self.assertEqual(tick.end_done(s, task, {}), [mine])
                 stop.assert_called_once_with("kill", mine)
 
+    def test_close_archived_approved_plan_preserves_its_approval_and_timestamp(self):
+        self.settings["approve"] = "auto"
+        ref = self.add("Approved plan", kind="plan", space="sp1")["ref"]
+        self.publish(ref, "## Keep the accepted result")
+        self.command("submit", ref, revision=1)
+        with self.store() as s:
+            s.find(ref)["archived"] = 1
+            s.dirty = True
+        before = self.task(ref)
+        self.close(ref, outcome="closed", force=True, message="Stop the remaining agent.")
+        after = self.task(ref)
+        self.assertEqual(after["planning"], before["planning"])
+        self.assertEqual(after["accept_receipt"], before["accept_receipt"])
+        self.assertEqual(after["archived"], before["archived"])
+        self.assertEqual(after["done_at"], before["done_at"])
+        self.assertEqual(queues.dependency_state(after), "done")
+        self.assertEqual(self.command("show", ref)["phase"], "approved")
+        self.assertTrue(after["closure"]["force"])
+
     def test_notice_survives_archive_and_an_offline_owner(self):
         ref = self.add("Implementation", space="sp1")["ref"]
         self.close(ref, message="See the new brief.", force=True)

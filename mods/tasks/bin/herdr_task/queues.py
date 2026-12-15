@@ -20,7 +20,7 @@ EXT_EVERY = 60000  # how often a queue asks another machine about a task it wait
 
 def dependency_state(task):
     closure = task.get("closure")
-    if closure and closure["outcome"] != "completed-elsewhere":
+    if closure and closure["outcome"] in ("cancelled", "superseded"):
         return closure["outcome"]
     if (task.get("planning") or {}).get("spec_superseded_by"):
         return "superseded"

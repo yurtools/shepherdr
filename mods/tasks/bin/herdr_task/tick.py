@@ -405,8 +405,8 @@ def end_done(s, t, report, pressed=False):
     """Ends what is left of one Done task's agents now, or what may end: a shell at once, an agent
     once it's idle (or working past DONE_WORKING_MS); under memory pressure (pressed) every idle
     one at once. Returns the addresses it ended."""
-    done_at = t.get("done_at") or 0
     closure = t.get("closure")
+    done_at = max(t.get("done_at") or 0, (closure or {}).get("at", 0))
     forced = bool(closure and closure.get("force"))
     if not forced and not pressed and now() - done_at < DONE_GRACE_MS:
         return []
@@ -442,7 +442,9 @@ def end_done(s, t, report, pressed=False):
 def end_done_pass(report, folder=None, pressed=False):
     """Every Done task here with agents left ends them (end_done()), and once none is left its
     private scratch and eligible worktree go. A held directory is retried on a later pass."""
-    ending = lambda t: t.get("state") == "done" and (t.get("ended_at") or 0) <= (t.get("done_at") or 1)
+    def ending(t):
+        closed_at = (t.get("closure") or {}).get("at", 0)
+        return t.get("state") == "done" and (t.get("ended_at") or 0) <= max(t.get("done_at") or 1, closed_at)
     ended = []
     for p in store_files(folder):
         d = read_list(p)

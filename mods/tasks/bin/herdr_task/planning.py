@@ -165,7 +165,7 @@ def summary(s, task, *, body=False, revision=None):
     approval = record.get("approval")
     review = next((r for r in reversed(record["reviews"]) if r["revision"] == number), None)
     phase = "approved" if approval and approval["revision"] == number else (
-        "closed" if task.get("closure") else "abandoned" if record.get("abandoned") else "superseded" if record.get("spec_superseded_by") else
+        "abandoned" if record.get("abandoned") else "superseded" if record.get("spec_superseded_by") else "closed" if task.get("closure") else
         "submitted" if number is not None and record.get("submitted") == number else "draft")
     out = {"kind": kind(task), "phase": phase, "revision": number, "digest": chosen.get("digest"),
            "at": chosen.get("at"), "author": chosen.get("author"), "approval": approval,

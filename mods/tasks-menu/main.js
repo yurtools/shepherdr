@@ -45,7 +45,7 @@ const CLOSE_OUTCOMES = [["cancelled", "Cancelled"], ["superseded", "Superseded"]
 function rowSections(p) {
   const out = [];
   let cur = null;
-  for (const it of taskMenu({ pinned: p.on, status: p.status ?? null, closable: p.closable })) {
+  for (const it of taskMenu({ pinned: p.on, status: p.status ?? null, closable: p.closable, pinnable: p.pinnable })) {
     if (it.typed) continue;
     if (it.sep || it.heading || !cur) out.push(cur = { title: it.heading ? (p.status === "scheduled" && p.sub ? `${it.heading} · ${p.sub}` : it.heading) : null,
       checks: false, current: null, items: [] });
@@ -75,21 +75,21 @@ async function rowPick(p, key, open, dispatch) {
     if (!verified || !current()) throw new Error("The task changed or could not be verified. Refresh tasks and reopen the menu.");
     const { list, task } = verified;
     const closing = it.id === "close-task";
-    const allowed = closing ? task.state !== "done"
-      : task.state === p.status && taskMenu({ status: task.state }).some(x => x.id === it.id && x.at === it.at && x.in === it.in);
+    const allowed = closing || task.state === p.status && taskMenu({ status: task.state }).some(x => x.id === it.id && x.at === it.at && x.in === it.in);
     const owner = task.queue?.space ?? task.space;
     if (!allowed || list.machine !== (p.machine ?? null) || list.folder !== p.folder ||
         `${list.slug}#${task.id}` !== p.taskKey || `${list.prefix}-${task.id}` !== p.ref ||
-        (owner && !taskOwner(spaces(), list.machine, owner)) || (it.id === "start-now" && !owner))
+        (!closing && owner && !taskOwner(spaces(), list.machine, owner)) || (it.id === "start-now" && !owner))
       throw new Error("The task action or its owner changed. Refresh tasks and reopen the menu.");
     // Consume before the first mutation. Repeated/retained menu callbacks
     // cannot dispatch twice; never retry a mutation through Refresh.
     setShared(ROW_LEASE, null);
     dispatch();
     if (closing) {
-      openOverlay({ mod: "tasks-menu", kind: "dialog", modal: true, width: 480, height: 480,
+      const completed = task.state === "done";
+      openOverlay({ mod: "tasks-menu", kind: "dialog", modal: true, width: 480, height: completed ? 330 : 480,
         props: { menu: "close-task", machine: list.machine, folder: list.folder, key: p.taskKey,
-          ref: p.ref, title: task.title, created: task.created, kind: task.kind, featureOwner: task.featureOwner } });
+          ref: p.ref, title: task.title, created: task.created, kind: task.kind, completed, featureOwner: task.featureOwner } });
       return;
     }
     const args = it.id === "start-now" ? ["start", p.ref, "--now"] : it.id === "unschedule" ? ["edit", p.ref, "--at", ""]
@@ -114,7 +114,7 @@ export default class TasksMenu extends View {
     this.handle = cx.focus_handle();
     this.handle.focus();
     if (props()?.menu === "close-task") {
-      this.outcome = "cancelled";
+      this.outcome = props().completed ? "closed" : "cancelled";
       this.force = false;
       this.message = TextareaState.new({ placeholder: "" });
       this.replacement = InputState.new({ placeholder: "Task ID" });
@@ -214,7 +214,7 @@ export default class TasksMenu extends View {
     const t = theme(), p = props();
     const label = (text) => div().text_size(TEXT.label).font_medium().text_color(t.foreground).child(text);
     const toggle = (_event, cx) => { cx.stop_propagation(); this.force = !this.force; cx.notify(); };
-    const outcomes = CLOSE_OUTCOMES.slice(0, ["spec", "plan"].includes(p.kind) ? 2 : 3);
+    const outcomes = p.completed ? [] : CLOSE_OUTCOMES.slice(0, ["spec", "plan"].includes(p.kind) ? 2 : 3);
     return v_flex().id("task-close-dialog").track_focus(this.handle).size_full().p(20).gap(9).bg(t.popover)
       .on_key_down((e, cx) => {
         if (e.key !== "escape" || this.choosing) return;

@@ -937,8 +937,10 @@ def review_command(args):
 def cmd_state(args, state):
     with open_store(args) as s:
         t = s.find(args.id)
-        if t.get("closure"):
-            raise Fail("This task was closed by the user. Create a new task to continue its work.")
+        if closure := t.get("closure"):
+            if state != "reopen" or closure["outcome"] != "closed":
+                raise Fail("This task was closed by the user. Create a new task to continue its work.")
+            t.setdefault("closure_history", []).append(t.pop("closure"))
         if planning.kind(t) in planning.DOCUMENT_KINDS:
             raise Fail("Planning documents use revision submission and approval. Create a revision task for approved work.")
         if state == "reopen":

@@ -41,7 +41,7 @@ import { RANK, STATUS, ORDER, GROUP_BY, groupBy, groupNow, machineOf, machineNam
 import { loadFilters, saveFilters, normalizeFilters, toggleFilter, filterLabel, filterChoices, splitFilterChoices } from "./core/task-filters.js";
 import { RefreshLane } from "./core/pane-refresh.js";
 import { refreshDetail } from "./pane-refresh-view.js";
-import { readTaskSnapshot, machineAvailable, sourceIdentity, taskActionEligible, taskActionStamp, verifyTaskAction, ROW_LEASE } from "./task-snapshot.js";
+import { readTaskSnapshot, machineAvailable, sourceIdentity, localLegacyTask, taskActionEligible, taskActionStamp, verifyTaskAction, ROW_LEASE } from "./task-snapshot.js";
 import { dirs } from "./dirs.js";
 import { TEXT, H, RADIUS, red, amber } from "./ui.js";
 import { buildIndex, preparePlan, combinePlans, retainCompleted, finish, LARGE_LIST, projectInFrame, terminalKey as terminalTaskKey, route as taskRoute, exactRoute, inboxKey, searchWords, searchFields, dueCount } from "./task-plan.js";
@@ -403,10 +403,11 @@ export default class Tasks extends View {
       [...this.sources.values()].some(s => s.lane === token.lane && machineAvailable(s.machine));
   }
 
-  rowGuard(p, token) {
-    const stamp = this.permits(token) ? taskActionStamp(p.list, p.task) : null;
+  rowGuard(p, token, action = "review") {
+    const legacyAction = localLegacyTask(p.task, p.list) ? action : null;
+    const stamp = this.permits(token) ? taskActionStamp(p.list, p.task, legacyAction) : null;
     return stamp ? { machine: p.list.machine ?? null, scope: token.lane.scope, slug: p.list.slug, folder: p.list.folder,
-      id: p.task.id, stamp } : null;
+      id: p.task.id, stamp, legacyAction } : null;
   }
 
   guardedTarget(p, token = this.authority(p.list), available = undefined) {
@@ -1314,7 +1315,9 @@ export default class Tasks extends View {
   needRow(x, t) {
     // Where it is: a task's folder, an agent's space (and its machine, when not this computer).
     const at = this.whereOf(x.machine ?? machineOf(x.terminal), x.name ?? (x.terminal ? this.agentAt(x.terminal)?.space_name : null), true);
-    const v = (glyph, title, go, ref = x.ref, sub = this.needReason(x)) => this.line(`need-${x.key}`, { glyph, ref, title, go, where: at, sub }, t);
+    const exact = ["check", "waiting", "stopped"].includes(x.kind) ? this.needTask(x) : null;
+    const pin = exact ? this.rowMenuTarget(this.place(exact.list, exact.task), this.authority(exact.list)) : null;
+    const v = (glyph, title, go, ref = x.ref, sub = this.needReason(x)) => this.line(`need-${x.key}`, { glyph, ref, title, go, where: at, sub, pin }, t);
     // An agent's item: its task's title when it works on one, else its name.
     const who = (address) => this.taskTitle(address) ?? agentName(address);
     switch (x.kind) {
@@ -1343,10 +1346,26 @@ export default class Tasks extends View {
 
   // A task's Needs-you item (check, waiting, stopped): the task itself opens, as its row in any
   // group would; its list not read yet, its live agent's chat.
+  needTask(x) {
+    // The current index supplies the exact record for rendered inbox rows.
+    // Until it catches up, their original click can still open the live agent.
+    const index = this.archiveIndex;
+    if (index?.lists !== this.lists) return null;
+    const candidates = index.byFolder.get(`${x.machine ?? ""}:${x.folder}`) ?? [];
+    if (candidates.length !== 1) return null;
+    const list = candidates[0];
+    const id = Number(x.ref?.split("-").at(-1));
+    const entry = index.records.get(list)?.ids.get(id);
+    return entry && refOf(list, entry.task) === x.ref && (!x.taskKey || x.taskKey === `${list.slug}#${id}`) ? entry : null;
+  }
+
   openNeed(x) {
-    const matches = this.lists.filter(l => (l.machine ?? null) === (x.machine ?? null) && l.folder === x.folder)
-      .flatMap(list => list.tasks.filter(task => refOf(list, task) === x.ref && (!x.taskKey || x.taskKey === `${list.slug}#${task.id}`)).map(task => ({list, task})));
-    const exact = matches.length === 1 ? matches[0] : null;
+    let exact = this.needTask(x);
+    if (!exact && this.archiveIndex?.lists !== this.lists) {
+      const matches = this.lists.filter(l => (l.machine ?? null) === (x.machine ?? null) && l.folder === x.folder)
+        .flatMap(list => list.tasks.filter(task => refOf(list, task) === x.ref && (!x.taskKey || x.taskKey === `${list.slug}#${task.id}`)).map(task => ({ list, task })));
+      if (matches.length === 1) exact = matches[0];
+    }
     const go = exact ? this.guardedTarget(this.place(exact.list, exact.task)) : null;
     if (go) go();
     else if (x.live?.[0]) this.toWorker(x.live[0], x);
@@ -1475,7 +1494,7 @@ export default class Tasks extends View {
     const samples = source?.cached?.ok && source.cached.contentKey === source.lane.good?.contentKey && source.lane.good.data.includes(list) ? source.cached.usage : list.usage;
     const usage = usageLabel(usageOf(samples?.[`${list.slug}#${task.id}`], section, live));
     // Pin / Unpin in its right-click menu (not an archived task's: archived ones drop out of Pinned).
-    const key = taskKey(list, task), pins = this.pins(), pinKey = taskPinKey(list, task, pins);
+    const key = taskKey(list, task);
     const token = this.authority(list);
     const document = publishedDocument(task);
     const hasAction = document || !task.planning?.spec_superseded_by
@@ -1483,11 +1502,10 @@ export default class Tasks extends View {
     const go = document && !list.folderCollision ? () => this.openDocument(p, document) : this.guardedTarget(p, token, this.rowThreadAvailable());
     return this.line(`task-${key}`, {
       go, glyph: this.glyph(p, w), ref: refOf(list, task), title: task.title,
-      sub: list.folderCollision ? ["Multiple lists for this folder", token ? sub : "Last verified"].filter(Boolean).join(" · ") : token ? sub : "Last verified" + (sub ? ` · ${sub}` : ""), usage, left, leftColor: section === "scheduled" ? t.dim : null,
+      sub: list.folderCollision ? ["Multiple lists for this folder", sub].filter(Boolean).join(" · ") : sub, usage, left, leftColor: section === "scheduled" ? t.dim : null,
       dim: section === "done", selected: focused, where: bare ? null : this.whereOf(list.machine, placeName(list, task)),
       action: hasAction ? this.acceptButton(p, t, token) : null,
-      pin: this.shelved(p) ? null : { key: pinKey, on: pins.has(pinKey), status: section, token, p, machine: list.machine ?? null, folder: list.folder,
-        ref: refOf(list, task), featureOwner:task.featureOwner, taskKey:`${list.slug}#${task.id}`, sub: section === "scheduled" ? sub : null },
+      pin: this.rowMenuTarget(p, token, sub),
     }, t);
   }
 
@@ -1557,8 +1575,8 @@ export default class Tasks extends View {
     if (!actual || actual.folder !== pin.folder || !actual.tasks.some(t => t.id === pin.p.task.id)) return;
     if (!this.permits(pin.token) && actual !== pin.p.list) return;
     this.revokeMenu();
-    const guard = pin.p.task.state !== "done" && this.permits(pin.token) ? this.rowGuard(pin.p, pin.token) : null;
-    const status = guard && ["todo", "queued", "scheduled"].includes(pin.status) ? pin.status : null;
+    const guard = this.rowGuard(pin.p, pin.token, "close");
+    const status = guard && !guard.legacyAction && ["todo", "queued", "scheduled"].includes(pin.status) ? pin.status : null;
     const on = pinnedKeys().includes(pin.key);
     let lease = null;
     if (guard) {
@@ -1566,8 +1584,9 @@ export default class Tasks extends View {
       this.menuLease = { nonce: lease.nonce, token: pin.token };
       setShared(ROW_LEASE, lease);
     }
-    const closable = Boolean(guard);
-    const items = taskMenu({ pinned: on, status, closable }).filter((x) => !x.typed);
+    const closable = true;
+    const items = taskMenu({ pinned: on, status, closable, pinnable: pin.pinnable }).filter((x) => !x.typed);
+    if (!items.length) return;
     // As tasks-menu draws it: a section per line or heading, 4 apart; a heading 28, a row 32.
     let height = 8, first = true;
     for (const x of items) {
@@ -1575,8 +1594,16 @@ export default class Tasks extends View {
       height += x.sep ? 0 : x.heading ? 28 : 32;
       first = false;
     }
-    openOverlay({ mod: "tasks-menu", kind: "popup", at: "pointer", width: 220, height, props: { menu: "row", key: pin.key, on, status, closable, machine: pin.machine, folder: pin.folder, ref: pin.ref, featureOwner:pin.featureOwner,
+    openOverlay({ mod: "tasks-menu", kind: "popup", at: "pointer", width: 220, height, props: { menu: "row", key: pin.key, on, status, closable, pinnable: pin.pinnable, machine: pin.machine, folder: pin.folder, ref: pin.ref, featureOwner:pin.featureOwner,
         taskKey:pin.taskKey, sub: pin.sub, guard, lease } });
+  }
+
+  rowMenuTarget(p, token, sub) {
+    const { list, task, section } = p;
+    const pinnable = !this.shelved(p);
+    return { key: taskPinKey(list, task, this.pins()), pinnable, status: section, token, p,
+      machine: list.machine ?? null, folder: list.folder, ref: refOf(list, task), featureOwner: task.featureOwner,
+      taskKey: `${list.slug}#${task.id}`, sub: section === "scheduled" ? sub : null };
   }
 
   // Ready = "looks done, your call": Review (opens the Accept card) is the person's one action here, at the row's end. It merges first when there is something to merge (herdr-task accept follows the merge
@@ -1584,11 +1611,12 @@ export default class Tasks extends View {
   // "tasks.accepting", accepting()).
   acceptButton(p, t, token) {
     const key = `${p.list.machine ?? ""}:${p.list.folder}:${refOf(p.list, p.task)}`;
-    const busy = accepting(key), verified = !!token && taskActionEligible(p.task, p.list), enabled = verified && !busy;
+    const busy = accepting(key), verified = !!token && taskActionEligible(p.task, p.list, "review"), enabled = verified && !busy;
     const document = planningRow(p.task);
     const documentAction = planningActionLabel(document, ["ready", "deferred"].includes(p.section));
     const plan = publishedDocument(p.task);
     const viewPlan = plan && !p.list.folderCollision && (!verified || plan.phase !== "submitted");
+    if (!verified && !viewPlan) return null;
     // Soft, as the chat header's Review: there is one per Ready row, so never the solid look.
     return h_flex().id(`accept-${key}${p.list.folderCollision ? "@" + encodeURIComponent(p.list.slug) : ""}`).h(24).px(10).flex_none().items_center().rounded(12).whitespace_nowrap()
       .text_size(TEXT.label).font_medium().text_color(t.foreground).bg(t.hover)
@@ -1601,7 +1629,7 @@ export default class Tasks extends View {
           if (documentAction) void this.openPlanning(token, guard);
           else void this.accept(p, token, guard);
         }))
-      .child(viewPlan ? planningActionLabel(plan, false) : busy ? "Accepting…" : verified ? documentAction ?? "Review" : p.list.folderCollision ? "List ambiguous" : "Last verified");
+      .child(viewPlan ? planningActionLabel(plan, false) : busy ? "Accepting…" : documentAction ?? "Review");
   }
 
   async openPlanning(token, guard) {
@@ -1613,9 +1641,11 @@ export default class Tasks extends View {
       if (!current()) return;
       if (!verified || !planningRow(verified.task)) throw new Error("The task changed. Refresh tasks and try again.");
       const { list, task } = verified;
+      const exact = publishedDocument(task);
+      if (exact?.kind === "plan" && exact.phase === "submitted") return this.openDocument({ list, task }, exact);
       openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 700, height: 670,
         props: { ref: refOf(list, task), folder: list.folder, machine: list.machine ?? null, title: task.title,
-          featureOwner: task.featureOwner, key: `${list.slug}#${task.id}`, feature: task.feature, space: task.space,
+          featureOwner: task.featureOwner, key: `${list.slug}#${task.id}`, feature: task.feature, space: task.space, created: task.created,
           planning: planningRow(task) } });
     } catch (error) {
       if (current()) notify({ title: "Document unavailable", body: String(error?.message ?? error), level: "error" });
@@ -1638,6 +1668,12 @@ export default class Tasks extends View {
       const { list, task } = verified;
       const key = `${list.machine ?? ""}:${list.folder}:${refOf(list, task)}`;
       if (accepting(key)) return;
+      if (localLegacyTask(task, list)) {
+        openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
+          props: { ref: refOf(list, task), folder: list.folder, machine: null, title: task.title,
+            key: `${list.slug}#${task.id}`, created: task.created, feature: task.feature, space: task.space } });
+        return;
+      }
       return await openWorkerView({ key: { machine: list.machine ?? null, folder: list.folder, slug: list.slug, id: task.id }, task: refOf(list, task), space: task.space, feature: task.feature, featureOwner:task.featureOwner },
         { review: async view => {
           const opening = shared("tasks.thread.opening");
@@ -1677,6 +1713,7 @@ export default class Tasks extends View {
     if (shown && /^[a-z](?![A-Z])/.test(String(sub).slice(0, 2))) shown = shown[0].toUpperCase() + shown.slice(1);
     const two = Boolean(ref) || Boolean(shown) || Boolean(where);
     const end = action ?? (meta ? div().flex_none().whitespace_nowrap().text_size(TEXT.label).text_color(metaColor ?? t.dim).child(meta) : null);
+    const menu = (_e, cx) => { cx.stop_propagation(); this.rowMenu(pin); };
     const row = h_flex().id(id).relative().flex_none().px(8).gap(12).items_center().rounded(RADIUS.card)
       .when(Boolean(selected), (el) => el.bg(t.selected))
       .when(Boolean(pin), (el) => el.on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); this.rowMenu(pin); }))
@@ -1697,7 +1734,12 @@ export default class Tasks extends View {
           .font_family(ID_FONT).text_size(ID_SIZE).font_semibold().text_color(leftColor ?? amber()).child(left))))
       .child(v_flex().flex_1().min_w(0).gap(2).child(h_flex().h(20).min_w(0).items_center().child(head.flex_1())).child(second)
         .when(Boolean(usage), (el) => el.child(div().id(`${id}-usage`).h(16).min_w(0).truncate().text_size(TEXT.label).text_color(t.dim).child(usage))))
-      .when(Boolean(end), (el) => el.child(end));
+      .when(Boolean(end), (el) => el.child(end))
+      .when(Boolean(pin), (el) => el.child(div().id(`${id}-menu`).size(H.sm).flex_none().flex().items_center().justify_center()
+        .rounded(RADIUS.control).text_color(t.muted).accessibility_label(`Actions for ${ref}`).tab_stop(true)
+        .cursor_pointer().hover(s => s.bg(t.selected)).on_click(menu)
+        .on_key_down((e, cx) => { if (["enter", "space", " "].includes(e.key)) menu(e, cx); })
+        .child(svg("mods/tasks/more.svg").size(14))));
   }
 
 }

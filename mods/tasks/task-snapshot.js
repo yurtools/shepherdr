@@ -1,6 +1,6 @@
 // The native list's strictly read-only source. No helper invocation, sync,
 // scheduler, or mutation. Reuse this for an independent dispatch check.
-import { exec, hc, machines } from "herdr";
+import { exec, hc, machines, shared } from "herdr";
 import { READ_TASK_SNAPSHOT, SNAPSHOT_SCRIPT, taskSnapshot } from "./core/task-snapshot.js";
 import { remoteConnection } from "./core/remote-session.js";
 import { autoPrefix, sameFeatureBinding, bareSpace } from "./core/task-owner.js";
@@ -47,13 +47,26 @@ export const sourceIdentity = (machine, link, store) => JSON.stringify([machine 
 // Immutable evidence for a row's action, not an approval token. A task
 // record's creation time prevents a reused ID from inheriting a decision.
 // Compare the relevant list and full task record, not a title or ref alone.
-export function taskActionEligible(task, list = null) {
-  return !list?.folderCollision && Number.isFinite(task.created) && task.created > 0 &&
-    (!task.feature && !task.featureOwner || !!task.featureOwner && sameFeatureBinding(task.featureOwner, task.featureOwner)
-      && task.featureOwner.feature === task.feature && task.featureOwner.space === bareSpace(task.space));
+export function localLegacyTask(task, list) {
+  return !!list && list.machine == null && task.featureOwner == null && typeof task.feature === "string" && !!task.feature
+    && typeof task.space === "string" && !!task.space && bareSpace(task.space) === task.space;
 }
-export function taskActionStamp(list, task) {
-  if (!taskActionEligible(task, list)) return null;
+function registeredLegacyFeature(task) {
+  const records = shared("workspace.features");
+  if (!Array.isArray(records)) return false;
+  const matches = records.filter(r => r?.id === task.feature);
+  return matches.length === 1 && matches[0].space === task.space && !matches[0].creation && !matches[0].misplaced;
+}
+
+export function taskActionEligible(task, list = null, legacyAction = null) {
+  if (list?.folderCollision || !Number.isFinite(task.created) || task.created <= 0) return false;
+  if (task.featureOwner == null) return !task.feature || localLegacyTask(task, list)
+    && (legacyAction === "close" || legacyAction === "review" && registeredLegacyFeature(task));
+  return sameFeatureBinding(task.featureOwner, task.featureOwner)
+    && task.featureOwner.feature === task.feature && task.featureOwner.space === bareSpace(task.space);
+}
+export function taskActionStamp(list, task, legacyAction = null) {
+  if (!taskActionEligible(task, list, legacyAction)) return null;
   // Usage and list-wide unrelated task updates do not change this task.
   return JSON.stringify([list.slug, list.folder, list.project_id ?? null, list.kind ?? null, list.config ?? null, list.prefix || autoPrefix(list.folder), task]);
 }
@@ -64,6 +77,7 @@ export async function verifyTaskAction(guard, current) {
   if (!current() || !snapshot.ok || sourceIdentity(guard.machine, snapshot.link, snapshot.store) !== guard.scope) return null;
   const list = snapshot.lists.find(l => l.slug === guard.slug && l.folder === guard.folder);
   const task = list?.tasks.find(t => t.id === guard.id);
-  if (!task || taskActionStamp(list, task) !== guard.stamp) return null;
+  if (!task) return null;
+  if (taskActionStamp({ ...list, machine: guard.machine }, task, guard.legacyAction) !== guard.stamp) return null;
   return { list: { ...list, machine: guard.machine, prefix: list.prefix || autoPrefix(list.folder), usage: snapshot.usage }, task };
 }

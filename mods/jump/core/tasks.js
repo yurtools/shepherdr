@@ -224,7 +224,7 @@ export function queueReason(list, task, running, byId = new Map(list.tasks.map((
   const wait = (task.after ?? []).filter((i) => {
     const after = byId.get(i);
     return after && (after.state !== "done" || after.planning?.spec_superseded_by
-      || after.closure && after.closure.outcome !== "completed-elsewhere");
+      || ["cancelled", "superseded"].includes(after.closure?.outcome));
   });
   // Another folder's or machine's task (herdr-task --after WEB-2, vm-b:HAT-12): its state as
   // herdr-task last read it ("gone": removed, it holds nothing up).
@@ -302,9 +302,9 @@ export const short = (n) => (n < 1 ? "<1m" : n < 60 ? `${n}m` : `${Math.round(n 
 // doing (w: reportOf); Queued, what it waits for (queued: queueReason's words); Ready, since when.
 export function secondLine(p, w, queued = null, now = Date.now()) {
   const { section } = p;
-  if (p.task.closure) return closureLabel(p.task.closure);
   const replacement = p.task.planning?.spec_superseded_by?.ref;
   if (replacement) return `Spec superseded by ${replacement}`;
+  if (p.task.closure) return closureLabel(p.task.closure);
   return section === "needs" || section === "merging" ? p.why : section === "working" ? p.why ?? w?.text ?? null
     : section === "queued" ? queued
     : section === "scheduled" ? startsLine(p.task.scheduled_for, now)

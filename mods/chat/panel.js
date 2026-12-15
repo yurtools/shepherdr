@@ -26,7 +26,7 @@ import { shared, setShared, run, theme, exec, appHome, home, readTextFile, write
 import { terminals, agents } from "./live.js";
 import { taskDot, ownProgress, estimated } from "./dot.js";
 import { busyAgain, onIt, readyWait, place, usageOf, usageLabel } from "./core/tasks.js";
-import { planningRow, planningActionLabel } from "./core/accept.js";
+import { planningRow, planningActionLabel, publishedDocument } from "./core/accept.js";
 import { button, segmented, TEXT, RADIUS, toast, plainError } from "./ui.js";
 import { on as addonOn } from "./addons.js";
 import { openWorkerView, showTaskMode, scheduleTaskPanelReconcile, taskChatFailed, checkedTaskCore, taskTerminalBinding, exactTaskTerminal } from './task-view.js';
@@ -261,7 +261,7 @@ export class PanelHost {
         return { ok: false, error: "This task number now names a different task." };
       }
       if (r) this.expectedCreated ??= r.created ?? null;
-      return { ok: true, data: read, contentKey: JSON.stringify([r, read.source]), authorityKey: read.stamp ?? null };
+      return { ok: true, data: read, contentKey: JSON.stringify([r, read.source]), authorityKey: JSON.stringify([read.stamp, read.closeStamp]) };
     }, changed, { manual });
     if (!this.taskCurrent(lane, selection) || lane.flight) return;
     // Even an equal task read drives the existing artifact cadence. Only
@@ -393,10 +393,33 @@ export class PanelHost {
         if (!valid() || !final.ok || final.stamp !== evidence.stamp || !sameValue(final.source, evidence.source)) return refuse();
         // The existing card independently acquires its owner-side evidence
         // and conditional Accept token. Opening it is not accepting or merging.
-        openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
+        const plan = publishedDocument(r);
+        const exactPlan = plan?.kind === "plan" && plan.phase === "submitted";
+        openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: document ? 700 : 640, height: document ? 670 : 640,
           props: { ref: r.ref, folder: r.folder, machine: r.machine ?? null, title: r.title, featureOwner:r.featureOwner,
-            key:`${r.slug}#${r.id}`, feature:r.feature,space:r.space, planning: planningRow(r) } });
+            key: `${r.slug}#${r.id}`, feature: r.feature, space: r.space, created: r.created,
+            ...(exactPlan ? { planning: plan, readDocument: true } : { planning: planningRow(r) }) } });
       } catch { if (valid()) refuse(); }
+    });
+  }
+
+  closeTask(cx, lane, selection, token, evidence) {
+    const current = () => this.taskCurrent(lane, selection) && lane?.permits(token) && !this.cur?.folderCollision;
+    if (!current() || !evidence?.closeStamp) return;
+    const request = this.closeRequest = (this.closeRequest ?? 0) + 1;
+    const valid = () => current() && this.closeRequest === request;
+    const want = this.cur;
+    cx.spawn(async () => {
+      const fresh = await readTaskRecord(want, valid);
+      if (!valid()) return;
+      if (!fresh.ok || !fresh.record || fresh.closeStamp !== evidence.closeStamp || !sameValue(fresh.source, evidence.source)) {
+        notify({ title: "Task action unavailable", body: "The task changed or could not be verified. Refresh it and try again.", level: "error" });
+        return;
+      }
+      const r = fresh.record, completed = r.state === "done";
+      openOverlay({ mod: "tasks-menu", kind: "dialog", modal: true, width: 480, height: completed ? 330 : 480,
+        props: { menu: "close-task", machine: r.machine, folder: r.folder, key: `${r.slug}#${r.id}`, ref: r.ref,
+          title: r.title, created: r.created, kind: r.kind, completed, featureOwner: r.featureOwner } });
     });
   }
 
@@ -774,7 +797,9 @@ export class PanelHost {
       // Review: the header's one primary button, opens the Accept card (its Accept merges first when there's something to merge).
       .when(ready || viewDocument, (el) => el.child(button("thread-accept",
         this.accepting ? "Accepting…" : documentAction ?? "Review",
-        { kind: ready ? "primary" : "plain", disabled: this.accepting, onClick: (_e, cx) => this.accept(cx, lane, selection, token, evidence, Boolean(documentAction)) })));
+        { kind: ready ? "primary" : "plain", disabled: this.accepting, onClick: (_e, cx) => this.accept(cx, lane, selection, token, evidence, Boolean(documentAction)) })))
+      .when(Boolean(token && evidence?.closeStamp && !this.cur?.folderCollision), (el) => el.child(button("thread-close", "Close task…",
+        { kind: "plain", onClick: (_e, cx) => this.closeTask(cx, lane, selection, token, evidence) })));
   }
 
   taskUsage() {

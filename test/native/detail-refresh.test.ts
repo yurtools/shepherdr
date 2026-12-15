@@ -472,6 +472,29 @@ test.skipIf(baseline)("a working task opens its exact draft plan from the task h
   await h.close(c.cx); child.close(); safe();
 });
 
+test.skipIf(baseline)("the task header restores Review and offers Close on an older local Feature", async () => {
+  const feature = "legacy-feature";
+  state.set("workspace.features", [{ id: feature, space: "owner" }]);
+  select({ ...want(), feature });
+  lists.set("", [task("ready", { feature })]);
+  const { h, child } = detailPanel(); await drain(3 * lag + 100);
+  draw(h);
+  click("thread-accept"); await drain(3 * lag + 100);
+  expect(actions.at(-1)?.[1]).toMatchObject({ mod: "accept-card", props: { key: "fixture#1", feature } });
+  draw(h);
+  const oldClose = retained("thread-close");
+  oldClose({}, c.cx); await drain(3 * lag + 100);
+  expect(actions.at(-1)?.[1]).toMatchObject({ mod: "tasks-menu", props: { menu: "close-task", key: "fixture#1", completed: false } });
+  lists.set("", [task("done", { feature, archived: 1 })]);
+  const before = actions.length;
+  oldClose({}, c.cx); await drain(3 * lag + 100);
+  expect(actions).toHaveLength(before);
+  h.loadTask(null, c.cx); await drain(3 * lag + 100);
+  draw(h); click("thread-close"); await drain(3 * lag + 100);
+  expect(actions.at(-1)?.[1]).toMatchObject({ mod: "tasks-menu", props: { menu: "close-task", key: "fixture#1", completed: true } });
+  await h.close(c.cx); child.close(); safe();
+});
+
 test.skipIf(baseline)("new task/owner selection fences late record and artifact results; selected task key cannot be reused", async () => {
   const { h, child } = detailPanel(); await drain(3 * lag + 100);
   const oldLane = h.recordLane, oldArts = h.artsLane;

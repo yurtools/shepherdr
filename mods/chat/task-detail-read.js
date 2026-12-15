@@ -51,7 +51,10 @@ export async function readTaskRecord(w, current, observe = () => {}) {
       return fail("The task no longer matches its recorded owner.");
     const record = { ...task, slug: k.slug, folder: list.folder, machine: k.machine ?? null, ref: w.task,
       usage: snap.usage?.[`${k.slug}#${k.id}`] ?? null };
-    return { ok: true, record, stamp: taskActionEligible(task, { folderCollision: !!w.folderCollision }) ? list.recordDigest : null, source };
+    const scope = { machine: k.machine ?? null, folderCollision: !!w.folderCollision };
+    return { ok: true, record, source,
+      stamp: taskActionEligible(task, scope, "review") ? list.recordDigest : null,
+      closeStamp: taskActionEligible(task, scope, "close") ? list.recordDigest : null };
   } catch { return fail("The task record or its owner could not be verified."); }
 }
 

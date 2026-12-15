@@ -115,3 +115,29 @@ test('automations are separate from task statuses and only included explicitly',
   p.pickFilter('working'); const only = draw(p); expect(only).toContain('Daily report'); expect(only).not.toContain('Working in shop');
   p.pickFilter('automations'); expect(draw(p)).toContain('Finished pinned');
 });
+
+test('Done and Archived stay visible during a same-scope task preparation', () => {
+  const p = panel();
+  shared.set('tasks.group', 'status');
+  expect(draw(p)).toContain('Finished pinned');
+  expect(byId('task-archived')).toBeDefined();
+  p.prepared = () => null;
+  expect(draw(p)).toContain('Finished pinned');
+  expect(byId('task-archived')).toBeDefined();
+  click('task-archived');
+  expect(draw(p)).toContain('Archived past');
+  p.query.set_value('another space');
+  expect(draw(p)).not.toContain('Archived past');
+});
+
+test('approved legacy feature documents open from a task row without mutation authority', () => {
+  const p = panel(), list = p.lists[0], digest = 'b'.repeat(64);
+  for (const kind of ['spec', 'plan']) {
+    const task = { id: 8, title: kind, created: 12, kind, state: 'done', space: 's1', feature: 'legacy-feature',
+      planning: { approval: { revision: 1, digest }, revisions: [{ revision: 1, digest }] } };
+    const action = p.acceptButton({ list, task, section: 'done' }, t, null);
+    expect(words(action)).toBe(`Open ${kind}`);
+    handler(action, 'on_click')!({}, cx);
+    expect(overlays.at(-1)?.props).toMatchObject({ key: 'shop#8', created: 12, readDocument: true, planning: { kind, revision: 1, digest } });
+  }
+});

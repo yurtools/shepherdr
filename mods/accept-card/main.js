@@ -11,7 +11,7 @@
 // calmly, with only Close.
 
 import { View, div, svg } from "gpui-kit";
-import { v_flex, h_flex } from "gpui-base";
+import { v_flex, h_flex, TextView } from "gpui-base";
 import { openViewer } from "./artview.js";
 import { appHome, closeOverlay, exec, notify, openOverlay, props, shared, setShared, theme } from "herdr";
 import { note } from "./usage.js";
@@ -21,7 +21,7 @@ import { ACCEPT, acceptLabel, consequence, words, readable, commitsLine, filesLi
   planningName, planningHeading, planningStatus, planningReviewReason, planningReferences, planningHasBody,
   planningNeedsReview, canAcceptEvidence } from "./core/accept.js";
 import { scopedTaskCommand } from "./task-command.js";
-import { sameFeatureBinding } from "./core/task-owner.js";
+import { bareSpace, sameFeatureBinding } from "./core/task-owner.js";
 import { inReviewScope, reviewBatch, reviewKey, reviewLabel, reviewEligible, activeReviewSelection, reviewResultsLine, retryableReview } from "./core/review.js";
 import { button } from "./ui.js";
 import { settle } from "./core/pending.js";
@@ -137,8 +137,8 @@ export default class AcceptCard extends View {
     this.error = null;    // why it couldn't be read, or accepted
     this.busy = false;    // accepting
     this.opening = false; // pulling the proof
-    this.details = false; // Details unfolded
     const p = props() ?? {};
+    this.details = Boolean(p.expandedDetails);
     this.scope = p.scope ?? null;
     this.items = []; this.selected = new Set(); this.results = [];
     if (this.scope) { this.readBatch(cx); return; }
@@ -150,9 +150,20 @@ export default class AcceptCard extends View {
     }
     cx.spawn(async (cx) => {
       try {
-        const x = await task(p, ["show", p.ref, "--evidence"]);
+        let x;
+        if (p.readDocument) {
+          const { task: record, ...planning } = await task(p, ["planning", "show", p.ref, "--revision", String(p.planning.revision)]);
+          x = { ...record, evidence: { planning, proof: record?.proof } };
+        } else x = await task(p, ["show", p.ref, "--evidence"]);
         if (p.key && x.key !== p.key) throw new Error("The task list changed. Refresh Review.");
         if (p.featureOwner && (!sameFeatureBinding(p.featureOwner,x.featureOwner) || x.folder!==p.folder || x.feature!==p.feature)) throw new Error("The task's recorded owner changed. Refresh Review.");
+        if (p.readDocument || p.expectDocument) {
+          const plan = x.evidence?.planning;
+          if (x.folder !== p.folder || x.created !== p.created || bareSpace(x.space) !== bareSpace(p.space)
+              || (x.feature ?? null) !== (p.feature ?? null) || plan?.kind !== p.planning.kind
+              || plan.revision !== p.planning.revision || plan.digest !== p.planning.digest
+              || !planningHasBody(plan)) throw new Error("This exact document revision is unavailable. Refresh and open it again.");
+        }
         this.t=x;
       }
       catch (e) { this.error = String(e?.message ?? e); }
@@ -165,8 +176,19 @@ export default class AcceptCard extends View {
     if (o) closeOverlay(o);
   }
 
+  resize(p) {
+    if (!p.overlay || this.busy || this.opening) return;
+    const { overlay, ...target } = p;
+    const expanded = !p.expanded;
+    const document = planningNeedsReview(this.t?.evidence?.planning ?? p.planning);
+    openOverlay({ mod: "accept-card", kind: "dialog", modal: true,
+      width: expanded ? 0.96 : document ? 700 : 640, height: expanded ? 0.94 : document ? 670 : 640,
+      props: { ...target, expanded, expandedDetails: this.details } });
+    closeOverlay(overlay);
+  }
+
   accept(cx) {
-    if (this.busy || !this.t || this.t.state !== "ready" || !this.t.evidence?.decision_token
+    if (props()?.readDocument || this.busy || !this.t || this.t.state !== "ready" || !this.t.evidence?.decision_token
         || this.t.evidence.decision_error || !canAcceptEvidence(this.t.evidence, props()?.planning ?? this.t.evidence.planning)) return;
     const p = props() ?? {};
     note("act", { type: "accept", task: p.ref });
@@ -399,14 +421,14 @@ export default class AcceptCard extends View {
     if (this.scope) return this.renderBatch(t);
     const x = this.t, e = x?.evidence ?? {};
     const plan = e.planning ?? p.planning, document = planningNeedsReview(plan), reviewReason = planningReviewReason(plan);
-    const ready = x?.state === "ready" && (!x.status || ["ready", "deferred"].includes(x.status));
-    const settled = Boolean(x && !ready);
+    const ready = !p.readDocument && x?.state === "ready" && (!x.status || ["ready", "deferred"].includes(x.status));
+    const settled = p.readDocument || Boolean(x && !ready);
     const w = words(e);
     const body = !x
       ? div().text_color(this.error ? red() : t.dim).child(this.error ?? ACCEPT.reading)
       : v_flex().w_full().gap(16).pb(4)
-        .child(div().max_w(560).text_size(TEXT.body).line_height("20px").text_color(w.summary ? t.foreground : t.muted)
-          .child(w.summary || ACCEPT.noSummary))
+        .when(!document || Boolean(w.summary), el => el.child(div().max_w(560).text_size(TEXT.body).line_height("20px").text_color(w.summary ? t.foreground : t.muted)
+          .child(w.summary || ACCEPT.noSummary)))
         .when(ready || !document, el => el.child(div().text_color(t.muted).child(e.decision_error || consequence(e))))
         .when(x.status === "deferred", el => el.child(div().text_color(t.muted).child("Deferred · still Ready and unaccepted")))
         .when(Boolean(planningName(plan)), el => el.child(this.section(t, planningHeading(plan),
@@ -415,10 +437,11 @@ export default class AcceptCard extends View {
             .children(planningReferences(plan).map(reference => div().text_color(t.muted).child(reference)))
             .when(Boolean(reviewReason), box => box.child(div().text_color(t.muted).child(reviewReason)))
             .child(div().id("planning-body").w_full().min_w(0).text_color(t.foreground)
-              .child(planningHasBody(plan) ? plan.body : "The document revision is unavailable.")))))
+              .child(planningHasBody(plan) ? TextView.markdown(`planning-${p.key}-${plan.revision}`, plan.body).selectable(true)
+                : "The document revision is unavailable.")))))
         .when(!document, el => el.child(this.section(t, ACCEPT.changes, this.changes(t, e)))
           .child(this.section(t, ACCEPT.checks, this.checks(t, e))))
-        .when(!document || Boolean(e.proof), el => el.child(this.section(t, ACCEPT.proof, this.proof(t, e))))
+        .when(!document || Boolean(e.proof), el => el.child(this.section(t, document ? "Supporting evidence" : ACCEPT.proof, this.proof(t, e))))
         .when(Boolean(e.artifacts?.length), (el) => el.child(this.section(t, ACCEPT.artifacts, this.artifacts(t, e))))
         .when(Boolean(w.details), (el) => el.child(this.detailsSection(t, w.details)));
     return v_flex().id("accept-card").track_focus(this.handle)
@@ -434,6 +457,8 @@ export default class AcceptCard extends View {
           .child(div().text_size(TEXT.title).font_semibold().text_color(t.foreground)
             .child(!p.ref ? ACCEPT.accept : document ? `${planningName(plan)} · ${p.ref}` : settled ? p.ref : ACCEPT.title(p.ref)))
           .child(div().min_w(0).truncate().text_color(t.muted).child(x?.title ?? p.title ?? "")))
+        .when(Boolean(p.ref && p.overlay), el => el.child(button("resize-review", p.expanded ? "Restore" : "Maximize",
+          { size: "sm", disabled: this.busy || Boolean(this.opening), onClick: () => this.resize(p) })))
         .child(div().mt(-2).mr(-6).child(this.closeButton(t))))
       .child(div().id("accept-body").flex_1().min_h(0).overflow_y_scrollbar().pr(6).child(body))
       .child(v_flex().flex_none().gap(10)

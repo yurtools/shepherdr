@@ -80,7 +80,9 @@ def cmd_list(args):
             for t in s.data["tasks"]:
                 if scope and (t.get(FT.BINDING)!=scope or t.get("space")!=scope["space"] or t.get("feature")!=scope["feature"]):
                     continue
-                if bool(t.get("archived")) != args.archived:
+                document = (read_only and getattr(args, "include_archived_documents", False) and not args.archived
+                            and t.get("archived") and planning.kind(t) in planning.DOCUMENT_KINDS)
+                if bool(t.get("archived")) != args.archived and not document:
                     continue
                 mine = live_agents(s.key(t)) if t["state"] in ("running", "ready") else []
                 if t.get("feature"):

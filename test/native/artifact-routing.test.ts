@@ -1,7 +1,7 @@
 import { beforeEach, expect, mock, test } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { fakeHerdr } from '../../service/fake-herdr';
-import { fakeGpuiKit, fakeGpuiBase } from '../../service/fake-gpui';
+import { fakeGpuiKit, fakeGpuiBase, built, byId, handler } from '../../service/fake-gpui';
 let ss: any[], actions: any[], state: Map<string, any>, viewProps: any, work: Promise<any>[];
 let gate: (() => Promise<void>) | null, onWrite: (() => void) | null;
 let record: any;
@@ -91,4 +91,43 @@ test('a remembered native sidebar proof does not follow a later selection of B',
  state.set('artifacts.view', { id: record.id, space: 'A', machine: null });
  const view: any = Object.create(Artifacts.prototype); view.viewHead(cx); await Promise.all(work);
  expect(actions).toContainEqual(['layout.select', { stack: 'artifacts', child: 'artifacts-list' }]);
+});
+
+test('Artifacts opens the exact task document in the viewer without opening its proof as the plan', async () => {
+ const document = { id: 'document:shop#8', document: true, key: 'shop#8', ref: 'SHOP-8',
+   folder: '/b', machine: null, space: 'B', created: 12, feature: 'legacy-feature', title: 'Integration plan',
+   planning: { kind: 'plan', phase: 'approved', revision: 1, digest: 'b'.repeat(64) } };
+ const artifacts: any = Object.create(Artifacts.prototype), lane = { permits: () => true };
+ Object.assign(artifacts, {
+   items: [document], all: true, ctx: { machine: null, space: 'B' },
+   current: () => ss.find(s => s.active)?.id === 'B',
+   readIndex: async () => ({ ok: true, items: [document] }),
+ });
+ artifacts.open(document, null, cx, lane, 'scope', {});
+ await Promise.all(work);
+ expect(overlays()[0][2]).toMatchObject({ mod: 'accept-card', props: { ...document, readDocument: true } });
+ expect(actions.some(a => a[1]?.includes?.('pull'))).toBe(false);
+});
+
+test('a plan reader checks the exact revision and maximizes the same review', async () => {
+ const planning = { kind: 'plan', phase: 'approved', revision: 1, digest: 'c'.repeat(64) };
+ viewProps = { overlay: 'original', ref: 'SHOP-8', folder: '/b', key: 'shop#8',
+   feature: 'legacy-feature', space: 'B', created: 12, readDocument: true, planning };
+ record = { ...planning, body: '## Assignments', task: { ...viewProps, state: 'done', title: 'Integration plan' } };
+ const context = Object.assign(Object.create(cx), { focus_handle: () => ({ focus() {} }), stop_propagation() {} });
+ const viewer: any = Object.create(Accept.prototype);
+ viewer.init({}, context);
+ await Promise.all(work);
+ built.length = 0;
+ viewer.render(context);
+ expect(byId('planning-body').kids[0].kids).toEqual(['## Assignments']);
+ expect(byId('accept')).toBeUndefined();
+ handler(byId('resize-review'), 'on_click')!({}, context);
+ expect(overlays()[0][2]).toMatchObject({ width: 0.96, height: 0.94, props: { ref: 'SHOP-8', planning, expanded: true, readDocument: true } });
+ record = { ...record, revision: 2, body: 'Wrong revision' };
+ const changed: any = Object.create(Accept.prototype);
+ changed.init({}, context);
+ await Promise.all(work);
+ expect(changed.t).toBeNull();
+ expect(changed.error).toContain('exact document revision');
 });

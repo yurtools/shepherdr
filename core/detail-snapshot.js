@@ -42,8 +42,8 @@ def unique_object(pairs):
 def invalid_constant(value):
     raise ValueError("Invalid JSON constant")
 
-def read_task_file(name):
-    path = os.path.join(root, name)
+def read_task_file(name, directory=root, stamps=receipts):
+    path = os.path.join(directory, name)
     with os.fdopen(os.open(path, os.O_RDONLY | os.O_NONBLOCK), "rb") as f:
         s = os.fstat(f.fileno())
         if not stat.S_ISREG(s.st_mode):
@@ -54,7 +54,7 @@ def read_task_file(name):
         raw = f.read(s.st_size + 1)
         if len(raw) != s.st_size or file_stamp(os.fstat(f.fileno())) != receipt or file_stamp(os.stat(path)) != receipt:
             raise OSError()
-    receipts[name] = receipt
+    stamps[name] = receipt
     return json.loads(raw.decode("utf8"), object_pairs_hook=unique_object, parse_constant=invalid_constant)
 
 def task_slug(key):
@@ -85,8 +85,26 @@ def task_list(name, d):
         ids.add(t["id"])
     return True
 
-def project_artifact_owners(name, d):
-    # Keep only durable ownership evidence, not task text, prompts or results.
+def project_document(t):
+    record = t.get("planning")
+    if t.get("kind") not in ("plan", "spec") or not isinstance(record, dict):
+        return None
+    approval = record.get("approval") or {}
+    revisions = record.get("revisions")
+    if not isinstance(approval, dict) or not isinstance(revisions, list):
+        return None
+    revision = approval.get("revision") or record.get("submitted")
+    if not task_id(revision) or record.get("abandoned"):
+        return None
+    item = next((r for r in revisions if isinstance(r, dict) and r.get("revision") == revision), None)
+    if not item or not isinstance(item.get("digest"), str) or not re.fullmatch("[a-f0-9]{64}", item["digest"]):
+        return None
+    return dict(title=t["title"], created=t.get("created"), feature=t.get("feature"), featureOwner=t.get("featureOwner"),
+                at=item.get("at"), planning=dict(kind=t["kind"], phase="approved" if approval else "submitted",
+                revision=revision, digest=item["digest"]))
+
+def project_artifact_owners(name, d, documents_only=False):
+    # Carry only ownership and published document metadata, never a body.
     if not task_list(name, d):
         return None
     result = dict(slug=name[:-5], folder=d["folder"], prefix=d.get("prefix"), tasks=[])
@@ -96,7 +114,31 @@ def project_artifact_owners(name, d):
             proof = proof.get("id")
         if proof is not None and not isinstance(proof, str):
             raise TaskIdentityError()
-        result["tasks"].append(dict(id=t["id"], space=t.get("space"), proof=proof))
+        row = dict(id=t["id"], space=t.get("space"), proof=proof)
+        document = project_document(t)
+        if document:
+            row["document"] = document
+        if document or not documents_only:
+            result["tasks"].append(row)
+    return result
+
+def artifact_documents():
+    def task_names():
+        try:
+            with os.scandir(tasks) as entries:
+                return sorted(e.name for e in entries if e.name.endswith(".json") and not e.name.startswith("."))
+        except FileNotFoundError:
+            return []
+    before, stamps, result, size = task_names(), {}, [], 0
+    for name in before:
+        row = project_artifact_owners(name, read_task_file(name, tasks, stamps), documents_only=True)
+        if row is not None:
+            size += len(json.dumps(row, allow_nan=False))
+            if size > ${TASK_PROJECTION_LIMIT}:
+                raise TaskSizeError()
+            result.append([name, row])
+    if task_names() != before or any(file_stamp(os.stat(os.path.join(tasks, name))) != stamp for name, stamp in stamps.items()):
+        raise OSError("Task index changed")
     return result
 
 def project_task(name, d, query):
@@ -235,9 +277,11 @@ def names():
             name = slug + "-" + hashlib.sha1(folder.encode()).hexdigest()[:6] + ".json"
     return [name] if present(name) else []
 
-def emit(complete, files=None, error=None):
-    wire = json.dumps(dict(version=1, store=store, folder=folder, complete=complete,
-                           files=files, error=error, said=said), allow_nan=False, sort_keys=True)
+def emit(complete, files=None, error=None, documents=None):
+    packet = dict(version=1, store=store, folder=folder, complete=complete, files=files, error=error, said=said)
+    if documents is not None:
+        packet["documents"] = documents
+    wire = json.dumps(packet, allow_nan=False, sort_keys=True)
     if projected and len(wire) + 1 > (${TASK_PROJECTION_LIMIT} if mode in ("task-record", "artifact-owners") else ${TASK_ROUTE_LIMIT}):
         raise TaskSizeError()
     print(wire)
@@ -311,6 +355,12 @@ try:
             if r.returncode not in (0, 1) or r.returncode == 1 and r.stdout or r.stderr:
                 raise OSError("Task log read failed")
             said = r.stdout
+    documents = None
+    if mode == "all" and json.loads(extra) == "documents":
+        try:
+            documents = artifact_documents()
+        except (OSError, ValueError, TypeError, RecursionError):
+            pass
     layout_check()
     after = identity()
     after_names = names()
@@ -320,7 +370,7 @@ try:
         store, folder = after, after_folder
         emit(False, error="Source changed during the read.")
     else:
-        emit(True, files)
+        emit(True, files, documents=documents)
 except TaskFolderError:
     emit(False, error="The task list no longer matches the requested folder.")
 except TaskIdentityError:
@@ -363,7 +413,7 @@ export function detailEnvelope(result) {
 export function artifactOwnerSnapshot(d, machine = null) {
   const fail = () => ({ ok: false, error: "Artifact workspace ownership could not be verified." });
   if (d?.folder !== null || !Array.isArray(d.files)) return fail();
-  const files = new Set(), owners = [];
+  const files = new Set(), owners = [], documents = [], folders = new Map();
   for (const pair of d.files) {
     if (!Array.isArray(pair) || pair.length !== 2) return fail();
     const [name, list] = pair;
@@ -371,15 +421,25 @@ export function artifactOwnerSnapshot(d, machine = null) {
       || !object(list) || list.slug !== name.slice(0,-5) || !list.slug || [".",".."].includes(list.slug) || list.slug.includes("\0") || typeof list.folder !== "string" || !list.folder.startsWith("/")
       || !optionalString(list.prefix) || !Array.isArray(list.tasks)) return fail();
     files.add(name);
+    folders.set(list.folder, (folders.get(list.folder) ?? 0) + 1);
     const ids = new Set();
     for (const t of list.tasks) {
       if (!object(t) || !positiveInt(t.id) || ids.has(t.id) || !optionalString(t.space) || !optionalString(t.proof)) return fail();
       ids.add(t.id);
-      owners.push({ key: `${list.slug}#${t.id}`, ref: list.prefix ? `${list.prefix}-${t.id}` : `#${t.id}`,
-        folder: list.folder, space: t.space ?? null, proof: t.proof ?? null, machine });
+      const owner = { key: `${list.slug}#${t.id}`, ref: list.prefix ? `${list.prefix}-${t.id}` : `#${t.id}`,
+        folder: list.folder, space: t.space ?? null, proof: t.proof ?? null, machine };
+      owners.push(owner);
+      const doc = t.document, p = doc?.planning;
+      if (typeof doc?.title === "string" && positiveInt(doc.created) && optionalString(doc.feature)
+          && optionalNumber(doc.at) && (doc.featureOwner == null || object(doc.featureOwner))
+          && ["plan", "spec"].includes(p?.kind) && ["submitted", "approved"].includes(p.phase)
+          && positiveInt(p.revision) && typeof p.digest === "string" && /^[a-f0-9]{64}$/.test(p.digest)) {
+        documents.push({ ...owner, title: doc.title, created: doc.created, feature: doc.feature, featureOwner: doc.featureOwner,
+          at: doc.at ?? doc.created, planning: { kind: p.kind, phase: p.phase, revision: p.revision, digest: p.digest } });
+      }
     }
   }
-  return { ok: true, owners };
+  return { ok: true, owners, documents: documents.filter(doc => folders.get(doc.folder) === 1) };
 }
 
 export function artifactSnapshot(d, mode, folder) {

@@ -56,6 +56,37 @@ test("compact workspace ownership projection reads exact task/proof identities, 
   } finally {rmSync(root,{recursive:true,force:true});}
 });
 
+test("published specs and plans are projected independently of current settings and a proof attachment", () => {
+  const root = mkdtempSync(join(tmpdir(), "artifact-documents-")), tasks = join(root, "data", "tasks");
+  const env = { ...process.env, HOME: root, SHEPHERDR_HOME: root };
+  const digest = "a".repeat(64);
+  const document = (id: number, kind: "spec" | "plan") => ({
+    id, kind, title: kind, space: "A", state: "done", created: id,
+    planning: { approval: { revision: 1, digest }, revisions: [{ revision: 1, digest, at: id + 10, body: "PRIVATE TASK BODY" }] },
+  });
+  try {
+    mkdirSync(tasks, { recursive: true }); writeFileSync(join(root, "data", "LAYOUT"), "2\n");
+    for (const specs of [false, true]) for (const plans of [false, true]) {
+      writeFileSync(join(tasks, "work.json"), JSON.stringify({
+        slug: "work", folder: "/work", prefix: "FIX", config: { planning: { enable_spec: specs, require_plan: plans } },
+        tasks: [document(1, "spec"), { ...document(2, "plan"), proof: { id: "evidence-1" } }, { id: 3, title: "Small task", state: "done" }],
+      }));
+      const r = Bun.spawnSync(["sh", "-c", READ_DETAIL, "sh", DETAIL_SCRIPT, "all", "", '"documents"'], { env });
+      const stdout = r.stdout.toString(), parsed = detailEnvelope({ code: r.exitCode, stdout });
+      expect(stdout).not.toContain("PRIVATE TASK BODY");
+      if (!("envelope" in parsed)) throw new Error(parsed.error);
+      expect(artifactOwnerSnapshot({ folder: null, files: parsed.envelope.documents })).toMatchObject({
+        ok: true, documents: [
+          { ref: "FIX-1", proof: null, planning: { kind: "spec", phase: "approved", revision: 1, digest } },
+          { ref: "FIX-2", proof: "evidence-1", planning: { kind: "plan", phase: "approved", revision: 1, digest } },
+        ],
+      });
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 test("real scoped collector: no writes, canonical worktree and slug collision, malformed all, exact task file, log failure and empty", () => {
   const root = mkdtempSync(join(tmpdir(), "detail-snapshot-"));
   const data = join(root, "data"), dir = join(data, "artifacts"), tasks = join(data, "tasks");

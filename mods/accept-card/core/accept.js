@@ -59,6 +59,19 @@ export function planningRow(task) {
   return { kind, phase, revision };
 }
 
+// The compact identity carried by a published document card. The viewer reads
+// the body from the task store and checks this identity before showing it.
+export function publishedDocument(task) {
+  const record = task?.planning;
+  const plan = record?.phase ? record : planningRow(task);
+  if (!planningNeedsReview(plan) || !["submitted", "approved"].includes(plan.phase) || !Number.isSafeInteger(plan.revision) || plan.revision < 1) return null;
+  const digest = plan.digest ?? record.revisions?.find(r => r.revision === plan.revision)?.digest;
+  if (!/^[a-f0-9]{64}$/.test(digest ?? "")) return null;
+  return { kind: plan.kind, phase: plan.phase, revision: plan.revision, digest };
+}
+
+export const documentBadge = (plan) => `${planningName(plan)} · ${plan.phase === "approved" ? "Approved" : "Submitted"} revision ${plan.revision}`;
+
 export const planningHasBody = (p) => Number.isInteger(p?.revision) && p.revision > 0 && typeof p.body === "string" && p.body.trim().length > 0;
 export const canAcceptEvidence = (e, current = e?.planning) => !planningNeedsReview(current)
   || e?.planning?.kind === current.kind && e.planning.phase === "submitted" && planningHasBody(e.planning);

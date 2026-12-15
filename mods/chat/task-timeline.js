@@ -3,6 +3,7 @@
 // timeline needs only these fields for a link, a news event or a worker binding.
 // Keep the full lists for sending task tags and opening the review queue.
 import { scopedTask, qualifyAddress, addressMachine } from "./core/task-owner.js";
+import { publishedDocument } from "./core/accept.js";
 
 export function taskLink(x) {
   if (!x) return null;
@@ -16,6 +17,7 @@ export function taskTimelineInputs(tasks, spaceTasks, space, feature, machine) {
   // The exact address-to-task map is also used by start screens, worker asks
   // and sender names. A status change on an address is not a binding change.
   const workers = new Map();
+  const planProofs = new Map();
   if (!machine) for (const x of scoped) if ((x.feature ?? null) === (feature ?? null) && !x.featureOwner) {
     for (const a of x.live ?? []) if (a.address && !workers.has(a.address)) workers.set(a.address, taskLink(x));
   }
@@ -25,10 +27,15 @@ export function taskTimelineInputs(tasks, spaceTasks, space, feature, machine) {
     // Only a synthesized Ready event can read the summary; a progress report
     // (including one from a worker that is blocked) is not a news event.
     const summary = x.ready_at && (x.status === 'ready' || afterReady) ? x.summary : null;
-    return [taskLink(x), x.started, x.ready_at, x.done_at, summary, state, (x.live ?? []).map(a => a.address),
+    const plan = publishedDocument(x);
+    if (plan && x.proof?.id && !x.folderCollision) {
+      const id = x.proof.id;
+      planProofs.set(id, planProofs.has(id) ? null : x.ref);
+    }
+    return [taskLink(x), x.started, x.ready_at, x.done_at, summary, state, (x.live ?? []).map(a => a.address), plan, plan ? x.proof?.id : null,
       ...(machine && x.featureOwner ? [x.needs,x.held_ask,x.trust_ask,(x.live??[]).map(a=>a.status)] : [])];
   });
-  return { links: JSON.stringify([links(tasks), links(spaceTasks)]), news: JSON.stringify(news), workers: JSON.stringify([...workers]) };
+  return { links: JSON.stringify([links(tasks), links(spaceTasks)]), news: JSON.stringify(news), workers: JSON.stringify([...workers]), planProofs };
 }
 
 

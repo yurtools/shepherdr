@@ -13,7 +13,7 @@ import { BoundedWait, TIMEOUT, DISPOSED } from "./bounded-wait.js";
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, InputState, Input, ScrollHandle } from "gpui-base";
-import { spaces, panes, agents, readTextFile, watchFolder, home, theme, closeOverlay, props, shared, setShared } from "herdr";
+import { spaces, panes, agents, readTextFile, watchFolder, home, theme, closeOverlay, openOverlay, props, shared, setShared } from "herdr";
 import { note } from "./usage.js";
 import { showInSidebar, backToList } from "./sidebar.js";
 import { artifactCli as cli, showViewer, openViewer } from "./artview.js";
@@ -24,6 +24,7 @@ import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { readDetail, observeDetail, sameValue } from "./detail-read.js";
 import { rowPage } from "./core/recipe.js";
 import { artifactOwnerIndex, spaceKey } from "./core/artifact-owner.js";
+import { documentBadge, planningActionLabel } from "./core/accept.js";
 
 const ICON = "mods/artifacts/artifacts.svg";
 const OWNER_POLL = 30000;
@@ -140,6 +141,7 @@ export default class Artifacts extends View {
         const titles = { ...(shared("artifacts.titles") ?? {}) };
         let changed = false;
         for (const a of this.items) {
+          if (a.document) continue;
           const m = modOf(this.ctx.machine, a.id), v = `${a.title} · v${a.version}`;
           if (titles[m] !== v) { titles[m] = v; changed = true; }
         }
@@ -150,24 +152,32 @@ export default class Artifacts extends View {
   }
 
   async readIndex(w, all, current, observe = () => {}) {
-    const result = await readDetail(w.machine, "all", "", current, observe);
-    if (!current() || !result.ok || all || !result.items.length) return result;
+    const result = await readDetail(w.machine, "all", "", current, observe, all ? "documents" : null);
+    if (!current() || !result.ok) return result;
     // Ownership proof is read independently from the artifact list. A task
     // may authoritatively own an older proof or a publication from a worktree.
     // Incomplete/unavailable task ownership is not permission to guess.
-    const owner = await readDetail(w.machine, "artifact-owners", "", current);
+    const owner = all ? result : await readDetail(w.machine, "artifact-owners", "", current);
     if (!current()) return { ok: false, error: "Read replaced." };
-    if (!owner.ok || !sameValue(result.link, owner.link))
+    if (!owner.ok || !sameValue(result.link, owner.link)) {
       return { ok: false, error: "Artifact workspace ownership could not be verified. Refresh to retry." };
+    }
     const known = new Set(spaces().filter(s => (s.machine ?? null) === w.machine).map(s => s.id));
-    const items = [], ownerOf = artifactOwnerIndex(owner.owners);
+    const items = [], ownerOf = all ? null : artifactOwnerIndex(owner.owners);
+    const documents = (owner.documents ?? []).filter(doc => all || spaceKey(doc.space, w.machine) === w.space);
+    const claims = new Map();
+    for (const doc of documents) if (doc.proof) claims.set(doc.proof, claims.has(doc.proof) ? null : doc);
     let unassigned = 0;
     for (const a of result.items) {
-      const owned = ownerOf({ ...a, machine: w.machine });
-      if (!known.has(owned)) unassigned++;
-      if (owned === w.space) items.push(a);
+      const owned = all ? null : ownerOf({ ...a, machine: w.machine });
+      if (!all && !known.has(owned)) unassigned++;
+      const doc = claims.get(a.id);
+      if (doc && doc.folder === a.folder && (!a.taskKey || doc.key === a.taskKey)) continue;
+      if (all || owned === w.space) items.push(a);
     }
-    return { ...result, items, unassigned, ownerSource: [owner.link, owner.source] };
+    for (const doc of documents) items.push({ ...doc, id: `document:${doc.key}`, task: doc.ref, document: true });
+    if (documents.length) items.sort((a, b) => (b.at ?? 0) - (a.at ?? 0));
+    return { ...result, items, unassigned, ownerSource: all ? null : [owner.link, owner.source] };
   }
 
   async load(cx, manual = false) {
@@ -203,8 +213,8 @@ export default class Artifacts extends View {
     const verify = async () => {
       if (!current()) return false;
       const r = await this.readIndex(w, all, current);
-      return current() && r.ok && sameValue(lane.detailSource, [r.link, r.source]) &&
-        sameValue(r.ownerSource ?? null, ownerSource ?? null) && sameValue(r.items.find(row => row.id === a.id), a);
+      return current() && r.ok && sameValue(r.items.find(row => row.id === a.id), a) &&
+        (a.document || sameValue(lane.detailSource, [r.link, r.source]) && sameValue(r.ownerSource ?? null, ownerSource ?? null));
     };
     const opening = this.opening = { id: a.id, lane };
     cx.notify();
@@ -212,6 +222,11 @@ export default class Artifacts extends View {
       try {
         if (!await verify() || !current()) {
           toast({ title: "Artifact changed", body: "Refresh the list and open it again.", level: "error" }); return;
+        }
+        if (a.document) {
+          openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 700, height: 670,
+            props: { ...a, readDocument: true } });
+          return;
         }
         note("view", { view: "artifact", artifact: a.id });
         await openViewer({ ...a, machine }, null, async (view, stillCurrent) => {
@@ -363,18 +378,21 @@ export default class Artifacts extends View {
     const mod = modOf(machine, a.id);
     const open = view.openMods.has(mod), shown = view.shown === mod;
     const busy = this.opening?.id === a.id && this.opening.lane === lane;
+    const go = (_e, cx) => this.open(a, machine, cx, lane, key, token);
     return h_flex().id(`art-${a.id}`).flex_none().px(8).py(7).gap(10).items_start().rounded(RADIUS.card)
       .when(shown, (el) => el.bg(t.selected))
       .when(Boolean(token), el => el.cursor_pointer().hover(s => s.bg(shown ? t.selected : t.hover))
-        .on_click((_e, cx) => this.open(a, machine, cx, lane, key, token)))
+        .on_click(go).tab_stop(true)
+        .on_key_down((e, cx) => { if (["enter", "space", " "].includes(e.key)) { cx.stop_propagation(); go(e, cx); } }))
       .child(h_flex().h(18).flex_none().items_center()
         .child(svg(ICON).size(14).flex_none().text_color(shown || open ? t.accent : t.dim)))
       .child(v_flex().flex_1().min_w(0).gap(2)
-        .child(div().min_w(0).truncate().child(a.title))
+        .child(div().min_w(0).truncate().child(a.document ? `${a.ref} · ${a.title}` : a.title))
         .child(h_flex().min_w(0).gap(8).text_size(TEXT.label).text_color(t.dim)
-          .child(div().flex_1().min_w(0).truncate().child(busy ? "Opening…" : open ? `Open · ${this.detail(a, view)}` : this.detail(a, view)))
+          .child(div().flex_1().min_w(0).truncate().child(busy ? "Opening…" : a.document ? documentBadge(a.planning) : open ? `Open · ${this.detail(a, view)}` : this.detail(a, view)))
           // With All: its folder, dimmed, at the right (as task rows show where they ran).
-          .when(this.all && Boolean(a.folder), (el) => el.child(div().flex_none().max_w(140).truncate().child(folderName(a.folder, view.homePath))))));
+          .when(this.all && Boolean(a.folder), (el) => el.child(div().flex_none().max_w(140).truncate().child(folderName(a.folder, view.homePath))))))
+      .when(Boolean(a.document), el => el.child(div().flex_none().text_size(TEXT.label).child(planningActionLabel(a.planning, false))));
   }
 
   // Over an artifact in the sidebar: ‹ Artifacts back to the list, its title, which version with

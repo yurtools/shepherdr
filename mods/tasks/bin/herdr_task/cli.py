@@ -313,6 +313,7 @@ def main():
     c.add_argument("--all", action="store_true", help="every folder's tasks on this machine")
     c.add_argument("--read-only", action="store_true", help="read without saving session or progress updates")
     c.add_argument("--archived", action="store_true", help="the archived tasks instead (Done ones archive themselves after a week), latest first")
+    c.add_argument("--include-archived-documents", action="store_true", help="include archived specs and plans in a read-only task list")
     c = cmd("add", cmd_add, "add a task; prints its id", id=False)
     c.add_argument("title")
     c.add_argument("--prompt")
@@ -344,6 +345,9 @@ def main():
         plan_cmd.set_defaults(fn=planning.cmd_planning)
         if step in ("show", "submit", "review"):
             plan_cmd.add_argument("--revision", type=int, required=step != "show")
+        if step == "show":
+            plan_cmd.add_argument("--task-key", help=argparse.SUPPRESS)
+            plan_cmd.add_argument("--feature-owner", help=argparse.SUPPRESS)
         if step == "publish":
             plan_cmd.add_argument("--file", required=True, help="UTF-8 Markdown file, or - for standard input")
         elif step == "submit":

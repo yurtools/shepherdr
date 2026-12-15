@@ -32,7 +32,9 @@ export async function readDetail(machine, mode, arg, current, observe = () => {}
     if (!result.ok) return result;
     if (mode === "task" || mode === "task-record") return { ...result, link };
     if (mode === "artifact-owners") return { ...artifactOwnerSnapshot(result.envelope, machine), link, source: result.source };
-    return { ...artifactSnapshot(result.envelope, mode, arg), link, source: result.source, said: result.envelope.said };
+    const documents = mode === "all" && result.envelope.documents
+      ? artifactOwnerSnapshot({ folder: null, files: result.envelope.documents }, machine).documents : undefined;
+    return { ...artifactSnapshot(result.envelope, mode, arg), link, source: result.source, said: result.envelope.said, documents };
   } catch {
     return { ok: false, error: "The index or its machine could not be reached." };
   }

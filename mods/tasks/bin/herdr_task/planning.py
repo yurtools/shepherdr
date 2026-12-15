@@ -553,6 +553,10 @@ def cmd_planning(args):
         if out is None:
             raise Fail("There is no plan on this task yet.")
         out["ref"] = s.ref(task)
+        if action == "show" and getattr(args, "task_key", None):
+            out["task"] = {"key": s.key(task), "folder": s.loc["folder"], "title": task["title"], "state": task["state"],
+                           "created": task.get("created"), "space": task.get("space"), "feature": task.get("feature"),
+                           "featureOwner": task.get("featureOwner"), "proof": task.get("proof")}
         if action == "status":
             linked = []
             for child in s.data["tasks"]:

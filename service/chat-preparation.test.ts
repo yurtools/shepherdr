@@ -15,6 +15,7 @@ import * as permissionLayout from '../mods/chat/permission-layout.js';
 import * as permissionInteraction from '../mods/chat/permission-interaction.js';
 import * as nativeRequests from '../mods/chat/native-requests.js';
 import * as taskTimeline from '../mods/chat/task-timeline.js';
+import { publishedDocument, documentBadge, planningActionLabel } from '../core/accept.js';
 
 const source = readFileSync(new URL('../mods/chat/main.js', import.meta.url), 'utf8');
 function method(name: string) {
@@ -29,7 +30,8 @@ const names = ['rows', 'rowPlan', 'putMessageContent', 'layoutMessageContent', '
   'row', 'bar', 'barLayout', 'edges', 'hitBar', 'act'];
 export function historyHost(items: any[], sharedRead: (key: string) => any = () => null, zoom = () => 1, native: Record<string, any> = {}) {
   const jobs: any[] = [], stats = { items: 0, keys: 0, guesses: 0, layouts: 0, lookups: 0, notifies: 0 };
-  const dependencies: any = { viewTrace:()=>({mark(){},finish(){}}), ...fences, ...flow, ...view, ...geometry, ...preparation, ...find, ...markdown, ...permissionLayout, ...permissionInteraction, ...taskTimeline, ...nativeRequests, terminals:()=>[], permissionInner: permissionLayout.innerOf, typed: view.literal,
+  const dependencies: any = { viewTrace:()=>({mark(){},finish(){}}), ...fences, ...flow, ...view, ...geometry, ...preparation, ...find, ...markdown, ...permissionLayout, ...permissionInteraction, ...taskTimeline, ...nativeRequests,
+    publishedDocument, documentBadge, planningActionLabel, terminals:()=>[], permissionInner: permissionLayout.innerOf, typed: view.literal,
     // Pending/reply rows belong to "now". Keep calendar arithmetic real and the fixture clock fixed.
     Date: class extends Date { static now() { return 1795132800000; } },
     dayLabel: (at: number) => `Day ${Math.floor(at / 86400000)}`, dayOf: (at: number) => Math.floor(at / 86400000) * 86400000, pilotLine, records, verifiedRecords, recordedSample, recordedCheck, requestHash,

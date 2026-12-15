@@ -88,6 +88,24 @@ class Planning(unittest.TestCase):
         self.assertEqual(result["approval"]["source"], "setting")
         self.assertEqual(result["spec"]["ref"], spec)
 
+    def test_read_only_feature_inventory_can_include_archived_documents(self):
+        self.settings.update(spec_approval="ready", approve="auto")
+        spec = self.add("Spec", kind="spec", space="sp1")["ref"]
+        self.publish(spec, "## Agreed scope")
+        self.command("submit", spec, revision=1)
+        plan = self.add("Plan", kind="plan", spec=spec, space="sp1")["ref"]
+        self.publish(plan, "## Assignments")
+        self.command("submit", plan, revision=1)
+        ordinary = self.add("Ordinary", space="sp1")["ref"]
+        with self.store() as s:
+            for ref in (spec, plan, ordinary):
+                s.find(ref).update(state="done", archived=300)
+            s.dirty = True
+        refs = lambda **options: {r["ref"] for r in self.run_cmd(self.commands.cmd_list, all=False,
+                                  archived=False, read_only=True, **options)["tasks"]}
+        self.assertEqual(refs(), set())
+        self.assertEqual(refs(include_archived_documents=True), {spec, plan})
+
     def test_replan_holds_only_affected_implementation_and_requires_new_local_plan(self):
         self.settings["approve"] = "auto"
         plan = self.add("Plan", kind="plan", space="sp1")["ref"]

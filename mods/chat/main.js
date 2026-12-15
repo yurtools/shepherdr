@@ -78,6 +78,7 @@ import { columnEdges, innerOf as permissionInner, permissionLayout, permissionHe
 import { nativePermission, startNativePermission, stopNativeAdvice, pollNativePermission } from "./permission-progress.js";
 import { permissionBlocked } from "./core/permission-presentation.js";
 import { taskLink, taskTimelineInputs, remoteWorkerWaits } from "./task-timeline.js";
+import { documentBadge, planningActionLabel, publishedDocument } from "./core/accept.js";
 import { permissionBinding, permissionTaskKey, matchesPermission, matchesInbox, exactPayload, unavailablePermissionStrip, presentPermissionStrip } from "./permission-interaction.js";
 import { button, red, green, amber, H, RADIUS, TEXT, toast, toastWho, plainError } from "./ui.js";
 import { openViewer, noteChatArea } from "./artview.js";
@@ -3891,6 +3892,7 @@ export default class Chat extends View {
   // folder, not only where its Assistant runs.
   async loadSpaceTasks() {
     const address=this.addr,machine=this.machine,pid=this.t?.foreground?.pid,feature=this.feature,epoch=this.readEpoch,presentation=this.presentationState?.().token ?? null;
+    const documents = this.role === "feature" ? ["--include-archived-documents"] : [];
     let binding = null, r;
     if (this.nativeFeatureBinding) {
       // No --on auto-install from a Feature read. Verify the selected
@@ -3898,7 +3900,10 @@ export default class Chat extends View {
       try {
         const live = await this.verifyNativeFeature(undefined, true);
         binding = featureTaskBinding({owner:this.nativeFeatureBinding.owner,space:this.nativeFeatureBinding.space}, live.record);
-        r = await exec("sh", ["-c", 'exec "$HOME/.local/bin/herdr-task" list --all --read-only --json --feature-owner "$1"', "feature-tasks", JSON.stringify(binding)], {on:machine});
+        r = await exec("sh", ["-c", 'exec "$HOME/.local/bin/herdr-task" list --all --read-only --json --feature-owner "$@"', "feature-tasks", JSON.stringify(binding), ...documents], {on:machine});
+        if (r.code !== 0 && /unrecognized arguments:.*--include-archived-documents/.test(r.stderr ?? "")) {
+          r = await exec("sh", ["-c", 'exec "$HOME/.local/bin/herdr-task" list --all --read-only --json --feature-owner "$1"', "feature-tasks", JSON.stringify(binding)], {on:machine});
+        }
         if(r.code!==0)throw new Error(REMOTE_UNREADY);
         const after = await this.verifyNativeFeature(undefined,true);
         if (JSON.stringify(live.stamp)!==JSON.stringify(after.stamp)) throw new Error(REMOTE_UNREADY);
@@ -3907,7 +3912,7 @@ export default class Chat extends View {
         return;
       }
     } else {
-      const args = [...(machine ? ["--on", machine] : []), "list", "--all", "--read-only", "--json"];
+      const args = [...(machine ? ["--on", machine] : []), "list", "--all", "--read-only", "--json", ...documents];
       const read = () => exec("herdr-task", args).catch(() => null);
       if (machine) r = await read(); // Linked owner/connection proofs remain independent.
       else {
@@ -3983,8 +3988,11 @@ export default class Chat extends View {
       const asks = Boolean(x) && (this.wasks ?? []).some(a => a.ref === e.ref && (byRef.get(e.ref) || x.live?.some(w => w.address === a.terminal)));
       const live = Boolean(x) && last.get(key) === e && (e.event === "needs-you" || e.event === "failed") && (x.status === "needs" || asks);
       const accept = lastReady.get(key) === e && x?.status === "ready" && !x.folderCollision && !asks;
+      const planning = this.role === "feature" && last.get(key) === e && ["ready", "done"].includes(e.event)
+        && x?.key && !x.folderCollision ? publishedDocument(x) : null;
       const row = { kind: "tasknews", id: e.id, at: e.at, ref: e.ref, task: taskLink(x), taskId: x?.id ?? null, folder: x?.folder ?? null, title: x?.title ?? "",
-        ...newsWords(e, x), live, asks: live && asks, accept, busy: accept && this.accepting.has(e.ref) };
+        ...newsWords(e, x), live, asks: live && asks, accept, busy: accept && this.accepting.has(e.ref),
+        ...(planning ? { planning, created: x.created } : {}) };
       if (e.made) extra.push({ at: e.at, row }); else inline.set(e.id, row);
     }
     this.taskOrder = order;
@@ -5934,7 +5942,8 @@ export default class Chat extends View {
   // What a row's height depends on: measured once per key and width.
   key(x) {
     this.rowRevisions ??= new Map();
-    const content=x.findHtml?.html??x.text??x.code??'', previous=this.rowRevisions.get(x.id);
+    const content=x.planning ? JSON.stringify([x.title, x.planning]) : x.findHtml?.html??x.text??x.code??'';
+    const previous=this.rowRevisions.get(x.id);
     const offset=/^(?:u[a]?|a|e|q|t|s|art)(\d+)(?:$|:)/.exec(x.blk??x.id);
     const recorded=offset?this.recordVersions?.get(Number(offset[1]))??0:0;
     if(!previous||previous.content!==content||(previous.recorded??0)!==recorded)this.rowRevisions.set(x.id,{content,...(recorded?{recorded}:{}),revision:(previous?.revision??-1)+1,contentRevision:(previous?.contentRevision??-1)+1});
@@ -5978,7 +5987,7 @@ export default class Chat extends View {
       case "agent": return 30 + (x.clip ?? lines(x.text, w * 0.8 - 24) * 21);
       case "tools": return this.opened.has(x.id) ? 26 + x.steps.length * 19 : 20;
       case "artifact": return x.pending || x.line ? 20 : 62 + (x.peek?.paths?.some((p) => this.views[p]) ? fitThumbs(x.peek.paths.filter((p) => this.views[p]).map((p) => this.views[p]), PEEK_W - 22).h + 8 : 0) + (x.peek?.text ? 8 + Math.ceil((x.peek.text.length * 7) / (PEEK_W - 22)) * 18 : 0);
-      case "tasknews": return 34;
+      case "tasknews": return x.planning ? 42 : 34;
       case "cardstrip": {
         const s = x.s, edge = (x.first ? 10 : s.gap ?? 8) + (x.last ? 10 : 0);
         const fixed = permissionHeight(s);
@@ -6446,6 +6455,7 @@ export default class Chat extends View {
           .child(div().min_w(0).truncate().child(plainChild(x.text,x.id))), 18, 0);
       case "artifact": {
         const icon = (n) => svg("mods/artifacts/artifacts.svg").size(n).flex_none();
+        const document = this.role === "feature" ? this.historyTaskInputs().planProofs.get(x.art) : null;
         // A "Published" line opens its artifact (clickRow): the pointer and a hover say so.
         if (x.pending || x.line) return col(h_flex().w_full().py(QUIET_PY).gap(6).items_center().text_size(12).text_color(t.dim).child(icon(12))
           .when(Boolean(x.art) && !x.pending, (el) => el.rounded(8).cursor_pointer().hover((s) => s.bg(t.hover).text_color(t.muted)))
@@ -6456,7 +6466,7 @@ export default class Chat extends View {
         const head = h_flex().w_full().gap(10).items_center()
           .child(div().size(32).flex_none().flex().items_center().justify_center().rounded(8).bg(t.raised).text_color(t.muted).child(icon(16)))
           .child(v_flex().flex_1().min_w(0).gap(1)
-            .child(div().font_medium().text_color(t.foreground).truncate().child(plainChild(x.title,x.id)))
+            .child(div().font_medium().text_color(t.foreground).truncate().child(document ? `${document} · Supporting evidence` : plainChild(x.title,x.id)))
             .child(div().text_size(12).text_color(t.dim).child(artifactLine(x.version))))
           .child(h_flex().h(28).px(10).flex_none().items_center().rounded(7).border_1().border_color(t.input).bg(t.background)
             .text_size(12.5).font_medium().text_color(t.foreground).child("Open"));
@@ -6469,6 +6479,14 @@ export default class Chat extends View {
           .when(Boolean(peek?.text), (el) => el.child(div().w_full().text_size(12.5).text_color(t.muted).child(peek.text))));
       }
       case "tasknews": {
+        if (x.planning) {
+          return col(h_flex().w_full().max_w(PEEK_W).px(8).py(QUIET_PY).gap(8).items_center().rounded(RADIUS.card)
+            .border_1().border_color(t.border).bg(t.surface).cursor_pointer().hover(s => s.bg(t.hover))
+            .child(v_flex().flex_1().min_w(0)
+              .child(div().truncate().font_medium().child(`${x.ref} · ${x.title}`))
+              .child(div().text_size(11).text_color(t.dim).child(documentBadge(x.planning))))
+            .child(button("open-planning-news", planningActionLabel(x.planning, x.accept && Boolean(x.task.featureOwner)), { size: "xs" })), 12, 0);
+        }
         // A task's news line (newsLines()): its mark, the id, what happened, then its words, dim;
         // a needs-you line still waiting in red. The whole line opens the task (clickRow()); a
         // Ready one's Accept sits at its right end, found by where the press was (rows take no
@@ -6557,6 +6575,13 @@ export default class Chat extends View {
     else if (row.kind === "pending" && row.failed) { const p = this.pending.find((x) => x.id === row.id); if (p?.msg) this.retry(p, cx); }
     else if (row.kind === "artifact" && row.art) this.openArtifact(row);
     else if (row.kind === "tasknews") {
+      if (row.planning) {
+        openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 700, height: 670,
+          props: { ...row.task, machine: row.task.machine ?? this.machine ?? null, created: row.created, planning: row.planning,
+            expectDocument: true, readDocument: !row.accept || !row.task.featureOwner } });
+        cx.notify();
+        return;
+      }
       // Accept's place on a Ready line: the line's right end, its padding in (as row() draws it:
       // col(…, 12, 0), then px 6).
       const inner = Math.min(this.width, this.column() + 24) - 24;

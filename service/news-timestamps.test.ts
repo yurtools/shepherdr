@@ -5,6 +5,7 @@ import { readFileSync } from "node:fs";
 import { Conversation } from "../core/chat-log.js";
 import * as CV from "../core/chat-view.js";
 import { taskLink } from "../mods/chat/task-timeline.js";
+import { publishedDocument } from "../core/accept.js";
 import { Compat } from "./compat.ts";
 
 const source = readFileSync(new URL("../mods/chat/main.js", import.meta.url), "utf8");
@@ -12,7 +13,7 @@ const method = (name: string) => {
   const at = source.indexOf(`  ${name}(`);
   return source.slice(at, source.indexOf("\n  }", at) + 4);
 };
-const Native = new Function(...Object.keys(CV), "taskLink", `return class { ${method("*newsPlan")} ${method("taskSig")} }`)(...Object.values(CV), taskLink);
+const Native = new Function(...Object.keys(CV), "taskLink", "publishedDocument", `return class { ${method("*newsPlan")} ${method("taskSig")} }`)(...Object.values(CV), taskLink, publishedDocument);
 const ms = (s: string) => Date.parse(s);
 const started = ms("2024-12-31T23:55:00Z"), needs = ms("2025-01-01T05:15:00Z"),
   ready = ms("2025-01-01T14:35:00Z"), readyAgain = ms("2025-01-02T15:40:00Z"),
@@ -39,6 +40,20 @@ const nativeRows = (host: any, rows: any[], items: any[]) => {
   do { step = plan.next(); } while (!step.done);
   return [...step.value.extra.map((e: any) => e.row), ...step.value.inline.values()];
 };
+
+test("Feature chat turns each published spec or plan into an exact document action, with or without proof", () => {
+  const digest = "a".repeat(64), host = native();
+  host.role = "feature";
+  const inputs = ["spec", "plan"].map((kind, i) => ({
+    ...base, id: 7 + i, ref: `DEMO-${7 + i}`, key: `fixture#${7 + i}`, title: kind, section: "done", created: started, done_at: done,
+    planning: { kind, phase: "approved", revision: 1, digest }, ...(i ? { proof: { id: "branch-evidence" } } : {}),
+  }));
+  const rows = nativeRows(host, inputs, []);
+  expect(rows.filter(r => r.planning).map(r => [r.ref, r.planning.kind, r.planning.digest])).toEqual([
+    ["DEMO-7", "spec", digest], ["DEMO-8", "plan", digest],
+  ]);
+  expect(nativeRows(host, inputs.map(x => ({ ...x, planning: null })), []).some(r => r.planning)).toBe(false);
+});
 const featureLabels = { "herdr.role": "feature", "herdr.feature": "feature-one", "herdr.coordinator.space": "fixture" };
 const web = (rows: any[], conv: any, key = "t:fixture-terminal", labels: Record<string, string> = featureLabels, machine: string | null = null, start = 0) => {
   const compat: any = new Compat();

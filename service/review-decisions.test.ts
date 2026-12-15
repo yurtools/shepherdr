@@ -96,7 +96,7 @@ test('native batch accepts a ready plan with its exact revision and keeps incomp
   properties = { ref: 'APP-1', folder: '/repo', key: 'repo#1' };
   const card = Object.assign(native(), { scope: null, t: rows[0], close() {} });
   card.render(cx);
-  expect(byId('planning-body')?.kids).toEqual(['Exact spec revision']);
+  expect(byId('planning-body')?.kids[0].kids).toEqual(['Exact spec revision']);
   card.accept(cx); await settle();
   expect(calls.find(x => x[0] === 'accept')).toContain(evidence.decision_token);
   expect(detached[0]).toEqual(expect.arrayContaining(['_local-action', 'accept', 'APP-1', '--task-key', 'repo#1']));

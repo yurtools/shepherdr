@@ -282,3 +282,26 @@ export function combinePlans(base, current, index, view = null) {
     pinNamed: { has: key => base.pinNamed.has(key) || current.pinNamed.has(key) }, pinLive: current.pinLive,
     archived: base.archived, found: base.found };
 }
+
+// During a same-scope rebuild the current frame still owns live rows and
+// actions. Keep the previous completed rows visible until the new index is
+// ready, excluding any task that has already reappeared as live work.
+export function retainCompleted(current, previous, live, revived) {
+  const active = new Set([...live.values()].map(exactRoute));
+  const completed = rows => rows.filter(p => !active.has(exactRoute(p)));
+  const archived = rows => revived.size ? completed(rows) : rows;
+  const groups = new Map(current.groups.map(g => [g.key, g]));
+  for (const g of previous.groups) {
+    if (!g.done) continue;
+    const done = completed(g.items.slice(-g.done));
+    if (!done.length) continue;
+    const existing = groups.get(g.key);
+    groups.set(g.key, { ...(existing ?? g), done: done.length, items: [...(existing?.items ?? []), ...done] });
+  }
+  return { ...current, groups: [...groups.values()], doneToday: previous.doneToday,
+    tasksOf: { ...current.tasksOf, done: completed(previous.tasksOf.done) },
+    restOf: { ...current.restOf, done: completed(previous.restOf.done) },
+    pinned: [...current.pinned, ...completed(previous.pinned.filter(p => p.section === "done"))],
+    pinsForYou: [...current.pinsForYou, ...completed(previous.pinsForYou.filter(p => p.section === "done"))],
+    archived: archived(previous.archived), found: archived(previous.found) };
+}

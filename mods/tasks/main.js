@@ -4,7 +4,7 @@ import { openWorkerView } from './task-view.js';
 import { readTaskList } from './task-list-read.js';
 import { taskOwner, liveTaskTerminal } from "./core/task-owner.js";
 import { taskHelpers } from "./core/task-helpers.js";
-import { planningRow, planningActionLabel } from "./core/accept.js";
+import { planningRow, planningActionLabel, publishedDocument } from "./core/accept.js";
 // Tasks: named pieces of work with a prompt, one list per folder (the repo root in git, worktrees
 // included). Each folder's list is ~/.herdr/tasks/<slug>.json on the machine the folder is on,
 // changed only through the herdr-task CLI (bin/herdr-task), which coordinators and agents use.
@@ -44,7 +44,7 @@ import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { readTaskSnapshot, machineAvailable, sourceIdentity, taskActionEligible, taskActionStamp, verifyTaskAction, ROW_LEASE } from "./task-snapshot.js";
 import { dirs } from "./dirs.js";
 import { TEXT, H, RADIUS, red, amber } from "./ui.js";
-import { buildIndex, preparePlan, combinePlans, finish, LARGE_LIST, projectInFrame, terminalKey as terminalTaskKey, route as taskRoute, exactRoute, inboxKey, searchWords, searchFields, dueCount } from "./task-plan.js";
+import { buildIndex, preparePlan, combinePlans, retainCompleted, finish, LARGE_LIST, projectInFrame, terminalKey as terminalTaskKey, route as taskRoute, exactRoute, inboxKey, searchWords, searchFields, dueCount } from "./task-plan.js";
 
 export const TASK_PAGE_ITEMS = 24; // bounded eager descriptions (rows, headings, controls)
 const LONG_REPORT = 4096, REPORT_PENDING = "Reading permission…";
@@ -193,6 +193,7 @@ export default class Tasks extends View {
   close() {
     this.closed = true;
     this.planWanted = null; this.planResult = null; this.indexWanted = null;
+    this.completedView = null;
     this.taskWait?.dispose();
     for (const source of this.sources.values()) source.lane.dispose();
     this.revokeMenu();
@@ -571,7 +572,15 @@ export default class Tasks extends View {
     // the same exact order, including during a pending static preparation.
     const current = finish(preparePlan({ ...input, partial: true }));
     const by = groupNow(shared);
-    const plan = combinePlans(complete, current, input.index, { by, grouped: !selected.length && !this.archivedOpen });
+    const historyScope = JSON.stringify([here?.id, here?.machine, here?.folder, q, by,
+      visibleLists.map(l => [l.machine, l.slug, l.folder, this.sources.get(l.machine ?? "")?.lane.scope])]);
+    if (this.completedView?.scope !== historyScope) this.completedView = null;
+    let plan = combinePlans(complete, current, input.index, { by, grouped: !selected.length && !this.archivedOpen });
+    if (!pending && !archivePending) this.completedView = { scope: historyScope, plan };
+    else if (this.completedView) {
+      if (pending) plan = retainCompleted(current, this.completedView.plan, live, input.revived);
+      else plan.found = this.completedView.plan.found;
+    }
     const { tasksOf, restOf, pinned, pinsForYou, groups, workGroups, doneToday, pinNamed, pinLive, archived, found } = plan;
     const fresh = p => live.get(p.task) ?? p;
     const needList = [...inbox.filter(x => ["ask", "blocked", "provider", "check", "waiting", "stopped", "auto"].includes(x.kind))
@@ -660,9 +669,10 @@ export default class Tasks extends View {
       if (q && found.length) {
         this.names = { machine: true, space: true };
         group("archived", "Archived", found, renderTask);
-      } else if (!q && archived.length) single(() => this.archivedLink(archived.length, t));
+      }
       if (q && !body.length && verified && !archivePending && !pending) single(() => note(`No tasks match “${q}”.`));
     }
+    if (!this.archivedOpen && archived.length && (!q || selected.length)) single(() => this.archivedLink(archived.length, t));
     const page = this.pageBody(body, JSON.stringify([q, selected, by, here?.id, here?.machine, here?.folder, this.archivedOpen]), t, pending);
 
     return v_flex().id("tasks").size_full().min_h(0).on_size_change((size, cx) => { if (size.width !== this.width) { this.width = size.width; cx.notify(); } }).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(13)
@@ -1462,14 +1472,24 @@ export default class Tasks extends View {
     // Pin / Unpin in its right-click menu (not an archived task's: archived ones drop out of Pinned).
     const key = taskKey(list, task), pins = this.pins(), pinKey = taskPinKey(list, task, pins);
     const token = this.authority(list);
+    const document = publishedDocument(task);
+    const go = document && !list.folderCollision ? () => this.openDocument(p, document) : this.guardedTarget(p, token, this.rowThreadAvailable());
     return this.line(`task-${key}`, {
-      go: this.guardedTarget(p, token, this.rowThreadAvailable()), glyph: this.glyph(p, w), ref: refOf(list, task), title: task.title,
+      go, glyph: this.glyph(p, w), ref: refOf(list, task), title: task.title,
       sub: list.folderCollision ? ["Multiple lists for this folder", token ? sub : "Last verified"].filter(Boolean).join(" · ") : token ? sub : "Last verified" + (sub ? ` · ${sub}` : ""), usage, left, leftColor: section === "scheduled" ? t.dim : null,
       dim: section === "done", selected: focused, where: bare ? null : this.whereOf(list.machine, placeName(list, task)),
       action: planningRow(task) || ["ready", "deferred"].includes(section) ? this.acceptButton(p, t, token) : null,
       pin: this.shelved(p) ? null : { key: pinKey, on: pins.has(pinKey), status: section, token, p, machine: list.machine ?? null, folder: list.folder,
         ref: refOf(list, task), featureOwner:task.featureOwner, taskKey:`${list.slug}#${task.id}`, sub: section === "scheduled" ? sub : null },
     }, t);
+  }
+
+  openDocument({ list, task }, document) {
+    if (this.closed || !this.lists.some(l => l.machine === list.machine && l.slug === list.slug && l.folder === list.folder && !l.folderCollision)) return;
+    openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 700, height: 670,
+      props: { ref: refOf(list, task), folder: list.folder, machine: list.machine ?? null, title: task.title,
+        featureOwner: task.featureOwner, key: `${list.slug}#${task.id}`, feature: task.feature, space: task.space,
+        created: task.created, planning: document, readDocument: true } });
   }
 
   // The person's pinned tasks (shared "tasks.pinned": task keys), once a render.
@@ -1560,18 +1580,21 @@ export default class Tasks extends View {
     const busy = accepting(key), verified = !!token && taskActionEligible(p.task, p.list), enabled = verified && !busy;
     const document = planningRow(p.task);
     const documentAction = planningActionLabel(document, ["ready", "deferred"].includes(p.section));
+    const plan = publishedDocument(p.task);
+    const viewPlan = plan && !p.list.folderCollision && (!verified || plan.phase === "approved");
     // Soft, as the chat header's Review: there is one per Ready row, so never the solid look.
     return h_flex().id(`accept-${key}${p.list.folderCollision ? "@" + encodeURIComponent(p.list.slug) : ""}`).h(24).px(10).flex_none().items_center().rounded(12).whitespace_nowrap()
       .text_size(TEXT.label).font_medium().text_color(t.foreground).bg(t.hover)
-      .when(!enabled, (el) => el.opacity(0.6))
-      .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.selected))
+      .when(!enabled && !viewPlan, (el) => el.opacity(0.6))
+      .when(enabled || Boolean(viewPlan), (el) => el.cursor_pointer().hover((s) => s.bg(t.selected))
         .on_click((_e, cx) => {
           cx.stop_propagation();
+          if (viewPlan) return this.openDocument(p, plan);
           const guard = this.rowGuard(p, token);
           if (documentAction) void this.openPlanning(token, guard);
           else void this.accept(p, token, guard);
         }))
-      .child(busy ? "Accepting…" : verified ? documentAction ?? "Review" : p.list.folderCollision ? "List ambiguous" : "Last verified");
+      .child(viewPlan ? planningActionLabel(plan, false) : busy ? "Accepting…" : verified ? documentAction ?? "Review" : p.list.folderCollision ? "List ambiguous" : "Last verified");
   }
 
   async openPlanning(token, guard) {
@@ -1583,7 +1606,7 @@ export default class Tasks extends View {
       if (!current()) return;
       if (!verified || !planningRow(verified.task)) throw new Error("The task changed. Refresh tasks and try again.");
       const { list, task } = verified;
-      openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
+      openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 700, height: 670,
         props: { ref: refOf(list, task), folder: list.folder, machine: list.machine ?? null, title: task.title,
           featureOwner: task.featureOwner, key: `${list.slug}#${task.id}`, feature: task.feature, space: task.space,
           planning: planningRow(task) } });

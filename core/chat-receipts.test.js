@@ -5,7 +5,7 @@ import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,appendFileSync,rmSync,s
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {ChatReader} from "./chat-reader.js";
-import {FIND,LOG,foundLog,verifiedRecords,records,RETAINED_BYTES} from "./chat-log.js";
+import {FIND,LOG,foundLog,verifiedRecords,records,recordedSample,recordedCheck,RETAINED_BYTES} from "./chat-log.js";
 
 const uuid=n=>"00000000-0000-0000-0000-"+String(n).padStart(12,"0");
 const line=(ordinal,type,payload)=>JSON.stringify({ordinal,type,payload})+"\n";
@@ -276,6 +276,52 @@ test("a rewrite after sampling but before commit is rejected and a fresh sample 
     };
     await expect(force(r)).rejects.toThrow("changed during");expect(r.conv).toBe(previous);expect(r.end).toBe(end);
     r.log=real;await force(r);expect(texts(r)).toEqual(["Initial","Final sample"]);
+  }finally{f.dispose();}
+});
+
+test("a concurrent append publishes the complete sampled prefix and still detects a rewrite with growth",async()=>{
+  const f=fixture(),path=join(f.dir,"concurrent.jsonl"),mutation=join(f.dir,"mutation"),bin=join(f.dir,"bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin,"awk"),[
+    "#!/bin/sh",
+    'if [ "$MUTATE_RECORDING" = append ]; then cat "$MUTATION" >> "$RECORDING"; fi',
+    'if [ "$MUTATE_RECORDING" = rewrite ]; then cat "$MUTATION" > "$RECORDING"; fi',
+    `exec "${Bun.which("awk")}" "$@"`,
+    "",
+  ].join("\n"),{mode:0o700});
+  const log=(change="")=>async args=>{
+    const result=Bun.spawnSync(["sh","-c",LOG,"log",...args],{env:{HOME:f.dir,PATH:`${bin}:${process.env.PATH}`,
+      RECORDING:path,MUTATION:mutation,MUTATE_RECORDING:change}});
+    return {code:result.exitCode,stdout:result.stdout.toString(),stderr:result.stderr.toString()};
+  };
+  try{
+    const sample=(before,change)=>recordedSample(log(change),{...before,path,conv:{}});
+    writeFileSync(path,reply("Initial",1));
+    const first=await recordedSample(log(),{path,start:null,records:[]});
+    appendFileSync(path,reply("First complete reply",2)+line(2,"event_msg",{type:"token_count"}));
+    const next=reply("Second complete reply",3);
+    writeFileSync(mutation,next.slice(0,-8));
+    const inode=statSync(path).ino;
+    const second=await sample(first,"append");
+    expect(statSync(path).ino).toBe(inode);
+    expect(second.end).toBe(second.byteReceipt.size);
+    expect(second.ahead).toBe(true);
+    expect(second.records[0]).toBe(first.records[0]);
+    expect(await recordedCheck(log(),{path},second,true)).toBe(true);
+
+    const partial=await sample(second);
+    expect(partial.byteReceipt.incomplete).toBe(true);
+    expect(partial.end).toBe(second.end);
+    expect(partial.records).toBe(second.records);
+    appendFileSync(path,next.slice(-8));
+    const complete=await sample(partial);
+    expect(complete.end).toBe(statSync(path).size);
+    expect(complete.records.filter(r=>r.data.includes("Second complete reply"))).toHaveLength(1);
+
+    appendFileSync(path,reply("Third reply",4)+line(4,"event_msg",{type:"token_count"}));
+    writeFileSync(mutation,readFileSync(path,"utf8").replace("Initial","Changed")+reply("Added with the rewrite",5));
+    await expect(sample(complete,"rewrite")).rejects.toThrow("fully verified");
+    expect(statSync(path).ino).toBe(inode);
   }finally{f.dispose();}
 });
 

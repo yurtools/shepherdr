@@ -863,7 +863,7 @@ export default class Chat extends View {
   }
 
   presentationVerified(state = this.presentationState()) {
-    return state.active && (!state.supported || this.presentationRead === state.token);
+    return state.active && !this.byteReceipt?.incomplete && (!state.supported || this.presentationRead === state.token);
   }
 
   syncPresentation(cx) {
@@ -932,7 +932,7 @@ export default class Chat extends View {
     this.logPending=false;
     this.earlierError=null;this.earlierRead=null;
     this.decisionRevision=(this.decisionRevision??0)+1;
-    this.sourceReceipt=null;this.logOwnerStamp=null;this.reconcileNeeded=false;
+    this.sourceReceipt=null;this.logOwnerStamp=null;this.reconcileNeeded=false;this.tailAhead=false;
     this.resultEpoch=(this.resultEpoch??0)+1;
     if (!retain) {
       this.byteReceipt=null;this.replacement=false;this.retainStart=null;this.keepHistory=false;this.historyWindowed=false;this.timelineIdentity=null;this.recordVersions=null;this.rewriteAnchor=null;
@@ -2541,9 +2541,10 @@ export default class Chat extends View {
       if(sample.changed&&!next||!current())return false;
       // Forced reconciliation (and an automatically detected rewrite) checks
       // the sampled retained bytes again at the publication boundary.
+      let ahead=sample.ahead;
       if(this.savedHistory||forced||this.reconcileNeeded||sample.rewritten||sample.windowed||this.replacement||read?.readOnly&&sample.verifyFull){
         read?.mark?.("byte-check-start");
-        await recordedCheck(log,this,sample);
+        ahead=(await recordedCheck(log,this,sample))||ahead;
         read?.mark?.("bytes-verified");
         if(!current())return false;
       }
@@ -2606,7 +2607,7 @@ export default class Chat extends View {
         if(this.anchor)this.anchor=moved==null?null:{...this.anchor,id:moved};
 
       }
-      const state={records:sample.records,start:sample.start,end:sample.end,byteReceipt:sample.byteReceipt,
+      const state={records:sample.records,start:sample.start,end:sample.end,byteReceipt:sample.byteReceipt,tailAhead:ahead,
         logIdentity:sample.logIdentity,historyMode:sample.historyMode,historyWindowed:this.historyWindowed||sample.windowed,
         reconcileNeeded:false,replacement:false,retainStart:null};
       if(next)this.commitConversation(next,state);else Object.assign(this,state);
@@ -2895,6 +2896,12 @@ export default class Chat extends View {
         await this.readLatest(cx,locateDue);
         if(this.historyClosed)return;
         if((this.taskPanelHidden || this.presentationBlocked?.()))continue;
+        if(this.tailAhead){
+          this.tailAhead=false;
+          await this.readLatest(cx,false);
+          if(this.historyClosed)return;
+          if((this.taskPanelHidden || this.presentationBlocked?.()))continue;
+        }
         if((this.role==='feature'||this.machine)&&this.phase==='unsupported') { await cx.sleep(2000); continue; }
         if (this.phase === "ended" && !this.swapping) {
           // A thread stays open on its notice; ✕ closes it.

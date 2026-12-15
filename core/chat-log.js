@@ -265,10 +265,13 @@ def bounded_plan(path, first):
 def observation(path, st):
     return [str(path), file_id(st), st.st_size, str(st.st_mtime_ns), str(st.st_ctime_ns)]
 
+def grew(before, after):
+    return before[:2] == after[:2] and after[2] > before[2]
+
 def same_processes(source):
     return proc(source[0]) == source[1] and ((source[0],source[1]) == (source[7],source[8]) or proc(source[7]) == source[8])
 
-def snapshot_plan(file, source):
+def snapshot_plan(file, source, allow_append=False):
     path = os.path.realpath(file)
     if source and path != file:
         raise ValueError("recording moved")
@@ -296,6 +299,7 @@ def snapshot_plan(file, source):
         if p.get("history_base") is not None:
             from pathlib import Path
             segments, stamps = bounded_plan(Path(path), record)
+            segments[-1][1] = st.st_size
     identity, observations = [], []
     for i, (p, length) in enumerate(segments):
         stat = os.stat(p)
@@ -323,15 +327,18 @@ def snapshot_plan(file, source):
         observations.append(observed)
     # The leaf metadata and logical length must come from the same physical
     # observation. A changed cut or inode cannot be disguised as an append.
-    if observations[-1] != observation(file, st):
+    leaf = observation(file, st)
+    if observations[-1] != leaf and not (allow_append and grew(leaf, observations[-1])):
         raise ValueError("recording changed during discovery")
+    observations[-1] = leaf
     return segments, identity, observations, history
 
 streams = {}
-def open_snapshot(observed):
-    for obs in observed:
+def open_snapshot(observed, allow_append=False):
+    for i, obs in enumerate(observed):
         stream = open(obs[0], "rb")
-        if observation(obs[0], os.fstat(stream.fileno())) != obs:
+        current = observation(obs[0], os.fstat(stream.fileno()))
+        if current != obs and not (allow_append and i == len(observed)-1 and grew(obs, current)):
             stream.close()
             raise ValueError("recording changed before sample")
         streams[obs[0]] = stream
@@ -363,6 +370,17 @@ def raw_range(segments, lo, hi):
 
 def boundary(segments, off):
     return off == 0 or raw_range(segments, off-1, off) == b"\n"
+
+def complete_end(segments, size):
+    if boundary(segments, size):
+        return size
+    floor = max(0, size-LIMIT)
+    for hi in range(size, floor, -CHUNK):
+        lo = max(floor, hi-CHUNK)
+        pos = raw_range(segments, lo, hi).rfind(b"\n")
+        if pos >= 0:
+            return lo+pos+1
+    raise ValueError("incomplete record exceeds the sample or read budget")
 
 def align_before(segments, off):
     if boundary(segments,off):
@@ -420,6 +438,39 @@ def verify_spans(segments, old, all_ranges):
             return lo
         last_verified=(lo,hi,h,raw)
     return None
+
+def verify_metadata(identity):
+    for path, _, _, meta_hash in identity:
+        if meta_hash:
+            stream = streams[path]
+            stream.seek(0)
+            if digest(stream.readline(1024*1024+1)) != meta_hash:
+                raise ValueError("lineage metadata changed during sample")
+
+def grown_leaf_size(observed, file):
+    if os.path.realpath(file) != observed[-1][0]:
+        return None
+    for i, obs in enumerate(observed):
+        fd_seen = observation(obs[0], os.fstat(streams[obs[0]].fileno()))
+        path_seen = observation(obs[0], os.stat(obs[0]))
+        if i == len(observed)-1:
+            if grew(obs, fd_seen) and (fd_seen == path_seen or grew(fd_seen, path_seen)):
+                return path_seen[2]
+        elif fd_seen != obs or path_seen != obs:
+            return None
+    return None
+
+def verified_leaf_size(segments, observed, identity, file, receipt):
+    if unchanged(observed, file):
+        return observed[-1][2]
+    grown = grown_leaf_size(observed, file)
+    if grown is None or verify_spans(segments, receipt, True) is not None:
+        return None
+    # Growth can coincide with an in-place rewrite. Compare the entire
+    # retained sample and its lineage, while keeping its original byte cut.
+    verify_metadata(identity)
+    after = grown_leaf_size(observed, file)
+    return after if after is not None and after >= grown else None
 
 def page_start(segments, end, want, budget=LIMIT, row_budget=ROWS):
     import subprocess
@@ -505,13 +556,9 @@ def read_sample(file, options):
     global reconciling
     op, old, source = options["op"], options.get("old"), options.get("source")
     reconciling = op == "reconcile"
-    segments, identity, observed, history = snapshot_plan(file, source)
-    open_snapshot(observed)
-    for path, _, _, meta_hash in identity:
-        if meta_hash:
-            stream = streams[path]
-            if digest(stream.readline(1024*1024+1)) != meta_hash:
-                raise ValueError("lineage metadata changed before sample")
+    segments, identity, observed, history = snapshot_plan(file, source, op != "results")
+    open_snapshot(observed, op != "results")
+    verify_metadata(identity)
     size = sum(n for _, n in segments)
     ident = identity[-1][1]
     if op == "results":
@@ -541,14 +588,16 @@ def read_sample(file, options):
         sys.stdout.buffer.write(b"".join(output)+b"#done\n")
         return
     if op == "check":
-        if identity != old["identity"] or size < old["end"] or not boundary(segments,size) or verify_spans(segments, old, options.get("full", False)) is not None:
+        if identity != old["identity"] or size < old["end"] or not boundary(segments,old["end"]) or verify_spans(segments, old, options.get("full", False)) is not None:
             raise ValueError("sample changed")
         if source and (not same_processes(source) or options.get("full", False) and discover(source[2], source[0]) != source):
             raise ValueError("writer changed")
         # Verify that the observations did not change during the verification.
-        if not unchanged(observed, file):
+        leaf_size = verified_leaf_size(segments, observed, identity, file, old)
+        if leaf_size is None:
             raise ValueError("sample changed during verification")
-        print("#verified")
+        verified_size = size + leaf_size-observed[-1][2]
+        print("#verified" + (" more" if verified_size > old["size"] else ""))
         return
     before = options.get("before")
     if op == "earlier":
@@ -556,7 +605,7 @@ def read_sample(file, options):
             raise ValueError("earlier history changed")
         end = before
     else:
-        end = size
+        end = complete_end(segments, size)
     if old and (old["identity"] != identity or size < old["end"]):
         # A verified replacement is a page, never an append. For a fixed path
         # identity retirement is explicit even if the following page fails.
@@ -565,6 +614,10 @@ def read_sample(file, options):
         print("retire "+ident+"\n#done")
         return
     rolling = False
+    if old and op != "earlier" and end < old["end"]:
+        raise ValueError("verified recording boundary changed")
+    if op == "reconcile" and end < size and end == old["end"]:
+        raise ValueError("incomplete recording")
     if op in ("page", "earlier"):
         if not boundary(segments,end):
             raise ValueError("incomplete recording")
@@ -579,7 +632,7 @@ def read_sample(file, options):
     else:
         valid_spans(old)
         full = op == "reconcile" or size == old["size"] and observed != old.get("observed")
-        rolling = options.get("allowWindow") is True and size > old["end"] and (size-old["start"] > WINDOW or sum(s[3] for s in old["spans"]) >= WINDOW_ROWS)
+        rolling = options.get("allowWindow") is True and end > old["end"] and (end-old["start"] > WINDOW or sum(s[3] for s in old["spans"]) >= WINDOW_ROWS)
         if rolling:
             # Verify the complete old authority before dropping anything. A
             # failed Refresh/rewrite must never be cleared by skipping its bytes.
@@ -587,7 +640,7 @@ def read_sample(file, options):
             start = window_start(segments, old, end, options["want"])
             prefix, page = [], True
         else:
-            if size-old["start"] > LIMIT:
+            if end-old["start"] > LIMIT:
                 raise ValueError("retained history exceeds 32 MiB; reopen recent history to continue")
             if full:
                 reconciling = True
@@ -615,7 +668,7 @@ def read_sample(file, options):
                 page = False
     raw = raw_range(segments, start, end)
     new_spans = spans(raw, start)
-    if not page and options.get("allowWindow") is True and size > old["end"] and sum(s[3] for s in prefix+new_spans) > WINDOW_ROWS:
+    if not page and options.get("allowWindow") is True and end > old["end"] and sum(s[3] for s in prefix+new_spans) > WINDOW_ROWS:
         reconciling = True
         start = window_start(segments, old, end, options["want"])
         prefix, page, rolling = [], True, True
@@ -641,11 +694,13 @@ def read_sample(file, options):
     valid_spans(receipt)
     if op in ("reconcile", "earlier") and sum(s[3] for s in combined) > ROWS:
         raise ValueError("retained record budget")
-    # Same stat observations around the bounded sample. Do not accept a mixed
-    # read if the file changed while we parsed it. A later append is handled by
-    # the existing follower; no extra polls.
-    if not unchanged(observed, file) or source and (not same_processes(source)):
+    leaf_size = verified_leaf_size(segments, observed, identity, file, receipt)
+    if leaf_size is None or source and not same_processes(source):
         raise ValueError("recording changed during sample")
+    if op != "earlier" and end < size:
+        receipt["incomplete"] = True
+    if leaf_size > observed[-1][2]:
+        receipt["ahead"] = True
     if page:
         header = ("W" if rolling else "P") + " %d %d %s %s %d" % (start, end, history, ident, size)
     else:
@@ -1984,9 +2039,10 @@ export function verifiedRecords(result, page, before = null, requireReceipt = fa
       (page && (!["unknown","legacy","paginated"].includes(head[3]) || !number(head[5])))) fail();
   const start = Number(head[page ? 1 : 2]), end = Number(head[page ? 2 : 3]), size = Number(head[page ? 5 : 1]);
   if (start > end || end > size || (page && before !== null && end !== before)) fail();
-  // An unfinished provider record is not evidence that the latest read
-  // succeeded. Do not consume it, nor lose the last verified cursor.
-  if (before === null && end !== size) fail("Recorded conversation is incomplete. Try again.");
+  // The receipt can prove a complete prefix while the provider is still
+  // writing its next record. The legacy wire must still cover its sample.
+  if (before === null && (end !== size) !== (receipt?.incomplete === true))
+    fail("Recorded conversation is incomplete. Try again.");
   if (receipt) {
     const safe = n => Number.isSafeInteger(n) && n >= 0;
     if (typeof receipt.path!=="string"||!receipt.path.startsWith("/")||![receipt.start,receipt.end,receipt.size].every(safe) || receipt.start > start ||
@@ -1994,7 +2050,8 @@ export function verifiedRecords(result, page, before = null, requireReceipt = fa
         receipt.end-receipt.start > RETAINED_BYTES || !Array.isArray(receipt.identity) || !receipt.identity.length ||
         receipt.identity.length > 128 || receipt.identity.at(-1)?.[1] !== head[4] ||
         !Array.isArray(receipt.spans) || receipt.spans.length > 512 ||
-        !Array.isArray(receipt.observed) || receipt.observed.length !== receipt.identity.length) fail();
+        !Array.isArray(receipt.observed) || receipt.observed.length !== receipt.identity.length ||
+        receipt.ahead !== undefined && receipt.ahead !== true) fail();
     const paths=new Set();
     for(let i=0;i<receipt.identity.length;i++){
       const gen=receipt.identity[i],obs=receipt.observed[i],leaf=i===receipt.identity.length-1;
@@ -2212,7 +2269,7 @@ export async function recordedSample(log,state,{manual=false,replace=false,earli
     }
     if(equal)all=before;
   }
-  return {records:all,changed:all!==before||!state.conv,
+  return {records:all,changed:all!==before||!state.conv,ahead:receipt.ahead===true,
     rewritten,windowed,from,byteReceipt:retained,start:retained.start,end:retained.end,
     logIdentity:head[4],historyMode:(page&&!earlier)||windowed?head[3]:state.historyMode,
     verifyFull:manual||op==="reconcile"||earlier||page||rewritten||windowed};
@@ -2223,7 +2280,8 @@ export async function recordedSample(log,state,{manual=false,replace=false,earli
 // this sample and the follower/trailing manual sample will read it separately.
 export async function recordedCheck(log,state,sample,full=sample.verifyFull) {
   const result=await log(["receipt",state.path,JSON.stringify({op:"check",old:sample.byteReceipt,source:state.sourceReceipt??null,full})]);
-  if (result?.code!==0 || result.stdout!=="#verified\n") throw Error("Recorded conversation changed during the read. Try again.");
+  if (result?.code!==0 || !["#verified\n","#verified more\n"].includes(result.stdout)) throw Error("Recorded conversation changed during the read. Try again.");
+  return result.stdout==="#verified more\n";
 }
 
 // An expanded tool row reads only offsets in the currently retained receipt.

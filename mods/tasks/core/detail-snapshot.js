@@ -97,9 +97,10 @@ def project_document(t):
         return None
     revision = approval.get("revision") or record.get("submitted")
     phase = "approved" if approval else "submitted"
-    if t["kind"] == "plan" and record.get("spec_superseded_by") and not approval:
+    retired_phase = "closed" if t.get("closure") else "superseded" if record.get("spec_superseded_by") else None
+    if retired_phase and not approval:
         revision = revisions[-1].get("revision") if revisions and isinstance(revisions[-1], dict) else None
-        phase = "superseded"
+        phase = retired_phase
     if not task_id(revision):
         return None
     item = next((r for r in revisions if isinstance(r, dict) and r.get("revision") == revision), None)
@@ -438,7 +439,7 @@ export function artifactOwnerSnapshot(d, machine = null) {
       const doc = t.document, p = doc?.planning;
       if (typeof doc?.title === "string" && positiveInt(doc.created) && optionalString(doc.feature)
           && optionalNumber(doc.at) && (doc.featureOwner == null || object(doc.featureOwner))
-          && ["plan", "spec"].includes(p?.kind) && ["submitted", "approved", "superseded"].includes(p.phase)
+          && ["plan", "spec"].includes(p?.kind) && ["submitted", "approved", "superseded", "closed"].includes(p.phase)
           && positiveInt(p.revision) && typeof p.digest === "string" && /^[a-f0-9]{64}$/.test(p.digest)) {
         documents.push({ ...owner, title: doc.title, created: doc.created, feature: doc.feature, featureOwner: doc.featureOwner,
           at: doc.at ?? doc.created, planning: { kind: p.kind, phase: p.phase, revision: p.revision, digest: p.digest } });

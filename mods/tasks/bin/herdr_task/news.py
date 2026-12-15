@@ -25,6 +25,7 @@ from .store import locate, read_list, Store, store_files
 from .output import line, minutes, view
 from .takeover import backup_news
 from .task_usage import owned_records, sample_pass
+from .task_close import OUTCOMES
 
 
 # ---- news -----------------------------------------------------------------------------------
@@ -233,6 +234,7 @@ def news_line(s, t, v, event, words=None):
             "working-again": f"{ref} is working again: {(t.get('back') or {}).get('why') or 'its agent is at work again'} ({title})",
             "backup": f"{ref} backup: {words} ({title})",
             "worker-plan": f"{ref} submitted its Worker plan for review: revision {words} ({title})",
+            "closed": f"{ref} was closed by the user: {words} ({title})",
             "done": f"{ref} is done" + (": merged" if t.get("merged") else ": nothing to merge" if t.get("nothing_to_merge")
                                         else ": accepted" if t.get("accepted_at") else "") + f" ({title})"}[event]
     return f'<herdr-news task="{attr(ref)}" event="{event}" folder="{attr(s.loc["folder"])}">{text.replace("<", "‹").replace(">", "›")}</herdr-news>'
@@ -249,11 +251,24 @@ def pending_worker_plan(task):
 
 
 def replaces_notice(event, queued):
+    if queued == "closed":
+        return event == queued
     if event == "worker-plan":
         return queued == event
     if event == "backup" or queued in ("backup", "worker-plan"):
         return False
     return event == queued or event != "stalled"
+
+
+def closure_words(closure):
+    parts = [OUTCOMES[closure["outcome"]]]
+    if replacement := closure.get("replacement"):
+        parts.append(f"replacement {replacement['ref']}")
+    if closure["force"]:
+        parts.append("force stop requested")
+    if closure["message"]:
+        parts.append(" ".join(closure["message"].split()))
+    return " · ".join(parts)
 
 
 def news_state(s, t, live, helper_records=None):
@@ -361,6 +376,16 @@ def news_pass(report, folder=None):
                 mine[str(t["id"])] = {"status": cur["status"], "stall": cur["stall"] or (prev or {}).get("stall"),
                                       **({"worker_plan": cur["worker_plan"]} if cur["worker_plan"] else {}),
                                       **({"needs": v["needs"]} if v.get("needs") else {})}
+                closure = t.get("closure")
+                if closure:
+                    cur["closed_at"] = closure["at"]
+                    mine[str(t["id"])]["closed_at"] = closure["at"]
+                    if t.get("space") and (prev or {}).get("closed_at") != closure["at"]:
+                        outbox[:] = [x for x in outbox if x["key"] != key]
+                        outbox.append({"key": key, "space": cur["space"], "feature": cur["feature"], FT.BINDING: cur[FT.BINDING],
+                                       "folder": os.path.basename(s.loc["folder"]), "event": "closed", "closed_at": closure["at"],
+                                       "status": "done", "text": news_line(s, t, v, "closed", closure_words(closure)), "at": now()})
+                    continue
                 # Its backup took over (takeover()): told once; on a first look, old news.
                 b = t.get("backup") or {}
                 backup = s.write and b.get("state") == "started" and not b.get("told")
@@ -406,16 +431,23 @@ def news_pass(report, folder=None):
         c = current.get(x["key"])
         if folder and c is None:
             return True  # another folder's task: not inspected by this pass
-        if not c or c.get("archived") or any(x.get(key) != c.get(key) for key in ("space", "feature", FT.BINDING)):
+        if not c or any(x.get(key) != c.get(key) for key in ("space", "feature", FT.BINDING)):
+            return False
+        if x["event"] == "closed":
+            return c.get("closed_at") == x.get("closed_at")
+        if c.get("archived"):
             return False
         if x["event"] == "worker-plan":
             return c["worker_plan"] == x.get("worker_plan")
         return x["event"] == "backup" or (c["stall"] == x["stall"] if x["event"] == "stalled" else c["status"] == x["status"])
-    outbox[:] = [x for x in outbox if (admission.cutoff("news") and x["at"] < admission.cutoff("news")) or holds(x) and (x.get(FT.BINDING) or now() - x["at"] < NEWS_KEEP_MS)]
+    cutoff = admission.cutoff("news") or 0
+    outbox[:] = [x for x in outbox if (x["event"] != "closed" and x["at"] < cutoff)
+                 or holds(x) and (x["event"] == "closed" or x.get(FT.BINDING) or now() - x["at"] < NEWS_KEEP_MS)]
     def scope(x):
         return (x["space"], x.get("feature"), json.dumps(x.get(FT.BINDING), sort_keys=True))
     for space, feature, encoded in dict.fromkeys(scope(x) for x in outbox):
-        batch = [x for x in outbox if scope(x) == (space, feature, encoded) and not x.get("delivery_unknown") and not x.get("dispatching") and x["at"] >= (admission.cutoff("news") or 0)]
+        batch = [x for x in outbox if scope(x) == (space, feature, encoded) and not x.get("delivery_unknown")
+                 and not x.get("dispatching") and (x["event"] == "closed" or x["at"] >= cutoff)]
         if not batch or now() - min(x["at"] for x in batch) < NEWS_SETTLE_MS:
             continue
         binding = json.loads(encoded)

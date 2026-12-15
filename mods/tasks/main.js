@@ -1011,7 +1011,7 @@ export default class Tasks extends View {
   // it, and it's back (herdr-task's next tick makes that stick).
   shelved(p) {
     if (!p.task.archived || p.task.state !== "done") return false;
-    return Boolean(p.task.planning?.spec_superseded_by)
+    return Boolean(p.task.closure || p.task.planning?.spec_superseded_by)
       || !this.live(p.list, p.task).some((a) => a.status === "working" || a.status === "blocked");
   }
 
@@ -1557,17 +1557,17 @@ export default class Tasks extends View {
     if (!actual || actual.folder !== pin.folder || !actual.tasks.some(t => t.id === pin.p.task.id)) return;
     if (!this.permits(pin.token) && actual !== pin.p.list) return;
     this.revokeMenu();
-    const guard = ["todo", "queued", "scheduled"].includes(pin.status) && this.permits(pin.token) ? this.rowGuard(pin.p, pin.token) : null;
-    const status = guard ? pin.status : null;
-    const actionable = ["todo", "queued", "scheduled"].includes(status);
+    const guard = pin.p.task.state !== "done" && this.permits(pin.token) ? this.rowGuard(pin.p, pin.token) : null;
+    const status = guard && ["todo", "queued", "scheduled"].includes(pin.status) ? pin.status : null;
     const on = pinnedKeys().includes(pin.key);
     let lease = null;
-    if (actionable) {
+    if (guard) {
       lease = { nonce: `${Date.now()}:${Math.random()}`, expiresAt: Date.now() + 120000 };
       this.menuLease = { nonce: lease.nonce, token: pin.token };
       setShared(ROW_LEASE, lease);
     }
-    const items = taskMenu({ pinned: on, status }).filter((x) => !x.typed);
+    const closable = Boolean(guard);
+    const items = taskMenu({ pinned: on, status, closable }).filter((x) => !x.typed);
     // As tasks-menu draws it: a section per line or heading, 4 apart; a heading 28, a row 32.
     let height = 8, first = true;
     for (const x of items) {
@@ -1575,8 +1575,8 @@ export default class Tasks extends View {
       height += x.sep ? 0 : x.heading ? 28 : 32;
       first = false;
     }
-    openOverlay({ mod: "tasks-menu", kind: "popup", at: "pointer", width: 220, height, props: { menu: "row", key: pin.key, on, status, machine: pin.machine, folder: pin.folder, ref: pin.ref, featureOwner:pin.featureOwner,
-        taskKey:pin.taskKey, sub: pin.sub, guard: actionable ? guard : null, lease } });
+    openOverlay({ mod: "tasks-menu", kind: "popup", at: "pointer", width: 220, height, props: { menu: "row", key: pin.key, on, status, closable, machine: pin.machine, folder: pin.folder, ref: pin.ref, featureOwner:pin.featureOwner,
+        taskKey:pin.taskKey, sub: pin.sub, guard, lease } });
   }
 
   // Ready = "looks done, your call": Review (opens the Accept card) is the person's one action here, at the row's end. It merges first when there is something to merge (herdr-task accept follows the merge

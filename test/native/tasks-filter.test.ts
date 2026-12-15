@@ -3,12 +3,16 @@ import { fakeHerdr } from '../../service/fake-herdr';
 import { fakeGpuiBase, fakeGpuiKit, built, byId, element, handler } from '../../service/fake-gpui';
 
 let shared: Map<string, any>, saved: Map<string, string>, props: any, overlays: any[], closed: any[];
-let spaces: any[];
+let spaces: any[], taskCalls: string[][];
 const t = new Proxy({}, { get: (_, k) => String(k) });
 mock.module('gpui-kit', () => fakeGpuiKit());
 mock.module('gpui-base', () => fakeGpuiBase());
 mock.module('herdr', () => fakeHerdr({
-  exec: async () => ({ code: 1, stdout: '', stderr: '' }), home: () => '/fixture', appHome: () => '/fixture/app',
+  exec: async (_bin: string, args: string[]) => {
+    if (args[0] !== 'close-task') return { code: 1, stdout: '', stderr: '' };
+    taskCalls.push(args);
+    return { code: 0, stdout: '{"closure":{"outcome":"cancelled"}}', stderr: '' };
+  }, home: () => '/fixture', appHome: () => '/fixture/app',
   theme: () => t, props: () => props, shared: (key: string) => shared.get(key), setShared: (key: string, value: any) => shared.set(key, value),
   spaces: () => spaces, machines: () => [], agents: () => [], panes: () => [], terminals: () => [],
   openOverlay: (p: any) => overlays.push(p), closeOverlay: (id: any) => closed.push(id),
@@ -24,7 +28,7 @@ const menuChecked = (id: string) => byId(id).kids.at(-1).kids.length > 0;
 const query = () => { let value = ''; return { value: () => value, set_value: (v: string) => { value = v; } }; };
 
 beforeEach(() => {
-  shared = new Map(); saved = new Map(); props = null; overlays = []; closed = []; built.length = 0;
+  shared = new Map(); saved = new Map(); props = null; overlays = []; closed = []; taskCalls = []; built.length = 0;
   spaces = [{ id: 's1', name: 'Shop', folder: '/shop', active: true }, { id: 's2', name: 'Other', folder: '/other' }];
   globalThis.localStorage = { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => saved.set(k, v) } as Storage;
 });
@@ -157,4 +161,35 @@ test('a plan for a superseded spec stays archived and opens its exact document',
   handler(action, 'on_click')!({}, cx);
   expect(overlays.at(-1)?.props).toMatchObject({ key: 'shop#8', readDocument: true,
     planning: { kind: 'plan', phase: 'superseded', revision: 2, digest } });
+});
+
+test('Close task sends a message and force flag only when the user supplies them', async () => {
+  props = { menu: 'close-task', overlay: 'close', key: 'shop#8', ref: 'SHOP-8', folder: '/shop',
+    created: 12, title: 'Plan to close', kind: 'plan' };
+  const pending: Promise<unknown>[] = [];
+  const context = { ...cx, spawn: (fn: any) => pending.push(Promise.resolve(fn(context))) };
+  for (const force of [false, true]) {
+    const view: any = Object.create(TasksMenu.prototype);
+    view.init(props, context);
+    view.message = query();
+    view.replacement = query();
+    built.length = 0;
+    view.render(context);
+    expect(byId('task-close-completed-elsewhere')).toBeUndefined();
+    expect(byId('task-close-force').calls).toContainEqual(['accessibility_label', ['Force stop, unchecked']]);
+    if (force) {
+      click('task-close-force');
+      view.message.set_value('Please pick up the revised brief.');
+      built.length = 0;
+      view.render(context);
+      expect(byId('task-close-force').calls).toContainEqual(['accessibility_label', ['Force stop, checked']]);
+    }
+    handler(byId('task-close-confirm'), 'on_click')!({}, context);
+    await Promise.all(pending);
+  }
+  expect(taskCalls).toEqual([
+    ['close-task', 'SHOP-8', '--created', '12', '--outcome', 'cancelled', '--task-key', 'shop#8', '--folder', '/shop', '--json'],
+    ['close-task', 'SHOP-8', '--created', '12', '--outcome', 'cancelled',
+      '--message=Please pick up the revised brief.', '--force', '--task-key', 'shop#8', '--folder', '/shop', '--json'],
+  ]);
 });

@@ -66,7 +66,7 @@ def archive_pass(report, folder=None):
                     and t0 - max(t["done_at"], t.get("unarchived") or 0) >= ms and f"{slug}#{t['id']}" not in busy)
 
         def back(t):
-            return (not (t.get("planning") or {}).get("spec_superseded_by")
+            return (not t.get("closure") and not (t.get("planning") or {}).get("spec_superseded_by")
                     and not admission.pinned_task(f"{slug}#{t['id']}",t) and t.get("archived")
                     and (t.get("state") != "done" or f"{slug}#{t['id']}" in busy))
 

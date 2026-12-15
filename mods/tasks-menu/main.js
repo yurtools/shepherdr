@@ -12,10 +12,10 @@
 //             refuses shows as a toast.
 // ↑/↓ move, Enter picks, Esc closes.
 
-import { View, div } from "gpui-kit";
-import { v_flex } from "gpui-base";
-import { props, closeOverlay, theme, shared, setShared, spaces } from "herdr";
-import { menuRow, heading, toast, TEXT } from "./ui.js";
+import { View, div, svg } from "gpui-kit";
+import { h_flex, v_flex, Input, InputState, Textarea, TextareaState } from "gpui-base";
+import { props, closeOverlay, openOverlay, theme, shared, setShared, spaces } from "herdr";
+import { menuRow, heading, toast, dialogFooter, RADIUS, TEXT, red } from "./ui.js";
 import { taskMenu } from "./core/menus.js";
 import { normalizeFilters, toggleFilter } from "./core/task-filters.js";
 import { scopedTaskCommand } from "./task-command.js";
@@ -39,11 +39,13 @@ function sections(selected) {
 const leaseCurrent = p => !!p.lease && !!p.guard && shared(ROW_LEASE)?.nonce === p.lease.nonce
   && shared(ROW_LEASE)?.expiresAt === p.lease.expiresAt && Date.now() < p.lease.expiresAt && machineAvailable(p.machine);
 const isPin = it => it.id === "pin" || it.id === "unpin";
+const CLOSE_OUTCOMES = [["cancelled", "Cancelled"], ["superseded", "Superseded"],
+  ["completed-elsewhere", "Completed outside Shepherdr"]];
 
 function rowSections(p) {
   const out = [];
   let cur = null;
-  for (const it of taskMenu({ pinned: p.on, status: p.status ?? null })) {
+  for (const it of taskMenu({ pinned: p.on, status: p.status ?? null, closable: p.closable })) {
     if (it.typed) continue;
     if (it.sep || it.heading || !cur) out.push(cur = { title: it.heading ? (p.status === "scheduled" && p.sub ? `${it.heading} · ${p.sub}` : it.heading) : null,
       checks: false, current: null, items: [] });
@@ -72,9 +74,11 @@ async function rowPick(p, key, open, dispatch) {
     const verified = await verifyTaskAction(p.guard, current);
     if (!verified || !current()) throw new Error("The task changed or could not be verified. Refresh tasks and reopen the menu.");
     const { list, task } = verified;
-    const allowed = taskMenu({ status: task.state }).some(x => x.id === it.id && x.at === it.at && x.in === it.in);
+    const closing = it.id === "close-task";
+    const allowed = closing ? task.state !== "done"
+      : task.state === p.status && taskMenu({ status: task.state }).some(x => x.id === it.id && x.at === it.at && x.in === it.in);
     const owner = task.queue?.space ?? task.space;
-    if (!allowed || task.state !== p.status || list.machine !== (p.machine ?? null) || list.folder !== p.folder ||
+    if (!allowed || list.machine !== (p.machine ?? null) || list.folder !== p.folder ||
         `${list.slug}#${task.id}` !== p.taskKey || `${list.prefix}-${task.id}` !== p.ref ||
         (owner && !taskOwner(spaces(), list.machine, owner)) || (it.id === "start-now" && !owner))
       throw new Error("The task action or its owner changed. Refresh tasks and reopen the menu.");
@@ -82,6 +86,12 @@ async function rowPick(p, key, open, dispatch) {
     // cannot dispatch twice; never retry a mutation through Refresh.
     setShared(ROW_LEASE, null);
     dispatch();
+    if (closing) {
+      openOverlay({ mod: "tasks-menu", kind: "dialog", modal: true, width: 480, height: 480,
+        props: { menu: "close-task", machine: list.machine, folder: list.folder, key: p.taskKey,
+          ref: p.ref, title: task.title, created: task.created, kind: task.kind, featureOwner: task.featureOwner } });
+      return;
+    }
     const args = it.id === "start-now" ? ["start", p.ref, "--now"] : it.id === "unschedule" ? ["edit", p.ref, "--at", ""]
       : ["edit", p.ref, ...(it.in ? ["--in", it.in] : ["--at", it.at])];
     const r = await scopedTaskCommand({ machine: list.machine, folder: list.folder, key: p.taskKey, featureOwner: task.featureOwner }, args);
@@ -90,7 +100,7 @@ async function rowPick(p, key, open, dispatch) {
     if (r.code !== 0 || !out || out.error) throw new Error(out?.error || r.stderr?.trim() || "herdr-task refused it.");
   } catch (e) {
     if (open()) dispatch();
-    toast({ level: "error", title: `Couldn't schedule ${p.ref}`, body: String(e?.message ?? e) });
+    toast({ level: "error", title: `Task action unavailable for ${p.ref}`, body: String(e?.message ?? e) });
   }
 }
 
@@ -101,14 +111,21 @@ export default class TasksMenu extends View {
   init(_props, cx) {
     this.closed = false;
     this.choosing = false;
+    this.handle = cx.focus_handle();
+    this.handle.focus();
+    if (props()?.menu === "close-task") {
+      this.outcome = "cancelled";
+      this.force = false;
+      this.message = TextareaState.new({ placeholder: "" });
+      this.replacement = InputState.new({ placeholder: "Task ID" });
+      return;
+    }
     this.selected = props()?.menu === "filter" ? normalizeFilters(props()?.current) : null;
     const s0 = sections(this.selected)[0];
     this.at = Math.max(0, flat(this.selected).findIndex((x) => x.s.title === s0?.title && (this.selected ? this.selected.includes(x.key) : x.key === s0?.current)));
     this.keyed = false; // the ↑/↓ highlight shows only once a key moved it: opening lights no row
     // The filter row draws More as open while this names an open More menu.
     if (props()?.menu === "filter") setShared("tasks.menuopen", props()?.overlay ?? true);
-    this.handle = cx.focus_handle();
-    this.handle.focus();
   }
 
   async close() {
@@ -146,6 +163,7 @@ export default class TasksMenu extends View {
   }
 
   render(cx) {
+    if (props()?.menu === "close-task") return this.renderClosure(cx);
     const t = theme();
     const n = flat(this.selected).length;
     let i = 0;
@@ -163,6 +181,72 @@ export default class TasksMenu extends View {
       .children(sections(this.selected).map((s, si) => v_flex().flex_none().when(si > 0, (el) => el.mt(4))
         .when(Boolean(s.title), (el) => el.child(div().px(8).child(heading(s.title))))
         .children(s.items.map((x) => this.item(x, s, i++, t)))));
+  }
+
+  submitClosure(cx) {
+    if (this.closed || this.choosing) return;
+    const p = props();
+    this.choosing = true;
+    this.error = null;
+    const message = this.message.value().trim();
+    const replacement = this.outcome === "superseded" ? this.replacement.value().trim() : "";
+    const args = ["close-task", p.ref, "--created", String(p.created), "--outcome", this.outcome,
+      ...(message ? [`--message=${message}`] : []), ...(replacement ? [`--replacement=${replacement}`] : []),
+      ...(this.force ? ["--force"] : [])];
+    cx.spawn(async (cx) => {
+      try {
+        if (!machineAvailable(p.machine)) throw new Error("The task's owner is unavailable.");
+        const r = await scopedTaskCommand(p, args);
+        let out = null;
+        try { out = JSON.parse(r.stdout || "null"); } catch {}
+        if (r.code !== 0 || !out?.closure) throw new Error(out?.error || r.stderr?.trim() || "The task could not be closed.");
+        toast({ title: `${p.ref} closed` });
+        closeOverlay(p.overlay);
+      } catch (e) {
+        this.choosing = false;
+        this.error = String(e?.message ?? e);
+        cx.notify();
+      }
+    });
+  }
+
+  renderClosure(cx) {
+    const t = theme(), p = props();
+    const label = (text) => div().text_size(TEXT.label).font_medium().text_color(t.foreground).child(text);
+    const toggle = (_event, cx) => { cx.stop_propagation(); this.force = !this.force; cx.notify(); };
+    const outcomes = CLOSE_OUTCOMES.slice(0, ["spec", "plan"].includes(p.kind) ? 2 : 3);
+    return v_flex().id("task-close-dialog").track_focus(this.handle).size_full().p(20).gap(9).bg(t.popover)
+      .on_key_down((e, cx) => {
+        if (e.key !== "escape" || this.choosing) return;
+        cx.stop_propagation();
+        closeOverlay(p.overlay);
+      })
+      .child(div().text_size(TEXT.title).font_semibold().child(`Close ${p.ref}`))
+      .child(div().truncate().text_size(TEXT.body).text_color(t.muted).child(p.title))
+      .child(v_flex().children(outcomes.map(([value, name]) => {
+        const pick = () => { this.outcome = value; };
+        return menuRow(`task-close-${value}`, name, { check: this.outcome === value, disabled: this.choosing, onClick: pick })
+          .tab_stop(!this.choosing).on_key_down((e, cx) => {
+            if (!this.choosing && ["enter", "space", " "].includes(e.key)) { cx.stop_propagation(); pick(); cx.notify(); }
+          });
+      })))
+      .when(this.outcome === "superseded", (el) => el.child(v_flex().gap(4).child(label("Replacement task (optional)"))
+        .child(Input.new(this.replacement).w_full())))
+      .child(v_flex().gap(4).child(label("Message to owner (optional)"))
+        .child(Textarea.new(this.message).w_full().h(74).text_size(TEXT.body).p(8).border(1).border_color(t.input).rounded(RADIUS.control)))
+      .child(h_flex().id("task-close-force").h(27).gap(8).items_center().tab_stop(!this.choosing)
+        .accessibility_label(`Force stop, ${this.force ? "checked" : "unchecked"}`)
+        .when(!this.choosing, (el) => el.cursor_pointer().on_click(toggle)
+          .on_key_down((e, cx) => { if (["enter", "space", " "].includes(e.key)) toggle(e, cx); }))
+        .child(div().size(16).rounded(3).border(1).border_color(t.input)
+          .when(this.force, (el) => el.child(svg("mods/workspace-chrome/check.svg").size(14).text_color(t.foreground))))
+        .child(label("Force stop")))
+      .child(div().text_size(TEXT.label).text_color(t.muted)
+        .child(this.force ? "Running agents stop without finishing their current turn." : "Running agents finish their current turn before stopping."))
+      .when(Boolean(this.error), (el) => el.child(div().text_size(TEXT.label).text_color(red()).child(this.error)))
+      .child(dialogFooter({ onCancel: () => { if (!this.choosing) closeOverlay(p.overlay); },
+        primary: { id: "task-close-confirm", label: this.choosing ? "Closing…" : "Close task",
+          disabled: this.choosing, onClick: (_e, cx) => this.submitClosure(cx) } }));
   }
 
   // A 32 row (ui.js menuRow): its icon, the label, its count as the hint, a check on the current

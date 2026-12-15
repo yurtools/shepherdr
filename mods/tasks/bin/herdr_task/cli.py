@@ -21,6 +21,7 @@ from .commands import (
     cmd_switch, cmd_unarchive, cmd_where,
 )
 from .tick import cmd_tick
+from .task_close import OUTCOMES, cmd_close_task
 from .backups import cmd_backup, cmd_recent_spaces, cmd_restore_spaces
 from .automations import auto_list, cmd_auto, cmd_scheduler, cmd_track, EVENTS, HOW
 from .machines import cmd_assistants, cmd_machines, cmd_sync_auto, cmd_tell
@@ -263,7 +264,7 @@ def main():
         c.add_argument("--json", action="store_true")
         if name in ("add","start","resume","switch","fix","merge","review","accept","tick"):
             add_admission_flags(c)
-        if name in ("list","show","start","resume","switch","fix","accept","later","edit","done","rm","reopen","unarchive"):
+        if name in ("list","show","start","resume","switch","fix","accept","later","edit","done","rm","reopen","unarchive","close-task"):
             c.add_argument("--feature-owner", help=argparse.SUPPRESS)
             if id:
                 c.add_argument("--task-key", help=argparse.SUPPRESS)
@@ -426,6 +427,12 @@ def main():
     h.add_argument("--comment", type=int, metavar="N", help="--file: add it as a comment on open issue N instead")
     c.add_argument("--dry-run", action="store_true", help="--file: show the redacted draft and duplicates, file nothing")
     cmd("done", lambda a: cmd_state(a, "done"), "mark done (the person's call: only when they ask; agents finish with ready)")
+    c = cmd("close-task", cmd_close_task, "close a task as cancelled, superseded, or completed elsewhere")
+    c.add_argument("--created", type=int, required=True)
+    c.add_argument("--outcome", choices=OUTCOMES, required=True)
+    c.add_argument("--message")
+    c.add_argument("--replacement")
+    c.add_argument("--force", action="store_true", help="stop the task's running agents without waiting for their current turns")
     c = cmd("accept", cmd_accept, "the person's Accept on a Ready task: merges first when there is something to merge, then done")
     agent_opts(c)
     c.add_argument("--space")

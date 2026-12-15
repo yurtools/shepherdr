@@ -5,6 +5,7 @@
 // Shared core: the source is core/tasks.js; bin/sync-shared copies it into the mods in lib/COPIES.
 import { deferred } from "./review.js";
 import { REASONS } from "./needs.js";
+import { closureLabel } from "./accept.js";
 
 // An agent's own status, most urgent first.
 export const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
@@ -222,7 +223,8 @@ export function holdingItems(items, truth) {
 export function queueReason(list, task, running, byId = new Map(list.tasks.map((x) => [x.id, x]))) {
   const wait = (task.after ?? []).filter((i) => {
     const after = byId.get(i);
-    return after && (after.state !== "done" || after.planning?.spec_superseded_by);
+    return after && (after.state !== "done" || after.planning?.spec_superseded_by
+      || after.closure && after.closure.outcome !== "completed-elsewhere");
   });
   // Another folder's or machine's task (herdr-task --after WEB-2, vm-b:HAT-12): its state as
   // herdr-task last read it ("gone": removed, it holds nothing up).
@@ -300,6 +302,7 @@ export const short = (n) => (n < 1 ? "<1m" : n < 60 ? `${n}m` : `${Math.round(n 
 // doing (w: reportOf); Queued, what it waits for (queued: queueReason's words); Ready, since when.
 export function secondLine(p, w, queued = null, now = Date.now()) {
   const { section } = p;
+  if (p.task.closure) return closureLabel(p.task.closure);
   const replacement = p.task.planning?.spec_superseded_by?.ref;
   if (replacement) return `Spec superseded by ${replacement}`;
   return section === "needs" || section === "merging" ? p.why : section === "working" ? p.why ?? w?.text ?? null

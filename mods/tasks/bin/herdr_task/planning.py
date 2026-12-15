@@ -165,7 +165,7 @@ def summary(s, task, *, body=False, revision=None):
     approval = record.get("approval")
     review = next((r for r in reversed(record["reviews"]) if r["revision"] == number), None)
     phase = "approved" if approval and approval["revision"] == number else (
-        "abandoned" if record.get("abandoned") else "superseded" if record.get("spec_superseded_by") else
+        "closed" if task.get("closure") else "abandoned" if record.get("abandoned") else "superseded" if record.get("spec_superseded_by") else
         "submitted" if number is not None and record.get("submitted") == number else "draft")
     out = {"kind": kind(task), "phase": phase, "revision": number, "digest": chosen.get("digest"),
            "at": chosen.get("at"), "author": chosen.get("author"), "approval": approval,
@@ -173,6 +173,8 @@ def summary(s, task, *, body=False, revision=None):
     for field in ("spec", "parent_plan", "revises", "hold", "superseded_by", "spec_superseded_by", "abandoned"):
         if field in record:
             out[field] = record[field]
+    if task.get("closure"):
+        out["closure"] = task["closure"]
     if body and number is not None:
         out["body"] = read_body(chosen["digest"])
     return out
@@ -216,6 +218,8 @@ def check_source(s, task):
 
 
 def check_start(s, task):
+    if task.get("closure"):
+        raise Fail("This task was closed by the user.")
     if kind(task) == "spec":
         raise Fail("The Feature Assistant writes the spec; a spec does not launch a worker.")
     if kind(task) == "plan":
@@ -226,6 +230,8 @@ def check_start(s, task):
 
 
 def implementation_problem(s, task):
+    if task.get("closure"):
+        return "This task was closed by the user."
     hold = (task.get("planning") or {}).get("hold")
     if hold:
         return f"This task is held for revised plan {hold['ref']}. Refresh its assignment."
@@ -513,10 +519,14 @@ def rebrief(s, task, plan, prompt):
     updated = approved_link(s, task, plan, "plan")
     replacement = scoped_task(s, task, plan, "plan")
     if updated["id"] != record["hold"]["id"]:
-        retired = scoped_task(s, task, record["hold"]["id"], "plan")["planning"]
-        if not retired.get("spec_superseded_by") or not replaces_spec(
+        holder = scoped_task(s, task, record["hold"]["id"], "plan")
+        retired = holder["planning"]
+        closed = holder.get("closure")
+        target = (closed or {}).get("replacement")
+        closed_for_rebrief = closed and (not target or all(updated.get(k) == target[k] for k in ("id", "created")))
+        if not closed_for_rebrief and (not retired.get("spec_superseded_by") or not replaces_spec(
             s, task, replacement["planning"].get("spec"), retired.get("spec")
-        ):
+        )):
             raise Fail("Choose the approved revision this task was held for or a plan for its replacement spec.")
     check_source(s, replacement)
     record["parent_plan"] = updated
@@ -533,7 +543,8 @@ def rebrief(s, task, plan, prompt):
 
 
 def close_draft(s, task, at):
-    task["planning"].pop("submitted", None)
+    if task.get("planning"):
+        task["planning"].pop("submitted", None)
     task.update(state="done", done_at=at)
     for field in ("ready_at", "ready_turns", "deferred_ready_at", "deferred_at", "deferred_evidence",
                   "attention", "queue", "queued_at", "scheduled_for"):

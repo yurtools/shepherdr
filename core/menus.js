@@ -51,7 +51,7 @@ export const SCHEDULE_PICKS = [
   { label: "In 1 hour", in: "1h" }, { label: "In 3 hours", in: "3h" },
   { label: "Tomorrow 9:00", at: "tomorrow 9:00" }, { label: "Monday 9:00", at: "mon 9:00" },
 ];
-export const taskMenu = ({ pinned = false, status = null } = {}) => {
+export const taskMenu = ({ pinned = false, status = null, closable = false } = {}) => {
   const later = ["todo", "queued", "scheduled"].includes(status);
   return [
     ...(later ? [{ heading: status === "scheduled" ? "Reschedule" : "Start later" },
@@ -60,6 +60,7 @@ export const taskMenu = ({ pinned = false, status = null } = {}) => {
     ...(status === "scheduled" ? [sep, { id: "start-now", label: "Start now", icon: "play" }, { id: "unschedule", label: "Unschedule", icon: "x" }] : []),
     ...(later ? [sep] : []),
     pinned ? { id: "unpin", label: "Unpin", icon: "pin-off" } : { id: "pin", label: "Pin", icon: "pin" },
+    ...(closable ? [{ id: "close-task", label: "Close task…", icon: "x" }] : []),
   ];
 };
 // What Other time… asks (the web's field under the picks): its words, an example, the button's.

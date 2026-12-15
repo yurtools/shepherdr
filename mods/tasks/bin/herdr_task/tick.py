@@ -406,11 +406,18 @@ def end_done(s, t, report, pressed=False):
     once it's idle (or working past DONE_WORKING_MS); under memory pressure (pressed) every idle
     one at once. Returns the addresses it ended."""
     done_at = t.get("done_at") or 0
-    if not pressed and now() - done_at < DONE_GRACE_MS:
+    closure = t.get("closure")
+    forced = bool(closure and closure.get("force"))
+    if not forced and not pressed and now() - done_at < DONE_GRACE_MS:
         return []
     me = os.environ.get("HC_TERMINAL_ID")
     live = [detail(k) for k in live_agents(s.key(t))]
     live = [k for k in live if k.get("address") != me and (k.get("labels") or {}).get("herdr.role") != "coordinator"]
+    if closure:
+        key = s.key(t)
+        recorded = {a.get("address") for a in [*(t.get("agents") or []), *(t.get("reviewers") or [])]}
+        live = [k for k in live if k.get("address") in recorded
+                and (k.get("labels") or {}).get("herdr.task") == key and FT.task_worker(k, t, key)]
     if not live:
         t["ended_at"] = now()
         s.dirty = True
@@ -418,7 +425,10 @@ def end_done(s, t, report, pressed=False):
     refresh_sessions(s, t, live)
     ended = []
     for k in live:
-        if agent_running(k) and status_word(k) == "working" and now() - done_at < DONE_WORKING_MS:
+        running = agent_running(k)
+        if closure and not forced and running and status_word(k) not in ("idle", "done"):
+            continue
+        if not closure and running and status_word(k) == "working" and now() - done_at < DONE_WORKING_MS:
             continue
         if quiet_hc("kill", k).returncode == 0:
             stop_note("end-done", task=s.ref(t), terminal=k["address"], status=status_word(k), pressed=pressed)
@@ -438,7 +448,7 @@ def end_done_pass(report, folder=None, pressed=False):
         d = read_list(p)
         tasks = (d or {}).get("tasks") or []
         if not d or not os.path.isdir(d.get("folder") or "") or not (
-                any(ending(t) or tidy_due(t) or task_scratch.due(t) for t in tasks)
+                any(ending(t) or not t.get("closure") and (tidy_due(t) or task_scratch.due(t)) for t in tasks)
                 or any(task_scratch.due(t) for t in d.get("retired_scratch", []))):
             continue
         with Store(locate(d["folder"])) as s:
@@ -447,6 +457,8 @@ def end_done_pass(report, folder=None, pressed=False):
                     continue
                 if ending(t):
                     ended += end_done(s, t, report, pressed)
+                if t.get("closure"):
+                    continue  # Explicit closure keeps the task's scratch and working copy.
                 if not ending(t) and task_scratch.due(t):
                     task_scratch.clean_done(s, t, report)
                 if not ending(t) and tidy_due(t):

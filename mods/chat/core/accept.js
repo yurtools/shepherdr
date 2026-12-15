@@ -55,7 +55,7 @@ export function planningRow(task) {
   const revision = p.approval?.revision ?? p.submitted ?? p.revisions?.at(-1)?.revision;
   if (!Number.isInteger(revision) || revision < 1) return null;
   const kind = task.kind === "spec" || task.kind === "plan" ? task.kind : "work";
-  const phase = p.abandoned ? "abandoned" : p.approval ? "approved" : p.spec_superseded_by ? "superseded" : p.submitted ? "submitted" : "draft";
+  const phase = p.approval ? "approved" : task.closure ? "closed" : p.abandoned ? "abandoned" : p.spec_superseded_by ? "superseded" : p.submitted ? "submitted" : "draft";
   return { kind, phase, revision };
 }
 
@@ -64,15 +64,25 @@ export function planningRow(task) {
 export function publishedDocument(task) {
   const record = task?.planning;
   const plan = record?.phase ? record : planningRow(task);
-  if (!planningNeedsReview(plan) || !["submitted", "approved", "superseded"].includes(plan.phase) || !Number.isSafeInteger(plan.revision) || plan.revision < 1) return null;
+  if (!planningNeedsReview(plan) || !["submitted", "approved", "superseded", "closed"].includes(plan.phase) || !Number.isSafeInteger(plan.revision) || plan.revision < 1) return null;
   const digest = plan.digest ?? record.revisions?.find(r => r.revision === plan.revision)?.digest;
   if (!/^[a-f0-9]{64}$/.test(digest ?? "")) return null;
   return { kind: plan.kind, phase: plan.phase, revision: plan.revision, digest };
 }
 
-export const documentBadge = (plan) => plan.phase === "superseded"
-  ? `${planningName(plan)} · Spec superseded · Revision ${plan.revision}`
-  : `${planningName(plan)} · ${plan.phase === "approved" ? "Approved" : "Submitted"} revision ${plan.revision}`;
+export const documentBadge = (plan) => {
+  if (plan.phase === "closed" || plan.phase === "superseded") {
+    const status = plan.phase === "closed" ? "Closed" : "Spec superseded";
+    return `${planningName(plan)} · ${status} · Revision ${plan.revision}`;
+  }
+  return `${planningName(plan)} · ${plan.phase === "approved" ? "Approved" : "Submitted"} revision ${plan.revision}`;
+};
+
+export function closureLabel(closure) {
+  if (closure?.outcome === "superseded") return closure.replacement?.ref ? `Superseded by ${closure.replacement.ref}` : "Superseded";
+  if (closure?.outcome === "cancelled") return "Cancelled";
+  return "Completed outside Shepherdr";
+}
 
 export const planningHasBody = (p) => Number.isInteger(p?.revision) && p.revision > 0 && typeof p.body === "string" && p.body.trim().length > 0;
 export const canAcceptEvidence = (e, current = e?.planning) => !planningNeedsReview(current)
@@ -84,6 +94,7 @@ export function planningHeading(p) {
 }
 
 export function planningStatus(p) {
+  if (p?.phase === "closed") return closureLabel(p.closure);
   if (p?.phase === "abandoned") return "Abandoned";
   if (p?.hold?.ref) return `Waiting on ${p.hold.ref}`;
   if (p?.superseded_by?.ref) return `Superseded by ${p.superseded_by.ref}`;
@@ -99,6 +110,7 @@ export function planningStatus(p) {
 }
 
 export function planningReviewReason(p) {
+  if (p?.phase === "closed") return p.closure?.message || null;
   if (p?.phase === "abandoned") return typeof p.abandoned?.reason === "string" ? p.abandoned.reason : null;
   return p?.review?.revision === p?.revision && typeof p?.review?.reason === "string" ? p.review.reason : null;
 }

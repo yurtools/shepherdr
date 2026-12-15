@@ -45,6 +45,9 @@ def view(s, task, live=None, helper_records=None):
         progress_clock(s, task, v["status"])
     v["report"] = report_of(task, v["status"])
     v["status_text"] = STATUSES[v["status"]]
+    if closure := task.get("closure"):
+        from .task_close import OUTCOMES
+        v["status_text"] = OUTCOMES[closure["outcome"]]
     if replacement := (v.get("planning") or {}).get("spec_superseded_by"):
         v["status_text"] = f"Spec superseded by {replacement['ref']}"
     v["live"] = [{"address": k["address"], "status": (k.get("status") or {}).get("state") if isinstance(k.get("status"), dict) else k.get("status"),

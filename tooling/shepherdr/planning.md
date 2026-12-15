@@ -4,15 +4,15 @@ The owning Assistant applies formal planning to the main work they own when the 
 
 ## Spec
 
-When Enable Spec applies, use the approved spec covering the agreed scope or record the discussion as a spec. Include the desired outcome, requirements, exclusions, acceptance criteria, and any unresolved decisions. Identify which decisions block planning.
+When the main work enters formal planning and **Enable Spec** is on, reuse an approved spec covering the agreed scope or write and obtain approval for the spec before creating a plan task or starting a Planner. A direct spec request is available with either **Enable Spec** setting. A spec-only request ends with the spec.
 
-On **Make a spec**, reuse the request ID supplied by Shepherdr. Create or recover the spec task with `herdr-task add --kind spec --space <space> --request <id> "<title>" --json`. Publish it with `herdr-task planning publish <spec> --file <draft> --json`, then submit that exact revision using `planning submit <spec> --revision <revision> --json`. Keep draft files outside project source.
+Include the desired outcome, requirements, exclusions, acceptance criteria, and unresolved decisions. Identify which decisions block planning. Create or recover the spec task with `herdr-task add --kind spec --space <space> --request <id> "<title>" --json`. Reuse the same request ID on retry. Record whether planning should follow and any go-ahead already given for that scope in the spec task's `--prompt`. Use `--revises <approved-spec>` for a material change to an approved spec. Publish with `herdr-task planning publish <spec> --file <draft> --json`, then submit that exact revision using `herdr-task planning submit <spec> --revision <revision> --json`. Keep draft files outside project source.
 
-With **On accept**, let the user accept the exact submitted revision. With **On ready**, verify automatic approval on that revision. Resume from the recorded phase after a retry. The button authorizes the spec and subsequent planning. Preserve an implementation go-ahead already given for the same scope.
+Report the spec task and revision. With **On accept**, point the user to **Accept spec** in Tasks. With **On ready**, verify automatic approval on that revision. On approval news or retry, read the task brief and verify the spec phase and revision before continuing. Continue to planning only if intended and unblocked, and carry forward any existing implementation go-ahead for the same scope.
 
 ## Plan
 
-Create a plan task with `herdr-task add --kind plan --space <space> "<title>" --json`. Link the approved spec with `--spec <spec>` when applicable. For a button-requested plan, reuse `--request <id>-plan`. A delegated Planner uses this task and its recorded spec revision.
+Create a plan task with `herdr-task add --kind plan --space <space> "<title>" --json`. Link the approved spec with `--spec <spec>` when applicable. Reuse the same `--request <id>` on retries for this plan. A delegated Planner uses this task and its recorded spec revision.
 
 Inspect decisions that can change implementation. Record evidence, assumptions, unresolved questions, work that depends on them, and how to resolve them. Give each proposed assignment a verifiable outcome, ownership boundary, relevant entry points, prerequisites, preserved behavior, and a check. Identify independent work and shared design decisions.
 

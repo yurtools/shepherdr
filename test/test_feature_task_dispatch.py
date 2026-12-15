@@ -18,6 +18,7 @@ from pathlib import Path
 import test_feature_session as sessions
 import test_herdr_task as task_tests
 from herdr_task import base, features as F, feature_tasks as FT, launch, commands, settings, store, tick, queues, news, assistant_settings as AS, approvals as A, agents, github
+from herdr_task import decisions, planning
 
 CORE, SID = sessions.CORE, sessions.SID
 
@@ -166,6 +167,39 @@ class FeatureTasks(unittest.TestCase):
         self.assertIsNone(self.task(1).get('feature'))
         self.assertEqual(self.task(1)['space'],'s2')
         print('Queued task held on retained shell; exact recovered parent launched once in owner-only Git worktree with destination Worker/Reviewer settings.')
+
+    def test_feature_plan_requires_the_exact_approved_spec(self):
+        config = json.loads(self.config.read_text())
+        config['spaces']['s1']['planning'] = {'enable_spec': True, 'spec_approval': 'ask'}
+        self.config.write_text(json.dumps(config))
+        self.patch(planning, 'STORE', str(self.tasks))
+
+        with self.assertRaisesRegex(base.Fail, 'Link the approved spec'):
+            self.owner_add('Formal plan', kind='plan')
+        spec = self.owner_add('Scope', kind='spec', request='scope-request', prompt='Record scope only.')
+        self.assertEqual(self.owner_add('Scope', kind='spec', request='scope-request')['ref'], spec['ref'])
+        with self.assertRaisesRegex(base.Fail, 'Feature Assistant writes the spec'):
+            self.run_cmd(commands.cmd_start, id=spec['ref'])
+        document = self.root / 'scope.md'
+        document.write_text('# Agreed scope', encoding='utf-8')
+        with mock.patch.dict(os.environ, {'HC_TERMINAL_ID': 't1'}):
+            self.run_cmd(planning.cmd_planning, id=spec['ref'], planning_action='publish', file=str(document))
+            self.run_cmd(planning.cmd_planning, id=spec['ref'], planning_action='submit', revision=1)
+        with self.assertRaisesRegex(base.Fail, 'current approved spec'):
+            self.owner_add('Formal plan', kind='plan', spec=spec['ref'])
+        with store.Store(store.locate(self.folder), write=False) as s:
+            token = decisions.decision(s, s.find(spec['ref']))['decision_token']
+        accepted = self.run_cmd(commands.cmd_accept, id=spec['ref'], expect=token)
+        self.assertEqual(accepted['prompt'], 'Record scope only.')
+        self.assertEqual(accepted['planning']['approval']['source'], 'user')
+        self.assertFalse(self.starts)
+        self.assertEqual(len(self.run_cmd(commands.cmd_list, read_only=True, all=False, archived=False)['tasks']), 1)
+
+        # A later planning request can reuse the approved spec, with an exact revision link.
+        plan = self.owner_add('Formal plan', kind='plan', spec=spec['ref'], request='plan-request')
+        linked = plan['planning']['spec']
+        self.assertEqual((linked['ref'], linked['revision']), (spec['ref'], 1))
+        self.assertEqual(linked['digest'], accepted['planning']['approval']['digest'])
 
     def test_wrong_or_ambiguous_parent_and_cross_space_never_bind(self):
         self.add('Unrelated',space='s2',here=True)

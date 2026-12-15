@@ -237,8 +237,8 @@ export const ABOUT = {
   "tasks.archive_after": "Done tasks move to Archived, with their chat and summary.",
   "tasks.worktrees": "In a git repo, each task gets its own worktree and branch.",
   "planning.require_plan": "Require an approved plan before the main implementation work begins.",
-  "planning.enable_spec": "Offer Make a spec in Feature conversations and use an approved spec as the starting point for planning.",
-  "planning.spec_approval": "When the spec can pass into planning.",
+  "planning.enable_spec": "Use an approved spec before formal Feature planning begins.",
+  "planning.spec_approval": "How specs are approved, including specs requested directly in chat.",
   "planning.approve": "When the plan is approved after its configured review.",
   "planning.review_rounds": "The configured Reviewer checks the plan against its requirements.",
   "planning.must_fix": "Which plan findings must be fixed before the plan is ready.",
@@ -430,9 +430,7 @@ export const PLANNER_ROWS = [
 ];
 
 export function plannerRows(planning) {
-  return PLANNER_ROWS.filter(([, field]) =>
-    (field !== "spec_approval" || planning.enable_spec === true) &&
-    (field !== "must_fix" || planning.review_rounds > 0));
+  return PLANNER_ROWS.filter(([, field]) => field !== "must_fix" || planning.review_rounds > 0);
 }
 
 // A row's value now, Everywhere's (the file's "everywhere" layer, else the default).

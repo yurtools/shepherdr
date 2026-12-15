@@ -1325,7 +1325,6 @@ export interface Snapshot {
 }
 
 export type Action = (
-  | { type: 'make-feature-spec'; chat: string; space: string; feature: string; request: string }
   | { type: 'feature-list'; target: import('./feature-route').FeatureTarget }
   | { type: 'feature-create'; target: import('./feature-route').FeatureTarget; id: string; request: string; name: string; source?: { chat: string; history: string; message: string; text: string }; reconcileOnly?: boolean }
   | { type: 'feature-rename'; key: string; name: string }

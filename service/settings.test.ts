@@ -271,7 +271,7 @@ test("Planner settings inherit by field and keep spec approval, plan approval an
 
   expect(planner("require_plan")).toMatchObject({ label: "Require Assistant to make plan", value: "Off" });
   expect(planner("enable_spec")).toMatchObject({ value: "Off" });
-  expect(planner("spec_approval")).toBeUndefined();
+  expect(planner("spec_approval")).toMatchObject({ value: "On ready", options: ["On accept", "On ready"] });
   expect(planner("must_fix")).toBeUndefined();
   expect(planner("approve")).toMatchObject({ value: "On accept", options: ["On accept", "Right away"] });
   expect(planner("proof")).toMatchObject({ value: "On" });
@@ -290,7 +290,7 @@ test("Planner settings inherit by field and keep spec approval, plan approval an
   s.set("planning.spec_approval", null, space.id, space);
   expect(planner("spec_approval")).toMatchObject({ value: "On accept", from: "Everywhere" });
   s.set("planning.enable_spec", "Off", space.id, space);
-  expect(planner("spec_approval")).toBeUndefined();
+  expect(planner("spec_approval")).toMatchObject({ value: "On accept", from: "Everywhere" });
   expect(() => s.set("planning.spec_approval", "Right away")).toThrow("Not one of its choices.");
 });
 

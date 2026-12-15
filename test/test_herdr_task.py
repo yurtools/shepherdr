@@ -3781,12 +3781,12 @@ class CleanEnv(unittest.TestCase):
         def run(argv, *a, **k):
             ran.append(argv)
             return subprocess.CompletedProcess(argv, 0, json.dumps({"address": "t9"}), "")
-        s = SimpleNamespace(key=lambda t: "dev#6", dirty=False)
+        s = SimpleNamespace(key=lambda t: "dev#6", loc={"folder": ROOT}, dirty=False)
         task = {"id": 6, "title": "fake", "agents": []}
         with mock.patch.object(L, "run", run), mock.patch.object(L, "folder_for", lambda s, t: "/tmp"), \
                 mock.patch.object(L, "agent_name", lambda *a: "dev-6-fake"), mock.patch.object(L, "track", lambda *a: None), \
                 mock.patch.object(L, "coordinator_tab", lambda a: None), mock.patch.object(L, "own_argv", lambda a, *_: a), \
-                mock.patch.object(L, "in_shell", lambda a: a), mock.patch.object(L, "low_priority", lambda a, n: a):
+                mock.patch.object(L, "in_shell", L.task_scratch.command), mock.patch.object(L, "low_priority", lambda a, n: a):
             L.launch(s, task, ["env"], "sp1")
         hc = ran[0]
         self.assertEqual(hc[:2], ["hc", "run"])
@@ -3796,6 +3796,8 @@ class CleanEnv(unittest.TestCase):
         for k, v in self.KEPT.items():
             self.assertEqual(env.get(k), v)
         self.assertEqual(env.get("HERDR_BROWSER_TASK"), "dev#6")  # what the launch sets on purpose stays
+        for key in L.task_scratch.ENV_NAMES:
+            self.assertEqual(env[key], task["scratch"]["path"])
 
     def test_the_same_line_everywhere(self):
         """herdr-task, the window and the service (core/clean-env.js) and restart.sh clear the same names."""

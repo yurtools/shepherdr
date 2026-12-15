@@ -14,7 +14,7 @@ import secrets
 import shlex
 import subprocess
 
-from . import base, features, feature_tasks as FT, planning, settings, admission
+from . import base, features, feature_tasks as FT, planning, settings, admission, task_scratch
 from .agents import agent_running, status_word
 from .output import say
 from .space_instructions import role_instructions
@@ -359,6 +359,7 @@ def cmd_start(args):
         require(agent in ('claude', 'codex') and argv and settings.agent_key(argv) == agent,
                 'No ordinary reviewer command was recorded in this worker’s brief.')
         settings.validate_account(argv)
+        scratch = task_scratch.existing(t)
         review_prompt = reviewer_prompt(s, t, head, subject, prompt)
         # Refuse a known reboot pause before changing review/task records.
         # The final dispatch still registers atomically against a later pause.
@@ -402,9 +403,10 @@ def cmd_start(args):
                 opts = [x for key, value in labels(r).items() for x in ('--label', f'{key}={value}')]
                 # Same interactive read-only CLI, no keep/outlive-parent, no shell,
                 # never choose an account or options from the supplied prompt.
+                command = task_scratch.command(argv, task_scratch.review_dir(scratch))
                 admission.dispatching(scope='task:' + binding['task'])
                 state, data = hc('run', '--bg', '--name', r['name'], '--parent', binding['worker']['address'],
-                                 '--cwd', binding['folder'], *opts, '--', *argv,
+                                 '--cwd', binding['folder'], *opts, '--', *command,
                                  review_prompt)
                 if state == 'ok' and isinstance(data, dict) and bare(data.get('address')):
                     admission.received(data['address'])

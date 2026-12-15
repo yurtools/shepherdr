@@ -148,7 +148,8 @@ def resume_args(core, owner, root, t):
     if info['role'] == 'worker':
         # Same worker launch wrapper, original options and exact session. No
         # new task, worktree, prompt, changed policy or approval setting.
-        args = W.agent_process_command(cmd, rec['cwd'],name,label_args,['--parent',parent,'--outlive-parent'],info['task'])
+        args = W.agent_process_command(cmd, rec['cwd'], name, label_args, ['--parent',parent,'--outlive-parent'],
+                                       info['task'], scratch=W.task_scratch.existing(task))
     else:
         args = ['hc','run','--bg','--json','--keep','--no-parent','--cwd',rec['cwd'],'--name',name,*label_args,'--',*W.clean_env(cmd)]
     C.require(C.check_owner(core,report['owner']), 'The owner core changed before resume.')

@@ -37,7 +37,7 @@ for mod, name, value in (
     (queues, "machine_hold", lambda: None),
     (launch, "worker_command", lambda argv, *a: argv),
     (launch, "hc_json", lambda *a: None),
-    (launch, "agent_process_command", lambda cmd, *a: ["hc","run",*cmd]),
+    (launch, "agent_process_command", lambda cmd, *a, **kw: ["hc","run",*cmd]),
     (launch, "track", lambda *a: None),
     (launch, "run", fake_run),
 ):

@@ -299,6 +299,8 @@ def cmd_show(args):
         text.append(f"needs the person: {v['why']}")
     if v.get("proof"):
         text.append(f"proof: {v['proof']['title']} ({v['proof']['id']})")
+    if (v.get("scratch") or {}).get("path"):
+        text.append(f"temporary folder: {v['scratch']['path']}")
     if v.get("archived"):
         text.append(f"archived: {time.strftime('%Y-%m-%d %H:%M', time.localtime(v['archived'] / 1000))} (still kept; writing to it brings it back)")
     for k in v["live"]:
@@ -1038,6 +1040,8 @@ def cmd_config(args):
 def cmd_rm(args):
     with open_store(args) as s:
         t = s.find(args.id)
+        if t.get("scratch"):
+            s.data.setdefault("retired_scratch", []).append({"id": t["id"], "state": "done", "scratch": t["scratch"]})
         s.data["tasks"].remove(t)
         for o in s.data["tasks"]:
             if t["id"] in (o.get("after") or []):

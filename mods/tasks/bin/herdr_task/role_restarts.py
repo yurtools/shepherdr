@@ -454,12 +454,14 @@ def launch_arguments(core, attempt, app):
     label_args = [a for key, value in sorted(labels.items()) for a in ('--label', key + '=' + value)]
     parent = None
     if t['info']['role'] == 'worker':
+        task, _ = B.task_record(t['info']['task'])
         parent = t['proof']['parent']
         k = B.get(core, parent)
         require(R.foreground_kind(k), 'The Worker owner is no longer running.')
         args = W.agent_process_command(attempt['arguments'], t['proof']['record']['cwd'],
                                        'restart-' + attempt['operation'], label_args,
-                                       ['--parent', parent, '--outlive-parent'], t['info']['task'])
+                                       ['--parent', parent, '--outlive-parent'], t['info']['task'],
+                                       scratch=W.task_scratch.existing(task))
     else:
         kept = ['--keep'] if labels.get('herdr.chat') or not labels.get('herdr.tab') else []
         args = ['hc', 'run', '--bg', '--json', *kept, '--no-parent', '--cwd', t['proof']['record']['cwd'],

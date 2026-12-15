@@ -15,7 +15,7 @@ import subprocess
 import sys
 import time
 
-from . import admission
+from . import admission, task_scratch
 
 from .base import ASK_HOME, ENTRY, Fail, git, hc_json, now, run, WORKTREES, terminal_name
 from .settings import agent_key, agent_index, ASSISTANT_TEMPLATES, trust_roots, bare, BRANCH_PATTERN, branch_pattern_problem, keep_review, notes, notes_part, review_limits, settings_block, settings_for, bind_account, validate_account, codex_launch, codex_home, claude_home, registry_binding, registry_marked
@@ -454,17 +454,20 @@ def clean_env(argv):
     return ["sh", "-c", CLEAN_ENV + ' exec "$@"', "herdr-clean", *argv]
 
 
-def in_shell(argv):
+def in_shell(argv, scratch=None):
     """Runs the agent in the person's interactive shell, as Herdr does: their functions and
     aliases apply (claude() adding flags), and the shell stays when the agent exits."""
     sh = os.environ.get("SHELL") or "/bin/sh"
     name = os.path.basename(sh)
     flag = "-lic" if sys.platform == "darwin" else "-ic"
     if name in ("bash", "zsh", "sh", "ksh", "dash"):
-        return [sh, flag, '"$@"; exec "$0" -i', sh] + argv
+        setup = 'export TMPDIR="$1" TEMP="$1" TMP="$1"; shift; ' if scratch else ""
+        return [sh, flag, setup + '"$@"; exec "$0" -i', sh, *([str(scratch)] if scratch else []), *argv]
     if name == "fish":
-        return [sh, flag, " ".join(shlex.quote(a) for a in argv) + "; exec fish -i"]
-    return argv
+        setup = ("set -gx TMPDIR " + shlex.quote(str(scratch)) +
+                 "; set -gx TEMP $TMPDIR; set -gx TMP $TMPDIR; ") if scratch else ""
+        return [sh, flag, setup + " ".join(shlex.quote(a) for a in argv) + "; exec fish -i"]
+    return task_scratch.command(argv, scratch)
 
 
 # ---- workers run at low priority (HERD-61) ---------------------------------------------------
@@ -694,8 +697,10 @@ def brief(s, task, parent=None, space=None, argv=None):
     if start and task.get("worktree"):
         start += f"\n(The main folder is {s.loc['folder']}.)"
     body = "Your task, " + s.ref(task) + ":\n" + ((task.get("prompt") or "").strip() or task["title"])
+    scratch = ("Use your task's TMPDIR for disposable builds, caches, fixtures and proof staging. "
+               "Publish evidence that needs to outlast the task before reporting Ready.")
     finish = notes_part("Before you say ready", notes(s, task, "finish", space))
-    return "\n\n".join(x for x in [task_instructions(s, task, space), start, body, worker_plan_line(s, task), where_line(task), finish, closing_line(s, task, parent, argv),
+    return "\n\n".join(x for x in [task_instructions(s, task, space), start, body, worker_plan_line(s, task), where_line(task), scratch, finish, closing_line(s, task, parent, argv),
                                     settings_block(s, task, space, argv, live=True, keep_reviewer=True)] if x)
 
 
@@ -900,14 +905,14 @@ def worker_command(argv, space, folder, approval_mode=None):
     return launch_argv(own_argv(argv, folder), bare(space), "worker", folder, approval_mode)
 
 
-def agent_process_command(cmd, folder, name, labels, rel, key=None, transient=False):
+def agent_process_command(cmd, folder, name, labels, rel, key=None, transient=False, scratch=None):
     """The same interactive, low-priority worker process, with its lifecycle
     selected by the caller. A transient worker has no task browser or kept shell.
     """
     name = terminal_name(name)  # Core names are limited to 32 ASCII characters.
     env = ["env", f"HERDR_BROWSER_TASK={key}"] if key else ["env", "-u", "HERDR_BROWSER_TASK"]
     return ["hc", "run", "--bg", "--json", "--rm" if transient else "--keep", "--cwd", folder, "--name", name,
-            *labels, *rel, "--", *low_priority(clean_env([*env, *in_shell(cmd)]), name)]
+            *labels, *rel, "--", *low_priority(clean_env([*env, *in_shell(cmd, scratch)]), name)]
 
 
 @admission.guard('worker-launch', launch=True, scope=lambda s, task, *args, **kwargs: 'task:' + s.key(task))
@@ -960,8 +965,11 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     # HERDR_BROWSER_TASK: which task's browser herdr-browser drives (HERD-57), for it and its children.
     if task.get("feature"):
         FT.parent(task, space, parent, hc=hc_json)
+    scratch = task_scratch.prepare(s, task, space)
+    if role == "reviewer":
+        scratch = task_scratch.review_dir(scratch)
     admission.dispatching(scope="task:" + key)
-    r = run(agent_process_command(cmd, folder, name, labels, rel, key))
+    r = run(agent_process_command(cmd, folder, name, labels, rel, key, scratch=scratch))
     try:
         out = json.loads(r.stdout)
     except ValueError:

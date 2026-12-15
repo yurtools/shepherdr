@@ -26,6 +26,7 @@ ASSISTANT_TEMPLATES = ("assistant", "coordinator")  # "coordinator": Assistants 
 DEFAULTS = {"tasks": {"merge": "ask", "review_rounds": 0, "must_fix": "major", "max_running": MAX_RUNNING, "worktrees": True,
                       "start_notes": "", "finish_notes": "", "archive_after": 7, "proof": True, "base": "", "branch": "",
                       "worktree_root": "", "plan_review_rounds": 0},
+            "storage": {"temp_folder": ""},
             "planning": {"enable_spec": False, "require_plan": False, "spec_approval": "ready", "approve": "ask",
                          "review_rounds": 0, "must_fix": "major", "proof": True},
             "approvals": {"mode": "manual", "coordinator": "inherit", "worker": "inherit", "reviewer": "inherit"},

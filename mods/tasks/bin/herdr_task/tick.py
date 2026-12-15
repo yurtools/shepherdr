@@ -8,7 +8,7 @@ import secrets
 import subprocess
 import time
 
-from . import admission, planning
+from . import admission, planning, task_scratch
 
 from . import feature_tasks as FT
 from .base import Fail, git, guard, hc_json, now, PR_EVERY, run, SHELLS, STORE, stop_note
@@ -438,7 +438,9 @@ def end_done_pass(report, folder=None, pressed=False):
     for p in store_files(folder):
         d = read_list(p)
         tasks = (d or {}).get("tasks") or []
-        if not d or not os.path.isdir(d.get("folder") or "") or not any(ending(t) or tidy_due(t) for t in tasks):
+        if not d or not os.path.isdir(d.get("folder") or "") or not (
+                any(ending(t) or tidy_due(t) or task_scratch.due(t) for t in tasks)
+                or any(task_scratch.due(t) for t in d.get("retired_scratch", []))):
             continue
         with Store(locate(d["folder"])) as s:
             for t in s.data["tasks"]:
@@ -446,11 +448,19 @@ def end_done_pass(report, folder=None, pressed=False):
                     continue
                 if ending(t):
                     ended += end_done(s, t, report, pressed)
+                if not ending(t) and task_scratch.due(t):
+                    task_scratch.clean_done(s, t, report)
                 if not ending(t) and tidy_due(t):
                     try:
                         tidy_done(s, t, report)
                     except Exception as e:  # never stops ending the others
                         report.setdefault("tidy_error", []).append(f"{s.ref(t)}: {e}")
+            retired = s.data.get("retired_scratch", [])
+            for t in retired:
+                if not admission.pinned_task(s.key(t), t):
+                    task_scratch.clean_done(s, t, report)
+            if retired:
+                s.data["retired_scratch"] = [t for t in retired if t.get("scratch")]
     if ended:
         # Ended terminals leave hc's list too (a moment after: hc rm takes finished ones only).
         time.sleep(1)

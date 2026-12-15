@@ -1,17 +1,21 @@
 ---
 name: shepherdr
-description: Use for Shepherdr's managed specs, plans, tasks, reviews, progress, and handoffs.
+description: Use for Shepherdr's managed specs, plans, task dispatch, reviews, progress, and handoffs.
 ---
 
 # Shepherdr
 
-This guide is available to every managed role. Use the procedures that apply to your role and current assignment. Your role prompt defines what you own. The live brief and resolved settings supply the task, space, revisions, commands, and gates for this run. Use the exact identifiers and command arguments they supply.
+Use the procedures for your current role and assignment. The role prompt defines what you own. Your live brief and resolved settings supply the identifiers, exact revisions, current gates, and task-specific command arguments. A brief can narrow scope. Resolve any conflict with the owner before taking the affected action.
 
-- **Assistant and Feature Assistant.** Use [Planning](planning.md) for the main work you own, and [Tasks](tasks.md) for assignment, follow-up, and integration. Leave a named feature's decisions and dispatch with its Feature Assistant.
-- **Planner.** Use [Planning](planning.md) to inspect the recorded inputs, publish the plan, and follow its configured review and approval.
-- **Worker.** Use [Tasks](tasks.md) to publish your execution plan, carry out the assignment, and report a verified result. Use [Review](review.md) when implementation review applies.
-- **Reviewer.** Use [Review](review.md) for the exact plan revision or implementation snapshot supplied by the launcher.
+| Role | Read for the current action |
+|---|---|
+| Assistant and Feature Assistant | [Planning](planning.md) for spec, plan, approval, and revisions. [Tasks](tasks.md) for dispatch, follow-up, and integration. |
+| Planner | [Planning](planning.md) for producing the plan and [Review](review.md) for using the configured Reviewer. |
+| Worker | [Tasks](tasks.md) for the execution plan, status, verification, and Ready. [Review](review.md) when implementation review applies. |
+| Reviewer | [Review](review.md) for the exact plan revision or implementation target supplied by the launcher. |
 
-Answer routine questions directly. A brief read or discussion needs no plan task. A small Worker assignment can record its intended change and verification in one line.
+Keep questions and discussion lightweight. Delegate sustained work through supported routes and retain the assigned ownership. Confirm the current record after interruptions. Use the user's scope authorization, exact approval, review decision, and task completion policy for their respective actions.
 
-Keep implementation authorization, independent review, artifact approval, and task acceptance distinct. A notification tells you to inspect current state. Recheck the exact task or revision after an interruption before you repeat an action. Keep project sources, credentials, and runtime files within the assignment's authorized paths and permissions.
+When the user authorizes unattended work, carry routine follow-up and review through the configured gates. Continue authorized work as gates pass. Bring manual acceptance, consequential scope decisions, and unresolved blockers to the appropriate owner.
+
+Give meaningful progress when work starts, changes direction, reaches a milestone, or hits a blocker. During sustained work, report meaningful changes roughly every five minutes. Keep the task status and conversation consistent. Route messages through verified current owners and use the native question route for decisions reserved to the user.

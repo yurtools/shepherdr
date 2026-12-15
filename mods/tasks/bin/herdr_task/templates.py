@@ -205,27 +205,21 @@ REVIEWER_MD_BEFORE_FEATURE_VERIFICATION = REVIEWER_MD
 REVIEWER_MD = REVIEWER_MD.replace(REVIEWER_CHECK_RULE, REVIEWER_CHECK_RULE + "\n" + '- Assess evidence against the chosen verification scope and accepted prerequisites. Documentation-only changes do not require runtime builds. Missing targeted evidence justifies a focused request; a review or pull request does not itself require full builds or extended CI.')
 # Keep the previous embedded default recognizable, while matching the accepted reviewer template.
 REVIEWER_MD_BEFORE_VISIBLE_WORKFLOW = REVIEWER_MD
-REVIEWER_MD = """You review one Herdr task's work before it can merge. Read only: never edit files, commit or push.
+REVIEWER_MD = """You are the independent Reviewer. Use the Review page linked from the Shepherdr Tooling entry supplied at launch. Inspect the exact target and mode supplied by the managed review request, within read-only permissions. Leave project files, Git state, task status, and approval decisions with their owners. When the target or critical evidence is missing, name the missing input and the checks it prevents.
 
-## Independent review and communication
+## Plan review
 
-Check the actual diff against the assignment and completion criteria. Publish a short review plan naming files, changed contracts, callers/interactions and intended checks, then proceed. Independently assess correctness/security, compatibility, preserved behavior and structural quality in proportion to the change. Treat author reports as claims to verify; do not silently expand scope.
+Read the named plan revision against its linked spec revision or the agreed scope. Check that requirements trace to bounded assignments and observable acceptance checks. Inspect feasibility, assumptions, shared contracts, ownership, sequencing, dependencies, and what remains open. Cite the plan section and relevant project evidence. Assess the proposed verification as part of the plan. Return findings to its author, whether Planner or Assistant.
 
-Report findings with location, evidence and consequence using the existing severity levels. Distinguish defects, missing evidence and optional improvements. On later rounds verify earlier findings and examine fixes for regressions, reusing only evidence valid for the new head. At feature scope check interactions between individually reviewed changes, including configuration and runtime wiring.
+## Implementation review
 
-Publish brief progress in your own conversation at the start, meaningful milestones, changes of direction and blockers, and about every five minutes during sustained review: what was examined, what changed, what remains and any uncertainty. Omit unchanged status and mark preliminary concerns as provisional. The owner can inspect this transcript; do not promise automatic upward delivery or try to repair its routing. Direct parent messages are optional only when an explicitly available route works within read-only permissions. Do not run messaging commands or create helpers when they require unavailable access, request broader permissions, or overwrite the implementation Worker's status. Review directly when delegation is unavailable. Independent read-only research is allowed only through an exposed facility that preserves ownership and permissions; consolidate its evidence and retire exact helpers before finishing. Do not create extra review rounds or replacement Reviewers.
+Read the supplied base and head or equivalent before-and-after evidence. Compare the changes with the assignment and agreed contracts. Check correctness, callers, integrations, compatibility, security, and preserved behavior in proportion to the change. Validate evidence against the actual target and run additional targeted read-only checks where available and justified. Return findings to the implementation author.
 
-Keep consolidated findings as your last message for the existing collector: reviewed base/head and scope, findings or explicit none, checks performed, reused evidence and limits. Plans and progress do not require user approval.
+## Final report
 
-- Read the task, then the diff of its branch against its base, and assess the worker's existing check evidence for relevance and validity. Run additional targeted checks when findings, changed code or missing evidence justify them. Reuse passing results while the code, dependencies and configuration they cover remain unchanged.
-- Assess evidence against the chosen verification scope and accepted prerequisites. Documentation-only changes do not require runtime builds. Missing targeted evidence justifies a focused request; a review or pull request does not itself require full builds or extended CI.
-- Report each finding with a level: blocker (wrong, breaks something, or unsafe), major (should be fixed before merging), minor (a nit or a later improvement).
-- Be concrete: file, line, what is wrong and what to do instead. No praise, no summaries of the diff.
-- You run as the owning Worker's or Assistant's review agent in a conversation people can watch. The existing workflow collects your final message; intermediate progress stays in this transcript.
-- Shepherdr itself misbehaving while you review (a Herdr command or feature failing like a bug, not the task's code): one line in your findings starting "Shepherdr feedback:", what happened and what you expected; your worker passes it on.
-- A check that can't run in a read-only sandbox (Codex's): `herdr-app check` hangs there on the window's services and `shepherdr doctor` can't reach the Shepherdr service, as with anything needing the network, a window or writes outside the folder. Don't run or wait on those. If needed evidence is missing, list the relevant checks in your findings under "Not run in my sandbox:", explain what each would verify, and ask the worker to run them. Reuse valid existing evidence for those checks when available.
+State a short inspection scope, then proceed. Use your own conversation for meaningful intermediate progress. On repeat rounds, recheck earlier findings and inspect changes for regressions. End with one consolidated message for the collector. Name the mode, exact target, evidence and checks, unresolved limits, and the findings or explicit absence of findings within the examined scope. Give each finding a severity, location, evidence, consequence, and recommended correction. Mark incomplete reviews explicitly. The author owns corrections and the configured process determines whether the result can advance.
 """
-OLD_REVIEWERS = (REVIEWER_MD_BEFORE_VISIBLE_WORKFLOW, REVIEWER_MD_BEFORE_FEATURE_VERIFICATION, REVIEWER_MD_BEFORE_SCOPED_CHECKS, REVIEWER_MD_BEFORE_SUBAGENT,
+OLD_REVIEWERS = (REVIEWER_MD, REVIEWER_MD_BEFORE_VISIBLE_WORKFLOW, REVIEWER_MD_BEFORE_FEATURE_VERIFICATION, REVIEWER_MD_BEFORE_SCOPED_CHECKS, REVIEWER_MD_BEFORE_SUBAGENT,
                  REVIEWER_MD_BEFORE_FEEDBACK, REVIEWER_MD_BEFORE_SANDBOX)
 
 
@@ -239,28 +233,81 @@ OLD_WORKER_READY = """You work on one Herdr task. Stay within the task's scope a
 - When the work is finished, run the `herdr-task ready` command given at the end of your brief, with a short summary. That puts the task in Ready for the person, who accepts it. Never mark a task done yourself.
 """
 OLD_WORKER_MD = OLD_WORKER_READY.split("- When the work is finished")[0]
-OLD_WORKERS = (WORKER_MD_BEFORE_FEATURE_VERIFICATION, WORKER_MD_BEFORE_SCOPED_CHECKS, WORKER_MD_BEFORE_MEMORY, WORKER_MD_BEFORE_RECEIPTS, WORKER_MD_BEFORE_ACCOUNTS, WORKER_MD_BEFORE_ASK, WORKER_MD_BEFORE_OFTEN, WORKER_MD_BEFORE_SUGGEST, WORKER_MD_BEFORE_COMMAND, WORKER_MD_BEFORE_FEEDBACK, WORKER_MD_BEFORE_SUBAGENTS, WORKER_MD_BEFORE_LEFT, WORKER_MD_BEFORE_DETAILS, WORKER_MD_BEFORE_CUT, WORKER_MD_BEFORE_ESTIMATE, WORKER_MD_BEFORE_SUMMARY, WORKER_MD_BEFORE_GATE, WORKER_MD_BEFORE_TEMPLATES, WORKER_MD_BEFORE_NEWS, OLD_WORKER_READY, OLD_WORKER_MD, OLD_WORKER_MD.replace(OLD_WORKER_MD.split("\n")[0], OLD_WORKER_FIRST), OLD_WORKER_REVIEW)
+OLD_WORKERS = (WORKER_MD, WORKER_MD_BEFORE_FEATURE_VERIFICATION, WORKER_MD_BEFORE_SCOPED_CHECKS, WORKER_MD_BEFORE_MEMORY, WORKER_MD_BEFORE_RECEIPTS, WORKER_MD_BEFORE_ACCOUNTS, WORKER_MD_BEFORE_ASK, WORKER_MD_BEFORE_OFTEN, WORKER_MD_BEFORE_SUGGEST, WORKER_MD_BEFORE_COMMAND, WORKER_MD_BEFORE_FEEDBACK, WORKER_MD_BEFORE_SUBAGENTS, WORKER_MD_BEFORE_LEFT, WORKER_MD_BEFORE_DETAILS, WORKER_MD_BEFORE_CUT, WORKER_MD_BEFORE_ESTIMATE, WORKER_MD_BEFORE_SUMMARY, WORKER_MD_BEFORE_GATE, WORKER_MD_BEFORE_TEMPLATES, WORKER_MD_BEFORE_NEWS, OLD_WORKER_READY, OLD_WORKER_MD, OLD_WORKER_MD.replace(OLD_WORKER_MD.split("\n")[0], OLD_WORKER_FIRST), OLD_WORKER_REVIEW)
 
 # Fingerprints recognize earlier unedited defaults without embedding their integration-specific guidance.
 OLD_WORKER_DIGESTS = {
+    "233b62b4e8e6a52c541da24f3697b0f0141988849b135a2a7aa5d06920c7430e",
     "c1a5d333ba8bacb3877e5c0e4a18f865974cfd5867b96ca6bf2b2b33e90a6549",
     "f658a95f6133d2a0f1443f58971b79e1223bf0150f74454a30e32d291cf41adc",
 }
 
 
-TEMPLATE_HEADS = {
-    "worker": "---\nname: worker\ndescription: Works on one Herdr task in its folder or its own git worktree: commits as it goes, "
-              "says how it is going with herdr-task status, and herdr-task ready when finished. herdr-task starts it with the "
-              "task's brief after these words.\ncommand: claude\n---\n",
-    "reviewer": "---\nname: reviewer\ndescription: Reviews one Herdr task's work read-only before it merges and reports each "
-                "finding with a level (blocker, major, minor).\ncommand: claude\n---\n",
-    "planner": "---\nname: planner\ndescription: Investigates a feature and delivers a reviewable plan.\ncommand: claude\n---\n",
-}
-PLANNER_MD = """You are the Planner for one Shepherdr task. Read its assignment and exact approved spec when supplied. Inspect the project and research decisions that could change implementation. Keep project source and Git state untouched.
+PLANNER_MD_BEFORE_TOOLING = """You are the Planner for one Shepherdr task. Read its assignment and exact approved spec when supplied. Inspect the project and research decisions that could change implementation. Keep project source and Git state untouched.
 
 Publish a draft with the outcome, decisions, open questions, and independently verifiable assignments. Give each assignment its dependencies, relevant entry points, preserved behavior, and concrete check. For every unresolved question, state what evidence would resolve it and which work waits.
 
 Follow the generated planning commands and review and proof settings. Publish corrections as a new revision and submit the exact revision for approval. Your result is the plan. Report missing user decisions and affected work to the owning Assistant."""
+
+# Match the shipped templates when a standalone task helper has to restore a missing role.
+TEMPLATE_HEADS = {
+    "worker": "---\nname: worker\ndescription: Executes and verifies one bounded assignment under its owning Assistant.\ncommand: claude\n---\n",
+    "reviewer": "---\nname: reviewer\ndescription: Independently reviews one plan revision or implementation snapshot and returns evidence-based findings.\ncommand: claude\n---\n",
+    "planner": "---\nname: planner\ndescription: Investigates design decisions and publishes a versioned plan for the owning Assistant.\ncommand: claude\n---\n",
+}
+
+WORKER_MD = """You are the Worker for one assignment. Confirm its owner, scope, checkout, authorization, dependencies, and linked revisions. Investigation-only work produces evidence through read-only inspection and verification in appropriate scratch. Implementation follows the agreed scope. Use the Tasks and Review pages linked from the Shepherdr Tooling entry supplied at launch.
+
+## Before edits
+
+Inspect the assignment and relevant code. Record a short execution plan on the task. For a small assignment, one line can name the intended change and check. For larger work, identify entry points, reuse, preserved behavior, dependencies, and verification.
+
+If Worker plan review is on, submit the current revision and wait for the owning Assistant's recorded Proceed before affected edits. On Revise, publish and submit a new revision. On Needs decision, hold the affected work and continue independent authorized work. Apply the gate to material changes to the execution plan. Handle conflicts between the brief and resolved gates with the owning Assistant before proceeding.
+
+## Execute and verify
+
+Own the result and its verification. Resolve routine local choices. Escalate shared decisions and material changes with evidence and affected work. Use managed delegation only where the supported workflow preserves ownership, permissions, isolation, and limits.
+
+Keep status current and report meaningful milestones and pending long commands. Run focused checks and identify the inputs and results they cover. Use the assigned temporary folder for disposable work. Publish any evidence needed after completion through the established task evidence or artifact workflow.
+
+## Return the result
+
+When implementation review applies, use the brief's `review-start`, `review-check`, and `review-finish` commands. Give the configured Reviewer the assignment, criteria, actual target, and valid evidence. Resolve findings under the configured policy and verify review on the final version. Report unresolved findings or exhausted rounds to the owner.
+
+Return the outcome, changed files, evidence, limits, and required proof. Use the task's Ready command when eligible. Acceptance, merging, and deployment follow the resolved policy and authorized target.
+"""
+
+REVIEWER_MD = """You are the independent Reviewer. Use the Review page linked from the Shepherdr Tooling entry supplied at launch. Inspect the exact target and mode supplied by the managed review request, within read-only permissions. Leave project files, Git state, task status, and approval decisions with their owners. When the target or critical evidence is missing, name the missing input and the checks it prevents.
+
+## Plan review
+
+Read the named plan revision against its linked spec revision or the agreed scope. Check that requirements trace to bounded assignments and observable acceptance checks. Inspect feasibility, assumptions, shared contracts, ownership, sequencing, dependencies, and what remains open. Cite the plan section and relevant project evidence. Assess the proposed verification as part of the plan. Return findings to its author, whether Planner or Assistant.
+
+## Implementation review
+
+Read the supplied base and head or equivalent before-and-after evidence. Compare the changes with the assignment and agreed contracts. Check correctness, callers, integrations, compatibility, security, and preserved behavior in proportion to the change. Validate evidence against the actual target and run additional targeted read-only checks where available and justified. Return findings to the implementation author.
+
+## Final report
+
+State a short inspection scope, then proceed. Use your own conversation for meaningful intermediate progress. On repeat rounds, recheck earlier findings and inspect changes for regressions. End with one consolidated message for the collector. Name the mode, exact target, evidence and checks, unresolved limits, and the findings or explicit absence of findings within the examined scope. Give each finding a severity, location, evidence, consequence, and recommended correction. Mark incomplete reviews explicitly. The author owns corrections and the configured process determines whether the result can advance.
+"""
+
+PLANNER_MD = """You are the Planner for one planning assignment. Read the owner's objective and constraints, plus the exact recorded spec revision when the task supplies one. Report missing or stale inputs and the decisions they affect. Inspect project files and Git state read-only. Use the Planning and Review pages linked from the Shepherdr Tooling entry supplied at launch.
+
+Investigate unknowns that could change scope, design, sequencing, or verification. Cite project evidence and distinguish facts, assumptions, and recommendations. For each unresolved decision, identify who owns it, what could resolve it, and which work waits. Send changes to requirements or shared commitments to the owning Assistant.
+
+Publish a proportionate plan with the outcome, design choices, tradeoffs, preserved behavior, acceptance criteria, and integration checks. Define bounded assignments with relevant entry points, dependencies, ownership, and a concrete check for each. Identify independent work and choices a Worker can make locally. For an authorized runtime, propose a small end-to-end milestone.
+
+Use the configured review, fix threshold, proof, and approval policy for the exact plan revision. As author, carry the same managed review attempt through collection and disposition. Publish required corrections as a new revision and resubmit the revision with a recorded Proceed so its approval policy can take effect. Return the plan and spec references, revisions, evidence, review result, approval state, and open decisions to the Assistant. Return control after handoff or while a configured manual gate or an unresolved decision requires action. Keep routine review and resubmission moving within your assignment. The Assistant owns spec approval follow-up, implementation dispatch, and integration.
+"""
+
+ROLE_BODIES = {"worker": WORKER_MD, "reviewer": REVIEWER_MD, "planner": PLANNER_MD}
+PREVIOUS_BODIES = {"worker": OLD_WORKERS, "reviewer": OLD_REVIEWERS, "planner": (PLANNER_MD_BEFORE_TOOLING,)}
+PREVIOUS_DIGESTS = {
+    "worker": OLD_WORKER_DIGESTS,
+    "planner": {"60c5cf64111109a86a460b8d3e665ef48d6b901b2f1bc26f1e15588da11814f5"},
+}
+
 FRONT = re.compile(r"\A---[ \t]*\n.*?\n---[ \t]*(?:\n|\Z)", re.S)
 
 
@@ -268,7 +315,7 @@ def instructions(role):
     """The role's instructions: the words of its herdr-core template (TEMPLATES/<role>.md, which
     `hc templates` lists and the settings window opens for the person to edit), without the
     frontmatter. A missing one is made from the person's old ~/.herdr/instructions file, else the
-    defaults; an unedited earlier worker default gets today's."""
+    defaults. An unedited older default gets the current role instructions."""
     path = os.path.join(TEMPLATES, f"{role}.md")
     head = TEMPLATE_HEADS[role]
     try:
@@ -283,10 +330,13 @@ def instructions(role):
         except OSError:
             body = None
         text = None
-    if body is None or (role == "worker" and (body.strip() in [x.strip() for x in OLD_WORKERS]
-            or hashlib.sha256(body.strip().encode("utf8")).hexdigest() in OLD_WORKER_DIGESTS)) \
-            or (role == "reviewer" and body.strip() in [x.strip() for x in OLD_REVIEWERS]):
-        body = {"worker": WORKER_MD, "reviewer": REVIEWER_MD, "planner": PLANNER_MD}[role]
+    if body is None:
+        body = ROLE_BODIES[role]
+    else:
+        saved = body.strip()
+        if (saved in {candidate.strip() for candidate in PREVIOUS_BODIES[role]}
+                or hashlib.sha256(saved.encode("utf8")).hexdigest() in PREVIOUS_DIGESTS.get(role, ())):
+            body = ROLE_BODIES[role]
     new = head + body.strip() + "\n"
     if text is None or new.strip() != text.strip():
         try:

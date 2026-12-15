@@ -3,6 +3,7 @@ a throwaway) its commands start. On a person's machine herdr-task never runs wit
 import home_guard  # noqa: F401  (first: every test on a throwaway home, never the real one)
 import json
 import os
+from pathlib import Path
 import re
 import subprocess
 import sys
@@ -1180,11 +1181,10 @@ class BackToWork(unittest.TestCase):
                          '<herdr-news task="SHEP-7" event="working-again" folder="/f">SHEP-7 is working again: its agent asked something (Web client)</herdr-news>')
         # and the words: GitHub's news and the brief tell a woken Ready worker to ask with its question tool
         from herdr_task import ghnews, templates
-        with open(os.path.join(ROOT, "templates", "worker.md")) as f:
-            worker = f.read()
-        for words in (templates.WORKER_MD, worker):
-            self.assertIn(templates.ASK_RULE, words)
-            self.assertNotIn(templates.ASK_OLD, words)
+        tasks = Path(ROOT, "tooling", "shepherdr", "tasks.md").read_text()
+        self.assertIn("native question tool", tasks)
+        self.assertIn("Ready task receives a follow-up", tasks)
+        self.assertIn("Tasks and Review pages", templates.WORKER_MD)
         self.assertIn(templates.WORKER_MD_BEFORE_ASK, templates.OLD_WORKERS)  # an unedited old one gets today's
         with open(ghnews.__file__) as f:
             self.assertIn("ask the person with your CLI's question tool", f.read())
@@ -2756,29 +2756,23 @@ class TimeLeft(unittest.TestCase):
         self.assertIn("Add --left", self.status())
         self.assertNotIn("Add --left", self.status("20m"))
 
-    def test_every_brief_and_template_says_always(self):
+    def test_brief_and_guide_request_an_estimate_from_the_start(self):
         from herdr_task import templates
-        launch = open(os.path.join(BIN, "herdr_task", "launch.py")).read()
-        for words in (templates.WORKER_MD, open(os.path.join(ROOT, "templates", "worker.md")).read(), launch):
-            self.assertNotIn("real estimate", words)
-            self.assertIn("rough guess beats none", words)
+        launch = Path(BIN, "herdr_task", "launch.py").read_text()
+        tasks = Path(ROOT, "tooling", "shepherdr", "tasks.md").read_text()
+        self.assertIn("always give `--left`, from your very first status", launch)
+        self.assertIn("`--left` from the first update", tasks)
         self.assertIn(templates.WORKER_MD_BEFORE_LEFT, templates.OLD_WORKERS)  # an unedited old one gets today's
 
     def test_a_status_at_least_every_5_minutes_its_time_left_revised_honestly(self):
-        """SHEP-214: the system prompt and the brief's footer both ask for a status at least every 5
-        minutes and an honest --left each time; an unedited earlier template gets today's words."""
+        """SHEP-214: the Tooling guide and generated brief agree on progress cadence."""
         from herdr_task import templates
-        with open(os.path.join(BIN, "herdr_task", "launch.py")) as f:
-            launch = f.read()
-        with open(os.path.join(ROOT, "templates", "worker.md")) as f:
-            worker = f.read()
-        for words in (templates.WORKER_MD, worker, launch):
+        launch = Path(BIN, "herdr_task", "launch.py").read_text()
+        tasks = Path(ROOT, "tooling", "shepherdr", "tasks.md").read_text()
+        for words in (tasks, launch):
             self.assertIn("at least every 5 minutes while you work", words)
-            self.assertIn("revise it honestly", words)
+            self.assertIn("revise it honestly", words.lower())
             self.assertNotIn("update it at every step", words)
-        with open(os.path.join(ROOT, "templates", "worker.md")) as f:
-            line = [x for x in f.read().splitlines() if x.startswith("- Say how it's going")]
-        self.assertEqual(line, [x for x in templates.WORKER_MD.splitlines() if x.startswith("- Say how it's going")])
         self.assertIn(templates.WORKER_MD_BEFORE_OFTEN, templates.OLD_WORKERS)
         self.assertNotEqual(templates.WORKER_MD_BEFORE_OFTEN, templates.WORKER_MD)
 
@@ -2790,34 +2784,24 @@ class ReviewAsAHelperAgent(unittest.TestCase):
     def test_the_words(self):
         sys.path.insert(0, BIN)
         from herdr_task import templates
-        with open(os.path.join(ROOT, "templates", "worker.md")) as f:
-            worker = f.read()
-        for words in (templates.WORKER_MD, worker):
-            self.assertIn("review-start", words)
-            self.assertIn("review-check", words)
-            self.assertIn("review-finish", words)
-            self.assertIn("--label herdr.role=helper", words)
-            self.assertIn("herdr.task=$HERDR_BROWSER_TASK", words)
-            self.assertIn("codex --no-daemon --sandbox read-only", words)
-            self.assertIn("claude --permission-mode plan", words)
-            self.assertIn("exactly as the Reviewer line gives it", words)
-            self.assertIn("hc wait <its name>", words)
-            self.assertNotIn("< /dev/null", words)
+        for role, body in templates.ROLE_BODIES.items():
+            with self.subTest(role=role):
+                shipped = Path(ROOT, "templates", f"{role}.md").read_text()
+                self.assertEqual(templates.TEMPLATE_HEADS[role] + body, shipped)
+        worker = templates.WORKER_MD
+        guide = Path(ROOT, "tooling", "shepherdr", "review.md").read_text()
+        for verb in ("review-start", "review-check", "review-finish"):
+            self.assertIn(verb, worker)
+            self.assertIn(verb, guide)
+        self.assertIn("exact revision", guide)
+        self.assertIn("normal collector", guide)
         self.assertIn(templates.WORKER_MD_BEFORE_SUBAGENTS, templates.OLD_WORKERS)
         self.assertIn(templates.WORKER_MD_BEFORE_COMMAND, templates.OLD_WORKERS)
-        with open(os.path.join(ROOT, "templates", "reviewer.md")) as f:
-            reviewer = f.read()
-        body = templates.FRONT.sub("", reviewer, count=1).strip()
-        self.assertEqual(templates.REVIEWER_MD.strip(), body)
-        for words in (templates.REVIEWER_MD, body):
-            for required in ("Read only: never edit files, commit or push",
-                             "actual diff against the assignment and completion criteria",
-                             "consolidated findings as your last message for the existing collector",
-                             "Do not create extra review rounds or replacement Reviewers",
-                             "Review directly when delegation is unavailable",
-                             "blocker (wrong, breaks something, or unsafe)",
-                             "Not run in my sandbox:"):
-                self.assertIn(required, words)
+        for required in ("read-only permissions", "Plan review", "Implementation review",
+                         "one consolidated message for the collector"):
+            self.assertIn(required, templates.REVIEWER_MD)
+        for required in ("**Blocker**", "**Major**", "**Minor**", "configured limit"):
+            self.assertIn(required, guide)
 
     def test_an_unedited_old_reviewer_gets_todays(self):
         sys.path.insert(0, BIN)
@@ -2853,11 +2837,10 @@ class ReviewAsAHelperAgent(unittest.TestCase):
         sys.path.insert(0, BIN)
         from unittest import mock
         from herdr_task import templates
-        with open(os.path.join(ROOT, "templates", "reviewer.md")) as f:
-            words = f.read()
-        for w in (words, templates.REVIEWER_MD):
-            self.assertIn("`herdr-app check` hangs there", w)
-            self.assertIn("Not run in my sandbox:", w)
+        self.assertIn("Review page", templates.REVIEWER_MD)
+        guide = Path(ROOT, "tooling", "shepherdr", "review.md").read_text()
+        for words in ("`herdr-app check`", "`shepherdr doctor`", "Not run in my sandbox"):
+            self.assertIn(words, guide)
         d = tempfile.mkdtemp()
         with open(os.path.join(d, "reviewer.md"), "w") as f:
             f.write(templates.TEMPLATE_HEADS["reviewer"] + templates.REVIEWER_MD_BEFORE_SANDBOX)
@@ -4885,17 +4868,15 @@ class Feedback(unittest.TestCase):
         self.assertIn("later  Status lines vanish after a restart", self.say("--list")[1])
 
     def test_every_role_is_told(self):
-        from herdr_task import templates, reactions, autopilot
-        with open(os.path.join(ROOT, "templates", "assistant.md")) as f:
-            a = f.read()
-        for words in ("## Feedback for Shepherdr", "Leave feedback for Shepherdr about", "--no", "--later", "duplicate", "--comment", "in the middle of something urgent"):
-            self.assertIn(words, a)
-        with open(os.path.join(ROOT, "templates", "worker.md")) as f:
-            self.assertIn(templates.FEEDBACK_RULE.strip(), f.read())
-        self.assertIn(templates.FEEDBACK_RULE, templates.WORKER_MD)
+        from herdr_task import templates
+        for role in ("assistant", "feature", "planner", "worker", "reviewer"):
+            self.assertIn("Shepherdr Tooling entry", Path(ROOT, "templates", f"{role}.md").read_text())
+        tasks = Path(ROOT, "tooling", "shepherdr", "tasks.md").read_text()
+        review = Path(ROOT, "tooling", "shepherdr", "review.md").read_text()
+        self.assertIn("herdr-task feedback", tasks)
+        self.assertIn("person controls external filing", tasks)
+        self.assertIn("Shepherdr feedback:", review)
         self.assertIn(templates.WORKER_MD_BEFORE_FEEDBACK, templates.OLD_WORKERS)
-        with open(os.path.join(ROOT, "templates", "reviewer.md")) as f:
-            self.assertIn(templates.REVIEWER_FEEDBACK.strip(), f.read())
         self.assertIn("herdr-task feedback", self.fb.AGENT_NOTE)
         with open(os.path.join(BIN, "herdr_task", "autopilot.py")) as f:
             self.assertIn("herdr-task feedback", f.read())

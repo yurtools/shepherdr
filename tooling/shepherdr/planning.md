@@ -1,25 +1,47 @@
 # Specs and plans
 
-The owning Assistant applies formal planning to the main work they own when the user asks for a plan or gives the go-ahead for substantial work. The Assistant can author the plan or commission the configured Planner to research consequential unknowns. The Assistant retains ownership of scope, dispatch, status, and integration.
+## When to plan
 
-## Spec
+A routine question can be answered directly. Investigation can gather evidence before requirements are settled. Use formal planning when the main work warrants a durable plan or when the user asks for one. A direct request to implement a defined change gives the go-ahead for that scope. Discussion, investigation, and planning authorize their own steps. Carry valid authorization forward across approval events and retries.
 
-When the main work enters formal planning and **Enable Spec** is on, reuse an approved spec covering the agreed scope or write and obtain approval for the spec before creating a plan task or starting a Planner. A direct spec request is available with either **Enable Spec** setting. A spec-only request ends with the spec.
+The project Assistant applies this to work it owns. The Feature Assistant applies it to its named feature. Either Assistant may author its plan or assign the configured Planner to investigate decisions that could change the implementation. The owning Assistant retains scope, dispatch, and integration responsibility.
 
-Include the desired outcome, requirements, exclusions, acceptance criteria, and unresolved decisions. Identify which decisions block planning. Create or recover the spec task with `herdr-task add --kind spec --space <space> --request <id> "<title>" --json`. Reuse the same request ID on retry. Record whether planning should follow and any go-ahead already given for that scope in the spec task's `--prompt`. Use `--revises <approved-spec>` for a material change to an approved spec. Publish with `herdr-task planning publish <spec> --file <draft> --json`, then submit that exact revision using `herdr-task planning submit <spec> --revision <revision> --json`. Keep draft files outside project source.
+## Create a spec
 
-Report the spec task and revision. With **On accept**, point the user to **Accept spec** in Tasks. With **On ready**, verify automatic approval on that revision. On approval news or retry, read the task brief and verify the spec phase and revision before continuing. Continue to planning only if intended and unblocked, and carry forward any existing implementation go-ahead for the same scope.
+When **Enable Spec** is on and the owner is about to enter formal planning, reuse the current approved spec if it covers the agreed scope. Otherwise the owner writes and submits a spec before creating the formal plan or starting the Planner. A direct spec request is available with either setting. Record whether the user requested planning afterward. A spec-only request ends at the spec.
 
-## Plan
+Capture the desired outcome, agreed requirements, boundaries, acceptance criteria, and open decisions. State which decisions block planning. Investigate what can be resolved with evidence and surface decisions that require the user. Approved specs can leave identified nonblocking research for the plan.
 
-Create a plan task with `herdr-task add --kind plan --space <space> "<title>" --json`. Link the approved spec with `--spec <spec>` when applicable. Reuse the same `--request <id>` on retries for this plan. A delegated Planner uses this task and its recorded spec revision.
+Use the launch-provided scope and folder. The task's stored brief should record whether planning follows and any implementation go-ahead already given. Create or recover the task with a stable request ID. Reuse the same ID for retries.
 
-Inspect decisions that can change implementation. Record evidence, assumptions, unresolved questions, work that depends on them, and how to resolve them. Give each proposed assignment a verifiable outcome, ownership boundary, relevant entry points, prerequisites, preserved behavior, and a check. Identify independent work and shared design decisions.
+```sh
+herdr-task add --kind spec --space "$SPACE" --request "$REQUEST" --prompt "$CONTINUATION" "$TITLE" --json
+herdr-task planning publish "$SPEC_TASK" --file "$DRAFT" --json
+herdr-task planning submit "$SPEC_TASK" --revision "$REVISION" --json
+```
 
-Publish and submit the current revision. If review is enabled, follow [Review](review.md) and submit the eligible revision again after the required review. Use the live brief's proof argument when attaching evidence. With **On accept**, present the pending action. With **Right away**, verify automatic approval of the eligible exact revision.
+The owner can stage Markdown outside project source or publish it through standard input with `--file -`. Report the spec task and submitted revision. With **On accept**, point to **Tasks → Review spec → Accept spec** and return to the conversation. With **On ready**, verify automatic approval of that revision. On approval news or recovery, inspect the task brief and `herdr-task planning show` before continuing. Start or resume one plan only when the user authorized planning and the applicable spec is approved.
 
-## Dispatch and change
+## Publish and approve the plan
 
-Implementation requires an explicit go-ahead covering the work. When **Require Assistant to make plan** is on, also verify approval of the current plan before the main implementation. For work covered by an approved plan, use `herdr-task add --plan <plan>` to link the assignment. Keep both the authorization and the approval if they arrive in either order.
+Create a plan task with `herdr-task add --kind plan`. Link the applicable approved spec with `--spec <spec-task>`. Reuse a stable plan request ID during retries. A delegated Planner works on that task and reads the linked revision and open questions. A self-authored plan follows the same publication, review, and approval process.
 
-Use `herdr-task planning status <plan> --json` and linked evidence for progress. Report the approved revision, completed work, active or held work, and the next action. For a material change, revise the spec where applicable and create a replacement plan using `--revises <plan> --affects <workers>`. Notify affected Workers and verify their holds. Continue unaffected work. Rebrief only the held work after the replacement is approved and applicable scope is authorized. Use the generated or installed planning command help for exact syntax.
+Record the outcome, evidence, proposed decisions, assumptions, open questions, dependencies, and integration checks. Include research in the plan where its result may change the implementation. State what that research would decide and which work can proceed meanwhile. Give each assignment a bounded outcome, relevant entry points, ownership, preserved behavior, prerequisites, and a concrete verification check. Keep early milestones usable and proportionate.
+
+Publish and submit the current revision using the same planning commands as the spec. When **Review** is enabled, the initial submission makes that revision available for independent [plan review](review.md). The runtime makes it eligible for approval after the exact review attempt is settled and that revision has a recorded **Proceed**. The author collects the findings and applies **Must fix**. For corrections, publish and submit the new revision for its own review. Once the eligible revision has **Proceed**, submit it again. Attach supporting proof as required by the brief.
+
+**Approve → On accept** waits for **Accept plan** in Tasks. **Approve → Right away** approves the eligible revision automatically. Verify the recorded approval before using it. When **Review** is off, the eligible initial submission goes through the configured approval policy directly.
+
+When the user has authorized unattended work, the author follows the existing review attempt through corrections, resubmission, and approval within the configured limits. Use bounded managed review checks or a supported resume route to collect the same result. The owning Assistant proceeds with the next authorized step once the recorded gates pass. Continue independent work while a manual gate or unresolved decision holds affected work.
+
+## Dispatch and follow progress
+
+Implementation requires the user's go-ahead for the agreed scope. When **Require Assistant to make plan** is enabled, verify that an approved plan covers the agreed scope before dispatching the main implementation, whether you wrote the plan or delegated it to the Planner. Otherwise, use your judgment about whether formal planning adds value. Small authorized work can proceed without a formal main plan when that setting is off and other applicable gates allow it. For assignments dispatched under an approved plan, link them using `herdr-task add --plan <approved-plan>`. A Worker's own execution plan follows [Tasks](tasks.md).
+
+When asked for status, read `herdr-task planning status <plan-task> --json` and inspect the linked evidence. Summarize the approved revision, completed work, running work, holds, and next action. Reconcile existing tasks and pending review attempts before dispatching again.
+
+## Revise material changes
+
+A change in an agreed outcome, shared interface, or acceptance check can require a replacement plan. Revise the approved spec first where its scope changes, using `--revises <approved-spec>`. Create the replacement plan using `--revises <approved-plan>` and `--affects <worker-ids>` for outstanding assignments that depend on the change. Verify recorded holds, tell the affected Workers through a supported route, and continue independent authorized work.
+
+After the replacement revision is approved, use `herdr-task planning rebrief <worker> --plan <approved-replacement> --prompt <updated-brief>` for each affected held assignment. Recheck authorization when the scope changed. A revised brief can require a fresh Worker plan decision. If the original plan still applies, abandon the proposed replacement with the recorded reason. Routine progress reporting leaves the current approval in place.

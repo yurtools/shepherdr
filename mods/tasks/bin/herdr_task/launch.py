@@ -616,18 +616,19 @@ def closing_line(s, task, parent=None, argv=None):
                  f"(add `--proof <artifact-id>` if you published supporting evidence). "
                  "Read the returned state for the next step.")
         if on:
-            guide += (f" After submission, review the exact plan with `{ht} review-start {target} --round <next round> "
+            guide += (f" Initial submission enters review before approval. Review the exact plan with `{ht} review-start {target} --round <next round> "
                       f"--prompt 'Review this plan against the assignment.'`. Collect the Reviewer findings with "
                       f"`{ht} review-check {target} --attempt <id> --wait 60`. Finish with "
                       f"`{ht} review-finish {target} --attempt <id> --decision <proceed|revise> --report <findings>`. "
-                      f"Follow Must fix, publish and submit a revision for required fixes, and submit a reviewed revision again to finish. "
+                      f"Follow Must fix. Publish and submit a new revision when fixes change the plan. "
+                      f"After the exact revision receives Proceed, submit it again and verify its configured approval. "
                       f"Use at most {rounds} recorded rounds. Report a blocker to the Assistant if the rounds run out.")
         return guide
     text = (f"When the work is {done}, run `{ht} ready {s.ref(task)} --folder {shlex.quote(s.loc['folder'])} "
             f"--summary \"<what the person now sees or can do, plain words, at most {SUMMARY_MAX} characters>\"` (optionally "
             f"`--details \"<a few short bullets in plain words, one per line: what changed for the person first, then how it was checked>\"`; with `--agents-md \"<one line>\"` "
             f"for a verified, durable lesson to suggest retaining according to this space's additional instructions). "
-            f"The person accepts it from there; never mark it done yourself.")
+            f"Completion after Ready follows the resolved Merge setting and task policy.")
     on, rounds = review_limits(s, task)
     if on:
         text += (f" Review is on: for ordinary code review use `{ht} review-start {target} --round <next round> "

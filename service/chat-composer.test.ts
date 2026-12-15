@@ -1,6 +1,6 @@
 import { expect, mock, test } from "bun:test";
 import { fakeHerdr } from "./fake-herdr";
-import { fakeGpuiKit, fakeGpuiBase } from "./fake-gpui";
+import { built, byId, element, fakeGpuiKit, fakeGpuiBase } from "./fake-gpui";
 
 mock.module("gpui-kit", () => fakeGpuiKit());
 mock.module("gpui-base", () => fakeGpuiBase());
@@ -25,11 +25,40 @@ test("normal typing and repeated Backspace do not invalidate the Chat descriptio
   x.edit("x");
   for(let i=2;i<=100;i++)x.edit("x".repeat(i));
   for(let i=99;i>=1;i--)x.edit("x".repeat(i));
-  expect(x.notifies()).toBe(1); // Send and placeholder changed only once.
+  expect(x.notifies()).toBe(1); // Send and key context changed only once.
   expect(x.saves()).toBe(199); // latest edit always goes through debounce
   x.edit("");
-  expect(x.notifies()).toBe(2); // placeholder, Send and stop/recall key context return
+  expect(x.notifies()).toBe(2); // Send and stop/recall key context return.
   expect(x.saves()).toBe(200);
+});
+
+test("composer leaves the placeholder to the retained textarea and shows reply context outside it", () => {
+  const x = harness();
+  Object.assign(x.chat, {
+    kind: "codex", phase: "ready", files: [], asks: [], cards: {}, dict: {state:"idle"},
+    column: () => 600, slashList: () => null, tiles: () => null,
+    round: () => element(), button: () => element(),
+  });
+  const draw = (status: string) => {
+    built.length = 0;
+    x.chat.composer({} as any, status);
+    expect(byId("chat-entry")!.kids.map((child: any) => child.kind)).toEqual(["Textarea"]);
+    return byId("chat-reply-hint")?.kids;
+  };
+  expect(x.chat.placeholder()).toBe("Type a message");
+  expect(draw("idle")).toBeUndefined();
+  x.edit("a");
+  expect(draw("idle")).toBeUndefined();
+  expect(draw("blocked")).toEqual(["Reply instead…"]);
+  x.chat.asks = [{}];
+  x.chat.cards.compactPermission = () => true;
+  expect(draw("blocked")).toEqual(["Approval in progress"]);
+  x.chat.role = "feature";
+  expect(x.chat.placeholder()).toBe("Message the Assistant");
+  x.chat.role = "worker";
+  x.chat.thread = true;
+  x.chat.taskRef = "APP-12";
+  expect(x.chat.placeholder()).toBe("Message APP-12");
 });
 
 test("whitespace, suggestions, skill, mention and recall transitions invalidate controls",()=>{

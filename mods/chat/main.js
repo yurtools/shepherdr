@@ -504,9 +504,8 @@ export default class Chat extends View {
     this.measureGen = 0;
     this.range = null;
     this.scroll = VirtualListScrollHandle.new();
-    // Its placeholder is drawn by composer(): it changes while a card asks ("Reply instead…").
     if (!this.savedHistory) {
-    this.box = TextareaState.new({ placeholder: "" });
+    this.box = TextareaState.new({ placeholder: this.placeholder() });
     // The retained native editor owns its layout from one to eight wrapped rows.
     this.box.set_auto_grow(1, 8);
     // Ctrl+Enter (the textarea's secondary submit): held until the agent is free.
@@ -5932,9 +5931,9 @@ export default class Chat extends View {
 
   // The empty box's words: whom it writes to.
   placeholder() {
-    if (this.role === "coordinator" || assistant(this.t)) return "Message the Assistant";
+    if (this.role === "coordinator" || this.role === "feature") return "Message the Assistant";
     if (this.thread && this.taskRef) return `Message ${this.taskRef}`;
-    return `Message ${agent.NAMES[this.kind] ?? "the agent"}`;
+    return "Type a message";
   }
 
   // A user message the person didn't type, in words for its quiet row, else null: the session's
@@ -7187,7 +7186,7 @@ export default class Chat extends View {
 
   // The native textarea already repaints and sizes itself as its retained
   // state changes. Only invalidate Chat's script description if the change
-  // affects the controls outside that editor (placeholder, Send, key scopes,
+  // affects the controls outside that editor (Send, key scopes,
   // suggestions, recall or files). Ordinary typing/backspace stays in GPUI.
   composerMaySuggest(text) {
     const v = text.replace(/\n+$/, "");
@@ -7396,6 +7395,8 @@ export default class Chat extends View {
     const ready = this.phase === "ready" || this.phase === "fresh";
     const empty = !this.box.value().trim() && !this.files.length;
     const can = ready && !empty && !this.clipboardPaste;
+    const replyHint = this.asks.length && this.asks.every(a => this.cards.compactPermission?.(a))
+      ? "Approval in progress" : this.asks.length || st === "blocked" ? WORDS.replyInstead : null;
     const list = this.focused || this.paneFocused ? this.suggestions() : [];
     const rec = this.dict.state;
     const recallable = !list.length && (!this.box.value() || this.recall >= 0);
@@ -7439,13 +7440,12 @@ export default class Chat extends View {
       .border_color(this.focused ? t.accent : t.input).bg(t.background)
       .child(this.slashList(t, list) ?? div())
       .child(this.tiles(t) ?? div())
-      // Padding is outside the editor; GPUI grows and scrolls the retained
-      // textarea itself. No duplicate hidden text layout per keystroke.
-      .child(div().id("chat-entry").relative().w_full().min_h(TEXT_ROW).px(12).pt(9).pb(4)
+      .when(Boolean(replyHint), el => el.child(div().id("chat-reply-hint").px(12).pt(6).text_size(13).text_color(t.dim).child(replyHint)))
+      // The retained editor paints its own placeholder and clears it with
+      // its text, even while the outer Chat view is waiting for a redraw.
+      .child(div().id("chat-entry").w_full().min_h(TEXT_ROW).px(12).pt(9).pb(4)
         .on_mouse_down("right",(e,cx)=>this.clipboardMenu("input",e,cx))
-        .child(Textarea.new(this.box).w_full().text_size(13).text_color(t.foreground))
-        .when(!this.box.value().trim(), (el) => el.child(div().absolute().top(9).left(12).text_size(13).text_color(t.dim)
-          .child(this.asks.length&&this.asks.every(a=>this.cards.compactPermission?.(a)) ? "Approval in progress" : this.asks.length || st === "blocked" ? WORDS.replyInstead : this.placeholder()))))
+        .child(Textarea.new(this.box).w_full().text_size(13).text_color(t.foreground)))
       // While recording: the recording row. Else one row, on the right: what the agent runs on
       // (opens the picker), dictation, Send (or Call). Send never turns into Stop: while the
       // agent works it still sends (or queues) and calls; Stop is on the working line above.

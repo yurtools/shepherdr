@@ -4,6 +4,7 @@ import home_guard  # noqa: F401  (first: every test on a throwaway home, never t
 import re
 import json
 import os
+from pathlib import Path
 import shutil
 import subprocess
 import sys
@@ -462,8 +463,10 @@ class Install(unittest.TestCase):
             run("install", "--web", "--root", root, "--source", src, "--yes", "--force")
             share = os.path.join(root, ".local/share/shepherdr")
             for f in ("install.sh", "bin/shepherdr", "templates/worker.md", "web/dist/index.html", "service/serve-from.ts", "core/host.js",
-                      "mods/artifacts/ARTIFACTS.md"):
+                      "mods/artifacts/ARTIFACTS.md", "tooling/shepherdr/SKILL.md"):
                 self.assertTrue(os.path.isfile(os.path.join(share, f)), f)
+            self.assertEqual(Path(root, ".config/herdr-core/tooling/shepherdr/SKILL.md").read_bytes(),
+                             Path(ROOT, "tooling/shepherdr/SKILL.md").read_bytes())
             names = lambda b: sorted(tarfile.open(fileobj=io.BytesIO(b)).getnames())
             self.assertEqual(names(sh.pack(share)), names(sh.pack(ROOT)))
             run("uninstall", "--root", root)

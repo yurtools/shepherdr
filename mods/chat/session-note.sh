@@ -3,7 +3,9 @@
 # ($HC_TERMINAL_ID), tells the agent how the chat's reactions travel (mods/chat log.js).
 # An Assistant also gets its "Your settings" block; every agent (Assistant, task worker, automation
 # run, agent tab) gets Shepherdr's Reactions for its space: when and how to react, or never
-# (herdr-task _session-note, which notes on its terminal what it was told). Outside Herdr it says nothing.
+# (herdr-task _session-note, which notes on its terminal what it was told). The hook's JSON input
+# also lets resumed or compacted managed sessions refresh their Tooling references.
+# Outside Herdr it says nothing.
 [ -n "${HC_TERMINAL_ID:-}" ] || exit 0
 extra=""
 if command -v herdr-task >/dev/null 2>&1; then

@@ -27,19 +27,20 @@ import uuid
 
 from .base import addon_off, APP_HOME, ASK_HOME, sync_held, bundle, ENTRY, Fail, guard, HOME, hc_json, layout, now, PACKAGE, run, STORE, WHERE
 from .news import news_send, send_or_hold, typing
+from .space_instructions import TOOLING_DIRECTORY
 
 
 # ---- sync: the same task tools on every machine ---------------------------------------------
 # What a machine needs to run tasks: herdr-task (one zipapp), herdr-artifact (with its guide and
 # markup), herdr-secret (a remote copy: it asks the main machine), herdr-browser once it exists,
-# and the role templates. Each goes to the same place under that machine's home as here
+# and the role templates and built-in guide. Each goes to the same place under that machine's home as here
 # (~/.local/bin/..., ~/.config/herdr-core/templates/...). A stamp there (tools.json in Shepherdr's data;
 # STAMP names its old place, which SHEP turns into wherever it is on that machine)
 # records what was installed (each file's sha256 and its source's time), so a machine that is
 # current is skipped, an older copy never replaces a newer one, and a template someone changed
 # there is kept (--force replaces it). Nothing else there is touched.
 
-ROLES = ("assistant", "worker", "reviewer", "feature")
+ROLES = ("assistant", "worker", "reviewer", "feature", "planner")
 ARTIFACT_HOME = ".local/share/herdr/artifacts"
 # The installed web app's artifact viewer in one file (bin/shepherdr installs web/dist there), synced beside herdr-artifact
 VIEWER_BUILT = os.path.join(".local", "share", "shepherdr", "web", "dist", "artifact-viewer.html")
@@ -155,6 +156,12 @@ def manifest():
         p = os.path.join(HOME, rel)
         if os.path.isfile(p):
             add(rel, _read(p), 0o644, [p], protect=True)
+    tooling = os.path.join(HOME, TOOLING_DIRECTORY)
+    for directory, _, names in os.walk(tooling):
+        for name in sorted(names):
+            path = os.path.join(directory, name)
+            if name.endswith(".md") and os.path.isfile(path) and not os.path.islink(path):
+                add(os.path.relpath(path, HOME), _read(path), 0o644, [path])
     h = hashlib.sha256()
     for f in sorted(files, key=lambda f: f["path"]):
         h.update(f"{f['path']} {f['sha']} {f['mode']}\n".encode())

@@ -50,6 +50,11 @@ mock.module('herdr',()=>fakeHerdr({
  run:(name:string,data:any)=>{calls.push([name,data]);if(name==='space.select')focus.space=data.id;if(name==='pane.focus')focus.pane=data.pane;if(name==='tab.select')activate(data.id);},
  hc:fakeHc,
  exec:async(bin:string,args:string[])=>{
+  if(bin==='herdr-task'&&args[0]==='instructions'&&args.includes('--tooling-only')){
+   calls.push(['tooling',args]);
+   const role=args[args.indexOf('--role')+1];
+   return ok(`## Tooling\n\nShepherdr guide is available to ${role} at /person/.config/herdr-core/tooling/shepherdr/SKILL.md`);
+  }
   if(bin==='herdr-task'&&args[0]==='agent-catalog'){
    const catalog=fixtureCatalog([{key:'codex',installed:true}],[{id:'account-two',name:'Second',agent:'codex',home:'/account-two'}],unavailableHomes);
    if(args[1]==='list')return ok(catalog);
@@ -178,6 +183,8 @@ test('new and automatically discovered spaces open their Assistant in Terminal w
 test('space-specific and global instructions remain in the same role template with the same approval launch',async()=>{
  await C.openCoordinator(ss[0]);
  expect(files[0]).toContain('Global assistant instructions.');expect(files[0]).toContain('Only this space.');
+ expect(files[0]).toContain('## Tooling\n\nShepherdr guide is available to coordinator');
+ expect(calls).toContainEqual(['tooling',['instructions','--role','coordinator','--tooling-only','--space','space']]);
  expect(calls.find(c=>c[0]==='approval')[1]).toContain('coordinator');expect(calls.find(c=>c[0]==='approval')[1]).toContain('/project');
  expect(launches()[0][1]).toContain('--no-parent');expect(launches()[0][1]).toContain('herdr.coordinator.space=space');
 });

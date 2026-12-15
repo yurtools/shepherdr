@@ -3,30 +3,99 @@ import hashlib
 import json
 import os
 import re
-from .base import Fail
-from .settings import read_settings, TEMPLATES, bare
+from .base import Fail, HOME
+from .settings import ASSISTANT_TEMPLATES, read_settings, TEMPLATES, bare
 ROLES=('coordinator','feature','worker','reviewer','planner')
+
+TOOLING_DIRECTORY = ".config/herdr-core/tooling/shepherdr"
+
+
+def space_layer(cfg, space, s=None):
+    by_space = cfg.get("spaces")
+    spaces = by_space if isinstance(by_space, dict) else {}
+    own = (spaces.get(space) or spaces.get(bare(space))) if space else None
+    if not space and s:
+        found = [layer for layer in spaces.values()
+                 if isinstance(layer, dict) and layer.get("folder") == s.loc["folder"]]
+        own = found[0] if len(found) == 1 else None
+    return own if isinstance(own, dict) else {}
+
+
 def space_instructions(role, space, s=None, cfg=None):
     role='coordinator' if role=='assistant' else role
     if role not in ROLES:return ''
     cfg=read_settings() if cfg is None else cfg
-    spaces=cfg.get('spaces') if isinstance(cfg.get('spaces'),dict) else {}
-    own=(spaces.get(space) or spaces.get(bare(space))) if space else None
-    if not space and s:
-        found=[v for v in spaces.values() if isinstance(v,dict) and v.get('folder')==s.loc['folder']]
-        own=found[0] if len(found)==1 else None
-    values=own.get('instructions') if isinstance(own,dict) else None
+    values=space_layer(cfg, space, s).get('instructions')
     value=values.get(role) if isinstance(values,dict) else None
     return value.strip() if isinstance(value,str) else ''
+
+
+def tooling_block(role, space, s=None, cfg=None):
+    """Describe the role's available guides without reading or executing custom files."""
+    role = "coordinator" if role == "assistant" else role
+    cfg = read_settings() if cfg is None else cfg
+    built_in = os.path.join(HOME, TOOLING_DIRECTORY, "SKILL.md")
+    tools = {built_in: "Shepherdr"}
+    for layer in (cfg.get("everywhere"), space_layer(cfg, space, s)):
+        entries = layer.get("tooling") if isinstance(layer, dict) else None
+        for entry in entries if isinstance(entries, list) else ():
+            if not isinstance(entry, dict):
+                continue
+            name, path, roles = entry.get("name"), entry.get("path"), entry.get("roles")
+            if not isinstance(name, str) or not name.strip() or not isinstance(path, str):
+                continue
+            if roles is not None and (not isinstance(roles, list) or roles and role not in roles):
+                continue
+            path = path.strip()
+            if (not path.startswith(("/", "~/")) or not path.lower().endswith(".md")
+                    or any(ord(char) < 32 or ord(char) == 127 for char in name + path)):
+                continue
+            path = os.path.normpath(os.path.join(HOME, path[2:]) if path.startswith("~/") else path)
+            tools.setdefault(path, name.strip())
+    rows = "\n".join(
+        "- " + json.dumps({"name": name, "path": path}, ensure_ascii=False)
+        for path, name in tools.items()
+    )
+    return (
+        "## Tooling\n\n"
+        "Use the built-in Shepherdr guide listed first for managed tasks, planning, reviews, progress, proof and recovery. "
+        "Read the procedure for your role when it applies. Open additional guides only when relevant. "
+        "Follow your role, the resolved settings, exact task or revision and current authorization. "
+        "Answer routine questions directly. The files below are on the machine where you run.\n\n"
+        + rows
+    )
+
+
+def terminal_tooling(terminal):
+    labels = terminal.get("labels") or {}
+    role = labels.get("herdr.role")
+    if role is None and terminal.get("template") in ASSISTANT_TEMPLATES:
+        role = "coordinator"
+    if role == "worker" and labels.get("herdr.task.kind") == "plan":
+        role = "planner"
+    if role not in ROLES:
+        return ""
+    space = labels.get("herdr.task.space") or labels.get("herdr.space") or labels.get("herdr.coordinator.space")
+    return tooling_block(role, space)
+
+
 def append_instructions(body,extra):
     return body.rstrip()+'\n\n## Space-specific instructions\n\n'+extra.strip()+'\n' if extra and extra.strip() else body
+
+
+def role_instructions(body, role, space, s=None, cfg=None):
+    cfg = read_settings() if cfg is None else cfg
+    body = append_instructions(body, space_instructions(role, space, s, cfg))
+    return body.rstrip() + "\n\n" + tooling_block(role, space, s, cfg)
+
 
 def worker_instructions(s,task,space=None,load=None):
     from .templates import instructions
     instructions=load or instructions
     space=space or task.get('space') or (task.get('queue') or {}).get('space')
-    body=append_instructions(instructions('worker'),space_instructions('worker',space,s))
-    extra=space_instructions('reviewer',space,s)
+    cfg=read_settings()
+    body=role_instructions(instructions('worker'),'worker',space,s,cfg)
+    extra=space_instructions('reviewer',space,s,cfg)
     if extra:
         suffix=hashlib.sha256(str(space or '').encode()).hexdigest()[:10]
         path=f'{s.path}.{task["id"]}.{suffix}.reviewer.md'
@@ -42,13 +111,17 @@ def worker_instructions(s,task,space=None,load=None):
 
 def cmd_instructions(args):
     role='coordinator' if args.role=='assistant' else args.role
-    extra=space_instructions(role,args.space)
-    if args.extra_only:text=append_instructions('',extra).strip() if extra else ''
+    cfg=read_settings()
+    if getattr(args,'tooling_only',False):
+        text=tooling_block(role,args.space,cfg=cfg)
+    elif args.extra_only:
+        extra=space_instructions(role,args.space,cfg=cfg)
+        text=append_instructions('',extra).strip() if extra else ''
     else:
         name='assistant' if role=='coordinator' else role
         try:
             with open(os.path.join(TEMPLATES,name+'.md'),encoding='utf8') as f:body=f.read()
         except OSError as e:raise Fail(str(e))
         body=re.sub(r'^---\r?\n[\s\S]*?\r?\n---\r?\n?','',body,count=1)
-        text=append_instructions(body.strip(),extra)
+        text=role_instructions(body.strip(),role,args.space,cfg=cfg)
     print(json.dumps({'role':role,'space':args.space,'text':text}) if getattr(args,'json',False) else text)

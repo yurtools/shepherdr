@@ -243,9 +243,8 @@ def launch_plan(root, row):
             raise ValueError()
     except (OSError, ValueError, TypeError, subprocess.TimeoutExpired):
         unsupported("the effective approval policy or helper cannot be verified.")
-    extra = ((cfg.get("spaces") or {}).get(row["space"]) or {}).get("instructions", {}).get("feature")
-    if isinstance(extra, str) and extra.strip():
-        body += "\n\n## Space-specific instructions\n\n" + extra.strip()
+    from .space_instructions import role_instructions
+    body = role_instructions(body, "feature", row["space"], cfg=cfg)
     helper = Path.home() / ".local/bin/herdr-task"
     if not os.access(helper, os.X_OK):
         unsupported("the installed title/catalog helper is unavailable.")

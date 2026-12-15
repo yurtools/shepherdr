@@ -67,6 +67,47 @@ test("a space's own values go in its layer with its folder, and Reset drops them
   expect(() => s.set("tasks.merge", "Right away", "sp3", null)).toThrow();
 });
 
+test("Tooling edits own entries, with the built-in guide and Everywhere skills inherited", () => {
+  const previous = readFileSync(file);
+  const scope = { id: "peer/project", name: "Project", folder: "/repo", machine: "peer" };
+  const build = { name: "Build", path: "~/skills/build/SKILL.md", roles: ["worker"] };
+  const review = { name: "Review", path: "/repo/skills/review/SKILL.md", roles: ["reviewer", "planner"] };
+  const checks = { name: "Checks", path: "/repo/skills/checks/SKILL.md" };
+  try {
+    writeFileSync(file, JSON.stringify({ everywhere: { machine: { start_load: 2 } } }));
+    const first = new Settings();
+    const second = new Settings();
+    first.start();
+    second.start();
+    first.set("tooling.add", JSON.stringify(build));
+    first.set("tooling.add", JSON.stringify(review), scope.id, scope);
+    second.set("tooling.add", JSON.stringify(checks), scope.id, scope);
+    second.set("tooling.add", JSON.stringify(checks), scope.id, scope);
+    const rows = (level: string) => second.sections(null, [scope]).find((x) => x.name === "Tooling" && x.level === level)?.tooling;
+    expect(rows("all")).toEqual([
+      { name: "Shepherdr", path: CORE.TOOLING.path, source: "built-in" },
+      { ...build, source: "everywhere" },
+    ]);
+    expect(rows(scope.id)).toEqual([
+      ...rows("all")!,
+      { ...review, roles: ["planner", "reviewer"], source: "space" },
+      { ...checks, source: "space" },
+    ]);
+    expect(() => second.set("tooling.add", JSON.stringify({ ...checks, name: "Duplicate" }), scope.id, scope)).toThrow("already added");
+    expect(() => second.set("tooling.add", JSON.stringify({ name: "Relative", path: "SKILL.md" }), scope.id, scope)).toThrow("Markdown file");
+    expect(() => second.set("tooling.remove", JSON.stringify({ name: "Shepherdr", path: CORE.TOOLING.path }))).toThrow();
+    second.set("tooling.remove", JSON.stringify(build), scope.id, scope);
+    second.set("tooling.remove", JSON.stringify(review), scope.id, scope);
+    second.set("tooling.remove", JSON.stringify(review), scope.id, scope);
+    expect(rows(scope.id)).toEqual([...rows("all")!, { ...checks, source: "space" }]);
+    const saved = JSON.parse(readFileSync(file, "utf8"));
+    expect(saved.everywhere).toEqual({ machine: { start_load: 2 }, tooling: [build] });
+    expect(saved.spaces[scope.id]).toEqual({ folder: "/repo", name: "Project", machine: "peer", tooling: [checks] });
+  } finally {
+    writeFileSync(file, previous);
+  }
+});
+
 test("Branch names (#570): Everywhere's or a space's own pattern, checked before it's kept", () => {
   const s = new Settings();
   s.start();

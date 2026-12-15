@@ -99,6 +99,15 @@ if [ "$role" = coordinator ] && [ -z "${HERDR_RESTART_RESUME:-}" ]; then
   extra=$(herdr-task instructions --role coordinator --space "$instruction_space" --extra-only) || exit 1
   [ -z "$extra" ] || handoff="$extra"$'\n\n'"$handoff"
 fi
+if [ -z "${HERDR_RESTART_RESUME:-}" ]; then
+  case "$role" in
+    coordinator|feature|worker|planner|reviewer)
+      instruction_space=${space:-$(get '.labels["herdr.task.space"] // .labels["herdr.coordinator.space"]')}
+      tooling=$(herdr-task instructions --role "$role" --space "$instruction_space" --tooling-only 2>/dev/null) || tooling=""
+      [ -z "$tooling" ] || handoff="$tooling"$'\n\n'"$handoff"
+      ;;
+  esac
+fi
 
 if [ "$role" = coordinator ]; then
   workers=$( { hc ls --json | jq -r --arg c "$old" '.terminals[] | select(.parent == $c) | .address'

@@ -234,11 +234,19 @@ test("a canceled admitted recovery preparation releases only its own unstarted c
   expect(await check.call(c,t.address,f.cx,t)).toBe(false);expect(c.lostTried.has(t.address)).toBe(false);expect(f.values.get("chat.lost")).toEqual({});
 });
 
-for(const boundary of ["template","admission"])test(`lost-session restart cannot launch after ${boundary} preparation crosses cover/reveal`,async()=>{
+for(const boundary of ["template","tooling","admission"])test(`lost-session restart cannot launch after ${boundary} preparation crosses cover/reveal`,async()=>{
   const f=fixture(),c=f.chat;let writes=0;
-  const lost=new Function("assistant","readTextFile","home","lostMessage","nativeAdmission","hc","shellWord","refusal","WORDS","sessionStarted","sessionFailed",`return ({${method("lostSession")}}).lostSession`)(()=>true,async()=>{if(boundary==="template"){f.show(true);f.show(false);}return"fictional template";},()=>"/fictional",()=>"fictional handoff",async(_request:any,run:any)=>{if(boundary==="admission"){f.show(true);f.show(false);}return run({effect:(fn:any)=>fn()});},async()=>{writes++;return{code:0};},String,String,{sessionGone:"gone"},"started",String);
+  const lost=new Function("assistant","readTextFile","home","lostMessage","INSTRUCTION_ROLES","appendTooling","nativeAdmission","hc","shellWord","refusal","WORDS","sessionStarted","sessionFailed",`return ({${method("lostSession")}}).lostSession`)(
+    ()=>true,async()=>{if(boundary==="template"){f.show(true);f.show(false);}return"fictional template";},()=>"/fictional",()=>"fictional handoff",
+    ["coordinator"],async(_body: string, _invoke: unknown, role: string, space: string)=>{
+      expect([role,space]).toEqual(["coordinator","fictional-space"]);
+      f.show(true);f.show(false);
+      return "fictional handoff with tooling";
+    },
+    async(_request:any,run:any)=>{if(boundary==="admission"){f.show(true);f.show(false);}return run({effect:(fn:any)=>fn()});},async()=>{writes++;return{code:0};},String,String,{sessionGone:"gone"},"started",String);
   c.workerTasks=()=>new Map();
-  const result=await lost.call(c,{address:c.addr,state:"live",created_ms:1,labels:{}},"codex",["codex"],f.cx);
+  const labels=boundary==="tooling"?{"herdr.role":"coordinator","herdr.coordinator.space":"fictional-space"}:{};
+  const result=await lost.call(c,{address:c.addr,state:"live",created_ms:1,labels},"codex",["codex"],f.cx);
   expect(result).toBe(false);expect(writes).toBe(0);
 });
 

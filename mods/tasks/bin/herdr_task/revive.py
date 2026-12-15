@@ -25,6 +25,7 @@ from .agents import agent_running, status_word
 from .sessions import session_of
 from .settings import ASSISTANT_TEMPLATES, bind_account, validate_account, codex_launch, codex_home, claude_home, account_identity, registry_marked, registry_binding, observed_registry, agent_index
 from .launch import CLEAN_ENV
+from .space_instructions import terminal_tooling
 
 LABEL = "herdr.resume"
 # Claude Code: "No conversation found with session ID: …". Codex: "ERROR: No saved session found with ID …"
@@ -318,7 +319,11 @@ def plan(k, rec, running):
     if not argv:
         return None
     # Without a record, an Assistant starts as its template does: without the person's shell.
-    return ("fresh", [*argv, lost_message(task_ref(k), template)], not (rec or {}).get("shell"))
+    message = lost_message(task_ref(k), template)
+    tooling = terminal_tooling(k)
+    if tooling:
+        message += "\n\n" + tooling
+    return ("fresh", [*argv, message], not (rec or {}).get("shell"))
 
 
 def revive_pass(report, capture_only=False):

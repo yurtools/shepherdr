@@ -1,6 +1,7 @@
 """Planner account selection and review handoff with an isolated task store."""
 
 import home_guard  # noqa: F401
+import hashlib
 import json
 from pathlib import Path
 import shlex
@@ -39,7 +40,10 @@ class PlannerRole(unittest.TestCase):
             },
             "spaces": {"sp1": {"folder": str(self.repo), "worker": self.pick("worker"),
                                 "reviewer": self.pick("reviewer"),
-                                "instructions": {"planner": "Fixture planning instruction."}}},
+                                "instructions": {"planner": "Fixture planning instruction.",
+                                                 "reviewer": "Fixture reviewer instruction."},
+                                "tooling": [{"name": "Review testing", "path": "/guides/review/SKILL.md",
+                                             "roles": ["reviewer"]}]}},
         }
         self.save_settings()
         template_dir = self.root / "templates"
@@ -116,6 +120,9 @@ class PlannerRole(unittest.TestCase):
             self.assertFalse(planner_rows["Proof"])
             self.assertEqual(planner_rows["Reviewer"]["profile"], worker_rows["Reviewer"]["profile"])
             self.assertIn("Fixture planning instruction.", planner_brief)
+            self.assertIn("/tooling/shepherdr/SKILL.md", planner_brief)
+            self.assertIn("/tooling/shepherdr/SKILL.md", worker_brief)
+            self.assertNotIn("/guides/review/SKILL.md", planner_brief)
             self.assertIn("planning submit", planner_brief)
             self.assertIn("--decision <proceed|revise>", planner_brief)
             self.assertIn("planning publish", worker_brief)
@@ -140,6 +147,14 @@ class PlannerRole(unittest.TestCase):
             worker = s.find(self.ref)
             worker_reviewer = next(row["value"] for row in settings.task_settings(s, worker) if row["label"] == "Reviewer")
             task = self.planner_task(s)
+            spec = s.new("Fixture scope", mode="here")
+            spec.update(kind="spec", space=task["space"], state="done")
+            spec_body = b"## Approved scope\nPreserve the real deployment check."
+            spec_digest = hashlib.sha256(spec_body).hexdigest()
+            planning.save_body(spec_digest, spec_body)
+            spec["planning"] = {"approval": {"revision": 1, "digest": spec_digest}}
+            task["planning"]["spec"] = planning.approved_link(s, task, s.ref(spec), "spec")
+            spec_ref = s.ref(spec)
             launch.brief(s, task)
             planner_reviewer = task["brief_reviewer"]
             task["agents"][0]["brief_reviewer"] = planner_reviewer
@@ -156,6 +171,11 @@ class PlannerRole(unittest.TestCase):
         self.assertEqual(settings.codex_home(launched), str(self.homes["reviewer"]))
         self.assertIn("read-only", launched)
         self.assertIn("revision 1", argv[-1])
+        self.assertIn(f"Approved spec {spec_ref}, revision 1", argv[-1])
+        self.assertIn(spec_body.decode(), argv[-1])
+        self.assertIn("Review mode: plan.", argv[-1])
+        self.assertIn("Fixture reviewer instruction.", argv[-1])
+        self.assertIn("/guides/review/SKILL.md", argv[-1])
         self.assertIn(subject["digest"], argv[-1])
         self.assertIn(body.decode(), argv[-1])
         self.assertEqual(self.task()["review_attempts"][-1]["head"], subject["digest"])

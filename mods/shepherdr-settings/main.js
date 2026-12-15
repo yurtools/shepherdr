@@ -7,6 +7,7 @@ import {projectFolder} from './project-folder.js';
 import {initSpaceInstructions,resetSpaceInstructions,flushSpaceInstructions,spaceInstructionButton,spaceInstructionEditor} from './space-instructions.js';
 import { keepKeys, dropKeys } from "./keyholder.js";
 import { approvalsInit, approvalsSection, approvalsFlush } from "./approval-section.js";
+import { toolingSection } from "./tooling-section.js";
 // Settings: Shepherdr's settings window (the sidebar foot's Shepherdr; lib/ui.js openSettings). How
 // Assistants, workers and reviewers run, how tasks are reviewed, merged and queued, Autopilot,
 // Notify, Secrets, Machines and the Window's switches; Herdr's own settings are the sidebar foot's
@@ -114,6 +115,7 @@ export default class ShepherdrSettings extends View {
     this.roleScopeBusy = true;
     this.scopeRevision = 0;
     this.folders = {}; // space id -> its task folder (repo root)
+    this.tooling = {};
     initFolderEditor(this,cx);
     this.handle = cx.focus_handle();
     this.handle.focus();
@@ -332,6 +334,7 @@ export default class ShepherdrSettings extends View {
     this.profileSelectOpen=false;this.profileSelectionError=null;
     this.backupOpen = false;
     this.scope = id;
+    this.tooling = {};
     const revision = ++this.scopeRevision;
     this.roleScopeBusy = true;
     this.roleCatalog = this.data = null;
@@ -973,6 +976,7 @@ export default class ShepherdrSettings extends View {
     const sectionBody = this.section === "agents" ? this.agents(t, cx)
       : this.section === "tasks" ? this.tasks(t)
       : this.section === "planner" ? this.planner(t)
+      : this.section === "tooling" ? toolingSection(this, t)
       : this.section === "secrets" ? secretsSection(this, t)
       : this.section === "window" ? layoutSection(this, t)
       : this.section === "web" ? webSection(this, t)

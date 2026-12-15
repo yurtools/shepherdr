@@ -273,7 +273,9 @@ def main():
     c=cmd('instructions',cmd_instructions,'Read global role instructions with a space’s additions',id=False)
     c.add_argument('--role',choices=['assistant','coordinator','feature','worker','reviewer','planner'],required=True)
     c.add_argument('--space')
-    c.add_argument('--extra-only',action='store_true')
+    instructions_mode=c.add_mutually_exclusive_group()
+    instructions_mode.add_argument('--extra-only',action='store_true')
+    instructions_mode.add_argument('--tooling-only',action='store_true')
 
     def notes_opts(c):
         c.add_argument("--start-notes", help="this task's own \"When a task starts\" notes, replacing the folder's (\"\": the folder's)")

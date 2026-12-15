@@ -469,6 +469,8 @@ class Sync(unittest.TestCase):
         self.write(self.local, ".local/bin/herdr-task", base.bundle())
         self.write(self.local, ".config/herdr-core/templates/feature.md",
                    (Path(home_guard.ROOT) / "templates/feature.md").read_bytes())
+        guide = f"{machines.TOOLING_DIRECTORY}/SKILL.md"
+        self.write(self.local, guide, b"Built-in guide")
         viewer = Path(home_guard.ROOT) / "web/dist/artifact-viewer.html"
         if viewer.is_file():
             self.write(self.local, "artifact/viewer.html", viewer.read_bytes())
@@ -490,6 +492,7 @@ class Sync(unittest.TestCase):
 
         self.assertEqual(self.sync("alpha")["state"], "current")
         self.assert_complete("alpha", machines.manifest())
+        self.assertEqual((self.homes["alpha"] / guide).read_bytes(), b"Built-in guide")
         self.assertEqual(catalog("alpha", "capabilities")["capabilities"], {
             "catalog": 1, "featureTemplatePresent": True, "approvalHelperPresent": True, "remoteLaunch": False, "nativeFreshStart": 1, "nativeSession": 1, "nativeTasks": 1, "webIntent": 1, "managedAdmission": 1})
         self.assertEqual(catalog("alpha", "create", id="same-id", name="Only alpha")["feature"]["name"], "Only alpha")
@@ -507,6 +510,8 @@ class Sync(unittest.TestCase):
             role = next(f for f in m["files"] if f["path"].endswith("/feature.md"))
             self.assertTrue(role["protect"])
             self.assertEqual(role["at"], self.stamp("alpha")["files"][role["path"]]["at"])
+            synced_guide = next(f for f in m["files"] if f["path"] == guide)
+            self.assertEqual(synced_guide["data"], b"Built-in guide")
             self.assertEqual(self.sync("beta")["state"], "current")
             self.assert_complete("beta", m)
             self.assertEqual(catalog("beta", "capabilities")["capabilities"]["catalog"], 1)

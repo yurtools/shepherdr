@@ -19,6 +19,7 @@ from .base import addon_off, hc_json, MAX_RUNNING, now, run, STORE
 from .settings import (DEFAULTS, LOCAL_MACHINE, MUST_WORDS, SETTINGS, agent_key, bare,
                        read_settings, resolve_layers, role_profile_layers)
 from .launch import coordinators, is_coordinator
+from .space_instructions import terminal_tooling
 from . import reactions, feature_tasks as FT
 from .base import Fail
 
@@ -199,27 +200,34 @@ def notice(changed):
     return "\n".join(out)
 
 
-def session_note(terminal):
-    """What an Assistant's new session is told: its settings block, then the Reactions guide (when
-    and how with them on, never with them off); any other agent only the Reactions words
-    (reactions.agent_note); "" outside Herdr. Notes on its terminal what it was told."""
+def session_note(terminal, source=None):
+    """Supply settings and Reactions, plus the current Tooling list when resuming or compacting."""
     k = hc_json("get", terminal) if terminal else None
     if not k:
         return ""
-    if not is_coordinator(k):
-        return reactions.agent_note(terminal, k)
-    rs = rows(space_of(k))
-    on = next(r for r in rs if r["key"] == "reactions")["value"] == "on"
-    run(["hc", "label", terminal, f"{LABEL}={digest(rs)}"])
-    run(["hc", "label", terminal, f"{reactions.LABEL}={'on' if on else 'off'}"])
-    return block(rs) + "\n" + (reactions.GUIDE if on else reactions.OFF)
+    if is_coordinator(k):
+        rs = rows(space_of(k))
+        on = next(r for r in rs if r["key"] == "reactions")["value"] == "on"
+        run(["hc", "label", terminal, f"{LABEL}={digest(rs)}"])
+        run(["hc", "label", terminal, f"{reactions.LABEL}={'on' if on else 'off'}"])
+        text = block(rs) + "\n" + (reactions.GUIDE if on else reactions.OFF)
+    else:
+        text = reactions.agent_note(terminal, k)
+    tooling = terminal_tooling(k) if source in ("resume", "compact") else ""
+    return "\n\n".join(x for x in (text, tooling) if x)
 
 
 def cmd_session_note(args):
     """`herdr-task _session-note <terminal>`: the hook's extra words, as JSON string content
     (escaped, without the quotes) so the hook can put them in its own JSON as they are."""
+    payload = {}
     try:
-        text = session_note(args.terminal)
+        if not sys.stdin.isatty():
+            payload = json.load(sys.stdin)
+    except (ValueError, OSError):
+        pass
+    try:
+        text = session_note(args.terminal, payload.get("source") if isinstance(payload, dict) else None)
     except Exception:  # a hook never fails a session's start
         text = ""
     if text:

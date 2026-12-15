@@ -13,6 +13,7 @@ export const SECTIONS = [
   { id: "agents", title: "Agents", icon: "bot", space: true },
   { id: "tasks", title: "Tasks", icon: "list-checks", space: true },
   { id: "planner", title: "Planner", icon: "file-text", space: true },
+  { id: "tooling", title: "Tooling", icon: "file-text", space: true },
   // Everywhere's heartbeat, schedule and events, and a space's own (core/autopilot.js); a space switches it on in its
   // Assistant's header
   { id: "autopilot", title: "Autopilot", icon: "plane", space: true },
@@ -71,6 +72,35 @@ export const ROLES = [
   { id: "reviewer", title: "Reviewer", about: "Checks each task's work before it's ready.", file: "reviewer.md",
     told: "What every reviewer is told first" },
 ];
+export const TOOLING = {
+  name: "Shepherdr",
+  path: "~/.config/herdr-core/tooling/shepherdr/SKILL.md",
+  description: "Skills are available on new agent launches. File paths are resolved on the machine running the agent.",
+};
+
+export function toolingEntry(entry) {
+  if (typeof entry?.name !== "string" || typeof entry.path !== "string") return null;
+  const name = entry.name.trim(), path = entry.path.trim();
+  if (!name || name.length > 80 || path.length > 1024 ||
+      /[\x00-\x1f\x7f]/.test(name + path) || !/^~?\/.+\.md$/i.test(path)) return null;
+  if (entry.roles !== undefined && (!Array.isArray(entry.roles) || entry.roles.some((id) => !ROLES.some((role) => role.id === id)))) return null;
+  const roles = ROLES.map(({ id }) => id).filter((id) => entry.roles?.includes(id));
+  return roles.length && roles.length < ROLES.length ? { name, path, roles } : { name, path };
+}
+
+export function toolingOwn(file, scope) {
+  const entries = (scope ? file?.spaces?.[scope] : file?.everywhere)?.tooling;
+  return Array.isArray(entries) ? entries.map(toolingEntry).filter(Boolean) : [];
+}
+
+export function toolingRows(file, scope) {
+  return [
+    { name: TOOLING.name, path: TOOLING.path, source: "built-in" },
+    ...toolingOwn(file, null).map((entry) => ({ ...entry, source: "everywhere" })),
+    ...(scope ? toolingOwn(file, scope).map((entry) => ({ ...entry, source: "space" })) : []),
+  ];
+}
+
 export const EDIT_INSTRUCTIONS = "Edit instructions";
 // The instructions editor (mods/coordinator's instructions view, over Settings): its note under the text, by role,
 // and what it says once a change is in the file.

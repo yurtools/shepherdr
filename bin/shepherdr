@@ -26,6 +26,7 @@ What goes where (each under --root, default your home):
   .config/herdr-app/layouts/shepherdr.json, lib/, core/, bin/
   .config/herdr-app/keys.json           our keys merged in: free ones added, a key you use asked about first
   .config/herdr-core/templates/*.md     the Assistant's, worker's and reviewer's instructions
+  .config/herdr-core/tooling/shepherdr/  the built-in Shepherdr guide
   .local/bin/{herdr-task,herdr-artifact,herdr-secret,herdr-browser,shepherdr}   links into the above
   .local/bin/herdr-app                  with --guard: a guard that refuses a window with another home
   .local/share/shepherdr/               the Shepherdr service (service/, core/) and the built web app (web/dist)
@@ -71,6 +72,8 @@ HERDR_APP_MIN = "0.1.12"
 HC_MIN = "0.1.17"
 
 APP, BIN, TPL, HERDR = ".config/herdr-app", ".local/bin", ".config/herdr-core/templates", ".herdr"
+TOOLING_SOURCE = "tooling/shepherdr"
+TOOLING = f".config/herdr-core/{TOOLING_SOURCE}"
 SHARE = ".local/share/shepherdr"   # the service and the web app
 UNIT = ".config/systemd/user/shepherdr.service"
 PLIST = "Library/LaunchAgents/dev.shepherdr.service.plist"
@@ -336,6 +339,18 @@ def walk_files(top):
     return out
 
 
+def tooling_items(src):
+    top = os.path.join(src, TOOLING_SOURCE)
+    return [(f, os.path.join(top, f)) for f in walk_files(top) if f.endswith(".md")]
+
+
+def instruction_items(src):
+    templates = os.path.join(src, "templates")
+    return [("template", f"{TPL}/{f}", os.path.join(templates, f))
+            for f in sorted(os.listdir(templates)) if f.endswith(".md")] + [
+                ("template", f"{TOOLING}/{f}", path) for f, path in tooling_items(src)]
+
+
 def source_items(src):
     """What the checkout installs: [(group, rel under root, source path)]. group: a mod's name,
     or "layout", "lib", "bin", "template"."""
@@ -358,9 +373,7 @@ def source_items(src):
     for f in walk_files(os.path.join(src, "core")) if os.path.isdir(os.path.join(src, "core")) else []:
         if not f.endswith(".test.js"):
             items.append(("lib", f"{APP}/core/{f}", os.path.join(src, "core", f)))
-    for f in sorted(os.listdir(os.path.join(src, "templates"))):
-        if f.endswith(".md"):
-            items.append(("template", f"{TPL}/{f}", os.path.join(src, "templates", f)))
+    items += instruction_items(src)
     items += service_items(src)
     return manifest, mods, items
 
@@ -385,6 +398,7 @@ def service_items(src):
         for f in walk_files(os.path.join(src, top)):
             if top != "templates" or f.endswith(".md"):
                 items.append(("service", f"{SHARE}/{top}/{f}", os.path.join(src, top, f)))
+    items += [("service", f"{SHARE}/{TOOLING_SOURCE}/{f}", path) for f, path in tooling_items(src)]
     # the artifact guide too (`herdr-artifact guide`), for agents on a web-only machine
     # and restart.sh, which the service runs to restart an Assistant from the web (service/layout-scripts.ts)
     for f in ("mods/artifacts/recipe-view.js", "mods/artifacts/pdf-view.js", "mods/artifacts/pdf-render.py", "mods/artifacts/markup.js", "mods/artifacts/ARTIFACTS.md", "install.sh",
@@ -1297,11 +1311,7 @@ WEB_RECORD = f"{SHARE}/installed.json"
 
 
 def web_items(src):
-    items = service_items(src)
-    for f in sorted(os.listdir(os.path.join(src, "templates"))):
-        if f.endswith(".md"):
-            items.append(("template", f"{TPL}/{f}", os.path.join(src, "templates", f)))
-    return items
+    return service_items(src) + instruction_items(src)
 
 
 def cmd_install_web(a, update=False):

@@ -10,6 +10,7 @@ import { taskOwner, featureTaskBinding, scopedTask, qualifyAddress } from "./cor
 import { inReviewScope } from "./core/review.js";
 import {projectFolder} from './project-folder.js';
 import { startRole, roleStart, featureTask, nativeAdmission } from './role-launch.js';
+import { appendTooling, INSTRUCTION_ROLES } from './core/instructions.js';
 import {readShepherdr, shepherdrFor, featureSettings, closeAssistantPane} from './coordinator.js';
 import { makeSpecMessage, readyForSpec, specEnabled } from './core/spec-action.js';
 import LinkedMarkdown from './linked-markdown.js';
@@ -2032,7 +2033,16 @@ export default class Chat extends View {
     // An Assistant's role is in its first message (its template): it gets that again.
     const template = assistant(t) && !t.address.includes("/") ? await readTextFile(`${home()}/.config/herdr-core/templates/assistant.md`).catch(() => null) : null;
     if(!current())return false;
-    const msg = lostMessage({ ref, template });
+    const labels = t.labels ?? {};
+    const role = labels["herdr.role"] === "worker" && labels["herdr.task.kind"] === "plan"
+      ? "planner" : labels["herdr.role"];
+    const space = labels["herdr.task.space"] ?? labels["herdr.space"] ?? labels["herdr.coordinator.space"];
+    const machine = t.address.includes("/") ? t.address.split("/")[0] : null;
+    let msg = lostMessage({ ref, template });
+    if (role && INSTRUCTION_ROLES.includes(role)) {
+      msg = await appendTooling(msg, argv => exec(argv[0], argv.slice(1), { on: machine, timeout: 5000 }), role, space);
+      if(!current())return false;
+    }
     const mine = t.address === this.addr;
     if (mine) { this.note = { id: `note-${Date.now()}`, text: WORDS.sessionGone }; cx.notify(); }
     try {

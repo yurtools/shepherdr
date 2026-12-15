@@ -39,7 +39,15 @@ test("the Assistant runs the agent its settings choose, with its model, effort a
   expect(commandOf(file)).toContain("codex --no-daemon -m gpt-5.5");
   expect(commandOf(file)).toContain("--dangerously-bypass-approvals-and-sandbox");
   expect(commandOf(file)).not.toMatch(/exec claude/);
-  expect(t.words).toBe("You are the Assistant.");
+  expect(t.words).toStartWith("You are the Assistant.\n\n## Tooling");
+});
+
+test("an Assistant template without a command uses the configured agent and includes Tooling", async () => {
+  const { hub, home, made } = machine(["codex"]);
+  writeFileSync(join(home, ".config/herdr-core/templates/assistant.md"), "---\nname: assistant\n---\nYou are the Assistant.\n");
+  const template = await execTemplate(hub, "assistant", null, { agent: "codex" });
+  expect(commandOf(made()[0])).toContain("codex --no-daemon");
+  expect(template.words).toContain("## Tooling");
 });
 
 test("no choice: the template's own command, as before", async () => {
@@ -60,6 +68,30 @@ test("the chosen agent missing there: the template's own; neither there: a plain
 test('a web-started Assistant receives global instructions followed by the space addition without changing the global template',async()=>{
  const {hub,made}=machine(['claude']);const t=await execTemplate(hub,'assistant',null,null,'Space-only instruction with literal $(printf ignored)');
  const file=made()[0];expect(t.words).toContain('You are the Assistant.\n\n## Space-specific instructions\n\nSpace-only instruction');expect(file).toContain('literal $(printf ignored)');expect(file.indexOf('You are the Assistant.')).toBeLessThan(file.indexOf('Space-only instruction'));
+});
+
+test("a linked web Assistant gets its owner's built-in and applicable skill paths in its first message", async () => {
+  const { hub, home, calls, made } = machine(["claude"]);
+  const settingsDir = join(home, ".herdr");
+  mkdirSync(settingsDir, { recursive: true });
+  writeFileSync(join(settingsDir, "shepherdr.json"), JSON.stringify({
+    everywhere: { tooling: [{ name: "Everywhere guide", path: "~/guides/everywhere.md" }] },
+    spaces: {
+      project: { tooling: [
+        { name: "Project guide", path: "~/guides/project.md", roles: ["coordinator"] },
+        { name: "Worker guide", path: "~/guides/worker.md", roles: ["worker"] },
+      ] },
+      other: { tooling: [{ name: "Other guide", path: "~/guides/other.md" }] },
+    },
+  }));
+
+  const t = await execTemplate(hub, "assistant", "destination", null, "Space-only instructions.", { space: "project", folder: home });
+  expect(t.words).toContain(join(home, ".config/herdr-core/tooling/shepherdr/SKILL.md"));
+  expect(t.words).toContain(join(home, "guides/everywhere.md"));
+  expect(t.words).toContain(join(home, "guides/project.md"));
+  expect(t.words).not.toMatch(/Worker guide|Other guide/);
+  expect(made()[0]).toContain(t.words);
+  expect(calls.find(c => c.argv.includes("--tooling-only"))).toMatchObject({ on: "destination" });
 });
 
 test('remote account selection uses destination profile metadata and refuses missing CLI or deleted profiles', async () => {

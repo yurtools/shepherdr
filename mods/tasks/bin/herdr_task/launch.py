@@ -20,7 +20,7 @@ from . import admission
 from .base import ASK_HOME, ENTRY, Fail, git, hc_json, now, run, WORKTREES, terminal_name
 from .settings import agent_key, agent_index, ASSISTANT_TEMPLATES, trust_roots, bare, BRANCH_PATTERN, branch_pattern_problem, keep_review, notes, notes_part, review_limits, settings_block, settings_for, bind_account, validate_account, codex_launch, codex_home, claude_home, registry_binding, registry_marked
 from .templates import instructions
-from .space_instructions import worker_instructions
+from .space_instructions import role_instructions, worker_instructions
 from .agents import detail, LINE_MAX, live_agents, SUMMARY_MAX
 from .github import finish, remote_of
 from .browsers import browser_line, browser_path
@@ -670,8 +670,7 @@ def where_line(task):
 def task_instructions(s, task, space=None):
     if task.get("kind") != "plan":
         return worker_instructions(s, task, space, load=instructions)
-    from .space_instructions import space_instructions, append_instructions
-    return append_instructions(instructions("planner"), space_instructions("planner", space or task.get("space"), s))
+    return role_instructions(instructions("planner"), "planner", space or task.get("space"), s)
 
 
 def worker_plan_line(s, task):

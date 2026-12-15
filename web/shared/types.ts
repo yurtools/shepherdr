@@ -1105,11 +1105,22 @@ export interface TriggerRow {
   presets: { label: string; value: string }[]
 }
 
+export interface ToolingEntry {
+  name: string
+  path: string
+  roles?: string[]
+}
+
+export interface ToolingRow extends ToolingEntry {
+  source: 'built-in' | 'everywhere' | 'space'
+}
+
 export interface SettingSection {
   name: string
   rows: SettingRow[]
   /** one line on what the section is for, above its rows */
   about?: string
+  tooling?: ToolingRow[]
   /** text shown under the rows as it is (the lines every new brief ends with) */
   note?: string
   /** the note's heading ("Every new brief ends with" when none) */

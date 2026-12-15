@@ -4,7 +4,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 sys.path.insert(0,str(Path(__file__).resolve().parent.parent/'mods/tasks/bin'))
-from herdr_task import space_instructions as prompts
+from herdr_task import assistant_settings, space_instructions as prompts
 class SpaceInstructions(unittest.TestCase):
  def setUp(self):
   self.tmp=tempfile.TemporaryDirectory();self.addCleanup(self.tmp.cleanup);self.root=Path(self.tmp.name)
@@ -37,3 +37,43 @@ class SpaceInstructions(unittest.TestCase):
    with contextlib.redirect_stdout(output):prompts.cmd_instructions(args)
    text=json.loads(output.getvalue())['text'];self.assertLess(text.index('GLOBAL ONE'),text.index('Assistant A'));self.assertNotIn('command:',text)
    self.assertEqual(path.read_text(),'---\ncommand: codex\n---\nGLOBAL ONE\n')
+
+ def test_tooling_inherits_by_space_and_filters_by_role(self):
+  self.cfg['everywhere']['tooling']=[
+   {'name':'Build','path':'~/skills/build/SKILL.md'},
+   {'name':'Worker only','path':'/tools/worker.md','roles':['worker']},
+   {'name':'Invalid relative path','path':'tools/unsafe.md'},
+  ]
+  self.cfg['spaces']['a']['tooling']=[
+   {'name':'Build copy','path':'~/skills/build/SKILL.md'},
+   {'name':'Plan review','path':'/tools/review.md','roles':['reviewer']},
+  ]
+  self.cfg['spaces']['b']['tooling']=[{'name':'Space B tool','path':'/tools/b.md'}]
+  reviewer=prompts.tooling_block('reviewer','owner/a',cfg=self.cfg)
+  self.assertIn('/.config/herdr-core/tooling/shepherdr/SKILL.md',reviewer)
+  self.assertIn(str(Path.home()/'skills/build/SKILL.md'),reviewer)
+  self.assertIn('/tools/review.md',reviewer)
+  self.assertNotIn('Build copy',reviewer)
+  self.assertNotIn('/tools/worker.md',reviewer)
+  self.assertNotIn('/tools/b.md',reviewer)
+  self.assertNotIn('unsafe.md',reviewer)
+  worker=prompts.tooling_block('worker','b',cfg=self.cfg)
+  self.assertIn('/tools/worker.md',worker)
+  self.assertIn('/tools/b.md',worker)
+  self.assertNotIn('/tools/review.md',worker)
+
+ def test_resume_hook_only_refreshes_the_managed_roles_tooling(self):
+  self.cfg['spaces']['a']['tooling']=[{'name':'Worker only','path':'/tools/worker.md','roles':['worker']}]
+  labels={'herdr.role':'worker','herdr.task.space':'a'}
+  with patch.object(assistant_settings,'hc_json',return_value={'labels':labels}), \
+       patch.object(assistant_settings.reactions,'agent_note',return_value='Reactions'), \
+       patch.object(prompts,'read_settings',return_value=self.cfg):
+   self.assertEqual(assistant_settings.session_note('t1','startup'),'Reactions')
+   self.assertIn('/tools/worker.md',assistant_settings.session_note('t1','resume'))
+   self.assertIn('/tools/worker.md',assistant_settings.session_note('t1','compact'))
+   output=io.StringIO()
+   with patch('sys.stdin',io.StringIO('{"source":"resume"}')),contextlib.redirect_stdout(output):
+    assistant_settings.cmd_session_note(SimpleNamespace(terminal='t1'))
+   self.assertIn('/tools/worker.md',json.loads('"'+output.getvalue()+'"'))
+   labels.clear()
+   self.assertEqual(assistant_settings.session_note('t1','resume'),'Reactions')

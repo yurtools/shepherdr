@@ -14,10 +14,11 @@ import * as M from "../core/machines.js";
 import * as HC from "../core/host.js";
 import * as APc from "../core/autopilot.js";
 import { PROFILE_ROLES, PROFILE_APPROVALS, roleProfileId, selectedRoleProfile } from "../core/role-profiles.js";
-import type { SettingRow, SettingSection } from "../web/shared/types.ts";
+import type { SettingRow, SettingSection, ToolingEntry } from "../web/shared/types.ts";
 
 const { TASK_ROWS, PLANNER_ROWS, plannerRows, DEFAULTS, wordFor, valueFor, ROLES: CORE_ROLES, NOTES: CORE_NOTES, ABOUT, BACKUP, REACTIONS, SUGGESTIONS, FEEDBACK, feedbackRepo, upgradeReactions, BASE, BRANCH, branchPattern, MACHINES, OLD_NAMES, SECTIONS,
-  WEB, modelLabel, roleSel, otherCli, otherCliWords, homeAbout, webState, fromWord, LOADING_AGENTS, RESET, machineLabel } = C as any;
+  WEB, modelLabel, roleSel, otherCli, otherCliWords, homeAbout, webState, fromWord, LOADING_AGENTS, RESET, machineLabel,
+  TOOLING, toolingEntry, toolingOwn, toolingRows } = C as any;
 const AP = APc as any;
 /** Autopilot as Everywhere has it now (herdr-task's view: what Settings keeps, else what it kept before, else the
  *  defaults): its schedule's words, events, heartbeat words and what wakes it in plain words */
@@ -171,7 +172,7 @@ export class Settings {
       this.homes = readJson(HOME_ROUND)?.machines ?? {};
     }
     const out: SettingSection[] = [];
-    for (const s of [null, ...spaces]) out.push(this.agents(s), this.tasks(s), this.planner(s), ...(pilot ? [this.pilot(s, pilot.everywhere, pilot.trigger)] : []));
+    for (const s of [null, ...spaces]) out.push(this.agents(s), this.tasks(s), this.planner(s), this.tooling(s), ...(pilot ? [this.pilot(s, pilot.everywhere, pilot.trigger)] : []));
     // Machines, as the window's page: the limits for every machine, then each machine's block
     out.push({ name: title("machines"), level: "all", rows: [null, LOCAL, ...machines].flatMap((m) => this.machines(m)) });
     out.push(this.web(typeof web === "string" ? { on: true, link: web, why: null } : web ?? { on: true, link: null, why: "Tailscale isn't running here" }));
@@ -180,6 +181,11 @@ export class Settings {
   private usedBackups: Record<string, string> = {};
   private readAt = 0;
   private homes: Record<string, any> | null = null;
+
+  private tooling(scope: Scope | null): SettingSection {
+    return { name: title("tooling"), level: scope?.id ?? "all", about: TOOLING.description,
+      tooling: toolingRows(this.file, scope?.id ?? null), rows: [] };
+  }
 
   /** Web, as the window's page: the web app's state, then its link (Copy) and its QR code to open it on a phone. */
   private web(w: { on: boolean; link: string | null; why: string | null; qr?: string | null; serve?: Serve }): SettingSection {
@@ -472,6 +478,25 @@ export class Settings {
         if (Object.keys(m).length) layer.machine = m; else delete layer.machine;
       }
       if (machine && !Object.keys(layer).length) delete next.machines[machine];
+    } else if (key === "tooling.add" || key === "tooling.remove") {
+      let entry: ToolingEntry | null = null;
+      try { if (word !== null) entry = toolingEntry(JSON.parse(word)); } catch {}
+      if (!entry || entry.path === TOOLING.path) throw new Error("Enter a skill name and an absolute or ~/ path to a Markdown file.");
+      const { path } = entry;
+      const own: ToolingEntry[] = toolingOwn(file, space);
+      const match = own.find((skill) => skill.path === path);
+      if (key === "tooling.add") {
+        if (match) {
+          if (JSON.stringify(match) === JSON.stringify(entry)) return; // a retried add
+          throw new Error("This path is already added at this level.");
+        }
+        put("tooling", null, [...own, entry]);
+      } else {
+        if (!match) return;
+        if (JSON.stringify(match) !== JSON.stringify(entry)) throw new Error("This entry changed. Reload Settings and try again.");
+        const remaining = own.filter((skill) => skill.path !== path);
+        put("tooling", null, remaining.length ? remaining : null);
+      }
     } else if (choice) {
       const [, , , choices] = choice;
       let value = word === null ? null : valueFor(choices, word);

@@ -17,7 +17,7 @@ import * as STc from '@core/settings.js'
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const ST = STc as any
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type FC, type ReactNode } from 'react'
-import { machineName, type SettingRow, type SettingSection, type Snapshot } from '@shared/types.ts'
+import { machineName, type SettingRow, type SettingSection, type Snapshot, type ToolingRow } from '@shared/types.ts'
 import { useCopy } from './copy.ts'
 import { act, getState, registry, setUI, useSnap, useUI, type UI } from './kernel.ts'
 // Autopilot's schedule words (Custom…, its example), the window's: core/autopilot.js
@@ -468,6 +468,7 @@ const ICONS: Record<string, ComponentType<{ className?: string }>> = {
   Agents: ModelIcon,
   Tasks: TasksIcon,
   Planner: PlanIcon,
+  Tooling: PluginIcon,
   'Task IDs': TasksIcon,
   Autopilot: AutopilotIcon,
   'Time zone': ClockIcon,
@@ -687,8 +688,85 @@ const follows = (row: SettingRow, value: string) => (row.key !== 'backup.agent' 
 const SEGMENTS = new Set(['notify', 'tasks.merge', 'tasks.review_rounds', 'tasks.plan_review_rounds', 'tasks.must_fix',
   'tasks.archive_after', 'planning.spec_approval', 'planning.approve', 'planning.review_rounds', 'planning.must_fix', 'autopilot.events'])
 
+type SaveSetting = (key: string, value: string | null) => Promise<boolean | undefined>
+
+const toolingRoles = ST.ROLES as { id: string; title: string }[]
+const allToolingRoles = toolingRoles.map((role) => role.id)
+
+function ToolingPage({ entries, everywhere, phone, set, refused, clear }: {
+  entries: ToolingRow[]
+  everywhere: boolean
+  phone: boolean
+  set: SaveSetting
+  refused: (key: string) => string | undefined
+  clear: (key: string) => void
+}) {
+  const [name, setName] = useState('')
+  const [path, setPath] = useState('')
+  const [roles, setRoles] = useState(allToolingRoles)
+  const [busy, setBusy] = useState(false)
+  const editable = everywhere ? 'everywhere' : 'space'
+  const error = refused('tooling.add') || refused('tooling.remove')
+  const input = clsx(field, 'h-10 w-full rounded-row px-3 text-sm')
+
+  const change = async (op: 'add' | 'remove', value: string) => {
+    clear('tooling.add')
+    clear('tooling.remove')
+    setBusy(true)
+    try { return await set(`tooling.${op}`, value) }
+    finally { setBusy(false) }
+  }
+
+  return <>
+    <dl className={phone ? card : undefined}>
+      {entries.map(({ name, path, roles, source }) => (
+        <div key={`${source}:${path}`} className={rowLook(phone)}>
+          <dt className="flex min-w-0 flex-col gap-0.5">
+            <span className="break-words font-medium">{name}</span>
+            <Small className="[overflow-wrap:anywhere]">{path}</Small>
+            <Small>{roles?.length ? toolingRoles.filter((role) => roles.includes(role.id)).map((role) => role.title).join(', ') : 'All roles'}</Small>
+          </dt>
+          <dd className="shrink-0">
+            {source === editable
+              ? <Ghost type="button" disabled={busy} aria-label={`Remove ${name}`} onClick={() => void change('remove', JSON.stringify({ name, path, roles }))}>Remove</Ghost>
+              : <Small>{source === 'built-in' ? 'Built-in' : 'Inherited from Everywhere'}</Small>}
+          </dd>
+        </div>
+      ))}
+    </dl>
+    <form className={clsx('flex flex-col gap-3', phone && 'px-4')} onSubmit={async (event) => {
+      event.preventDefault()
+      if (!await change('add', JSON.stringify({ name, path, roles }))) return
+      setName('')
+      setPath('')
+      setRoles(allToolingRoles)
+    }}>
+      <label className="flex flex-col gap-1 text-sm">Skill name
+        <input className={input} value={name} required onChange={(e) => { setName(e.target.value); clear('tooling.add') }} />
+      </label>
+      <label className="flex flex-col gap-1 text-sm">Markdown file path
+        <input className={input} value={path} required onChange={(e) => { setPath(e.target.value); clear('tooling.add') }} placeholder="~/skills/example/SKILL.md" spellCheck={false} autoCapitalize="off" />
+      </label>
+      <fieldset className="flex flex-wrap gap-x-4 gap-y-1">
+        <legend className="mb-1 text-sm">Available to</legend>
+        {toolingRoles.map(({ id, title }) => (
+          <label key={id} className="flex min-h-8 items-center gap-1.5 text-sm">
+            <input className="accent-accent" type="checkbox" checked={roles.includes(id)} onChange={(event) => {
+              const checked = event.currentTarget.checked
+              setRoles((previous) => checked ? [...previous, id] : previous.filter((role) => role !== id))
+            }} />
+            {title}
+          </label>
+        ))}
+      </fieldset>
+      {error ? <Small role="status" className="text-need-fg!">{error}</Small> : null}
+      <Ghost type="submit" className="self-start" disabled={busy || !name.trim() || !path.trim() || !roles.length}>Add skill</Ghost>
+    </form>
+  </>
+}
+
 /** a page's settings: its rows under their group's heading (Tasks, Coordinators, Reviewer), and what it notes under them */
-function PageBody({ page, phone, set, refused, clear, hint }: { page: Page; phone: boolean; set: (key: string, value: string | null) => void; refused: (key: string) => string | undefined; clear: (key: string) => void; hint?: string }) {
+function PageBody({ page, phone, set, refused, clear, hint }: { page: Page; phone: boolean; set: SaveSetting; refused: (key: string) => string | undefined; clear: (key: string) => void; hint?: string }) {
   // a machine's block's details: this computer ("local") or another by its key
   const machines = useSnap()?.machines ?? []
   const snapMachine = (key: string) => machines.find((m) => (key === ST.LOCAL ? m.here : !m.here && (m.machine === key || m.name === key)))
@@ -757,6 +835,7 @@ function PageBody({ page, phone, set, refused, clear, hint }: { page: Page; phon
       </div>
       {page.vault && page.level ? <SecretsPage level={page.level} page={page} phone={phone} /> : null}
       {page.View ? <page.View phone={phone} /> : null}
+      {page.tooling ? <ToolingPage entries={page.tooling} everywhere={page.level === 'all'} phone={phone} set={set} refused={refused} clear={clear} /> : null}
       {page.name === 'Agents' && page.level === 'all' ? <button type="button" className="text-sm text-accent" onClick={()=>setUI({settings:{section:0,agentManager:true}})}>Manage agent profiles…</button> : null}
       {page.name === 'Agents' && page.level ? <ApprovalSettings key={page.level} level={page.level} roleKey={JSON.stringify(page.rows.filter(r=>r.agent).map(r=>r.agent?.sel))} /> : null}
       {groups.map(({ name, rows }, g) => {
@@ -1166,6 +1245,7 @@ function RoleSettings() {
       const sp=getState().snap?.places.find(p=>p.id===level), owner=sp?getState().snap?.machines.find(m=>m.machine===sp.machine)?.coreId:undefined;
       const r = (await act({ type: 'setting', key, value, ...(level?{place:level}:{}), ...(owner?{owner}:{}) } as never)) as { ok?: boolean; error?: string; waiting?: boolean }
       setRefused((x) => ({ ...x, [at(key)]: r?.ok === false ? (r.error ?? 'Refused.') : r?.waiting ? `Set once ${machineName(snap.machines, page.machine)} is back.` : '' }))
+      return r?.ok !== false
     } catch (error) {
       let message = error instanceof Error ? error.message : 'That did not save. Try again.'
       try { const body = JSON.parse(message); if (typeof body.error === 'string') message = body.error } catch {}

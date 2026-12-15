@@ -9,3 +9,18 @@ export function spaceInstructions(cfg,space,role) {
 export function appendInstructions(global,extra) {
  return typeof extra==='string'&&extra.trim()?`${String(global??'').trimEnd()}\n\n## Space-specific instructions\n\n${extra.trim()}\n`:global;
 }
+
+// Ask the helper on the agent's machine so linked spaces use the owner's paths
+// and settings. Older helpers can still start a role with its full template.
+/** @param {string} body
+ * @param {(argv: string[]) => Promise<{code: number, stdout: string}>} invoke
+ * @param {string} role
+ * @param {string | null} [space]
+ */
+export async function appendTooling(body, invoke, role, space = null) {
+  const id = typeof space === 'string' ? space.split('/').at(-1) : null;
+  const argv = ['herdr-task', 'instructions', '--role', role, '--tooling-only', ...(id ? ['--space', id] : [])];
+  const result = await invoke(argv).catch(() => null);
+  const tooling = result?.code === 0 && typeof result.stdout === 'string' ? result.stdout.trim() : '';
+  return tooling ? `${body.trimEnd()}\n\n${tooling}\n` : body;
+}

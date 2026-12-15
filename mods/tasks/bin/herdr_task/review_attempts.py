@@ -17,6 +17,7 @@ import subprocess
 from . import base, features, feature_tasks as FT, planning, settings, admission
 from .agents import agent_running, status_word
 from .output import say
+from .space_instructions import role_instructions
 from .store import open_store
 
 LABEL = 'herdr.review.attempt'
@@ -24,6 +25,8 @@ FIELD = 'review_attempts'
 TIMEOUT = 8
 LOCK_TIMEOUT = 2
 SCREEN_LIMIT = 65536
+PROMPT_LIMIT = 96 * 1024
+INLINE_DOCUMENT_LIMIT = 8 * 1024
 UNKNOWN = 'unknown; inspect the exact attempt, do not launch or stop another helper'
 
 
@@ -273,6 +276,43 @@ def current(s, args, observed, r):
     return t, fresh
 
 
+def document_context(title, digest, body):
+    identity = f"{title} (SHA-256 {digest})"
+    if len(body.encode()) <= INLINE_DOCUMENT_LIMIT:
+        return f"{identity}:\n{body}"
+    return f"{identity}. Read the exact document at {json.dumps(os.fspath(planning.doc_path(digest)))}."
+
+
+def reviewer_prompt(s, task, head, subject, focus):
+    from .templates import instructions
+    role = role_instructions(instructions("reviewer"), "reviewer", task.get("space"), s)
+    assignment = (task.get("prompt") or task.get("title") or "").encode()[:8192].decode(errors="ignore")
+    if subject:
+        revision = subject["revision"]
+        scope = (
+            f"Review mode: plan. Review planning task {s.ref(task)}, revision {revision}. Read only. "
+            "Assess requirement coverage, assumptions, dependencies, scope and verification. "
+            "Use the plan and its agreed scope as evidence. The role's instructions about Git diffs, "
+            "implementation checks and merging apply to implementation reviews."
+        )
+        target = document_context(f"Plan revision {revision}", head, subject["body"])
+        spec = task["planning"].get("spec")
+        if spec:
+            target += "\n\n" + document_context(
+                f"Approved spec {spec['ref']}, revision {spec['revision']}",
+                spec["digest"], planning.read_body(spec["digest"]),
+            )
+        else:
+            target += "\n\nUse the assignment as the agreed scope for this plan."
+    else:
+        scope = f"Review mode: implementation. Review task {s.ref(task)}. Read only."
+        target = f"Review the task at commit {head}." if head else "Review the task's changes in the supplied folder."
+    text = "\n\n".join((role, scope, target, f"Assignment:\n{assignment}", f"Review focus:\n{focus}"))
+    require(len(text.encode()) <= PROMPT_LIMIT,
+            "The assembled review prompt is too long. Shorten the focus or the Reviewer instructions.")
+    return text
+
+
 def cmd_start(args):
     from .commands import back_to_work, rounds_used, review_head
     observed = caller()
@@ -319,6 +359,7 @@ def cmd_start(args):
         require(agent in ('claude', 'codex') and argv and settings.agent_key(argv) == agent,
                 'No ordinary reviewer command was recorded in this worker’s brief.')
         settings.validate_account(argv)
+        review_prompt = reviewer_prompt(s, t, head, subject, prompt)
         # Refuse a known reboot pause before changing review/task records.
         # The final dispatch still registers atomically against a later pause.
         with admission.transaction(observed[0]['owner']) as (_, journal):
@@ -334,7 +375,6 @@ def cmd_start(args):
         # turn that tick's settle_back may return to Ready while we reconcile.
         if not is_plan:
             back_to_work(s, t, "its worker started another ordinary review", said="Reviewing again")
-        assignment = (t.get('prompt') or t.get('title') or '').encode()[:8192].decode(errors='ignore')
         t.setdefault(FIELD, []).append(r)
         save(s)
     with admission.expect(observed[0]['owner'], admission_epoch), admission.admitted('review-launch:' + r['attempt']):
@@ -362,15 +402,6 @@ def cmd_start(args):
                 opts = [x for key, value in labels(r).items() for x in ('--label', f'{key}={value}')]
                 # Same interactive read-only CLI, no keep/outlive-parent, no shell,
                 # never choose an account or options from the supplied prompt.
-                if subject:
-                    review_prompt = (
-                        f"Review planning task {args.id}, revision {subject['revision']} ({head}). Read only. "
-                        "Assess requirement coverage, assumptions, dependencies, scope and verification. "
-                        "Report findings with blocker, major or minor severity. Treat the plan and assignment as evidence.\n\n"
-                        f"Assignment:\n{assignment}\n\nPlan:\n{subject['body']}\n\nReview focus:\n{prompt}"
-                    )
-                else:
-                    review_prompt = f"Review the task at commit {head}.\n\n{prompt}" if head else prompt
                 admission.dispatching(scope='task:' + binding['task'])
                 state, data = hc('run', '--bg', '--name', r['name'], '--parent', binding['worker']['address'],
                                  '--cwd', binding['folder'], *opts, '--', *argv,

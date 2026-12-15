@@ -95,6 +95,7 @@ def rows(space, d=None, auto=None):
 
     def lines(cfg, autopilot):
         t = cfg["tasks"]
+        p = cfg["planning"]
         rounds = int(t.get("review_rounds") or 0)
         must = t.get("must_fix") if t.get("must_fix") in MUST_WORDS else "major"
         review = "off" if rounds <= 0 else (f"on, at most {rounds} round{'s' if rounds > 1 else ''}, must fix {MUST_WORDS[must]}, "
@@ -108,6 +109,23 @@ def rows(space, d=None, auto=None):
         from .feedback import feedback_repo
         repo = feedback_repo(d)
         return [
+            ("plan-required", "Require Assistant to make plan", "on" if p["require_plan"] else "off",
+             "on" if p["require_plan"] else "off", [("planning", "require_plan")]),
+            ("spec-enabled", "Enable Spec", "on" if p["enable_spec"] else "off",
+             "on" if p["enable_spec"] else "off", [("planning", "enable_spec")]),
+            ("spec-approval", "Approve Spec", "On accept" if p["spec_approval"] == "ask" else "On ready",
+             p["spec_approval"], [("planning", "spec_approval")]),
+            ("plan-approval", "Approve plan", "Right away" if p["approve"] == "auto" else "On accept",
+             p["approve"], [("planning", "approve")]),
+            ("planner-agent", "Planner agent", pick_words(cfg.get("planner"), "claude, its own defaults"),
+             pick_words(cfg.get("planner"), "claude"), [("planner", None)]),
+            ("planner-review", "Planner review", str(p["review_rounds"]), str(p["review_rounds"]), [("planning", "review_rounds")]),
+            ("planner-must-fix", "Planner must fix", MUST_WORDS.get(p["must_fix"], "major and up"),
+             str(p["must_fix"]), [("planning", "must_fix")]),
+            ("planner-proof", "Planner proof", "on" if p["proof"] else "off",
+             "on" if p["proof"] else "off", [("planning", "proof")]),
+            ("worker-plan-review", "Worker plan review", str(t["plan_review_rounds"]), str(t["plan_review_rounds"]),
+             [("tasks", "plan_review_rounds")]),
             ("review", "Review", review, "on" if rounds > 0 else "off",
              [("tasks", "review_rounds"), ("tasks", "must_fix"), ("reviewer", None)]),
             ("merge", "Merge", MERGE_SHORT[merge], merge, [("tasks", "merge")]),

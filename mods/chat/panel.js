@@ -26,6 +26,7 @@ import { shared, setShared, run, theme, exec, appHome, home, readTextFile, write
 import { terminals, agents } from "./live.js";
 import { taskDot, ownProgress, estimated } from "./dot.js";
 import { busyAgain, onIt, readyWait, place, usageOf, usageLabel } from "./core/tasks.js";
+import { planningRow, planningActionLabel } from "./core/accept.js";
 import { button, segmented, TEXT, RADIUS, toast, plainError } from "./ui.js";
 import { on as addonOn } from "./addons.js";
 import { openWorkerView, showTaskMode, scheduleTaskPanelReconcile, taskChatFailed, checkedTaskCore, taskTerminalBinding, exactTaskTerminal } from './task-view.js';
@@ -355,7 +356,7 @@ export class PanelHost {
 
   // Accept shows what you approve first: the Accept card (mods/accept-card) runs herdr-task
   // accept from its own Accept; the header reads the task again on its timer.
-  accept(cx, lane, selection, token, evidence) {
+  accept(cx, lane, selection, token, evidence, document = false) {
     const current = () => this.taskCurrent(lane, selection) && !this.cur?.folderCollision && lane?.permits(token) && !!evidence?.stamp;
     const refuse = () => notify({ title: "Review unavailable", body: "The task changed or could not be verified. Refresh it and try again.", level: "error" });
     if (!current()) { if (!this.closed) refuse(); return; }
@@ -371,7 +372,7 @@ export class PanelHost {
         // Recheck the selected worker directly, not the per-render cache.
         // Keep the header's existing Ready/blocked/working-again policy.
         const live = [];
-        if (!want.historical && addr) {
+        if (!document && !want.historical && addr) {
           const candidate = currentTerminals().find(t => t.address === addr);
           if (!liveTaskTerminal(candidate, k, r)) return refuse();
           const response = await hc(["get", addr, "--json"]);
@@ -382,9 +383,10 @@ export class PanelHost {
             turn: actual.turn, role: actual.labels?.["herdr.role"] ?? "worker" });
         }
         const link = await detailLink(k.machine);
-        if (!valid() || !sameValue(link, fresh.source[0]) || r.state !== "ready" || r.attention ||
-            live.some(t => t.status === "blocked") || readyWait(r, want.historical ? [] : [addr]) || busyAgain(r, live))
-          return refuse();
+        if (!valid() || !sameValue(link, fresh.source[0])) return refuse();
+        if (document ? !planningRow(r)
+          : r.state !== "ready" || r.attention || live.some(t => t.status === "blocked")
+            || readyWait(r, want.historical ? [] : [addr]) || busyAgain(r, live)) return refuse();
         // The record or PR pointer could change while a core status query
         // was outstanding. Recheck its exact evidence before opening.
         const final = await readTaskRecord(want, valid);
@@ -393,7 +395,7 @@ export class PanelHost {
         // and conditional Accept token. Opening it is not accepting or merging.
         openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
           props: { ref: r.ref, folder: r.folder, machine: r.machine ?? null, title: r.title, featureOwner:r.featureOwner,
-            key:`${r.slug}#${r.id}`, feature:r.feature,space:r.space } });
+            key:`${r.slug}#${r.id}`, feature:r.feature,space:r.space, planning: planningRow(r) } });
       } catch { if (valid()) refuse(); }
     });
   }
@@ -751,6 +753,9 @@ export class PanelHost {
   barRow(t, st, addr) {
     const usage = this.taskUsage();
     const lane = this.recordLane, selection = this.selection, token = lane?.authority(), evidence = lane?.good?.data;
+    const ready = this.acceptable(st, addr), document = planningRow(this.rec);
+    const documentAction = planningActionLabel(document, ready);
+    const viewDocument = documentAction && token && evidence?.stamp && !this.cur?.folderCollision;
     return h_flex().id("thread-bar").h(24).flex_none().pl(EDGE - 6).pr(EDGE).gap(4).items_center()
       .child(h_flex().id("thread-back").h(24).pl(2).pr(8).gap(2).flex_none().items_center().rounded(RADIUS.control).cursor_pointer()
         .text_size(TEXT.label).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
@@ -767,8 +772,9 @@ export class PanelHost {
           if (["enter", "space"].includes(e.keystroke)) { cx.stop_propagation(); this.refreshTask(lane, selection, cx); }
         })))
       // Review: the header's one primary button, opens the Accept card (its Accept merges first when there's something to merge).
-      .when(this.acceptable(st, addr), (el) => el.child(button("thread-accept", this.accepting ? "Accepting…" : "Review",
-        { kind: "primary", disabled: this.accepting, onClick: (_e, cx) => this.accept(cx, lane, selection, token, evidence) })));
+      .when(ready || viewDocument, (el) => el.child(button("thread-accept",
+        this.accepting ? "Accepting…" : documentAction ?? "Review",
+        { kind: ready ? "primary" : "plain", disabled: this.accepting, onClick: (_e, cx) => this.accept(cx, lane, selection, token, evidence, Boolean(documentAction)) })));
   }
 
   taskUsage() {

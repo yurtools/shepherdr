@@ -254,7 +254,13 @@ TEMPLATE_HEADS = {
               "task's brief after these words.\ncommand: claude\n---\n",
     "reviewer": "---\nname: reviewer\ndescription: Reviews one Herdr task's work read-only before it merges and reports each "
                 "finding with a level (blocker, major, minor).\ncommand: claude\n---\n",
+    "planner": "---\nname: planner\ndescription: Investigates a feature and delivers a reviewable plan.\ncommand: claude\n---\n",
 }
+PLANNER_MD = """You are the Planner for one Shepherdr task. Read its assignment and exact approved spec when supplied. Inspect the project and research decisions that could change implementation. Keep project source and Git state untouched.
+
+Publish a draft with the outcome, decisions, open questions, and independently verifiable assignments. Give each assignment its dependencies, relevant entry points, preserved behavior, and concrete check. For every unresolved question, state what evidence would resolve it and which work waits.
+
+Follow the generated planning commands and review and proof settings. Publish corrections as a new revision and submit the exact revision for approval. Your result is the plan. Report missing user decisions and affected work to the owning Assistant."""
 FRONT = re.compile(r"\A---[ \t]*\n.*?\n---[ \t]*(?:\n|\Z)", re.S)
 
 
@@ -280,7 +286,7 @@ def instructions(role):
     if body is None or (role == "worker" and (body.strip() in [x.strip() for x in OLD_WORKERS]
             or hashlib.sha256(body.strip().encode("utf8")).hexdigest() in OLD_WORKER_DIGESTS)) \
             or (role == "reviewer" and body.strip() in [x.strip() for x in OLD_REVIEWERS]):
-        body = WORKER_MD if role == "worker" else REVIEWER_MD
+        body = {"worker": WORKER_MD, "reviewer": REVIEWER_MD, "planner": PLANNER_MD}[role]
     new = head + body.strip() + "\n"
     if text is None or new.strip() != text.strip():
         try:

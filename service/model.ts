@@ -13,6 +13,7 @@ import { READ_DETAIL, DETAIL_SCRIPT, detailEnvelope } from "../core/detail-snaps
 import * as T from "../core/tasks.js";
 import { liveTaskTerminal, taskOwner } from "../core/task-owner.js";
 import { taskHelpers, taskHelperMatches } from "../core/task-helpers.js";
+import { planningRow } from "../core/accept.js";
 import { isHelper, subagentsOf } from "../core/chat-view.js";
 // The core is plain JavaScript; its defaults read as narrow types to TypeScript.
 const { place, refOf, taskKey, taskPinKey, autoPrefix, reportOf, secondLine, leftOf, queueReason, usageOf, USAGE_FILE } = T as any;
@@ -361,6 +362,7 @@ export class Model {
         scheduled_for: task.state === "scheduled" ? task.scheduled_for ?? null : null,
         started: task.started ?? null, ready_at: task.ready_at ?? null, done_at: task.done_at ?? null,
         summary: task.summary ?? null, details: task.details ?? null, pr: task.pr ?? null, prompt: String(task.prompt ?? "").slice(0, 500), why: p.why ?? null,
+        planning: planningRow(task),
         worktree: task.worktree ?? list.folder, base: task.base ?? null, start: task.start ?? null, branch: task.branch ?? null,
         lastLog: !worker && last?.log ? { path: last.log, kind: last.agent ?? "claude" } : null,
         // its worker's own helper agents (SHEP-54), for the task's detail

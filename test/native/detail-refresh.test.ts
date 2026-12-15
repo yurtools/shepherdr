@@ -458,6 +458,20 @@ test.skipIf(baseline)("one task-artifact owner, equal/error recovery, manual ref
   await h.close(c.cx); child.close(); safe();
 });
 
+test.skipIf(baseline)("a working task opens its exact draft plan from the task header", async () => {
+  lists.set("", [task("running", { kind: "plan", planning: { revisions: [{ revision: 1 }] } })]);
+  const { h, child } = detailPanel(); await drain(3 * lag + 100);
+  draw(h); click("thread-accept"); await drain(3 * lag + 100);
+  const opened = actions.filter(a => a[0] === "overlay");
+  expect(opened).toHaveLength(1);
+  expect(opened[0][1].mod).toBe("accept-card");
+  expect(opened[0][1].props).toMatchObject({
+    key: "fixture#1",
+    planning: { kind: "plan", phase: "draft", revision: 1 },
+  });
+  await h.close(c.cx); child.close(); safe();
+});
+
 test.skipIf(baseline)("new task/owner selection fences late record and artifact results; selected task key cannot be reused", async () => {
   const { h, child } = detailPanel(); await drain(3 * lag + 100);
   const oldLane = h.recordLane, oldArts = h.artsLane;

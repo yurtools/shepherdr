@@ -5,7 +5,7 @@ import { machines } from "herdr";
 import { APPROVAL_MODES } from "./approval.js";
 import { catalogCapabilities } from "./core/agent-catalog.js";
 import { ROLES } from "./core/settings.js";
-import { profileNameKey } from "./core/role-profiles.js";
+import { profileNameKey, PROFILE_APPROVALS } from "./core/role-profiles.js";
 import { choiceIssue, modelButton, settingsLabel } from "./settings.js";
 import { spaces } from "./live.js";
 import { button, segmented } from "./ui.js";
@@ -184,10 +184,11 @@ function profileForm(view, t, cx, edit, busy) {
   const approvals = (key, allowDefault = false) => segmented(`role-profile-approval-${key}`, [
     ...(allowDefault ? [["inherit", "Default"]] : []),
     ...APPROVAL_MODES.map(([mode, label]) => [mode, label, {
-      disabled: mode === "codex-review" && !(allowDefault ? capable(key) : ROLES.some(role => capable(role.id))),
+      disabled: mode === "codex-review" && !(allowDefault ? capable(key) : ROLES.some(role => PROFILE_APPROVALS.includes(role.id) && capable(role.id))),
     }]),
   ], edit.approvals[key] ?? (allowDefault ? "inherit" : "manual"), mode => { edit.approvals[key] = mode; }, { disabled: busy });
   const unsupported = ROLES.filter(({ id }) => {
+    if (!PROFILE_APPROVALS.includes(id)) return false;
     const mode = edit.approvals[id];
     return ((mode && mode !== "inherit") ? mode : edit.approvals.mode) === "codex-review" && !capable(id);
   });
@@ -213,7 +214,7 @@ function profileForm(view, t, cx, edit, busy) {
           })))
           .when(!role.sel, el => el.child(hint(t, "Role default"))))
         .when(Boolean(unavailable), el => el.child(hint(t, formatRole(data, role.sel))))
-        .child(approvals(id, true));
+        .when(PROFILE_APPROVALS.includes(id), el => el.child(approvals(id, true)));
     }))
     .when(unsupported.length > 0, el => el.child(hint(t, `Native Auto-review is unavailable on this machine for ${unsupported.map(role => role.title).join(", ")}.`)))
     .child(title("Review policy"))

@@ -190,6 +190,20 @@ test("send: here, a space's Assistant, a task's agent; one with no agent says so
   expect((await voiceTool("read_chat", {}, web, x)).result).toContain("is working");
 });
 
+test("a planning document's exact revision has to be accepted in the document view", async () => {
+  const x = io();
+  const task = snap.tasks.find((t: any) => t.id === "SHEP-41");
+  task.planning = { kind: "spec", phase: "submitted", revision: 2 };
+  try {
+    for (const action of ["accept", "done"]) {
+      const answer = await voiceTool("act", { action, id: "41", confirmed: true }, web, x);
+      expect(answer.error).toBe(true);
+      expect(answer.result).toContain("review and accept its revision");
+    }
+    expect(x.calls).toEqual([]);
+  } finally { delete task.planning; }
+});
+
 test("act changes nothing until confirmed, then sends the web app's action", async () => {
   const x = io();
   const ask = await voiceTool("act", { action: "accept", id: "41", confirmed: false }, web, x);

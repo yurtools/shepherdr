@@ -306,6 +306,12 @@ export interface TaskUsage {
 
 export interface FeatureTaskOwner { owner: string; space: string; feature: string; creation: string; request: string; session: string }
 
+export interface TaskPlanning {
+  kind: 'spec' | 'plan' | 'work'
+  phase: 'draft' | 'submitted' | 'approved' | 'abandoned'
+  revision: number
+}
+
 export interface Task {
   worktreeScope?: string
   readError?: string
@@ -354,6 +360,8 @@ export interface Task {
   base?: string
   /** the agent's plan, when it posted one */
   plan?: string[]
+  /** Owner-verified document reference. The body is read individually through task evidence. */
+  planning?: TaskPlanning
   /** none until the task's agent starts */
   agent?: TaskAgent
   /** the ids of the artifacts its agent and its helpers made or updated (SHEP-60): its proof first, then newest first */
@@ -1305,6 +1313,7 @@ export interface Snapshot {
 }
 
 export type Action = (
+  | { type: 'make-feature-spec'; chat: string; space: string; feature: string; request: string }
   | { type: 'feature-list'; target: import('./feature-route').FeatureTarget }
   | { type: 'feature-create'; target: import('./feature-route').FeatureTarget; id: string; request: string; name: string; source?: { chat: string; history: string; message: string; text: string }; reconcileOnly?: boolean }
   | { type: 'feature-rename'; key: string; name: string }

@@ -12,7 +12,7 @@ import time
 
 from . import admission
 
-from . import sandbox, feature_tasks as FT
+from . import planning, sandbox, feature_tasks as FT
 from .base import Fail, git, guard, now, run, STORE, stop_note, VERSION
 from .settings import (
     agent_argv, agent_key, bare, merge_policy, review_limits, set_opts, settings_block, settings_for, space_base,
@@ -134,11 +134,25 @@ def cmd_add(args):
         owned = {}
         FT.bind(owned, space, first=True)
         space = bare(space)
-        mode = "here" if args.here or not worktrees_on(s, space) else "worktree"
+        kind = getattr(args, "kind", None)
+        if kind in planning.DOCUMENT_KINDS and (args.worktree or kind == "spec" and at):
+            raise Fail("Planning documents use the project folder. The Assistant authors the spec directly.")
+        request = getattr(args, "request", None)
+        if request and kind in planning.DOCUMENT_KINDS:
+            scope = {"space": space, **owned}
+            for existing in s.data["tasks"]:
+                if (planning.same_scope(existing, scope) and existing.get("kind") == kind
+                        and (existing.get("planning") or {}).get("request") == request):
+                    say(args, view(s, existing), s.ref(existing))
+                    return
+        mode = "here" if kind in planning.DOCUMENT_KINDS or args.here or not worktrees_on(s, space) else "worktree"
         t = s.new(args.title.strip(), prompt, mode)
         if space:
             t["space"] = bare(space)
         t.update(owned)
+        if kind:
+            t["kind"] = kind
+        planning.create_record(s, t, args)
         set_opts(t, args, s)
         set_base(s, t, args.base, space, new=True)
         set_branch(s, t, getattr(args, "branch", None))
@@ -298,6 +312,7 @@ def cmd_show(args):
 @admission.guard('begin', launch=True, scope=lambda s, t, *args, **kwargs: 'task:' + s.key(t))
 def begin(s, t, argv, space, parent=None):
     """Starts the task's first agent. Returns its record."""
+    planning.check_start(s, t)
     if admission.prepared_worker(s.key(t), last_agent(t)):
         raise Fail(admission.EXACT_RESUME)
     parent = task_parent(t,space,parent) if t.get("feature") or FT.BINDING in t else parent_for(parent,space)
@@ -337,6 +352,9 @@ def just_started(t):
 def cmd_start(args):
     with open_store(args) as s:
         t = s.find(args.id)
+        planning.check_start(s, t)
+        if planning.kind(t) == "plan" and args.worktree:
+            raise Fail("A Planner works in the project folder.")
         if admission.prepared_worker(s.key(t), last_agent(t)):
             raise Fail(admission.EXACT_RESUME)
         live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))] or [a for a in [just_started(t)] if a]
@@ -346,6 +364,8 @@ def cmd_start(args):
             raise Fail(f"{s.ref(t)} is done. Reopen it first.")
         q = t.get("queue") or {}
         space = args.space if args.space else (q.get("space") or t.get("space") or default_space())
+        if t.get("planning") and t.get("space") and bare(space) != t["space"]:
+            raise Fail("Planning and linked implementation tasks cannot move to another space.")
         # Bind the first dispatch before queueing; later ticks have no caller.
         FT.bind(t, space, first=True)
         if t.get("feature"):
@@ -424,6 +444,9 @@ def cmd_ready(args):
     said, details = ready_words(args)
     with open_store(args) as s:
         t = s.find(args.id)
+        if planning.kind(t) in planning.DOCUMENT_KINDS:
+            raise Fail("Submit the exact revision with herdr-task planning submit.")
+        planning.check_worker_ready(s, t)
         me = os.environ.get("HC_TERMINAL_ID")
         if me and any(a["address"] == me for a in t["agents"]):
             refresh_sessions(s, t, [k for k in live_agents(s.key(t)) if k["address"] == me])
@@ -471,6 +494,7 @@ def cmd_ready(args):
         raise Fail(refused)
     with open_store(args) as s:
         t = s.find(args.id)
+        planning.check_worker_ready(s, t)
         # Its review is the agent's own, as its brief's Settings block says (herdr-task starts no
         # reviewers). A worktree branch with nothing beyond its base (none of its own, or only its
         # base caught up with: a research or artifact-only task) still waits in Ready for the
@@ -909,6 +933,8 @@ def review_command(args):
 def cmd_state(args, state):
     with open_store(args) as s:
         t = s.find(args.id)
+        if planning.kind(t) in planning.DOCUMENT_KINDS:
+            raise Fail("Planning documents use revision submission and approval. Create a revision task for approved work.")
         if state == "reopen":
             state = "running" if t.get("started") and t["state"] not in ("queued", "scheduled") else "todo"
             # #844: reopened after its pull request merged: it stays open (the tick would find that
@@ -942,6 +968,8 @@ def cmd_unarchive(args):
 def cmd_edit(args):
     with open_store(args) as s:
         t = s.find(args.id)
+        if planning.kind(t) in planning.DOCUMENT_KINDS and args.worktree:
+            raise Fail("Planning documents use the project folder.")
         old = t["title"]
         if args.title is not None:
             t["title"] = args.title.strip() or t["title"]
@@ -1028,6 +1056,9 @@ def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None
     """Starts an agent for the task: the last agent's own session when it's the same kind of agent
     and the session is known; else a fresh one with a handoff. `message` goes after either; `nudge`
     is a resumed session's first message when no `message` is given (a handoff needs none)."""
+    planning.check_start(s, t)
+    if t.get("planning") and t.get("space") and bare(space) != t["space"]:
+        raise Fail("Planning and linked implementation tasks cannot move to another space.")
     FT.bind(t, space)
     prev = last_agent(t)
     if admission.prepared_worker(s.key(t), prev):
@@ -1076,6 +1107,7 @@ RESUME_NUDGE = ("Shepherdr resumed your session because your agent had stopped. 
 def cmd_resume(args):
     with open_store(args) as s:
         t = s.find(args.id)
+        planning.check_start(s, t)
         if admission.prepared_worker(s.key(t), last_agent(t)):
             raise Fail(admission.EXACT_RESUME)
         live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))] or [a for a in [just_started(t)] if a]
@@ -1122,6 +1154,7 @@ def end_agent(s, t, address):
 def cmd_switch(args):
     with open_store(args) as s:
         t = s.find(args.id)
+        planning.check_start(s, t)
         if admission.prepared_worker(s.key(t), last_agent(t)):
             raise Fail(admission.EXACT_RESUME)
         live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k, t, s.key(t))]
@@ -1131,6 +1164,8 @@ def cmd_switch(args):
         # A given --space wins: the task moves there (#837); else the old agent's own space.
         space = ((args.space if args.space else None) or labels.get("herdr.task.space") or labels.get("herdr.space")
                  or t.get("space") or default_space())
+        if t.get("planning") and t.get("space") and bare(space) != t["space"]:
+            raise Fail("Planning and linked implementation tasks cannot move to another space.")
         FT.bind(t, space)
         if t.get("feature"):
             task_parent(t, space, explicit=args.parent)
@@ -1220,6 +1255,9 @@ def merge_now(s, t, expected=None, preceding=()):
     couldn't, or None when it's merged (and the task done). A base branch with GitHub's merge
     queue (#742, #801, #802): the pull request joins the queue and the task stays Merging until
     GitHub merged it (the tick finishes it then, and deletes its branch there)."""
+    problem = planning.implementation_problem(s, t)
+    if problem:
+        return problem
     n, repo = str(t["pr"]["number"]), t["pr"]["repo"]
     v = pr_view(t)
     s.dirty = True
@@ -1309,6 +1347,7 @@ def cmd_merge(args):
     error = None
     with open_store(args) as s:
         t = s.find(args.id)
+        planning.check_implementation(s, t)
         if t.get("mode") != "worktree" or not t.get("worktree"):
             raise Fail(f"{s.ref(t)} works in the folder itself; there is nothing to merge.")
         sent, started, how = None, False, "agent"
@@ -1375,6 +1414,10 @@ def cmd_accept(args):
     with open_store(args) as s:
         t = s.find(args.id)
         expected = getattr(args, "expect", None)
+        if planning.kind(t) in planning.DOCUMENT_KINDS:
+            replayed = planning.accept(s, t, expected)
+            say(args, {**view(s, t), "accepted": "done", "replayed": replayed}, f"{s.ref(t)} approved: done.")
+            return
         preceding = getattr(args, "after_accept", None) or []
         before = None
         receipt = t.get("accept_receipt")
@@ -1388,6 +1431,7 @@ def cmd_accept(args):
             raise Fail("Acceptance is already in progress; wait for its merge result.")
         if t["state"] != "ready":
             raise Fail(f"{s.ref(t)} isn't ready ({t['state']}); only a Ready task can be accepted.")
+        planning.check_implementation(s, t)
         # Its agent at work again since it said ready: never accepted half done. Working again
         # (saved), and refused after the store is.
         if busy_again(t, [detail(k) for k in live_agents(s.key(t))]):

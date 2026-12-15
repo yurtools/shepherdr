@@ -11,7 +11,7 @@ import sys
 import time
 
 from .space_instructions import cmd_instructions
-from . import link, admission
+from . import link, admission, planning
 from .base import bundle, Fail, guard, run, STORE, sync_held, VERSION
 from .agents import LINE_MAX, SUMMARY_MAX
 from .launch import cmd_allow, name_tabs
@@ -224,7 +224,7 @@ def main():
         return cli(argv[1:])
     if argv[:1] == ["--on"] and len(argv) > 1:
         try:
-            if argv[2:3] in (["review-start"], ["review-check"], ["review-finish"]):
+            if argv[2:3] in (["review-start"], ["review-check"], ["review-finish"], ["planning"]):
                 raise Fail("Ordinary review runs only from the exact owner-local worker, without --on.")
             if argv[2:3] in (["reboot-inventory"], ["reboot-admission"], ["reboot-control"], ["reboot-ui-state"], ['role-restart']):
                 raise Fail("Reboot inventory uses the installed owner helper through the existing link, not --on.")
@@ -271,7 +271,7 @@ def main():
         return c
 
     c=cmd('instructions',cmd_instructions,'Read global role instructions with a space’s additions',id=False)
-    c.add_argument('--role',choices=['assistant','coordinator','feature','worker','reviewer'],required=True)
+    c.add_argument('--role',choices=['assistant','coordinator','feature','worker','reviewer','planner'],required=True)
     c.add_argument('--space')
     c.add_argument('--extra-only',action='store_true')
 
@@ -323,9 +323,37 @@ def main():
     c.add_argument("--after", help="start only once these tasks are done: 3,5; another folder's by its id (WEB-2), another "
                                    "machine's with the machine first (vm-b:HAT-12)")
     c.add_argument("--space", help="the space it's for, whose settings it takes (default: yours)")
+    c.add_argument("--kind", choices=planning.DOCUMENT_KINDS, help="create a spec or plan result")
+    c.add_argument("--spec", help="the approved spec this Planner uses")
+    c.add_argument("--plan", help="the approved plan this implementation task uses")
+    c.add_argument("--request", help="stable request identity for a spec or plan")
+    c.add_argument("--revises", help="the approved spec or plan this task revises")
+    c.add_argument("--affects", help="comma-separated tasks held while the revised plan is prepared")
     when_opts(c)
     c = cmd("show", cmd_show, "one task")
     c.add_argument("--evidence", action="store_true", help="with what its Accept card shows: commits, changed files, checks and its proof")
+    plans = sub.add_parser("planning", help="publish, read, submit or review an exact planning revision")
+    plan_steps = plans.add_subparsers(dest="planning_action", required=True)
+    for step in ("publish", "show", "status", "submit", "review", "rebrief", "abandon"):
+        plan_cmd = plan_steps.add_parser(step)
+        plan_cmd.add_argument("id", help="the owner-local task reference")
+        plan_cmd.add_argument("--folder", help="the owner-local task folder")
+        plan_cmd.add_argument("--json", action="store_true")
+        plan_cmd.set_defaults(fn=planning.cmd_planning)
+        if step in ("show", "submit", "review"):
+            plan_cmd.add_argument("--revision", type=int, required=step != "show")
+        if step == "publish":
+            plan_cmd.add_argument("--file", required=True, help="UTF-8 Markdown file, or - for standard input")
+        elif step == "submit":
+            plan_cmd.add_argument("--proof", help="the optional supporting proof artifact")
+        elif step == "review":
+            plan_cmd.add_argument("--decision", choices=("proceed", "revise", "needs-decision"), required=True)
+            plan_cmd.add_argument("--reason", required=True)
+        elif step == "rebrief":
+            plan_cmd.add_argument("--plan", required=True, help="the approved revision this Worker was held for")
+            plan_cmd.add_argument("--prompt", required=True, help="the updated Worker brief")
+        elif step == "abandon":
+            plan_cmd.add_argument("--reason", required=True, help="why the prior approved result still applies")
     c = cmd("start", cmd_start, "start a task's agent (no tab: an hc child of the space's coordinator)")
     agent_opts(c)
     c.add_argument("--space")
@@ -360,6 +388,7 @@ def main():
     c = cmd("review-finish", review_attempts.cmd_finish, "record a collected round and retire its exact ordinary reviewer")
     c.add_argument("--attempt", required=True)
     c.add_argument("--report", required=True, help="the findings in a line")
+    c.add_argument("--decision", choices=("proceed", "revise"), help="verdict for a reviewed plan revision")
     cmd("review-more", cmd_review_more, "the Assistant gives a task one more review round, once all are used (never its own agent)")
     c = cmd("status", cmd_status, "a task's agent says what it's doing now, at the start, each natural step and at least every 5 minutes: status 4 \"Fixing the two failing tests\" --done 40 --left 5m")
     c.add_argument("text", help=f"what it is doing, at most {LINE_MAX} characters (longer is cut at a word)")

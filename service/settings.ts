@@ -16,7 +16,7 @@ import * as APc from "../core/autopilot.js";
 import { PROFILE_ROLES, PROFILE_APPROVALS, roleProfileId, selectedRoleProfile } from "../core/role-profiles.js";
 import type { SettingRow, SettingSection } from "../web/shared/types.ts";
 
-const { TASK_ROWS, DEFAULTS, wordFor, valueFor, ROLES: CORE_ROLES, NOTES: CORE_NOTES, ABOUT, BACKUP, REACTIONS, SUGGESTIONS, FEEDBACK, feedbackRepo, upgradeReactions, BASE, BRANCH, branchPattern, MACHINES, OLD_NAMES, SECTIONS,
+const { TASK_ROWS, PLANNER_ROWS, plannerRows, DEFAULTS, wordFor, valueFor, ROLES: CORE_ROLES, NOTES: CORE_NOTES, ABOUT, BACKUP, REACTIONS, SUGGESTIONS, FEEDBACK, feedbackRepo, upgradeReactions, BASE, BRANCH, branchPattern, MACHINES, OLD_NAMES, SECTIONS,
   WEB, modelLabel, roleSel, otherCli, otherCliWords, homeAbout, webState, fromWord, LOADING_AGENTS, RESET, machineLabel } = C as any;
 const AP = APc as any;
 /** Autopilot as Everywhere has it now (herdr-task's view: what Settings keeps, else what it kept before, else the
@@ -50,6 +50,7 @@ const CAPS = [0, 1, 2, 4, 8, 16, 32];
 const FIELDS = ["start_memory", "start_load", "start_disk", "low_priority", "worker_memory"];
 const MACHINE_DEFAULTS: Record<string, unknown> = { ...HOLD, low_priority: true, worker_memory: 0 };
 const ON = (v: unknown) => (v ? "on" : "off");
+const EDITABLE_ROWS = [...TASK_ROWS, ...PLANNER_ROWS];
 
 export { PUSH, pushBody };
 // A remote role edit may wait behind other pushes. Check the core again on
@@ -109,7 +110,7 @@ export class Settings {
   private pick(scope: string | null, section: string, field: string | null) {
     const profiled = PROFILE_ROLES.includes(section) && field === null || section === 'approvals' && field !== null && PROFILE_APPROVALS.includes(field);
     const profile = profiled ? selectedRoleProfile(this.file, scope) : null;
-    if (profile) {
+    if (profile && (section === 'approvals' || Object.hasOwn(profile.roles, section))) {
       const value = section === 'approvals' ? profile.approvals[field!] ?? null : profile.roles[section];
       return { value, own: false, parent: value, level: 'everywhere', machine: null };
     }
@@ -170,7 +171,7 @@ export class Settings {
       this.homes = readJson(HOME_ROUND)?.machines ?? {};
     }
     const out: SettingSection[] = [];
-    for (const s of [null, ...spaces]) out.push(this.agents(s), this.tasks(s), ...(pilot ? [this.pilot(s, pilot.everywhere, pilot.trigger)] : []));
+    for (const s of [null, ...spaces]) out.push(this.agents(s), this.tasks(s), this.planner(s), ...(pilot ? [this.pilot(s, pilot.everywhere, pilot.trigger)] : []));
     // Machines, as the window's page: the limits for every machine, then each machine's block
     out.push({ name: title("machines"), level: "all", rows: [null, LOCAL, ...machines].flatMap((m) => this.machines(m)) });
     out.push(this.web(typeof web === "string" ? { on: true, link: web, why: null } : web ?? { on: true, link: null, why: "Tailscale isn't running here" }));
@@ -267,11 +268,9 @@ export class Settings {
     return { name: title("agents"), level: scope ?? "all", rows };
   }
 
-  private tasks(s: Scope | null): SettingSection {
+  private choiceRows(s: Scope | null, rows: any[]): SettingRow[] {
     const scope = s?.id ?? null;
-    // Must fix shows only while there is a review
-    const rounds = Number(this.pick(scope, "tasks", "review_rounds").value) || 0;
-    const rows: SettingRow[] = TASK_ROWS.filter(([, field]: any) => field !== "must_fix" || rounds > 0).map(([section, field, label, choices]: any) => {
+    return rows.map(([section, field, label, choices]) => {
       const p = this.pick(scope, section, field);
       const words = (v: any) => wordFor(choices, v);
       const key = `${section}.${field}`;
@@ -280,6 +279,22 @@ export class Settings {
         // a count: the window's − and + (Tasks at once)
         : { label, key, value: String(p.value), steps: range(choices.min, choices.max, 1, String), hint: ABOUT[key], ...this.follows(s, p, String, section, field) };
     });
+  }
+
+  private planner(s: Scope | null): SettingSection {
+    const scope = s?.id ?? null;
+    const planning = {
+      enable_spec: this.pick(scope, "planning", "enable_spec").value,
+      review_rounds: this.pick(scope, "planning", "review_rounds").value,
+    };
+    return { name: title("planner"), level: scope ?? "all", rows: this.choiceRows(s, plannerRows(planning)) };
+  }
+
+  private tasks(s: Scope | null): SettingSection {
+    const scope = s?.id ?? null;
+    // Must fix shows only while there is a review
+    const rounds = Number(this.pick(scope, "tasks", "review_rounds").value) || 0;
+    const rows = this.choiceRows(s, TASK_ROWS.filter(([, field]: any) => field !== "must_fix" || rounds > 0));
     // Base branch, a space's only (as the window's): its box, empty for the branch the folder has checked out
     if (s) {
       const p = this.pick(scope, "tasks", "base");
@@ -431,7 +446,7 @@ export class Settings {
     const [section, field] = key.split(".");
     if (roleProfileId(file, space) !== null && (section === "role" || section === "approvals" && PROFILE_APPROVALS.includes(field)))
       throw new Error("Edit the assigned Agent Profile in Herdr's Agents menu.");
-    const task = TASK_ROWS.find(([s, f]: any) => `${s}.${f}` === key);
+    const choice = EDITABLE_ROWS.find(([s, f]: any) => `${s}.${f}` === key);
     if (machine !== null || key.startsWith("machine.")) {
       if (!key.startsWith("machine.")) throw new Error("That setting can't be changed here.");
       const layer = machine ? ((next.machines ??= {})[machine] ??= {}) : (next.everywhere ??= {});
@@ -457,8 +472,8 @@ export class Settings {
         if (Object.keys(m).length) layer.machine = m; else delete layer.machine;
       }
       if (machine && !Object.keys(layer).length) delete next.machines[machine];
-    } else if (task) {
-      const [, , , choices] = task;
+    } else if (choice) {
+      const [, , , choices] = choice;
       let value = word === null ? null : valueFor(choices, word);
       if (value === undefined || (typeof value === "number" && !Number.isFinite(value))) throw new Error("Not one of its choices.");
       if (!Array.isArray(choices) && value !== null) value = Math.max(choices.min, Math.min(choices.max, Math.round(value)));

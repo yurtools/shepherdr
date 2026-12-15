@@ -103,7 +103,14 @@ def evidence(s, t):
     main, out = s.loc["folder"], {"summary": t.get("summary"), "details": t.get("details"), "proof": t.get("proof") or find_proof(s, t)}
     out["artifacts"] = task_artifacts(s, t, out["proof"])
     from .decisions import decision
+    from . import planning
     out.update(decision(s, t))
+    draft = planning.summary(s, t, body=True)
+    if draft is not None:
+        out["planning"] = draft
+    if planning.kind(t) in planning.DOCUMENT_KINDS:
+        out.update(git=False, commits={"count": 0, "list": []}, diff=None, checks=checks_of(t))
+        return out
     commits, files = [], {}
     fmt = "--format=%h%x09%s"
     if s.loc["kind"] != "repo":

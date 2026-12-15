@@ -18,7 +18,7 @@ import { ArtifactFrame } from '@plugins/artifacts/client.tsx'
 // the card's words, the summary's cut and the details as bullets: the window's own (core/accept.js)
 import * as A from '@core/accept.js'
 import { inReviewScope, reviewBatch, reviewKey, reviewLabel, reviewEligible, activeReviewSelection, reviewResultsLine, retryableReview } from '@core/review.js'
-import type { Place, Task } from '@shared/types.ts'
+import type { Place, Task, TaskPlanning } from '@shared/types.ts'
 import { HeadButton } from '../ui.tsx'
 
 type Evidence = {
@@ -36,13 +36,20 @@ type Evidence = {
   decision_token?: string
   decision_error?: string | null
   merges?: boolean
+  planning?: TaskPlanning & {
+    body?: string
+    approval?: { source?: string }
+    review?: { revision: number; decision: 'proceed' | 'revise' | 'needs-decision'; reason: string }
+    hold?: { ref: string }
+    abandoned?: { reason: string }
+  }
 }
 type Shown = { status?: string; deferred_ready_at?: number; ready_at?: number; ref: string; title: string; state: string; status_text?: string; accepted_at?: number; evidence?: Evidence }
 
 // Which task's card is open (one at a time): a small store of its own, so any row or header can open it.
 let open: string | null = null
 const listeners = new Set<() => void>()
-export const openAccept = (task: string) => {
+export const openAccept = (task: string, documentOnly = false) => {
   const { snap } = getState()
   if (!snap) return
   const row = taskOf(snap,task)
@@ -50,7 +57,7 @@ export const openAccept = (task: string) => {
   if (!row || !currentTask(row)) return setUI({taskError:"Task data is stale. Refresh before reviewing."})
   const route = taskRoute(snap, task)
   if (!route.place) return setUI({ taskError: route.error })
-  if (!openTask(task)) return
+  if (!documentOnly && !openTask(task)) return
   open = task; for (const f of listeners) f()
 }
 const close = () => { open = null; for (const f of listeners) f() }
@@ -172,13 +179,17 @@ function IndividualAcceptCard() {
   if (!task) return null
   const ready = t?.state === 'ready' && (!t.status || ['ready', 'deferred'].includes(t.status))
   const e = t?.evidence ?? {}
+  const plan = e.planning ?? ownerTask?.planning
+  const document = A.planningNeedsReview(plan)
+  const reviewReason = A.planningReviewReason(plan)
   const actionCurrent = snapshotFresh && !!ownerTask && !ownerTask.readError && loaded?.revision === ownerTask.readRevision
   // its proof as the app knows it, to draw in the card; one it doesn't know (yet) stays a row that opens it
   const candidate = e.proof ? findArtifact(artifacts, e.proof.id, machine) : undefined
-  const proofArt = candidate?.place ? candidate : null
+  const proofArt = !document && candidate?.place ? candidate : null
 
   const accept = async () => {
-    if (!ready || busy || locked.current || !e.decision_token || e.decision_error || !ownerTask || !currentTask(ownerTask) || loaded?.revision !== ownerTask.readRevision) { setError('Task changed. Close and review its current evidence.'); return }
+    if (!ready || busy || locked.current || !e.decision_token || e.decision_error || !A.canAcceptEvidence(e, plan)
+      || !ownerTask || !currentTask(ownerTask) || loaded?.revision !== ownerTask.readRevision) { setError('Task changed. Close and review its current evidence.'); return }
     locked.current = true
     setBusy(true); setError(null); setAccepting(task, true)
     try {
@@ -212,14 +223,26 @@ function IndividualAcceptCard() {
   // what follows the summary (and the proof, when it shows in the card)
   const rest = (
     <>
-      <Section label={A.ACCEPT.changes}><Changes e={e} /></Section>
-      <Section label={A.ACCEPT.checks}>
-        <p className="flex items-center gap-2">
-          {e.checks && e.checks.state !== 'none' ? <span className={clsx('size-[7px] shrink-0 rounded-full', CHECK[e.checks.state])} /> : null}
-          <span className={clsx(!e.checks || e.checks.state === 'none' ? 'text-fg3' : '')}>{e.checks?.text ?? A.ACCEPT.noChecks}</span>
-        </p>
-      </Section>
-      {proofArt ? null : (
+      {plan && A.planningName(plan) ? (
+        <Section label={A.planningHeading(plan)!}>
+          <p className="text-sm text-fg2">{A.planningStatus(plan)}</p>
+          {A.planningReferences(plan).map(reference => <p key={reference} className="text-sm text-fg2">{reference}</p>)}
+          {reviewReason ? <p className="text-sm text-fg2">{reviewReason}</p> : null}
+          <div data-selectable className="whitespace-pre-wrap [overflow-wrap:anywhere]">{A.planningHasBody(e.planning) ? e.planning?.body : 'The document revision is unavailable.'}</div>
+        </Section>
+      ) : null}
+      {document ? null : (
+        <>
+          <Section label={A.ACCEPT.changes}><Changes e={e} /></Section>
+          <Section label={A.ACCEPT.checks}>
+            <p className="flex items-center gap-2">
+              {e.checks && e.checks.state !== 'none' ? <span className={clsx('size-[7px] shrink-0 rounded-full', CHECK[e.checks.state])} /> : null}
+              <span className={clsx(!e.checks || e.checks.state === 'none' ? 'text-fg3' : '')}>{e.checks?.text ?? A.ACCEPT.noChecks}</span>
+            </p>
+          </Section>
+        </>
+      )}
+      {proofArt || document && !e.proof ? null : (
         <Section label={A.ACCEPT.proof}>
           {e.proof ? <ArtifactRow machine={machine} a={e.proof} /> : <p className="text-fg3">{A.ACCEPT.noProof}</p>}
         </Section>
@@ -242,13 +265,13 @@ function IndividualAcceptCard() {
   )
 
   return (
-    <Dialog title={settled ? ref : A.ACCEPT.title(ref)} sub={t?.title ?? named ?? ''} closer wide large={!!proofArt} onCancel={cancel} safe
+    <Dialog title={document ? `${A.planningName(plan)} · ${ref}` : settled ? ref : A.ACCEPT.title(ref)} sub={t?.title ?? named ?? ''} closer wide large={!!proofArt} onCancel={cancel} safe
       cancel={settled ? A.ACCEPT.close : A.ACCEPT.cancel}
-      foot={t && (error || settled) ? (
+      foot={t && (error || settled && !document || ready && !actionCurrent) ? (
         <>
           {!actionCurrent && t && ready ? <p role="status" className="text-need-fg">Task data changed or is stale. Close and review its current evidence.</p> : null}
       {error ? <p role="alert" className="text-need-fg">{error}</p> : null}
-          {settled ? (
+          {settled && !document ? (
             <p className="flex items-center gap-2 text-fg"><span className={clsx('size-[7px] shrink-0 rounded-full', t.state === 'done' ? 'bg-ready' : 'bg-fg3')} />{A.whereNow(t)}</p>
           ) : null}
         </>
@@ -256,9 +279,9 @@ function IndividualAcceptCard() {
       // Accept shows while it is read too, not yet pressable; once settled only Close is left
       buttons={settled ? null : <>
         <button className="px-3 py-2 text-fg2" disabled={!ready || busy || !actionCurrent} onClick={() => later(t?.status === 'deferred')}>{t?.status === 'deferred' ? 'Restore to review' : 'Later'}</button>
-        <Primary disabled={!ready || busy || !actionCurrent || !e.decision_token || !!e.decision_error} onClick={accept}>{busy ? A.ACCEPT.accepting : A.acceptLabel(e)}</Primary>
+        <Primary disabled={!ready || busy || !actionCurrent || !e.decision_token || !!e.decision_error || !A.canAcceptEvidence(e, plan)} onClick={accept}>{busy ? A.ACCEPT.accepting : e.planning ? A.acceptLabel(e) : A.acceptLabel({ ...e, planning: plan })}</Primary>
       </>}>
-      {t ? <p className="py-2 text-sm text-fg2">{e.decision_error || A.consequence(e)}{t.status === 'deferred' ? ' Deferred · still Ready and unaccepted.' : ''}</p> : null}
+      {t && (ready || !document) ? <p className="py-2 text-sm text-fg2">{e.decision_error || A.consequence(e)}{t.status === 'deferred' ? ' Deferred · still Ready and unaccepted.' : ''}</p> : null}
       {!t ? (
         <div className="pt-2 pb-1"><p className={error ? 'text-need-fg' : 'text-fg3'} role={error ? 'alert' : undefined}>{error ?? A.ACCEPT.reading}</p></div>
       ) : proofArt ? (
@@ -357,11 +380,12 @@ function BatchReview() {
             <input aria-label={`Select ${x.ref}`} type="checkbox" className="mt-1 size-4 shrink-0" disabled={busy || !eligible(x) || !!result && result.state !== 'refused'} checked={selected.has(key)} onChange={() => select(old => { const next = new Set(old); next.has(key) ? next.delete(key) : next.add(key); return next })} />
             <div className="flex min-w-0 flex-1 flex-col gap-1 text-sm">
               <strong>{x.ref} · {x.title ?? x.name}</strong>
-              <p>{A.acceptLabel(x.evidence)}{x.evidence?.merges ? ` → ${x.evidence.destination}` : ' · record completed output'}</p>
+              <p>{A.planningNeedsReview(x.evidence?.planning) ? A.planningHeading(x.evidence?.planning)
+                : `${A.acceptLabel(x.evidence)}${x.evidence?.merges ? ` → ${x.evidence.destination}` : ' · record completed output'}`}</p>
               <p className="text-fg2">{x.evidence?.checks?.text ?? x.error}</p>
               {x.evidence?.decision_error ? <p className="text-need-fg">{x.evidence.decision_error}</p> : null}
               {result ? <p role="status" className={result.state === 'refused' ? 'text-need-fg' : 'text-fg'}>{result.state === 'refused' ? 'Refused: ' : result.state === 'waiting' ? 'Waiting: ' : 'Success: '}{result.text}</p> : null}
-              <div className="flex flex-wrap gap-3"><button disabled={busy} onClick={() => openAccept(x.webId)}>Evidence & proof</button>
+              <div className="flex flex-wrap gap-3"><button disabled={busy} onClick={() => openAccept(x.webId, A.planningNeedsReview(x.evidence?.planning))}>{A.planningNeedsReview(x.evidence?.planning) ? `Review ${A.planningName(x.evidence?.planning)!.toLowerCase()}` : 'Evidence & proof'}</button>
                 {x.deferred ? <button disabled={busy} onClick={async () => { try { await act({ type: 'later', task: x.webId, restore: true,featureOwner:x.featureOwner,taskKey:x.taskKey,readRevision:x.readRevision } as never); void refresh() } catch (e) { setResults(old => [...old.filter(r => r.key !== key), { key, state: 'refused', text: String((e as Error)?.message ?? e) }]) } }}>Restore to review</button> : null}</div>
             </div>
           </div>

@@ -163,6 +163,10 @@ def running_count(s, skip=None):
 def queue_reason(s, task):
     """Why a start has to wait, in plain words: "after HAT-3, vm-b:WEB-5", "3 tasks are running
     here" or its machine too busy ("vm-a's memory is 92% full", HERD-40); None when it can go."""
+    from .planning import implementation_problem
+    planned = implementation_problem(s, task)
+    if planned:
+        return planned
     refresh_ext(s, task)
     wait = [f"{s.prefix}-{i}" for i in waiting_for(s, task)] + waiting_ext(task)
     if wait:

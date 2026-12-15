@@ -23,6 +23,7 @@ export async function reviewBatch(selected, accept, report = (_results) => {}) {
   for (const item of selected.map(x => ({ ...x, evidence: { ...x.evidence } }))) {
     let result;
     try {
+      if (planningDocument(item)) throw new Error('Open the document to review and accept its revision.');
       if (!item.evidence?.decision_token) throw new Error('Refresh and review this task first.');
       const out = await accept(item, results.filter(r => r.state === "success").map(r => r.out?.accept_receipt?.token).filter(Boolean));
       result = { key: reviewKey(item), ref: item.ref, state: out.state === 'done' ? 'success' : 'waiting', text: out.state === 'done' ? 'Completed' : 'Accepted; waiting for merge', out };
@@ -33,7 +34,8 @@ export async function reviewBatch(selected, accept, report = (_results) => {}) {
 }
 
 // Both clients offer the same checked selections; deferred rows are never selected by Select all.
-export const reviewEligible = (x) => ['ready', 'deferred'].includes(x.status) && !x.error && !!x.evidence?.decision_token && !x.evidence.decision_error && !['failed', 'unknown'].includes(x.evidence?.checks?.state);
+const planningDocument = (x) => ["spec", "plan"].includes((x.evidence?.planning ?? x.planning)?.kind);
+export const reviewEligible = (x) => !planningDocument(x) && ['ready', 'deferred'].includes(x.status) && !x.error && !!x.evidence?.decision_token && !x.evidence.decision_error && !['failed', 'unknown'].includes(x.evidence?.checks?.state);
 export const activeReviewSelection = (items) => new Set(items.filter(x => !x.deferred && reviewEligible(x)).map(reviewKey));
 
 export const reviewResultsLine = (results) => [

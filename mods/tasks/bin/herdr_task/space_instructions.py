@@ -5,7 +5,7 @@ import os
 import re
 from .base import Fail
 from .settings import read_settings, TEMPLATES, bare
-ROLES=('coordinator','feature','worker','reviewer')
+ROLES=('coordinator','feature','worker','reviewer','planner')
 def space_instructions(role, space, s=None, cfg=None):
     role='coordinator' if role=='assistant' else role
     if role not in ROLES:return ''

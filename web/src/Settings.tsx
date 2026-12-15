@@ -467,6 +467,7 @@ const ICONS: Record<string, ComponentType<{ className?: string }>> = {
   'Private instructions': PlanIcon,
   Agents: ModelIcon,
   Tasks: TasksIcon,
+  Planner: PlanIcon,
   'Task IDs': TasksIcon,
   Autopilot: AutopilotIcon,
   'Time zone': ClockIcon,
@@ -658,6 +659,10 @@ function Control({ row, phone, set, edit, level }: { row: SettingRow; phone: boo
   // on or off: the window's switch (its words On/Off or on/off), greyed where it can't flip now (an add-on another needs)
   if (onOff) {
     const [yes, no] = /^on$/i.test(options[0]) ? options : [options[1], options[0]]
+    if (row.key === 'planning.require_plan') {
+      return <input type="checkbox" aria-label={row.label} checked={row.value === yes} disabled={row.disabled}
+        onChange={(e) => set(e.currentTarget.checked ? yes : no)} className="size-[18px] accent-accent" />
+    }
     const sw = <Switch label={row.label} on={row.value === yes} disabled={row.disabled} onChange={(on) => set(on ? yes : no)} />
     // Home Assistant's Make home space, beside its switch
     return row.extra ? <span className="flex items-center gap-2.5"><Ghost onClick={() => setExtra(row.extra!.key)}>{row.extra.label}</Ghost>{sw}</span> : sw
@@ -679,7 +684,8 @@ function CopyButton({ text }: { text: string }) {
 const follows = (row: SettingRow, value: string) => (row.key !== 'backup.agent' && row.inherits && value === row.inherits.value ? null : value)
 
 /** the rows whose few short choices sit side by side, as the window's segmented controls */
-const SEGMENTS = new Set(['notify', 'tasks.merge', 'tasks.review_rounds', 'tasks.must_fix', 'tasks.archive_after', 'autopilot.events'])
+const SEGMENTS = new Set(['notify', 'tasks.merge', 'tasks.review_rounds', 'tasks.plan_review_rounds', 'tasks.must_fix',
+  'tasks.archive_after', 'planning.spec_approval', 'planning.approve', 'planning.review_rounds', 'planning.must_fix', 'autopilot.events'])
 
 /** a page's settings: its rows under their group's heading (Tasks, Coordinators, Reviewer), and what it notes under them */
 function PageBody({ page, phone, set, refused, clear, hint }: { page: Page; phone: boolean; set: (key: string, value: string | null) => void; refused: (key: string) => string | undefined; clear: (key: string) => void; hint?: string }) {

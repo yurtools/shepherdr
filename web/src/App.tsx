@@ -11,6 +11,7 @@ import { attentionCounts } from './attention.ts'
 import clsx from 'clsx'
 import { Fragment, useEffect, useRef, useState, type KeyboardEvent as ReactKeyboardEvent, type PointerEvent, type ReactNode, type RefObject } from 'react'
 import {
+  act,
   agentChat,
   closePane,
   focusPane,
@@ -44,6 +45,7 @@ import { PANE_MIN } from './panes.ts'
 import { ChatColumn, Frame, PanelColumn, PlacesColumn, PlacesToggle } from './Frame.tsx'
 import { PanelSheet, TabBody, TaskPanel, TaskTabs } from './Panel.tsx'
 import { openAccept, useAccepting, ReviewReady } from './screens/Accept.tsx'
+import { planningActionLabel } from '@core/accept.js'
 import * as TK from '@core/tasks.js'
 import { usageText, usageHelp, useUsageExpiry } from './task-usage.ts'
 
@@ -328,6 +330,40 @@ function PlaceColumn({ place, pane }: { place: Place; pane?: number }) {
   return place.id ? <SpaceColumn place={place} pane={pane} /> : <NoSpaces />
 }
 
+function MakeSpec({ chat, scope }: { chat?: string | null; scope?: Place['reviewScope'] }) {
+  const snap = useSnap();
+  const request = useRef<{ key: string; id: string } | null>(null);
+  const [sending, setSending] = useState(false);
+  const [error, setError] = useState('');
+  const feature = scope?.kind === 'feature' && !scope.machine && scope.feature;
+  const space = scope?.space;
+  const enabled = snap?.settings?.find(section => section.level === space && section.name === 'Planner')?.rows
+    .find(row => row.key === 'planning.enable_spec')?.value;
+  if (!feature || !space || !chat || !/^t:t[0-9a-z]+$/.test(chat) || !['on', 'true'].includes(String(enabled).toLowerCase())) return null;
+  const key = `${space}/${feature}/${chat}`;
+  async function makeSpec() {
+    if (sending || !feature || !space || !chat) return;
+    const id = request.current?.key === key ? request.current.id : crypto.randomUUID();
+    request.current = { key, id };
+    setSending(true);
+    setError('');
+    try {
+      await act({ type: 'make-feature-spec', chat, space, feature, request: id });
+      request.current = null;
+    } catch (e) {
+      setError(e instanceof Error ? e.message : 'Spec request unavailable.');
+    } finally {
+      setSending(false);
+    }
+  }
+  return <span className="flex min-w-0 flex-col items-start gap-1">
+    <button type="button" disabled={sending} onClick={() => void makeSpec()} className="rounded-md bg-bubble px-2 py-1 text-sm whitespace-nowrap disabled:opacity-50">
+      {sending ? 'Sending…' : 'Make a spec'}
+    </button>
+    {error ? <span className="max-w-48 text-xs text-fg2" role="alert">{error}</span> : null}
+  </span>;
+}
+
 function SpaceColumn({ place, pane }: { place: Place; pane?: number }) {
   const snap = useSnap()!
   const Chat = registry.views.chat
@@ -353,6 +389,7 @@ function SpaceColumn({ place, pane }: { place: Place; pane?: number }) {
           <View key={i} place={place} />
         ))}
         <div className="flex-1" />
+        {tabChat ? <MakeSpec key={tabChat} chat={tabChat} scope={tab?.reviewScope} /> : null}
         {registry.placeHeader.filter((h) => h.order > 10).map(({ View }, i) => (
           <View key={i} place={place} />
         ))}
@@ -503,7 +540,9 @@ function TaskPage({ task, middle, pane }: { task: Task; middle?: boolean; pane?:
   // its accept runs), sized as the header's other buttons; then its tabs (TaskTabs). No Pin here (SHEP-62): the task row's
   // menu pins it
   const sheet = useUI(u => u.sheet)
-  const review = ['ready', 'deferred'].includes(task.status) && !task.archived ? <HeadButton disabled={accepting || stale || !!task.actionError} onClick={() => openAccept(task.id)}>{task.actionError ? 'List ambiguous' : accepting ? 'Accepting…' : 'Review'}</HeadButton> : null
+  const ready = ['ready', 'deferred'].includes(task.status) && !task.archived
+  const planning = planningActionLabel(task.planning, ready)
+  const review = ready || planning ? <HeadButton disabled={accepting || stale || !!task.actionError} onClick={() => openAccept(task.id, !!planning)}>{task.actionError ? 'List ambiguous' : accepting ? 'Accepting…' : planning ?? 'Review'}</HeadButton> : null
   const openTerminal = g?.running && registry.taskPanel.some(item => item.id === 'terminal') ? () => {
     if (pane !== undefined) paneToPanel(pane, 'terminal')
     openItem('terminal')
@@ -925,7 +964,10 @@ function PhoneHome({ snap }: { snap: Snapshot }) {
           )
         }
       />
-      {tab === 'chat' && place.id && (!selectedTab || selectedTab.reviewScope) ? <div className="flex shrink-0 px-4 py-1"><ReviewReady place={place} scope={selectedTab?.reviewScope ?? place.reviewScope} /></div> : null}
+      {tab === 'chat' && place.id && (!selectedTab || selectedTab.reviewScope) ? <div className="flex shrink-0 gap-2 px-4 py-1">
+        {tabChat ? <MakeSpec key={tabChat} chat={tabChat} scope={selectedTab?.reviewScope} /> : null}
+        <ReviewReady place={place} scope={selectedTab?.reviewScope ?? place.reviewScope} />
+      </div> : null}
       {tab === 'chat' && !place.id ? (
         <NoSpaces />
       ) : tab === 'chat' ? (

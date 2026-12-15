@@ -143,6 +143,40 @@ test("Branch names (#570): Everywhere's or a space's own pattern, checked before
   expect(JSON.parse(readFileSync(file, "utf8")).spaces.sp6.tasks).toBeUndefined();
 });
 
+test("Temporary folder validates, inherits, resets, and mirrors the override for the owning machine", async () => {
+  const previous = readFileSync(file);
+  try {
+    writeFileSync(file, "{}");
+    const s = new Settings();
+    s.start();
+    const space = { id: "peer/sp", name: "API", machine: "peer", folder: "/api" };
+    const row = (level: string) => s.sections(null, [space], ["peer"])
+      .find((section) => section.name === "Storage" && section.level === level)!.rows[0];
+    expect(row("all")).toMatchObject({ key: "storage.temp_folder", label: "Temporary folder", value: "", text: true, placeholder: "System temporary folder" });
+    s.set("storage.temp_folder", " /global scratch ", "all");
+    expect(row(space.id)).toMatchObject({ value: "/global scratch", from: "Everywhere" });
+    s.set("storage.temp_folder", "~/api scratch", space.id, space);
+    const config = JSON.parse(readFileSync(file, "utf8"));
+    expect(JSON.parse((await import("./settings.ts")).pushBody(config, "peer"))).toMatchObject({
+      everywhere: { storage: { temp_folder: "/global scratch" } },
+      spaces: { sp: { storage: { temp_folder: "~/api scratch" } } },
+    });
+    expect(row(space.id)).toMatchObject({ value: "~/api scratch", inherits: { value: "/global scratch", from: "Everywhere" } });
+    expect(row("all").others).toEqual([{ id: space.id, name: "API" }]);
+    for (const invalid of ["relative", "~other/scratch", "/bad\npath", "/bad\0path", "\t/scratch"]) {
+      expect(() => s.set("storage.temp_folder", invalid, space.id, space)).toThrow("Enter an absolute path");
+    }
+    expect(row(space.id).value).toBe("~/api scratch");
+    s.set("storage.temp_folder", "", space.id, space);
+    expect(row(space.id)).toMatchObject({ value: "/global scratch", from: "Everywhere" });
+    expect(JSON.parse(readFileSync(file, "utf8")).spaces[space.id]).not.toHaveProperty("storage");
+    s.set("storage.temp_folder", null, "all");
+    expect(row("all").value).toBe("");
+  } finally {
+    writeFileSync(file, previous);
+  }
+});
+
 test("Autopilot: Everywhere's unless a space sets its own, kept with the rest and sent to its machine", async () => {
   const { pushBody } = await import("./settings.ts");
   const s = new Settings();

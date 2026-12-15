@@ -39,6 +39,7 @@ import { over } from "./over.js";
 import { secretsInit, secretsSection } from "./secrets-section.js";
 import { baseInit, baseRow } from "./base-branch.js";
 import { branchInit, branchRow } from "./branch-names.js";
+import { storageInit, storageSection } from "./storage-section.js";
 import { feedbackInit, feedbackRow, feedbackRepoRow } from "./feedback-repo.js";
 import { autopilotInit, autopilotSection, autopilotFlush } from "./autopilot-section.js";
 import { spaceName } from "./core/spaces.js";
@@ -127,6 +128,7 @@ export default class ShepherdrSettings extends View {
     this.bb = baseInit(this);
     // Tasks > Branch names, Everywhere's or a space's (branch-names.js).
     this.bn = branchInit(this);
+    this.storage = storageInit(this);
     this.fr = feedbackInit(this);
     // Autopilot: one setting for every space, kept by herdr-task (autopilot-section.js).
     this.ap = autopilotInit(this, cx);
@@ -976,6 +978,7 @@ export default class ShepherdrSettings extends View {
     const sectionBody = this.section === "agents" ? this.agents(t, cx)
       : this.section === "tasks" ? this.tasks(t)
       : this.section === "planner" ? this.planner(t)
+      : this.section === "storage" ? storageSection(this, t, page("storage"))
       : this.section === "tooling" ? toolingSection(this, t)
       : this.section === "secrets" ? secretsSection(this, t)
       : this.section === "window" ? layoutSection(this, t)

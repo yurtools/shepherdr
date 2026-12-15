@@ -13,6 +13,7 @@ export const SECTIONS = [
   { id: "agents", title: "Agents", icon: "bot", space: true },
   { id: "tasks", title: "Tasks", icon: "list-checks", space: true },
   { id: "planner", title: "Planner", icon: "file-text", space: true },
+  { id: "storage", title: "Storage", icon: "folder", space: true },
   { id: "tooling", title: "Tooling", icon: "file-text", space: true },
   // Everywhere's heartbeat, schedule and events, and a space's own (core/autopilot.js); a space switches it on in its
   // Assistant's header
@@ -225,6 +226,20 @@ export function chooseModel(menus, permDefault, sel, agent, id) {
   return next;
 }
 
+// ---- Storage ---------------------------------------------------------------------------------------------------
+export const TEMP_FOLDER = {
+  title: "Temporary folder",
+  about: "Where Shepherdr creates temporary task folders on the machine running the task.",
+  system: "System temporary folder",
+  invalid: "Enter an absolute path or a path starting with ~/.",
+};
+
+export function tempFolderPath(value) {
+  if (typeof value !== "string" || /[\x00-\x1f\x7f]/.test(value)) return null;
+  const path = value.trim();
+  return path === "" || path.startsWith("/") || path.startsWith("~/") ? path : null;
+}
+
 // ---- Tasks -----------------------------------------------------------------------------------------------------
 // One line under each row's title (by its key, section.field).
 export const ABOUT = {
@@ -404,6 +419,7 @@ export const ONOFF = [[true, "On"], [false, "Off"]];
 
 export const DEFAULTS = { tasks: { merge: "ask", review_rounds: 0, plan_review_rounds: 0, must_fix: "major", max_running: 10, worktrees: true, archive_after: 7, proof: true }, automations: { enabled: true },
   planning: { require_plan: false, enable_spec: false, spec_approval: "ready", approve: "ask", review_rounds: 0, must_fix: "major", proof: true },
+  storage: { temp_folder: "" },
   agents: { reactions: true, suggestions: true, feedback: true, feedback_repo: "" } };
 
 // [section, field, label, choices | { min, max }]

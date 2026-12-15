@@ -57,14 +57,21 @@ that worker's worktree. See [multiple repositories](workspace.md#changes-across-
 
 ## Where you set them
 
-- **Settings, the level switch.** At the top of each page a space can set its own of (Agents, Tasks, Autopilot,
-  Notify, Secrets): *Applies to: Everywhere ⌄*. The picker lists Everywhere, then every space by machine (a Find box
-  once there are many). Pages that are one for every space (Machines, Window, Web) say so instead.
+- **Settings, the level switch.** Pages with scoped settings (Agents, Tasks, Planner, Storage, Tooling, Autopilot,
+  Notify, Secrets) show *Applies to: Everywhere ⌄* at the top. The picker lists Everywhere, then every space by
+  machine. Pages that are one for every space (Machines, Window, Web) say so instead.
 - **A space's menu › Space settings…** opens Settings on that space, in the window and on the web.
 - **Under each row, in a space:** *Inherited from Everywhere*, or *Set for this space · Reset*. On Everywhere, a row
   that some spaces set their own of says *2 spaces set their own*, which lists them (each opens that space's).
 - **The header's Autopilot switch** turns Autopilot on or off in its space; *Write a heartbeat* opens that space's
   Autopilot page.
+
+## Temporary folder
+
+Set **Storage › Temporary folder** for Everywhere, or select a space to override
+it. Enter an absolute path or one beginning with `~/`, which resolves on the
+machine running the task. Clear the field to inherit the folder from the enclosing
+scope or use the system temporary folder at Everywhere.
 
 ## The audit
 
@@ -88,6 +95,7 @@ that worker's worktree. See [multiple repositories](workspace.md#changes-across-
 | Tasks | Branch names (a pattern: `{n}`, `{key}`, `{slug}`; empty: `task/{n}-{slug}`; a task's own `--branch` wins) | Everywhere, space | A team may name branches after its tickets |
 | Tasks | Run automations | Everywhere, space | Pause one repo's automations |
 | Tasks | When a task starts / finishes | Everywhere, space | Setup and cleanup steps are a repo's |
+| Storage | Temporary folder | Everywhere, space | Where Shepherdr puts temporary task files on the machine running the task |
 | Autopilot | Heartbeat, Schedule, Events | Everywhere, space | Each space works toward its own goal, at its own pace |
 | Autopilot | On or off | Space only | The header's switch: Everywhere never turns a space on |
 | Notify | All / Needs me / Off | Everywhere, space | A busy space can be quiet |

@@ -18,7 +18,7 @@ import type { SettingRow, SettingSection, ToolingEntry } from "../web/shared/typ
 
 const { TASK_ROWS, PLANNER_ROWS, plannerRows, DEFAULTS, wordFor, valueFor, ROLES: CORE_ROLES, NOTES: CORE_NOTES, ABOUT, BACKUP, REACTIONS, SUGGESTIONS, FEEDBACK, feedbackRepo, upgradeReactions, BASE, BRANCH, branchPattern, MACHINES, OLD_NAMES, SECTIONS,
   WEB, modelLabel, roleSel, otherCli, otherCliWords, homeAbout, webState, fromWord, LOADING_AGENTS, RESET, machineLabel,
-  TOOLING, toolingEntry, toolingOwn, toolingRows } = C as any;
+  TOOLING, toolingEntry, toolingOwn, toolingRows, TEMP_FOLDER, tempFolderPath } = C as any;
 const AP = APc as any;
 /** Autopilot as Everywhere has it now (herdr-task's view: what Settings keeps, else what it kept before, else the
  *  defaults): its schedule's words, events, heartbeat words and what wakes it in plain words */
@@ -175,7 +175,7 @@ export class Settings {
       this.homes = readJson(HOME_ROUND)?.machines ?? {};
     }
     const out: SettingSection[] = [];
-    for (const s of [null, ...spaces]) out.push(this.agents(s), this.tasks(s), this.planner(s), this.tooling(s), ...(pilot ? [this.pilot(s, pilot.everywhere, pilot.trigger)] : []));
+    for (const s of [null, ...spaces]) out.push(this.agents(s), this.tasks(s), this.planner(s), this.storage(s), this.tooling(s), ...(pilot ? [this.pilot(s, pilot.everywhere, pilot.trigger)] : []));
     // Machines, as the window's page: the limits for every machine, then each machine's block
     out.push({ name: title("machines"), level: "all", rows: [null, LOCAL, ...machines].flatMap((m) => this.machines(m)) });
     out.push(this.web(typeof web === "string" ? { on: true, link: web, why: null } : web ?? { on: true, link: null, why: "Tailscale isn't running here" }));
@@ -184,6 +184,15 @@ export class Settings {
   private usedBackups: Record<string, string> = {};
   private readAt = 0;
   private homes: Record<string, any> | null = null;
+
+  private storage(scope: Scope | null): SettingSection {
+    const p = this.pick(scope?.id ?? null, "storage", "temp_folder");
+    return { name: title("storage"), level: scope?.id ?? "all", rows: [{
+      key: "storage.temp_folder", label: TEMP_FOLDER.title, value: String(p.value ?? ""), text: true,
+      hint: TEMP_FOLDER.about, placeholder: TEMP_FOLDER.system,
+      ...this.follows(scope, p, String, "storage", "temp_folder"),
+    }] };
+  }
 
   private tooling(scope: Scope | null): SettingSection {
     return { name: title("tooling"), level: scope?.id ?? "all", about: TOOLING.description,
@@ -534,6 +543,10 @@ export class Settings {
       if (value === undefined || (typeof value === "number" && !Number.isFinite(value))) throw new Error("Not one of its choices.");
       if (!Array.isArray(choices) && value !== null) value = Math.max(choices.min, Math.min(choices.max, Math.round(value)));
       put(section, field, value);
+    } else if (key === "storage.temp_folder") {
+      const path = tempFolderPath(word ?? "");
+      if (path === null) throw new Error(TEMP_FOLDER.invalid);
+      put(section, field, path || null);
     } else if (key === "tasks.base") {
       // a space's own (the service checked the branch is there first); empty: back to the folder's branch
       if (!space) throw new Error("A base branch is set per space.");

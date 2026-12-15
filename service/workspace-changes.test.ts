@@ -84,10 +84,21 @@ test('a persisted folder change between editing and committing cancels the old c
  h.setRoots({'space-a':'/replacement'});h.view.commit(h.cx);await h.settle();
  expect(h.calls.some((c:any)=>JSON.parse(c[1][2]).command==='commit')).toBe(false);
 });
-test('partial discovery stays stale and retries discovery instead of clearing with cached roots',async()=>{
- const h=harness();await h.settle();h.setBackend((p:any)=>response(p.folder,[repo('/projects/a')],{partial:true,warnings:['Discovery limited'],discoveryWarnings:['Discovery limited']}));
- h.view.refresh(h.cx,true);await h.settle();h.view.refresh(h.cx);await h.settle();expect(h.view.context.snapshot.error).toContain('Discovery limited');
- expect(h.view.repos).toHaveLength(2);expect(JSON.parse(h.calls.at(-1)[1][2]).known).toBeUndefined();
+test('a bounded first scan shows verified diffs, retains its warning on polls, and blocks commits',async()=>{
+ const h=harness();
+ h.setBackend((p:any)=>p.command==='diff'?preview(p,['+visible edit']):response(p.folder,[repo('/projects/a')],p.known?{}:
+   {partial:true,warnings:['Discovery limited'],discoveryWarnings:['Discovery limited']}));
+ await h.settle();
+ expect(h.view.repos.map((r:any)=>r.root)).toEqual(['/projects/a']);
+ h.view.refresh(h.cx);await h.settle();expect(JSON.parse(h.calls.at(-1)[1][2]).known).toEqual(['/projects/a']);
+ h.view.select('/projects/a',h.cx);h.type('Keep draft');h.view.pick('/projects/a','same.txt',h.cx);await h.settle();
+ expect(h.view.rows.map((r:any)=>r.text)).toEqual(['visible edit']);
+ reset();h.view.render(h.cx);
+ expect(byId('changes-discovery-note').kids).toContain('Discovery limited');
+ expect(handler(byId('changes-commit'),'on_click')).toBeUndefined();
+ h.view.commit(h.cx);await h.settle();
+ expect(h.calls.some((c:any)=>JSON.parse(c[1][2]).command==='commit')).toBe(false);
+ expect(h.value).toBe('Keep draft');
 });
 test('changed repositories appear before clean groups',async()=>{
  const h=harness();await h.settle();h.setBackend(()=>response('/projects',[{...repo('/projects/clean'),count:0,files:[]},repo('/projects/changed')]));

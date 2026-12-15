@@ -423,12 +423,13 @@ also have their own groups. Untracked nested repositories are excluded from pare
 staging. Already-staged embedded repositories require reviewing the parent's index
 before committing. Failed commits can leave files staged, as with ordinary Git.
 
-Changes refresh every ten seconds; discovery runs every minute or immediately with
-**Refresh**. Discovery does not follow directory symlinks and skips `.git`, dependency,
-cache and build folders. It is bounded to six levels, 4,000 directories and 50
-repositories; incomplete discovery is reported. Narrow the space folder to discover
-more repositories. Parent staging excludes embedded repos even when discovery skips
-their dependency/build folders. The list shows up to
+Changes refresh every ten seconds. Discovery runs every minute or immediately with
+**Refresh**. It searches nested folders up to its time, 24,000-directory and
+50-repository limits. Discovery skips directory symlinks and `.git`, dependency,
+cache and build folders. If discovery reaches a limit, the panel shows the
+repositories it verified with a notice and requires a complete scan before committing.
+Parent staging excludes embedded repos even when discovery skips their dependency
+or build folders. The list shows up to
 1,000 changed files across repositories; previews are bounded to 1,500 lines.
 
 Python 3 and Git must be available on the space's machine. Remote reads and commits

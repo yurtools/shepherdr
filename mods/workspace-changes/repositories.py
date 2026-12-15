@@ -15,7 +15,7 @@ from collections import deque
 READ = ["--no-optional-locks", "-c", "core.fsmonitor=false", "-c", "diff.autoRefreshIndex=false"]
 SKIP = {".git", ".hg", ".svn", "node_modules", "vendor", ".venv", "venv", "target", "dist", "build",
         ".terraform", ".gradle", "__pycache__", ".cache", ".next", ".idea", ".yarn", ".pnpm-store"}
-MAX_DEPTH, MAX_DIRS, MAX_REPOS, MAX_FILES = 6, 4000, 50, 1000
+MAX_DIRS, MAX_REPOS, MAX_FILES = 24000, 50, 1000
 MAX_BYTES = 2_000_000
 
 
@@ -123,13 +123,13 @@ def discover(folder):
     enclosing = top(folder)
     if enclosing:
         roots.add(enclosing)
-    queue, visited = deque([(folder, 0)]), 0
+    queue, visited = deque([folder]), 0
     deadline = time.monotonic() + 8
     while queue:
-        if visited >= MAX_DIRS or len(roots) >= MAX_REPOS or time.monotonic() > deadline:
+        if len(roots) >= MAX_REPOS or time.monotonic() > deadline:
             warnings.append("Repository discovery limited; narrow the space folder for more results")
             break
-        path, depth = queue.popleft(); visited += 1
+        path = queue.popleft(); visited += 1
         if os.path.lexists(os.path.join(path, ".git")):
             found = top(path)
             if found == path:
@@ -146,10 +146,12 @@ def discover(folder):
                         break
                     if entry.name not in SKIP and entry.is_dir(follow_symlinks=False):
                         children.append(entry.path)
-            if depth < MAX_DEPTH:
-                queue.extend((p, depth + 1) for p in sorted(children))
-            elif children:
-                warnings.append("Discovery stops at six directory levels")
+            # Bound the pending queue too. Finish inspecting the directories
+            # already admitted, including repositories deeper in the tree.
+            remaining = MAX_DIRS - visited - len(queue)
+            if len(children) > remaining:
+                warnings.append("Repository discovery limited; narrow the space folder for more results")
+            queue.extend(sorted(children)[:remaining])
         except OSError:
             warnings.append("Some folders could not be scanned")
     return sorted(roots), sorted(set(warnings))

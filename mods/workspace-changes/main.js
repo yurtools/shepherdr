@@ -45,7 +45,9 @@ function snapshotData(data) {
   const roots = new Set(data.roots);
   if (roots.size !== data.roots.length || data.repos.length > roots.size || roots.size > 50) throw Error('Malformed repository inventory');
   let total = 0;
-  const errors = [...data.warnings, ...data.discoveryWarnings];
+  const discovery = new Set(data.discoveryWarnings);
+  const errors = data.warnings.filter(warning => !discovery.has(warning));
+  if ([...discovery].some(warning => !data.warnings.includes(warning))) throw Error('Malformed repository discovery warnings');
   const repos = data.repos.map(r => {
     if (!r || !roots.delete(r.root)) throw Error('Malformed repository inventory');
     if (r.error !== undefined) {
@@ -74,10 +76,10 @@ function snapshotData(data) {
   if (roots.size) errors.push('Incomplete repository inventory');
   // A complete envelope must not contradict itself. A valid partial
   // envelope can establish source identity but cannot establish freshness.
-  if (!data.partial && errors.length) throw Error(errors.join(' · '));
+  if (!data.partial && (errors.length || discovery.size)) throw Error([...errors, ...discovery].join(' · '));
   repos.sort((a, b) => Number(Boolean(b.count)) - Number(Boolean(a.count)) || (a.name ?? '').localeCompare(b.name ?? '') || a.root.localeCompare(b.root));
-  return { data: { repos, roots: [...data.roots].sort(), folderIdentity: data.folderIdentity },
-    error: data.partial ? [...new Set(errors)].join(' · ') || 'Incomplete repository snapshot' : null };
+  return { data: { repos, roots: [...data.roots].sort(), folderIdentity: data.folderIdentity, discoveryWarnings: [...discovery] },
+    error: data.partial && (errors.length || !discovery.size) ? [...new Set(errors)].join(' · ') || 'Incomplete repository snapshot' : null };
 }
 
 export default class WorkspaceChanges extends View {
@@ -255,6 +257,7 @@ export default class WorkspaceChanges extends View {
         return failure(error);
       }
       if (scan) context.scanned = Date.now();
+      else data.discoveryWarnings = lane.good?.data.discoveryWarnings ?? [];
       const contentKey = JSON.stringify(data.repos.map(presentation));
       return verified(data, contentKey, JSON.stringify(data));
     }, delta => this.snapshotChanged(context, delta, cx));
@@ -381,7 +384,7 @@ export default class WorkspaceChanges extends View {
   permitsCommit(guard) {
     const { context, root, repo, message, token, input, diff, diffToken, file } = guard;
     const selectedDiff = this.open?.root === root ? context?.diff : null;
-    return this.valid(context) && context.snapshot.permits(token) && !context.cycle.flight &&
+    return this.valid(context) && context.snapshot.permits(token) && !context.cycle.flight && !context.snapshot.good?.data.discoveryWarnings.length &&
       !!root && !!message && !!repo?.count && this.filter === root && this.input === input &&
       selectedDiff === diff && (!diff || (diff.permits(diffToken) && same(file, this.open))) &&
       this.input.value().trim() === message && same(repo, this.repos.find(r => r.root === root));
@@ -477,7 +480,8 @@ export default class WorkspaceChanges extends View {
   }
   view(cx) {
     const context = this.context, t = theme(), rows = this.listRows(), repo = this.repos.find(r => r.root === this.filter);
-    const guard = this.commitGuard(), enabled = !this.busy && !this.manualShown && context.snapshot.permits(guard.token) && (!guard.diff || guard.diff.permits(guard.diffToken)) && !!repo?.count && !!guard.message;
+    const guard = this.commitGuard(), discoveryWarnings = context.snapshot.good?.data.discoveryWarnings ?? [];
+    const enabled = !this.busy && !this.manualShown && !discoveryWarnings.length && context.snapshot.permits(guard.token) && (!guard.diff || guard.diff.permits(guard.diffToken)) && !!repo?.count && !!guard.message;
     const { add, del, files } = this.summary;
     const statuses = [{ key: 'repositories', label: 'Repositories', ...context.snapshot.status, manual: this.manualShown }];
     if (context.diff) statuses.push({ key: 'diff', label: 'Diff', ...context.diff.status, manual: this.manualShown || context.diff.manual });
@@ -497,6 +501,8 @@ export default class WorkspaceChanges extends View {
         .child(this.button('changes-all', 'All repositories', scoped(cx => this.select('', cx)), t, !this.busy))
         .children(this.repos.map(r => this.button(`repository-${r.root}`, `${r.name} · ${r.branch}`, scoped(cx => this.select(r.root, cx)), t, !this.busy)))))
       .when(!!detail, e => e.child(detail))
+      .when(Boolean(discoveryWarnings.length), e => e.child(div().id('changes-discovery-note').px(10).pb(6)
+        .text_size(11).text_color(t.muted).child(discoveryWarnings.join(' · '))))
       .child(div().flex_1().min_h(54).max_h(Math.max(54, Math.min(300, rows.length * 28))).relative().border_b(1).border_color(t.border)
         .child(div().absolute().inset_0().child(v_virtual_list('changes-repo-files', rows.length, 28, i => this.rowKey(rows[i]),
           range => rows.slice(range.start, range.end).map(r => this.listRow(r, t, cx)))

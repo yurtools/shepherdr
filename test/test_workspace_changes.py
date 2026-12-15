@@ -42,6 +42,28 @@ class WorkspaceChanges(unittest.TestCase):
         for repo, word in [(a, "+alpha"), (b, "+beta")]:
             self.assertIn(word, changes.diff(str(self.folder), str(repo), "same.txt")["lines"])
 
+    def test_deep_workspace_catalog_includes_nested_and_sibling_repos(self):
+        a = self.repo("shallow")
+        b = self.repo("shallow/area/region/product/platform/components/backend/team/repository")
+        c = self.repo("sibling")
+        (a / "same.txt").write_text("shallow edit\n")
+        (b / "same.txt").write_text("nested edit\n")
+        (c / "same.txt").write_text("sibling edit\n")
+        result = changes.snapshot(str(self.folder))
+        self.assertFalse(result["partial"])
+        self.assertEqual({r["root"]: r["count"] for r in result["repos"]}, {str(a): 1, str(b): 1, str(c): 1})
+        self.assertIn("+nested edit", changes.diff(str(self.folder), str(b), "same.txt")["lines"])
+
+    def test_directory_budget_still_reads_queued_repositories(self):
+        a = self.repo("a")
+        self.repo("b/c/d")
+        with patch.object(changes, "MAX_DIRS", 3):
+            result = changes.snapshot(str(self.folder))
+        self.assertTrue(result["partial"])
+        self.assertTrue(result["discoveryWarnings"])
+        self.assertEqual(result["roots"], [str(a)])
+        self.assertEqual([repo["root"] for repo in result["repos"]], [str(a)])
+
     def test_explorer_distinguishes_working_local_and_upstream_files(self):
         root = self.repo("api")
         sibling = self.repo("client")

@@ -73,6 +73,19 @@ it. Enter an absolute path or one beginning with `~/`, which resolves on the
 machine running the task. Clear the field to inherit the folder from the enclosing
 scope or use the system temporary folder at Everywhere.
 
+Each Worker or Planner assignment gets a private folder under the selected
+temporary root and its project name. `herdr-task show` displays the path.
+The assignment's process receives it as `TMPDIR`, `TEMP` and `TMP`. Each
+task review gets a separate subfolder, and retries and resumes keep using the
+assignment's original folder even after the setting changes.
+
+Shepherdr clears its recorded scratch folder after the assignment is done and
+its processes have exited. An open terminal or a detached process using the
+folder delays cleanup. Scratch can hold builds, caches and fixtures. Publish
+proof through the normal artifact workflow so it remains available after
+cleanup. Existing directories without a Shepherdr scratch record require
+manual cleanup.
+
 ## The audit
 
 | Page | Setting | Level | Why |

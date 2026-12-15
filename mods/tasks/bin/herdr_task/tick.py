@@ -431,8 +431,7 @@ def end_done(s, t, report, pressed=False):
 @admission.guard('task-cleanup', 'scheduler', skip=True)
 def end_done_pass(report, folder=None, pressed=False):
     """Every Done task here with agents left ends them (end_done()), and once none is left its
-    worktree goes (tidy_done(), SHEP-161). Cheap when nothing's left: a task is looked at once after
-    each time it became Done, and again only while its worktree is still on disk."""
+    private scratch and eligible worktree go. A held directory is retried on a later pass."""
     ending = lambda t: t.get("state") == "done" and (t.get("ended_at") or 0) <= (t.get("done_at") or 1)
     ended = []
     for p in store_files(folder):

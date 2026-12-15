@@ -437,11 +437,12 @@ def verify_claim(core, attempt, app):
     else:
         task, folder = B.task_record(t['info']['task'])
         RR.old_worker(t, task, folder)
+        return task
 
 
 def launch_arguments(core, attempt, app):
     t, owner = attempt['target'], attempt['owner']
-    verify_claim(core, attempt, app)
+    task = verify_claim(core, attempt, app)
     R.saved_account(t['proof']['record'])
     require(stopped(core, attempt), 'The previous process is not proven stopped.')
     RR.local_population(core, t)
@@ -454,7 +455,6 @@ def launch_arguments(core, attempt, app):
     label_args = [a for key, value in sorted(labels.items()) for a in ('--label', key + '=' + value)]
     parent = None
     if t['info']['role'] == 'worker':
-        task, _ = B.task_record(t['info']['task'])
         parent = t['proof']['parent']
         k = B.get(core, parent)
         require(R.foreground_kind(k), 'The Worker owner is no longer running.')

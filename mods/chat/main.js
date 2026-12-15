@@ -2,7 +2,7 @@ import { requestPaneSwitch, retiringChatSwitch, switchViewportScope, rememberSwi
 import { RefreshLane } from "./core/pane-refresh.js";
 import { observeCore } from "./core/core-observation.js";
 import { INBOX_REFRESH, TERMINAL_END, UNKNOWN_END, END_WINDOW, pendingEnd, requestPollMs, inboxSnapshot, requestOwner, taskMatchesRequest, copiedTaskBinding, requestIdentity, receiptKey, displayApproval, approvalChecking } from "./native-requests.js";
-import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
+import { refreshDetail } from "./pane-refresh-view.js";
 import { BoundedWait, DISPOSED } from "./bounded-wait.js";
 import { Preparation, PreparedHistory, RecentIndex, sortPlan, equal } from "./core/chat-preparation.js";
 import { scopedTaskCommand } from "./task-command.js";
@@ -2774,9 +2774,20 @@ export default class Chat extends View {
     });
   }
 
-  refreshBar(t) {
+  refreshBar(t, review = null) {
     const scope=this.readScope();
-    const click=(_e,cx)=>{cx.stop_propagation();if(!this.historyClosed&&scope===this.readScope())this.refreshChat(cx);};
+    const refresh = cx => {
+      if (!this.historyClosed && scope === this.readScope()) this.refreshChat(cx);
+    };
+    const refreshLabel = "Refresh recorded conversation";
+    const refreshIcon = this.iconButton("chat-refresh", "mods/coordinator/rotate-ccw.svg", t, false, refresh)
+      .accessibility_label(refreshLabel).tooltip(refreshLabel).tab_stop(true)
+      .on_key_down((e, cx) => {
+        if (["enter", "space", " "].includes(e.key)) {
+          cx.stop_propagation();
+          refresh(cx);
+        }
+      });
     const inbox=!this.machine&&this.assistant()&&!this.historical?inboxSnapshot(shared):null;
     const statuses=[
       ...(inbox&&["stale","error","refreshing"].includes(inbox.phase)?[{key:"worker-asks",label:"Worker requests — decisions unavailable",phase:inbox.phase,hasGood:inbox.rows.length>0,error:inbox.phase==="refreshing"?null:"Request inventory unavailable"}]:[]),
@@ -2789,8 +2800,9 @@ export default class Chat extends View {
     return v_flex().flex_none()
       .when(!!this.historyWindowed&&!!this.start,el=>el.child(div().px(10).py(4).text_size(12).text_color(t.muted)
         .child("Showing recent history to keep Chat responsive. Scroll up to load earlier messages.")))
-      .child(h_flex().w_full().h(34).flex_none().px(10).items_center().child(div().flex_1())
-        .child(refreshButton("chat-refresh","Refresh recorded conversation",t,click,(e,cx)=>{if(["enter","space"," "].includes(e.key))click(e,cx);})))
+      .child(h_flex().w_full().h(34).flex_none().px(10).gap(8).items_center().child(div().flex_1())
+        .when(Boolean(review), el => el.child(review))
+        .child(refreshIcon))
       .when(!!detail,el=>el.child(detail));
   }
 
@@ -3789,7 +3801,7 @@ export default class Chat extends View {
       ["ready", "deferred"].includes(x.status) && !x.archived && !x.folderCollision && inReviewScope(scope, x));
     const active = items.filter(x => x.status === "ready").length, later = items.filter(x => x.status === "deferred").length;
     if (!active && !later) return null;
-    return h_flex().flex_none().px(18).py(6).gap(10).items_center()
+    return h_flex().flex_none().gap(8).items_center()
       .child(button("review-ready", `Review ready (${active})`, { onClick: () => openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 680, height: 700, props: { scope, items } }) }))
       .when(later > 0, el => el.child(div().text_color(t.muted).child(`Deferred ${later}`)));
   }
@@ -7809,9 +7821,9 @@ export default class Chat extends View {
         .child(div().flex_1().child(this.chatRead?.error?"The recording changed or could not be read. Showing the last verified messages.":"Earlier history could not be verified. Search results are partial."))
         .child(this.button("history-refresh","Retry",null,"secondary",t,cx=>this.refreshChat(cx))));
     }
-    if(this.addr&&!this.endedAssistant&&this.phase!=="ended")root.child(this.refreshBar(t));
     const review = this.savedHistory ? null : this.reviewReady(t);
-    if (review) root.child(review);
+    if (this.addr && !this.endedAssistant && this.phase !== "ended") root.child(this.refreshBar(t, review));
+    else if (review) root.child(h_flex().h(34).flex_none().px(10).items_center().child(div().flex_1()).child(review));
 
     // Starting (or the new agent's log not there yet): the person's message shows at once.
     const starting = (this.phase === "starting" || (this.phase === "finding" && this.role && !this.path)) && this.pending.length > 0;

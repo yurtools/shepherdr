@@ -158,6 +158,40 @@ async function open(want: any, existingBody?: any) {
   expect(chat.presentationMount ?? null).toEqual(body.presentationMount ?? null);
   return { ...h, body, chat, visibleRows: () => prepare(chat, h)?.filter((r: any) => r.kind === "agent").map((r: any) => r.text) };
 }
+
+test("Feature Chat puts Review ready next to its Refresh control", () => {
+  const props = { terminal: "feature-owner", role: "feature", feature: "fixture-feature", space: "fixture-space" };
+  const h = cxFor();
+  fixture = { props, spaces: [{ id: props.space, machine: null, active: true, tabs: [] }] };
+  try {
+    const chat = inertChat(Chat, props, h);
+    Object.assign(chat, {
+      phase: "finding",
+      spaceTasks: [
+        { feature: props.feature, space: props.space, status: "ready" },
+        { feature: props.feature, space: props.space, status: "deferred" },
+        { feature: "another-feature", space: props.space, status: "ready" },
+      ],
+    });
+    const refresh = spyOn(chat, "refreshChat").mockImplementation(() => {});
+    const hasId = (el: any, id: string) => el?.calls?.some(([name, args]: any) => name === "id" && args[0] === id);
+    const view = chat.draw(h.cx);
+    const row = view.kids.flatMap((el: any) => el?.kids ?? [])
+      .find((el: any) => el?.kids?.some((child: any) => hasId(child, "chat-refresh")));
+    expect(words(row)).toContain("Review ready (1)");
+    expect(words(row)).toContain("Deferred 1");
+    const control = row.kids.find((el: any) => hasId(el, "chat-refresh"));
+    expect(control.calls).toContainEqual(["accessibility_label", ["Refresh recorded conversation"]]);
+    handler(control, "on_click")!({}, h.cx);
+    handler(control, "on_key_down")!({ key: "enter" }, h.cx);
+    expect(refresh).toHaveBeenCalledTimes(2);
+    chat.endedAssistant = true;
+    const ended = chat.draw(h.cx);
+    expect(words(ended)).toContain("Review ready (1)");
+  } finally {
+    fixture = null;
+  }
+});
 // Like core/chat-receipts.test.js, use a separate synthetic provider
 // process. The test runner's own children/descriptors are not the provider's
 // writer inventory (particularly when CI launches other helper processes).

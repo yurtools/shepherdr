@@ -4,6 +4,8 @@
 // terminal; an added Mac gets a note about Full Disk Access.
 // Plain JS (no herdr or node imports): bin/sync-shared copies it into mods/machine-add-chat/core/.
 
+import { boundedTerminalName } from "./terminal-name.js";
+
 export const WORDS = {
   title: "Add machine",
   about: "A VPS, a Mac mini, a box at home: Herdr reaches it over ssh, and agents there keep running while your laptop sleeps.",
@@ -68,7 +70,7 @@ export const needsTerminal = (why) => ["hc_missing", "incompatible", "login_need
 export const isAdded = (added, target) => added.some((m) => m.target === target || m.name === target || m.host === target);
 
 // The terminal's name for an add: add-<target>.
-export const terminalName = (target) => `add-${target.replace(/[^a-z0-9_-]/gi, "-").toLowerCase()}`.slice(0, 32);
+export const terminalName = (target) => boundedTerminalName(`add-${target.replace(/[^a-z0-9_-]/gi, "-").toLowerCase()}`);
 
 // On the machine: its OS, and where herdr-core is (sh -c MAC_CHECK).
 export const MAC_CHECK = 'uname; command -v herdr-core || echo "$HOME/.local/bin/herdr-core"';

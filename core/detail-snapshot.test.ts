@@ -2,8 +2,9 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, mkdirSync, readdirSync, writeFileSync, rmSync, renameSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { READ_DETAIL, DETAIL_SCRIPT, detailEnvelope, artifactSnapshot } from "./detail-snapshot.js";
+import { READ_DETAIL, DETAIL_SCRIPT, detailEnvelope, artifactSnapshot, artifactOwnerSnapshot } from "./detail-snapshot.js";
 import { GREP } from "./task-artifacts.js";
+import { artifactOwner } from "./artifact-owner.js";
 
 const a = (folder: string, id = "fixture-1234") => ({ id, title: "Fixture", folder, version: 1, created: 100, at: 100,
   versions: [{ v: 1, at: 100, publisher: "worker" }] });
@@ -23,6 +24,36 @@ test("strict artifact envelope, schema, exact folder, duplicate and real empty",
     [["a.json", list("/a")], ["b.json", list("/b")]], [["a.json", list("/a")], ["b.json", list("/a", [a("/a", "other-1234")])]],
   ]) expect(artifactSnapshot((detailEnvelope(wire(files)) as any).envelope, "all", "").ok).toBe(false);
   expect(artifactSnapshot(valid.envelope, "task-artifacts", "/b").ok).toBe(false);
+});
+
+test("compact workspace ownership projection reads exact task/proof identities, no task body, and refuses invalid sources", () => {
+  const root = mkdtempSync(join(tmpdir(), "artifact-owners-")), data = join(root, "data"), tasks = join(data,"tasks"), repo = join(root,"repo");
+  const env = { ...process.env, HOME: root, SHEPHERDR_HOME: root };
+  const read = (machine: string | null = null) => {
+    const r = Bun.spawnSync(["sh", "-c", READ_DETAIL, "sh", DETAIL_SCRIPT, "artifact-owners", "", "null"], { env, stdout:"pipe",stderr:"pipe" });
+    const raw = r.stdout.toString(), envelope = detailEnvelope({code:r.exitCode,stdout:raw}) as any;
+    expect(raw).not.toContain("PRIVATE TASK BODY");
+    return envelope.ok ? artifactOwnerSnapshot(envelope.envelope, machine) as any : envelope;
+  };
+  try {
+    mkdirSync(tasks,{recursive:true});writeFileSync(join(data,"LAYOUT"),"2\n");
+    const list=(slug:string, space:string, proof:string)=>({slug,folder:repo,prefix:"FIX",tasks:[{id:1,title:"Private title",state:"done",space,proof:{id:proof},prompt:"PRIVATE TASK BODY"}]});
+    writeFileSync(join(tasks,"one.json"),JSON.stringify(list("one","A","proof-a")));
+    writeFileSync(join(tasks,"two.json"),JSON.stringify(list("two","B","proof-b")));
+    writeFileSync(join(tasks,".task-usage.json"),"{not ownership}");
+    const ok=read();expect(ok.ok).toBe(true);expect(ok.owners).toEqual([
+      {key:"one#1",ref:"FIX-1",folder:repo,space:"A",proof:"proof-a",machine:null},
+      {key:"two#1",ref:"FIX-1",folder:repo,space:"B",proof:"proof-b",machine:null}]);
+    expect(artifactOwner({id:"proof-a",folder:repo},ok.owners)).toBe("A");
+    expect(artifactOwner({id:"artifact",folder:repo,taskKey:"two#1"},ok.owners)).toBe("B");
+    expect(artifactOwner({id:"artifact",folder:repo,task:"FIX-1"},ok.owners)).toBeNull();
+    expect(artifactOwner({id:"artifact",folder:repo},ok.owners)).toBeNull();
+    expect(artifactOwner({id:"proof-b",folder:repo,machine:"vm"},read("vm").owners)).toBe("vm/B");
+    const duplicate=list("two","B","proof-b");duplicate.tasks.push(duplicate.tasks[0]);writeFileSync(join(tasks,"two.json"),JSON.stringify(duplicate));
+    expect(read().ok).toBe(false);
+    writeFileSync(join(tasks,"two.json"),"{broken");expect(read().ok).toBe(false);
+    const malformed={folder:null,files:[["other.json",{slug:"one",folder:repo,tasks:[]}]]};expect(artifactOwnerSnapshot(malformed).ok).toBe(false);
+  } finally {rmSync(root,{recursive:true,force:true});}
 });
 
 test("real scoped collector: no writes, canonical worktree and slug collision, malformed all, exact task file, log failure and empty", () => {

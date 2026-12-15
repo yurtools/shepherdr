@@ -6,6 +6,7 @@ The native mod also sends this source to a remote machine's python3 unchanged.
 import json
 import hashlib
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -85,7 +86,7 @@ def repo_identity(root):
     return [identity(root), identity(gitdir)]
 
 
-def head_state(root):
+def head_details(root):
     code, branch, err = git(root, ["symbolic-ref", "--quiet", "HEAD"])
     if code not in (0, 1):
         raise ValueError(err or "Branch could not be verified")
@@ -95,11 +96,17 @@ def head_state(root):
         # Only a genuinely unborn symbolic branch is a valid missing HEAD.
         if not ref or git(root, ["show-ref", "--verify", "--quiet", ref])[0] != 1:
             raise ValueError(err or "HEAD could not be verified")
-        return ref.removeprefix("refs/heads/"), None
+        return ref.removeprefix("refs/heads/"), None, False
     head = head.strip()
     if not head:
         raise ValueError("Missing HEAD revision")
-    return ref.removeprefix("refs/heads/") if ref else required(root, ["rev-parse", "--short", "HEAD"]).strip(), head
+    return (ref.removeprefix("refs/heads/") if ref else required(root, ["rev-parse", "--short", "HEAD"]).strip(),
+            head, not ref)
+
+
+def head_state(root):
+    branch, head, _ = head_details(root)
+    return branch, head
 
 
 def repository(folder, path):
@@ -321,11 +328,127 @@ def commit(folder, root, message, known, expected=None, requested_folder=None):
     return {"committed": root}
 
 
+def explorer_path(folder, path):
+    if not isinstance(path, str) or any(part in ("", ".", "..") for part in path.split("/")) or "\0" in path:
+        raise ValueError("Invalid Files path")
+    if os.name == "nt" and any(c in path for c in "\\:"):
+        raise ValueError("Invalid Windows Files path")
+    return os.path.join(folder, *path.split("/"))
+
+
+def nul_paths(raw):
+    if raw and (not raw.endswith("\0") or "\ufffd" in raw):
+        raise ValueError("Incomplete Git file list")
+    return raw.split("\0")[:-1]
+
+
+def optional_revision(root, args):
+    code, out, err = git(root, args)
+    if code == 0 and out.strip() and not err:
+        return out.strip()
+    if code == 1 and not out and not err:
+        return None
+    raise ValueError(err or "Revision could not be verified")
+
+
+def explorer_files(folder, root, paths, head, upstream):
+    # The native pane asks for a page of literal paths. Never enumerate a
+    # checkout's full index or working tree just to decorate those rows.
+    names, parents = {}, {}
+    for path in paths:
+        absolute = explorer_path(folder, path)
+        parent = os.path.dirname(absolute)
+        # The file itself may be a tracked symlink. Its parents must be physical
+        # directories in this checkout. Also fence a newly added nested repo.
+        if parent not in parents:
+            at = parent
+            local = within(parent, root) and parent == os.path.realpath(parent)
+            while local and at != root:
+                local = not os.path.lexists(os.path.join(at, ".git"))
+                at = os.path.dirname(at)
+            parents[parent] = local
+        if parents[parent]:
+            names[os.path.relpath(absolute, root).replace(os.sep, "/")] = path
+    if not names:
+        return []
+    selected = ["--", *names]
+    changes = {}
+    for row in nul_paths(required(root, ["--literal-pathspecs", "status", "--porcelain=v1", "-z", "--no-renames",
+                                         "--ignore-submodules=all", "--untracked-files=all", *selected])):
+        xy, path = row[:2], row[3:]
+        if path not in names:
+            continue
+        if row[2:3] != " " or any(c not in " MTADU?" for c in xy) or xy == "  ":
+            raise ValueError("Malformed Git status")
+        changes[path] = ("conflict" if "U" in xy or xy in ("AA", "DD") else "untracked" if xy == "??"
+                         else "modified" if xy[1] != " " else "staged")
+    clean = [p for p in nul_paths(required(root, ["--literal-pathspecs", "ls-files", "-z", "--cached", *selected]))
+             if p in names and p not in changes]
+    if clean:
+        different, local = set(), set()
+        if upstream and upstream != head:
+            diff = ["--literal-pathspecs", "diff", "--name-only", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"]
+            different = set(nul_paths(required(root, [*diff, upstream, head, *selected])))
+            if different.intersection(clean):
+                base = optional_revision(root, ["merge-base", head, upstream])
+                local = (different if not base or base == upstream
+                         else set(nul_paths(required(root, [*diff, base, head, *selected]))) if base != head else set())
+        for path in clean:
+            changes[path] = ("tracked" if not upstream else "pushed" if path not in different
+                             else "ahead" if path in local else "different")
+    return [{"path": names[p], "state": changes[p]} for p in names if p in changes]
+
+
+def explorer(folder, groups):
+    stamp = identity(folder)
+    if not isinstance(groups, list) or len(groups) > 41 or any(
+            not isinstance(group, dict) or not isinstance(group.get("files"), list) for group in groups
+    ) or sum(len(group["files"]) for group in groups) > 40:
+        raise ValueError("Files Git request exceeds one page")
+    repos = []
+    if shutil.which("git"):
+        deadline = time.monotonic() + 7
+        for group in groups:
+            if time.monotonic() > deadline:
+                break
+            path = group.get("path")
+            candidate = folder if path == "" else explorer_path(folder, path)
+            if path != "" and (candidate != os.path.realpath(candidate) or not os.path.lexists(os.path.join(candidate, ".git"))):
+                continue
+            try:
+                root = top(candidate)
+                if not root or (path and root != candidate):
+                    continue
+                repo_stamp = repo_identity(root)
+                branch, head, detached = head_details(root)
+                upstream_args = ["rev-parse", "--verify", "--quiet", "@{upstream}^{commit}"]
+                compare = head and not detached
+                upstream = None
+                try:
+                    upstream = optional_revision(root, upstream_args) if compare else None
+                    behind = int(required(root, ["rev-list", "--count", f"{head}..{upstream}"])) if upstream and upstream != head else 0
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    compare, upstream, behind = False, None, 0
+                files = []
+                try:
+                    files = explorer_files(folder, root, group["files"], head, upstream)
+                except (OSError, ValueError, subprocess.SubprocessError):
+                    pass  # A bad file-status read need not hide a verified branch.
+                if repo_identity(root) == repo_stamp and head_details(root) == (branch, head, detached) and (
+                        not compare or optional_revision(root, upstream_args) == upstream):
+                    repos.append({"path": path, "branch": branch, "detached": detached, "behind": behind, "files": files})
+            except (OSError, ValueError, subprocess.SubprocessError):
+                continue  # A broken checkout must not obscure its siblings.
+    return {"folderIdentity": stamp, "repos": repos}
+
+
 def main(request):
     folder = canonical(request.get("folder"))
     command = request.get("command")
     if command == "snapshot":
         result = snapshot(folder, request.get("known"))
+    elif command == "explorer":
+        result = explorer(folder, request.get("groups"))
     elif command == "diff":
         result = diff(folder, request.get("root"), request.get("path"))
     elif command == "commit":
@@ -339,7 +462,10 @@ def main(request):
 
 if __name__ == "__main__":
     try:
-        print(json.dumps(main(json.loads(sys.argv[1])), ensure_ascii=True))
+        request = json.loads(sys.argv[1])
+        if request.get("command") == "explorer":
+            os.environ["GIT_NO_LAZY_FETCH"] = "1"
+        print(json.dumps(main(request), ensure_ascii=True))
     except Exception as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=True))
         sys.exit(1)

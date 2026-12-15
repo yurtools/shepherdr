@@ -12,7 +12,7 @@ from contextlib import contextmanager
 
 from . import admission
 
-from .base import guard, hc_json, now, run, STORE
+from .base import guard, hc_json, now, run, STORE, WHERE
 from .settings import bare
 from .agents import (
     agent_log, agent_running, asking, detail, from_person, live_agents, log_tail, said, starting, status_word,
@@ -39,6 +39,155 @@ NEWS = os.path.join(STORE, ".news.json")
 NEWS_SETTLE_MS = 5000          # a line waits this long for others of the same moment
 NEWS_KEEP_MS = 6 * 3600000     # undelivered (no Assistant to tell) this long: dropped
 QUIET_MS = 20 * 60000          # Working with nothing happening this long: stalled
+CODEX_QUESTIONS = os.path.join(WHERE.roots["state"], "codex-questions.json")
+QUESTION_FRESH_MS = 120000
+QUESTION_SNAPSHOT_BYTES = 4 * 1024 * 1024
+
+
+def question_snapshot():
+    """The local service's bounded, verified observations. Old snapshots cannot make news."""
+    try:
+        with open(CODEX_QUESTIONS, "rb") as f:
+            raw = f.read(QUESTION_SNAPSHOT_BYTES + 1)
+        if len(raw) > QUESTION_SNAPSHOT_BYTES:
+            return []
+        data = json.loads(raw)
+        at = data.get("updatedAt")
+        if (data.get("version") != 1 or type(at) not in (int, float)
+                or not -30000 <= now() - at <= QUESTION_FRESH_MS
+                or not isinstance(data.get("rows"), list) or len(data["rows"]) > 500):
+            return []
+        return [x for x in data["rows"] if isinstance(x, dict)]
+    except (OSError, ValueError, TypeError, AttributeError, UnicodeError):
+        return []
+
+
+def question_source(row, context, meta):
+    """Recheck the exact current task worker; snapshot owner/labels are not authority."""
+    task, source = context["task"], row.get("source") or {}
+    labels = (meta or {}).get("labels") or {}
+    recorded = next((a for a in [*(task.get("agents") or []), *(task.get("reviewers") or [])]
+                     if a.get("address") == row.get("address") and not a.get("ended")), None)
+    verified = row.get("verifiedAt")
+    return bool(row.get("available") is True and type(verified) in (int, float)
+                and -30000 <= now() - verified <= QUESTION_FRESH_MS
+                and isinstance(source, dict) and isinstance(source.get("session"), str) and source["session"]
+                and meta and meta.get("state") == "live" and meta.get("address") == row.get("address")
+                and labels.get("herdr.task") == context["key"]
+                and labels.get("herdr.agent") == "codex" and agent_running(meta)
+                and FT.task_worker(meta, task, context["key"])
+                and recorded and (not recorded.get("session") or recorded["session"] == source["session"])
+                and all(type(source.get(field)) is int and source[field] > 0 and source[field] == value
+                        for field, value in (("createdMs", meta.get("created_ms")), ("pid", meta.get("pid")),
+                                             ("foregroundPid", (meta.get("foreground") or {}).get("pid")))))
+
+
+def question_line(row, context):
+    """A full question, with bounded content and escaped markup, never an approval grant."""
+    question = row.get("question")
+    item_id = row.get("questionItemId")
+    if not isinstance(item_id, str) or not item_id or len(item_id) > 8192:
+        return None
+    if not isinstance(question, dict) or not isinstance(question.get("text"), str) or not question["text"].strip():
+        return None
+    choices = question.get("choices") or []
+    if not isinstance(choices, list) or len(choices) > 64:
+        return None
+    words = [question["text"]]
+    for index, choice in enumerate(choices, 1):
+        if not isinstance(choice, dict) or not isinstance(choice.get("label"), str):
+            return None
+        description = choice.get("description") or ""
+        if not isinstance(description, str):
+            return None
+        words.append(f"{index}. {choice['label']}" + (f" — {description}" if description else ""))
+    text = "\n".join(words)
+    if len(text) > 12000:
+        return None
+    escape = lambda value: str(value).replace("&", "&amp;").replace('"', "&quot;").replace("<", "&lt;").replace(">", "&gt;")
+    reply = json.dumps([{"questionItemId": item_id, "question": question["text"], "answer": "EXPLICIT_REPLY"}],
+                       ensure_ascii=False, separators=(",", ":"))
+    envelope = f"<send_user_message_question_reply>{reply}</send_user_message_question_reply>"
+    line = (f'<herdr-news task="{escape(context["ref"])}" event="question" folder="{escape(context["folder"])}" '
+            f'address="{escape(row["address"])}" question="{escape(row["id"])}" question-item="{escape(item_id)}">'
+            f'{escape(context["ref"])} asks: {escape(context["task"]["title"])}\n{escape(text)}\n'
+            'Prefer the original Chat question card for a human answer. To answer through existing worker messaging, '
+            'send the envelope below to the source worker, replacing EXPLICIT_REPLY with the explicit answer '
+            '(JSON-escaped). Decode XML entities and preserve questionItemId and question exactly. The registry '
+            'question ID alone is not a reply. This notification does not approve commands or grant permission.\n'
+            f'{escape(envelope)}</herdr-news>')
+    return line if len(line.encode("utf-8")) <= 65536 else None
+
+
+def question_news_pass(report, state, contexts, save_state):
+    """Only a caller-free local core connection may observe new question delivery targets."""
+    rows = question_snapshot()
+    if not rows:
+        return
+    with FT.base.core_reads() as reads:
+        if reads is not None:
+            question_news_deliver(report, state, contexts, save_state, rows, reads)
+
+
+def question_news_deliver(report, state, contexts, save_state, rows, reads):
+    """Question IDs, not task status, drive delivery. Claim before input; unknown is never replayed."""
+    journal = state.get("questions")
+    if not isinstance(journal, dict):
+        journal = state["questions"] = {}
+    present = {x.get("id") for x in rows if isinstance(x.get("id"), str)}
+    for ident, prior in list(journal.items()):
+        if (ident not in present and isinstance(prior, dict) and type(prior.get("at")) in (int, float)
+                and now() - prior["at"] > 7 * 86400000):
+            journal.pop(ident, None)
+    sent = 0
+    for row in rows:
+        ident, address, task = row.get("id"), row.get("address"), row.get("task")
+        if (not isinstance(ident, str) or not ident or len(ident) > 256 or ident in journal
+                or not isinstance(address, str) or not FT.F.bare(address)
+                or row.get("state") != "open" or row.get("notify") is not True or not isinstance(task, dict)):
+            continue
+        key = f'{task.get("slug")}#{task.get("id")}'
+        context = contexts.get(key)
+        if (not context or any(task.get(field) != context["task"].get(field) for field in ("space", "feature"))
+                or not any(k.get("address") == address for k in context["live"])):
+            continue
+        meta = reads.read("terminal.get", {"terminal": address})
+        if not question_source(row, context, meta):
+            continue
+        text = question_line(row, context)
+        if not text:
+            continue
+        current = context["task"]
+        binding = current.get(FT.BINDING)
+        to = parent_for(None, current["space"], current.get("feature"), binding)
+        owner = reads.read("terminal.get", {"terminal": to}) if to else None
+        if not owner or to == address or typing(to):
+            continue
+        journal[ident] = {"at": now(), "to": to, "task": key, "state": "dispatching"}
+        save_state()
+        try:
+            delivered = FT.guarded_send(to, text, binding, owner) if binding else news_send(to, text, check=False)
+        except Exception:
+            delivered = None
+        if delivered is False and binding:
+            # Conditional input was refused before delivery: retry is safe.
+            journal.pop(ident)
+        else:
+            journal[ident]["state"] = "sent" if delivered else "uncertain"
+        save_state()
+        if delivered:
+            report.setdefault("news", []).append({"to": to, "lines": [text]})
+            try:
+                from .home import log_news
+                log_news([{"at": now(), "space": current["space"], "folder": os.path.basename(context["folder"]),
+                           "to": to, "lines": [text]}])
+            except Exception:
+                pass
+        elif not (delivered is False and binding):
+            report.setdefault("news_unconfirmed", []).append({"to": to, "keys": [ident]})
+        sent += 1
+        if sent >= 10:
+            break
 
 
 def activity(task, live):
@@ -114,6 +263,7 @@ def news_pass(report, folder=None):
     def save_state():
         FT.F.atomic(Path(NEWS),state,durable=True)
     current = {}  # key -> (status, stall mark), to check queued lines against
+    question_contexts = {}
     usage = {}    # reuse this pass's existing task/terminal status lookups
     for path in store_files(folder):
         d = read_list(path)
@@ -130,6 +280,9 @@ def news_pass(report, folder=None):
             for t in s.data["tasks"]:
                 key = f"{s.slug}#{t['id']}"
                 live = [k for k in map(detail, live_agents(s.key(t))) if agent_running(k) and FT.task_worker(k,t,s.key(t))] if t["state"] in ("running", "ready") else []
+                if t["state"] == "running" and not t.get("archived") and FT.F.bare(t.get("space")):
+                    question_contexts[key] = {"key": key, "ref": s.ref(t), "folder": s.loc["folder"],
+                                              "task": t, "live": live}
                 helpers = []
                 v, event, stall = news_state(s, t, live, helpers if folder is None else None)
                 if folder is None and v["status"] == "working" and not t.get("archived"):
@@ -278,6 +431,7 @@ def news_pass(report, folder=None):
             read = (k.get("labels") or {}).get(READ) if k else None
             if k and str(read) == str(k.get("turn")) and to not in quiet:
                 quiet[to] = {"turn": k.get("turn"), "at": now(), **({FT.BINDING:binding} if binding else {})}
+    question_news_pass(report, state, question_contexts, save_state)
     # Settings changed for a space: its running Assistant told once, in one message (assistant_settings.py).
     try:
         from .assistant_settings import settings_pass

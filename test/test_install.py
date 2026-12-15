@@ -804,6 +804,20 @@ class LayoutBrandRow(unittest.TestCase):
         d = json.load(open(os.path.join(ROOT, "layouts", "shepherdr.json")))
         self.assertEqual(self.brand(d)["content"]["mod"], "workspace-chrome-shepherdr")
 
+    def test_agents_manager_footer_upgrade_changes_only_the_old_footer_height(self):
+        import runpy
+        move=runpy.run_path(os.path.join(ROOT,"bin","shepherdr"),run_name="test_installer")["move_layout_blocks"]
+        with open(os.path.join(ROOT,"layouts","shepherdr.json")) as f:d=json.load(f)
+        sidebar=d["children"][0]
+        sidebar["size"]={"px":333}
+        footer=next(c for c in sidebar["children"] if c["id"]=="sidebar-footer")
+        footer["size"]={"px":97}
+        out,notes=move(json.dumps(d),"shepherdr")
+        self.assertIn("room for the Agents manager in the sidebar footer",notes)
+        after=json.loads(out);self.assertEqual(after["children"][0]["size"],{"px":333})
+        self.assertEqual(next(c for c in after["children"][0]["children"] if c["id"]=="sidebar-footer")["size"],{"px":125})
+        self.assertEqual(move(out,"shepherdr"),(None,[]))
+
     def test_agents_panel_is_added_once_without_resetting_a_personalized_layout(self):
         run("install", "--root", self.root, "--yes", "--source", ROOT)
         mine = os.path.join(self.root, APP, "layouts", "shepherdr.json")

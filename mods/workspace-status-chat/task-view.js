@@ -1,6 +1,7 @@
 // One task drill-in owns one terminal block. Resolve the task from the source
 // list before selecting its recorded space; never let the current tab decide.
 import { shared, setShared, run, layout, spaces, terminals, exec, hc, home, notify } from 'herdr';
+import { spaces as renderSpaces } from './live.js';
 import { readTaskList, TaskListReadError, taskListsForFolder } from './task-list-read.js';
 import { remoteConnection } from "./core/remote-session.js";
 import { taskOwner, liveTaskTerminal, addressMachine, qualifyAddress, autoPrefix, sameFeatureBinding, bareSpace } from './core/task-owner.js';
@@ -288,6 +289,16 @@ async function restoreSavedTask() {
   }
 }
 
+// The persistent tab bar must request this even while the Task header is hidden
+// behind the list. Keep layout/shared mutations out of either view's render.
+export function scheduleTaskPanelReconcile(cx) {
+  const saved = stored(renderSpaces().find(s => s.active));
+  const want = saved?.open === false ? null : saved;
+  if (shared('tasks.thread.displayed') === threadIdentity(want) &&
+      (shared(VIEWS) || !shared('tasks.thread')?.key)) return;
+  if (find(layout(), 'tasks-thread')) cx.timer.after(0, () => reconcileTaskPanel());
+}
+
 // The Tasks stack is shared by the window. When a person selects a different
 // space, restore only that space's own selection, or return to the list.
 export function reconcileTaskPanel() {
@@ -318,6 +329,10 @@ export function reconcileTaskPanel() {
     run('layout.select', { stack: 'tasks', child: 'tasks-list' });
   } else {
     setShared('tasks.thread', want);
+    // The previous space may have selected the list on the window-wide stack.
+    // Restore this space's view without creating a new task opening generation.
+    if (find(layout(), 'tasks')?.active !== 'tasks-thread')
+      run('layout.select', { stack: 'tasks', child: 'tasks-thread' });
     showTaskMode(want, want.mode ?? 'chat');
   }
 }

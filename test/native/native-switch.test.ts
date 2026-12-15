@@ -28,7 +28,9 @@ class Host {
   peakActive = 0; unsafe = 0; launches = 0; selectionChange: (() => void) | null = null;
   beforeExec: ((cmd: string) => void) | null = null; afterLabel: (() => void) | null = null;
   holdGet: (() => Promise<void>) | null = null;
-  commands: string[] = []; reusedReceipt = "";
+  afterFeatureGet: (() => void) | null = null; afterFeatureUpdate: (() => void) | null = null;
+  layoutReadMs = 0; layoutTimeouts: number[] = [];
+  commands: string[] = []; reusedReceipt = ""; errorAfterApply = "";
   // The installed host maintains herdr.space for mounted terminals; parking
   // removes it. Keep/park may change that label before the next full hc get.
   mountLabels = false;
@@ -123,7 +125,11 @@ class Host {
     if (cmd === "label") {
       this.note("label", { value:a[2].split("=")[1] });
       const r = this.getRecord();
-      if (!this.ps.some(p=>p.pane===r?.replacement && p.tab===r.tab)) { this.unsafe++; throw Error("TRIPWIRE: label before mount"); }
+      const restoring = r?.retry && r.placement === 'ack' && r.placementPending === false && !r.retirement &&
+        r.mode === 'terminal' && r.modeTo === 'chat' && !r.chat && a[2] === `${LABEL}=` &&
+        this.agent.labels[LABEL] === r.replacement && !this.ps.some(p=>p.pane===r.replacement) &&
+        this.ps.filter(p=>p.tab===r.tab).length === 1 && this.ps.some(p=>p.pane===r.pane && p.terminal===this.agent.address);
+      if (!restoring && !this.ps.some(p=>p.pane===r?.replacement && p.tab===r.tab)) { this.unsafe++; throw Error("TRIPWIRE: label before mount"); }
       this.advance(this.labelDelay);
       if (this.refusal === "label") return rejected();
       if (!this.labelNoop) this.agent.labels[LABEL] = a[2].split("=")[1];
@@ -134,9 +140,11 @@ class Host {
     if (cmd === "machine" && a[1] === "ls") return ok({ machines: [{ name:"peer", state:"connected", id:this.link, session:"default" }] });
     this.launches++; throw Error("TRIPWIRE: unexpected hc " + cmd);
   }
-  async exec(bin:string,a:string[]) {
+  async exec(bin:string,a:string[],options:any = {}) {
     if (bin === "sh" && a[2] === "native-switch-layout") {
-      this.advance(this.rpc);this.note("doc.get");
+      this.layoutTimeouts.push(options.timeout);
+      if (this.layoutReadMs > (options.timeout ?? Infinity)) throw Error('fixture read-only geometry timeout');
+      this.advance(this.rpc + this.layoutReadMs);this.note("doc.get");
       return ok({result:{value:{spaces:[{id:"space",tabs:["tab","other"].map(id=>({id,root:this.root(id),zoomed:this.ps.some(p=>p.tab===id&&p.pane===this.zoom)?this.zoom:null}))}]}}});
     }
     if (bin !== "herdr-app" || a[0] !== "do") { this.launches++; throw Error("TRIPWIRE: unexpected exec"); }
@@ -162,7 +170,7 @@ class Host {
       };
       if (cmd !== this.neverApply) this.later(this.placementDelay,mount);
       this.selectionChange?.();
-      return this.missingReceipt === cmd ? lost() : ok({ pane:this.reusedReceipt||pane, pending: !!this.placementDelay });
+      return this.errorAfterApply===cmd?rejected():this.missingReceipt === cmd ? lost() : ok({ pane:this.reusedReceipt||pane, pending: !!this.placementDelay });
     }
     if (cmd === "terminal.park") {
       const p = this.ps.find(p=>p.terminal===d.terminal)!;
@@ -186,13 +194,18 @@ class Host {
   }
   async call(cmd:string,p:any) {
     this.advance(this.rpc); this.note(cmd,{pane:p.pane});
-    if (cmd === "feature-get") return clone(this.feature);
+    if (cmd === "feature-get") { this.afterFeatureGet?.(); return clone(this.feature); }
     if (cmd === "feature-update") {
       const r=this.getRecord();
-      if (!this.ps.some(p=>p.pane===r?.replacement && p.tab===r.tab)) { this.unsafe++;throw Error("TRIPWIRE: Feature bind before mount"); }
+      const restoring = r?.retry && r.placement === 'ack' && r.placementPending === false && !r.retirement &&
+        r.mode === 'terminal' && r.modeTo === 'chat' && !r.chat && this.agent.labels[LABEL] === '' &&
+        p.pane === r.featurePosition[0] && p.tab === r.featurePosition[1] && p.view === r.featurePosition[2] &&
+        !this.ps.some(p=>p.pane===r.replacement) && this.ps.filter(p=>p.tab===r.tab).length === 1;
+      if (!restoring && !this.ps.some(p=>p.pane===r?.replacement && p.tab===r.tab)) { this.unsafe++;throw Error("TRIPWIRE: Feature bind before mount"); }
       this.advance(this.bindDelay);
       if (this.refusal === cmd) throw Error("fixture bind refused");
       if (!this.badBind) Object.assign(this.feature,p);
+      this.afterFeatureUpdate?.();
       return clone(this.feature);
     }
     throw Error("unexpected feature call");
@@ -212,7 +225,7 @@ mock.module("herdr", () => fakeHerdr({
   nextCommand:()=>h.nextCommand(),
   props:()=>h.props, theme:()=>new Proxy({}, {get:()=>"#555555"}), home:()=>"/fixture",
   shared:(k:string)=>h.readShared(k), setShared:(k:string,v:any)=>h.set(k,v),
-  hc:(a:string[])=>h.hc(a), exec:(b:string,a:string[])=>b==="sh"&&a[1]?.includes("SHEPHERDR_HOME")?Promise.resolve(ok({})):h.exec(b,a),
+  hc:(a:string[])=>h.hc(a), exec:(b:string,a:string[],options:any)=>b==="sh"&&a[1]?.includes("SHEPHERDR_HOME")?Promise.resolve(ok({})):h.exec(b,a,options),
   run:(cmd:string)=>{h.launches++;throw Error("TRIPWIRE: queued "+cmd);},
   notify:(e:any)=>h.note("toast",{title:e?.title}), agents:()=>[],
 }));
@@ -398,12 +411,13 @@ test("implicit keep placed beside the wrong sibling in the original tab is not r
   h.wrongSibling=true;press();await h.drain();
   expect(h.errors[0]).toMatch(/different pane|geometry changed/);expect(count("label")).toBe(0);expect(count("pane.close")).toBe(0);untouched();
 });
-test("rejected placement can retry; lost or unmounted pending placement never dispatches twice",async()=>{
+test("error-only, lost or unmounted pending placement never dispatches twice",async()=>{
   for (const from of ["chat","terminal"]){
     const placement=from==="chat"?"terminal.keep":"pane.split", retirement=from==="chat"?"pane.close":"terminal.park";
     setup(from);h.refusal=placement;press();await h.drain();
-    expect(h.getRecord()).toBeUndefined();expect(count(retirement)).toBe(0);
-    h.refusal="";h.errors=[];press();await h.drain();success(from==="chat"?"terminal":"chat");
+    expect(h.getRecord()?.phase).toBe('uncertain');expect(count(retirement)).toBe(0);
+    h.refusal="";h.errors=[];press();await h.drain();
+    expect(count(placement)).toBe(1);expect(count(retirement)).toBe(0);untouched();
     setup(from);h.missingReceipt=placement;h.neverApply=placement;press();await h.drain();
     expect(h.getRecord()?.phase).toBe("uncertain");press();await h.drain();
     expect(count(placement)).toBe(1);expect(count(retirement)).toBe(0);untouched();
@@ -412,10 +426,11 @@ test("rejected placement can retry; lost or unmounted pending placement never di
   expect(h.getRecord()?.phase).toBe("uncertain");expect(count("pane.close")).toBe(0);
   h.advance(5000);h.select("old");h.errors=[];press();await h.drain();success("terminal");expect(count("terminal.keep")).toBe(1);
 });
-test("rejected park, unknown park, delayed label and refused/false Feature receipt leave both safe views",async()=>{
+test("error-only park, unknown park, delayed label and refused/false Feature receipt leave both safe views",async()=>{
   setup("terminal");h.refusal="terminal.park";press();await h.drain();
-  expect(h.ps.filter(p=>p.tab==="tab")).toHaveLength(2);expect(h.getRecord()?.retirement).toBe("rejected");
-  h.refusal="";h.errors=[];h.select("old");press();await h.drain();success("chat");expect(count("pane.split")).toBe(1);
+  expect(h.ps.filter(p=>p.tab==="tab")).toHaveLength(2);expect(h.getRecord()?.retirement).toBe("issued");
+  h.refusal="";h.errors=[];h.select("old");press();await h.drain();
+  expect(h.getRecord()?.phase).toBe('uncertain');expect(count("pane.split")).toBe(1);expect(count('terminal.park')).toBe(1);untouched();
   setup("terminal");h.neverApply="terminal.park";press();await h.drain();
   h.select("old");press();await h.drain();expect(count("terminal.park")).toBe(1);expect(h.getRecord()?.phase).toBe("uncertain");
   for(const fault of ["label","labelNoop","feature-update","badBind","selection"]){
@@ -425,6 +440,24 @@ test("rejected park, unknown park, delayed label and refused/false Feature recei
     press();await h.drain();
     expect(count("pane.close")).toBe(0);expect(h.ps.some(p=>p.pane==="old")).toBe(true);expect(h.getRecord()?.phase).toBe("uncertain");untouched();
   }
+});
+test('an error response after creating the replacement preserves the issued intent and both views',async()=>{
+ for(const from of ['chat','terminal']){
+  setup(from);const command=from==='chat'?'terminal.keep':'pane.split';h.errorAfterApply=command;
+  press();await h.drain();expect(h.ps.filter(p=>p.tab==='tab')).toHaveLength(2);
+  expect(h.getRecord()?.phase).toBe('uncertain');expect(h.getRecord()?.placement).toBe('issued');
+  h.select('old');press();await h.drain();expect(count(command)).toBe(1);
+  expect(count('pane.close')).toBe(0);expect(count('terminal.park')).toBe(0);untouched();
+ }
+});
+test('legacy rejected receipts are unknown completions and cannot authorize another structural command',async()=>{
+ for(const stage of ['placement','retirement']){
+  setup('terminal');const command=stage==='placement'?'pane.split':'terminal.park';h.refusal=command;
+  press();await h.drain();h.set(KEY,{[h.agent.address]:{...h.getRecord(),[stage]:'rejected'}});
+  h.refusal='';h.errors=[];h.select('old');press();await h.drain();
+  expect(h.getRecord()?.phase).toBe('uncertain');expect(h.getRecord()?.[stage]).toBe('issued');
+  expect(count(command)).toBe(1);untouched();
+ }
 });
 test("source closes, connection unavailable, identity replaces, or controller reloads after admission",async()=>{
   for (const fault of ["close","disconnect","replace","reload"]){
@@ -539,7 +572,7 @@ const method=(name:string)=>{
   const end=chatSource.indexOf("\n  }",start);return chatSource.slice(start,end+4);
 };
 function draftHarness() {
-  const trace:any[]=[],timers:Function[]=[],jobs:Promise<any>[]=[],files=new Map<string,string>();let value="";
+  const trace:any[]=[],timers:{fn:Function,cancelled:boolean,cancel:()=>void}[]=[],jobs:Promise<any>[]=[],files=new Map<string,string>();let value="";
   let waitWrite:null|(()=>Promise<void>)=null, released=false;
   const fs={exists:async(p:string)=>files.has(p),unlink:async(p:string)=>{files.delete(p);},mkdir:async()=>{},
     writeFile:async(p:string,d:string)=>{trace.push(["write-start",JSON.parse(d).text]);if(waitWrite)await waitWrite();files.set(p,d);trace.push(["write-done",JSON.parse(d).text]);}};
@@ -547,20 +580,40 @@ function draftHarness() {
   const chat=new C();Object.assign(chat,{addr:"agent",machine:null,companion:null,historical:false,askDir:"/fixture",draftFile:"/fictional/draft.json",files:[],quote:null,queue:[],pending:[],
     box:{value:()=>{if(released)throw Error("released textarea read");return value;},release:()=>{released=true;trace.push(["release"]);}},findBox:{release(){}},scroll:{release(){}},dict:{cancel(){}},
     markTyping:()=>{},gatedFeature:()=>false,clearHistory:()=>{},clearLinkedMarkdown:async()=>{},rememberSwitchView:()=>true});
-  const cx={timer:{after(_ms:number,f:Function){timers.push(f);}},spawn(fn:Function){const p=Promise.resolve(fn(cx));jobs.push(p);return p;}};
+  const cx={timer:{after(_ms:number,fn:Function){const timer={fn,cancelled:false,cancel(){timer.cancelled=true;}};timers.push(timer);return timer;}},spawn(fn:Function){const p=Promise.resolve(fn(cx));jobs.push(p);return p;}};
   return {chat,cx,trace,timers,files,jobs, edit(text:string){value=text;chat.saveSoon(cx);}, delay(f:()=>Promise<void>){waitWrite=f;}, released:()=>released};
 }
 test("local switch close flushes an edit inside the debounce before handle release",async()=>{
   const d=draftHarness();d.edit("Fictional unsent text");await d.chat.close(d.cx);
   expect(d.released()).toBe(true);expect(JSON.parse(d.files.get(d.chat.draftFile)??"null")?.text).toBe("Fictional unsent text");
   expect(d.trace.findIndex(e=>e[0]==="write-done")).toBeLessThan(d.trace.findIndex(e=>e[0]==="release"));
-  const n=d.trace.length;for(const f of d.timers)f(d.cx);await Promise.all(d.jobs);expect(d.trace.length).toBe(n);
+  const n=d.trace.length;for(const timer of d.timers)timer.fn(d.cx);await Promise.all(d.jobs);expect(d.trace.length).toBe(n);
   const other=draftHarness();other.chat.rememberSwitchView=()=>false;other.edit("Other view");await other.chat.close(other.cx);expect(other.files.size).toBe(0);
 });
 test("a debounce spawned just before disposal cannot read a released textarea",async()=>{
   const d=draftHarness(),queued:Function[]=[];d.cx.spawn=(fn:Function)=>{queued.push(fn);return Promise.resolve();};
-  d.edit("Fictional queued draft");d.chat.saveAt=Date.now()-400;d.timers[0](d.cx);expect(queued).toHaveLength(1);
+  d.edit("Fictional queued draft");d.timers[0].fn(d.cx);expect(queued).toHaveLength(1);
   await d.chat.close(d.cx);const n=d.trace.length;await queued[0](d.cx);expect(d.trace).toHaveLength(n);expect(d.released()).toBe(true);
+});
+test("rapid draft edits keep one timer, cancelled callbacks cannot publish",async()=>{
+  const d=draftHarness();
+  for(let i=50;i>=1;i--)d.edit("x".repeat(i));
+  expect(d.timers.filter(t=>!t.cancelled)).toHaveLength(1);
+  for(const timer of d.timers)timer.fn(d.cx); // even a cancelled callback has a revision fence
+  await Promise.all(d.jobs);
+  expect(d.trace.filter(e=>e[0]==="write-done")).toEqual([["write-done","x"]]);
+  expect(d.chat.draftTimer).toBeNull();
+  d.edit(""); d.timers.at(-1)!.fn(d.cx); await Promise.all(d.jobs);
+  expect(d.files.size).toBe(0);
+});
+test("an edit supersedes a task already queued by a fired draft timer",async()=>{
+  const d=draftHarness(),queued:Function[]=[];
+  d.cx.spawn=(fn:Function)=>{queued.push(fn);return Promise.resolve();};
+  d.edit("first");d.timers[0].fn(d.cx);
+  d.edit("second");await queued[0](d.cx);
+  expect(d.trace).toEqual([]);
+  d.timers[1].fn(d.cx);await queued[1](d.cx);
+  expect(d.trace.filter(e=>e[0]==="write-done")).toEqual([["write-done","second"]]);
 });
 test("a delayed older draft write never replaces the latest dirty snapshot on verified disposal",async()=>{
   const d=draftHarness();let release!:()=>void;let calls=0;
@@ -654,4 +707,136 @@ test('persistent unavailable reads are bounded and an owner change cannot author
     expect(count('terminal.keep')+count('pane.split')).toBe(0);
     expect(count('pane.close')+count('terminal.park')).toBe(0);
   }
+});
+
+test('explicit retry replaces only a completed obsolete receipt with exact unchanged source geometry',async()=>{
+ setup('terminal',true);h.neverApply='pane.split';press();await h.drain();
+ expect(h.getRecord()?.phase).toBe('uncertain');expect(h.getRecord()?.placementPending).toBe(false);expect(count('pane.split')).toBe(1);
+ h.neverApply='';h.errors=[];press();await h.drain();success('chat',true);
+ expect(count('pane.split')).toBe(2);expect(count('terminal.park')).toBe(1);
+ const rows=h.state.get('workspace.view-diagnostics');expect(rows.at(-1).outcome).toBe('ready');
+ expect(rows.at(-1).steps.some((s:any)=>s.stage==='obsolete-receipt-retired')).toBe(true);untouched();
+});
+
+test('local Chat split receipts without a pending field recover after a mounted replacement disappears',async()=>{
+ for(const legacy of ['current','null','missing']){
+  setup('terminal',true);h.root('tab').children![0].size={weight:1};
+  const exec=h.exec.bind(h);let failLayout=true;
+  h.exec=async(bin,a)=>{
+   if(bin==='sh'&&a[2]==='native-switch-layout'&&h.getRecord()?.replacement&&failLayout){
+    failLayout=false;throw Error('fixture layout read timed out');
+   }
+   const out=await exec(bin,a);
+   if(bin==='herdr-app'&&a[1]==='pane.split'&&out.code===0){
+    const reply=JSON.parse(out.stdout);delete reply.pending;return ok(reply);
+   }
+   return out;
+  };
+  press();await h.drain();
+  const r=h.getRecord();expect(r.phase).toBe('uncertain');expect(r.placementPending).toBe(false);
+  expect(h.ps.some(p=>p.pane===r.replacement)).toBe(true);expect(count('terminal.park')).toBe(0);
+  remove(h.root('tab'),r.replacement);h.ps=h.ps.filter(p=>p.pane!==r.replacement);h.select('old');
+  if(legacy!=='current'){
+   if(legacy==='missing')delete r.placementPending;else r.placementPending=null;
+   h.state.set(KEY,{agent:r});
+  }
+  // Recreating the controller must not dispatch or discard the receipt.
+  h.close?.();h.close=S.watchNativeSwitches(h.cx,e=>h.errors.push(String(e)),{workspaceCall:(c:string,p:any)=>h.call(c,p)});
+  await h.drain();expect(count('pane.split')).toBe(1);expect(h.getRecord()).toBeDefined();
+  h.errors=[];press();await h.drain();success('chat',true);
+  expect(count('pane.split')).toBe(2);expect(count('terminal.park')).toBe(1);untouched();
+ }
+});
+
+test('pending, unknown keep, lost, changed geometry or changed Feature never permit stale-placement replay',async()=>{
+ for(const changed of ['pending','unknown-keep','lost','geometry','feature','slot']){
+  setup('terminal',true);h.neverApply='pane.split';press();await h.drain();
+  const r=h.getRecord();
+  if(changed==='pending')r.placementPending=true;
+  if(changed==='unknown-keep'){delete r.placementPending;r.mode='chat';r.modeTo='terminal';}
+  if(changed==='lost'){r.placement='issued';delete r.placementPending;}
+  h.state.set(KEY,{agent:r});
+  if(changed==='geometry')h.root('tab').children![0].size={weight:3};
+  if(changed==='feature')h.feature.pane='foreign';
+  if(changed==='folder')h.feature.folder='/foreign-folder';
+  if(changed==='slot')h.state.set('coordinator.slots',{'feature-f':{feature:'f',space:'space',pane:'foreign',tab:'tab',folder:'/fixture'}});
+  h.errors=[];h.neverApply='';press();await h.drain();
+  expect(count('pane.split')).toBe(1);expect(count('terminal.park')).toBe(0);expect(h.getRecord()?.phase).toBe('uncertain');untouched();
+ }
+});
+
+
+function originalFeaturePosition() {
+  h.root('tab').children![0].size={weight:1};
+  Object.assign(h.feature,{pane:'old',tab:'tab',view:'terminal'});
+  h.state.set('workspace.features',[clone(h.feature)]);
+  h.state.set('coordinator.slots',{'feature-f':{feature:'f',space:'space',folder:'/fixture',pane:'old',tab:'tab'}});
+}
+function loseReplacement() {
+  const r=h.getRecord();
+  remove(h.root('tab'),r.replacement);
+  h.ps=h.ps.filter(p=>p.pane!==r.replacement);h.select('old');
+}
+
+test('selection changing during the precommit Feature read cannot change Chat ownership',async()=>{
+ setup('terminal',true);originalFeaturePosition();
+ h.afterFeatureGet=()=>{if(h.getRecord()?.placement==='ack'&&!h.agent.labels[LABEL])h.select('unrelated');};
+ press();await h.drain();
+ expect(h.errors[0]).toContain('Selection changed');expect(count('label')).toBe(0);expect(count('feature-update')).toBe(0);
+ expect(h.agent.labels[LABEL]).toBeUndefined();expect(h.feature.pane).toBe('old');expect(count('terminal.park')).toBe(0);untouched();
+});
+
+test('explicit retry restores only its vanished Chat partial bindings then waits for a new press',async()=>{
+ for(const stage of ['label','catalog','slot']){
+  setup('terminal',true);originalFeaturePosition();let lost=false;
+  const lose=()=>{if(lost)return;lost=true;loseReplacement();};
+  if(stage==='label')h.afterLabel=lose;
+  else h.afterFeatureUpdate=()=>{
+   if(stage==='slot'&&!lost)h.state.set('coordinator.slots',{'feature-f':{feature:'f',space:'space',folder:'/fixture',pane:h.getRecord().replacement,tab:'tab'}});
+   lose();
+  };
+  press();await h.drain();expect(lost).toBe(true);expect(h.getRecord()?.phase).toBe('uncertain');
+  const missing=h.getRecord().replacement;expect(h.agent.labels[LABEL]).toBe(missing);
+  expect(count('pane.split')).toBe(1);expect(count('terminal.park')).toBe(0);
+  h.afterLabel=null;h.afterFeatureUpdate=null;h.errors=[];h.select('old');press();await h.drain();
+  expect(h.errors).toHaveLength(1);expect(h.errors[0]).toContain('Click Chat again');
+  expect(h.getRecord()).toBeUndefined();expect(h.agent.labels[LABEL]).toBe('');
+  expect(h.feature.pane).toBe('old');expect(h.feature.view).toBe('terminal');
+  expect(h.state.get('coordinator.slots')['feature-f'].pane).toBe('old');
+  expect(count('pane.split')).toBe(1);expect(count('terminal.park')).toBe(0);expect(h.ps.find(p=>p.pane==='old')?.terminal).toBe('agent');
+  expect(h.state.get('workspace.view-diagnostics').at(-1).steps.some((s:any)=>s.stage==='partial-bindings-reconciled')).toBe(true);
+  h.errors=[];press();await h.drain();success('chat',true);expect(count('pane.split')).toBe(2);expect(count('terminal.park')).toBe(1);untouched();
+ }
+});
+
+test('foreign or unknown missing-Chat bindings never authorize rollback',async()=>{
+ for(const changed of ['label','feature','slot','folder','owner','geometry','pending','retirement']){
+  setup('terminal',true);originalFeaturePosition();let lost=false;
+  h.afterFeatureUpdate=()=>{if(!lost){lost=true;loseReplacement();}};
+  press();await h.drain();h.afterFeatureUpdate=null;
+  const r=h.getRecord();
+  if(changed==='label')h.agent.labels[LABEL]='foreign';
+  if(changed==='feature')h.feature.pane='foreign';
+  if(changed==='folder')h.feature.folder='/foreign-folder';
+  if(changed==='slot')h.state.set('coordinator.slots',{'feature-f':{feature:'f',space:'space',folder:'/fixture',pane:'foreign',tab:'tab'}});
+  if(changed==='owner')h.agent.pid++;
+  if(changed==='geometry')h.root('tab').children![0].size={weight:3};
+  if(changed==='pending')r.placementPending=true;
+  if(changed==='retirement')r.retirement='issued';
+  h.state.set(KEY,{agent:r});h.errors=[];h.select('old');const writes=count('label')+count('feature-update');
+  const slots=clone(h.state.get('coordinator.slots'));
+  press();await h.drain();if(changed!=='owner')expect(h.getRecord()).toBeDefined();
+  expect(count('label')+count('feature-update')).toBe(writes);expect(h.state.get('coordinator.slots')).toEqual(slots);
+  expect(count('pane.split')).toBe(1);expect(count('terminal.park')).toBe(0);expect(h.ps.find(p=>p.pane==='old')?.terminal).toBe('agent');
+  expect(h.unsafe).toBe(0);expect(h.launches).toBe(0);
+ }
+});
+
+test('read-only geometry has a bounded budget that tolerates an observed slow core read',async()=>{
+ setup('terminal');h.layoutReadMs=6600;
+ press();await h.drain();success('chat');
+ expect(h.layoutTimeouts.length).toBeGreaterThan(0);expect(h.layoutTimeouts.every(ms=>ms===10000)).toBe(true);untouched();
+ setup('terminal');h.layoutReadMs=10001;
+ press();await h.drain();expect(h.errors[0]).toContain('geometry timeout');expect(count('pane.split')).toBe(0);
+ expect(count('label')).toBe(0);expect(count('terminal.park')).toBe(0);untouched();
 });

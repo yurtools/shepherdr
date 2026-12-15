@@ -1,5 +1,5 @@
 import { appHome, exec, openOverlay } from 'herdr';
-export const APPROVAL_MODES=[['manual','Ask me'],['rules','Approved rules'],['assistant','Assistant review'],['codex-review','Codex Auto-review']];
+export const APPROVAL_MODES=[['manual','Ask me'],['rules','Approved rules'],['assistant','Independent review'],['codex-review','Native Auto-review']];
 export async function approvalCall(command,args=[],on=null){
  const r=await exec('python3',[`${appHome()}/mods/chat/approval-policy.py`,command,...args],{on,timeout:20000});
  let out;try{out=JSON.parse(r.stdout);}catch{throw new Error(r.stderr||'Approval settings could not be read.');}
@@ -10,7 +10,17 @@ export async function approvalCall(command,args=[],on=null){
 export async function answerPermission(request,hash,text,reason){
  return approvalCall('answer',['--request',request,'--hash',hash,'--answer',text,'--reason',reason??'']);
 }
-export function approvalDialog(mode,ask=null,space=null){openOverlay({mod:'workspace-approvals',kind:'dialog',frame:'none',width:900,height:0.82,props:{mode,id:ask?.id,terminal:ask?.terminal,requestHash:ask?.requestHash,space}});}
+export async function approvalDialog(mode,ask=null,space=null,current=()=>true){
+ let ruleSource;
+ if(mode==='grant'){
+  if(!current())return;
+  const info=await approvalCall('rule-source',['--request',`${appHome()}/data/chat-asks/req/${ask.id}.json`,'--terminal',ask.terminal,'--hash',ask.requestHash]);
+  if(!current())return;
+  if(typeof info.rule_source!=='string'||!info.rule_source)throw Error('The original rule source could not be captured.');
+  ruleSource=info.rule_source;
+ }
+ openOverlay({mod:'workspace-approvals',kind:'dialog',frame:'none',width:900,height:0.82,props:{mode,id:ask?.id,terminal:ask?.terminal,requestHash:ask?.requestHash,space,...(ruleSource?{ruleSource}:{})}});
+}
 export async function approvalArgv(argv,space,role,cwd,on=null){
  const args=['--argv',JSON.stringify(argv),'--space',String(space??'').split('/').pop(),'--role',role??'agent','--cwd',cwd??''];
  if(on){

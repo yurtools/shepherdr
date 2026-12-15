@@ -1,0 +1,2 @@
+# Blank context lines in the exact unified diff retain their required leading space.
+retained-pane-overlay.patch whitespace=-blank-at-eol

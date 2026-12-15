@@ -195,6 +195,28 @@ function down(h: any, plan: any, x: number, zoom = 1, width = h.v.width, painted
   h.v.notePress(e); // the same down event bubbles to the pane
 }
 
+test('delegated operation stays quiet until a deliberate frame-bound intervention',async()=>{
+  const h=host(),ask=permission();
+  ask.approval=asks.permissionStatus(ask.req,{version:1,request_hash:ask.requestHash,state:'assistant',reviewer:'feature',delivery:'sent',expires:Date.now()/1000+300});
+  h.v.asks=[ask];h.v.wasks=[];h.update();
+  const plan=h.v.history.snapshot,rows=plan.rows.filter((r:any)=>r.ask===ask);
+  expect(rows.every((r:any)=>r.s.quiet)).toBe(true);
+  expect(rows.flatMap((r:any)=>r.s.ctls??[]).map((c:any)=>c.label)).toEqual(['Decide myself']);
+  const row=actionRow(plan,ask,'Decide myself');
+  down(h,plan,slot(h,row,'Decide myself').center);
+  h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);
+  expect(h.f.sent).toEqual([]);h.update();
+  const expanded=h.v.history.snapshot;
+  expect(actionRow(expanded,ask,'Allow once')).toBeDefined();
+  expect(expanded.rows.some((r:any)=>r.ask===ask&&r.s.text?.includes('first valid decision wins'))).toBe(true);
+  expect(ask.approval.attention).toBe(false);
+  ask.approval=asks.permissionStatus(ask.req,{version:1,request_hash:ask.requestHash,state:'person',reason:'assistant-asked'});
+  h.v.asks=[{...ask}];h.update();
+  expect(actionRow(h.v.history.snapshot,h.v.asks[0],'Deny')).toBeDefined();
+  expect(h.v.asks[0].approval.attention).toBe(true);
+  expect(h.f.sent).toEqual([]);
+});
+
 test('permission first click, without any width measurements, uses the painted slots at each layout and zoom', async () => {
   let zoom = 1;
   const h = host(() => null, () => zoom), ask = permission();
@@ -204,7 +226,7 @@ test('permission first click, without any width measurements, uses the painted s
     h.v.cardW = new Map(); // no off-screen text size callbacks have run
     h.update();
     const plan = h.v.history.snapshot;
-    for (const label of ['Allow once','Deny','Advice','Allow for this task','Create rule…','Ask Assistant'] as const) {
+    for (const label of ['Allow once','Deny','Advice','Allow for this task','Create rule…','Delegate decision'] as const) {
       const row = actionRow(plan,ask,label), {center} = slot(h,row,label);
       expect(h.v.permissionPresentation(plan,row)).toBe(row);
       expect(plan.sizes[plan.positions.get(row.id)]).toBe(PERMISSION_HEIGHT);
@@ -219,7 +241,7 @@ test('permission first click, without any width measurements, uses the painted s
       if (label === 'Allow once' || label === 'Deny') {
         expect(h.f.sent.at(-1)[0]).toBe(ask);
         expect(JSON.parse(h.f.sent.at(-1)[1]).hookSpecificOutput.decision.behavior).toBe(label === 'Allow once' ? 'allow' : 'deny');
-      } else expect(h.f.sent.at(-1)[0]).toBe({'Advice':'advice','Allow for this task':'grant','Create rule…':'dialog','Ask Assistant':'review'}[label]);
+      } else expect(h.f.sent.at(-1)[0]).toBe({'Advice':'advice','Allow for this task':'grant','Create rule…':'dialog','Delegate decision':'review'}[label]);
       // One native press cannot invoke the callback twice.
       h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);
       expect(h.f.sent).toHaveLength(before+1);
@@ -318,6 +340,34 @@ test('first permission click survives a source-only redraw but refuses changed c
   h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);expect(h.f.sent).toHaveLength(1);
 });
 
+test('painting many strips reads each permission once while the next click rechecks the live pane', () => {
+  const h=host(),first=permission('fixture.1.1',{sourceEpoch:1}),second=permission('fixture.2.2',{sourceEpoch:1});
+  let presentation={supported:true,active:true,token:'current-pane'},reads=0,checks=0,journal=0;
+  h.v.presentationState=()=>{reads++;return presentation;};
+  h.v.presentationVerified=(p:any=h.v.presentationState())=>p.active&&p.token===h.v.presentationRead;
+  h.v.presentationBlocked=(p:any=h.v.presentationState())=>!p.active;
+  Object.assign(h.v,{presentationRead:presentation.token,presentationRequests:presentation.token,asks:[first,second],wasks:[],readEpoch:1});
+  first.words.detail='First synthetic line\n'.repeat(20);second.words.detail='Second synthetic line\n'.repeat(20);
+  h.v.cards.host.presentation=()=>{journal++;return null;};
+  h.update();const plan=h.v.history.snapshot;
+  const check=h.v.permissionBindingCurrent.bind(h.v);h.v.permissionBindingCurrent=(...args:any[])=>{checks++;return check(...args);};
+  const strips=plan.rows.filter((r:any)=>r.permission);
+  expect(strips.length).toBeGreaterThan(8);
+  reads=checks=journal=0;
+  const snapshot=h.v.presentationState(),context=h.v.historyContext(snapshot);
+  const paint=h.v.permissionPaint(plan,h.v.permissionContextCurrent(plan,snapshot,context),snapshot);
+  expect(strips.every((row:any)=>paint(row).live)).toBe(true);
+  expect([reads,checks,journal]).toEqual([1,2,2]);
+  const action=actionRow(plan,first,'Allow once');
+  down(h,plan,slot(h,action,'Allow once').center);
+  // The host switches after the paint and press. Cached paint eligibility
+  // must not authorize any click or keyboard action in the changed pane.
+  presentation={supported:true,active:false,token:'other-pane'};
+  h.v.historyRowClick(plan,action.id,h.cx,plan.sizes);
+  expect(h.f.sent).toHaveLength(0);
+  expect(h.v.currentPermissionRow(plan,action)).toBeNull();
+});
+
 test('worker permission buttons match the exact listed terminal, payload, current status and task, including before redraw', () => {
   const ask=permission('worker.1.1',{terminal:'worker',ref:'TASK-1',sourceAddress:undefined});
   const task=copiedTask(),terminal=copiedTerminal(task);
@@ -389,7 +439,7 @@ test('remote permission information and rule actions stay disabled, and keyboard
   const h=host(), ask=permission('remote.1.1',{machine:'remote',sourceAddress:'remote/fixture'});
   Object.assign(h.v,{addr:'remote/fixture',machine:'remote',asks:[ask],wasks:[]});h.update();
   let plan=h.v.history.snapshot;
-  for(const label of ['Advice','Allow for this task','Create rule…','Ask Assistant']){
+  for(const label of ['Advice','Allow for this task','Create rule…','Delegate decision']){
     const row=actionRow(plan,ask,label), c=row.s.ctls.find((c:any)=>c.label===label);
     expect(c.disabled).toBe(true);down(h,plan,slot(h,row,label).center);
     h.v.historyRowClick(plan,row.id,h.cx,plan.sizes);expect(h.f.sent).toHaveLength(0);
@@ -522,4 +572,32 @@ test('suspension retires a painted permission context; even identical recovery n
   down(h,old,x,1,h.v.width,painted);h.v.historyRowClick(old,row.id,h.cx,old.sizes,painted);expect(h.f.sent).toHaveLength(0);
   const current=actionRow(fresh,ask,'Allow once');down(h,fresh,slot(h,current,'Allow once').center);
   h.v.historyRowClick(fresh,current.id,h.cx,fresh.sizes);expect(h.f.sent).toHaveLength(1);
+});
+
+test('native async Codex cards stay in the working timeline, retain drafts and fence old keyboard frames', () => {
+  const h = host(), req = {tool_name:'AskUserQuestion',tool_input:{questions:[{question:'Keep the old default?',options:[{label:'Keep'},{label:'Change'}]}]}};
+  const ask:any={id:'ca-service-question',questionId:'service-question',at:1772946000001,req,words:asks.words(req),row:{id:'service-question',state:'open',question:{text:'Keep the old default?'},task:{ref:'TASK-1'}}};
+  const source=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8');
+  const method=source.match(/\n  asyncCodexCard\(ask\) \{\n[\s\S]*?\n  \}/)![0];
+  h.v.asyncCodexCard=new Function('linkCtl',`return ({${method}}).asyncCodexCard;`)((id:string,label:string,fn:any)=>({id,label,fn}));
+  h.v.asyncCards=h.f.owner();h.v.asyncCards.host.retainDraft=true;
+  h.v.asyncQuestionBusy=new Set();h.v.asyncQuestionErrors=new Map();h.v.asyncAsks=[ask];
+  h.v.asyncQuestionCurrent=(_ask:any,actionable=true)=>!actionable||ask.row.state==='open';
+  h.v.status=()=> 'working';h.update();
+  expect(h.rows(ask.id).find((s:any)=>s.key==='q0').text).toBe('Keep the old default?');
+  h.rows(ask.id).find((s:any)=>s.key==='q0-other').fn(h.cx);h.update();
+  const box=h.rows(ask.id).find((s:any)=>s.key==='q0-box').state;box.change('Preserve it',h.cx);h.update();
+  expect(h.rows(ask.id).find((s:any)=>s.key==='submit').ctls[0].disabled).toBe(false);
+  const plan=h.v.history.snapshot;h.v.asyncCards.pressed(ask,plan);
+  h.v.asyncCards.sink('codex-async',()=>h.v.historyCurrent(plan));const key=h.f.handlers.at(-1);
+  h.v.asyncQuestionVersion=1;key({key:'escape'},{...h.cx,stop_propagation(){}});
+  expect(h.f.sent).toHaveLength(0);h.update();
+  expect(h.rows(ask.id).find((s:any)=>s.key==='q0-box').state).toBe(box);
+  for(const state of ['sending','sent','uncertain']){
+    ask.row={...ask.row,state};h.v.asyncQuestionVersion++;h.update();
+    expect(h.rows(ask.id).some((s:any)=>s.key==='submit')).toBe(false);
+    expect(h.rows(ask.id).find((s:any)=>s.key==='status').text).not.toContain('answered');
+  }
+  ask.row={...ask.row,state:'open'};h.v.asyncQuestionVersion++;h.update();
+  expect(h.rows(ask.id).find((s:any)=>s.key==='q0-box').state).toBe(box);
 });

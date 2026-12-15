@@ -15,18 +15,19 @@ import { dirs } from "./dirs.js";
 import { isWorktreePath } from "./core/paths.js";
 import { terminals, panes, spaces as allSpaces } from "./live.js";
 import { nativeFeatureTab, queueNativeFeature, REMOTE_FEATURES_ENABLED, REMOTE_FEATURES_GATED } from './native-feature-routing.js';
-import { chatPane, chatLabel, featureViews } from "./core/spaces.js";
+import { chatPane, chatLabel, featureViews, isFeatureAssistant } from "./core/spaces.js";
 import { logSpace } from "./spacelog.js";
 import { toast, plainError } from "./ui.js";
-import { startRole, withRoleView } from './role-launch.js';
+import { readRoleTerminal, retireStoppedRole, startRole, stoppedRoleShell, waitForRoleForeground, withRoleView } from './role-launch.js';
 import { remoteTerminal, reopenRemote, foregroundKind } from './core/remote-session.js';
+import { PROFILE_ROLES, selectedRoleProfile } from './core/role-profiles.js';
 
 // "vm/tb12" -> ["vm", "tb12"]; this machine's ids have no prefix.
 const split = (id) => (id?.includes("/") ? [id.split("/")[0], id.split("/").slice(1).join("/")] : ["", id]);
 
 // Assistants start from the "assistant" template; earlier ones (still live) from "coordinator".
 export const isAssistantTemplate = (name) => name === "assistant" || name === "coordinator";
-export const isCoordinator = (k) => !k?.labels?.["herdr.feature"] && k?.state === "live" && (k.labels?.["herdr.role"] === "coordinator" || isAssistantTemplate(k.template));
+export const isCoordinator = (k) => !k?.labels?.["herdr.feature"] && !k?.labels?.["shepherdr.role.retired"] && k?.state === "live" && (k.labels?.["herdr.role"] === "coordinator" || isAssistantTemplate(k.template));
 
 // The live coordinator terminal in a tab, or null. `ps`: panes(), passed in by a caller that
 // asks for many tabs (each panes() call copies every pane).
@@ -34,6 +35,9 @@ export function coordinatorIn(tabId, all = terminals(), ps = null) {
   const [machine, tab] = split(tabId);
   const direct = all.find((k) => isCoordinator(k) && k.labels?.["herdr.tab"] === tab && split(k.address)[0] === machine);
   if (direct) return direct;
+  const mounted = new Set((ps ??= panes()).filter(p => p.tab === tabId && p.terminal).map(p => p.terminal));
+  const legacy = all.find(k => isCoordinator(k) && mounted.has(k.address) && split(k.address)[0] === machine);
+  if (legacy) return legacy;
   // In Chat mode the agent has no pane and no tab label: its chat pane (herdr.chat) says where it is.
   const chats = new Set((ps ?? panes()).filter((p) => p.mod === "chat" && p.tab === tabId).map((p) => p.pane));
   return chats.size ? all.find((k) => isCoordinator(k) && chats.has(chatPane(k))) ?? null : null;
@@ -148,10 +152,13 @@ export function shepherdrLayers(cfg, scope = null) {
 }
 // What applies in a scope: the most specific layer that sets it wins, else the defaults.
 // Agents are whole choices; tasks and automations merge key by key.
-export function shepherdrFor(cfg, scope = null) {
+export function shepherdrFor(cfg, scope = null, includeRoles = true) {
   const layers = shepherdrLayers(cfg, scope).reverse();
   const out = {};
-  for (const role of ["coordinator", "feature", "worker", "reviewer"]) out[role] = layers.reduce((v, l) => l.obj[role] ?? v, null);
+  if (includeRoles) {
+    const profile = selectedRoleProfile(cfg, scope);
+    for (const role of PROFILE_ROLES) out[role] = profile ? profile.roles[role] : layers.reduce((v, l) => l.obj[role] ?? v, null);
+  }
   // agents: Reactions set before they were for every agent (SHEP-42's assistant.reactions) count where a layer has no agents'
   const own = (l, k) => (k === "agents" && typeof l.obj.assistant?.reactions === "boolean" ? { reactions: l.obj.assistant.reactions, ...l.obj.agents } : l.obj[k] ?? {});
   for (const k of ["tasks", "automations", "agents"]) out[k] = Object.assign({ ...SHEPHERDR_DEFAULTS[k] }, ...layers.map((l) => own(l, k)));
@@ -191,14 +198,28 @@ export function hasRunningAssistant(space) {
 // its Assistant on the space's machine. show: go to it; else restore the view. settings ({ agent, model, effort, fast, perm }, from the New space
 // dialog): what it starts with. A machine that's offline gets it once it's back (watchNewSpaces).
 // Returns the Assistant tab's id on success, null if it could not be opened yet.
-export async function openCoordinator(space, show = true, settings = null, automatic = null, pending = false) {
-  const present = coordinatorTab(space);
+export async function openCoordinator(space, show = true, settings = null, automatic = null, pending = false, selectedTab = null) {
+  const present = selectedTab ? space.tabs.find(t => t.id === selectedTab && isCoordinatorTab(t.id)) : coordinatorTab(space);
+  if (selectedTab && !present) return null;
+  let attached = null;
   if (present) {
     if (show) {
-      if(space.machine){const owner=coordinatorIn(present.id);if(owner)try{const before=await remoteTerminal(hc,owner.address);if(!foregroundKind(before.t))await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},owner.address,before.stamp);}catch(e){toast({title:"Remote Assistant is not ready",body:plainError(e),level:"error"});}}
+      const owner = coordinatorIn(present.id);
+      if (space.machine && owner) try {
+        const before = await remoteTerminal(hc, owner.address);
+        if (!foregroundKind(before.t)) await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},owner.address,before.stamp);
+      } catch(e) { toast({title:"Remote Assistant is not ready",body:plainError(e),level:"error"}); }
       run('space.select', { id: space.id }); run('tab.select', { id: present.id });
+      if (!space.machine && automatic === null && owner && panes().some(p=>p.tab===present.id&&p.terminal===owner.address)) {
+        try {
+          const current = await readRoleTerminal(owner.address);
+          if (isCoordinator(current) && stoppedRoleShell(current)) attached = current;
+        } catch (e) {
+          toast({ title: "Assistant status could not be verified", body: plainError(e), level: "error" });
+        }
+      }
     }
-    return present.id;
+    if (!attached) return present.id;
   }
   if (space.machine && !machineReady(space.machine)) {
     setShared("coordinator.pending", { ...(shared("coordinator.pending") ?? {}), [space.id]: { settings, at: Date.now() } });
@@ -214,16 +235,23 @@ export async function openCoordinator(space, show = true, settings = null, autom
     const folder = folderOf(space);
     // Unless the New space dialog chose, the coordinator runs what Shepherdr settings say for the space.
     if (!settings) settings = shepherdrFor(await readShepherdr(), space.id).coordinator;
-    const running = runningAssistant(space);
+    const running = attached ?? runningAssistant(space);
     if(running?.labels?.["herdr.chat.slot"]){slot=running.labels["herdr.chat.slot"];setShared("coordinator.opening",{...(shared("coordinator.opening")??{}),[space.id]:slot});}
     if(space.machine&&running){const before=await remoteTerminal(hc,running.address);if(!foregroundKind(before.t)){if(!show)throw new Error("Reopen the remote Assistant deliberately to resume its saved conversation.");await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},running.address,before.stamp);}}
-    const terminal = running?.address ?? await startRole({ role: 'coordinator', template: 'assistant', space, folder, slot, settings, ...(automatic!==null?{automatic:true,born:automatic,pending}:{}) });
+    let stopped = attached;
+    if (!stopped && !space.machine && running && show && automatic === null) {
+      const current = await readRoleTerminal(running.address);
+      if (stoppedRoleShell(current)) stopped = current;
+    }
+    const terminal = (!stopped && running?.address) || await startRole({ role: 'coordinator', template: 'assistant', space, folder, slot, settings,
+      ...(stopped ? { stopped } : {}), ...(automatic!==null?{automatic:true,born:automatic,pending}:{}) });
+    if (stopped) await waitForRoleForeground(terminal);
     return await withRoleView(async () => {
       const was = focused();
       try {
         await app('space.select', { id: space.id });
-        const restoring = Boolean(running?.labels?.["shepherdr.assistant.hidden"]);
-        const mounted = restoring && panes().find(p => p.terminal === terminal);
+        const restoring = !stopped && Boolean(running?.labels?.["shepherdr.assistant.hidden"]);
+        const mounted = (restoring || stopped) && panes().find(p => p.terminal === terminal);
         if(mounted && !allSpaces().some(s => s.id === space.id && s.tabs.some(t => t.id === mounted.tab)))
           throw new Error("The Assistant is attached in a different space; no attachment was repeated.");
         const receipts = shared("coordinator.restoring") ?? {};
@@ -238,7 +266,7 @@ export async function openCoordinator(space, show = true, settings = null, autom
         }
         const out = mounted ? {tab:mounted.tab,pane:mounted.pane} : await app('terminal.keep', { terminal, place: 'tab' });
         const pane = out.pane ?? panes().find(p => p.terminal === terminal)?.pane ?? null;
-        if (running?.labels?.["shepherdr.assistant.hidden"]) {
+        if (restoring || stopped) {
           const deadline = Date.now() + 5000;
           while (!panes().some(p => p.terminal === terminal && p.tab === out.tab)) {
             if(Date.now() >= deadline) throw new Error("Assistant attachment is not confirmed yet. Its agent is still kept running.");
@@ -247,13 +275,22 @@ export async function openCoordinator(space, show = true, settings = null, autom
         }
         await app('tab.rename', { id: out.tab, name: 'Assistant' });
         setShared("coordinator.slots", { ...liveSlots(), [slot]: { space: space.id, tab: out.tab, pane, folder } });
-        await hc(['label', terminal, 'herdr.chat=', `herdr.chat.slot=${slot}`, `herdr.chat.origin=${running?.labels?.['herdr.chat.origin'] || `slot:${slot}`}`,
+        await hc(['label', terminal, 'herdr.chat=', `herdr.chat.slot=${slot}`, `herdr.chat.origin=${(!stopped && running?.labels?.['herdr.chat.origin']) || `slot:${slot}`}`,
           `herdr.coordinator.tab=${String(out.tab).split('/').pop()}`, "shepherdr.assistant.hidden="]);
         if(restoring) {
           const receipts = {...(shared("coordinator.restoring") ?? {})};
           delete receipts[terminal]; setShared("coordinator.restoring",receipts);
         }
         await app("tab.move", { id: out.tab, index: 1 });
+        if (stopped && terminal !== stopped.address) {
+          try {
+            await retireStoppedRole(stopped);
+            const oldPanes = attached && panes().filter(p=>p.tab===present.id);
+            if (present?.name === 'Assistant' && oldPanes?.length === 1 && oldPanes[0].terminal === stopped.address)
+              await app('tab.rename', { id: present.id, name: 'Terminal' });
+          }
+          catch (e) { toast({ title: "Old Assistant shell needs attention", body: plainError(e), level: "error" }); }
+        }
         if (show) {
           if (!space.active) run("space.select", { id: space.id });
           run("tab.select", { id: out.tab });
@@ -472,7 +509,7 @@ export function watchNewSpaces(spaces) {
   if (req) {
     setShared("coordinator.openreq", null);
     const space = spaces.find((s) => s.id === req.space);
-    if (space && Date.now() - req.at < 10000 && !coordinatorTab(space)) openCoordinator(space, req.show !== false);
+    if (space && Date.now() - req.at < 10000) openCoordinator(space, req.show !== false);
   }
   // Asked for while its machine was offline (openCoordinator): it opens once the machine is back,
   // where the view is; a space gone since, or a wish older than a week, is dropped.
@@ -529,7 +566,12 @@ export function watchNewSpaces(spaces) {
   // A new space's first tab appears with it: once it has one, the coordinator goes in front. The
   // person lands in it when the new space is the one they're looking at; a space made elsewhere
   // (an agent's) leaves the view where it was.
-  for (const s of fresh) if (s.tabs.length && !coordinatorTab(s)) openCoordinator(s, s.active, null, Date.now());
+  const reopening = shared('spaces.closed.opening');
+  for (const s of fresh) {
+    if (reopening && Date.now() - reopening.at < 15000 && (s.machine ?? null) === reopening.machine &&
+        s.folder === reopening.folder && s.name === reopening.name) continue;
+    if (s.tabs.length && !coordinatorTab(s)) openCoordinator(s, s.active, null, Date.now());
+  }
 }
 
 // Other machines' new spaces, as watchNewSpaces does this computer's: shared
@@ -576,19 +618,27 @@ export function closeTab(tabId) {
   if(native){try{queueNativeFeature({...native,type:'close'});}catch(e){toast({title:String(e.message??e),level:'info'});}return;}
   const c = coordinatorIn(tabId);
   if (c || isCoordinatorTab(tabId)) return hideAssistant(tabId, c);
+  const feature = featureTerminalIn(tabId);
+  if (feature) return hideAssistant(tabId, feature, null, feature.labels['herdr.feature']);
   const space = allSpaces().find((s) => s.tabs.some((x) => x.id === tabId));
   if (space?.tabs.length === 1) return closeSpace(space.id);
   run("tab.close", { id: tabId });
 }
 // A closing menu/header cannot own the helper job: the persistent tab bar
 // consumes this request once, just like requestCoordinator's open handoff.
-export function hideAssistant(tabId, coord, pane = null) {
+function featureTerminalIn(tab, pane = null) {
+  const views = panes().filter(p => p.tab === tab && (!pane || p.pane === pane));
+  if (views.length !== 1 || !views[0].terminal || views[0].terminal.includes('/')) return null;
+  return terminals().find(k => k.address === views[0].terminal && isFeatureAssistant(k)) ?? null;
+}
+
+export function hideAssistant(tabId, coord, pane = null, feature = null) {
   const key = JSON.stringify([tabId,pane]);
   if ((shared("coordinator.hiding") ?? {})[key]) {
     toast({title:"Assistant hide is still being checked",body:"No close was repeated.",level:"info"});
     return;
   }
-  setShared("coordinator.hidereq", {...(shared("coordinator.hidereq") ?? {}),[key]:{tab:tabId,terminal:coord?.address ?? "",pane,at:Date.now()}});
+  setShared("coordinator.hidereq", {...(shared("coordinator.hidereq") ?? {}),[key]:{tab:tabId,terminal:coord?.address ?? "",pane,feature,at:Date.now()}});
 }
 
 export function dispatchAssistantHides() {
@@ -602,7 +652,8 @@ export function dispatchAssistantHides() {
     }
     const record={at:Date.now(),phase:"running"};
     setShared("coordinator.hiding",{...(shared("coordinator.hiding") ?? {}),[key]:record});
-    exec("bash", [`${appHome()}/mods/coordinator/hide.sh`, req.tab, req.terminal, ...(req.pane ? [req.pane] : [])], {timeout:30000}).then(r=>{
+    exec("bash", [`${appHome()}/mods/coordinator/hide.sh`, req.tab, req.terminal, ...(req.pane ? [req.pane] : []),
+      ...(req.feature ? ["--feature", req.feature] : [])], {timeout:30000}).then(r=>{
       const current={...(shared("coordinator.hiding") ?? {})};
       delete current[key];setShared("coordinator.hiding",current);
       if(r.code!==0)toast({title:"Assistant view needs attention",body:r.stderr || "The view did not close.",level:"error"});
@@ -617,6 +668,12 @@ export function dispatchAssistantHides() {
 export function closeAssistantPane(pane) {
   const ps = panes(), current = ps.find(p => p.pane === pane);
   if (!current?.tab) return false;
+  const feature = featureTerminalIn(current.tab, pane);
+  if (feature) {
+    const split = ps.some(p => p.tab === current.tab && p.pane !== pane);
+    hideAssistant(current.tab, feature, split ? pane : null, feature.labels['herdr.feature']);
+    return true;
+  }
   const c = coordinatorIn(current.tab, terminals(), ps);
   if (ps.filter(p => p.tab === current.tab).length === 1 && isCoordinatorTab(current.tab)) {
     closeTab(current.tab);

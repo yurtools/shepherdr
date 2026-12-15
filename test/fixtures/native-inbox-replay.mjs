@@ -10,7 +10,7 @@ import { spawnSync } from 'node:child_process';
 const root=resolve(process.argv[2]??'.'), before=process.argv.includes('--before');
 const source=p=>readFileSync(join(root,p),'utf8');
 const load=p=>import(pathToFileURL(join(root,p)));
-const {requestHash,permissionStatus,words}=await load('core/asks.js');
+const {requestHash,permissionStatus,permissionActivity,words}=await load('core/asks.js');
 const {reqReason,REASONS}=await load('core/needs.js');
 const {RefreshLane}=await load('core/pane-refresh.js');
 const inbox=source('lib/inbox.js'),chat=source('mods/chat/main.js');
@@ -49,7 +49,7 @@ if(before){
   const dependencies={...native,exec:async(bin,args)=>{
     calls++;assert.equal(bin,'python3');assert.equal(args[0],'-c');assert.equal(args[1],native.NATIVE_REQUEST_SAMPLE);assert.equal(args[2],'/fixture');
     return result??{code:0,stdout:JSON.stringify({complete:true,rows:openRows,ends:args.slice(3).map(id=>[id,endValues.get(id)??null]),handed})};
-  },ASKS:()=>'/fixture',shared:k=>k===INBOX_REQUESTS?state:null,terminals:()=>[terminal],onScreen:()=>hidden,same:native.sameRequestValue,words,REASONS,
+  },ASKS:()=>'/fixture',shared:k=>k===INBOX_REQUESTS?state:null,terminals:()=>[terminal],onScreen:()=>hidden,same:native.sameRequestValue,words,REASONS,permissionActivity,
     seenAt:new Map(),alerted:new Set(),put:(_k,v)=>{state=v;},alert:async()=>{alerts++;},release:trip};
   const read=make(fn('readAsks')+';return readAsks;',dependencies),lane=new RefreshLane('fixture');
   const items=make(fn('items')+';return items;',{...dependencies,forgetUnblocked(){},blockedSince:()=>0});

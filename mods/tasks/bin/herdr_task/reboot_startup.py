@@ -44,11 +44,19 @@ def valid_receipts(d):
                 or any(lane not in A.LANES for lane in r['restoredLanes'])
                 or 'previousHold' not in r or 'previousLast' not in r):
             return False
-    c = d.get('claim')
-    if isinstance(c, dict) and 'startupInvalidated' in c:
-        receipt = history.get(c['startupInvalidated']) if A.identifier(c['startupInvalidated']) else None
-        if not receipt or not isinstance(receipt.get('outstandingClaim'), dict) or receipt['outstandingClaim'].get('token') != c.get('token'):
+        attempts = r.get('outstandingAttempts', [])
+        if not isinstance(attempts, list) or any(not isinstance(a, dict) or not A.identifier(a.get('token'))
+                or a.get('phase') not in ('admitted', 'dispatching', 'receipted', 'uncertain') for a in attempts):
             return False
+    attempts = d.get('attempts', {})
+    if not isinstance(attempts, dict):
+        return False
+    for c in [d.get('claim'), *attempts.values()]:
+        if isinstance(c, dict) and 'startupInvalidated' in c:
+            receipt = history.get(c['startupInvalidated']) if A.identifier(c['startupInvalidated']) else None
+            recorded = ([receipt.get('outstandingClaim')] + receipt.get('outstandingAttempts', [])) if receipt else []
+            if not any(isinstance(r, dict) and r.get('token') == c.get('token') for r in recorded):
+                return False
     last = d.get('last')
     if isinstance(last, dict) and 'startupRecovered' in last:
         if last.get('operation') not in history or last['startupRecovered'] is not True:
@@ -205,13 +213,14 @@ def stale(d, fact):
             elif not older_generation(old_release, released, release_boot) or released >= lower:
                 return False
 
-    # An explicitly rearmed lane may have a newer cutoff: do not roll it
-    # back. Reject malformed/future timestamps rather than guessing units.
-    if d['claim'] and (not timestamp(d['claim']['at']) or d['claim']['at'] >= lower):
-        return False  # current/ambiguous claim is not a stale preparation
+    # Target attempts are independent of preparation metadata. A newer or
+    # uncertain attempt cannot keep an obsolete reboot pause alive. Only
+    # attempts proven older than this generation are invalidated below.
+    # An explicit newer lane cutoff stays intact. Zero means active in the
+    # scoped schema, rather than an invalid wall timestamp.
     if d['hold']:
         return all(t is None for t in d['lanes'].values())
-    return all(t is None or timestamp(t) and record['releasedAt'] <= t <= fact['observedAt']
+    return all(t in (None, 0) or timestamp(t) and record['releasedAt'] <= t <= fact['observedAt']
                for t in d['lanes'].values())
 
 
@@ -275,7 +284,7 @@ def reconcile(owner=None):
                 # original phase and exact target, and fence any late
                 # controller dispatch/finish. Expose uncertainty separately.
                 claim = d['claim']
-                if claim:
+                if claim and timestamp(claim['at']) and claim['at'] < fact['before']:
                     receipt['outstandingClaim'] = dict(token=claim['token'], phase=claim['phase'])
                     claim['startupInvalidated'] = op
                     if claim['kind'] in ('reboot-stop', 'reboot-resume'):
@@ -287,6 +296,16 @@ def reconcile(owner=None):
                             t['state'] = 'unknown'
                         elif claim['kind'] == 'reboot-resume' and isinstance(t['resume'], dict):
                             t['resume']['state'] = 'unknown'
+                # Each scoped attempt keeps its exact token and outcome
+                # evidence. Fence late dispatch/finish only for attempts
+                # proven to predate this core; never reserve a global slot.
+                attempts = [c for c in d.get('attempts', {}).values()
+                            if timestamp(c['at']) and c['at'] < fact['before']]
+                if attempts:
+                    receipt['outstandingAttempts'] = [dict(token=c['token'], phase=c['phase']) for c in attempts]
+                    for c in attempts:
+                        c['startupInvalidated'] = op
+                        c['launchReady'] = False
                 d.setdefault('startupRecoveries', {})[op] = receipt
                 if d['hold'] or lanes:
                     d['last'] = dict(operation=op, releasedAt=cutoff, startupRecovered=True)

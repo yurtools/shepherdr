@@ -1,5 +1,5 @@
 import { checkedWorktree } from './worktree.ts';
-import { withOwnerAdmission, admissionCall } from "../core/managed-admission.js";
+import { withOwnerAdmission, admissionCall, roleAdmissionScope } from "../core/managed-admission.js";
 import { featureChat } from "../web/shared/feature-route.ts";
 import { requireWebFeatures } from "./web-features.ts";
 // What a web page may do, each the same way the window does it (the shared core, hc and herdr-task): send the
@@ -10,13 +10,14 @@ import { dirname, join } from "node:path";
 import { appHome, writable } from "./paths.ts";
 import { appendFileSync, existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
+import { createHash } from "node:crypto";
 import { sendBody, steerNow, messageBody, refusal, reactionLine, mentionedIn, taskTag } from "../core/send.js";
 import { kindOf } from "../core/chat-reader.js";
 import { remoteChatIo, remoteConnection, remoteTerminal, reopenRemote, expectedStamp, foregroundKind, sameSession, remoteFailure, REMOTE_UNREADY } from "../core/remote-session.js";
 import { discardableTurn, FIND, LOG, records } from "../core/chat-log.js";
 import { WORDS } from "../core/chat-view.js";
 import * as AGa from "../core/agents.js";
-import { answerCodex } from "./codex-ask.ts";
+import { answerCodex, codexModalRequest } from "./codex-ask.ts";
 const { sessionOf, forkArgv, liveTaskAgent, FORK_LIVE } = AGa as any;
 import * as SP from "../core/spaces.js";
 const { READ, withMove, withSection, withoutSection, withSectionName, withIcon, withMachineLook, withOrder, withMachineOrder, DELETED, deletedSection, withRestoredSection } = SP as any;
@@ -25,7 +26,11 @@ import type { Compat } from "./compat.ts";
 import { worktreeAct } from "./worktrees.ts";
 import { layoutScript } from "./layout-scripts.ts";
 import { noteFailed, noteWithdrawn, once, onceFeature, wasWithdrawn } from "./send-once.ts";
-import { execTemplate } from "./spaces.ts";
+import { readAgentProfiles, resolveAgentProfile } from "./agent-catalog.ts";
+import { profileAgentChoice } from "../core/agent-catalog.js";
+import type { AgentProfile } from "../web/shared/agent-catalog.ts";
+import { execTemplate, homeOf } from "./spaces.ts";
+import { pathOf } from "../core/newspace.js";
 import * as MA from "../core/machine-add.js";
 import { exec } from "./model.ts";
 import { closeSaved, renameSaved, orderSaved, withoutSpace, splitId } from "./saved-spaces.ts";
@@ -133,7 +138,7 @@ function firstWhenIdle(hub: Hub, addr: string, pending: {text:string,at:number,e
     if (t.status?.state !== "idle") return;
     clearInterval(timer);
     if(!addr.includes("/"))try{
-      await withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{kind:"web-first",lane:"first-send",born,epoch},async permit=>{
+      await withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{kind:"web-first",scope:`terminal:${addr}:${t.created_ms}`,terminal:addr,created:t.created_ms,lane:"first-send",born,epoch},async permit=>{
         const latest:any=hub.terminals.get(addr);
         if(!latest||latest.state!=="live"||latest.turn>0||latest.created_ms!==t.created_ms||latest.pid!==t.pid||latest.status?.state!=="idle")throw new Error("The Assistant changed. Send the message deliberately.");
         if(!stillPending())throw new Error("The pending first message changed.");
@@ -251,7 +256,7 @@ function taskOf(b: any) {
 }
 
 type Known = { kind: string; name: string; installed: boolean; run?: string[] };
-/** The agents a machine has, as the window's knownAgents() gives its + menu and Switch agent: the installed ones with
+/** The agents a machine has, as the window's knownAgents() gives Switch agent: the installed ones with
  *  their command, then the first two that aren't. Only the window can ask Herdr: it keeps them in its shared
  *  "machines.stats" (lib/machines.js). Without the window, Claude Code and Codex, looked for on that machine. */
 async function knownAgents(hub: Hub, compat: Compat, machine: string | null): Promise<Known[]> {
@@ -342,7 +347,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     return compat.asks.observe(str(b.question,200),str(b.hash,64));
   }
   if (b?.type === 'permission-info') {
-    if (!compat.asks?.information || !['advice','review','cancel-advice'].includes(b.command)) throw new Error('Choose Advice or Ask Assistant on a permission card.');
+    if (!compat.asks?.information || !['advice','review','cancel-advice'].includes(b.command)) throw new Error('Choose Advice or Delegate decision on a permission card.');
     const id = str(b.question,200), hash = str(b.hash,64);
     if (b.command==='cancel-advice' && (typeof b.attempt!=='string' || !/^[a-f0-9]{32}$/.test(b.attempt))) throw new Error('Refresh the advice attempt before cancelling.');
     const run = () => compat.asks!.information!(id,hash,b.command,argv=>exec(hub,argv,null,20),b.command==='cancel-advice'?b.attempt:undefined);
@@ -358,13 +363,30 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     const why = await (compat as any).watch?.press(str(b.question, 300), typeof b.choice === "number" ? b.choice : -1);
     return why ? { ok: false, error: why } : { ok: true };
   }
+  if(b?.type==='answer'&&typeof b.question==='string'&&b.question.startsWith('ca:')) {
+    const registry=compat.codexQuestions;
+    const a=chat(b.chat), row=registry?.snapshot().rows.find(r=>r.id===b.question);
+    if(!registry||!row||(row.address!==a&&row.owner!==a))throw new Error('This question does not belong to the current conversation.');
+    if(b.terminal===true||b.talk===true)return {ok:true};
+    if(b.dismiss===true){registry.dismiss(row.id,b.revision);return {ok:true};}
+    await registry.answerChoice(row.id,b,b.revision);
+    return {ok:true};
+  }
   if (b?.type === "answer" && typeof b.question === "string" && b.question.startsWith("cq:")) {
     // Codex's own questions (compat.ts codexQuestion): answered on its screen, as a person would
     const a = chat(b.chat);
-    const item = (compat.reader?.(a)?.conv?.items ?? []).find((x: any) => x.kind === "ask" && x.id === b.question.slice(3));
-    if (!item?.questions?.length || item.closed) throw new Error("That question was answered already.");
-    const io=chatIo(hub,a,hub.terminals.get(a),compat.reader?.(a));
-    const why = await answerCodex(io.hc, a, item.questions, b);
+    const reader=compat.reader?.(a), terminal=hub.terminals.get(a);
+    const item=(reader?.conv?.items??[]).find((x:any)=>x.kind==="ask"&&x.id===b.question.slice(3));
+    if(!item?.questions?.length||item.closed)throw new Error("That question was answered already.");
+    const request=codexModalRequest(a,reader,terminal,item);
+    if(!request||b.revision!==request.revision)throw new Error("That question changed. Refresh before answering.");
+    const current=()=>{
+      if(compat.addrOf(b.chat)!==a)return false;
+      const liveReader=compat.reader?.(a), liveItem=(liveReader?.conv?.items??[]).find((x:any)=>x.kind==="ask"&&x.id===item.id);
+      return codexModalRequest(a,liveReader,hub.terminals.get(a),liveItem)?.revision===request.revision;
+    };
+    const io=chatIo(hub,a,terminal,reader);
+    const why=await answerCodex(io.hc,a,item.questions,b,request,current);
     if (why) throw new Error(why);
     return { ok: true };
   }
@@ -372,7 +394,17 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     // a hook ask's card (its id is the request's): answered as the window's card answers it
     if (!compat.asks) throw new Error("No questions here.");
     const id = str(b.question,200), hash = typeof b.hash === "string" ? str(b.hash,64) : undefined;
-    const run = () => (compat.asks as any).answer(id, { hash, choice: typeof b.choice === "number" ? b.choice : undefined,
+    const ask=compat.asks.open?.get(id);
+    const human=ask?.words?.kind==="questions";
+    if(human){
+      const a=typeof b.chat==="string"?compat.addrOf(b.chat):null;
+      if(typeof compat.canAnswerQuestion==="function"?!compat.canAnswerQuestion(b.chat,ask.terminal):a!==ask.terminal)throw new Error("This question does not belong to the current conversation.");
+      if(typeof b.revision!=="string"||b.revision.length>256)throw new Error("Refresh the question card before answering.");
+      if(b.choices!==undefined&&(!Array.isArray(b.choices)||b.choices.some((x:unknown)=>!Number.isInteger(x)))||
+         b.answers!==undefined&&(!Array.isArray(b.answers)||b.answers.length>32||b.answers.some((x:unknown)=>typeof x!=="string"||x.length>4000)))
+        throw new Error("Invalid question answer.");
+    }
+    const run = () => (compat.asks as any).answer(id, { hash, ...(human?{revision:b.revision}:{}), choice: typeof b.choice === "number" ? b.choice : undefined,
       choices: Array.isArray(b.choices) ? b.choices.filter((n: unknown) => typeof n === "number") : undefined,
       note: typeof b.note === "string" ? b.note.slice(0, 4000) : undefined, other: typeof b.other === "string" ? b.other.slice(0, 4000) : undefined,
       answers: Array.isArray(b.answers) ? b.answers.slice(0, 20).map((x: unknown) => String(x ?? "").slice(0, 4000)) : undefined,
@@ -624,15 +656,51 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
     if (r.code !== 0) throw new Error("Tabs are the Herdr window's: it needs the window open.");
     return { ok: true };
   }
+  if (b?.type==="tab-switch-agents" && typeof b.place==="string") {
+    const sp=compat.spaceOf(b.place);
+    if(!sp)throw new Error("That space isn't here any more.");
+    return {ok:true,agents:(await knownAgents(hub,compat,sp.machine??null)).map(({kind,name,installed})=>({kind,name,installed}))};
+  }
   if ((b?.type === "tab-agents" || b?.type === "tab-new") && typeof b.place === "string") {
     // the tab bar's + (3.0's new-menu): a terminal, or an agent, as a new tab of the space, in its folder
     const sp = compat.spaceOf(b.place);
     if (!sp) throw new Error("That space isn't here any more.");
-    const known = await knownAgents(hub, compat, sp.machine ?? null);
-    if (b.type === "tab-agents") return { ok: true, agents: known.map(({ kind, name, installed }) => ({ kind, name, installed })) };
-    const a = typeof b.kind === "string" ? known.find((x) => x.kind === b.kind && x.installed && x.run?.length) : null;
-    if (b.kind != null && !a) throw new Error("Not an agent Shepherdr knows.");
-    const r = await run(["herdr-app", "do", "tab.new", "--space", sp.id, "--folder", sp.folder || "~", ...(a ? ["--name", a.name, "--argv", JSON.stringify(a.run)] : [])]);
+    const machine=sp.machine??null, spaceId=sp.id, folder=sp.folder;
+    const epoch=hub.connectionEpoch;
+    const owner=async()=>{
+      if(!machine)return null;
+      if(!hub.connected||epoch!==hub.connectionEpoch)throw new Error("The selected machine is offline.");
+      const rows=(await hub.call<{machines:any[]}>("machine.list")).machines.filter(m=>m.name===machine&&m.state==="connected");
+      if(rows.length!==1||!rows[0].id)throw new Error("The selected machine changed or is offline.");
+      return [rows[0].id,rows[0].session??null];
+    };
+    const before=await owner();
+    // Only the owner machine's Agents registry supplies independent launch
+    // choices. A failed/old catalog must never fall back to discovered CLIs
+    // or cached shortcut commands. A plain Terminal needs no profile.
+    const current=()=>{
+      const now=compat.spaceOf(b.place);
+      return !!now && now.id===spaceId && (now.machine??null)===machine && now.folder===folder;
+    };
+    const checkOwner=async()=>{
+      if(JSON.stringify(before)!==JSON.stringify(await owner())||!current())throw new Error("The selected workspace changed.");
+    };
+    const selectionStamp=(p:AgentProfile)=>createHash("sha256").update(JSON.stringify([spaceId,machine,before,folder,p.id,p.adapter,p.executable,p.resolvedExecutable??null,p.home,p.args,p.installation??null,p.enabled,p.available])).digest("hex");
+    let argv:string[]|null=null,name:string|undefined;
+    if(b.type==="tab-agents"||b.kind!=null){
+      const catalog=await readAgentProfiles(hub,machine);
+      await checkOwner();
+      const known=catalog.profiles.map(p=>({...profileAgentChoice(p),flat:p}));
+      if(b.type==="tab-agents")return {ok:true,agents:known.map(({flat:p,...choice})=>({...choice,selectionStamp:selectionStamp(p)}))};
+      const a=known.find(x=>x.kind===b.kind&&x.installed);
+      if(!a)throw new Error("Not a registered available agent. Reopen the + menu.");
+      if(b.selectionStamp!==selectionStamp(a.flat))throw new Error("The selected agent profile changed. Reopen the + menu.");
+      const resolved=await resolveAgentProfile(hub,machine,a.flat);
+      argv=[...resolved.prefix,...(resolved.adapter==="codex-native"?["--no-daemon"]:[])];
+      name=a.name;
+    }
+    await checkOwner();
+    const r = await run(["herdr-app", "do", "tab.new", "--space", spaceId, "--folder", folder || "~", ...(argv ? ["--name", name!, "--argv", JSON.stringify(argv)] : [])]);
     if (r.code !== 0) throw new Error("A new tab opens in the Herdr window: it needs the window open.");
     return { ok: true };
   }
@@ -776,10 +844,13 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       ? ["--label", `herdr.chat=${SP.chatLabel(rec.pane)}`, "--label", `herdr.chat.slot=${slot}`, "--label", `herdr.chat.origin=slot:${slot}`, "--label", "herdr.role=coordinator",
         "--label", `herdr.coordinator.space=${bare}`, ...(rec.tab ? ["--label", `herdr.coordinator.tab=${String(rec.tab).split("/").pop()}`] : [])]
       : ["--label", "herdr.role=coordinator", "--label", `herdr.coordinator.space=${bare}`, "--label", `herdr.space=${bare}`];
-    return withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{machine:sp.machine,kind:"web-role-start"},async permit=>{
-    const tpl = await execTemplate(hub, "assistant", sp.machine ?? null, compat.assistantPick?.(sp.id) ?? null,compat.assistantInstructions?.(sp.id)??"");
+    return withOwnerAdmission({hc,invoke:(argv,on)=>exec(hub,argv,on,35)},{machine:sp.machine,kind:"web-role-start",scope:roleAdmissionScope(sp.id,slot)},async permit=>{
+    const home = await homeOf(hub, sp.machine ?? null);
+    const folder = pathOf(sp.folder || "~", home ?? "");
+    if (!folder?.startsWith("/") || (!home && !(sp.folder||"").startsWith("/"))) throw new Error("Could not verify the Assistant’s project folder.");
+    const tpl = await execTemplate(hub, "assistant", sp.machine ?? null, compat.assistantPick?.(sp.id) ?? null,compat.assistantInstructions?.(sp.id)??"",{space:bare,folder});
     let r;
-    try {r=await permit.run(["run","--bg","--json","--no-parent","--keep",...(sp.folder?["--cwd",sp.folder]:[]),...labels,tpl.name,task]);}
+    try {r=await permit.run(["run","--bg","--json","--no-parent","--keep","--cwd",folder,...labels,tpl.name,task]);}
     finally{tpl.done();}
     let out: any = {};
     try { out = JSON.parse(r.stdout || "{}"); } catch {}

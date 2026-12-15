@@ -92,15 +92,16 @@ export const SWITCH_AGENT = { title: "Switch agent", loading: "Checking installe
 
 // The tab bar's + menu: its fixed rows' words, the Assistant's row, and which agents it offers to start.
 export const NEW_MENU = {
-  terminal: "Terminal", agents: "Start an agent", loading: "Checking installed agents…", failed: "Couldn't load agents",
+  terminal: "Terminal", agents: "Start an agent", loading: "Loading registered agents…", failed: "Agent profiles unavailable", empty: "No agents registered. Add one in Agents.",
   notInstalled: "Not installed", space: "New space", worktreeNew: "New worktree…", worktreeOpen: "Open worktree…",
 };
 // open: the space has its Assistant's tab (the row goes to it). On another machine's space too: its Assistant runs
 // there, from that machine's assistant template. Its key is C.
 export const assistantRow = ({ open = false } = {}) => ({ label: open ? "Show Assistant" : "Assistant", hint: open ? "" : "C", enabled: true });
-// The installed agents (keys 1 to 9, in order), then at most two that aren't.
-export const agentChoices = (agents) => [...agents.filter((a) => a.installed), ...agents.filter((a) => !a.installed).slice(0, 2)];
-export const agentHint = (a, i) => (a.installed ? (i < 9 ? String(i + 1) : "") : NEW_MENU.notInstalled);
+// Every registered profile is represented, even if it cannot start. Keys
+// 1–9 are reserved for the first available profiles; nothing is truncated.
+export const agentChoices = (agents) => [...agents.filter((a) => a.installed), ...agents.filter((a) => !a.installed)];
+export const agentHint = (a, i) => (a.installed ? (i < 9 ? String(i + 1) : "") : a.unavailableHint ?? NEW_MENU.notInstalled);
 
 // A tab's name in the tab bar: the name given, else (Herdr's own "tb3", or none) what runs in it, else "Terminal".
 export const tabName = (name, program = null) => (!name || /^tb\d+$/.test(name) ? program || "Terminal" : name);

@@ -6,6 +6,7 @@ import { foregroundKind, remoteConnection } from "./core/remote-session.js";
 import { switchState, authorizeSwitchViewport } from "./native-switch.js";
 import { nativeGeometry, replacementPlan, replacementMatches } from "./native-switch-geometry.js";
 
+import { viewTrace, diagnosticError } from "./view-diagnostics.js";
 import { observeCore } from "./core/core-observation.js";
 
 const LABEL = "herdr.chat";
@@ -13,13 +14,13 @@ const { same, unique, fail, journal, active, location, selection, companionRows,
   stamp, agrees, ownerMatches, lifetime, ownerKeys, shape, featureStamp, position, slotStamp,
   extraStamp, extraOwner, featureFor, write, remove } = switchState;
 
-class Refusal extends Error {}
 async function app(command, args) {
   const result = await exec("herdr-app", ["do", command, JSON.stringify(args)]);
   let out;
   try { out = JSON.parse(result.stdout); } catch { fail("Herdr's command completion was not verified."); }
-  if (out?.error && !out.pending && !out.pane) throw new Refusal("Herdr refused the view change.");
-  if (out?.error) fail("Herdr's command completion was not verified.");
+  // The host can report an error after applying a structural command. An
+  // error-only response is not proof of refusal; retain the issued receipt.
+  if (out?.error) fail(`Herdr's command completion was not verified: ${diagnosticError(out.error)}`);
   if (result.code !== 0 || !out || typeof out !== "object") fail("Herdr's command completion was not verified.");
   return out;
 }
@@ -46,7 +47,9 @@ export async function readNativeTabGeometry(space, tab, machine) {
   const local = id => String(id).split("/").pop();
   const request = JSON.stringify({ jsonrpc: "2.0", id: 1, method: "doc.get", params: { name: "herdr-app" } }) + "\n";
   const result = await exec("sh", ["-c", 'printf "%s" "$1" | hc connect', "native-switch-layout", request],
-    { on: machine, timeout: 3000 });
+    // Geometry is read-only. A loaded owner can take more than three seconds
+    // to answer; keep a finite budget without replaying structural commands.
+    { on: machine, timeout: 10000 });
   let doc;
   try { doc = JSON.parse(result.stdout).result?.value; } catch {}
   if (result.code !== 0 || !doc) fail("The keep destination layout could not be verified.");
@@ -60,7 +63,9 @@ export async function readNativeTabGeometry(space, tab, machine) {
 // while a switch is outstanding (same 3s observation window as Task detail).
 // No polling or controller spawn from render. Never repeat a structural call
 // with unknown completion, even after controller re-creation.
-export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGeometry = readNativeTabGeometry, alive = () => true }) {
+export async function executeNativeSwitch(initial, { sleep, workspaceCall: callWorkspace, tabGeometry = readNativeTabGeometry, alive = () => true, trace = null }) {
+  const measure=(operation,work)=>trace?.measure?trace.measure(operation,work):work();
+  const workspaceCall=(command,payload)=>measure(command,()=>callWorkspace(command,payload));
   let r = initial, full = r.full ?? null, link = r.link ?? null;
   const movingMount = () => !r.extra && ["issued", "ack"].includes(
     r.modeTo === "terminal" ? r.placement : r.retirement);
@@ -150,7 +155,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
       if (link && !same(link, next)) fail("The agent's connection changed.");
       if (!link) { link = next; patch({ link }); }
     }
-    const t = await get(r.owner.address,()=>{model();return true;});
+    const t = await measure('core-get',()=>get(r.owner.address,()=>{model();return true;}));
     model();
     const now = stamp(t);
     if (!foregroundKind(t) || !lifetime(now) || !matchesOwner(r.owner, now) ||
@@ -173,7 +178,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
     };
     check(model());
     const machine = r.owner.address.includes("/") ? r.owner.address.split("/")[0] : null;
-    const layout = await tabGeometry(r.space, r.tab, machine);
+    const layout = await measure('layout-read',()=>tabGeometry(r.space, r.tab, machine));
     const m = model(); check(m);
     // Zoom is screen-local, not a durable document field. The live pane and
     // tab inventories must agree, including after a restoration request.
@@ -190,6 +195,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
       patch({ geometry: replacementPlan(geometry, r.pane) });
     } else if (!replacementMatches(r.geometry, geometry, r.pane, r.replacement, stage === "retired"))
       fail("The replacement geometry changed. No other pane was changed by the controller.");
+    trace?.mark(`geometry-${stage}`);
     return geometry;
   };
   // Existing P0 intents may have a keep-order receipt instead of a geometry
@@ -197,7 +203,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
   const verifyLegacyOrder = async () => {
     safeRetire(model());
     const machine = r.owner.address.includes("/") ? r.owner.address.split("/")[0] : null;
-    const { leaves: ids } = await tabGeometry(r.space, r.tab, machine);
+    const { leaves: ids } = await measure('layout-read',()=>tabGeometry(r.space, r.tab, machine));
     safeRetire(model());
     const expected = [...r.keepOrder];
     expected.splice(expected.indexOf(r.pane) + 1, 0, r.replacement);
@@ -208,7 +214,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
     else if (r.keepOrder) await verifyLegacyOrder();
   };
   const verifyShell = async (address, expected = null) => {
-    const t = await get(address,()=>{model();return true;});
+    const t = await measure('core-get',()=>get(address,()=>{model();return true;}));
     model();
     const now = stamp(t);
     if (!lifetime(now) || (expected && !agrees(expected, now)) ||
@@ -238,19 +244,21 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
     }
     const existing = new Set(m.ps.map(p=>p.pane));
     patch({ [stage]: "issued" }); // durable BEFORE dispatch
-    try {
-      const out = await app(command, args);
-      current();
-      if (stage === "placement") {
-        if (typeof out.pane !== "string" || !out.pane || existing.has(out.pane))
-          fail("Herdr did not identify the replacement pane.");
-        patch({ replacement: out.pane, placement: "ack" });
-      } else patch({ [stage]: "ack" });
-      return out;
-    } catch (e) {
-      if (e instanceof Refusal) patch({ [stage]: "rejected" });
-      throw e;
-    }
+    trace?.mark(`${stage}-dispatch`);
+    const out = await measure(command,()=>app(command, args));
+    trace?.mark(`${stage}-ack`);
+    current();
+    if (stage === "placement") {
+      if (typeof out.pane !== "string" || !out.pane || existing.has(out.pane))
+        fail("Herdr did not identify the replacement pane.");
+      // 0.1.20's local mod split mutates the model before returning {pane};
+      // unlike keep, it has no pending field. Preserve an explicit pending
+      // value and never infer completion for a terminal or linked placement.
+      const synchronous = command === 'pane.split' && args.mod === 'chat' &&
+        !r.owner.address.includes('/') && !Object.hasOwn(out, 'pending');
+      patch({ replacement: out.pane, placement: "ack", placementPending: typeof out.pending === "boolean" ? out.pending : synchronous ? false : null });
+    } else patch({ [stage]: "ack" });
+    return out;
   };
   // Never turn a retry into a fresh placement if the original ack was lost.
   const done = async () => {
@@ -269,7 +277,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
         // parked owner with its exact Chat still mounted.
         const now = model(); destination(now);
         if (now.old || now.owners.length) fail("The terminal is no longer parked.");
-        await ensureKeep(r.owner.address);
+        await measure('core-keep',()=>ensureKeep(r.owner.address));
         const kept = await verify();
         if (kept.keep !== true || chatPane(kept) !== r.replacement) fail("The parked agent's keep was not verified.");
       }
@@ -310,20 +318,122 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
             !same(selection(m.f), [r.space, r.tab, r.replacement]) || m.tab.zoomed)
           fail("The replacement zoom could not be restored safely.");
         patch({ zoomIssued: true });
-        await app("pane.zoom", { pane: r.replacement });
+        await measure('pane.zoom',()=>app("pane.zoom", { pane: r.replacement }));
         if ((await readGeometry("retired")).zoomed !== wantZoom) fail("The replacement zoom was not confirmed.");
       }
     }
+    trace?.mark("structural-confirmed");
     authorizeSwitchViewport(r);
     return true;
   };
 
+  // Older controllers inferred rejection from an error-only reply. That is
+  // also an unknown completion; migrating the receipt must not permit replay.
+  if(r.placement==='rejected'||r.retirement==='rejected')patch({
+    ...(r.placement==='rejected'?{placement:'issued'}:{}),
+    ...(r.retirement==='rejected'?{retirement:'issued'}:{})
+  });
   await verify();
+  trace?.mark('owner-verified');
   let m = model();
+  // Older local Terminal -> Chat receipts omitted split_mod's synchronous
+  // completion. With no pre-existing Chat, this path can only have issued that
+  // mod split. All the original owner/layout/Feature fences still apply below.
+  const legacyModSplit = r.placementPending == null && !r.owner.address.includes('/') &&
+    r.mode === 'terminal' && r.modeTo === 'chat' && !r.chat;
+  // Only an explicit retry of a completed acknowledged placement can retire
+  // an obsolete receipt. Lost or pending completions remain observation-only.
+  // Startup does not replay a structural command.
+  if (r.retry && r.placement === 'ack' && (r.placementPending === false || legacyModSplit) &&
+      !r.retirement && r.replacement && !m.made && !r.extra && r.geometry) {
+    const restoreChat = r.mode === 'terminal' && r.modeTo === 'chat' && !r.chat;
+    const original = () => {
+      const next = model(); checkSelection(next);
+      if (!restoreChat) source(next);
+      else if (next.owners.length !== 1 || next.owners[0].pane !== r.pane ||
+          ![r.chat, r.replacement].includes(chatPane(next.t)))
+        fail('The original Chat link changed. The obsolete receipt was preserved.');
+      if (next.made || next.tab.panes !== 1 || next.ps.filter(p => p.tab === r.tab).length !== 1 ||
+          next.old?.pane !== r.pane || !ownerMatches(r.owner, stamp(next.t), r.space, false))
+        fail('The obsolete switch receipt cannot be retired safely.');
+      return next;
+    };
+    const originalGeometry = async () => {
+      original();
+      const machine = r.owner.address.includes('/') ? r.owner.address.split('/')[0] : null;
+      const geometry = await measure('layout-read',()=>tabGeometry(r.space, r.tab, machine));
+      const currentModel = original(), zoomed = currentModel.ps.filter(p => p.tab === r.tab && p.zoomed);
+      if (!same(geometry.leaves, [r.pane]) || zoomed.length !== Number(Boolean(currentModel.tab.zoomed)) ||
+          !same(replacementPlan({...geometry, zoomed:zoomed[0]?.pane??null},r.pane),r.geometry))
+        fail('The original layout changed. The obsolete receipt was preserved.');
+    };
+    await originalGeometry();
+    let feature = null, slot = null;
+    const desiredPosition = [r.replacement, r.tab, r.modeTo];
+    const desiredSlot = row => ({ feature:row.id, space:row.space, folder:row.folder, pane:r.replacement, tab:r.tab });
+    const checkBindings = row => {
+      original();
+      const currentSlot = shared('coordinator.slots')?.[`feature-${r.feature[0]}`] ?? null;
+      if (!same(featureStamp(row),r.feature) ||
+          r.slot && slotStamp(desiredSlot(row))[4] !== r.slot[4] ||
+          !same(position(row),r.featurePosition) && !(restoreChat && same(position(row),desiredPosition)) ||
+          !same(slotStamp(currentSlot),r.slot) && !(restoreChat && same(slotStamp(currentSlot),slotStamp(desiredSlot(row)))))
+        fail('The Feature binding changed. The obsolete receipt was preserved.');
+      return currentSlot;
+    };
+    if (r.feature) {
+      feature = await workspaceCall('feature-get',{id:r.feature[0],space:r.space});
+      slot = checkBindings(feature);
+    }
+    await verify(); const before = original();
+    const partial = restoreChat && (chatPane(before.t) === r.replacement ||
+      feature && (!same(position(feature),r.featurePosition) || !same(slotStamp(slot),r.slot)));
+    if (partial) {
+      // A completed local split can disappear after our label/catalog commit.
+      // Reconcile only those exact operation-owned values, without replaying a
+      // placement or retiring the still-live original. Every partial rollback
+      // remains retryable if a supported API loses its readback.
+      if (chatPane(before.t) === r.replacement) {
+        await measure('core-label',()=>label(r.owner.address,chatLabel(r.chat)));
+        const restored = await verify(); original();
+        if (chatPane(restored) !== r.chat) fail('The original Chat link was not restored.');
+      }
+      if (feature) {
+        feature = await workspaceCall('feature-get',{id:r.feature[0],space:r.space});
+        slot = checkBindings(feature);
+        if (!same(position(feature),r.featurePosition)) {
+          const [pane,tab,view] = r.featurePosition;
+          original();
+          const restored = await workspaceCall('feature-update',{id:feature.id,space:r.space,pane,tab,view});
+          original();
+          if (!same(featureStamp(restored),r.feature) || !same(position(restored),r.featurePosition))
+            fail('The original Feature position was not restored.');
+        }
+        feature = await workspaceCall('feature-get',{id:r.feature[0],space:r.space});
+        slot = checkBindings(feature);
+        if (!same(position(feature),r.featurePosition)) fail('The original Feature position changed.');
+        if (!same(slotStamp(slot),r.slot)) {
+          const slots = shared('coordinator.slots') ?? {}, next = {...slots}, key = `feature-${feature.id}`;
+          if (!same(slotStamp(slots[key]??null),slotStamp(slot))) fail('The Feature slot changed.');
+          if (r.slot) next[key] = {...slot,feature:r.slot[0],space:r.slot[1],pane:r.slot[2],tab:r.slot[3]};
+          else delete next[key];
+          setShared('coordinator.slots',next);
+          if (!same(slotStamp(shared('coordinator.slots')?.[key]),r.slot)) fail('The original Feature slot was not restored.');
+        }
+      }
+      await verify(); original(); await originalGeometry();
+      trace?.mark('partial-bindings-reconciled');
+      return { reconciled:true }; // A new deliberate press may start a new switch.
+    }
+    patch({placement:null,replacement:null,placementPending:null});
+    trace?.mark('obsolete-receipt-retired');
+    m=model();
+  }
+
   if (r.retirement === "issued" || r.retirement === "ack") return done();
   checkSelection(m); source(m);
   if (!same(selection(m.f), r.selection)) fail("Selection changed before the switch started.");
-  if (!r.placement || r.placement === "rejected") {
+  if (!r.placement) {
     // On an ordinary Terminal -> Chat retry an existing, exactly labelled
     // Chat in the same tab is safe to reuse. Never claim an arbitrary mod.
     if (!r.extra && r.modeTo === "chat" && r.chat) {
@@ -373,6 +483,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
   }
   if (!r.replacement) fail("The placement receipt was lost. No second placement was requested.");
   await wait(m => !!m.made);
+  trace?.mark("replacement-mounted");
   await verifyPlacement();
   let t = await verify();
   m = model(); safeRetire(m);
@@ -390,7 +501,7 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
       await verify(); m = model(); safeRetire(m);
       if (m.f.pane !== r.replacement || m.owners.length) fail("The parked projection changed.");
       if (m.f.shown !== r.owner.address) {
-        await app("terminal.show", { pane: r.replacement, terminal: r.owner.address });
+        await measure('terminal.show',()=>app("terminal.show", { pane: r.replacement, terminal: r.owner.address }));
         await wait(m => m.f.pane === r.replacement && m.f.shown === r.owner.address && !m.owners.length);
       }
     }
@@ -413,19 +524,36 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall, tabGe
     return done();
   }
 
+  // Validate slow Feature reads before the first ownership write. Changing
+  // spaces while this read waits must leave both bindings untouched.
+  let preparedFeature = null;
+  if (r.feature) {
+    preparedFeature = await workspaceCall("feature-get", { id:r.feature[0], space:r.space });
+    safeRetire(model());
+    if (!same(featureStamp(preparedFeature),r.feature)) fail("The Feature owner changed.");
+    const desired = [r.replacement,r.tab,r.modeTo];
+    if (!r.featurePosition) patch({featurePosition:position(preparedFeature)});
+    if (!same(position(preparedFeature),r.featurePosition) && !same(position(preparedFeature),desired))
+      fail("The Feature view changed.");
+    const slot = shared("coordinator.slots")?.[`feature-${preparedFeature.id}`] ?? null;
+    const next = {feature:preparedFeature.id,space:preparedFeature.space,folder:preparedFeature.folder,pane:r.replacement,tab:r.tab};
+    if (!same(slotStamp(slot),r.slot) && !same(slotStamp(slot),slotStamp(next))) fail("The Feature slot changed.");
+  }
   // The replacement really exists and owns the intended view. Only NOW change
   // the label and legacy Feature binding. Check each result, including readback.
+  safeRetire(model());
   const want = r.modeTo === "chat" ? r.replacement : null;
   if (![r.chat, want].includes(chatPane(t))) fail("The agent's Chat link changed.");
   if (r.modeTo === "terminal" && t.keep !== true) fail("The replacement terminal's keep is not verified.");
   if (chatPane(t) !== want) {
-    await label(r.owner.address, chatLabel(want));
+    await measure('core-label',()=>label(r.owner.address, chatLabel(want)));
     t = await verify();
     if (chatPane(t) !== want) fail("The Chat link was not confirmed.");
     m = model(); safeRetire(m);
   }
   if (r.feature) {
     const row = await workspaceCall("feature-get", { id: r.feature[0], space: r.space });
+    safeRetire(model());
     if (!same(featureStamp(row), r.feature)) fail("The Feature owner changed.");
     const desired = [r.replacement, r.tab, r.modeTo];
     if (!r.featurePosition) patch({ featurePosition: position(row) });
@@ -475,14 +603,20 @@ export function watchNativeSwitches(cx, onError, { workspaceCall, tabGeometry } 
     const admission = { ...r, phase: "running" };
     try { write(admission); } catch (e) { onError(e); return; }
     running = true;
+    const trace=viewTrace("native-switch",{terminal:r.owner.address,created:r.owner.created,pid:r.owner.pid,mode:r.modeTo,attempt:r.attempt},Date.now,r.queuedAt??Date.now());
+    trace.mark("admitted");
     cx.spawn(async cx => {
       try {
-        await executeNativeSwitch(admission, { sleep: ms => cx.sleep(ms), workspaceCall, tabGeometry, alive: () => alive });
+        const result = await executeNativeSwitch(admission, { sleep: ms => cx.sleep(ms), workspaceCall, tabGeometry, alive: () => alive, trace });
+        trace.finish(result?.reconciled ? "reconciled" : "ready");
         if (alive) remove(admission);
+        if (alive && result?.reconciled)
+          onError(new Error("The incomplete switch was reconciled. The original Terminal is kept. Click Chat again to switch."));
       } catch (e) {
+        trace.finish("error",e);
         const last = journal()[r.owner.address];
         if (alive && last?.nonce === r.nonce && last.attempt === r.attempt) {
-          if ((!last.placement || last.placement === "rejected") && !last.replacement) remove(last);
+          if (!last.placement && !last.replacement) remove(last);
           else write({ ...last, phase: "uncertain" });
           onError(e);
         }

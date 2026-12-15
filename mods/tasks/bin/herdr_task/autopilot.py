@@ -648,7 +648,7 @@ def message(space, a, reasons):
     return f'<herdr-autopilot reason="{reason}" space="{space}">\n{body}\n</herdr-autopilot>'
 
 
-@admission.guard('autopilot-wake', 'autopilot', skip=True)
+@admission.guard('autopilot-wake', 'autopilot', skip=True, launch=True, scope=lambda space, *args, **kwargs: 'autopilot:' + space)
 def deliver(space, a):
     """Sends the waiting wake when the space's Assistant is live and idle. Returns what happened, or
     None when it still waits."""

@@ -1,5 +1,5 @@
 import { SourceRefresh } from '@client/SourceRefresh.tsx'
-import { artifactChatMachine, artifactInPlace } from "@client/artifact-route.ts"
+import { artifactChatMachine, artifactInPlace, artifactWorkspace, artifactListCurrent } from "@client/artifact-route.ts"
 import { artifactKey, findArtifact } from "@core/artifact-owner.js"
 // Artifacts any agent makes (shepherdr artifact): a card in the chat where it was made, in a sealed frame; full screen
 // on a tap, with its versions, Mark up and a box to write to its keeper, so you change it by chatting beside it; and a
@@ -753,8 +753,8 @@ function ViewerShell({ label, phone, children }: { label: string; phone: boolean
 
 
 
-/** "All" in the list's bar: every folder's artifacts (the default, like Tasks), or the shown space's (the window's
- *  toggle), kept on this device. A new key: a choice saved under the old one ('shepherdr.artifactsAll', off by
+/** "All" in the list's bar: every folder's artifacts on the current machine (the default, like Tasks), or the
+ *  exact current workspace (the window's toggle), kept on this device. A new key: a choice saved under the old one ('shepherdr.artifactsAll', off by
  *  default) starts over on All. */
 const ALL = 'shepherdr.artifactsAllFolders'
 let allOn = (() => { try { localStorage.removeItem('shepherdr.artifactsAll'); return localStorage.getItem(ALL) !== '0' } catch { return true } })()
@@ -765,7 +765,7 @@ function setAll(on: boolean) {
   allListeners.forEach((l) => l())
 }
 
-/** The Artifacts panel, as the window's: "Artifacts", the space's folder or All folders, the All toggle, "Filter
+/** The Artifacts panel, as the window's: "Artifacts", This workspace or All folders, the All toggle, "Filter
  *  artifacts" (F), and each artifact with "v3 · its maker · 2h ago" ("Open · " while it is open in a pane); newest
  *  first. A row opens it right here, in place of the list (‹ Artifacts goes back). */
 function ArtifactList(_: { placeId: string }) {
@@ -780,11 +780,12 @@ function ArtifactList(_: { placeId: string }) {
   // its key, where there is a keyboard
   const keys = useUI((u) => u.device === 'desktop' || u.kb)
   const here = placeOf(snap, place)
-  // the folder the shown space's artifacts are kept for, and its name ("~" at home), as the window's header
-  const store = here.store
   const key = `list:${view.key}`
-  // one shown in the panel takes the list's place
-  const shown = useShown(key)
+  const workspaceScope = all ? { items: [] as Artifact[], unassigned: 0, verified: true, available: true } : artifactWorkspace(snap, place)
+  // One shown in the panel takes the list's place only while still verified
+  // within the selected workspace; All retains its existing viewer route.
+  const picked = useShown(key)
+  const shown = all || workspaceScope.verified && fresh ? picked : null
   // "2h ago" moves on by the minute
   const [, tick] = useState(0)
   useEffect(() => {
@@ -793,9 +794,9 @@ function ArtifactList(_: { placeId: string }) {
   }, [])
   // with All, every folder's on the shown space's machine (the window's `list --all` there)
   const machineOf = (a: Artifact) => a.machine ?? snap.host
-  const items = (snap.artifacts ?? [])
-    .filter((a) => (all ? machineOf(a) === here.machine : store?.key && a.store ? a.store === store.key : a.place === here.id))
+  const items = (all ? (snap.artifacts ?? []).filter(a => machineOf(a) === here.machine) : workspaceScope.items)
     .sort((a, b) => b.at - a.at)
+  const allowed = fresh && (all || workspaceScope.verified)
   // by its title, the task that made it, who made it, and (with All) its folder
   const list = q ? items.filter((a) => matches(q, a.title, a.task, a.by, all ? a.folderName : undefined, all ? a.folder : undefined)) : items
   const isOpen = (a: Artifact) => panes.some((p) => p.kind === 'artifact' && p.id === artifactKey(a))
@@ -804,13 +805,15 @@ function ArtifactList(_: { placeId: string }) {
     <>
       <div className="flex items-center gap-2 px-3 pt-2 phone:px-4">
         <span className="shrink-0 font-semibold">Artifacts</span>
-        <span className="min-w-0 flex-1 truncate text-[0.8125rem] text-fg3 phone:text-[0.9375rem]">{all ? 'All folders' : store?.name ?? here.name}</span>
+        <span className="min-w-0 flex-1 truncate text-[0.8125rem] text-fg3 phone:text-[0.9375rem]">{all ? 'All folders' : 'This workspace'}</span>
         <button type="button" aria-pressed={all} onClick={() => setAll(!all)}
           className="press-dim h-7 shrink-0 rounded-full px-2.5 text-[0.8125rem] font-medium text-fg2 hover:bg-hover hover:text-fg aria-pressed:bg-sel aria-pressed:text-fg coarse:h-9 phone:h-9 phone:text-[0.875rem]">
           All
         </button>
       </div>
-      <SourceRefresh kind="artifacts" machines={[here.machine === snap.host ? null : here.machine]} label="Refresh artifacts" />
+      <SourceRefresh kind={all ? "artifacts" : "task-artifacts"} machines={[here.machine === snap.host ? null : here.machine]} label="Refresh artifacts" />
+      {!all && workspaceScope.unassigned > 0 && <p className="px-3 pt-2 text-xs text-fg3">{workspaceScope.unassigned} artifact{workspaceScope.unassigned === 1 ? '' : 's'} without a verified workspace: shown only in All folders.</p>}
+      {!all && workspaceScope.available && !allowed && <p role="status" className="px-3 pt-2 text-xs text-fg3">Artifact workspace ownership is not verified. Refresh to retry.</p>}
       <FilterBox
         label="Filter artifacts"
         hint={keys ? 'F' : undefined}
@@ -820,9 +823,9 @@ function ArtifactList(_: { placeId: string }) {
       {!items.length ? (
         <div className="flex flex-col items-center gap-1.5 px-5 pt-7 pb-4 text-center">
           <PageIcon className={clsx(ic, 'text-fg3')} />
-          <p className="pt-1 font-medium">{snap.artifactReads?.some(s=>s.machine===(here.machine===snap.host?null:here.machine) && (s.error||s.pending)) ? 'Artifact list not verified' : 'No artifacts.'}</p>
+          <p className="pt-1 font-medium">{!all && !workspaceScope.available ? 'Select a workspace' : !all && !allowed || snap.artifactReads?.some(s=>s.machine===(here.machine===snap.host?null:here.machine) && (s.error||s.pending)) ? 'Artifact list not verified' : 'No artifacts.'}</p>
           <p className="max-w-64 text-[0.8125rem] text-pretty text-fg2 phone:text-[0.9375rem]">
-            {all ? 'Reports, boards and forms agents make show here.' : `Reports, boards and forms agents make for ${store?.name ?? here.name} show here. Ask an agent to make one.`}
+            {all ? 'Reports, boards and forms agents make show here.' : 'Reports, boards and forms assigned to this workspace show here. Unassigned artifacts remain in All folders.' }
           </p>
         </div>
       ) : list.length ? (
@@ -830,7 +833,7 @@ function ArtifactList(_: { placeId: string }) {
           {list.map((a) => {
             const sel = lastShown[key] === artifactKey(a)
             return (
-              <Row key={a.id} two sel={sel} aria-disabled={!fresh || snap.artifactReads?.some(r=>r.machine===(a.machine??null) && (r.error||r.pending)) || undefined} onActivate={() => { if (currentArtifact(a)) showInPanel(artifactKey(a)) }} className="aria-disabled:opacity-60 gap-3! py-2!">
+              <Row key={artifactKey(a)} two sel={sel} aria-disabled={!allowed || snap.artifactReads?.some(r=>r.machine===(a.machine??null) && (r.error||r.pending)) || undefined} onActivate={() => { const s=getState(); if (artifactListCurrent(s.snap, s.ui.place, allOn, place, all, a) && currentArtifact(a)) showInPanel(artifactKey(a)) }} className="aria-disabled:opacity-60 gap-3! py-2!">
                 <PageIcon className={clsx(ic, 'mt-0.5 shrink-0 self-start', sel || isOpen(a) ? 'text-focus' : 'text-fg3')} />
                 <RowText sub={<>{isOpen(a) ? 'Open · ' : ''}{detailOf(a)}</>}>
                   <span className="block truncate">{a.title}</span>

@@ -87,6 +87,33 @@ test("same address reused by a new worker lifetime must reverify; no old nested 
   showTaskMode(activeTaskThread(),"chat");let scheduled=0;const desc=body.renderBody({timer:{after(){scheduled++}}});
   expect(desc.kids).not.toContain(body.entity);expect(scheduled).toBe(1);
 });
+test("a previous Worker exit can remove the reserved slot; the next Terminal request restores it with verified ownership",async()=>{
+  const head=new PanelHost(null,true);
+  for(const t of [h.layout,h.file]) {
+    t.children=t.children.filter((n:any)=>n.id!==TERM);
+    t.children.find((n:any)=>n.id===CHAT).content.props={panel:true};
+  }
+  const otherChildren=clone(h.file.children);
+  await terminal(head);
+  expect(h.layout.active).toBe(TERM);
+  expect(h.file.children.find((n:any)=>n.id===TERM)).toEqual({id:TERM,type:"block",content:{terminal:h.first.terminal}});
+  expect(h.file.children.filter((n:any)=>n.id!==TERM)).toEqual(otherChildren);
+  expect(count("write")).toBe(1);expect(count("get")).toBe(2);expect(count("pane.focus")).toBe(1);
+  expect(h.state.get("tasks.thread.termreq")).toBeNull();
+});
+test("missing-slot recovery refuses an unrecognized Chat, a repurposed slot or a slot elsewhere in the layout",async()=>{
+  for(const kind of ["unrecognized","repurposed","elsewhere"]) {
+    setup();const head=new PanelHost(null,true);
+    h.layout.children=h.layout.children.filter((n:any)=>n.id!==TERM);
+    h.file.children=h.file.children.filter((n:any)=>n.id!==TERM);
+    if(kind!=="unrecognized")h.file.children.find((n:any)=>n.id===CHAT).content.props={panel:true};
+    if(kind==="repurposed")h.file.children.push({id:TERM,type:"block",content:{mod:"custom"}});
+    if(kind==="elsewhere")h.file.children.push({id:"custom",type:"column",children:[{id:TERM,type:"block",content:{agent:"focused"}}]});
+    const before=clone(h.file);await terminal(head);
+    expect(h.file).toEqual(before);expect(count("write")).toBe(0);expect(count("pane.focus")).toBe(0);
+    expect(h.layout.active).toBe(CHAT);
+  }
+});
 test("Task model trace: 20 round trips each load, one transition per direction",async()=>{
   const results:any[]=[];
   for(const busy of [false,true]){
@@ -104,4 +131,73 @@ test("Task model trace: 20 round trips each load, one transition per direction",
     results.push({failures,selects:metric(selects),writes:metric(writes)});
   }
   for(const r of results){expect(r.failures).toBe(0);expect(r.selects).toEqual([2,2,2]);expect(r.writes).toEqual([0,0,0]);}
+});
+
+// Exercise the real body swap, including cleanup and fresh entity creation.
+function chatFactory() {
+  let creates=0, closes=0, releases=0;
+  h.cx.new=(_type:any,p:any)=>{
+    creates++;
+    inner.chat={taskView:p.taskView,draft:{text:`draft-${p.task}`},scrollTop:42,pinned:false,
+      async close(){closes++;}};
+    return {release(){releases++;}};
+  };
+  return {counts:()=>({creates,closes,releases})};
+}
+test("Task Chat survives an empty space and a second space's task without reconstructing",async()=>{
+  const f=chatFactory(),body:any=new PanelHost(null,false);
+  await body.swap(h.first,h.cx);const first=body.entity,chat=inner.chat,draft=chat.draft;
+  h.spaces[0].active=false;h.spaces[1].active=true;
+  h.state.set("tasks.thread.bySpace",{[JSON.stringify([null,"space"])]:h.first});
+  await body.swap(null,h.cx);expect(body.entity).toBeNull();
+  select(h.first);await body.swap(h.first,h.cx);
+  expect(body.entity).toBe(first);expect(inner.chat).toBe(chat);expect(chat.draft).toBe(draft);
+  select(h.second);await body.swap(h.second,h.cx);const second=body.entity;
+  select(h.first);await body.swap(h.first,h.cx);
+  expect(body.entity).toBe(first);expect(chat.scrollTop).toBe(42);expect(chat.pinned).toBe(false);
+  select(h.second);await body.swap(h.second,h.cx);expect(body.entity).toBe(second);
+  expect(f.counts()).toEqual({creates:2,closes:0,releases:0});
+  await body.close(h.cx);expect(f.counts()).toEqual({creates:2,closes:2,releases:2});
+});
+test("retained chats retire when their task closes or the worker lifetime changes",async()=>{
+  const f=chatFactory(),body:any=new PanelHost(null,false);
+  await body.swap(h.first,h.cx);const first=body.entity;
+  select(h.second);await body.swap(h.second,h.cx);
+  const replaced={...h.first,workerStamp:{created_ms:777,pid:778},at:99};
+  select(replaced);await body.swap(replaced,h.cx);
+  expect(body.entity).not.toBe(first);expect(f.counts().closes).toBe(1);
+  select({...h.second,open:false});await body.swap(null,h.cx);
+  expect(f.counts().closes).toBe(2);
+  await body.close(h.cx);expect(f.counts()).toEqual({creates:3,closes:3,releases:3});
+});
+test("space retention is bounded and explicit Chat retry constructs a fresh view",async()=>{
+  const f=chatFactory(),body:any=new PanelHost(null,false);
+  for(let id=1;id<=6;id++){
+    const v=view(id,`space-${id}`);h.spaces.push({id:v.space,machine:null,active:false});
+    select(v);await body.swap(v,h.cx);
+    expect(body.retained.size).toBeLessThanOrEqual(3);
+  }
+  expect(f.counts()).toEqual({creates:6,closes:2,releases:2});
+  const current=activeTaskThread(),entity=body.entity;
+  select({...current,chatAttempt:1});await body.swap(activeTaskThread(),h.cx);
+  expect(body.entity).not.toBe(entity);expect(f.counts().creates).toBe(7);
+  await body.close(h.cx);expect(f.counts()).toEqual({creates:7,closes:7,releases:7});
+});
+test("a deleted space cannot retain its Chat",async()=>{
+  const f=chatFactory(),body:any=new PanelHost(null,false);
+  await body.swap(h.first,h.cx);select(h.second);await body.swap(h.second,h.cx);
+  h.spaces=h.spaces.filter((s:any)=>s.id!==h.first.space);
+  await body.swap(h.second,h.cx);expect(f.counts().closes).toBe(1);
+  await body.close(h.cx);expect(f.counts()).toEqual({creates:2,closes:2,releases:2});
+});
+test("closing the host during old Chat cleanup cannot create a replacement",async()=>{
+  const f=chatFactory(),body:any=new PanelHost(null,false);
+  await body.swap(h.first,h.cx);
+  let release!:()=>void,started=false;
+  body.chat.close=async()=>{started=true;await new Promise<void>(r=>release=r);};
+  const replacement={...h.first,workerStamp:{created_ms:100,pid:101}};select(replacement);
+  const pending=body.swap(replacement,h.cx);
+  expect(started).toBe(true);await body.close(h.cx);release();await pending;
+  expect(body.entity).toBeNull();expect(body.retained.size).toBe(0);
+  expect(f.counts().creates).toBe(1);expect(f.counts().releases).toBe(1);
 });

@@ -14,7 +14,8 @@ export const TASK_ROUTE_LIMIT = 512 * 1024;
 export const DETAIL_SCRIPT = `
 import hashlib, json, os, re, stat, subprocess, sys
 tasks, artifacts, data, home, mode, arg, extra = sys.argv[1:]
-projected = mode in ("task-open", "task-folder", "task-prefix", "task-record")
+owner_projection = mode == "artifact-owners"
+projected = owner_projection or mode in ("task-open", "task-folder", "task-prefix", "task-record")
 kind = "tasks" if mode == "task" or projected else "artifacts"
 root = tasks if kind == "tasks" else artifacts
 store, folder, said = None, None, None
@@ -83,6 +84,20 @@ def task_list(name, d):
             raise TaskIdentityError()
         ids.add(t["id"])
     return True
+
+def project_artifact_owners(name, d):
+    # Keep only durable ownership evidence, not task text, prompts or results.
+    if not task_list(name, d):
+        return None
+    result = dict(slug=name[:-5], folder=d["folder"], prefix=d.get("prefix"), tasks=[])
+    for t in d["tasks"]:
+        proof = t.get("proof")
+        if isinstance(proof, dict):
+            proof = proof.get("id")
+        if proof is not None and not isinstance(proof, str):
+            raise TaskIdentityError()
+        result["tasks"].append(dict(id=t["id"], space=t.get("space"), proof=proof))
+    return result
 
 def project_task(name, d, query):
     # A known folder conflict must not turn into an unavailable-metadata
@@ -188,7 +203,7 @@ def canonical(path):
     return common[:-5] if common.endswith("/.git") else top
 
 def names():
-    if projected and mode != "task-folder":
+    if projected and mode not in ("task-folder", "artifact-owners"):
         if not task_slug(arg):
             raise TaskIdentityError()
         candidates = (arg + ".json", ".task-usage.json") if mode == "task-record" else (arg + ".json",)
@@ -197,7 +212,7 @@ def names():
         if not arg or arg in (".", "..") or "/" in arg or chr(92) in arg:
             raise ValueError("Invalid task key")
         return [n for n in (arg + ".json", ".task-usage.json") if present(n)]
-    if mode in ("all", "task-folder"):
+    if mode in ("all", "task-folder", "artifact-owners"):
         try:
             with os.scandir(root) as entries:
                 return sorted(e.name for e in entries if e.name.endswith(".json"))
@@ -223,7 +238,7 @@ def names():
 def emit(complete, files=None, error=None):
     wire = json.dumps(dict(version=1, store=store, folder=folder, complete=complete,
                            files=files, error=error, said=said), allow_nan=False, sort_keys=True)
-    if projected and len(wire) + 1 > (${TASK_PROJECTION_LIMIT} if mode == "task-record" else ${TASK_ROUTE_LIMIT}):
+    if projected and len(wire) + 1 > (${TASK_PROJECTION_LIMIT} if mode in ("task-record", "artifact-owners") else ${TASK_ROUTE_LIMIT}):
         raise TaskSizeError()
     print(wire)
 
@@ -240,7 +255,7 @@ try:
         folder = arg
     elif mode not in ("all", "task") and not projected:
         raise ValueError("Invalid read")
-    if projected:
+    if projected and not owner_projection:
         query = json.loads(extra)
         if mode == "task-folder":
             if not os.path.isabs(arg) or not task_id(query):
@@ -254,7 +269,18 @@ try:
     for name in before:
         if not present(name):
             raise OSError("Index changed")
-        if projected:
+        if owner_projection:
+            # Usage is not ownership evidence; all task files are validated,
+            # including ones outside the selected workspace.
+            if name == ".task-usage.json":
+                continue
+            record = project_artifact_owners(name, read_task_file(name))
+            if record is not None:
+                folder_bytes += len(json.dumps([name, record], allow_nan=False))
+                if folder_bytes > ${TASK_PROJECTION_LIMIT}:
+                    raise TaskSizeError()
+                files.append([name, record])
+        elif projected:
             if name == ".task-usage.json" and mode == "task-folder":
                 continue
             d = read_task_file(name)
@@ -329,6 +355,31 @@ export function detailEnvelope(result) {
       ? d.error : "The index read is incomplete.", source);
   if (d.store[1] === null && d.files.length) return fail("The index source changed.", source);
   return { ok: true, source, envelope: d };
+}
+
+// The compact, independently observed owner registry. Validate again at the
+// receiving boundary and keep old #id refs exactly as the artifact helper does.
+/** @param {any} d @param {string | null} [machine] */
+export function artifactOwnerSnapshot(d, machine = null) {
+  const fail = () => ({ ok: false, error: "Artifact workspace ownership could not be verified." });
+  if (d?.folder !== null || !Array.isArray(d.files)) return fail();
+  const files = new Set(), owners = [];
+  for (const pair of d.files) {
+    if (!Array.isArray(pair) || pair.length !== 2) return fail();
+    const [name, list] = pair;
+    if (typeof name !== "string" || !name.endsWith(".json") || /[/\\]/.test(name) || files.has(name)
+      || !object(list) || list.slug !== name.slice(0,-5) || !list.slug || [".",".."].includes(list.slug) || list.slug.includes("\0") || typeof list.folder !== "string" || !list.folder.startsWith("/")
+      || !optionalString(list.prefix) || !Array.isArray(list.tasks)) return fail();
+    files.add(name);
+    const ids = new Set();
+    for (const t of list.tasks) {
+      if (!object(t) || !positiveInt(t.id) || ids.has(t.id) || !optionalString(t.space) || !optionalString(t.proof)) return fail();
+      ids.add(t.id);
+      owners.push({ key: `${list.slug}#${t.id}`, ref: list.prefix ? `${list.prefix}-${t.id}` : `#${t.id}`,
+        folder: list.folder, space: t.space ?? null, proof: t.proof ?? null, machine });
+    }
+  }
+  return { ok: true, owners };
 }
 
 export function artifactSnapshot(d, mode, folder) {

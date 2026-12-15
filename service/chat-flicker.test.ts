@@ -36,6 +36,26 @@ test('deferred row painting copies each live inventory once per synchronous call
   bridge.terminals();expect(reads).toBe(3); // no snapshot retained for a later action
 });
 
+test('virtual permission strips use one pane snapshot and one validation/journal read per request', () => {
+  const h=historyHost(items());h.request();h.drain();
+  let panes=0,checks=0,journal=0;
+  const current={supported:true,active:true,token:'pane'};
+  h.v.presentationState=()=>{panes++;return current;};
+  h.v.historyVisible=()=>true;h.v.historyCurrent=()=>true;h.v.permissionContextCurrent=()=>true;
+  const plan=h.v.history.snapshot,bindings=[{},{}],owner={},asks=[{},{}];
+  const rows=plan.rows.slice(0,20).map((row:any,i:number)=>({...row,s:{kind:'head'},blk:'card:'+i%2,permission:bindings[i%2],ask:asks[i%2],owner}));
+  const view={...plan,rows,sizes:plan.sizes.slice(0,rows.length),index:new Map(rows.map((row:any)=>[row.id,row]))};
+  h.v.history.snapshot=view;
+  h.v.permissionBindingCurrent=(_binding:any,p:any)=>{expect(p).toBe(current);checks++;return true;};
+  h.v.permissionAppearance=()=>{journal++;return {entry:null,stale:false};};
+  h.v.row=()=>element();
+  const paint=deferred(h,view);
+  expect(paint({start:0,end:20})).toHaveLength(20);
+  expect([panes,checks,journal]).toEqual([1,2,2]);
+  expect(paint({start:0,end:20})).toHaveLength(20);
+  expect([panes,checks,journal]).toEqual([2,4,4]);
+});
+
 test('deferred measurements skip equal heights and share fresh inventories before geometry writes', () => {
   const reads:Record<string,number>={};
   const bridge=nativeLiveBridge(name=>{reads[name]=(reads[name]??0)+1;return [];});

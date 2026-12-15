@@ -92,9 +92,9 @@ class HideAssistant(unittest.TestCase):
         if args == ('ls',): return {'spaces': [self.layout]}
         return {}
 
-    def hide(self, pane=None):
+    def hide(self, pane=None, feature=None):
         with mock.patch.object(self.h, 'hc', self.hc), mock.patch.object(self.h.close, 'app', self.app):
-            self.h.hide('assistant', 'agent', pane)
+            self.h.hide('assistant', 'agent', pane, feature)
 
     def test_chat_hide_marks_before_closing_and_preserves_agent_and_workers(self):
         self.hide()
@@ -116,6 +116,21 @@ class HideAssistant(unittest.TestCase):
         self.hide('chat-pane')
         self.assertIn(('app','do','pane.close','--pane','chat-pane'),self.commands)
         self.assertFalse(any('tab.close' in c for c in self.commands))
+
+    def test_feature_close_preserves_a_stopped_shell_but_closes_a_running_agent(self):
+        self.record['labels'].pop('herdr.chat')
+        self.record['labels'].update({'herdr.role': 'feature', 'herdr.feature': 'feature-id'})
+        self.layout['tabs'][0]['terminals'] = [{'terminal': 'agent', 'pane': 'terminal-pane'}]
+        self.record['foreground'] = {'name': 'bash', 'pid': 123}
+        self.hide(feature='feature-id')
+        self.assertIn(('app', 'do', 'terminal.park', '--terminal', 'agent'), self.commands)
+        self.assertIn(('hc', 'keep', 'agent'), self.commands)
+        self.assertFalse(any('label' in c for c in self.commands))
+        self.commands.clear()
+        self.record['foreground'] = {'name': 'codex', 'pid': 125}
+        self.hide(feature='feature-id')
+        self.assertIn(('app', 'do', 'tab.close', '--id', 'assistant'), self.commands)
+        self.assertFalse(any('terminal.park' in c for c in self.commands))
 
     def test_changed_owner_or_session_refuses_before_structural_mutation(self):
         for label,value in [('herdr.role','worker'),('herdr.coordinator.space','different'),('shepherdr.assistant.hidden','project')]:

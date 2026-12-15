@@ -114,7 +114,7 @@ export class AgentWatch {
         // hc send pastes the line into the shell and presses Enter
         const send=()=>this.hub.send(addr,[...fresh,msg].map(shellWord).join(" "));
         const managed=t.labels?.["herdr.task"]||t.labels?.["herdr.role"]==="coordinator"||["assistant","coordinator"].includes(t.template);
-        const r=managed?await withOwnerAdmission({hc:this.hc,invoke:(argv,on)=>exec(this.hub,argv,on,35)},{kind:"lost-session",lane:"recovery",born:t.created_ms??0,terminal:t.address,created:t.created_ms},permit=>permit.effect(send)):await send();
+        const r=managed?await withOwnerAdmission({hc:this.hc,invoke:(argv,on)=>exec(this.hub,argv,on,35)},{kind:"lost-session",scope:`terminal:${t.address}:${t.created_ms}`,lane:"recovery",born:t.created_ms??0,terminal:t.address,created:t.created_ms},permit=>permit.effect(send)):await send();
         if (r.code !== 0) throw new Error((r.stderr ?? "").trim() || "It didn't go through.");
       } else {
         // herdr-task would resume the same gone session again: its task starts it anew

@@ -59,7 +59,7 @@ const answer = (to, choice) =>
   fetch(new URL('api/action', self.registration.scope), {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-shepherdr': '1' },
-    body: JSON.stringify({ type: 'answer', chat: to.chat, question: to.question, choice, fromAlert: true }),
+    body: JSON.stringify({ type: 'answer', chat: to.chat, question: to.question, revision:to.revision, choice, fromAlert: true }),
   })
     .then((r) => (r.ok ? r.json() : { ok: false }))
     .then((r) => r.ok !== false)

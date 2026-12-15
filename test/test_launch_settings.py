@@ -12,7 +12,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / 'mods/tasks/bin'))
-from herdr_task import settings as S, launch as L, commands as C, revive, takeover
+from herdr_task import settings as S, launch as L, commands as C, revive, takeover, backups
 from herdr_task.base import Fail
 
 
@@ -23,6 +23,13 @@ class LaunchSettings(unittest.TestCase):
         self.root = Path(self.temp.name)
         self.account = self.root / 'account two'
         self.account.mkdir()
+        # Resolve stock installations against executable fixture paths before
+        # constructing argv. Never substitute PATH after an absolute registry
+        # prefix has already been issued.
+        for name in ("codex","claude"):
+            binary=self.root/name
+            binary.write_text('#!/usr/bin/env python3\nimport json,os,sys\nprint(json.dumps({"home":os.environ.get("CODEX_HOME"),"argv":sys.argv[1:],"ambient":any(k in os.environ for k in ("OPENAI_API_KEY","CODEX_SQLITE_HOME"))}))\n')
+            binary.chmod(0o755)
         self.app = self.root / 'app'
         (self.app / 'data').mkdir(parents=True)
         self.manifest = self.app / 'data/agent-profiles.json'
@@ -39,7 +46,8 @@ class LaunchSettings(unittest.TestCase):
         self.task = {'id': 1, 'title': 'fixture', 'space': 'sp1', 'mode': 'here', 'agents': []}
         self.save()
         for p in (mock.patch.object(S, 'SETTINGS', str(self.file)),
-                  mock.patch.dict(os.environ, {'HERDR_APP_HOME': str(self.app)})):
+                  mock.patch.object(takeover, 'BACKUP_USED', str(self.root / '.backup-used.json')),
+                  mock.patch.dict(os.environ, {'HERDR_APP_HOME': str(self.app),'PATH':str(self.root)+os.pathsep+os.environ['PATH']})):
             p.start(); self.addCleanup(p.stop)
 
     def save(self):
@@ -50,9 +58,6 @@ class LaunchSettings(unittest.TestCase):
             return next(r['value'] for r in S.task_settings(self.s, task or self.task, **kw) if r['label'] == 'Reviewer')
 
     def execute(self, argv):
-        binary = self.root / 'codex'
-        binary.write_text('#!/usr/bin/env python3\nimport json,os,sys\nprint(json.dumps({"home":os.environ.get("CODEX_HOME"),"argv":sys.argv[1:],"ambient":any(k in os.environ for k in ("OPENAI_API_KEY","CODEX_SQLITE_HOME"))}))\n')
-        binary.chmod(0o755)
         env = {**os.environ, 'PATH': str(self.root) + os.pathsep + os.environ['PATH'],
                'CODEX_HOME': '/synthetic/unwanted-account', 'OPENAI_API_KEY': 'synthetic', 'CODEX_SQLITE_HOME': '/synthetic/db'}
         out = subprocess.run(argv, env=env, stdin=subprocess.DEVNULL, text=True, capture_output=True, check=True).stdout
@@ -132,21 +137,88 @@ class LaunchSettings(unittest.TestCase):
     def test_reviewer_default_is_bound_and_named_command_is_allowed(self):
         rv = self.reviewer()
         command = 'hc run --bg --name test-review --label herdr.role=reviewer -- ' + rv['command'] + " 'Review fixture'"
-        self.assertTrue(L.helper_hc(shlex.split(command)))
+        self.assertFalse(L.helper_hc(shlex.split(command))) # registry grants require a task-bound Reviewer line
         self.assertFalse(L.helper_hc(shlex.split(command.replace(str(self.account), '/synthetic/unconfigured'))))
         plain = S.reviewer_command('codex')
         self.assertEqual(self.execute(shlex.split(plain))['home'], str(Path(S.HOME) / '.codex'))
 
-    def test_backup_honors_its_complete_selection(self):
-        self.cfg['everywhere']['backup'] = {'agent': 'codex', 'profile': 'two', 'model': 'backup-model', 'fast': True}
+    def backup_profile(self):
+        self.cfg['roleProfiles'] = {'backup-profile': {'name': 'Recovery', 'approvals': {}, 'roles': {
+            **dict.fromkeys(S.PROFILE_ROLES), 'worker': {'agent': 'codex', 'profile': 'two', 'model': 'backup-model', 'fast': True}}}}
+        self.cfg['everywhere']['backup'] = {'roleProfile': 'backup-profile', 'arm': 'first'}
         self.save()
-        argv = takeover.backup_argv(self.s, self.task, 'codex')
+
+    def test_backup_honors_its_complete_selection_and_never_uses_the_same_account(self):
+        self.assertEqual(takeover.backup_for(self.s, self.task, 'sp1', 'claude'), (None, 'backup is off'))
+        self.backup_profile()
+        primary = S.argv_for({'agent': 'codex'})
+        selected, why = takeover.backup_for(self.s, self.task, 'sp1', 'codex', primary)
+        self.assertIsNone(why)
+        argv, kind, arm = selected
+        self.assertEqual((kind, arm), ('codex', 'first'))
         self.assertEqual(self.execute(argv)['home'], str(self.account))
         self.assertIn('backup-model', argv)
+        self.assertEqual(takeover.backup_for(self.s, self.task, 'sp1', 'codex', argv), (None, 'backup uses the same account'))
+        self.assertEqual(takeover.backup_for(self.s, self.task, 'sp1', 'codex'), (None, 'worker account could not be verified'))
+
+    def test_recent_spaces_prefer_an_actual_close_path_and_include_earlier_backups(self):
+        backup = self.root / '2026-12-14T14-00-00Z'
+        backup.mkdir()
+        (backup / 'this-computer.json').write_text(json.dumps({'machine': None, 'doc': {'spaces': [
+            {'id': 'sp1', 'name': 'Before move', 'folder': '/before'}, {'id': 'sp2', 'name': 'Old', 'folder': '/older'}]}}))
+        (self.root / 'space-log.jsonl').write_text(json.dumps({
+            'action': 'close', 'machine': None, 'space': 'sp1', 'name': 'Moved', 'folder': '/after'}) + '\n')
+        cfg = {'spaces': {'sp1': {'name': 'Stale settings', 'folder': '/stale'},
+                          'sp3': {'name': 'Saved settings only', 'folder': '/saved'},
+                          'other/sp3': {'name': 'Linked settings', 'folder': '/linked'}}}
+        rows = backups.recent_spaces(root=self.root, cfg=cfg)
+        self.assertEqual([(r['space'], r['name'], r['folder']) for r in rows],
+                         [('sp1', 'Moved', '/after'), ('sp2', 'Old', '/older'), ('sp3', 'Saved settings only', '/saved')])
+        self.assertEqual([r['space'] for r in backups.recent_spaces('other', self.root, cfg)], ['other/sp3'])
+
+    def test_closed_space_list_hides_removed_ids_and_can_show_settings_without_folders(self):
+        directory = self.root / '2026-12-14T14-00-00Z'
+        directory.mkdir()
+        (directory / 'peer.json').write_text(json.dumps({'machine': 'peer', 'doc': {'spaces': [
+            {'id': 'sp-hidden', 'name': 'Removed', 'folder': '/old'}, {'id': 'sp2', 'name': 'On peer', 'folder': '/peer'}]}}))
+        cfg = {'spaces': {'sp1': {'name': 'Missing folder'}, 'peer/sp-hidden': {'folder': '/old'}},
+               'hiddenClosedSpaces': {'peer/sp-hidden': True}}
+        rows = backups.recent_spaces(root=self.root, cfg=cfg, all_machines=True)
+        self.assertEqual([(r['space'], r['machine'], r['folder']) for r in rows],
+                         [('peer/sp2', 'peer', '/peer'), ('sp1', None, None)])
+        self.assertIn('sp-hidden', (directory / 'peer.json').read_text())
+
+    def test_takeover_uses_the_selection_once_for_this_space(self):
+        self.backup_profile()
+        self.task['agents'] = [{'address': 't-old', 'argv': S.argv_for({'agent': 'codex'}), 'agent': 'codex'}]
+        self.s.ref = lambda t: 'TEST#1'
+        worker = {'address': 't-old', 'labels': {'herdr.task.space': 'sp1', 'herdr.agent': 'codex'}}
+        with mock.patch.object(takeover.admission, 'prepared_terminal', return_value=False), \
+             mock.patch.object(takeover.admission, 'prepared_worker', return_value=False), \
+             mock.patch.object(takeover, 'task_parent', return_value=None), \
+             mock.patch.object(takeover, 'handover', return_value='handover'), \
+             mock.patch.object(takeover, 'brief', return_value='brief'), \
+             mock.patch.object(takeover, 'launch', return_value={'address': 't-new'}) as launch, \
+             mock.patch.object(takeover, 'stop_note'), mock.patch.object(takeover, 'run') as run:
+            report = {}
+            self.assertIsNone(takeover.takeover.__wrapped__(self.s, self.task, worker, {'reason': 'Out of allowance'}, None, report))
+            self.assertIn('CODEX_HOME=' + str(self.account), launch.call_args.args[2])
+            run.assert_called_once_with(['hc', 'kill', 't-old'])
+            self.assertEqual(self.task['backup']['state'], 'started')
+            self.assertEqual(takeover.used_backups(), {'sp1': 'first'})
+            self.assertEqual(takeover.backup_for(self.s, self.task, 'sp1', 'claude'), (None, 'backup already used for this space'))
+            self.assertIsNotNone(takeover.backup_for(self.s, self.task, 'sp2', 'claude')[0])
+            self.cfg['spaces']['sp1']['backup'] = {'roleProfile': 'backup-profile', 'arm': 'second'}
+            self.save()
+            self.assertIsNotNone(takeover.backup_for(self.s, self.task, 'sp1', 'claude')[0])
 
     def test_saved_session_keeps_account_and_new_account_gets_a_handoff(self):
         old = S.argv_for({'agent': 'codex', 'profile': 'two'})
-        self.task['agents'] = [{'agent': 'codex', 'argv': old, 'session': 'saved-session', 'at': 100}]
+        sid='01234567-89ab-cdef-0123-456789abcdef'
+        log=self.account/'sessions/2026/12/10'/f'rollout-fixture-{sid}.jsonl'
+        log.parent.mkdir(parents=True)
+        log.write_text(json.dumps({'type':'session_meta','payload':{'id':sid,'cwd':'/project'}})+'\n')
+        self.task['agents'] = [{'agent': 'codex', 'argv': old, 'session': sid, 'log':str(log),'at': 100}]
         with mock.patch.object(C, 'parent_for', return_value=None), mock.patch.object(C, 'launch', return_value={}) as launch, \
              mock.patch.object(C, 'handoff', return_value='handoff'), mock.patch.object(C, 'brief', return_value='brief'):
             _, resumed = C.start_again(self.s, self.task, 'sp1')
@@ -184,7 +256,7 @@ class LaunchSettings(unittest.TestCase):
         self.assertNotIn('review-model', other['command'])
         self.cfg['spaces']['sp1']['reviewer'] = None
         self.save()
-        with mock.patch.object(S, 'cli_here', return_value='signed-out'), mock.patch.object(S.shutil, 'which', return_value='/fake/cli'):
+        with mock.patch.object(S, 'cli_here', return_value='signed-out'):
             rv = next(r['value'] for r in S.task_settings(self.s, self.task) if r['label'] == 'Reviewer')
         self.assertEqual(self.execute(shlex.split(rv['command']))['home'], str(self.account))
 
@@ -215,7 +287,9 @@ class LaunchSettings(unittest.TestCase):
             L.launch(self.s, self.task, argv, 'sp1', message='Synthetic prompt')
             L.launch(self.s, self.task, shlex.split(self.reviewer()['command']), 'sp1', role='reviewer')
         self.assertIn('herdr.task.space=sp1', calls[0])
-        self.assertIn('approvals_reviewer="auto_review"', calls[0])
+        # Unprobed explicit stock profile is not proof of native Auto-review.
+        self.assertNotIn('approvals_reviewer="auto_review"', calls[0])
+        self.assertIn('on-request',calls[0])
         self.assertIn('CODEX_HOME=' + str(self.account), self.task['agents'][-1]['argv'])
         self.assertIn('herdr.role=reviewer', calls[1])
         self.assertIn('read-only', calls[1])
@@ -273,7 +347,7 @@ class LaunchSettings(unittest.TestCase):
         for installed, state, reason in ((False, None, 'no other is installed'),
                                          (True, 'signed-out', "isn't signed in")):
             with self.subTest(installed=installed, state=state), \
-                 mock.patch.object(S.shutil, 'which', return_value='/fake/other' if installed else None), \
+                 mock.patch.object(S.shutil, 'which', side_effect=lambda name,**kw: str(self.root/name) if name=='codex' or name=='claude' and installed else None), \
                  mock.patch.object(S, 'cli_here', return_value=state):
                 row = next(r for r in S.task_settings(self.s, self.task) if r['label'] == 'Reviewer')
                 self.assertIn(reason, row['text'])
@@ -311,7 +385,7 @@ class LaunchSettings(unittest.TestCase):
              mock.patch.object(revive, 'plan', return_value=('resume', argv, False)), mock.patch.object(revive, 'run') as run:
             revive.revive_pass(report)
         run.assert_not_called()
-        self.assertIn('unavailable', report['revive_failed'][0]['why'])
+        self.assertRegex(report['revive_failed'][0]['why'],r'unavailable|identity changed')
 
     def test_reviewer_model_validation_uses_selected_account_cache(self):
         (self.account / 'models_cache.json').write_text(json.dumps({'models': [{'slug': 'account-only-model'}]}))

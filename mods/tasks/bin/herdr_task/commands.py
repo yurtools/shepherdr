@@ -16,7 +16,7 @@ from . import sandbox, feature_tasks as FT
 from .base import Fail, git, guard, now, run, STORE, stop_note, VERSION
 from .settings import (
     agent_argv, agent_key, bare, merge_policy, review_limits, set_opts, settings_block, settings_for, space_base,
-    task_settings, worker_argv, worktrees_on, bind_account, codex_home, validate_account,
+    task_settings, worker_argv, worktrees_on, bind_account, codex_home, validate_account, account_identity, registry_marked,
 )
 from .agents import (
     agent_log, agent_running, background_jobs, busy_again, detail, fit, LINE_MAX, live_agents, ready_turns, STATUSES, SUMMARY_MAX,
@@ -115,7 +115,6 @@ def cmd_list(args):
             print("No archived tasks." if args.archived else "No tasks.")
 
 
-@admission.guard('task-add')
 def cmd_add(args):
     prompt = args.prompt or ""
     if args.prompt_file:
@@ -296,7 +295,7 @@ def cmd_show(args):
     say(args, v, "\n".join(text))
 
 
-@admission.guard('begin')
+@admission.guard('begin', launch=True, scope=lambda s, t, *args, **kwargs: 'task:' + s.key(t))
 def begin(s, t, argv, space, parent=None):
     """Starts the task's first agent. Returns its record."""
     if admission.prepared_worker(s.key(t), last_agent(t)):
@@ -319,6 +318,8 @@ def begin(s, t, argv, space, parent=None):
     for k in ("queue", "queued_at", "attention", "held", "scheduled_for"):
         t.pop(k, None)
     s.dirty = True
+    # Settle the dispatch only after its task record survives a lost caller.
+    if hasattr(s, "save"): s.save(durable=True)
     return a
 
 
@@ -333,7 +334,6 @@ def just_started(t):
     return fresh[-1] if t.get("state") == "running" and fresh else None
 
 
-@admission.guard('task-start')
 def cmd_start(args):
     with open_store(args) as s:
         t = s.find(args.id)
@@ -1023,7 +1023,7 @@ def last_agent(t):
     return (t.get("agents") or [None])[-1]
 
 
-@admission.guard('start_again')
+@admission.guard('start_again', launch=True, scope=lambda s, t, *args, **kwargs: 'task:' + s.key(t))
 def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None, nudge=None):
     """Starts an agent for the task: the last agent's own session when it's the same kind of agent
     and the session is known; else a fresh one with a handoff. `message` goes after either; `nudge`
@@ -1042,14 +1042,28 @@ def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None
         (prev["argv"] if keep else worker_argv(s, t, space))
     argv = bind_account(argv, prev.get("log") if keep and not (argv_json or key) else None)
     same = prev and agent_key(argv) == prev.get("agent")
-    if same and agent_key(argv) == "codex":
-        same = codex_home(argv) == codex_home(prev.get("argv") or [], prev.get("log"))
+    if same and agent_key(argv) in ("codex","claude"):
+        try:same = account_identity(argv) == account_identity(prev.get("argv") or [], prev.get("log"))
+        except Fail:
+            # A deliberate new selection may hand off, but never reuse the
+            # old session when its installation/account is no longer valid.
+            same=False
+    if same and prev.get("session") and registry_marked(argv):
+        from . import revive
+        folder=folder_for(s,t)
+        kind,base=revive.base_argv(argv)
+        revive.saved_account({"kind":kind,"argv":base,"session":prev["session"],"log":prev.get("log"),"cwd":folder})
+
     res = resume_argv(argv, prev["session"], folder_for(s, t)) if same and prev.get("session") else None
     if res:
-        return launch(s, t, argv, space, message or nudge, parent=parent, resume=res), True
+        a = launch(s, t, argv, space, message or nudge, parent=parent, resume=res)
+        if hasattr(s, "save"): s.save(durable=True)
+        return a, True
     text = handoff(s, t, prev, parent, argv) + (("\n\n" + message) if message else "")
     t["review_gate"] = True
-    return launch(s, t, argv, space, text, parent=parent), False
+    a = launch(s, t, argv, space, text, parent=parent)
+    if hasattr(s, "save"): s.save(durable=True)
+    return a, False
 
 
 # SHEP-189: what a resumed agent hears first. Its session comes back with no message, so without this
@@ -1174,8 +1188,11 @@ def tell(s, t, msg, args):
     if live:
         # While the person writes to it, the message waits for them (news.py's held_pass).
         from .news import send_or_hold
+        admission.dispatching(launch=False, scope="message:" + live[-1]["address"])
         if not send_or_hold(live[-1]["address"], msg):
             raise Fail(f"hc send to {live[-1]['address']} failed")
+        admission.received(live[-1]["address"])
+        if hasattr(s, "save"): s.save(durable=True)
         return live[-1]["address"], False
     a, _ = start_again(s, t, space or default_space(), getattr(args, "agent", None), getattr(args, "argv", None), message=msg)
     return a["address"], True
@@ -1288,7 +1305,6 @@ def own_open_pr(s, t):
     return t["pr"]
 
 
-@admission.guard('task-merge')
 def cmd_merge(args):
     error = None
     with open_store(args) as s:
@@ -1350,7 +1366,6 @@ def ff_merge(s, t):
     return git(main, "fetch", ".", f"{br}:{base}")[0]
 
 
-@admission.guard('task-accept', wait=5)
 def cmd_accept(args):
     """The person's Accept on a Ready task (the one thing they do in the Tasks panel): Done at
     once when there is nothing to merge, else merged first, as the merge settings say how: a pull
@@ -1459,7 +1474,6 @@ def cmd_accept(args):
     say(args, {**v, "accepted": how, "terminal": sent, "new_agent": started}, text)
 
 
-@admission.guard('task-fix')
 def cmd_fix(args):
     with open_store(args) as s:
         t = s.find(args.id)

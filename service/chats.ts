@@ -17,7 +17,7 @@ type Publication = {
   history: ChatReader["historyKey"]; path: ChatReader["path"]; source: unknown; records: unknown; conv: unknown; receipt: unknown; revision: ChatReader["resultRevision"];
 };
 
-type Followed = { reader: ChatReader; pages: Set<Watcher>; reading?: Promise<void>; refresh?: Promise<void>; refreshSampling?: boolean; refreshAgain?: boolean; earlier?: Promise<void>; idleSince: number | null; ready: boolean; watchEpoch: number;
+type Followed = { reader: ChatReader; pages: Set<Watcher>; background?: Set<Watcher>; reading?: Promise<void>; refresh?: Promise<void>; refreshSampling?: boolean; refreshAgain?: boolean; earlier?: Promise<void>; idleSince: number | null; ready: boolean; watchEpoch: number;
   publishing?: Promise<void>; pendingPublication?: Publication; publishingView?: Publication;
   /** a change came while it was being read: read once more after */
   again?: boolean;
@@ -58,6 +58,14 @@ async function withForeground(addr: string, t: any) {
 
 export class Chats {
   private followed = new Map<string, Followed>();
+  private backgroundReads=0;
+  private backgroundQueue=new Map<string,{run:()=>void;done:Promise<void>}>();
+  private drainBackground() {
+    while(this.backgroundReads<2&&this.backgroundQueue.size) {
+      const [addr,next]=this.backgroundQueue.entries().next().value!;
+      this.backgroundQueue.delete(addr);this.backgroundReads++;next.run();
+    }
+  }
 
   constructor(private hub: Hub) {
     const io = { sh: (script: string, args: string[], on: string | null) => sh(hub, script, args, on), yieldReplay: () => new Promise<void>(resolve => setImmediate(resolve)) };
@@ -71,11 +79,12 @@ export class Chats {
   private yieldPage = () => Bun.sleep(0);
   private io: { sh: (script: string, args: string[], on: string | null) => Promise<{ code: number; stdout: string }>; yieldReplay: () => Promise<void> };
 
-  watch(addr: string, page: Watcher) {
+  watch(addr: string, page: Watcher, background = false) {
     let f = this.followed.get(addr);
     if (!f) this.followed.set(addr, (f = { reader: readerFor(this.io, addr), pages: new Set(), idleSince: null, ready: false, watchEpoch: 0 }));
     if (!f.pages.size) f.watchEpoch++;
     f.pages.add(page);
+    if(background)(f.background??=new Set()).add(page);
     f.idleSince = null;
     if (f.ready) page(f.reader, this.hub.terminals.get(addr));
     void this.tick(addr);
@@ -84,6 +93,7 @@ export class Chats {
   unwatch(addr: string, page: Watcher) {
     const f = this.followed.get(addr);
     if (!f) return;
+    f.background?.delete(page);
     if (f.pages.delete(page) && !f.pages.size) { f.watchEpoch++; f.idleSince = Date.now(); }
   }
 
@@ -91,7 +101,7 @@ export class Chats {
   refreshAll() { for (const [addr, f] of this.followed) if (f.ready) void this.publish(addr, f).catch(()=>{}); }
 
   /** The agents whose chats pages follow now (a page open on them). */
-  addresses() { return [...this.followed].filter(([, f]) => f.pages.size).map(([a]) => a); }
+  addresses() { return [...this.followed].filter(([, f]) => f.pages.size > (f.background?.size ?? 0)).map(([a]) => a); }
 
   /** The reader of a chat someone follows now, else null. */
   reader(addr: string) { return this.followed.get(addr)?.reader ?? null; }
@@ -133,7 +143,7 @@ export class Chats {
     const t: any = this.hub.terminals.get(addr);
     // (null: on its way)
     if (f.stream !== undefined) return;
-    if (addr.startsWith("log:") || !t || t.state !== "live" || !f.pages.size) return;
+    if (addr.startsWith("log:") || !t || t.state !== "live" || f.pages.size <= (f.background?.size ?? 0)) return;
     f.stream = null;
     try {
       const core = await this.hub.core();
@@ -172,12 +182,25 @@ export class Chats {
   private tick(addr: string, force = false): Promise<void> {
     const f = this.followed.get(addr);
     if (!f) return Promise.resolve();
+    if(!force&&f.background?.size===f.pages.size&&Date.now()-(f.last??0)<2000)return Promise.resolve();
     if (f.reading) { f.again = true; return force ? f.reading : f.reading.catch(()=>{}); }
     if (!f.pages.size && f.idleSince && Date.now() - f.idleSince > 60_000) {
       this.followed.delete(addr);
       if (f.soon) clearTimeout(f.soon);
       f.stream?.close();
       return Promise.resolve();
+    }
+    if(!force&&f.background?.size===f.pages.size) {
+      const queued=this.backgroundQueue.get(addr);if(queued)return queued.done;
+      let finish!:()=>void;
+      const done=new Promise<void>(resolve=>{finish=resolve;});
+      this.backgroundQueue.set(addr,{done,run:()=>{
+        if(this.followed.get(addr)!==f||!f.pages.size){finish();this.backgroundReads--;this.drainBackground();return;}
+        const work=f.reading??this.read(addr,f,false);f.reading=work;
+        const clear=()=>{if(f.reading===work)f.reading=undefined;finish();this.backgroundReads--;this.drainBackground();};
+        work.then(clear,clear);
+      }});
+      this.drainBackground();return done;
     }
     const work=this.read(addr,f,force);
     f.reading=work;
@@ -196,7 +219,7 @@ export class Chats {
 
   private async read(addr: string,f: Followed,force: boolean) {
     // no page on it now: its stream goes (it comes back with the next page)
-    if (!f.pages.size && f.stream) { f.stream.close(); f.stream = undefined; }
+    if (f.pages.size <= (f.background?.size ?? 0) && f.stream) { f.stream.close(); f.stream = undefined; }
     else void this.stream(addr, f);
     f.again = false;
     f.last = Date.now();
@@ -273,6 +296,7 @@ export class Chats {
       const kids = subagentsOf([...this.hub.terminals.values()], addr).map((k: any) => `${k.address}:${k.status}:${k.ended ?? ""}`).join(" ");
       if (kids !== (f.kids ?? "")) { f.kids = kids; changed = true; }
       if(force&&(!f.pages.size||this.followed.get(addr)!==f))throw new Error("Chat is not open. Try again.");
+      if(!force&&!changed&&f.ready&&!f.publishing)for(const observer of f.background??[])observer(f.reader,this.hub.terminals.get(addr));
       if (force || changed || !f.ready || f.publishing) await this.publish(addr, f, force, force ? t : this.hub.terminals.get(addr));
     } catch (err) {
       // A retired read cannot relabel/publish the current conversation.

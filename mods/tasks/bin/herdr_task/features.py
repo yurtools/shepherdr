@@ -305,10 +305,6 @@ def operate(root, command, payload, strict=False, owner=None):
 
     if command in ("features", "feature-get"):
         return checked()
-    if command == "feature-create":
-        with admission.admitted("feature-record", wait=5):
-            with writer(root) as records:
-                return checked(records)
     with writer(root) as records:
         return checked(records)
 

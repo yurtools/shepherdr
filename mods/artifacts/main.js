@@ -23,29 +23,28 @@ import { RefreshLane } from "./core/pane-refresh.js";
 import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { readDetail, observeDetail, sameValue } from "./detail-read.js";
 import { rowPage } from "./core/recipe.js";
+import { artifactOwnerIndex, spaceKey } from "./core/artifact-owner.js";
 
 const ICON = "mods/artifacts/artifacts.svg";
+const OWNER_POLL = 30000;
 const modOf = (machine, id) => (machine ? `art-${machine.replace(/[^A-Za-z0-9_-]+/g, "-")}-${id}` : `art-${id}`);
 
-// The shown space and where it works now: its focused pane's folder, else its first terminal's.
+// The selected workspace, never the focused agent's folder. Two spaces may
+// share a folder and one space may publish from several worktrees.
 function where() {
   const space = spaces().find((s) => s.active);
-  if (!space) return null;
-  const tabs = new Set(space.tabs.map((t) => t.id));
-  const mine = panes().filter((p) => tabs.has(p.tab) && p.terminal && p.cwd);
-  const pane = mine.find((p) => p.focused) ?? mine[0];
-  return { space: space.id, machine: space.machine ?? null, cwd: pane?.cwd || space.folder || "" };
+  return space ? { space: space.id, machine: space.machine ?? null } : null;
 }
 
 export default class Artifacts extends View {
   init(_props, cx) {
     if (props()?.bar || props()?.head || props()?.blank) return;
-    this.ctx = null;      // { space, machine, cwd }
-    this.store = null;    // { folder, name, store, machine }
+    this.ctx = null;      // { space, machine }
+    this.unassigned = 0;
     this.items = [];
     this.lane = null;
     this.closed = false;
-    this.all = true;      // every folder's, like Tasks; the toggle narrows it to this space's
+    this.all = true;      // All folders on this machine, or This workspace only
     this.opening = null;
     // The search field (Shepherdr's "Filter artifacts"): by title or the task that made them, as
     // you type. Esc clears it; F gets to it while the list holds the keyboard.
@@ -64,13 +63,16 @@ export default class Artifacts extends View {
     cx.timer.every(4000, (cx) => {
       const changed = this.scope();
       if (changed) cx.notify();
-      if (this.lane && (changed || this.ctx.machine || this.all)) cx.spawn(async (cx) => this.load(cx));
+      // Local artifact changes already have a folder watch. Ownership changes
+      // in task records need an occasional read too, not a full scan every 4s.
+      if (this.lane && (changed || this.ctx.machine || this.all || this.scopedReadAt == null || Date.now() - this.scopedReadAt >= OWNER_POLL))
+        cx.spawn(async (cx) => this.load(cx));
     });
     // "2h ago" moves on by the minute.
     cx.timer.every(60000, (cx) => cx.notify());
   }
 
-  // All and This folder are different sources, as is another machine/space.
+  // All folders and This workspace are different scopes, as is another machine/space.
   // Reconcile on events as well as render; hidden copies may keep reading.
   scope() {
     if (this.closed) return false;
@@ -80,9 +82,12 @@ export default class Artifacts extends View {
     this.lane?.dispose();
     this.ctx = w;
     this.lane = w ? new RefreshLane(key) : null;
-    this.store = null;
+    this.unassigned = 0;
     this.items = [];
     this.opening = null;
+    this.page = 0;
+    this.pageScope = null;
+    this.scopedReadAt = null;
     return true;
   }
 
@@ -125,12 +130,12 @@ export default class Artifacts extends View {
   close() { this.closed = true; this.artifactWait?.dispose(); this.lane?.dispose(); this.listScroll?.release(); }
 
   changed(lane, key, cx) {
-    return ({ content, status }) => {
+    return ({ content, status, authority }) => {
       if (!this.current(lane, key)) return;
       if (content) {
         const data = lane.good?.data;
         this.items = data?.items ?? [];
-        this.store = data ? { folder: data.folder, name: folderName(data.folder), machine: this.ctx.machine } : null;
+        this.unassigned = data?.unassigned ?? 0;
         // Pane titles are updated only on actual content changes.
         const titles = { ...(shared("artifacts.titles") ?? {}) };
         let changed = false;
@@ -140,8 +145,29 @@ export default class Artifacts extends View {
         }
         if (changed) setShared("artifacts.titles", titles);
       }
-      if (content || status) cx.notify();
+      if (content || status || authority) cx.notify();
     };
+  }
+
+  async readIndex(w, all, current, observe = () => {}) {
+    const result = await readDetail(w.machine, "all", "", current, observe);
+    if (!current() || !result.ok || all || !result.items.length) return result;
+    // Ownership proof is read independently from the artifact list. A task
+    // may authoritatively own an older proof or a publication from a worktree.
+    // Incomplete/unavailable task ownership is not permission to guess.
+    const owner = await readDetail(w.machine, "artifact-owners", "", current);
+    if (!current()) return { ok: false, error: "Read replaced." };
+    if (!owner.ok || !sameValue(result.link, owner.link))
+      return { ok: false, error: "Artifact workspace ownership could not be verified. Refresh to retry." };
+    const known = new Set(spaces().filter(s => (s.machine ?? null) === w.machine).map(s => s.id));
+    const items = [], ownerOf = artifactOwnerIndex(owner.owners);
+    let unassigned = 0;
+    for (const a of result.items) {
+      const owned = ownerOf({ ...a, machine: w.machine });
+      if (!known.has(owned)) unassigned++;
+      if (owned === w.space) items.push(a);
+    }
+    return { ...result, items, unassigned, ownerSource: [owner.link, owner.source] };
   }
 
   async load(cx, manual = false) {
@@ -149,15 +175,17 @@ export default class Artifacts extends View {
     if (scopeChanged) cx.notify();
     if (!lane || !w) return;
     if (!w.machine) this.watch(cx);
-    const mode = this.all ? "all" : "folder", arg = w.cwd || "~";
+    const all = this.all;
+    if (!all && !w.machine) this.scopedReadAt = Date.now();
     const changed = this.changed(lane, key, cx);
     await lane.request(async ticket => {
       const current = () => this.current(lane, key) && lane.current(ticket);
-      const result = await readDetail(w.machine, mode, arg, current,
+      const result = await this.readIndex(w, all, current,
         (link, source) => observeDetail(lane, ticket, key, changed, link, source));
       if (!current() || !result.ok) return result;
-      const data = { items: result.items, folder: result.folder };
-      return { ok: true, data, contentKey: JSON.stringify(data) };
+      const data = { items: result.items, unassigned: result.unassigned ?? 0, ownerSource: result.ownerSource ?? null };
+      const contentKey = JSON.stringify([data.items, data.unassigned]);
+      return { ok: true, data, contentKey, authorityKey: JSON.stringify([contentKey, data.ownerSource]) };
     }, changed, { manual });
   }
 
@@ -170,12 +198,13 @@ export default class Artifacts extends View {
   open(a, machine, cx, lane, key, token) {
     const current = () => this.current(lane, key) && lane?.permits(token);
     if (!current() || this.opening) return;
-    const mode = this.all ? "all" : "folder", arg = this.ctx.cwd || "~";
+    const all = this.all, w = this.ctx, ownerSource = lane.good?.data?.ownerSource;
+    if ((machine ?? null) !== w.machine || !this.items.includes(a)) return;
     const verify = async () => {
       if (!current()) return false;
-      const r = await readDetail(machine, mode, arg, current);
+      const r = await this.readIndex(w, all, current);
       return current() && r.ok && sameValue(lane.detailSource, [r.link, r.source]) &&
-        sameValue(r.items.find(row => row.id === a.id), a);
+        sameValue(r.ownerSource ?? null, ownerSource ?? null) && sameValue(r.items.find(row => row.id === a.id), a);
     };
     const opening = this.opening = { id: a.id, lane };
     cx.notify();
@@ -188,7 +217,8 @@ export default class Artifacts extends View {
         await openViewer({ ...a, machine }, null, async (view, stillCurrent) => {
           if (!await showInSidebar(view, stillCurrent) && stillCurrent()) await showViewer(view, stillCurrent);
         }, { current, verify, matches: record => record.id === a.id && record.folder === a.folder &&
-          record.version === a.version && (record.created ?? null) === (a.created ?? null) && record.title === a.title });
+          record.version === a.version && (record.created ?? null) === (a.created ?? null) && record.title === a.title &&
+          (all || spaceKey(record.space, machine) === w.space) });
       } finally {
         if (this.opening === opening) { this.opening = null; cx.notify(); }
       }
@@ -220,7 +250,7 @@ export default class Artifacts extends View {
     return v_flex().id("artifacts").size_full().min_h(0).rounded(RADIUS.card).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(TEXT.body)
       .child(h_flex().h(42).flex_none().pl(14).pr(8).gap(8).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child("Artifacts"))
-        .child(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.dim).child(this.all ? "All folders" : this.store?.name ?? ""))
+        .child(div().flex_1().min_w(0).truncate().text_size(TEXT.label).text_color(t.dim).child(this.all ? "All folders" : "This workspace"))
         .when(Boolean(lane), el => el.child(refreshButton("art-refresh", "Refresh artifacts", t,
           (_e, cx) => this.refresh(lane, key, cx), (e, cx) => {
             if (["enter", "space"].includes(e.keystroke)) { cx.stop_propagation(); this.refresh(lane, key, cx); }
@@ -231,6 +261,8 @@ export default class Artifacts extends View {
         })))
       .child(this.searchField(t))
       .when(Boolean(detail), el => el.child(detail))
+      .when(!this.all && this.unassigned > 0, el => el.child(div().px(14).pt(8).text_size(TEXT.label).text_color(t.dim)
+        .child(`${this.unassigned} artifact${this.unassigned === 1 ? "" : "s"} without a verified workspace: shown only in All folders.`)))
       .when(page.pages > 1, el => el.child(this.pager(page, q, scope, t, view)))
       // A press in the list gives it the keyboard: F then goes to the search field.
       .child(v_flex().id("art-list").flex_1().min_h(0).overflow_y_scrollbar().p(6).gap(2)
@@ -309,7 +341,7 @@ export default class Artifacts extends View {
       .child(div().pt(4).font_medium().child("No artifacts."))
       .child(div().max_w(250).text_center().text_size(TEXT.label).text_color(t.muted)
         .child(this.all ? "Reports, boards and forms agents make show here."
-          : `Reports, boards and forms agents make for ${this.store.name} show here. Ask an agent to make one.`));
+          : "Reports, boards and forms assigned to this workspace show here. Unassigned artifacts remain in All folders."));
   }
 
   toggle(id, label, on, t, fn) {
@@ -351,9 +383,11 @@ export default class Artifacts extends View {
   // full-screen viewer has the same (mods/chat-image/artifact-bar.js; keep the two in step).
   viewHead(cx) {
     const ownerView = shared("artifacts.view");
-    if (ownerView && spaces().find((s) => s.active)?.id !== ownerView.space) {
+    const inOwner = v => Boolean(v && spaces().some(s => s.active && s.id === v.space && (s.machine ?? null) === (v.machine ?? null)));
+    const shownNow = v => Boolean(v && !this.closed && inOwner(v) && sameValue(shared("artifacts.view"), v));
+    if (ownerView && !inOwner(ownerView)) {
       // The sidebar is shared by spaces; a remembered proof must not follow a later selection.
-      cx.spawn(async () => backToList());
+      cx.spawn(async () => { if (sameValue(shared("artifacts.view"), ownerView) && !inOwner(ownerView)) await backToList(); });
       return h_flex().size_full().child("Artifacts");
     }
     const t = theme();
@@ -367,7 +401,7 @@ export default class Artifacts extends View {
       hv.key = key;
       hv.versions = [];
       cx.spawn(async (cx) => {
-        try { const vs = (await cli(v.machine, ["show", v.id])).versions ?? []; if (hv.key === key) hv.versions = vs; } catch {}
+        try { const vs = (await cli(v.machine, ["show", v.id])).versions ?? []; if (hv.key === key && shownNow(v)) hv.versions = vs; } catch {}
         cx.notify();
       });
     }
@@ -382,13 +416,14 @@ export default class Artifacts extends View {
     const mk = shared("artifacts.markup");
     const marking = Boolean(v) && mk?.mod === v.mod && mk?.where === "panel";
     const step = (n, cx) => {
-      if (hv.busy || !v) return;
+      if (hv.busy || !shownNow(v)) return;
       hv.busy = true;
       cx.spawn(async (cx) => {
         try {
           const out = await cli(null, ["pull", v.id, ...(v.machine ? ["--from", v.machine] : []), ...(n ? ["--version", String(n)] : [])]);
+          if (!shownNow(v)) return;
           if (marking) setShared("artifacts.markup", null);
-          await showInSidebar({ mod: out.mod, base, id: v.id, title: v.title, version: n ?? latest, latest, machine: v.machine, space: v.space });
+          await showInSidebar({ mod: out.mod, base, id: v.id, title: v.title, version: n ?? latest, latest, machine: v.machine, space: v.space }, () => shownNow(v));
         } catch (e) {
           toast({ title: "That version didn't open", body: plainError(e), level: "error" });
         }
@@ -406,7 +441,7 @@ export default class Artifacts extends View {
       .text_color(t.foreground).text_size(13)
       .child(h_flex().id("art-back").h(24).pl(4).pr(8).gap(2).flex_none().items_center().rounded(6).cursor_pointer()
         .text_size(TEXT.label).text_color(t.muted).hover((s) => s.bg(t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => { cx.stop_propagation(); if (marking) setShared("artifacts.markup", null); backToList(); })
+        .on_click((_e, cx) => { cx.stop_propagation(); if (v && !shownNow(v)) return; if (marking) setShared("artifacts.markup", null); backToList(); })
         .child(svg("mods/workspace-chrome/chevron-left.svg").size(14).flex_none())
         .child("Artifacts"))
       .child(div().flex_1().min_w(0).truncate().font_semibold().child(title))
@@ -426,7 +461,7 @@ export default class Artifacts extends View {
       .when(Boolean(v), (el) => el.child(h_flex().id("art-markup").h(24).pl(5).pr(8).gap(5).flex_none().items_center().rounded(RADIUS.control).cursor_pointer()
         .text_size(TEXT.label).font_medium().text_color(marking ? t.foreground : t.muted).when(marking, (b) => b.bg(`${t.accent}24`))
         .hover((s) => s.bg(marking ? `${t.accent}33` : t.hover).text_color(t.foreground))
-        .on_click((_e, cx) => { cx.stop_propagation(); setShared("artifacts.markup", marking ? null : { mod: v.mod, where: "panel", at: Date.now() }); cx.notify(); })
+        .on_click((_e, cx) => { cx.stop_propagation(); if (!shownNow(v)) return; setShared("artifacts.markup", marking ? null : { mod: v.mod, where: "panel", at: Date.now() }); cx.notify(); })
         .child(marking ? svg("mods/artifacts/check.svg").size(14).flex_none().text_color(t.accent) : svg("mods/artifacts/markup.svg").size(14).flex_none())
         .child(marking ? "Done" : "Mark up")));
   }

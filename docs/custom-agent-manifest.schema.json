@@ -1,0 +1,14 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Yurherdr custom terminal agent manifest",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["id", "name", "adapter", "executable"],
+  "properties": {
+    "id": { "type": "string", "pattern": "^custom-[A-Za-z0-9_-]+$", "maxLength": 80 },
+    "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+    "adapter": { "const": "terminal" },
+    "executable": { "type": "string", "minLength": 1, "maxLength": 4096 },
+    "args": { "type": "array", "default": [], "maxItems": 64, "items": { "type": "string", "maxLength": 4096 } }
+  }
+}

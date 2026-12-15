@@ -27,7 +27,7 @@ import { holdKeys } from "./keyholder.js";
 import { spaces, panes, agents, terminals, inRender } from "./live.js";
 // What needs the person, from every space and machine (lib/inbox.js, shared; the tab
 // bar runs its engine): agents asking or waiting, task problems, failed automations, merges.
-import { items as needs, ASKS, toAgent, reasonOf, reqReason, REASONS, fit, reportReason, countInSpace } from "./inbox.js";
+import { items as needs, ASKS, toAgent, reasonOf, reqReason, REASONS, fit, reportReason, countInSpace, operatingRequests } from "./inbox.js";
 import { requestHash } from "./core/asks.js";
 import { INBOX_REFRESH, inboxSnapshot, ownerMatches, requestIdentity } from "./native-requests.js";
 import { taskDot, ownProgress } from "./dot.js";
@@ -42,7 +42,7 @@ import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
 import { readTaskSnapshot, machineAvailable, sourceIdentity, taskActionEligible, taskActionStamp, verifyTaskAction, ROW_LEASE } from "./task-snapshot.js";
 import { dirs } from "./dirs.js";
 import { TEXT, H, RADIUS, red, amber } from "./ui.js";
-import { buildIndex, preparePlan, combinePlans, finish, LARGE_LIST, terminalKey as terminalTaskKey, route as taskRoute, exactRoute, inboxKey, searchWords, searchFields, dueCount } from "./task-plan.js";
+import { buildIndex, preparePlan, combinePlans, finish, LARGE_LIST, projectInFrame, terminalKey as terminalTaskKey, route as taskRoute, exactRoute, inboxKey, searchWords, searchFields, dueCount } from "./task-plan.js";
 
 export const TASK_PAGE_ITEMS = 24; // bounded eager descriptions (rows, headings, controls)
 const LONG_REPORT = 4096, REPORT_PENDING = "Reading permission…";
@@ -311,7 +311,7 @@ export default class Tasks extends View {
       const entries = []; this.critical.set(list, entries);
       for (let index = 0; index < list.tasks.length; index++) {
         const task = list.tasks[index];
-        if (task.state === "running" || task.state === "ready") entries.push({ list, task, index });
+        if (projectInFrame(task)) entries.push({ list, task, index });
       }
     }
     this.planWanted = null; this.planResult = null; this.pruneTicket = null;
@@ -492,7 +492,12 @@ export default class Tasks extends View {
     if (st !== "running" && st !== "ready") return place(list, task);
     const live = this.live(list, task);
     const loaded = this.machineList().find((m) => (m.name ?? null) === (list.machine ?? null))?.layout !== "loading";
-    return place(list, task, { live, loaded, helpers: live.length ? this.helpers(list, task, live) : [] });
+    const placed=place(list, task, { live, loaded, helpers: live.length ? this.helpers(list, task, live) : [] });
+    if(placed.section!=="needs"||placed.needs!=="asks"||list.machine)return placed;
+    const waiting=live.filter(a=>a.status==="blocked"||a.address===task.held_ask);
+    const active=this.frame ? this.frame.operatingRequests??=operatingRequests() : operatingRequests();
+    return waiting.length&&waiting.every(a=>active.has(a.address)) ?
+      {...placed,section:"working",needs:null,why:active.get(waiting[0].address)} : placed;
   }
 
   // Its worker's own helper agents (SHEP-54: a reviewer it started as its hc child): never among its agents; one at
@@ -839,10 +844,10 @@ export default class Tasks extends View {
       now, running, history, partial: !index, partialEntries, liveMatches, staticNamed, staticUnique };
     // Live classification and focus do not invalidate static metadata.
     // Only exact inputs for static suppression, archive revival and search
-    // (including a queued task's running count and scheduled words) do.
+    // (including scheduled words) do. The current frame handles queue reasons.
     const key = JSON.stringify([visibleLists.map(l => [l.machine, l.slug]), here ? [here.machine ?? null, here.id, here.folder] : null, q,
       [...staticNamed], [...staticUnique], owners, [...revived].map(([l, es]) => [l.machine, l.slug, es.map(e => e.task.id)]),
-      q ? [...running.values()] : null, new Date(now).toDateString(), q && index ? dueCount(index.scheduled, now) : null]);
+      new Date(now).toDateString(), q && index ? dueCount(index.scheduled, now) : null]);
     return { input, key, inbox, archivePending, live };
   }
 

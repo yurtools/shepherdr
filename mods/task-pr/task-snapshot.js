@@ -20,7 +20,8 @@ export async function readTaskSnapshot(machine, { cached = null, onLink = () => 
     if (machine) link = JSON.stringify(await remoteConnection(hc, `${machine}/task`));
     if (!current()) return { ok: false, error: "Task read was replaced." };
     onLink(link);
-    const r = await exec("sh", ["-c", READ_TASK_SNAPSHOT, "sh", SNAPSHOT_SCRIPT], { on: machine ?? undefined });
+    const previous = cached?.link === link ? cached : null;
+    const r = await exec("sh", ["-c", READ_TASK_SNAPSHOT, "sh", SNAPSHOT_SCRIPT, ...(previous?.receipt ? [previous.receipt] : [])], { on: machine ?? undefined });
     if (!current()) return { ok: false, error: "Task read was replaced." };
     if (machine) {
       const after = JSON.stringify(await remoteConnection(hc, `${machine}/task`));
@@ -33,7 +34,7 @@ export async function readTaskSnapshot(machine, { cached = null, onLink = () => 
     if (!machineReadable(machine)) throw new Error("Machine is not available.");
     // A different link can coincidentally return byte-identical data and
     // store metadata. Validate/parse anew rather than borrow the old epoch.
-    const snapshot = taskSnapshot(r, cached?.link === link ? cached : null);
+    const snapshot = taskSnapshot(r, previous);
     if (snapshot.store) onStore(snapshot.store);
     return { ...snapshot, link };
   } catch {

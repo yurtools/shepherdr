@@ -1,13 +1,13 @@
 // Run in its own preloaded Bun process. The actual PanelHost creates a Chat
 // with its actual init, but only the transcript/controller work is driven.
 // No live host, task helper, provider, permission, or agent action.
-import { afterEach, expect, mock, test } from "bun:test";
+import { afterEach, expect, mock, spyOn, test } from "bun:test";
 import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fakeHerdr } from "../../service/fake-herdr";
 import { element, fakeGpuiBase, fakeGpuiKit, handler } from "../../service/fake-gpui";
-import { FIND, LOG, records } from "../../core/chat-log.js";
+import { Conversation, FIND, LOG, records } from "../../core/chat-log.js";
 import { bindChatMount, layoutMount } from "../../mods/chat/presentation.js";
 
 const t = { foreground: "#fff", background: "#111", dim: "#aaa", muted: "#aaa", border: "#444", surface: "#222", hover: "#333" };
@@ -63,7 +63,7 @@ mock.module("herdr", () => fakeHerdr({
         if(fixture.delayMs)await Bun.sleep(fixture.delayMs);
       }
       if (fixture.delayRead&&!check) await fixture.delayRead();
-      return result;
+      return fixture.readerDiagnostic?{code:1,stdout:"partial\n",stderr:JSON.stringify({reader_error:fixture.readerDiagnostic})}:result;
     }
     // Only import-time dirs probe; never execute it, nor any other host command.
     if (!fixture) return empty;
@@ -82,6 +82,33 @@ mock.module("gpui-base", () => fakeGpuiBase());
 (globalThis as any).localStorage = { getItem: () => null, setItem() {}, removeItem() {} };
 const { default: Chat } = await import("../../mods/chat/main.js");
 const { PanelHost, inner } = await import("../../mods/chat/panel.js");
+
+test('native replay batches cheap records while preserving the exact conversation and private publication',async()=>{
+ const input=Array.from({length:1000},(_,i)=>({kind:'J',off:i,data:message('Replay '+i).trim()}));
+ const expected=new Conversation('codex');expected.feed(input);
+ expect(expected.items.at(-1)?.text).toBe('Replay 999');
+ const chat:any=Object.create(Chat.prototype);Object.assign(chat,{kind:'codex',records:[],readEpoch:1,own:new Set(['own']),historyClosed:false});
+ const clock=spyOn(Date,'now').mockReturnValue(0);let wakeups=0;
+ try {
+  const next=await chat.rebuild(input,{sleep:async()=>{wakeups++;expect(chat.conv).toBeUndefined();}});
+  expect(next.conv.items).toEqual(expected.items);expect([...next.own]).toEqual(['own']);
+  expect(wakeups).toBeGreaterThan(0);expect(wakeups).toBeLessThan(20);expect(chat.conv).toBeUndefined();
+ }finally{clock.mockRestore();}
+});
+
+test('expensive replay records yield at the time target and retire before publication on scope change',async()=>{
+ let tick=0,feeds=0,wakeups=0;
+ const candidate=new Conversation('codex'),feed=candidate.feed.bind(candidate);
+ candidate.feed=(records:any)=>{feeds++;tick+=4;return feed(records);};
+ const original={fork:()=>candidate},chat:any=Object.create(Chat.prototype);
+ Object.assign(chat,{kind:'codex',conv:original,records:[],readEpoch:1,own:new Set(),historyClosed:false});
+ const input=Array.from({length:100},(_,i)=>({kind:'J',off:i,data:message('Costly '+i).trim()}));
+ const clock=spyOn(Date,'now').mockImplementation(()=>tick);
+ try {
+  const next=await chat.rebuild(input,{sleep:async()=>{wakeups++;expect(feeds).toBe(1);chat.readEpoch++;}});
+  expect(next).toBeNull();expect(wakeups).toBe(1);expect(chat.conv).toBe(original);expect(chat.records).toEqual([]);
+ }finally{clock.mockRestore();}
+});
 
 function cxFor() {
   const timers: any[] = [], spawned: any[] = [], notifications = { count: 0 };
@@ -585,4 +612,66 @@ test("a new physical Codex generation retires old authority until the retained l
   expect(h.chat.sourceReceipt[4]).toBe(sid);expect(h.chat.path).toBe(next);
   expect(h.chat.history.snapshot.index.get(first.id)).toBe(first);
   expect(h.chat.draft).toBe(draft);expect(h.chat.pinned).toBe(false);
+});
+
+test("space round trip retains the real Chat and prepared transcript without another read",async()=>{
+  const f=await setup(),want=record(1,f.path,true),h=await open(want);
+  await h.chat.follow(h.cx);
+  expect(h.visibleRows()).toEqual(["Synthetic worker reply"]);
+  const entity=h.body.entity,history=h.chat.history,snapshot=history.snapshot,reads=f.reads;
+  h.chat.pinned=false;h.chat.anchor={key:"synthetic-anchor"};
+  f.spaces[0].active=false;f.spaces.push({id:"other-space",machine:null,active:true,tabs:[]});
+  await h.body.swap(null,h.cx);
+  expect(h.chat.taskPanelHidden).toBe(true);
+  expect(h.chat.presentationAbsent()).toBe(true);
+  expect(h.chat.historyVisible(snapshot)).toBe(false);
+  expect(h.chat.taskSelectionCurrent()).toBe(false);
+  expect(h.chat.decisionsReady()).toBe(false);
+  // Late composer events cannot read/clear the inactive draft or send/start.
+  const box=h.chat.box;
+  h.chat.box={value(){throw Error("Inactive draft was accessed");}};
+  expect(()=>h.chat.send(h.cx)).not.toThrow();
+  expect(()=>h.chat.deliver({text:"/status"},h.cx)).not.toThrow();
+  expect(()=>h.chat.startAgent({text:"new work"},h.cx)).not.toThrow();
+  expect(()=>h.chat.toTerminal()).not.toThrow();
+  h.chat.box=box;
+  f.spaces[0].active=true;f.spaces[1].active=false;
+  await h.body.swap(want,{...h.cx,new(){throw Error("Unexpected fresh Chat");}});
+  expect(h.body.renderBody(h.cx).kids[0]).toBe(entity);
+  expect(inner.chat).toBe(h.chat);expect(h.chat.history).toBe(history);
+  expect(h.chat.history.snapshot).toBe(snapshot);expect(h.chat.pinned).toBe(false);
+  expect(h.chat.anchor).toEqual({key:"synthetic-anchor"});
+  expect(h.visibleRows()).toEqual(["Synthetic worker reply"]);
+  expect(f.reads).toBe(reads);
+  await h.body.close(h.cx);
+});
+
+
+test('a failed refresh keeps verified Worker Chat readable and revokes decisions until equal recovery',async()=>{
+ const f=await setup(),h=await open(record(1,f.path));
+ await h.chat.readLatest(h.cx,true);
+ expect(h.visibleRows()).toEqual(['Synthetic worker reply']);
+ const entity=h.body.entity,conv=h.chat.conv,lane=h.chat.chatRead,oldAuthority=lane.authority();
+ const draft={text:'Keep my unsent message'};Object.assign(h.chat,{draft,pinned:false,scrollTop:42});
+ f.actions=[];f.readFail=true;
+ await h.chat.readLatest(h.cx,false);
+ expect(lane.phase).toBe('stale');expect(lane.permits(oldAuthority)).toBe(false);expect(h.chat.decisionsReady()).toBe(false);
+ h.chat.render(h.cx);h.drain();
+ expect(activeTaskThread()?.mode).toBe('chat');expect(activeTaskThread()?.chatError).toBeUndefined();
+ expect(h.body.entity).toBe(entity);expect(h.chat.conv).toBe(conv);expect(h.chat.draft).toBe(draft);expect(h.chat.scrollTop).toBe(42);
+ expect(h.visibleRows()).toEqual(['Synthetic worker reply']);expect(words(h.chat.refreshBar(t))).toContain('decisions unavailable');
+ const errors=values.get('workspace.view-diagnostics').filter((r:any)=>r.kind==='chat-read'&&r.outcome==='error');
+ expect(errors.at(-1).terminal).toBe(f.want.terminal);expect(errors.at(-1).error).toContain('Cannot read the recorded conversation');
+ expect(f.actions.some((a:any)=>a[0]==='layout.select')).toBe(false);
+ f.readFail=false;await h.chat.readLatest(h.cx,true,true);h.chat.render(h.cx);h.drain();
+ expect(lane.phase).toBe('ready');expect(lane.permits(oldAuthority)).toBe(false);expect(h.chat.decisionsReady()).toBe(true);
+ expect(h.visibleRows()).toEqual(['Synthetic worker reply']);expect(h.body.entity).toBe(entity);
+});
+
+
+test('the exact receipt helper failure reason reaches the refresh notice and bounded diagnostics',async()=>{
+ const f=await setup(),h=await open(record(1,f.path));await h.chat.readLatest(h.cx,true);h.visibleRows();
+ f.readerDiagnostic='ValueError: retained range budget';await h.chat.readLatest(h.cx,false);h.chat.render(h.cx);h.drain();
+ expect(h.chat.chatRead.error).toContain('retained range budget');expect(activeTaskThread()?.mode).toBe('chat');
+ expect(values.get('workspace.view-diagnostics').filter((r:any)=>r.kind==='chat-read').at(-1).error).toContain('retained range budget');
 });

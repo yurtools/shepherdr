@@ -22,14 +22,14 @@
 
 import { div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { shared, setShared, run, theme, exec, appHome, home, readTextFile, writeTextFile, notify, layout, openOverlay, machines, hc, terminals as currentTerminals } from "herdr";
+import { shared, setShared, run, theme, exec, appHome, home, readTextFile, writeTextFile, notify, layout, openOverlay, machines, hc, spaces, terminals as currentTerminals } from "herdr";
 import { terminals, agents } from "./live.js";
 import { taskDot, ownProgress, estimated } from "./dot.js";
 import { busyAgain, onIt, readyWait, place, usageOf, usageLabel } from "./core/tasks.js";
 import { button, segmented, TEXT, RADIUS, toast, plainError } from "./ui.js";
 import { on as addonOn } from "./addons.js";
-import { openWorkerView, showTaskMode, reconcileTaskPanel, taskChatFailed, checkedTaskCore, taskTerminalBinding, exactTaskTerminal } from './task-view.js';
-import { activeTaskThread, threadIdentity, updateTaskThread } from './task-thread-state.js';
+import { openWorkerView, showTaskMode, scheduleTaskPanelReconcile, taskChatFailed, checkedTaskCore, taskTerminalBinding, exactTaskTerminal } from './task-view.js';
+import { activeTaskThread, threadIdentity, updateTaskThread, stored, spaceKey } from './task-thread-state.js';
 import { liveTaskTerminal } from './core/task-owner.js';
 import { taskHelpers } from './core/task-helpers.js';
 import { RefreshLane } from "./core/pane-refresh.js";
@@ -114,13 +114,25 @@ async function pointTerm(addr, cx, current) {
     check();
     const tree = JSON.parse(text ?? "null"), body = find(tree, BODY);
     if (!body) throw new Error("This layout has no task terminal.");
+    if (body.type !== "stack" || !Array.isArray(body.children))
+      throw new Error("This layout has no verified task terminal slot.");
     const at = body.children.findIndex(c => c.id === TERM);
     const old = body.children[at];
     if (old?.content?.terminal === addr) break; // a CAS already succeeded; wait for host reload
-    if (body.type !== "stack" || !old || old.type !== "block" ||
-        !(typeof old.content?.terminal === "string" || old.content?.agent === "focused"))
-      throw new Error("This layout has no verified task terminal slot.");
-    body.children[at] = { ...old, content: { terminal: addr } };
+    if (!old) {
+      // Core removes concrete layout terminal blocks when their process ends.
+      // Restore only our reserved slot beside the recognized task Chat; the
+      // caller verifies the exact live Worker before and after this CAS.
+      const chatAt = body.children.findIndex(c => c.id === CHAT);
+      const chat = body.children[chatAt];
+      if (find(tree, TERM) || chat?.type !== "block" || chat.content?.mod !== "chat" || chat.content?.props?.panel !== true)
+        throw new Error("This layout has no verified task terminal slot.");
+      body.children.splice(chatAt + 1, 0, { id: TERM, type: "block", content: { terminal: addr } });
+    } else {
+      if (old.type !== "block" || !(typeof old.content?.terminal === "string" || old.content?.agent === "focused"))
+        throw new Error("This layout has no verified task terminal slot.");
+      body.children[at] = { ...old, content: { terminal: addr } };
+    }
     check();
     try { await writeTextFile(path, JSON.stringify(tree, null, 2), text); break; }
     catch (e) { if (i >= 2) throw e; }
@@ -150,6 +162,10 @@ export class PanelHost {
     this.busy = false;     // the header's swap to the terminal, under way
     this.cur = null;
     this.entity = null;
+    this.chat = null;
+    // At most four task Chats, including the visible one. Keep only the
+    // selected task per space, never an unbounded history of opened workers.
+    this.retained = new Map();
     this.swapping = false;
     this.rec = null;       // the shown worker's task record (its list file's entry), or null
     this.accepting = false;
@@ -382,23 +398,71 @@ export class PanelHost {
     });
   }
 
-  // Another worker asked for: the old chat is closed and released, a new one made for it.
+  retainedSelection(want) {
+    const space = spaces().find(s => spaceKey(s) === JSON.stringify([want?.key?.machine ?? null, want?.space]));
+    const saved = space && stored(space);
+    return saved?.open !== false && !saved?.metadataError && !saved?.chatError &&
+      saved?.chatAttempt === want?.chatAttempt && bodyId(saved) === bodyId(want);
+  }
+
+  async retireChat(entry, cx) {
+    if (!entry) return;
+    try { await entry.chat?.close(cx); } catch {}
+    entry.entity.release();
+  }
+
+  // A space switch hides its Chat without discarding prepared rows, native
+  // scroll state or an unsent draft. A new task/lifetime still gets a new Chat.
   async swap(want, cx) {
-    const old = this.entity, oldChat = inner.chat;
+    const current = () => {
+      const active = activeTaskThread();
+      return !this.closed && selectionKey(active) === selectionKey(want) && bodyId(active) === bodyId(want) &&
+        active?.chatAttempt === want?.chatAttempt && active?.mode !== "terminal";
+    };
+    const old = this.entity && { entity: this.entity, chat: this.chat ?? inner.chat, want: this.cur };
     this.entity = null;
+    this.chat = null;
     inner.chat = null;
     try {
       if (old) {
-        try { await oldChat?.close(cx); } catch {}
-        old.release();
+        if (old.chat) old.chat.taskPanelHidden = true;
+        if (!this.closed && !this.swapError && this.retainedSelection(old.want)) this.retained.set(bodyId(old.want), old);
+        else await this.retireChat(old, cx);
       }
-      const active = activeTaskThread();
-      if (selectionKey(active) !== selectionKey(want) || active?.mode === "terminal") { this.cur = null; return; }
+      for (const [id, entry] of this.retained) {
+        if (!this.retainedSelection(entry.want)) {
+          this.retained.delete(id);
+          await this.retireChat(entry, cx);
+        }
+      }
+      if (!current()) { this.cur = null; return; }
       this.cur = want;
       this.rec = null;
       this.swapError = null;
-      if (want?.terminal && !want.metadataError) this.entity = cx.new(this.Chat, { inner: true, thread: true, terminal: want.terminal, task: want.task, title: want.title,
-        log: want.log ?? null, key: want.key ?? null, historical: want.historical, feature: want.feature, taskView: want, presentationMount: this.presentationMount });
+      const kept = this.retained.get(bodyId(want));
+      this.retained.delete(bodyId(want));
+      // Reserve one slot for the selected Chat, even when that slot is empty.
+      while (this.retained.size > 3) {
+        const [id, entry] = this.retained.entries().next().value;
+        this.retained.delete(id);
+        await this.retireChat(entry, cx);
+      }
+      if (!current()) {
+        await this.retireChat(kept, cx);
+        this.cur = null;
+        return;
+      }
+      if (kept) {
+        this.entity = kept.entity;
+        this.chat = inner.chat = kept.chat;
+        this.chat.taskView = want;
+        this.chat.taskPanelHidden = false;
+        cx.notify(this.entity);
+      } else if (want?.terminal && !want.metadataError) {
+        this.entity = cx.new(this.Chat, { inner: true, thread: true, terminal: want.terminal, task: want.task, title: want.title,
+          log: want.log ?? null, key: want.key ?? null, historical: want.historical, feature: want.feature, taskView: want, presentationMount: this.presentationMount });
+        this.chat = inner.chat;
+      }
     } catch {
       this.cur = want;
       this.swapError = "Chat could not be prepared.";
@@ -417,7 +481,13 @@ export class PanelHost {
       if (shared("tasks.thread.artifacts")?.reader === this.reader) setShared("tasks.thread.artifacts", null);
       if (shared("tasks.thread.where")?.reader === this.reader) setShared("tasks.thread.where", null);
       if (shared("tasks.thread.recordStatus")?.reader === this.reader) setShared("tasks.thread.recordStatus", null);
-    } else await inner.chat?.close(cx);
+    } else {
+      const entries = [...this.retained.values()];
+      this.retained.clear();
+      if (this.entity) entries.push({ entity: this.entity, chat: this.chat ?? inner.chat });
+      this.entity = null; this.chat = null; inner.chat = null;
+      await Promise.all(entries.map(entry => this.retireChat(entry, cx)));
+    }
   }
 
   // The task's status dot, by the Tasks list's rules (mods/tasks place()): its record, then its
@@ -592,7 +662,7 @@ export class PanelHost {
 
   renderHead(cx) {
     const want = activeTaskThread();
-    if (shared("tasks.thread.displayed") !== wantId(want) || (!shared("tasks.thread.bySpace") && shared("tasks.thread")?.key)) cx.timer.after(0, () => reconcileTaskPanel());
+    scheduleTaskPanelReconcile(cx);
     if (this.selectTask(want) && this.recordLane) {
       const lane = this.recordLane, selection = this.selection;
       cx.timer.after(0, (cx) => {

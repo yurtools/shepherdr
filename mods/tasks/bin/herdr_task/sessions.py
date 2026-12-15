@@ -73,24 +73,29 @@ def kids(pid):
     return out
 
 
-def session_of(pid, strict=False, kind=None):
+def session_of(pid, strict=False, kind=None, home=None):
     """(session id, log path) of the agent process pid (or a child), as mods/chat/log.js finds it:
     Claude Code names its session in ~/.claude/sessions/<pid>.json; Codex holds its rollout open."""
     candidates = set()
+    if home is not None and (kind not in ("codex","claude") or not os.path.isabs(home) or os.path.realpath(home)!=home or not os.path.isdir(home)):
+        return None,None
+    def within(path,sub):
+        return home is None or os.path.realpath(path)==path and path.startswith(os.path.join(home,sub)+os.sep)
+    claude_home=home if kind=="claude" and home else os.path.join(HOME,".claude")
     for p in [str(pid)] + kids(pid):
-        j = os.path.join(HOME, ".claude", "sessions", p + ".json")
-        if kind != "codex" and os.path.isfile(j):
+        j = os.path.join(claude_home, "sessions", p + ".json")
+        if kind != "codex" and os.path.isfile(j) and within(j,"sessions"):
             try:
                 with open(j) as f:
                     sid = json.load(f).get("sessionId")
             except (OSError, ValueError):
                 sid = None
-            if sid:
+            if sid and (home is None or isinstance(sid,str) and re.fullmatch(r"[0-9a-fA-F-]{36}",sid)):
                 log = None
-                base = os.path.join(HOME, ".claude", "projects")
+                base = os.path.join(claude_home, "projects")
                 for d in os.listdir(base) if os.path.isdir(base) else []:
                     f = os.path.join(base, d, sid + ".jsonl")
-                    if os.path.isfile(f):
+                    if os.path.isfile(f) and within(f,"projects"):
                         log = f
                         if strict:
                             candidates.add((sid, f))
@@ -120,7 +125,7 @@ def session_of(pid, strict=False, kind=None):
             files = [l[1:] for l in run(["lsof", "-p", p, "-Fn"]).stdout.split("\n") if l.startswith("n")]
         for f in files if kind != "claude" else []:
             m = re.search(r"/rollout-.*?([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:_[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})?\.jsonl$", f)
-            if m:
+            if m and within(f,"sessions"):
                 try:
                     with open(f, encoding='utf-8') as log:
                         meta=json.loads(log.readline()).get('payload') or {}
@@ -146,7 +151,17 @@ def refresh_sessions(s, task, live):
         a = next((a for a in task["agents"] if a["address"] == k["address"]), None)
         if not pid or not a or not agent_running(k):
             continue
-        sid, log = session_of(pid)
+        from . import settings as S
+        from .base import Fail
+        try:
+            bound=S.registry_binding(a.get("argv") or [])
+            observed=S.observed_registry(k)
+            if bound or observed:
+                if not bound or bound[2]!=observed:continue
+                sid,log=session_of(pid,strict=True,kind=observed["agent"],home=observed["home"])
+            else:sid,log=session_of(pid)
+        except Fail:
+            continue
         if sid and (a.get("session"), a.get("log")) != (sid, log):
             a["session"], a["log"] = sid, log
             s.dirty = True
@@ -230,6 +245,17 @@ def find_log(a, ref, folders, taken=()):
     its launch on (until it ended) and whose first message names its task."""
     import glob
     kind = "codex" if a.get("agent") == "codex" else "claude"
+    from . import settings as S
+    from .base import Fail
+    if S.registry_marked(a.get("argv")):
+        try:
+            bound=S.registry_binding(a["argv"])[2]
+            saved=a.get("log")
+            if saved and a.get("session") and os.path.isfile(saved) and os.path.realpath(saved)==saved and saved.startswith(os.path.join(bound["home"],"sessions" if kind=="codex" else "projects")+os.sep):
+                return saved
+        except Fail:
+            pass
+        return None
     if a.get("session"):
         return log_by_session(kind, a["session"])
     at = a.get("at")

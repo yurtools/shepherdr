@@ -59,20 +59,16 @@ test('mixed owner scope is explicit; unknown never clean, aliases deduplicate, m
   expect(f.calls.filter(c=>c.op==='cleanup').map(c=>c.owner)).toEqual(['core-local','core-peer'])
   expect(cleanupHeading(await status(fixtureScope),fixtureScope)).toMatchObject({enabled:false,kind:'unknown'})
 })
-test('claim or unresolved owner receipt enables inspection, not cleanup',async()=>{
+test('scoped uncertainty survives cleanup without blocking restored scheduling',async()=>{
   const {f,status,cleanup,seed}=fixture()
   seed()
   f.state['core-local'].claim={kind:'reboot-stop',phase:'uncertain'}
-  let v=await status()
+  const v=await status()
   expect(cleanupHeading(v,local).enabled).toBe(true)
-  expect(cleanupScreen(v)).toMatchObject({confirm:false})
-  expect(cleanupScreen(v).lines[0]).toContain('Outstanding reboot-stop claim (uncertain)')
-  await expect(cleanup(v)).rejects.toThrow('blocked')
-  f.state['core-local'].claim=null;f.state['core-local'].cleanupBlocked='Unverified stop receipt'
-  v=await status()
-  expect(cleanupScreen(v).confirm).toBe(false)
-  expect(cleanupScreen(v).lines[0]).toContain('Unverified stop receipt')
-  expect(f.calls.some(c=>c.op==='cleanup')).toBe(false)
+  expect(cleanupScreen(v).confirm).toBe(true)
+  await cleanup(v)
+  expect(f.state['core-local'].hold).toBeNull()
+  expect(f.state['core-local'].claim).toMatchObject({kind:'reboot-stop',phase:'uncertain'})
 })
 test('stale scope, owner revision and duplicate controller CAS cannot clean a successor or repeat',async()=>{
   const {f,status,cleanup,seed}=fixture()
@@ -126,17 +122,13 @@ test('selected machine cleanup invalidates recorded frozen scope without cancell
   expect(f.calls.filter(c=>['stop','resume','rearm','cancel'].includes(c.op))).toEqual([])
   await expect(rebootAction(f.hub,{op:'cancel',revision:v.revision})).rejects.toThrow('changed')
 })
-test('startup and manual per-lane rearm are reflected by fresh cleanup status',async()=>{
+test('release restores scheduling automatically and startup cleanup remains visible',async()=>{
   const {f,status}=fixture()
   let v=await rebootAction(f.hub,{op:'open'})
   v=await rebootAction(f.hub,{op:'preview',revision:v.revision,mode:CHECKPOINT,scope:local})
   v=await rebootAction(f.hub,{op:'hold',revision:v.revision})
   expect(cleanupHeading(await status(),local).enabled).toBe(true)
   v=await rebootAction(f.hub,{op:'release',revision:v.revision,owner:'core-local'})
-  expect(cleanupHeading(await status(),local).enabled).toBe(true)
-  for(const lane of Object.keys(f.state['core-local'].lanes)){
-    v=await rebootAction(f.hub,{op:'rearm',revision:v.revision,owner:'core-local',lane})
-  }
   expect(cleanupHeading(await status(),local).kind).toBe('clean')
   v=await rebootAction(f.hub,{op:'discard',revision:v.revision})
   v=await rebootAction(f.hub,{op:'preview',revision:v.revision,mode:CHECKPOINT,scope:local})

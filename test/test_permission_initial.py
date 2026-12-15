@@ -213,20 +213,20 @@ class RequestFacts(unittest.TestCase):
         self.assertEqual(seed['stages'], [['printf','fixture']])
         self.assertEqual(seed['analysis'], A.request_analysis({'tool_name':'Bash','tool_input':{'command':'printf fixture'}}))
 
-    def test_manual_wait_skips_only_unused_previous_status_read(self):
+    def test_manual_wait_uses_one_status_read_for_deduplication(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=Path(tmp)/'req/fixture.json'; A.write(path,REQUEST)
             side=path.with_suffix('.status')
             A.status(path,REQUEST,'person','assistant-asked',reviewer='space',review_reason='Fictional note')
             with mock.patch.object(A,'read',wraps=A.read) as reads:
                 A.waiting(path,REQUEST,'manual','Fictional wait')
-            self.assertEqual([c for c in reads.call_args_list if Path(c.args[0])==side],[])
+            self.assertEqual(sum(Path(c.args[0])==side for c in reads.call_args_list),1)
             self.assertEqual(sum(Path(c.args[0])==path for c in reads.call_args_list),2)
             self.assertEqual(A.read(side)['reason'],'manual')
             A.status(path,REQUEST,'person','assistant-asked',reviewer='space',review_reason='Fictional note')
             with mock.patch.object(A,'read',wraps=A.read) as reads:
                 A.waiting(path,REQUEST,'rule-partial','Fictional wait')
-            self.assertEqual(sum(Path(c.args[0])==side for c in reads.call_args_list),1)
+            self.assertEqual(sum(Path(c.args[0])==side for c in reads.call_args_list),2)
             self.assertEqual(A.read(side)['review_reason'],'Fictional note')
             self.assertEqual(A.read(side)['rule_note'],'rule-partial')
 

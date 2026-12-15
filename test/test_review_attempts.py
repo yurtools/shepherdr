@@ -17,7 +17,7 @@ from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'mods/tasks/bin'))
-from herdr_task import base, commands, features, settings, store, launch, templates
+from herdr_task import base, commands, features, settings, store, launch, templates, admission as A
 try:
     from herdr_task import review_attempts as R
 except ImportError:
@@ -60,6 +60,7 @@ class ReviewAttempts(unittest.TestCase):
         # command is exactly the command rendered in the worker's brief.
         self.rv = settings.reviewer_command('codex', 'gpt-test', 'high', str(self.wt), home=str(self.root / 'profile'))
         self.patches = [
+            patch.object(A, 'directory', lambda: self.root / 'admission'),
             patch.object(store, 'STORE', str(self.tasks)),
             patch.object(base, 'STORE', str(self.tasks)),
             patch.object(settings, 'review_limits', lambda *_: (True, self.max_rounds)),
@@ -190,6 +191,76 @@ class ReviewAttempts(unittest.TestCase):
         self.rows[address] = k
         return k
 
+    def test_reboot_pause_blocks_new_review_without_mutation_and_cancel_allows_start(self):
+        from herdr_task import admission as A
+        with patch.object(A, 'directory', lambda: self.root / 'admission'):
+            A.control('hold', 'review-prepare', revision=A.status()['revision'])
+            before = self.task()
+            with self.assertRaisesRegex(A.Refused, 'preparing for reboot'):
+                self.start()
+            self.assertEqual(self.actions('run'), [])
+            self.assertEqual(self.task(), before)
+            A.control('cancel', 'review-prepare')
+            self.start()
+            self.assertEqual(len(self.actions('run')), 1)
+
+    def test_pause_and_cancel_during_preflight_does_not_replay_old_review_intent(self):
+        original = R.listing
+        paused = False
+        def listing(*args):
+            nonlocal paused
+            if not paused:
+                paused = True
+                A.control('hold', 'review-prepare', revision=A.status()['revision'])
+                A.control('cancel', 'review-prepare')
+            return original(*args)
+        with patch.object(R, 'listing', side_effect=listing):
+            attempt = self.start()
+        self.assertEqual(self.actions('run'), [])
+        self.assertEqual(self.outputs[-1]['state'], 'not-invoked')
+        self.assertTrue(self.task()['review_attempts'][-1]['closed'])
+        self.assertIn('predates preparation', self.outputs[-1]['message'])
+        self.assertFalse(A.status()['attempts'])
+        # A new deliberate retry has the new preparation epoch.
+        self.start(retry=attempt)
+        self.assertEqual(len(self.actions('run')), 1)
+
+    def test_failed_post_allocation_save_keeps_scoped_receipt_until_exact_check(self):
+        original = R.save
+        saves = 0
+        def failing_save(s):
+            nonlocal saves
+            saves += 1
+            if saves == 2:
+                raise OSError('failed durable save')
+            return original(s)
+        with patch.object(R, 'save', side_effect=failing_save):
+            with self.assertRaisesRegex(OSError, 'failed durable save'):
+                self.start()
+        attempt = self.task()['review_attempts'][-1]['attempt']
+        relevant = [c for c in A.status()['attempts'].values() if c['kind'] == 'review-launch:' + attempt]
+        self.assertEqual(len(relevant), 1)
+        self.assertEqual(relevant[0]['phase'], 'uncertain')
+        unrelated, *_ = A.acquire('worker-launch', scope='task:unrelated#1', launch=True)
+        A.transition(unrelated, 'dispatching')
+        A.transition(unrelated, 'uncertain')
+        self.check(attempt)
+        remaining = A.status()['attempts']
+        self.assertFalse(any(c['kind'] == 'review-launch:' + attempt for c in remaining.values()))
+        self.assertEqual(remaining[unrelated]['phase'], 'uncertain')
+        self.assertEqual(len(self.actions('run')), 1)
+
+    def test_reboot_pause_allows_existing_review_finish(self):
+        from herdr_task import admission as A
+        with patch.object(A, 'directory', lambda: self.root / 'admission'):
+            attempt = self.start()
+            self.done(self.helper(attempt))
+            self.check(attempt)
+            A.control('hold', 'review-prepare', revision=A.status()['revision'])
+            self.finish(attempt)
+            self.assertTrue(self.task()['review_attempts'][-1]['recorded'])
+            self.assertEqual(len(self.actions('run')), 1)
+
     def test_recorded_round_retires_worker_owned_helper(self):
         """Regression: worker stays live; recording a genuine completed child
         must retire that child, not rely on a later reminder in its brief."""
@@ -306,6 +377,8 @@ class ReviewAttempts(unittest.TestCase):
         self.done(self.helper(a))
         self.assertEqual(self.check()['state'], 'collected')
         self.assertEqual(self.finish(a)['state'], 'closed')
+        from herdr_task import admission as A
+        self.assertFalse(any(c['kind'] == 'review-launch:' + a for c in A.status()['attempts'].values()))
         self.assertEqual(len(self.actions('run')), 1)
         self.assertEqual(len(self.actions('kill')), 1)
 

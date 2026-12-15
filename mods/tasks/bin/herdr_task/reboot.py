@@ -289,7 +289,7 @@ def verify_assistant(k, owner, sp, documents, rec):
 def capture(k, owner):
     try:
         rec = R.capture_remote(k, owner)
-        require(R.session_of(k['foreground']['pid'], strict=True, kind=rec['kind']) == (rec['session'], rec['log']), 'unverified-session')
+        require(R.session_for(k,rec['kind']) == (rec['session'], rec['log']), 'unverified-session')
         return rec
     except (base.Fail, OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
         raise Unknown('unverified-session') from exc
@@ -401,7 +401,10 @@ def verify_worker(k, owner, sp, records, rec, task, folder):
     expected_folder = task.get('worktree') if task.get('mode') == 'worktree' else folder
     require(expected_folder == k['cwd'] and a.get('agent') == rec['kind'] and l.get('herdr.agent') == rec['kind']
             and a.get('session') == rec['session'] and a.get('log') == rec['log'] and a.get('argv')
-            and agent_key(a['argv']) == rec['kind'] and (rec['kind'] != 'codex' or codex_home(a['argv']) == account(rec)), 'unverified-task')
+            and agent_key(a['argv']) == rec['kind'] and
+            (R.account_identity(a['argv'],a.get('log'))==R.account_identity(rec['argv'],rec.get('log'))
+             if R.registry_marked(a['argv']) or R.registry_marked(rec['argv'])
+             else rec['kind'] != 'codex' or codex_home(a['argv']) == account(rec)), 'unverified-task')
     if task.get('feature'):
         row = F.lookup(records, task['feature'], sp)
         expected = task.get(FT.BINDING)
@@ -586,10 +589,10 @@ def inspect(core, expected_owner, root, *, proofs=None):
                     k = get(core, addr)
                     sid, log, kind = provider[addr]
                     require(detail_stamp(k) == observations[addr] and instance(k) == row['observation'] and
-                            R.session_of(k['foreground']['pid'], strict=True, kind=kind) == (sid, log), 'terminal-changed')
+                            R.session_for(k,kind) == (sid, log), 'terminal-changed')
                     word = (k.get('status') or {}).get('state')
                     row['status'] = word if word in ('idle', 'working', 'done', 'blocked', 'error') else None
-                except (Unknown, OSError, ValueError, KeyError, TypeError, AttributeError):
+                except (Unknown, base.Fail, OSError, ValueError, KeyError, TypeError, AttributeError):
                     uncertain(row, 'terminal-changed')
         after = core.call('server.status')
         require(after['core']['id'] == owner == F.owner_id() and after['version'] == hello['version'] and after['pid'] == status['pid']

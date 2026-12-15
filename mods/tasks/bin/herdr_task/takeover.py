@@ -1,13 +1,15 @@
-"""The backup agent: a task whose CLI can't go on is taken over, once, by the other CLI."""
+"""One backup launch for a worker that cannot continue with its current provider or account."""
 
 import json
+import fcntl
 import os
 import re
+import tempfile
 
 from . import admission
 
-from .base import APP_HOME, beside_store, git, hc_json, now, run, STORE, stop_note
-from .settings import AGENTS, argv_for, settings_for
+from .base import APP_HOME, Fail, beside_store, git, hc_json, now, run, STORE, stop_note
+from .settings import REGISTRY_PROFILE, account_identity, agent_key, argv_for, bare, read_settings, selected_role_profile, settings_for
 from .agents import fit, from_person, log_tail, said
 from .provider import provider_cut, provider_error
 from .launch import brief, launch, task_parent
@@ -100,9 +102,8 @@ def here_state(kind):
 # ---- the backup takes over ------------------------------------------------------------------
 # As Shepherdr's providerFallback: when a task's agent can't go on (out of allowance, signed out,
 # its provider still down after the retries: retry_pass's row is "over"), its backup agent takes
-# over, once per task. Settings → Agents → Backup (`backup.agent`): unless set, the other CLI when
-# it's installed and signed in here, else off. A task never fails over to the CLI it runs on. The
-# backup starts in the same folder or worktree and branch, on its CLI's own default model, with
+# over once per task and once per selection for that space. The backup starts in the same
+# folder or worktree and branch, with the Agent Profile's Worker settings and
 # the brief and a short handover. Its first message opens with <herdr-backup>, which the task's
 # chat shows as a card ("Codex took over from Claude Code: Out of allowance"), and the space's
 # Assistant is told (news_pass, the task's "backup").
@@ -124,30 +125,81 @@ def cant_go_on(log):
     return bool(cut) and takes_over(provider_error(cut["text"], cut["code"], cut["status"])["reason"])
 
 
-def backup_for(s, t, running):
-    """(kind, why not): the CLI that takes over from `running`, or None with a few words."""
-    pick = (settings_for(s, t.get("space")).get("backup") or {})
-    want = pick.get("agent")
-    if want == "off":
-        return None, "no backup"
-    if want and want != running:
-        if pick.get('profile'):
-            argv_for(pick)  # Validate the named destination account; never check another login.
-        if want in NAMES and (here_state(want) == "missing" or (not pick.get('profile') and here_state(want) == "signed-out")):
-            return None, f"backup {'signed out' if here_state(want) == 'signed-out' else 'not installed'}"
-        return want, None
-    if want == running:
-        return None, "no backup"
-    other = {"claude": "codex", "codex": "claude"}.get(running)
-    if other and here_state(other) == "ready":
-        return other, None
-    return None, "no backup"
+BACKUP_USED = os.path.join(STORE, ".backup-used.json")
 
 
-def backup_argv(s, t, kind):
-    """The configured Backup choice, else the other CLI's own defaults."""
-    pick = settings_for(s, t.get("space")).get("backup") or {}
-    return argv_for(pick if pick.get("agent") == kind else {"agent": kind}) or list(AGENTS.get(kind, [kind]))
+def used_backups():
+    try:
+        with open(BACKUP_USED) as f:
+            used = json.load(f)
+    except FileNotFoundError:
+        return {}
+    if not isinstance(used, dict):
+        raise Fail("Backup state could not be verified")
+    return used
+
+
+def cmd_backup_status(args):
+    print(json.dumps({"used": used_backups().get(bare(args.space))}))
+
+
+def claim_backup(space, arm):
+    # This is the task owner's state, independent of Settings replication. A concurrent
+    # retry cannot spend the same selection, even if launch completion is uncertain.
+    with open(BACKUP_USED + ".lock", "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        used = used_backups()
+        if used.get(space) == arm:
+            return False
+        used[space] = arm
+        with tempfile.NamedTemporaryFile(mode="w", dir=os.path.dirname(BACKUP_USED), delete=False) as f:
+            temp = f.name
+            try:
+                json.dump(used, f)
+                f.flush()
+                os.fsync(f.fileno())
+                os.replace(temp, BACKUP_USED)
+            finally:
+                if os.path.exists(temp):
+                    os.unlink(temp)
+        return True
+
+
+def backup_for(s, t, space, running, source_argv=None, log=None):
+    """Resolve the selected role profile on the task owner, with a single settings snapshot."""
+    cfg = read_settings()
+    backup = settings_for(s, space, cfg).get("backup") or {}
+    profile_id, arm = backup.get("roleProfile"), backup.get("arm")
+    if not space or not profile_id or not isinstance(arm, str) or not arm:
+        return None, "backup is off"
+    try:
+        if used_backups().get(space) == arm:
+            return None, "backup already used for this space"
+        profile = selected_role_profile(cfg, {"roleProfile": profile_id})
+        pick = profile["roles"]["worker"] or profile["roles"]["coordinator"] or {}
+        want = pick.get("agent")
+        if want not in NAMES or not pick.get("profile"):
+            return None, "select a registered Worker account for the backup profile"
+        argv = argv_for(pick)
+    except (OSError, ValueError, Fail):
+        return None, "backup profile or account unavailable"
+    selected = (argv, want, arm)
+    if want != running:
+        return selected, None
+
+    try:
+        original = account_identity(source_argv, log)
+        destination = account_identity(argv)
+    except Fail:
+        return None, "worker or backup account could not be verified"
+    if len(original) < 2 or original[0] != running or destination[0] != running:
+        return None, "worker account could not be verified"
+    original_home, backup_home = (os.path.realpath(account[1]) for account in (original, destination))
+    if log and not os.path.realpath(log).startswith(os.path.join(original_home, "sessions" if running == "codex" else "projects", "")):
+        return None, "worker account could not be verified"
+    if original_home == backup_home:
+        return None, "backup uses the same account"
+    return selected, None
 
 
 TAIL = 524288
@@ -200,7 +252,7 @@ def handover(s, t, running, kind, reason, log):
             f"The chat so far (latest last):\n{chat_tail(log) or 'none'}\n</herdr-backup>")
 
 
-@admission.guard('provider-takeover', 'recovery')
+@admission.guard('provider-takeover', 'recovery', launch=True, scope=lambda s, t, *args, **kwargs: 'task:' + s.key(t))
 def takeover(s, t, k, row, log, report):
     """A task worker's provider row is over: its backup takes over (once per task), or the row's
     reason says why none did. Returns the row to keep, or None when the backup started."""
@@ -209,26 +261,34 @@ def takeover(s, t, k, row, log, report):
     if row.get("handled") or not takes_over(row.get("reason")):
         return row
     row["handled"] = True
-    running = (k.get("labels") or {}).get("herdr.agent") or next(
-        (a.get("agent") for a in t.get("agents") or [] if a.get("address") == k["address"]), None) or "claude"
+    original = next((a for a in reversed(t.get("agents") or []) if a.get("address") == k["address"]), {})
+    running = (k.get("labels") or {}).get("herdr.agent") or original.get("agent") or "claude"
     if t.get("backup"):
         row["reason"] = fit(f"{head(row['reason'])}, backup too")
         return row
-    kind, why = backup_for(s, t, running)
-    if not kind:
+    labels = k.get("labels") or {}
+    space = bare(labels.get("herdr.task.space") or labels.get("herdr.space") or t.get("space"))
+    selected, why = backup_for(s, t, space, running, original.get("argv"), log)
+    if not selected:
         row["reason"] = fit(f"{head(row['reason'])}, {why}")
         return row
-    labels = k.get("labels") or {}
-    space = labels.get("herdr.task.space") or labels.get("herdr.space") or t.get("space")
-    argv = backup_argv(s, t, kind)
-    t["backup"] = {"from": running, "to": kind, "why": row["reason"], "at": now(), "from_address": k["address"], "state": "starting"}
-    s.dirty = True
+    argv, kind, arm = selected
+    profile = next((x.split("=", 1)[1] for x in argv if x.startswith(REGISTRY_PROFILE + "=")), None)
     try:
         parent = task_parent(t, space, (t["agents"][-1] if t.get("agents") else {}).get("parent"))
         text = handover(s, t, running, kind, row["reason"], log) + "\n\n" + brief(s, t, parent, space, argv)
+        current, why = backup_for(s, t, space, running, original.get("argv"), log)
+        if current != selected or not claim_backup(space, arm):
+            row["reason"] = fit(f"{head(row['reason'])}, {why or 'backup selection changed or was used'}")
+            return row
+        t["backup"] = {"from": running, "to": kind, "why": row["reason"], "at": now(), "from_address": k["address"], "state": "starting"}
+        if profile:
+            t["backup"]["profile"] = profile
+        s.dirty = True
         a = launch(s, t, argv, space, text, parent=parent)
     except Exception as e:  # never a second try: the person decides
-        t["backup"].update(state="failed", error=str(e)[:300])
+        if t.get("backup"):
+            t["backup"].update(state="failed", error=str(e)[:300])
         row["reason"] = fit(f"{head(row['reason'])}, backup didn't start")
         return row
     t["backup"].update(state="started", address=a["address"])
@@ -243,4 +303,7 @@ def takeover(s, t, k, row, log, report):
 def backup_news(t):
     """What the Assistant is told when a backup took over: "Codex took over from Claude Code: …"."""
     b = t.get("backup") or {}
-    return f"{NAMES.get(b.get('to'), b.get('to'))} took over from {NAMES.get(b.get('from'), b.get('from'))}: {b.get('why')}"
+    to = NAMES.get(b.get('to'), b.get('to'))
+    if b.get("profile"):
+        to = f"{to} ({b['profile']})"
+    return f"{to} took over from {NAMES.get(b.get('from'), b.get('from'))}: {b.get('why')}"

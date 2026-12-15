@@ -24,6 +24,11 @@ class WorkspaceState(unittest.TestCase):
   self.call('hide-agent',{'id':'codex'});self.assertIn('codex',self.call('catalog')['hidden_agents'])
   self.call('hide-agent',{'id':'codex','enabled':True});self.assertNotIn('codex',self.call('catalog')['hidden_agents'])
   self.call('remove-agent',{'id':'codex'});self.assertEqual(auth.read_text(),'private placeholder')
+ def test_chat_shortcuts_do_not_read_the_legacy_programs_catalog(self):
+  self.root.joinpath('programs.json').write_text('this is deliberately not JSON')
+  row=self.call('save-chat',{'name':'Extra chat','url':'example.org/chat'})
+  self.assertIn(row,self.call('chat-shortcuts')['chats'])
+  self.assertNotIn('agents',self.call('chat-shortcuts'))
  def test_chats_validate_urls_and_preserve_browser_profiles(self):
   for url in ['javascript:alert(1)','file:///etc/passwd','https://user:secret@example.org']:
    self.call('save-chat',{'name':'Invalid','url':url},ok=False)

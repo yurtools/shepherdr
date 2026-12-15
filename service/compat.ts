@@ -1,8 +1,8 @@
 import type { WebFeatures } from "./web-features.ts";
 import { featureChat } from "../web/shared/feature-route.ts";
-import { taskOwner, scopedTask, addressMachine } from "../core/task-owner.js";
+import { taskOwner, scopedTask, addressMachine, liveTaskTerminal, bareSpace } from "../core/task-owner.js";
 import { FIND_LIMITS } from "../core/chat-find.js";
-import { artifactOwner } from "../core/artifact-owner.js";
+import { artifactOwner, artifactOwnerIndex } from "../core/artifact-owner.js";
 // The web app is Shepherdr 2.1's screen (its design, phone layout and motion, kept as they were), fed with
 // Shepherdr 3's data: this turns what the service builds with the shared core (spaces, tasks, chats) into the
 // shapes 2.1's screen reads (web/shared/types.ts: Snapshot, Chat), and its chat keys back into terminals.
@@ -10,6 +10,7 @@ import { artifactOwner } from "../core/artifact-owner.js";
 // A task id is its ref ("SHEP-7"), "<machine>:<ref>" on another machine, as 2.1 wrote them.
 import { failedOf } from "./send-once.ts";
 import type { Asks } from './asks.ts';
+import type { CodexQuestions } from './codex-questions.ts';
 import type { Snapshot, Place, Task, Need, Section, Machine, Chat, Message, Status, TaskStatus, StepKind, ActivityAnswer, Question, Artifact, SettingSection, Job } from "../web/shared/types.ts";
 import * as T from "../core/tasks.js";
 import * as SPc from "../core/spaces.js";
@@ -22,7 +23,8 @@ const { senderName, briefLabel, firstUser, firstKeys, newsTimeline, resolveArtif
 import { mentionMatcher } from "../core/send.js";
 import * as MEc from "../core/mentions.js";
 import * as SCc from "../core/screens.js";
-import { codexChoice, permissionStatus, requestHash } from "../core/asks.js";
+import { codexChoice, permissionStatus, permissionActivity, requestHash } from "../core/asks.js";
+import { codexModalRequest } from "./codex-ask.ts";
 const { SCREEN } = SCc as any;
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -176,9 +178,9 @@ export function unreadMarks(spaces: Space[], keyOf: (id: string) => string) {
   return { last, read };
 }
 
-export function artifactOf(a: any, spaces: Space[], program: (addr: string) => string | null = () => null, tasks: any[] = []): Artifact {
+export function artifactOf(a: any, spaces: Space[], program: (addr: string) => string | null = () => null, tasks: any[] | ReturnType<typeof artifactOwnerIndex> = []): Artifact {
   const m = a.machine ?? null;
-  const owner = artifactOwner(a, tasks);
+  const owner = typeof tasks === "function" ? tasks(a) : artifactOwner(a, tasks);
   const place = spaces.some((s) => s.id === owner && (s.machine ?? null) === m) ? owner! : "";
   // 3.0's row: "v3 · Claude Code · 2h ago": the program of the agent that published it while it runs, else nothing;
   // Mark up writes to that agent ("the agent" when it isn't known)
@@ -197,14 +199,16 @@ export function artifactOf(a: any, spaces: Space[], program: (addr: string) => s
 
 /** Codex's own questions (a log's ask item with its questions) as a question card: its id cq:<item id>, answered on
  *  Codex's screen (service/actions.ts, core/asks.js codexSteps). */
-export function codexQuestion(x: any, key: string): Question {
+export function codexQuestion(x: any, key: string, request?:ReturnType<typeof codexModalRequest>): Question {
   const qs: any[] = x.questions ?? [];
+  if(request===null||!qs.length)return {id:`cq:${x.id}`,title:"Answer in Terminal",kind:"Question",to:key,choices:[],terminal:true,terminalOnly:true,noNote:true};
+  const binding=request?{questionRevision:request.revision,questionRequest:request as Question["questionRequest"]}:{};
   const choices = (q: any) => q.choices.map(codexChoice);
   // no note: its picker has nowhere for one beside a pick
   if (qs.length > 1)
-    return { id: `cq:${x.id}`, title: `${qs.length} questions`, kind: "Question", to: key, choices: [], other: true, noNote: true,
+    return { ...binding,id: `cq:${x.id}`, title: `${qs.length} questions`, kind: "Question", to: key, choices: [], other: true, noNote: true,
       parts: qs.map((q) => ({ title: q.text, header: q.header || undefined, choices: choices(q) })) };
-  return { id: `cq:${x.id}`, title: qs[0].text, kind: "Question", to: key, other: true, noNote: true, choices: choices(qs[0]) };
+  return { ...binding,id: `cq:${x.id}`, title: qs[0].text, kind: "Question", to: key, other: true, noNote: true, choices: choices(qs[0]) };
 }
 
 // A snapshot is a complete task/space observation. Index its rows, never
@@ -290,6 +294,22 @@ export class Compat {
   machineNames = new Map<string, string>();
   /** chat key -> terminal address, from the last build */
   features: WebFeatures | null = null;
+  codexQuestions: CodexQuestions | null = null;
+  /** The existing task/space/Feature scope, independently checked against this live terminal. */
+  codexQuestionBinding(t:any,terminals:Iterable<any>) {
+    const rows=this.rows.filter(r=>!r.machine&&r.worker===t.address&&liveTaskTerminal(t,{machine:null,slug:r.slug,id:r.id},r));
+    if(rows.length!==1)return null;
+    const row=rows[0],space=taskOwner(this.spaceList,null,row.space);
+    if(!space)return null;
+    const candidates=[...terminals].filter(k=>k.address!==t.address&&!k.address.includes('/')&&k.state==='live'&&kindOfTerm(k)&&
+      (row.feature ? k.labels?.['herdr.role']==='feature'&&k.labels?.['herdr.feature']===row.feature&&
+        bareSpace(k.labels?.['herdr.coordinator.space']??k.labels?.['herdr.space'])===bareSpace(row.space)
+        : k.address===space.assistant));
+    // Ambiguous or unavailable owners get no copied card. The scheduler's
+    // authoritative parent_for still owns automatic news delivery.
+    const owner=candidates.length===1?candidates[0].address:undefined;
+    return {task:{slug:row.slug,id:row.id,ref:row.ref,title:row.title,space:bareSpace(row.space),feature:row.feature??null},owner};
+  }
   private chats = new Map<string, string>();
   /** task id -> where herdr-task finds it */
   private worktreeScopes = new Map<string, string>();
@@ -369,7 +389,7 @@ export class Compat {
     const helpers = (this.helperTaskOf(this.addrOf(key), t)?.subagents ?? []).map((h: any) => [h.address, h.status, h.ended]);
     const secrets = this.activeSecrets().filter(a => addresses.has(a.address));
     const fields = [index.newsKey(spaceRows), index.mentions(this.mentionRows(key)).key, index.workerKey,
-      JSON.stringify(helpers), JSON.stringify(secrets)];
+      JSON.stringify(helpers), JSON.stringify(secrets), String(this.codexQuestions?.snapshot().revision??0)];
     return `[${fields.join(",")}]`;
   }
 
@@ -408,6 +428,10 @@ export class Compat {
   // Secret labels have no recorded timestamp. Remember when the service first
   // saw each active request, rather than moving its card on every projection.
   private secretTimes = new Map<string, number>();
+  private operating(address:string) {
+    const asks=this.asks?.of?.(address)??[];
+    return !!asks.length&&asks.every(a=>permissionActivity(a.approval,a.stale,!!a.machine));
+  }
   private attentionTimes = new Map<string, number>();
   private activeSecrets() {
     const asks = this.secrets?.asks() ?? [];
@@ -445,13 +469,15 @@ export class Compat {
   question(a: any, key: string): Question {
     const w = a.words, freshness = { ...(a.stale ? { inventoryStale: true } : {}), ...(a.inventoryRevision ? { inventoryRevision: a.inventoryRevision } : {}) };
     if (w.kind === "questions") {
+      const binding={...(a.questionRevision?{questionRevision:a.questionRevision}:{}),...(a.question?{questionRequest:a.question}:{})};
+      if(w.terminalOnly||!w.questions?.length)return {...freshness,...binding,id:a.id,title:"Answer in Terminal",kind:"Question",to:key,choices:[],terminal:true,terminalOnly:true,noNote:true};
       const q = w.questions[0];
       const choices = (x: any) => x.options.map((o: any) => ({ label: o.name, ...(o.description ? { description: o.description } : {}), ...(o.recommended ? { recommended: true } : {}), ...(o.preview ? { preview: o.preview } : {}) }));
       // several questions: one card with a step for each, then one to check the answers (3.0's card)
       if (w.questions.length > 1)
-        return { ...freshness, id: a.id, title: `${w.questions.length} questions`, kind: "Question", to: key, choices: [], other: true,
+        return { ...freshness,...binding, id: a.id, title: `${w.questions.length} questions`, kind: "Question", to: key, choices: [], other: true,
           parts: w.questions.map((x: any) => ({ title: x.text, header: x.header || undefined, multi: x.multi, choices: choices(x) })) };
-      return { ...freshness, id: a.id, title: q.text, kind: "Question", to: key, multi: q.multi, other: true, choices: choices(q) };
+      return { ...freshness,...binding, id: a.id, title: q.text, kind: "Question", to: key, multi: q.multi, other: true, choices: choices(q) };
     }
     // the request word for word in a code block whose fence no run of backticks in it can close; one too long to show
     // whole says so (and can't be allowed from here: service/asks.ts)
@@ -475,6 +501,22 @@ export class Compat {
   }
 
   addrOf(key: string) { return featureChat(key) ? this.features?.addr(key) ?? null : this.chats.get(key) ?? null; }
+
+  /** Human questions retain the asking address, including the exact ordinary
+   * Worker copied into its Assistant's chat. A generic/native Feature
+   * route is never a substitute for its verified owner-specific transport. */
+  canAnswerQuestion(key:string,address:string) {
+    if(featureChat(key))return false;
+    const addr=this.addrOf(key);
+    if(!addr||addr.startsWith("log:"))return false;
+    if(/\/(worker|Agent)$/.test(key)&&this.taskOf(key.replace(/\/(worker|Agent)$/,""))?.featureOwner)return false;
+    const t=(this as any).terminalsOf?.(addr),target=(this as any).terminalsOf?.(address);
+    if([t,target].some(k=>k?.labels?.["herdr.feature.start"]||k?.labels?.["herdr.feature.binding"]))return false;
+    if(addr===address)return true;
+    if(addressMachine(addr)!==addressMachine(address))return false;
+    const {spaceRows}=this.chatScope(key,t,addressMachine(addr));
+    return spaceRows.filter(r=>r.worker===address&&r.ref&&!r.featureOwner).length===1;
+  }
 
   snapshot(input: { host: string; user: string; machines: { name: string; here: boolean; state: string; coreId?: string }[]; spaces: Space[]; sections: any[]; rows: Row[]; artifacts?: any[]; settings?: SettingSection[]; off?: string[]; offPlugins?: string[]; automations?: any[]; taskReads?: Snapshot["taskReads"]; spaceReads?: Snapshot["spaceReads"]; artifactReads?: Snapshot["artifactReads"] }): Snapshot {
     const { host, spaces, rows } = input;
@@ -515,7 +557,7 @@ export class Compat {
       // (3.0's tab bar: its id, its name as the bar shows it, what runs in it, its status and folder)
       const named = (n: unknown) => typeof n === "string" && !!n && !/^tb\d+$/.test(n);
       const shortHome = (p: string | null | undefined) => (!p ? "" : s.machine ? p : p === HOME ? "~" : p.startsWith(HOME + "/") ? `~${p.slice(HOME.length)}` : p);
-      const stateOf = (k: any) => (["working", "blocked", "done", "idle"].includes(k?.status?.state) ? k.status.state : "idle");
+      const stateOf = (k: any) => (k?.status?.state==="blocked"&&this.operating(k.address) ? "working" : ["working", "blocked", "done", "idle"].includes(k?.status?.state) ? k.status.state : "idle");
       // which of the machine's known agents a terminal runs (the window's entryFor), by the window's machines.stats
       const known: any[] = (this.shared?.value("machines.stats") as any)?.[s.machine ?? ""]?.agents ?? [];
       const base = (v: unknown) => String(v ?? "").split(/[\\/]/).pop();
@@ -554,7 +596,7 @@ export class Compat {
       // machine's too, as its own window shows it); the space's folder until it has one
       const live = ak?.foreground?.cwd ?? ak?.cwd;
       const cwd = live ? (s.machine ? SPc.tilde(live) : shortHome(live)) : null;
-      return { id: s.id, worktreeScope: spaceScope(s), ...(featureCatalog?{featureCatalog}:{}), reviewScope: { kind: "space" as const, space: s.id, folder: s.folder, machine: s.machine ?? null, name }, name, ...(!s.name || s.name === "~" ? { unnamed: true } : {}), ...(s.icon ? { emoji: s.icon } : {}),...(s.git ? { git: s.git.linked ? "linked" : "main", repo: s.git.repo, gitName: s.git.name, branch: s.git.branch ?? null } : {}), ...(s.git?.linked ? { worktree: true } : {}), machine: s.machine ?? host, level: 0, status: s.readError ? "off" : AGENT[s.assistantStatus] ?? "idle", mode: s.autopilot ? "autopilot" : "regular", chat: key, header, where, ...(cwd ? { cwd } : {}), assistantTab, ...(s.pilot ? { pilot: headerPilot(s.pilot) } : {}),store: artifactStore(s as any), ...((s as any).changedAt ? { changedAt: (s as any).changedAt } : {}),...(tabs.length ? { tabs } : {}) };
+      return { id: s.id, worktreeScope: spaceScope(s), ...(featureCatalog?{featureCatalog}:{}), reviewScope: { kind: "space" as const, space: s.id, folder: s.folder, machine: s.machine ?? null, name }, name, ...(!s.name || s.name === "~" ? { unnamed: true } : {}), ...(s.icon ? { emoji: s.icon } : {}),...(s.git ? { git: s.git.linked ? "linked" : "main", repo: s.git.repo, gitName: s.git.name, branch: s.git.branch ?? null } : {}), ...(s.git?.linked ? { worktree: true } : {}), machine: s.machine ?? host, level: 0, status: s.readError ? "off" : AGENT[s.assistantStatus==="blocked"&&s.assistant&&this.operating(s.assistant)?"working":s.assistantStatus] ?? "idle", mode: s.autopilot ? "autopilot" : "regular", chat: key, header, where, ...(cwd ? { cwd } : {}), assistantTab, ...(s.pilot ? { pilot: headerPilot(s.pilot) } : {}),store: artifactStore(s as any), ...((s as any).changedAt ? { changedAt: (s as any).changedAt } : {}),...(tabs.length ? { tabs } : {}) };
     });
 
     // every agent's own helper agents (SHEP-54): their chats open by t:<address>, as a tab's
@@ -589,13 +631,15 @@ export class Compat {
       // The permission reader can give its blocked row a more precise
       // display reason without presenting checking as a manual decision.
       const workerAsks = r.section === "needs" && r.needs === "asks" && r.worker ? this.asks?.of(r.worker) ?? [] : [];
-      const askSub = workerAsks.some(a=>a.stale) ? "Request not verified"
-        : workerAsks.length && workerAsks.every(a=>a.approval?.state==="checking") ? "Checking permission status…" : r.sub;
+      const otherWaiting=(r.agents??[]).some((a:any)=>!!a.address&&a.address!==r.worker&&!a.ended&&(this as any).terminalsOf?.(a.address)?.status?.state==="blocked"&&!this.operating(a.address));
+      const operation=!otherWaiting&&workerAsks.length&&workerAsks.every(a=>permissionActivity(a.approval,a.stale,!!a.machine));
+      const section=operation?"working":r.section;
+      const askSub = workerAsks.some(a=>a.stale) ? "Request not verified" : operation ? workerAsks[0].approval.text : r.sub;
       const artifactLogError = !r.machine && this.taskLogs?.error && (r.logs ?? []).map((p:string)=>this.taskLogs!.error!(p)).find(Boolean);
       const t: Task = {
         ...(artifactLogError ? {artifactReadError:artifactLogError} : {}),
-        id, worktreeScope: scope, ...(r.folderCollision ? {actionError:"Multiple task lists use this folder. Task actions are unavailable."} : {}), ...(r.readError ? {readError:r.readError} : {}), ...(r.readRevision ? {readRevision:r.readRevision} : {}), ref: r.ref, taskKey:`${r.slug}#${r.id}`, feature: r.feature ?? undefined, featureOwner: r.featureOwner ?? undefined, reviewMachine: r.machine ?? null, reviewSpace: placeOf(r) || r.space || undefined, name: r.title, status: SECTION[r.section] ?? "todo", place: placeOf(r), listName: placeName(r), age: r.started ? ago(r.started, false) : "",
-        state: r.section, on: r.machine ?? host, created: "", ...(r.folder ? { taskFolder: r.folder } : {}),
+        id, worktreeScope: scope, ...(r.folderCollision ? {actionError:"Multiple task lists use this folder. Task actions are unavailable."} : {}), ...(r.readError ? {readError:r.readError} : {}), ...(r.readRevision ? {readRevision:r.readRevision} : {}), ref: r.ref, taskKey:`${r.slug}#${r.id}`, feature: r.feature ?? undefined, featureOwner: r.featureOwner ?? undefined, reviewMachine: r.machine ?? null, reviewSpace: placeOf(r) || r.space || undefined, name: r.title, status: SECTION[section] ?? "todo", place: placeOf(r), listName: placeName(r), age: r.started ? ago(r.started, false) : "",
+        state: section, on: r.machine ?? host, created: "", ...(r.folder ? { taskFolder: r.folder } : {}),
         // its latest news (ms), as Jump orders tasks newest first
         at: Math.max(0, ...[r.done_at, r.ready_at, r.started].filter((x: unknown): x is number => typeof x === "number")),
         ...(askSub ? { sub: askSub } : {}),
@@ -625,7 +669,7 @@ export class Compat {
         ...(r.said ? { report: { msg: r.section === "working" && r.why ? r.why : r.said.text, ...(r.said.done != null ? { progress: r.said.done } : {}),
           ...(r.said.left != null && !r.said.paused ? { eta: r.said.left } : {}), ...(r.said.paused ? { paused: true } : {}) } }
           : r.section === "working" && r.why ? { report: { msg: r.why, ...(r.pct != null ? { progress: r.pct } : {}) } } : {}),
-        ...(r.worker ? { agent: { chat: `${id}/worker`, role: "worker", cli: "claude", status: r.section === "needs" ? "need" : "work", running: true, age: "", note: "" } } : {}),
+        ...(r.worker ? { agent: { chat: `${id}/worker`, role: "worker", cli: "claude", status: section === "needs" ? "need" : "work", running: true, age: "", note: "" } } : {}),
         ...(!r.worker && r.lastLog ? { agent: { chat: `${id}/worker`, role: "worker", cli: r.lastLog.kind, status: "idle", running: false, age: "", note: "" } } : {}),
       };
       return t;
@@ -650,7 +694,7 @@ export class Compat {
     for (const a of this.asks?.open.values() ?? []) {
       const key = keyOf.get(a.terminal);
       if (!key) continue;
-      if (!a.stale && a.approval?.attention === false) { processing.add(key); continue; }
+      if (permissionActivity(a.approval,a.stale,!!a.machine)) { processing.add(key); continue; }
       const task = key.endsWith("/worker") ? key.slice(0, -7) : undefined;
       const place = task ? tasks.find((x) => x.id === task)?.place ?? "" : places.find((p) => p.chat === key)?.id ?? "";
       needs.push({ id: a.id, chat: key, place, ...(task ? { task } : {}), at: a.at, question: this.question(a, key) });
@@ -698,13 +742,14 @@ export class Compat {
 
 
     this.chats = chats;
+    const artifactOwnerOf = artifactOwnerIndex(rows);
     this.last = {
       terminalTransport: "core", taskReads: input.taskReads, spaceReads:input.spaceReads, artifactReads: input.artifactReads, name: "Shepherdr", host, user: input.user, places, machines, tasks, automations: automationsBySpace((input.automations ?? []).map(a => {
         if (!a.slug) return a;
         const hits = rows.filter(r => (r.machine ?? null) === (a.machine ?? null) && r.folder === a.folder && r.slug === a.slug && r.ref === a.last_task);
         return {...a, taskRoute: hits.length === 1 ? taskId(hits[0]) : null};
       }), spaces, (s) => places.find((p) => p.id === s.id)?.name ?? s.name), asks: {}, needs, settings: [...(input.settings ?? []), ...notify],
-      artifacts: (input.artifacts ?? []).map((a) => artifactOf(a, spaces, (addr) => { const k = kindOfTerm((this as any).terminalsOf?.(addr)); return k ? CLI_NAMES[k] ?? k : null; }, rows)),
+      artifacts: (input.artifacts ?? []).map((a) => artifactOf(a, spaces, (addr) => { const k = kindOfTerm((this as any).terminalsOf?.(addr)); return k ? CLI_NAMES[k] ?? k : null; }, artifactOwnerOf)),
       sections, last, read, off: input.offPlugins ?? [],
       // the Window page's look switches (shared keys the window reads too): the web follows the same ones
       look: lookOf((k) => this.shared?.value(k)),
@@ -808,7 +853,7 @@ export class Compat {
     // Codex's own questions (request_user_input) waiting on its screen: a card that answers them there (SHEP-91), at
     // the end, in place of its "Asked you" box
     const codexAsk = !featureChat(key) && !t?.labels?.["herdr.feature.binding"] && reader.kind === "codex" && st === "blocked"
-      ? [...items].reverse().find((x: any) => x.kind === "ask") : null;
+      ? [...items].reverse().find((x: any) => x.kind === "ask" && !x.async) : null;
     const codexCard = codexAsk && !codexAsk.closed && codexAsk.questions?.length ? codexAsk : null;
     // an Assistant started from its chat with the person's words: what they asked (data/chat-first, as the window's)
     // the session's first message: the first user item (core/chat-view.js firstUser)
@@ -871,7 +916,7 @@ export class Compat {
       }
       else if (x.kind === "error" && x.text) messages.push({ id: x.id, who: "agent", text: x.text, at: x.at, error: true });
       // its own question asked now shows as its card (at the end), in place of its "Asked you" box, as the window's
-      else if (x.kind === "ask" && !x.closed && (asking || x === codexCard)) continue;
+      else if (x.kind === "ask" && !x.closed && (asking || x === codexCard || x.async && this.codexQuestions?.snapshot().rows.some(r=>r.address===own&&r.questionItemId===x.questionItemId))) continue;
       else if (x.kind === "ask" && x.text) messages.push({ id: x.id, who: "agent", text: x.text, at: x.at, asked: x.closed === "answered" ? "answered" : x.closed ? "dismissed" : "open" });
       else if (x.kind === "news" && x.ref) {
         // a task's news line in its Assistant's chat (<herdr-news task=… event=…>), as it was said
@@ -907,7 +952,15 @@ export class Compat {
     }
     // what the agent asks now, as cards at the end of its chat
     for (const a of addr && !featureChat(key) && !scopedWorker ? this.asks?.of(addr) ?? [] : []) messages.push({ id: `ask:${a.id}`, who: "agent", at: a.at, question: this.question(a, key) });
-    if (codexCard) messages.push({ id: `ask:cq:${codexCard.id}`, who: "agent", at: codexCard.at ?? this.observedAt(reader, `ask:${codexCard.id}`), question: codexQuestion(codexCard, key) });
+    if (codexCard) messages.push({ id: `ask:cq:${codexCard.id}`, who: "agent", at: codexCard.at ?? this.observedAt(reader, `ask:${codexCard.id}`), question: codexQuestion(codexCard, key,codexModalRequest(addr??"",reader,t,codexCard)) });
+    for(const row of this.codexQuestions?.snapshot().rows??[]) {
+      if(row.address!==addr&&row.owner!==addr)continue;
+      const question:Question={id:row.id,title:row.question.text,kind:'Question',to:key,choices:row.question.choices.map(codexChoice),
+        other:true,noNote:true,asyncCodex:true,questionRevision:row.questionRevision,...(row.request?{questionRequest:row.request as Question["questionRequest"]}:{}),...(row.address!==addr&&row.task?{by:{ref:row.task.ref,title:row.task.title,chat:`t:${row.address}`}}:{})};
+      if(row.state==='open')messages.push({id:`ask:${row.id}`,who:'agent',at:row.at,question});
+      else messages.push({id:`ask:${row.id}`,who:'agent',at:row.at,ended:`${row.task?.ref??'Codex'} · ${row.question.text} · ${
+        row.state==='sending'?'Sending reply…':row.state==='sent'?'Reply sent; waiting for Codex to record it.':row.state==='answered'?'Answered':row.state==='dismissed'?'Dismissed in Herdr':row.error??'Delivery uncertain; check the original conversation.'}`});
+    }
     const secrets = this.activeSecrets();
     for (const a of secrets.filter((x) => !featureChat(key) && !scopedWorker && x.address === addr)) messages.push({ id: `secret:${a.address}:${a.name}`, who: "agent", at: a.at, secret: this.secretAsk(a) } as Message);
     // asks that closed, as the window's quiet lines ("✓ Run: npm test · Allowed in the chat"); a question's own line is

@@ -20,7 +20,7 @@ test("an already visible permission learns who is reviewing it, then why it need
   const asks = new Asks(), compat = new Compat();
   let changes = 0; asks.on(() => changes++);
   const status = (state: string, reason = "", reviewer = "") => writeFileSync(join(dir, "req", `${id}.status`), JSON.stringify({
-    version: 1, request_hash: requestHash(req), state, reason, reviewer,
+    version: 1, request_hash: requestHash(req), state, reason, reviewer, ...(state==="checking"?{expires:Date.now()/1000+15}:state==="assistant"?{expires:Date.now()/1000+300,delivery:"sent"}:{}),
   }));
   status("checking"); await (asks as any).read();
   expect((compat.question(asks.of("status")[0], "test") as any).approval?.text).toBe("Checking saved rules…");
@@ -53,7 +53,7 @@ test("a question's pick goes back as its answer; a plan sent back says why", asy
   await (asks as any).read();
   const q = new Compat().question(asks.of("t6")[0], "x/worker");
   expect(q.choices.map((c) => c.label)).toEqual(["Red", "Blue"]);
-  await asks.answer("t6.100.1", { choice: 1 });
+  await asks.answer("t6.100.1", { revision:asks.open.get("t6.100.1")?.questionRevision, choice: 1 });
   const a = JSON.parse(readFileSync(join(dir, "ans", "t6.100.1.json"), "utf8"));
   expect(a.hookSpecificOutput.decision.updatedInput.answers).toEqual({ "Which color?": "Blue" });
   await asks.answer("t7.100.1", { choice: 1 });
@@ -61,6 +61,32 @@ test("a question's pick goes back as its answer; a plan sent back says why", asy
   expect(p.hookSpecificOutput.decision).toMatchObject({ behavior: "deny" });
   await expect(asks.answer("t7.100.1", { choice: 0 })).rejects.toThrow();
   expect(existsSync(join(dir, "end", "t7.100.1"))).toBe(true);
+});
+
+test("a same-payload replacement question has a distinct revision and no old answer authority",async()=>{
+ const id="question-replaced.1700000000.2",req={tool_name:"AskUserQuestion",session_id:"fixture",tool_input:{questions:[{question:"Which?",options:["One","Two"]}]}};
+ put(id,req);const asks=new Asks();await (asks as any).read();
+ const old=asks.open.get(id)!;
+ expect(old.question?.revision).toBe(old.questionRevision);
+ renameSync(join(dir,"req",id+".json"),join(dir,"req",id+".old"));put(id,req);
+ await expect(asks.answer(id,{revision:old.questionRevision,choice:0})).rejects.toThrow("changed");
+ await (asks as any).read();const current=asks.open.get(id)!;
+ expect(current.questionRevision).not.toBe(old.questionRevision);
+ await expect(asks.answer(id,{revision:old.questionRevision,choice:0})).rejects.toThrow("changed");
+ await expect(asks.answer(id,{revision:current.questionRevision,choices:[0,1]})).rejects.toThrow("valid");
+ expect(existsSync(join(dir,"ans",id+".json"))).toBe(false);
+ await asks.answer(id,{revision:current.questionRevision,choice:0});
+ expect(JSON.parse(readFileSync(join(dir,"ans",id+".json"),"utf8")).hookSpecificOutput.decision.updatedInput.answers).toEqual({"Which?":"One"});
+});
+test("secret question projects only Terminal and cannot persist any supplied answer",async()=>{
+ const id="secret-question.1700000000.1";put(id,{tool_name:"AskUserQuestion",tool_input:{questions:[{question:"Synthetic secret prompt",isSecret:true}]}});
+ const asks=new Asks();await (asks as any).read();const a=asks.open.get(id)!;
+ const q=new Compat().question(a,"fixture");
+ expect(q).toMatchObject({terminalOnly:true,choices:[]});expect(JSON.stringify(q)).not.toContain("Synthetic secret prompt");
+ await expect(asks.answer(id,{revision:a.questionRevision,other:"fictional-answer"})).rejects.toThrow("Terminal");
+ expect(existsSync(join(dir,"ans",id+".json"))).toBe(false);
+ await asks.answer(id,{revision:a.questionRevision,terminal:true});
+ expect(readFileSync(join(dir,"ans",id+".json"),"utf8")).toBe("");
 });
 
 test("several questions: one card with a part for each, answered all at once in order", async () => {
@@ -71,8 +97,8 @@ test("several questions: one card with a part for each, answered all at once in 
   await (asks as any).read();
   const q = new Compat().question(asks.of("t9")[0], "p:sp1");
   expect(q).toMatchObject({ title: "2 questions", parts: [{ title: "Which color?", header: "Color", choices: [{ label: "Red", recommended: true }, { label: "Blue" }] }, { title: "Which sizes?", multi: true }] });
-  await expect(asks.answer("t9.100.1", { answers: ["Red"] })).rejects.toThrow();
-  await asks.answer("t9.100.1", { answers: ["Red", "S, M"] });
+  await expect(asks.answer("t9.100.1", { revision:asks.open.get("t9.100.1")?.questionRevision, answers: ["Red"] })).rejects.toThrow();
+  await asks.answer("t9.100.1", { revision:asks.open.get("t9.100.1")?.questionRevision, answers: ["Red", "S, M"] });
   const out = JSON.parse(readFileSync(join(dir, "ans", "t9.100.1.json"), "utf8")).hookSpecificOutput.decision;
   expect(out.updatedInput.answers).toEqual({ "Which color?": "Red", "Which sizes?": "S, M" });
 });
@@ -86,7 +112,7 @@ test("Dismiss closes a question, a permission or a plan without an answer, and s
   await (asks as any).read();
   const said: Record<string, string> = {};
   for (const id of ["t40.100.1", "t41.100.1", "t42.100.1"]) {
-    await asks.answer(id, { dismiss: true });
+    await asks.answer(id, { revision:asks.open.get(id)?.questionRevision,dismiss: true });
     const d = JSON.parse(readFileSync(join(dir, "ans", `${id}.json`), "utf8")).hookSpecificOutput.decision;
     expect(d.behavior).toBe("deny");
     expect(d.updatedInput).toBeUndefined();
@@ -126,7 +152,7 @@ test("another machine's ask: a card here, answered there", async () => {
   expect(a.req.tool_input.command).toBe("npm\ttest");
   expect(a.approval.state).toBe('unknown');
   let updates=0;asks.on(()=>updates++);
-  writeFileSync(join(td,'req','t12.1700000000.7.status'),JSON.stringify({version:1,request_hash:requestHash(a.req),state:'assistant',reviewer:'space',token:'must-not-travel'}));
+  writeFileSync(join(td,'req','t12.1700000000.7.status'),JSON.stringify({version:1,request_hash:requestHash(a.req),state:'assistant',reviewer:'space',expires:Date.now()/1000+300,delivery:'sent',token:'must-not-travel'}));
   await (asks as any).poll();expect(asks.of('m3/t12')[0].approval.text).toBe('Waiting for Space Assistant review');expect(updates).toBe(1);
   expect(JSON.stringify(new Compat().question(asks.of('m3/t12')[0],'remote'))).not.toContain('must-not-travel');
   expect(calls.find(c=>c.method==="machine.exec")).toMatchObject({ method: "machine.exec", on: "m3" });
@@ -209,7 +235,7 @@ test("a question's previews show on the card and go back with the pick and its n
   await (asks as any).read();
   const q = new Compat().question(asks.of("t50")[0], "x/worker");
   expect(q.choices.map((c: any) => c.preview)).toEqual(["+--+--+\n|a |b |\n+--+--+", "- a\n- b"]);
-  await asks.answer("t50.100.1", { choice: 1, note: "  keep it short " });
+  await asks.answer("t50.100.1", { revision:asks.open.get("t50.100.1")?.questionRevision, choice: 1, note: "  keep it short " });
   const d = JSON.parse(readFileSync(join(dir, "ans", "t50.100.1.json"), "utf8")).hookSpecificOutput.decision;
   expect(d.updatedInput.answers).toEqual({ "Which layout?": "List" });
   expect(d.updatedInput.annotations).toEqual({ "Which layout?": { preview: "- a\n- b", notes: "keep it short" } });

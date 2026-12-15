@@ -3,6 +3,7 @@
 // Fake clock and read delays, NOT measurements of native pixels or latency.
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { fakeHerdr } from "../../service/fake-herdr";
+import { artifactOwner } from "../../core/artifact-owner.js";
 import { fakeGpuiBase, fakeGpuiKit, built, byId, handler } from "../../service/fake-gpui";
 
 class Clock {
@@ -62,12 +63,14 @@ let lists: Map<string, any[]>, arts: Map<string, any[]>, prRows: Map<string, any
 let storeIds: Map<string, string>, reads: any[], actions: any[], notices: any[], watchOpens: any[], watchResults: any[];
 let said: string, rows: number, prepares: number, draws: number, pulls: number;
 const idOf = (m: string, kind: string) => [m, kind].join(":");
-const store = (m: string, kind: string) => [`/fixture/${kind === "task" ? "tasks" : "artifacts"}`, "1", storeIds.get(idOf(m, kind)) ?? "2"];
+const store = (m: string, kind: string) => [`/fixture/${kind === "task" || kind === "artifact-owners" ? "tasks" : "artifacts"}`, "1", storeIds.get(idOf(m, kind)) ?? "2"];
 const result = (m: string, mode: string, arg: string) => {
-  const kind = mode === "task" ? "task" : mode === "task-artifacts" ? "task-artifacts" : "artifacts";
+  const kind = mode === "artifact-owners" ? mode : mode === "task" ? "task" : mode === "task-artifacts" ? "task-artifacts" : "artifacts";
   const f = failure.get(idOf(m, kind));
-  const fileRows = mode === "task" ? lists.get(m) ?? [] : arts.get(m) ?? [];
-  const files = mode === "task" ? (fileRows.length ? [[arg + ".json", taskList(fileRows)]] : [])
+  const fileRows = mode === "task" || mode === "artifact-owners" ? lists.get(m) ?? [] : arts.get(m) ?? [];
+  const files = mode === "artifact-owners" ? [[slug + ".json", {slug,folder,prefix:"FIX",tasks:fileRows.map(t=>({id:t.id,space:t.space??null,proof:t.proof?.id??t.proof??null}))}]]
+    : mode === "task" ? (fileRows.length ? [[arg + ".json", taskList(fileRows)]] : [])
+    : mode === "all" && fileRows.length ? [...new Set(fileRows.map(a=>a.folder))].map((f,i)=>[`${slug}-${i}.json`,{folder:f,artifacts:fileRows.filter(a=>a.folder===f)}])
     : [[slug + ".json", { folder, artifacts: fileRows }]];
   const envelope = { version: 1, complete: true, store: store(m, kind), folder: mode === "folder" || mode === "task-artifacts" ? arg : null,
     files, error: null, said: mode === "task-artifacts" ? said : null };
@@ -117,7 +120,7 @@ mock.module("herdr", () => fakeHerdr({
   },
   exec: async (bin: string, args: string[], opts: any) => {
     const m = opts?.on ?? "";
-    if (bin === "sh" && args[1]?.includes("exec python3 -c") && ["all", "folder", "task", "task-record", "task-artifacts"].includes(args[4])) {
+    if (bin === "sh" && args[1]?.includes("exec python3 -c") && ["all", "folder", "task", "task-record", "task-artifacts", "artifact-owners"].includes(args[4])) {
       const mode = args[4] === "task-record" ? "task" : args[4];
       let r = result(m, mode, args[5]);
       if (args[4] === "task-record" && !(r instanceof Error) && r.code === 0) {
@@ -130,7 +133,7 @@ mock.module("herdr", () => fakeHerdr({
           r = {...r, stdout:JSON.stringify(d)};
         } catch {}
       }
-      return measured(mode === "task" || mode === "task-artifacts" ? mode : "artifacts", m, r);
+      return measured(mode === "task" || mode === "task-artifacts" || mode === "artifact-owners" ? mode : "artifacts", m, r);
     }
     if (bin === "sh" && args[1]?.includes("printf") && args[1]?.includes('"home"')) return { code: 0, stdout: JSON.stringify({ home: "/fixture", config: "/fixture/config", data: "/fixture/data", state: "/fixture/state", on: true }) };
     if (bin === "sh" && args[1]?.includes("@@usage@@")) {
@@ -142,7 +145,11 @@ mock.module("herdr", () => fakeHerdr({
       const cmd = args.includes("list") ? "list" : args.includes("where") ? "where" : args.includes("show") ? "show" : args.includes("pull") ? "pull" : "";
       if (cmd === "where") return { code: 0, stdout: JSON.stringify({ folder, name: "repo", store: "/fixture/artifacts/fixture.json" }) };
       if (cmd === "list") { const kind = args.includes("--all") ? "artifacts" : "task-artifacts"; return measured(kind, machine, legacyArtifactList(machine, kind)); }
-      if (cmd === "show") return { code: 0, stdout: JSON.stringify((arts.get(machine) ?? []).find(a => a.id === args[args.indexOf("show") + 1])) };
+      if (cmd === "show") {
+        const a=(arts.get(machine) ?? []).find(a => a.id === args[args.indexOf("show")+1]);
+        const owners=(lists.get(machine)??[]).map(t=>({ key:slug+"#"+t.id,ref:"FIX-"+t.id,folder,space:t.space,proof:t.proof,machine:machine||null }));
+        return {code:0,stdout:JSON.stringify(a&&{...a,space:artifactOwner({...a,machine:machine||null},owners)})};
+      }
       if (cmd === "pull") { pulls++; return c.read(lag, { code: 0, stdout: JSON.stringify({ mod: "art-" + args[args.indexOf("pull") + 1] }) }); }
     }
     if (bin === "gh" && args[0] === "pr" && args[1] === "view") {
@@ -371,9 +378,42 @@ test("large artifact index pages preserve exact rows, last-good state, filter an
   click("art-page-last"); draw(v);
   arts.set("", inventory.slice(0, 45)); v.load(c.cx); await drain(); draw(v);
   expect(ids()).toEqual(want(40, 45)); expect(words(draw(v))).toContain("Items 41–45 of 45");
-  click("art-all"); await drain(); draw(v); expect(ids()).toEqual(want(0, 40));
+  click("art-all"); await drain(2*lag+100); draw(v); expect(ids()).toEqual(want(0, 40));
   expect(scrolls.every(i => i === 0)).toBe(true);
   v.close(); expect(v.lane.disposed).toBe(true); safe();
+});
+
+test("This workspace filter excludes same-folder siblings, resolves exact legacy task proof, and fences stale row opens", async () => {
+  ss.push({id:"sibling",machine:null,folder,active:false,tabs:[]});
+  const direct={...artifact(1),space:"owner",task:null,taskKey:null};
+  const other={...artifact(2),space:"sibling",task:null,taskKey:null};
+  const legacy={...artifact(3),space:null,task:null,taskKey:null};
+  const unknown={...artifact(4),space:null,task:null,taskKey:null};
+  const outside={...artifact(5),space:"owner",task:null,taskKey:null,folder:"/fixture/worktree"};
+  arts.set("",[direct,other,legacy,unknown,outside]);
+  lists.set("",[task("done",{proof:{id:legacy.id}})]);
+  const v=listPanel();await drain(2*lag+100);draw(v);expect(v.items).toHaveLength(5);
+  click("art-all");await drain(4*lag+100);draw(v);
+  expect(v.items.map(a=>a.id)).toEqual([direct.id,legacy.id,outside.id]);expect(words(draw(v))).toContain("This workspace");expect(words(draw(v))).toContain("1 artifact without a verified workspace");
+  const oldRow=retained(`art-${direct.id}`);
+  v.page=2;v.load(c.cx);await c.flush();select({...want(),space:"sibling"});draw(v);
+  expect(v.items).toEqual([]);expect(v.page).toBe(0);
+  oldRow({},c.cx);await drain(5*lag+100);draw(v);expect(v.items.map(a=>a.id)).toEqual([other.id]);expect(pulls).toBe(0);
+  const oldSibling=retained(`art-${other.id}`);
+  // A task source failure keeps a clearly stale last verified scoped view,
+  // while selecting a new workspace disposes all its previous rows.
+  failure.set(":artifact-owners","partial");v.load(c.cx);await drain(2*lag+100);draw(v);expect(v.lane.error).toBeTruthy();expect(handler(byId(`art-${other.id}`),"on_click")).toBeUndefined();
+  oldSibling({},c.cx);await drain(2*lag+100);expect(pulls).toBe(0);
+  select(want());draw(v);await drain(2*lag+100);expect(v.items).toEqual([]);expect(v.lane.error).toBeTruthy();
+  failure.clear();v.load(c.cx);await drain(2*lag+100);draw(v);expect(v.items.map(a=>a.id)).toEqual([direct.id,legacy.id,outside.id]);
+  // A changed task binding before polling makes the old row inert even if
+  // its artifact record is byte-identical.
+  click(`art-${legacy.id}`);await drain(8*lag+100);
+  const opened=actions.find(a=>a[0]==="overlay")[1].layout.children[0].content.props.artifact;
+  expect(opened.id).toBe(legacy.id);expect(opened.space).toBe("owner");expect(pulls).toBe(1);
+  draw(v);const openLegacy=retained(`art-${legacy.id}`);
+  lists.set("",[task("done",{space:"sibling",proof:{id:legacy.id}})]);openLegacy({},c.cx);await drain(6*lag+100);expect(pulls).toBe(1);
+  v.close();safe();
 });
 
 test("artifact word filtering still covers publisher, title, task, home alias and full folder path", () => {
@@ -456,20 +496,21 @@ test.skipIf(baseline)("PR partial, equal recovery and retained GitHub link; genu
   expect(prData(v)?.why).toBe("This task has no pull request."); safe();
 });
 
-test.skipIf(baseline)("local folder watch and All/remote 4s fallback retain existing schedule; first failure is not empty", async () => {
+test.skipIf(baseline)("local workspace ownership polls no more than every 30s; remote keeps 4s cadence; first failure is not empty", async () => {
   failure.set(":artifacts", "partial");
   const v = listPanel(); await drain();
   expect(words(draw(v))).toContain("Not read");
   expect(words(draw(v))).not.toContain("No artifacts.");
   failure.clear(); v.load(c.cx); await drain();
-  const all = v.lane; draw(v); click("art-all"); await drain();
+  const all = v.lane; draw(v); click("art-all"); await drain(2*lag+100);
   expect(all.disposed).toBe(true); expect(v.all).toBe(false); expect(v.items).toHaveLength(1);
   const auto = c.intervals.find(x => x.ms === 4000)!; reset();
-  auto.fn(c.cx); await drain(); expect(reads).toHaveLength(0);
-  select(want("vm")); auto.fn(c.cx); await drain();
+  auto.fn(c.cx); await drain(2*lag+100); expect(reads).toHaveLength(0);
+  await drain(30000); auto.fn(c.cx); await drain(2*lag+100); expect(reads.map(r=>r.kind)).toEqual(["artifacts","artifact-owners"]);
+  reset(); select(want("vm")); auto.fn(c.cx); await drain(2*lag+100);
   expect(v.items[0].id).toBe(artifact(2).id);
-  auto.fn(c.cx); await drain(); expect(reads).toHaveLength(2);
-  expect(reads.map(r => r.machine)).toEqual(["vm", "vm"]); safe();
+  auto.fn(c.cx); await drain(2*lag+100); expect(reads).toHaveLength(4);
+  expect(reads.map(r => r.machine)).toEqual(["vm", "vm", "vm", "vm"]); safe();
 });
 
 test.skipIf(baseline)("remote record is every fourth 3s tick, artifacts remain >=15s; equal reconnect retains data", async () => {

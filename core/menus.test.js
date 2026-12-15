@@ -1,6 +1,8 @@
 import { expect, test } from "bun:test";
 import { spaceMenu, addMenu, machineMenu, sectionMenu, taskMenu, machineLabel, tabMenu, appMenu, assistantRow, agentChoices, agentHint, tabName, endAgent, NEW_MENU, SWITCH_AGENT } from "./menus.js";
 
+import { profileAgentChoice } from "./agent-catalog.js";
+
 const words = (list) => list.map((x) => (x.sep ? "—" : x.label));
 
 test("a space's menu is the window's: Notify, Mark as read when unread, Pin, Rename, Space settings, worktrees, Close", () => {
@@ -41,8 +43,8 @@ test("the + menu's words: the Assistant's row, the agents it offers, and a tab's
   // another machine's space starts its Assistant there, as here (SHEP-8)
   expect(assistantRow({ remote: true })).toEqual({ label: "Assistant", hint: "C", enabled: true });
   const list = agentChoices([{ key: "a", installed: false }, { key: "b", installed: true }, { key: "c", installed: false }, { key: "d", installed: false }]);
-  expect(list.map((a) => a.key)).toEqual(["b", "a", "c"]);
-  expect(list.map(agentHint)).toEqual(["1", "Not installed", "Not installed"]);
+  expect(list.map((a) => a.key)).toEqual(["b", "a", "c", "d"]);
+  expect(list.map(agentHint)).toEqual(["1", "Not installed", "Not installed", "Not installed"]);
   expect(NEW_MENU.agents).toBe("Start an agent");
   expect(tabName("tb3", "Claude Code")).toBe("Claude Code");
   expect(tabName("", null)).toBe("Terminal");
@@ -52,4 +54,17 @@ test("the + menu's words: the Assistant's row, the agents it offers, and a tab's
 
 test("the app menu: New space, Keybinds, then the window's themes", () => {
   expect(words(appMenu())).toEqual(["New space", "—", "Keybinds", "—", "Theme: Graphite", "Theme: Ink", "Theme: Moss", "Theme: Atom One Dark"]);
+});
+
+
+test("all registered profiles stay in the + menu, with accurate availability and nine shortcuts", () => {
+  const rows = [
+    ...Array.from({length:12}, (_,i)=>({id:"private-"+i,name:"Private "+i,enabled:true,available:true,adapter:"terminal"})),
+    {id:"disabled",name:"Disabled CLI",enabled:false,available:true,adapter:"terminal"},
+    {id:"acp",name:"ACP CLI",enabled:true,available:true,adapter:"acp"},
+    ...Array.from({length:4}, (_,i)=>({id:"missing-"+i,name:"Missing "+i,enabled:true,available:false,adapter:"terminal"})),
+  ];
+  const choices=agentChoices(rows.map(profileAgentChoice));
+  expect(choices.map(a=>a.kind)).toEqual(rows.map(p=>"profile:"+p.id));
+  expect(choices.map(agentHint)).toEqual(["1","2","3","4","5","6","7","8","9","","","","Disabled","ACP not ready","Unavailable","Unavailable","Unavailable","Unavailable"]);
 });

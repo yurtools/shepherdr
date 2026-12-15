@@ -52,6 +52,8 @@ or unverifiable lineage (including unsupported compressed base files) reports
 history; use Terminal in that case. The underlying provider files are not edited
 by Yurherdr. The separate saved-session history preview still reads bounded
 portions of one file; it is not an authoritative model-context preview.
+Opening a verified saved conversation uses read-only Chat and Find, without
+starting a provider or sending messages.
 
 ## Provider investigation (25 November 2026)
 

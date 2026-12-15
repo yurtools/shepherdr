@@ -1,6 +1,8 @@
 """Automations (a saved task added again by a time or an event), and the scheduler's loop."""
 
+import contextlib
 import datetime
+import importlib
 import fcntl
 import fnmatch
 import json
@@ -374,7 +376,7 @@ def event_brief(ev, f, src=None):
     return f"Set off by: task {f['ref']} ({' '.join(str(f['title']).split())}) {words}, in {where}."
 
 
-@admission.guard('automation-fire')
+@admission.guard('automation-fire', launch=True, scope=lambda s, a, *args, **kwargs: 'automation:' + str(s.loc['folder']) + ':' + str(a['id']))
 def fire(s, a, why, brief=None):
     """Adds the automation's task again and starts it (or queues it, as start would). Returns the
     task. A start that fails is the automation's last error, and the task needs the person.
@@ -666,20 +668,26 @@ def one_pass(report):
     (SHEP-34: no autopilot or automations ran for as long as they stayed in step)."""
     # Advice jobs are bounded and have their own lock. They don't wait for
     # a busy Assistant or hold the task-list lock during worker lifecycle I/O.
-    try:
-        from .approval_advice import schedule_worker_pass, ordinary_round
-        schedule_worker_pass()
-    except Exception:
-        print("Advice worker pass could not finish; will reconcile next round.", flush=True)
-        return admitted_pass(report)
-    # The fast Advice observer yields new passes while ordinary scheduler
-    # work is underway. Never block the ordinary round on the Advice thread.
-    with ordinary_round():
+    # The fast observers yield new passes while ordinary scheduler work is
+    # underway. Import/schedule failures cannot stop the ordinary round.
+    with contextlib.ExitStack() as stack:
+        for name in ('approval_advice', 'approval_review'):
+            try:
+                broker = importlib.import_module('.' + name, __package__)
+                broker.schedule_worker_pass()
+                stack.enter_context(broker.ordinary_round())
+            except Exception:
+                print("Permission worker pass could not finish; will reconcile next round.", flush=True)
         return admitted_pass(report)
 
 
-@admission.guard("scheduler-pass", "scheduler", skip=True)
 def admitted_pass(report):
+    """One tick-locked round; only its managed effects reserve admission."""
+    from .reboot_startup import reconcile
+    try:
+        reconcile()
+    except admission.Refused:
+        pass  # Keep observations available; launches validate independently.
     lock = open(os.path.join(STORE, ".tick.lock"), "a")
     if not take_lock(lock, LOCK_WAIT_S):
         lock.close()
@@ -719,11 +727,17 @@ def admitted_pass(report):
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} lost logs: {e}", flush=True)
         try:
-            backup_pass(report)
+            with admission.admitted('scheduler-backup', 'scheduler'):
+                backup_pass(report)
+        except admission.Refused:
+            pass
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} backup: {e}", flush=True)
         try:
-            cli_check_pass(report)
+            with admission.admitted('scheduler-cli-check', 'scheduler'):
+                cli_check_pass(report)
+        except admission.Refused:
+            pass
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} cli check: {e}", flush=True)
         try:
@@ -732,12 +746,18 @@ def admitted_pass(report):
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} autopilot: {e}", flush=True)
         try:
-            machines_pass(report)
+            with admission.admitted('scheduler-machines', 'scheduler'):
+                machines_pass(report)
+        except admission.Refused:
+            pass
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} machines: {e}", flush=True)
         try:
             from .home import home_pass
-            home_pass(report)
+            with admission.admitted('scheduler-home', 'scheduler'):
+                home_pass(report)
+        except admission.Refused:
+            pass
         except Exception as e:  # never stops the scheduler
             print(f"{time.strftime('%H:%M:%S')} home: {e}", flush=True)
         tmp = f"{SEEN}.{os.getpid()}.tmp"
@@ -770,11 +790,12 @@ def cmd_scheduler(args):
     if not args.once:
         # Advice is time-sensitive and already has a bounded, independently
         # admitted pass. Observe it even while other automation work is slow.
-        try:
-            from .approval_advice import schedule_worker_pass
-            schedule_worker_pass(continuous=True)
-        except Exception:
-            print("Advice observer unavailable; will reconcile next round.", flush=True)
+        for name in ('approval_advice', 'approval_review'):
+            try:
+                broker = importlib.import_module('.' + name, __package__)
+                broker.schedule_worker_pass(continuous=True)
+            except Exception:
+                print("Permission observer unavailable; will reconcile next round.", flush=True)
     while True:
         report = {"started": [], "done": [], "attention": [], "fired": []}
         try:

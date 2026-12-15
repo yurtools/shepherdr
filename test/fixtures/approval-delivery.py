@@ -21,10 +21,14 @@ def fixture(folder):
  with mock.patch.object(A,'app_home',return_value=app),mock.patch.object(A,'hc_get',side_effect=meta),mock.patch.object(A,'settings',return_value={'mode':'assistant','policy':A.DEFAULT_POLICY}),mock.patch.object(A.subprocess,'run',return_value=mock.Mock(returncode=0,stdout='{}')):
   path=app/'data/chat-asks/req/fixture-worker.1700000000.999999999.json'
   req={'session_id':'fixture-session','cwd':'/fixture/project','tool_name':'Bash','tool_input':{'command':'cp report.txt /tmp/shared-report.txt','description':'Copy a report outside the project'}}
-  A.write(path,req);call('evaluate','--request',str(path),'--terminal','fixture-worker')
+  # Explicitly create an already-issued legacy owner ticket. New production
+  # evaluations use the independent broker, but legacy hand-back races still
+  # use the preserved read/decide protocol.
+  A.write(path,req);original,ctx=A.request_context(path,'fixture-worker')
+  A.review_ticket(path,original,ctx,True)
   ticket=A.read(A.store()/'pending'/path.name)
   def poll():
-   try:A.evaluate(path,'fixture-worker')
+   try:A.review_status(path,req)
    except Exception as e:errors.append(str(e))
   thread=threading.Thread(target=poll,name='delivery-poll');thread.start()
   if not entered.wait(5):raise AssertionError('poll did not enter reviewer lookup')

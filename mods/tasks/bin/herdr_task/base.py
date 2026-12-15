@@ -2,9 +2,12 @@
 (hc, herdr-app, git) only in the real environment."""
 
 import io
+import contextlib
+import hashlib
 import json
 import os
 import pwd
+import re
 import subprocess
 import time
 import zipfile
@@ -73,6 +76,25 @@ def addon_off(name):
     except (OSError, ValueError, AttributeError):
         return False
     return isinstance(off, list) and name in off
+
+
+TERMINAL_NAME_MAX = 32
+
+
+def terminal_name(value):
+    """Fit a generated display name to hc's 1–32 ASCII name contract.
+
+    Preserve already valid names. For altered names, keep a recognizable
+    prefix plus a deterministic digest of the complete original value.
+    This is a name, not an identity: callers must retain full exact labels.
+    """
+    if not isinstance(value, str):
+        raise TypeError("Generated terminal name must be text")
+    if re.fullmatch(r"[a-z0-9_-]{1,32}", value):
+        return value
+    prefix = re.sub(r"[^a-z0-9_-]+", "-", value.lower()).strip("-_") or "terminal"
+    digest = hashlib.sha256(value.encode("utf-8")).hexdigest()[:12]
+    return prefix[:TERMINAL_NAME_MAX - len(digest) - 1] + "-" + digest
 
 
 def now():
@@ -159,6 +181,10 @@ def git(cwd, *args):
 
 
 def hc_json(*args):
+    from .core_reads import read
+    handled, value = read(args)
+    if handled:
+        return value
     r = run(["hc", *args, "--json"])
     if r.returncode != 0:
         return None
@@ -166,6 +192,19 @@ def hc_json(*args):
         return json.loads(r.stdout)
     except ValueError:
         return None
+
+
+@contextlib.contextmanager
+def core_reads():
+    """Reuse only observational transport; changed-home tests keep hc guards."""
+    if not_real():
+        yield None
+        return
+    from .core_reads import scoped
+    with scoped() as reads:
+        yield reads
+
+
 APP_HOME = os.path.join(HOME, ".config", "herdr-app")
 # Where a machine that only runs tasks keeps the chat's question-card hook (mods/chat/ask-hook.sh
 # and ask-end.py), synced there beside herdr-task (machines.manifest; launch.ask_hook runs it).

@@ -1,6 +1,6 @@
 import {expect,test} from 'bun:test';
 import {mkdtempSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
-import {permissionStatus,requestHash,words} from '../core/asks.js';
+import {permissionStatus,permissionActivity,requestHash,words} from '../core/asks.js';
 import * as nativeRequests from '../mods/chat/native-requests.js';
 import {RefreshLane} from '../core/pane-refresh.js';
 import {terminalStamp} from '../core/remote-session.js';
@@ -16,7 +16,7 @@ const row=(value:any=req,status:any=null,advice:any=null)=>[id,typeof value==='s
 function fixture(){
  let response:any=snapshot([row()]),attempts=0,alerts=0,notifications=0,done:Promise<any>|undefined,deliveries=0,lookups=0,linkId='owner',switchOnLookup=0;
  const outcomes:any[]=[], terminal={address:'fixture',state:'live',created_ms:1,pid:2,foreground:{pid:3,name:'claude'},status:{app:'claude'},labels:{}};
- const dependencies={...nativeRequests,RefreshLane,words,permissionStatus,requestHash,terminalStamp,permissionTaskKey,ASK_SNAPSHOT:'synthetic only',REMOTE_LIST:'synthetic only',remoteConnection:async()=>({machine:'peer',id:linkId,session:'fixture'}),
+ const dependencies={...nativeRequests,RefreshLane,words,permissionStatus,permissionActivity,requestHash,terminalStamp,permissionTaskKey,ASK_SNAPSHOT:'synthetic only',REMOTE_LIST:'synthetic only',remoteConnection:async()=>({machine:'peer',id:linkId,session:'fixture'}),
   exec:async()=>typeof response==='function'?response():response,
   hc:async()=>{if(++lookups===switchOnLookup)linkId='replacement';return{code:0,stdout:JSON.stringify(terminal)}},
   startNativePermission:(_a:any,_m:any,_action:any,_cx:any,run:any)=>{attempts++;done=run().catch(()=>{});return true;},
@@ -80,8 +80,8 @@ function workerFixture(read:()=>Promise<string|null>=async()=>JSON.stringify(req
  let state:any={phase:'ready',revision:1,rows:[{id,terminal:'worker',requestHash:hash,owner,receiptKey:'receipt',approval:{state:'assistant',text:'Waiting for Feature Assistant review',attention:false}}],closed:[]};
  let pending=Promise.resolve(),ends:any[]=[];
  const deps={...nativeRequests,shared:()=>state,terminals:()=>[terminal],requestHash,words,readTextFile:read,askAt:()=>123000};
- const C=new Function(...Object.keys(deps),`return class {${['copiedAskScope','workerAsks'].map(method).join('\n')}}`)(...Object.values(deps));
- const v:any=Object.assign(new C(),{addr:'assistant',readEpoch:1,feature:'feature',assistant:()=> 'space',workerTasks:()=>new Map([['worker',task]]),spaceTasks:[task],answeredAsks:new Set(),shownAsks:new Map(),readingAsks:new Set(),workerCards:{keep(){}},secretCards:{items:()=>[]},askDir:'/synthetic',loadAskEnds(){},askEnds:ends,workerAskEnded(a:any,how:string,at:number){ends.push({a,how,at});}});
+ const C=new Function(...Object.keys(deps),`return class {${['copiedAskScope','workerTasks','workerAsks'].map(method).join('\n')}}`)(...Object.values(deps));
+ const v:any=Object.assign(new C(),{addr:'assistant',readEpoch:1,feature:'feature',assistant:()=> 'space',spaceTasks:[task],answeredAsks:new Set(),shownAsks:new Map(),readingAsks:new Set(),workerCards:{keep(){}},secretCards:{items:()=>[]},askDir:'/synthetic',loadAskEnds(){},askEnds:ends,workerAskEnded(a:any,how:string,at:number){ends.push({a,how,at});}});
  const cx={notify(){},timer:{after:(_n:number,fn:any)=>fn({...cx,spawn:(f:any)=>{pending=f(cx)}})}};
  return {v,task,terminal,id,hash,get state(){return state;},set state(value){state=value;},ends,project:()=>v.workerAsks(cx),done:()=>pending};
 }
@@ -94,9 +94,9 @@ test('old persisted fallback titles become neutral without dropping approval out
 });
 
 test('a visible native card refreshes status without re-alerting while the Assistant reviews',async()=>{
- const h=fixture();let metadata:any={version:1,request_hash:requestHash(req),state:'checking'};
+ const h=fixture();let metadata:any={version:1,request_hash:requestHash(req),state:'checking',expires:Date.now()/1000+15};
  h.set(snapshot([row(req,metadata)]));await h.read();expect(h.v.asks[0].approval.state).toBe('checking');expect(h.alerts).toBe(0);
- metadata={...metadata,state:'assistant',reviewer:'feature'};h.set(snapshot([row(req,metadata)],[[id,null]]));await h.read();
+ metadata={...metadata,state:'assistant',reviewer:'feature',delivery:'sent',expires:Date.now()/1000+300};h.set(snapshot([row(req,metadata)],[[id,null]]));await h.read();
  expect(h.v.asks[0].approval.text).toBe('Waiting for Feature Assistant review');expect(h.alerts).toBe(0);
  metadata={...metadata,state:'person',reason:'assistant-asked',review_reason:'The destination needs your choice.'};
  h.set(snapshot([row(req,metadata)],[[id,null]]));await h.read();
@@ -109,6 +109,22 @@ test('a worker card in its Feature Assistant chat refreshes from the inbox statu
  const h=workerFixture();h.project();await h.done();expect(h.project()[0].approval.state).toBe('assistant');
  h.state={...h.state,revision:2,rows:[{...h.state.rows[0],approval:{state:'person',text:'Waiting for your decision',attention:true}}]};
  expect(h.project()[0].approval.state).toBe('person');
+});
+
+test('a hidden child permission reaches only its space and Feature owner and closes once',async()=>{
+ const h=workerFixture();
+ for (const [space,feature] of [['other-space','feature'],['space','sibling-feature'],['space',null]]) {
+  h.v.assistant=()=>space;h.v.feature=feature;
+  expect(h.project()).toEqual([]);await h.done();expect(h.v.shownAsks.size).toBe(0);
+ }
+ h.v.assistant=()=> 'space';h.v.feature='feature';
+ h.project();await h.done();
+ const copied=h.project()[0];
+ expect(copied).toMatchObject({id:h.id,terminal:'worker',requestHash:h.hash});
+ h.state={...h.state,revision:2,rows:[],closed:[{...h.state.rows[0],how:'Denied',endedAt:123999}]};
+ expect(h.project()).toEqual([]);expect(h.project()).toEqual([]);
+ expect(h.ends).toEqual([{a:copied,how:'Denied',at:123999}]);
+ h.v.assistant=()=> 'other-space';expect(h.project()).toEqual([]);
 });
 
 test('a late native transport error cannot invent an outcome; the reader reports the handoff',async()=>{

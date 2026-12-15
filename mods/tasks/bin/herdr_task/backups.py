@@ -13,6 +13,7 @@ import time
 from .base import APP_HOME, Fail, guard, hc_json, not_real, now, SHELLS
 from .store import read_list
 from .output import say
+from .settings import read_settings
 
 
 # ---- backups --------------------------------------------------------------------------------
@@ -82,6 +83,89 @@ def backups():
         return sorted(n for n in os.listdir(BACKUPS) if BACKUP_NAME.match(n) and os.path.isdir(os.path.join(BACKUPS, n)))
     except OSError:
         return []
+
+
+def recent_spaces(machine=None, root=None, cfg=None, all_machines=False):
+    """The latest folder and name saved for each space."""
+    if machine and not re.fullmatch(r"[\w.-]+", machine):
+        raise Fail("Invalid machine name")
+    root = root or BACKUPS
+    rows = {}
+    config = read_settings() if cfg is None else cfg
+    hidden = config.get("hiddenClosedSpaces")
+    hidden = hidden if isinstance(hidden, dict) else {}
+
+    def remember(space, owner, stamp, settings=False):
+        sid, folder = space.get("id"), space.get("folder")
+        if not isinstance(sid, str) or not sid or "/" in sid or (owner is not None and (
+                not isinstance(owner, str) or not re.fullmatch(r"[\w.-]+", owner))):
+            return
+        if not all_machines and owner != machine:
+            return
+        valid_folder = isinstance(folder, str) and "\0" not in folder and (
+            folder.startswith("/") or re.match(r"^(?:[A-Za-z]:[\\/]|\\\\)", folder))
+        if not valid_folder and not settings:
+            return
+        full_id = f"{owner}/{sid}" if owner else sid
+        if hidden.get(full_id):
+            return
+        saved_folder = folder if valid_folder else None
+        name = space.get("name")
+        if not isinstance(name, str) or not name:
+            name = saved_folder or full_id
+        rows.setdefault(full_id, {"space": full_id, "machine": owner, "name": name,
+                                  "folder": saved_folder, "at": stamp})
+
+    try:
+        with open(os.path.join(root, "space-log.jsonl"), "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            f.seek(max(0, size - 524288))
+            if size > 524288:
+                f.readline()
+            lines = f.read().splitlines()
+    except OSError:
+        lines = []
+    for line in reversed(lines):
+        try:
+            row = json.loads(line)
+        except (ValueError, UnicodeError):
+            continue
+        if not isinstance(row, dict) or row.get("action") != "close":
+            continue
+        sid = row.get("space")
+        if isinstance(sid, str):
+            remember({**row, "id": sid.rsplit("/", 1)[-1]}, row.get("machine"), row.get("at"))
+
+    try:
+        folders = sorted((name for name in os.listdir(root) if BACKUP_NAME.fullmatch(name)), reverse=True)[:BACKUP_KEEP]
+    except OSError:
+        folders = []
+    for folder in folders:
+        directory = os.path.join(root, folder)
+        try:
+            files = sorted(os.listdir(directory)) if all_machines else [f"{machine or THIS}.json"]
+        except OSError:
+            continue
+        for name in files:
+            if name == "sidebar.json" or not name.endswith(".json"):
+                continue
+            snapshot = read_list(os.path.join(directory, name)) or {}
+            if not isinstance(snapshot, dict) or not isinstance(snapshot.get("doc"), dict):
+                continue
+            saved, owner = snapshot["doc"].get("spaces"), snapshot.get("machine")
+            for space in saved if isinstance(saved, list) else []:
+                if isinstance(space, dict):
+                    remember(space, owner, folder)
+    saved = config.get("spaces")
+    for full_id, space in (saved.items() if isinstance(saved, dict) else []):
+        owner, _, sid = full_id.rpartition("/")
+        if isinstance(space, dict):
+            remember({**space, "id": sid}, owner or None, None, settings=True)
+    return list(rows.values())
+
+
+def cmd_recent_spaces(args):
+    print(json.dumps({"spaces": recent_spaces(args.machine, all_machines=args.all_machines)}))
 
 
 def backup_pass(report=None, force=False):

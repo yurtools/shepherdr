@@ -117,7 +117,7 @@ export default class Sessions extends View {
     const listDetail = refreshDetail("sessions-list-read", [readStatus(current ? this.lane : null, "Sessions", this.scopeError)], t);
     const previewDetail = selected ? refreshDetail("sessions-preview-read", [readStatus(this.previewLane, "Preview")], t) : null;
     const refresh = (_e, cx) => { cx.stop_propagation(); this.refresh(cx, true); };
-    const filtered = (current ? this.rows : []).filter(r => (this.filter === "all" || !r.terminal) && (!q || `${r.title} ${r.tabTitle ?? ""} ${r.account} ${r.cwd}`.toLowerCase().includes(q)));
+    const filtered = (current ? this.rows : []).filter(r => (this.filter === "all" || !r.terminal) && (!q || `${r.title} ${r.tabTitle ?? ""} ${r.account} ${r.kind} ${r.cwd}`.toLowerCase().includes(q)));
     const list = filtered.slice(0, 100);
     const muted = text => div().text_size(12).text_color(t.dim).child(text);
     const left = v_flex().w(320).flex_none().h_full().min_h(0).border_r(1).border_color(t.border)
@@ -132,9 +132,9 @@ export default class Sessions extends View {
           .bg(selected?.key === row.key ? t.selected : t.popover).hover(s => s.bg(t.hover))
           .on_click((_e, cx) => this.select(row, cx))
           .child(div().truncate().font_medium().text_size(13).text_color(t.foreground).child(row.title))
-          .child(h_flex().gap(7).text_size(11).text_color(t.dim).child(row.account).child(row.terminal ? "Open" : "Closed").child(stamp(row.updated)))
+          .child(h_flex().gap(7).text_size(11).text_color(t.dim).child(row.kind==="claude"?"Claude Code":"Codex").child(row.account).child(row.terminal ? "Open" : "Closed").child(stamp(row.updated)))
           .child(div().truncate().text_size(11).text_color(t.dim).child(row.cwd))))
-        .when(current && this.lane?.phase === "ready" && !list.length, el => el.child(div().p(10).child(muted(q ? "No matching conversations." : this.filter === "closed" ? "No closed conversations yet. All shows running sessions too." : "No saved Codex conversations in this space’s folder yet."))))
+        .when(current && this.lane?.phase === "ready" && !list.length, el => el.child(div().p(10).child(muted(q ? "No matching conversations." : this.filter === "closed" ? "No closed conversations yet. All shows running sessions too." : "No saved conversations in this space’s folder yet."))))
         .when(filtered.length > list.length, el => el.child(div().p(10).child(muted("Showing 100 results. Search to narrow the list.")))))
       .child(h_flex().p(10).gap(8).items_center().child(muted(current && this.lane?.good ? `${filtered.length} conversations` : "Conversations")).child(div().flex_1())
         .child(refreshButton("sessions-refresh", "Refresh sessions and preview", t, refresh, refreshKey(refresh))));
@@ -143,17 +143,17 @@ export default class Sessions extends View {
         .child(v_flex().flex_1().min_w(0).gap(5)
           .child(div().truncate().font_medium().text_size(14).text_color(t.foreground).child(selected?.title ?? "Choose a conversation"))
           .when(Boolean(selected), el => el.child(muted(`${selected?.account} · ${selected?.model ?? "Saved model"}${selected?.effort ? ` · ${selected.effort}` : ""}`))))
-        .when(Boolean(selected), el => el.child(button("sessions-resume", selected?.terminal ? "Open" : "Resume", { kind: "primary", disabled: !token, onClick: () => this.open(selected, token, previewLane) }))
+        .when(Boolean(selected), el => el.child(button("sessions-resume", "Open", { kind: "primary", disabled: !token, onClick: () => this.open(selected, token, previewLane) }))
           .child(button("sessions-beside", "Beside", { kind: "secondary", disabled: !token || !props()?.pane, onClick: () => this.open(selected, token, previewLane, besidePane) })))
         .child(button("sessions-close", "×", { kind: "plain", onClick: () => closeOverlay(props()?.overlay) })))
       .child(v_flex().id("session-preview").flex_1().min_h(0).overflow_y_scroll().p(18).gap(14)
         .when(!!previewDetail, el => el.child(previewDetail))
-        .when(!selected, el => el.child(muted("Closed conversations stay available here. Resume uses the same account and conversation.")))
+        .when(!selected, el => el.child(muted("Closed conversations stay available here. Open reads the saved conversation without starting an agent.")))
         .children((selected ? this.messages : []).map((message, i) => v_flex().gap(6).p(10).rounded(8).when(message.role === "user", el => el.bg(t.raised))
-          .child(div().text_size(11).text_color(t.dim).child(message.role === "user" ? "You" : "Codex"))
+          .child(div().text_size(11).text_color(t.dim).child(message.role === "user" ? "You" : selected?.kind==="claude"?"Claude Code":"Codex"))
           .child(TextView.markdown(`history-${selected?.key}-${i}`, message.text).selectable(true))))
         .when(Boolean(selected) && this.previewLane?.phase === "ready" && !this.messages.length, el => el.child(muted("No recent messages in this preview.")))
-        .when(Boolean(selected) && this.previewLane?.phase === "ready", el => el.child(muted("Recent messages · read-only preview. Resume opens the saved conversation in Chat."))));
+        .when(Boolean(selected) && this.previewLane?.phase === "ready", el => el.child(muted("Recent messages · Open shows the saved conversation in read-only Chat with Find."))));
     return h_flex().id("space-sessions").track_focus(this.handle).size_full().min_h(0).rounded(12).border_1().border_color(t.border).bg(t.popover).overflow_hidden()
       .on_key_down((e) => { if (e.key === "escape") closeOverlay(props()?.overlay); })
       .child(left).child(right);

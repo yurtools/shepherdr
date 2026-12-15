@@ -1,3 +1,7 @@
+import { agentRegistrySection, agentRegistryDialog } from "./agent-registry-section.js";
+import { roleProfileSection, roleProfileDialog } from "./role-profile-section.js";
+import { migrateRoleProfiles, profileNameKey, roleProfileId, selectedRoleProfile } from "./core/role-profiles.js";
+import { randomUUID } from "crypto";
 import {initFolderEditor,resetFolderEditor,projectFolderEditor} from './project-folder-editor.js';
 import {projectFolder} from './project-folder.js';
 import {initSpaceInstructions,resetSpaceInstructions,flushSpaceInstructions,spaceInstructionButton,spaceInstructionEditor} from './space-instructions.js';
@@ -22,10 +26,11 @@ import { approvalsInit, approvalsSection, approvalsFlush } from "./approval-sect
 
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, TextareaState, Textarea, InputState, Input } from "gpui-base";
-import { props, theme, machines, home, exec, readTextFile, writeTextFile, closeOverlay, openOverlay, shared } from "herdr";
+import { props, theme, machines, home, exec, readTextFile, writeTextFile, closeOverlay, openOverlay, shared, setShared } from "herdr";
 import { spaces, inRender } from "./live.js";
 import { SHEPHERDR_FILE, SHEPHERDR_DEFAULTS, LOCAL_MACHINE, shepherdrFor, shepherdrLayers, machineOfSpace } from "./coordinator.js";
 import * as models from "./settings.js";
+import { catalogCall } from "./agent.js";
 import { layoutSection } from "./layout.js";
 import { manifest } from "./addons.js";
 import { note } from "./usage.js";
@@ -41,7 +46,7 @@ import { NOTIFY, NOTIFY_DEFAULT, notifyMachine, notifyMachineOwn, notifyOf, noti
 import { machinesSection } from "./machines-section.js";
 import { TEXT, RADIUS, H, button, link, toggleSwitch, segmented, menuRow } from "./ui.js";
 import { webSection } from "./web-section.js";
-import { SH } from "./core/paths.js";
+import { PUSH, pushBody } from "./core/settings-mirror.js";
 import { dirs } from "./dirs.js";
 // Every page's, row's and button's words, and the rows' choices: core/settings.js, shared with the web app.
 // herdr-task's merge policy (MERGE): "ask" waits for the person's Accept (which merges), the others merge without it.
@@ -49,7 +54,7 @@ import { dirs } from "./dirs.js";
 // into its starting prompt; Herdr runs nothing itself.
 import { SECTIONS, ROLES, NOTES, MERGE, MUST_FIX, ROUNDS, ARCHIVE, ABOUT, BACKUP, REACTIONS, upgradeReactions, NOTIFY_ABOUT, TITLE, SPACE_TITLE,
   EVERYWHERE, CHANGED_HERE, RESET, EDIT_INSTRUCTIONS, USE_OTHER_CLI, LOADING_AGENTS, SAVED, sameAs as sameAsWords,
-  spacesOwn, otherCliWords, backupProblem, notifyMachineAbout, machineLabel, TASK_ROWS, LEVEL } from "./core/settings.js";
+  spacesOwn, otherCliWords, notifyMachineAbout, machineLabel, TASK_ROWS, LEVEL } from "./core/settings.js";
 
 const I = (name) => `mods/shepherdr-settings/${name}.svg`;
 // A page's title, and a Tasks row's (by its key, section.field).
@@ -58,7 +63,6 @@ const rowTitle = (key) => TASK_ROWS.find(([s, f]) => `${s}.${f}` === key)[2];
 // Pages that moved: older openers still name them.
 const MOVED = { layout: "window", instructions: "agents", automations: "tasks" };
 const TEMPLATES = () => `${home()}/.config/herdr-core/templates`;
-const CLI_CHECK = () => dirs()["cli-check"];
 const tilde = (p) => (p && p.startsWith(home() + "/") ? "~" + p.slice(home().length) : p ?? "");
 const machineKeys = () => [LOCAL_MACHINE, ...machines().filter((m) => m.name && !m.temporary).map((m) => m.name)];
 const spaceById = (id) => spaces().find((s) => s.id === id);
@@ -67,16 +71,25 @@ const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
 const withValue = (opts, v, words) => (opts.some(([k]) => k === v) ? opts : [...opts, [v, words(v)]].sort((a, b) => a[0] - b[0]));
 const daysWord = (d) => plural(d, "day", "days");
 const roundsWord = (n) => plural(n, "round", "rounds");
-// A pushed copy's mark: a machine whose file lacks it keeps its own settings, and is left alone.
-// Its settings file wherever that machine keeps it (its Shepherdr folders, or ~/.herdr on an older one: core/paths.js SH).
-const PUSH = `${SH}f="$SHEP_SETTINGS"; mkdir -p "$(dirname "$f")" || exit 1
-if [ -f "$f" ] && ! grep -q '"pushed_from"' "$f"; then echo own; exit 0; fi
-if [ -f "$f" ] && [ "$(cat "$f")" = "$1" ]; then exit 0; fi
-umask 077; printf '%s\n' "$1" > "$f.tmp" && mv "$f.tmp" "$f"`;
-
 export default class ShepherdrSettings extends View {
   init(_props, cx) {
     const p = props() ?? {};
+    if(p.registryOnly===true){
+      this.registryOnly=true;this.registryMachine=null;this.scope=null;this.section="agents";this.roleScopeBusy=false;
+      this.managerPage=p.page==='profiles'?'profiles':'agents';this.cfg={};this.kept={};this.profileStoreReady=false;
+      this.handle=cx.focus_handle();this.handle.focus();
+      this.approvalKeyHolder=`dialog:agents:${p.overlay??"agents"}`;keepKeys(this.approvalKeyHolder);cx.timer.every(1500,()=>keepKeys(this.approvalKeyHolder));
+      this.refreshRoleChoices(cx,true);
+      cx.spawn(async cx=>{await this.load();this.profileStoreReady=true;cx.notify();});
+      let event=shared('settings.role-profiles.changed');
+      cx.timer.every(2000,cx=>{
+        const next=shared('settings.role-profiles.changed');
+        if(next===event||!this.profileStoreReady||this.roleProfileBusy||this.roleProfileEdit)return;
+        event=next;
+        cx.spawn(async cx=>{await this.load();cx.notify();});
+      });
+      return;
+    }
     // null: Everywhere; else the space whose own settings these are.
     // A linked space may disappear from the layout between the click and
     // dialog initialization. Never turn its settings into Everywhere.
@@ -90,6 +103,8 @@ export default class ShepherdrSettings extends View {
     this.levelOpen = false;
     this.levelFind = InputState.new({ placeholder: LEVEL.find });
     this.levelFind.on("change", (_e, cx) => cx.notify());
+    this.profileFind = InputState.new({ placeholder: "Find a profile by name" });
+    this.profileFind.on("change", (_e, cx) => cx.notify());
     this.kept = {}; // machine -> true: it keeps its own settings file, so pushes skip it
     this.cfg = {};
     this.raw = null;
@@ -146,7 +161,15 @@ export default class ShepherdrSettings extends View {
       cx.notify();
     });
     // Invalidate old machine choices on disconnect and retry on reconnect.
-    cx.timer.every(2000, cx => this.refreshRoleChoices(cx));
+    this.profileEvent = shared('settings.role-profiles.changed');
+    cx.timer.every(2000, cx => {
+      this.refreshRoleChoices(cx);
+      this.refreshBackupStatus(cx);
+      const event=shared('settings.role-profiles.changed');
+      if(event===this.profileEvent||this.roleScopeBusy||this.profileSelectionBusy)return;
+      this.profileEvent=event;
+      cx.spawn(async cx=>{await this.load();this.resetRoles();cx.notify();});
+    });
   }
 
   // Whether a page shows in this scope.
@@ -162,8 +185,6 @@ export default class ShepherdrSettings extends View {
     try { this.cfg = this.raw ? JSON.parse(this.raw) : {}; } catch { this.cfg = {}; }
     // SHEP-42's assistant.reactions read as agents.reactions: the next change writes it there
     upgradeReactions(this.cfg);
-    // Each machine's CLIs, installed and signed in: herdr-task's scheduler checks every 15 minutes.
-    try { this.clis = JSON.parse((await readTextFile(CLI_CHECK())) ?? "{}")?.machines ?? {}; } catch { this.clis = {}; }
   }
 
   // Changes the file as an agent would: read, change, write only if nobody changed it meanwhile.
@@ -179,11 +200,7 @@ export default class ShepherdrSettings extends View {
   pushRemotes() {
     if (this.pushing) { this.pushAgain = true; return this.pushing; }
     this.pushing = Promise.all(machineKeys().filter((m) => m !== LOCAL_MACHINE).map(async (m) => {
-      const spacesThere = Object.fromEntries(Object.entries(this.cfg.spaces ?? {})
-        .filter(([id]) => machineOfSpace(id) === m).map(([id, v]) => [id.split("/").pop(), v]));
-      const body = JSON.stringify({ version: 1, pushed_from: "herdr-app", here: m, everywhere: this.cfg.everywhere ?? {},
-        machines: this.cfg.machines?.[m] ? { [m]: this.cfg.machines[m] } : {}, spaces: spacesThere }, null, 2);
-      const r = await exec("sh", ["-c", PUSH, "sh", body], { on: m }).catch(() => null);
+      const r = await exec('sh',['-c',PUSH,'sh',pushBody(this.cfg,m)],{on:m}).catch(() => null);
       if (r?.code === 0) this.kept[m] = r.stdout.trim() === "own";
     })).finally(() => {
       this.pushing = null;
@@ -200,6 +217,8 @@ export default class ShepherdrSettings extends View {
       edit(next);
       try {
         await writeTextFile(SHEPHERDR_FILE(), JSON.stringify(next, null, 2) + "\n", this.raw);
+        if(JSON.stringify(next.roleProfiles)!==JSON.stringify(this.cfg.roleProfiles))
+          setShared('settings.role-profiles.changed',randomUUID());
         this.cfg = next;
         this.pushRemotes();
         return true;
@@ -310,6 +329,8 @@ export default class ShepherdrSettings extends View {
   pickScope(id, cx) {
     const saving = Promise.all([this.flushNotes(), flushSpaceInstructions(this), autopilotFlush(this), approvalsFlush(this)]);
     this.promptScope=null;this.promptOpen=null;
+    this.profileSelectOpen=false;this.profileSelectionError=null;
+    this.backupOpen = false;
     this.scope = id;
     const revision = ++this.scopeRevision;
     this.roleScopeBusy = true;
@@ -351,7 +372,8 @@ export default class ShepherdrSettings extends View {
 
   // The CLI a worker runs here, and the other one (an unset Reviewer and Backup use it).
   otherCli() {
-    const worker = shepherdrFor(this.cfg, this.scope).worker?.agent ?? "claude";
+    let worker;
+    try { worker=shepherdrFor(this.cfg, this.scope).worker?.agent; } catch {}
     return worker === "codex" ? "claude" : "codex";
   }
 
@@ -359,9 +381,9 @@ export default class ShepherdrSettings extends View {
   // even if the remote layout disappears while the settings dialog is open.
   roleChoiceTarget() {
     const scope = this.scope;
-    const machine = spaceById(scope)?.machine ?? (scope?.includes("/") ? machineOfSpace(scope) : null);
+    const machine = this.registryOnly ? this.registryMachine : spaceById(scope)?.machine ?? (scope?.includes("/") ? machineOfSpace(scope) : null);
     const layout = machine ? machines().find(m => m.name === machine)?.layout ?? "unavailable" : "ready";
-    return { machine, layout, key: JSON.stringify([scope, machine, layout]) };
+    return { machine, layout, key: JSON.stringify(this.registryOnly?[scope,machine,layout,this.managerPage]:[scope,machine,layout]) };
   }
 
   refreshRoleChoices(cx, force = false) {
@@ -376,13 +398,17 @@ export default class ShepherdrSettings extends View {
     cx.notify();
     if (target.layout !== "ready") return;
     cx.spawn(async cx => {
-      let data;
-      try { data = await models.loadChoices(target.machine); }
+      let data,terminalRows=[],terminalError=null;
+      try {
+        if(this.registryOnly&&this.managerPage==='agents')data={catalog:await catalogCall("profile-list",null,target.machine)};
+        else data = await models.loadChoices(target.machine);
+      }
       catch { data = null; }
       if (this.roleCatalog !== request || this.roleChoiceTarget().key !== target.key) return;
       this.data = data;
+      if(this.registryOnly){this.terminalAgents=terminalRows;this.terminalError=terminalError;}
       request.status = data ? "ready" : "error";
-      this.resetRoles();
+      if(!this.registryOnly)this.resetRoles();
       cx.notify();
     });
   }
@@ -400,6 +426,7 @@ export default class ShepherdrSettings extends View {
   // CLI's own defaults, and for the Reviewer the other CLI's (its button says "Other CLI").
   resetRoles() {
     this.roles = {};
+    if (roleProfileId(this.cfg, this.scope) !== null) return;
     const eff = shepherdrFor(this.cfg, this.scope);
     for (const r of ROLES) {
       let sel = eff[r.id] ?? (r.id === "feature" ? eff.coordinator : null);
@@ -429,7 +456,7 @@ export default class ShepherdrSettings extends View {
 
   // The notes' boxes show what applies in this scope.
   resetNotes() {
-    const k = shepherdrFor(this.cfg, this.scope).tasks;
+    const k = shepherdrFor(this.cfg, this.scope, false).tasks;
     for (const n of NOTES) {
       const note = this.notes[n.id];
       note.saved = k[`${n.id}_notes`] ?? "";
@@ -469,6 +496,7 @@ export default class ShepherdrSettings extends View {
   // Escape, a click beside the window, and Herdr's own close: a note typed a moment ago is
   // still saved.
   async close() {
+    if(this.registryOnly){dropKeys(this.approvalKeyHolder);closeOverlay(props().overlay);return;}
     // Keep the settings view alive until an explicit folder save has published
     // its roots and refreshed task metadata.
     if(this.folderWrites?.size)await Promise.allSettled([...this.folderWrites]);
@@ -567,64 +595,176 @@ export default class ShepherdrSettings extends View {
   }
 
   agents(t, cx) {
-    this.saveRoles(cx);
+    const configured = roleProfileId(this.cfg, this.scope) !== null;
+    if (!configured) this.saveRoles(cx);
     return v_flex()
       .child(this.title(t, page("agents")))
-      .when(this.roleCatalog?.status === "error" || (this.roleCatalog?.status === "ready" && !Object.keys(this.data?.menus ?? {}).length),
+      .child(this.profileSelector(t))
+      .when(!configured && (this.roleCatalog?.status === "error" || (this.roleCatalog?.status === "ready" && !Object.keys(this.data?.menus ?? {}).length)),
         el => el.child(button("role-agents-retry", "Check agents again", { kind: "plain", onClick: (_e, cx) => this.refreshRoleChoices(cx, true) })))
-      .children(ROLES.map((r) => this.roleRow(t, r, cx)))
-      .child(approvalsSection(this, t, cx))
+      .children(ROLES.map((r) => this.roleRow(t, r, cx, configured)))
+      .child(approvalsSection(this, t, cx, configured))
       .child(this.backupRow(t))
       .child(this.reactionsRow(t))
       .child(feedbackRow(this, t))
       .children([feedbackRepoRow(this, t)].filter(Boolean));
   }
 
+  migrateProfiles(cx) {
+    const currentSpaces=spaces();
+    this.changeProfileSelection(next=>migrateRoleProfiles(next,currentSpaces,()=>`role-${randomUUID()}`),cx);
+  }
+
+  changeProfileSelection(edit,cx) {
+    if(this.profileSelectionBusy)return;
+    this.profileSelectionBusy=true;this.profileSelectionError=null;
+    cx.notify();
+    cx.spawn(async cx=>{
+      try {
+        if(!await this.apply(edit))throw new Error('Settings changed while saving. Try again.');
+        this.profileSelectOpen=false;
+        this.resetRoles();
+      } catch(e) { this.profileSelectionError=String(e?.message??e); }
+      finally {this.profileSelectionBusy=false;cx.notify();}
+    });
+  }
+
+  profileSelector(t) {
+    const scope=this.scope, id=roleProfileId(this.cfg,scope);
+    const profiles = Object.entries(this.cfg.roleProfiles ?? {}).filter(([, row]) => typeof row?.name === 'string')
+      .sort(([, a], [, b]) => a.name.localeCompare(b.name));
+    const query = this.profileSelectOpen ? profileNameKey(this.profileFind.value()) : '';
+    const shown = query ? profiles.filter(([, row]) => profileNameKey(row.name).includes(query)) : profiles;
+    let selected=null;
+    try { selected=selectedRoleProfile(this.cfg,scope); } catch {}
+    const disabled=this.roleScopeBusy||!!this.profileSelectionBusy;
+    const manage=()=>openOverlay({mod:'shepherdr-settings',kind:'dialog',frame:'none',width:850,height:0.86,props:{registryOnly:true,page:'profiles'}});
+    const choose=(nextId,cx)=>{
+      const currentSpaces=scope?[]:spaces();
+      this.changeProfileSelection(next=>{
+        if(nextId)selectedRoleProfile({roleProfiles:next.roleProfiles,everywhere:{roleProfile:nextId}},null);
+        if(!scope&&nextId)migrateRoleProfiles(next,currentSpaces,()=>`role-${randomUUID()}`);
+        const layer=this.target(next,scope);
+        if(nextId)layer.roleProfile=nextId;
+        else delete layer.roleProfile;
+      },cx);
+    };
+    const follows=scope&&!this.cfg.spaces?.[scope]?.roleProfile;
+    const label=selected ? `${selected.name}${follows?' · Shepherdr default':''}` : id ? 'Unavailable profile' : 'Choose a profile';
+    const toggle = (_e, cx) => {
+      this.profileSelectOpen = !this.profileSelectOpen;
+      if (this.profileSelectOpen) {
+        this.profileFind.set_value('');
+        this.profileFind.focus();
+      }
+      cx.notify();
+    };
+    return v_flex().w_full().gap(4)
+      .child(this.row(t,scope?'Agent Profile':'Default Agent Profile',scope?'Applies to all four roles in this space.':'Applies to spaces that follow the default.',
+        h_flex().gap(8).flex_wrap()
+          .when(profiles.length>0, el=>el.child(button('role-profile-selector',label,{disabled,onClick:toggle})))
+          .when(!this.cfg.everywhere?.roleProfile,el=>el.child(button('role-profile-migrate','Convert current settings',{disabled,onClick:(_e,cx)=>this.migrateProfiles(cx)})))
+          .child(button('role-profile-manager','Manage profiles…',{disabled,onClick:manage}))))
+      .when(this.profileSelectOpen, el => el.child(v_flex().gap(4).p(6).rounded(RADIUS.card).border_1().border_color(t.input)
+        .child(h_flex().gap(8).items_center()
+          .child(div().flex_1().min_w(0).child(Input.new(this.profileFind).w_full()))
+          .child(div().flex_none().text_size(TEXT.label).text_color(t.muted)
+            .child(query ? `${shown.length} of ${profiles.length}` : `${profiles.length} ${profiles.length === 1 ? 'profile' : 'profiles'}`)))
+        .when(!query && !!scope && !!this.cfg.everywhere?.roleProfile, menu => menu.child(menuRow('role-profile-default', 'Use Shepherdr default',
+          { check: !!follows, disabled, onClick: (_e, cx) => choose(null, cx) })))
+        .when(!shown.length, menu => menu.child(div().p(8).text_size(TEXT.label).text_color(t.muted).child('No matching profiles')))
+        .when(!!shown.length, menu => menu.child(div().relative()
+          .child(v_flex().id('role-profile-options').max_h(240).overflow_y_scroll().gap(3).pr(9)
+            .children(shown.map(([pid, row]) => menuRow(`role-profile-use-${pid}`, row.name,
+              { check: pid === id && !follows, disabled, onClick: (_e, cx) => choose(pid, cx) }))))
+          .child(Scrollbar.vertical('role-profile-options').absolute().inset_0())))))
+      .when(!!this.profileSelectionError,el=>el.child(div().text_size(TEXT.label).text_color(t.dim).child(this.profileSelectionError)));
+  }
+
   // A role: its model button and, on Everywhere, "Edit instructions" (the same for every space).
   // An unset Reviewer's button says what runs: "Other CLI (Codex)".
-  roleRow(t, r, cx) {
+  roleRow(t, r, cx, configured = false) {
     const c = this.roles[r.id];
     const label = r.id === "reviewer" && c?.unset && this.data?.menus?.[this.otherCli()] ? otherCliWords(this.otherCli()) : undefined;
     const control = h_flex().gap(8).items_center().flex_wrap()
-      .child(c?.sel && this.data ? models.modelButton(t, c, { label }, cx) : div().text_size(TEXT.label).text_color(t.dim).child(this.roleChoicesStatus() ?? LOADING_AGENTS))
+      .when(!configured,el=>el.child(c?.sel && this.data ? models.modelButton(t, c, { label }, cx) : div().text_size(TEXT.label).text_color(t.dim).child(this.roleChoicesStatus() ?? LOADING_AGENTS)))
       .when(!this.scope && r.id === "reviewer" && c && !c.unset,
         (el) => el.child(button("reviewer-other", USE_OTHER_CLI, { kind: "plain", onClick: (_e, cx) => this.reset("reviewer", null, cx) })))
       .when(!this.scope, (el) => el.child(button(`edit-${r.id}`, EDIT_INSTRUCTIONS,
         { onClick: () => this.edit({ id: r.id, title: r.told, file: `${TEMPLATES()}/${r.file}` }) })));
-    return v_flex().w_full().child(this.row(t, r.title, r.about, control.when(Boolean(this.scope),el=>el.child(spaceInstructionButton(this,r,t))), this.scoped(r.id, null)))
+    return v_flex().w_full().child(this.row(t, r.title, r.about, control.when(Boolean(this.scope),el=>el.child(spaceInstructionButton(this,r,t))), configured?null:this.scoped(r.id, null)))
       .when(Boolean(this.scope)&&this.promptOpen===r.id,el=>el.child(spaceInstructionEditor(this,r,t)));
   }
 
   // Reactions, for every agent (herdr-task's reactions.py): Assistants, task workers,
   // automation runs and agent tabs react to some of your messages with an emoji; off, none does.
   reactionsRow(t) {
-    const on = shepherdrFor(this.cfg, this.scope).agents.reactions !== false;
+    const on = shepherdrFor(this.cfg, this.scope, false).agents.reactions !== false;
     return this.row(t, REACTIONS.title, REACTIONS.about,
       toggleSwitch("reactions", on, (next, _e, cx) => this.set("agents", "reactions", next, cx)), this.scoped("agents", "reactions"));
   }
 
-  // Backup (herdr-task's takeover.py): the other CLI takes over a task, once, when its agent
-  // can't go on. One switch: on is unset (the other CLI), off is "off". A value set before to a
-  // named CLI still applies, and shows as on. A machine where the other CLI can't is one dim line.
+  backupPick() { return this.chain("backup", null).find(x => x.value !== undefined)?.value ?? {}; }
+
+  refreshBackupStatus(cx) {
+    const scope = this.scope, pick = this.backupPick();
+    if (!scope || !pick.arm || this.roleScopeBusy || this.section !== "agents") return;
+    const target = this.roleChoiceTarget();
+    if (target.layout !== "ready" || this.backupStatusRead) return;
+    this.backupStatusRead = true;
+    cx.spawn(async cx => {
+      try {
+        const r = await exec("herdr-task", ["backup-status", "--space", scope.split("/").at(-1)], { on: target.machine, timeout: 4000 });
+        if (r.code !== 0 || this.scope !== scope || this.roleChoiceTarget().key !== target.key) return;
+        const { used } = JSON.parse(r.stdout);
+        if (used !== null && typeof used !== "string") return;
+        if (this.backupStatus?.scope !== scope || this.backupStatus?.used !== used) {
+          this.backupStatus = { scope, used }; cx.notify();
+        }
+      } catch {} finally { this.backupStatusRead = false; }
+    });
+  }
+
   backupRow(t) {
-    const chain = this.chain("backup", "agent");
-    const value = chain.find((x) => x.value !== undefined)?.value ?? null;
-    const on = value !== "off";
-    const other = value && value !== "off" ? value : this.otherCli();
-    // The machines this scope reaches (the check names this computer ""): all of them for Everywhere.
-    const m = this.scope ? machineOfSpace(this.scope) : null;
-    const problem = on ? backupProblem(this.clis, m, other) : "";
-    const about = BACKUP.about;
-    // Turning it on follows what it would get anyway when that is on, else names the other CLI.
-    const flip = (_next, _e, cx) => {
-      if (on) return this.set("backup", "agent", "off", cx);
-      const inh = this.inherited("backup", "agent").value;
-      this.set("backup", "agent", inh !== "off" ? inh : this.otherCli(), cx);
+    const pick = this.backupPick(), registry = this.cfg.roleProfiles ?? {};
+    const consumed = !!pick.arm && this.backupStatus?.scope === this.scope && this.backupStatus.used === pick.arm;
+    const selected = !consumed && pick.arm ? registry[pick.roleProfile] : null;
+    const label = selected?.name ?? (pick.roleProfile && !consumed ? "Unavailable profile" : "Off");
+    const worker = selected?.roles?.worker ?? selected?.roles?.coordinator;
+    const problem = consumed ? "Backup was used. Choose a profile to enable it again."
+      : worker ? models.choiceIssue(this.data, worker) : "";
+    const profiles = Object.entries(registry).filter(([, p]) => typeof p?.name === "string")
+      .sort(([, a], [, b]) => a.name.localeCompare(b.name));
+    const choose = (id, cx) => {
+      this.backupOpen = false;
+      const scope = this.scope;
+      this.changeProfileSelection(next => {
+        if (id) {
+          const profile = selectedRoleProfile({ roleProfiles: next.roleProfiles, everywhere: { roleProfile: id } }, null);
+          if (!(profile.roles.worker ?? profile.roles.coordinator)?.profile) throw Error("Set a registered Worker account in this Agent Profile.");
+        }
+        this.target(next, scope).backup = id ? { roleProfile: id, arm: randomUUID() } : {};
+      }, cx);
     };
-    return this.row(t, BACKUP.title, problem ? v_flex().gap(2)
-      .child(div().text_size(TEXT.label).line_height("17px").text_color(t.dim).child(about))
-      .child(div().text_size(TEXT.label).line_height("17px").text_color(t.dim).child(problem)) : about,
-      toggleSwitch("backup", on, flip), this.scoped("backup", "agent"));
+    const about = "An Agent Profile supplies the Worker account and model for one takeover.";
+    return v_flex().w_full()
+      .child(this.row(t, BACKUP.title, problem ? v_flex().gap(2)
+        .child(div().text_size(TEXT.label).text_color(t.dim).child(about))
+        .child(div().text_size(TEXT.label).text_color(t.dim).child(problem)) : about,
+        button("backup-picker", `${label} ⌄`, { disabled: this.roleScopeBusy || this.profileSelectionBusy, onClick: (_e, cx) => {
+          this.backupOpen = !this.backupOpen; this.refreshBackupStatus(cx); cx.notify();
+        } }),
+        this.scoped("backup", null)))
+      .when(Boolean(this.backupOpen), el => el.child(div().relative().mb(6).rounded(RADIUS.card).border_1().border_color(t.input)
+        .child(v_flex().id("backup-options").max_h(260).overflow_y_scroll().p(5).pr(10).gap(3)
+          .child(menuRow("backup-off", "Off", { check: !selected, onClick: (_e, cx) => choose(null, cx) }))
+          .children(profiles.map(([id, profile]) => {
+            const role = profile.roles?.worker ?? profile.roles?.coordinator;
+            return menuRow(`backup-profile-${id}`, profile.name, { check: !!selected && id === pick.roleProfile,
+              hint: role?.profile ? role.model || null : "Set a Worker account", disabled: this.roleScopeBusy || !role?.profile,
+              onClick: (_e, cx) => choose(id, cx) });
+          })))
+        .child(Scrollbar.vertical("backup-options").absolute().inset_0())));
   }
 
   tasks(t) {
@@ -755,6 +895,40 @@ export default class ShepherdrSettings extends View {
     return inRender(() => this.draw(cx));
   }
 
+  drawAgentsManager(t,cx,navRow) {
+    const profiles=this.managerPage==='profiles';
+    const busy=!!(this.registryBusy||this.roleProfileBusy);
+    const modal=!!(this.registryEdit||this.roleProfileEdit);
+    const switchPage=(page,cx)=>{
+      if(busy||modal||page===this.managerPage)return;
+      this.managerPage=page;
+      this.refreshRoleChoices(cx,true);
+    };
+    return div().id('agents-manager').relative().size_full().rounded(12).bg(t.popover).border_1().border_color(t.border).track_focus(this.handle)
+      .on_key_down((e,cx)=>{
+        if(e.key!=='escape')return;
+        cx.stop_propagation();
+        if(busy)return;
+        if(modal){this.registryEdit=null;this.roleProfileEdit=null;this.roleProfileError=null;cx.notify();}
+        else this.close();
+      })
+      .child(h_flex().size_full()
+        .child(v_flex().flex_none().w(175).h_full().p(10).gap(2).border_r(1).border_color(t.border)
+          .child(div().px(10).pt(6).pb(12).text_size(TEXT.title).font_semibold().text_color(t.foreground).child('Agents'))
+          .child(navRow('registry-agents','Agents',I('bot'),!profiles,(_e,cx)=>switchPage('agents',cx)))
+          .child(navRow('registry-profiles','Profiles',I('list-checks'),profiles,(_e,cx)=>switchPage('profiles',cx))))
+        .child(v_flex().flex_1().min_w(0).h_full().p(18).gap(8)
+          .child(h_flex().items_center().child(div().flex_1().font_semibold().text_size(19).child(profiles?'Agent Profiles':'Registered Agents'))
+            .child(button('agents-close','Close',{disabled:busy,onClick:()=>this.close()})))
+          .child(h_flex().gap(5).flex_wrap().children([{name:null},...machines().filter(m=>m.name&&!m.temporary)].map(m=>
+            button('agents-owner-'+(m.name??'local'),m.name??'This computer',{kind:this.registryMachine===m.name?'primary':'secondary',disabled:busy||modal,onClick:(_e,cx)=>{
+              this.registryMachine=m.name;this.registryError=null;this.refreshRoleChoices(cx,true);
+            }}))))
+          .child(div().id('agents-scroll').flex_1().min_h(0).overflow_y_scrollbar()
+            .child(profiles?(this.profileStoreReady?roleProfileSection(this,t,cx):div().child('Loading profiles…')):agentRegistrySection(this,t,cx)))))
+      .child(profiles?roleProfileDialog(this,t,cx):agentRegistryDialog(this,t,cx));
+  }
+
   draw(cx) {
     const t = theme();
     const navRow = (id, title, icon, on, onClick) => h_flex().id(`sh-s-${id}`).h(30).gap(10).px(10).flex_none()
@@ -763,6 +937,7 @@ export default class ShepherdrSettings extends View {
       .on_click(onClick)
       .child(svg(icon).size(15).text_color(on ? t.accent : t.dim))
       .child(div().flex_1().text_size(TEXT.body).text_color(on ? t.foreground : t.muted).child(title));
+    if(this.registryOnly)return this.drawAgentsManager(t,cx,navRow);
     const nav = v_flex().flex_none().w(190).h_full().p(10).gap(2).border_r(1).border_color(t.border)
       .child(div().px(10).pt(6).pb(12).text_size(TEXT.title).font_semibold().text_color(t.foreground)
         .child(this.scope ? SPACE_TITLE : TITLE))

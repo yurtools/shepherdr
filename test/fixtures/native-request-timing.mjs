@@ -15,7 +15,7 @@ const method=name=>{const a=main.search(new RegExp(`^  (?:async )?${name}\\(`,'m
 const make=(text,env)=>new Function(...Object.keys(env),text)(...Object.values(env));
 const trip=()=>{throw Error('No actions in timing fixture');};
 const req={tool_name:'Read',tool_input:{file_path:'synthetic.txt'}},hash=asks.requestHash(req),epoch=Date.now();
-const id=`fixture.${Math.floor(epoch/1000)}.123`,status=state=>state?JSON.stringify({version:1,request_hash:hash,state}):null;
+const id=`fixture.${Math.floor(epoch/1000)}.123`,status=state=>state?JSON.stringify({version:1,request_hash:hash,state,expires:state==='checking'?(epoch+15000)/1000:undefined}):null;
 const approve=(state,at=0)=>before?asks.permissionStatus(req,status(state)):native.nativeApproval(req,status(state),null,id,epoch,epoch+at);
 const stubCtl=(id)=>({id,label:id,fn:trip});
 const Cards=make(cardsSrc.replace(/^import .*\n/gm,'').replace(/^export /gm,'')+'\nreturn AskCards;',{
@@ -75,4 +75,4 @@ console.log(`Controls at first observation: checking=${checking}, new missing me
 console.log(`Quiet watch simulated delay after state change: auto closure ${fast} ms; manual ${human} ms; missing status attention ${missing} ms`);
 console.log(`Receipt signal with quiet directory: Inbox close observation ${receipt.delay} ms after receipt (maintenance kept independent).`);
 const latency=await feedback();console.log(`Button feedback: sending at 0 ms, fake receipt at 100 ms, direct refresh ${latency.refresh}; fake sends=${latency.sends}, no optimistic close.`);
-if(!before){assert.equal(checking,0);assert.equal(initial,0);assert.ok(manual>0&&unknown>0);assert.ok(fast<=300&&human<=300&&missing<=300&&receipt.delay<=500);}
+if(!before){assert.equal(checking,0);assert.ok(initial>0&&manual>0&&unknown>0);assert.ok(fast<=300&&human<=300&&missing<=300&&receipt.delay<=500);}

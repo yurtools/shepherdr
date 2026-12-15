@@ -4,7 +4,7 @@ import hashlib
 import os
 import sys
 
-from .base import APP_HOME, bundle, ENTRY, hc_json, HOME, run, STORE
+from .base import APP_HOME, bundle, ENTRY, hc_json, HOME, run, STORE, terminal_name
 from .store import read_list, store_files
 
 
@@ -12,7 +12,7 @@ def script_hash():
     return hashlib.sha1(bundle()).hexdigest()
 
 
-SCHEDULER = "herdr-automations"
+SCHEDULER = terminal_name("herdr-automations")
 
 
 def ensure_scheduler(quiet=False):

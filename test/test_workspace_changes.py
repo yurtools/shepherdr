@@ -42,6 +42,63 @@ class WorkspaceChanges(unittest.TestCase):
         for repo, word in [(a, "+alpha"), (b, "+beta")]:
             self.assertIn(word, changes.diff(str(self.folder), str(repo), "same.txt")["lines"])
 
+    def test_explorer_distinguishes_working_local_and_upstream_files(self):
+        root = self.repo("api")
+        sibling = self.repo("client")
+        self.git(sibling, "switch", "-c", "frontend")
+        for path in ("dirty", "staged", "stable", "remote-only", ":(glob)*"):
+            (root / path).write_text("base")
+        self.git(root, "add", "."); self.git(root, "commit", "-m", "Baseline")
+        remote = self.folder / "upstream.git"
+        self.git(self.folder, "init", "--bare", str(remote))
+        self.git(root, "remote", "add", "origin", str(remote))
+        self.git(root, "push", "-u", "origin", "main")
+        self.git(self.folder, "clone", "-b", "main", str(remote), "peer")
+        peer = self.folder / "peer"
+        self.git(peer, "config", "user.name", "Peer"); self.git(peer, "config", "user.email", "peer@example.invalid")
+        (peer / "remote-only").write_text("new upstream")
+        self.git(peer, "commit", "-am", "Move upstream"); self.git(peer, "push")
+        (root / "same.txt").write_text("local commit")
+        self.git(root, "commit", "-am", "Local change")
+        (root / "dirty").write_text("working"); (root / "new").write_text("untracked")
+        (root / "staged").write_text("staged"); self.git(root, "add", "staged")
+        paths = ["dirty", "staged", "stable", "remote-only", "same.txt", "new", ":(glob)*"]
+        request = {"command": "explorer", "folder": str(self.folder), "groups": [
+            {"path": "api", "files": [f"api/{path}" for path in paths]},
+            {"path": "client", "files": ["client/same.txt"]},
+        ]}
+        baseline = changes.main(request)["repos"]
+        self.assertEqual(baseline[0]["behind"], 0)  # Only the local tracking ref is read.
+        self.git(root, "fetch", "origin")
+        a, b = changes.main(request)["repos"]
+        self.assertEqual((a["branch"], a["behind"], b["branch"], b["behind"]), ("main", 1, "frontend", 0))
+        self.assertEqual({f["path"].split("/", 1)[1]: f["state"] for f in a["files"]}, {
+            "dirty": "modified", "staged": "staged", "stable": "pushed", "remote-only": "different",
+            "same.txt": "ahead", "new": "untracked", ":(glob)*": "pushed",
+        })
+        self.assertEqual(b["files"], [{"path": "client/same.txt", "state": "tracked"}])
+        collapsed = changes.main({**request, "groups": [{"path": "api", "files": []}]})
+        self.assertEqual(collapsed["repos"][0]["behind"], 1)
+
+    def test_explorer_handles_worktrees_nested_repos_and_bad_git_markers(self):
+        parent = self.repo("parent")
+        child = self.repo("parent/child", commit=False)
+        self.git(child, "add", "same.txt")
+        self.git(parent, "worktree", "add", "--detach", str(self.folder / "worktree"))
+        (self.folder / "broken" / ".git").mkdir(parents=True)
+        (self.folder / "alias").symlink_to(child, target_is_directory=True)
+        result = changes.main({"command": "explorer", "folder": str(self.folder), "groups": [
+            {"path": "parent", "files": ["parent/child/same.txt"]},
+            {"path": "parent/child", "files": ["parent/child/same.txt"]},
+            {"path": "worktree", "files": []}, {"path": "broken", "files": []}, {"path": "alias", "files": []},
+        ]})
+        a, b, worktree = result["repos"]
+        self.assertEqual(a["files"], [])
+        self.assertEqual(b["files"], [{"path": "parent/child/same.txt", "state": "staged"}])
+        self.assertEqual(b["branch"], "main")
+        self.assertTrue(worktree["detached"])
+        self.assertEqual(worktree["branch"], self.git(parent, "rev-parse", "--short", "HEAD").strip())
+
     def test_commit_changes_only_selected_repo_and_has_literal_path_handling(self):
         a, b = self.repo("a"), self.repo("b")
         for root in (a, b): (root / "same.txt").write_text("modified\n")

@@ -3,11 +3,12 @@ import { watchRoleInstructions } from './role-launch.js';
 import { watchBrowserTabs } from "./workspace-browser.js";
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, readTextFile, appHome, home } from "herdr";
+import { run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, readTextFile, appHome, home, exec } from "herdr";
+import { roleRestartCall } from './core/role-restart.js';
 import { spacesWithChats as spaces, sweep } from "./parked.js";
 import { agentIn, isCoordinatorTab, closeTab, watchNewSpaces, newSpace, openCoordinator, renameTab, renameSpace } from "./coordinator.js";
 import { startTick, tickOnChange } from "./tick.js";
-import { startInbox, count as inboxCount, countsByTab, readyCount, readyByTab, showInbox, toAlert } from "./inbox.js";
+import { startInbox, count as inboxCount, countsByTab, operatingTabs, readyCount, readyByTab, showInbox, toAlert } from "./inbox.js";
 import { serveRemote } from "./secrets.js";
 import { watchService } from "./service.js";
 import { startBridge } from "./bridge.js";
@@ -23,6 +24,7 @@ import { watchFeatures, startFeature, featureViewState } from "./features.js";
 import { featureViews } from "./core/spaces.js";
 import { watchSessionHistory, openHistory } from "./session-history.js";
 import { watchArtifactTabNames } from "./artifact-tabs.js";
+import { scheduleTaskPanelReconcile } from "./task-view.js";
 
 function find(node, id) {
   if (node?.id === id) return node;
@@ -35,6 +37,12 @@ function find(node, id) {
 
 export default class Tabs extends View {
   init(_props, cx) {
+    // Observe interrupted restart receipts once after controller creation.
+    // This never submits a restart or stops a live agent.
+    cx.spawn(async () => {
+      try { await roleRestartCall(argv => exec(argv[0], argv.slice(1)), { op: 'startup' }); }
+      catch {} // Explicit Inspect retains the owner error; startup stays usable.
+    });
     watchRoleInstructions(cx);
     watchTerminalClipboard(cx,e=>toast({title:"Clipboard action failed",body:plainError(e),level:"error"}));
     watchBrowserTabs(cx, e => toast({ title: "Browser did not open", body: plainError(e), level: "error" }));
@@ -140,7 +148,10 @@ export default class Tabs extends View {
   close() { this.inboxWait?.dispose(); this.closeFeatures?.(); this.closeSwitches?.(); }
 
   render(cx) {
-    return inRender(() => this.draw(cx));
+    return inRender(() => {
+      scheduleTaskPanelReconcile(cx);
+      return this.draw(cx);
+    });
   }
 
   draw(cx) {
@@ -162,7 +173,7 @@ export default class Tabs extends View {
     // count on the tab. Shepherdr settings' "Red counts" off (shared "counts.red" false): none
     // here, nor on Tasks.
     const counts = shared("counts.red") !== false, greens = shared("counts.green") !== false;
-    const needs = counts ? countsByTab() : new Map(), readies = greens ? readyByTab() : new Map();
+    const needs = counts ? countsByTab() : new Map(), readies = greens ? readyByTab() : new Map(), operationTabs=operatingTabs();
     // Its "Tab bar" off (shared "tabbar.tabs" false): the bar keeps +, the panels and the window's
     // buttons (and its background work), without the tabs.
     const tabsShown = shared("tabbar.tabs") !== false;
@@ -177,14 +188,15 @@ export default class Tabs extends View {
         .on_mouse_up("left", () => {
           const from = this.pressed; this.pressed = null;
           if (from !== null && from !== i) run("tab.move", { id: shown[from].id, index: space.tabs.findIndex(x => x.id === c.id) + 1 });
+          else if (!space.machine && isCoordinatorTab(c.id)) openCoordinator(space, true, null, null, false, c.id);
           else run("tab.select", { id: c.id });
         })
         .on_mouse_down("right", (_e, cx) => { cx.stop_propagation(); openOverlay({ mod: "menu-tasks", kind: "popup", width: 236, height: menuHeight(c.id), props: { tab: "tab", target: { id: c.id, space: space.id }, right: this.right } }); })
         .when(Boolean(program?.icon), el => el.child(program.tint ? svg(program.icon).size(14).text_color(t.muted) : image(program.icon).size(14)))
         .child(div().max_w(170).truncate().child(c.zoomed ? `${name} Z` : name))
-        .when(c.status === "working", el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
+        .when(c.status === "working" || c.status === "blocked" && operationTabs.has(c.id), el => el.child(svg("mods/workspace-chrome/spinner.svg").size(12).flex_none().text_color(t.working).spin(900)))
         .when(needs.get(c.id) > 0 || readies.get(c.id) > 0, el => el.child(countBadge(needs.get(c.id), readies.get(c.id), c.active ? t.raised : t.chrome)))
-        .when(!(needs.get(c.id) > 0 || readies.get(c.id) > 0) && (c.status === "blocked" || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
+        .when(!(needs.get(c.id) > 0 || readies.get(c.id) > 0) && (c.status === "blocked" && !operationTabs.has(c.id) || c.status === "done"), el => el.child(div().size(6).rounded(3).bg(t[c.status])))
         .when(c.active, el => el.child(div().id(`close-${c.id}`).cursor_pointer().text_color(t.dim).on_mouse_down("left", stop).on_click((_e, cx) => { cx.stop_propagation(); closeTab(c.id); }).child(svg("mods/pane/close.svg").size(12))));
     };
     const root = layout(), sidebar = find(root, "sidebar"), w = window();

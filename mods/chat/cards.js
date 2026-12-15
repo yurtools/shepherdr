@@ -1,4 +1,3 @@
-import { approvalChecking } from "./native-requests.js";
 import { permissionFeedback } from "./core/permission-presentation.js";
 import { rememberedControls, adviceControl, cancelAdviceControl } from "./approval-cards.js";
 // The card that answers what Claude asks through the PermissionRequest hook (asks.js): a
@@ -14,7 +13,7 @@ import { rememberedControls, adviceControl, cancelAdviceControl } from "./approv
 
 import { div } from "gpui-kit";
 import { InputState } from "gpui-base";
-import { permissionStatus, INFORMATION_NOTE, allow, deny, answer, answers, annotationsOf, chatAbout, dismiss, release } from "./core/asks.js";
+import { permissionStatus, permissionActivity, INFORMATION_NOTE, DELEGATION_NOTE, allow, deny, answer, answers, annotationsOf, chatAbout, dismiss, release } from "./core/asks.js";
 
 // A card's first strip. opts: { who ("Claude", "HERD-12"), asks (false: what follows `who`
 // instead, e.g. "Kept"), dot (its color; default red), links ([ctl] at the right) }.
@@ -37,6 +36,7 @@ export class AskCards {
     this.states = new Map();
     // Asks whose long detail is unfolded ("Show all").
     this.open = new Set();
+    this.manual = new Map();
     // The questions card the keys go to (the last one pressed).
     this.keyed = null;
   }
@@ -46,6 +46,8 @@ export class AskCards {
   // link; default on), chatHint (what "Chat about this" says) }.
   strips(ask, opts = {}) {
     const w = ask.words;
+    if(w.terminalOnly)return [headStrip({who:opts.who,links:[...(opts.links??[]),...(opts.terminal!==false?[this.terminalLink(ask)]:[])]}),
+      {key:"title",kind:"title",text:"Answer in Terminal"},{key:"terminal-only",kind:"text",tone:"muted",text:"This question needs its original Terminal. No answer is stored in Chat."}];
     if (w.kind === "questions" && w.questions.length) return this.questions(ask, opts);
     const id = ask.id;
     const long = Boolean(w.detail) && longDetail(w.detail);
@@ -54,14 +56,24 @@ export class AskCards {
       ...(long ? [linkCtl(`ask-all-${id}`, open ? "Show less" : "Show all", () => { this.revision++; if (open) this.open.delete(id); else this.open.add(id); })] : []),
       ...(opts.terminal !== false ? [this.terminalLink(ask)] : []), this.dismissLink(ask)];
     const status = w.kind === "permission" ? ask.approval ?? permissionStatus(ask.req ?? {tool_name:'unknown'}, undefined) : null;
-    if(w.kind==="permission"&&!(ask.machine??this.host.machine?.())&&approvalChecking(status))return [
-      headStrip({who:opts.who,neutral:true,links:[]}),{key:"title",kind:"title",text:w.title},
-      {key:"status",kind:"status",text:status.text,state:status.state,attention:false}
-    ];
+    if(!opts.stale&&this.compactPermission(ask,status)) {
+      const controls = status.state === 'assistant' ? [linkCtl(`ask-decide-${id}`, 'Decide myself', () => {
+        this.manual.set(id,this.reviewKey(ask,status));this.revision++;
+      })] : [];
+      return [
+        headStrip({who:`${opts.who??'Agent'} · Approval`,asks:false,neutral:true,links:status.state==="checking"?[]:opts.links??[]}),
+        {key:"title",kind:"title",text:w.title},
+        {key:"status",kind:"status",text:status.text,state:status.state,attention:false},
+        ...(controls.length?[{key:'review-intervene',kind:'controls',ctls:controls}]:[])
+      ].map(s=>({...s,quiet:true}));
+    }
+    if(!opts.stale&&status?.state==='assistant'&&permissionActivity(status,ask.stale,ask.machine??this.host.machine?.()))
+      links.push(linkCtl(`ask-hide-decision-${id}`,'Hide controls',()=>{this.manual.delete(id);this.revision++;}));
     const out = [headStrip({ who: opts.who, links, ...(status ? { neutral: true } : {}) }), { key: "title", kind: "title", text: w.title }];
     if (status) {
       out.push({ key: "status", kind: "status", text: status.text, state: status.state, attention: status.attention });
       if (status.detail) out.push({ key: "status-detail", kind: "text", tone: "muted", text: status.detail });
+      if(status.state==='assistant'&&permissionActivity(status,ask.stale,ask.machine??this.host.machine?.()))out.push({key:'delegation-note',kind:'text',tone:'muted',text:DELEGATION_NOTE});
       if (status.advice) {
         const advice=status.advice, key=`advice-${id}`, expanded=this.open.has(key);
         out.push({key:'advice-summary',kind:'text',text:`Advice: ${advice.text}`});
@@ -93,7 +105,7 @@ export class AskCards {
       if(status&&!w.unread)ctls.push(adviceControl(ask,this.host));
       out.push({ key: "actions", kind: "controls", align: "start", ctls });
       if (status && !w.unread) out.push({key:'advice-wait',kind:'controls',ctls:[cancelAdviceControl(ask,this.host)]});
-      if(w.kind==='permission'&&(ask.machine??this.host.machine?.()))out.push({key:'advice-remote',kind:'text',tone:'muted',text:'Advice and Assistant review require the original machine’s compatible permission card.'});
+      if(w.kind==='permission'&&(ask.machine??this.host.machine?.()))out.push({key:'advice-remote',kind:'text',tone:'muted',text:'Advice and independent review require the original machine’s compatible permission card.'});
       const remembered=rememberedControls(ask,this.host);
       if(remembered.length){out.push({key:"rule-actions",kind:"controls",align:"start",ctls:remembered.slice(0,2)});out.push({key:"review-action",kind:"controls",align:"start",ctls:remembered.slice(2)});}
       if(status&&!w.unread)out.push({key:'information-note',kind:'text',tone:'muted',text:INFORMATION_NOTE});
@@ -101,10 +113,18 @@ export class AskCards {
     return out;
   }
 
+  reviewKey(ask,status) { return JSON.stringify([ask.requestHash??null,status.expires]); }
+
+  compactPermission(ask,status=ask.approval) {
+    return ask.words?.kind==='permission' && permissionActivity(status,ask.stale,ask.machine??this.host.machine?.()) &&
+      (status.state!=='assistant' || this.manual.get(ask.id)!==this.reviewKey(ask,status));
+  }
+
   // "Answer in terminal": a quiet link, always at the header's right.
   terminalLink(ask) {
     return {...linkCtl(`ask-terminal-${ask.id}`, "Answer in terminal", (cx) => {
-      if (ask.words.kind === "permission" && ask.req) this.host.reply(ask, release(), cx);
+      if (this.host.navigateTerminal) return this.host.navigateTerminal(ask, cx);
+      if (ask.words.kind === "permission" && ask.req || this.host.navAfterReply&&ask.words.kind==="questions") this.host.reply(ask, release(), cx);
       else { this.drop(ask); this.host.reply(ask, release(), cx); this.host.toTerminal(ask, cx); }
     }), permissionAction:"terminal"};
   }
@@ -115,7 +135,8 @@ export class AskCards {
   }
 
   dismiss(ask, cx) {
-    if (ask.words.kind !== "permission") this.drop(ask);
+    if(ask.words.terminalOnly)return;
+    if (ask.words.kind !== "permission" && !this.host.retainDraft) this.drop(ask);
     this.host.reply(ask, dismiss(ask.words.kind), cx);
   }
 
@@ -124,8 +145,10 @@ export class AskCards {
   // Per ask: the step shown, each question's picks, its "Other" words (and their box).
   state(ask) {
     let q = this.states.get(ask.id);
+    const revision=JSON.stringify([ask.requestHash??ask.req,ask.fileReceipt,ask.sourceEpoch,ask.binding,ask.inboxIdentity]);
+    if(q&&q.revision!==revision){this.drop(ask);q=null;}
     if (!q) {
-      q = { step: 0, picks: ask.words.questions.map(() => new Set()), other: ask.words.questions.map(() => null), boxes: [] };
+      q = { ask, revision, focused: new Set(), step: 0, picks: ask.words.questions.map(() => new Set()), other: ask.words.questions.map(() => null), boxes: [] };
       this.states.set(ask.id, q);
     }
     return q;
@@ -145,7 +168,8 @@ export class AskCards {
   // Forgets an ask's state (its "Other" boxes too): when it's answered or gone.
   drop(ask) {
     const q = this.states.get(ask.id);
-    if(q||this.open.has(ask.id))this.revision++;
+    if(q||this.open.has(ask.id)||this.manual.has(ask.id))this.revision++;
+    this.manual.delete(ask.id);
     for (const b of q?.boxes ?? []) b?.release();
     this.states.delete(ask.id);
     this.open.delete(ask.id);
@@ -154,8 +178,16 @@ export class AskCards {
 
   // Drops the state of asks no longer there.
   keep(ids) {
-    for (const id of [...this.states.keys(), ...this.open]) if (!ids.includes(id)) this.drop({ id });
+    for (const id of [...this.states.keys(), ...this.open, ...this.manual.keys()]) if (!ids.includes(id)) this.drop({ id });
     if (this.keyed && !ids.includes(this.keyed.id)) this.keyed = this.keyedFrame = null;
+  }
+
+  // Observe actual InputState focus and the question keyboard sink, not a
+  // remembered pointer press. The host filters questions no longer displayed.
+  hasFocus(current = () => true) {
+    if (this.keyed && current(this.keyed) && this.focus?.is_focused?.()) return true;
+    for (const q of this.states.values()) if (q.focused.size && current(q.ask)) return true;
+    return false;
   }
 
   // The own-request reader replaces its objects on a status refresh. Keep
@@ -174,17 +206,17 @@ export class AskCards {
   // them as its "Other" answer (the others keep their picks); a permission, a plan, or several
   // questions still open are declined with them, so the agent reads what the person said.
   replyWith(ask, text, cx) {
+    if(this.compactPermission(ask)||ask.words.terminalOnly)return false;
     if (ask.words.kind === "questions") {
       const q = this.state(ask);
       const open = ask.words.questions.filter((_, i) => !this.answerOf(ask, q, i));
       if (open.length === 1) {
         const map = Object.fromEntries(ask.words.questions.map((qq, i) => [qq.text, this.answerOf(ask, q, i) || text]));
-        this.drop(ask);
-        this.host.reply(ask, answers(ask.req, map), cx);
-        return;
+        if (!this.host.retainDraft) this.drop(ask);
+        return this.host.reply(ask, answers(ask.req, map), cx);
       }
     }
-    if (ask.words.kind !== "permission") this.drop(ask);
+    if (ask.words.kind !== "permission" && !this.host.retainDraft) this.drop(ask);
     return this.host.reply(ask, deny(`The person didn't use the card and wrote in the chat instead: ${text}`), cx);
   }
 
@@ -192,13 +224,14 @@ export class AskCards {
     const q = this.state(ask);
     if (!this.done(ask, q)) return;
     const map = Object.fromEntries(ask.words.questions.map((qq, i) => [qq.text, this.answerOf(ask, q, i)]));
-    this.drop(ask);
+    if (!this.host.retainDraft) this.drop(ask);
     this.host.reply(ask, answers(ask.req, map, annotationsOf(ask.words, map)), cx);
   }
 
   // A press on one of this ask's strips: its card takes the keys (Esc; a questions card's arrows,
   // Tab, digits too).
   pressed(ask, plan = null) {
+    if(this.compactPermission(ask))return;
     this.keyed = ask;
     this.keyedFrame = plan ? {owner: plan.owner, scope: plan.scope} : null;
     this.focus.focus();
@@ -211,6 +244,7 @@ export class AskCards {
   }
 
   key(ask, e, cx) {
+    if(this.compactPermission(ask)||ask.words.terminalOnly)return;
     if (e.key === "escape") { cx.stop_propagation(); this.dismiss(ask, cx); cx.notify(); return; }
     if (ask.words.kind !== "questions" || !ask.words.questions.length) return;
     const w = ask.words, q = this.state(ask), n = w.questions.length;
@@ -247,7 +281,12 @@ export class AskCards {
     const q = this.state(ask);
     q.other[i] = q.other[i] ?? "";
     if (!ask.words.questions[i].multi) q.picks[i] = new Set();
-    if (!q.boxes[i]) { q.boxes[i] = InputState.new({ placeholder: "Your answer" }); q.boxes[i].on("change", (_e, cx) => {this.revision++;cx.notify();}); }
+    if (!q.boxes[i]) {
+      q.boxes[i] = InputState.new({ placeholder: "Your answer" });
+      q.boxes[i].on("change", (_e, cx) => {this.revision++;cx.notify();});
+      q.boxes[i].on("focus", (_e, cx) => { q.focused.add(i); cx.notify(); });
+      q.boxes[i].on("blur", (_e, cx) => { q.focused.delete(i); cx.notify(); });
+    }
     const box = q.boxes[i];
     cx.timer.after(0, () => box.focus());
   }
@@ -288,7 +327,7 @@ export class AskCards {
       out.push({ key: `q${step}-other`, kind: "option", gap: 2, on: q.other[step] !== null, multi: qq.multi, label: "Other…", fn: (cx) => this.openOther(ask, step, cx) });
       if (q.other[step] !== null) out.push({ key: `q${step}-box`, kind: "input", gap: 2, indent: 32, state: q.boxes[step] ?? null, placeholder: "Your answer" });
       out.push({ key: `q${step}-chat`, kind: "option", gap: 2, label: "Chat about this", desc: opts.chatHint ?? "Or type your answer below.",
-        fn: (cx) => { this.drop(ask); this.host.reply(ask, chatAbout(), cx); this.host.chatAbout(ask, cx); } });
+        fn: (cx) => { if (this.host.navigateChat) return this.host.navigateChat(ask, cx); if(!this.host.retainDraft)this.drop(ask); this.host.reply(ask, chatAbout(), cx); if(!this.host.navAfterReply)this.host.chatAbout(ask, cx); } });
       if (many && (step < n - 1 || shown >= 0)) out.push({ key: `next${step}`, kind: "controls", align: "end", gap: 4, ctls: [{ id: `q-next-${id}-${step}`, label: "Next", look: "plain", fn: () => this.go(ask, step + 1) }] });
     }
     if (!many || step === n) {

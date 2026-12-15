@@ -31,6 +31,10 @@ RECIPE.md, preview.png   the herdr.dev listing (repo topic herdr-layout)
 - Nothing personal: no absolute home paths (use `home()`, `appHome()`, `$HOME`), no machine or account names, no
   live terminal or artifact ids in the layout. `test/test_repo.py` checks.
 - Version: `VERSION` in `bin/shepherdr`, the top of `CHANGELOG.md`, `RECIPE.md` and the README say the same.
+- Generated `hc run --name` values must fit the core’s 1–32 lowercase ASCII character contract. Use
+  Python `base.terminal_name` (also applied by the common agent launcher) or JS `boundedTerminalName`
+  before recording or starting a generated terminal. Valid names stay unchanged; overlong names retain
+  a readable prefix and deterministic suffix. Keep the full identity in labels and receipts, not the name.
 
 ## Ordinary task review
 
@@ -72,6 +76,14 @@ the receipt; the next click requests the reverse switch normally.
 The legacy Feature catalog has no atomic view CAS, and the host has no
 conditional, atomic pane replacement or keep target; the checks are refusal
 fences, not guarantees against a simultaneous external host mutation.
+An explicit retry can retire a completed replacement receipt when that pane
+has disappeared, only after verifying the unchanged original sole pane,
+geometry, agent lifetime, Feature binding and slot. Herdr 0.1.20's local
+Chat-mod split completes synchronously and returns `{pane}` without `pending`;
+the controller recognizes this response and the equivalent older receipts.
+Pending keep operations, lost acknowledgements and other unknown completions
+remain observation-only. Startup never replays a switch or clears its receipt
+merely because it is old.
 Account/session metadata may be absent for an ordinary newly started agent;
 the switch never resumes or launches it to infer a session.
 
@@ -110,6 +122,54 @@ existing conditional layout-file update, reload observation and exact worker
 checks. A superseded request cannot publish its pointer or focus; a CAS already
 in flight can finish on the hidden block and is never authority to show it.
 The reader, permission presentation and task action authority are unchanged.
+
+Native Worker Chat retains its verified history, draft and viewport when a
+refresh fails. The refresh notice includes the actual read error, and request
+decisions remain disabled until a successful verified read. A first read with no
+verified history, a preparation failure or a render failure keeps the existing
+Terminal fallback. No read failure launches or restarts an agent.
+
+`workspace.view-diagnostics` in native shared state retains at most 32 bounded
+observations: cold/recovered Chat reads, Chat description preparation, explicit
+view switches and failures. Read milestones separate discovery, projection,
+parsing and byte verification; switch milestones separate admission, placement,
+retirement and structural confirmation. `description-ready` is a JavaScript
+description milestone, not proof of a painted native frame. Healthy equal reads
+do not publish diagnostics; repeated identical failures are coalesced for one
+minute. Switch observations also aggregate count, total duration and maximum
+duration for at most 16 fixed operation labels, separating core metadata,
+layout reads and Feature binding helpers. Durations include callback scheduling.
+Entries exclude command arguments, tool payloads and account credentials.
+
+An explicit switch retry can retire an obsolete receipt only when the host
+reported completed placement, the replacement is absent from both native and
+owner-document inventories, and the original sole pane, owner, geometry and
+Feature bindings still agree. Pending, lost and legacy unknown completions stay
+observation-only; a controller reload does not replay them automatically.
+For a completed Terminal-to-Chat split that disappeared before retirement,
+the explicit retry also recognizes this exact attempt's partial Chat label,
+Feature position and slot writes. It restores the verified original bindings
+through their existing APIs, without placing another pane, and asks for another
+Chat click. Foreign owners, folders, slots and geometry still refuse recovery.
+Feature reads are checked against current selection before ownership writes;
+read-only geometry RPCs have a bounded ten-second budget for loaded owners.
+An error-only structural response also remains uncertain: the host may have
+applied the command before reporting an error. It never authorizes another
+placement or retirement without an observed completion.
+
+Switching spaces retains the selected Task Chat's entity, prepared transcript,
+draft and viewport. The body keeps at most four Chats (one selected task per
+space); older entries are released. A closed task view, removed space, changed
+worker lifetime or explicit Chat retry retires the old entry. Inactive retained
+Chats pause their read loops and ignore commands and retained interaction
+handlers. Closing the body releases both the visible and cached Chats.
+The persistent tab bar reconciles the outer Tasks stack on a space change,
+including when the task header is hidden behind the list. Returning selects
+that space's open task without a new opening generation; an explicitly closed
+task stays closed. `test/native/task-routing.test.ts` covers this path.
+`test/native/task-chat-loading.test.ts` exercises the actual reader on a space
+round trip and checks that returning needs no extra transcript read. These
+fixtures do not establish native paint or real keyboard routing.
 
 Run `bun test test/native/native-switch.test.ts` and
 `bun test test/native/task-mode-switch.test.ts` in separate processes for
@@ -584,8 +644,12 @@ the mutable tail and other replay state are copied before applying the
 suffix. A rewritten/dropped prefix or an earlier page rebuilds from the
 retained records. Long reconstruction yields after bounded record batches;
 a yielded read rechecks the retained byte receipt before committing.
-Native sub-readers keep their original scheduling. The existing per-reader
-read lane, source/session fences and page record budgets still apply.
+Native conversation replay yields after at most 256 records/own-message IDs or
+a three-millisecond cooperative time target, checked after each iteration. This amortizes native wakeups
+for cheap records; expensive records still yield promptly. A single record can
+exceed the target. Each yield rechecks scope/closure before publication. The
+existing per-reader read lane, source/session fences and page record budgets
+still apply.
 
 Compat indexes the current task snapshot by exact recorded owner,
 machine/folder and task ID, including ambiguous ref handling. Its prepared

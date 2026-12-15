@@ -11,6 +11,28 @@ process.env.HERDR_TASK_SETTINGS = file;
 const { Settings } = await import("./settings.ts");
 const CORE: any = await import("../core/settings.js");
 
+test('web settings consume the complete assigned bundle and keep its role edits in Profiles', async () => {
+  const previous = readFileSync(file);
+  const scope = { id: 'peer/sp', name: 'Linked', machine: 'peer', folder: '/repo' };
+  const worker = { agent: 'codex', profile: 'account', installation: 'registered', model: 'worker-model' };
+  const profile = { name: 'Shared', roles: { coordinator: null, feature: null, worker, reviewer: null }, approvals: { worker: 'assistant' } };
+  const settings = { everywhere: { roleProfile: 'shared', reviewer: { agent: 'claude' } }, spaces: { [scope.id]: { roleProfile: 'shared' } }, roleProfiles: { shared: profile } };
+  try {
+    writeFileSync(file, JSON.stringify(settings));
+    const s = new Settings();
+    s.start();
+    expect(s.role(scope.id, 'worker')).toEqual(worker);
+    expect(s.role(scope.id, 'reviewer')).toBeNull();
+    expect(s.approvalSelections(scope.id)).toMatchObject({ values: { mode: 'manual', worker: 'assistant' }, profileName: 'Shared' });
+    expect(() => s.set('role.worker', null, scope.id, scope)).toThrow('assigned Agent Profile');
+    expect(() => s.set('approvals.worker', 'manual', scope.id, scope)).toThrow('assigned Agent Profile');
+    const { pushBody } = await import('./settings.ts');
+    expect(JSON.parse(pushBody(settings, 'peer'))).toMatchObject({ spaces: { sp: { roleProfile: 'shared' } }, roleProfiles: { shared: profile } });
+  } finally {
+    writeFileSync(file, previous);
+  }
+});
+
 test("the Tasks rows say the window's words, and a change keeps the rest of the file", () => {
   const s = new Settings();
   s.start();
@@ -276,4 +298,22 @@ test('deferred linked role push refuses a replacement core before touching its s
  const run=(owner:string)=>Bun.spawnSync(['sh','-c',script,'role-push',after,owner],{env:{...process.env,SHEP_SETTINGS:target}});
  expect(run('old-core').exitCode).not.toBe(0);expect(readFileSync(target,'utf8')).toBe(before);
  expect(run('new-core').exitCode).toBe(0);expect(readFileSync(target,'utf8').trim()).toBe(after);
+});
+
+test('named installations and Claude profiles remain exact through space inheritance, with provider-neutral approval intent',()=>{
+ const s=new Settings();s.start();
+ const scope={id:'registry-space',name:'Registry space',machine:null,folder:'/registry-fixture'};
+ const pick={agent:'claude',profile:'named-claude',installation:'alt-claude',model:'fixture-model',effort:'high'};
+ s.set('role.coordinator',JSON.stringify(pick),'registry-space',scope);
+ expect(s.role(scope.id,'coordinator')).toMatchObject(pick);
+ expect(s.role(scope.id,'feature')).toMatchObject({agent:'claude',profile:'named-claude',installation:'alt-claude'});
+ s.set('role.feature',JSON.stringify({agent:'codex',model:'another'}),scope.id,scope);
+ expect(s.role(scope.id,'feature')).not.toHaveProperty('profile');
+ expect(s.role(scope.id,'feature')).not.toHaveProperty('installation');
+ s.set('approvals.mode','codex-review');
+ s.set('approvals.worker','assistant',scope.id,scope);
+ expect(s.approvalSelections(scope.id)).toMatchObject({values:{mode:'codex-review',worker:'assistant'},own:{worker:true},roles:{coordinator:pick}});
+ s.set('approvals.worker',null,scope.id,scope);
+ expect(s.approvalSelections(scope.id).own.worker).toBe(false);
+ expect(()=>s.set('approvals.mode','auto-bypass')).toThrow('Invalid approval mode');
 });

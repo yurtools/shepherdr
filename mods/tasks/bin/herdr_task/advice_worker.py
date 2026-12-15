@@ -13,11 +13,12 @@ from . import admission
 
 from . import advice_evidence as E
 from . import launch, settings, agents, sessions
-from .base import guard, Fail
+from .base import guard, Fail, terminal_name
 from .scheduler import SCHEDULER
 
 LABEL = 'herdr.advice'
 HC_LIMIT = 8
+TRANSCRIPT_BYTES = 1024 * 1024
 FIELDS = E.FIELDS
 
 
@@ -26,7 +27,7 @@ class Unavailable(Fail):
 
 
 def name(attempt):
-    return 'advice-' + attempt[:24]
+    return terminal_name('advice-' + attempt[:24])
 
 
 def brief(req, attempt):
@@ -55,7 +56,7 @@ def hc(*args):
         return None
 
 
-@admission.guard('advice-launch', 'advice')
+@admission.guard('advice-launch', 'advice', launch=True, scope=lambda job, *args, **kwargs: 'advice:' + job['attempt'])
 def start(job, ctx, req):
     """Fresh worker, using the originating space's normal Worker settings.
     There is no task record, original task label, browser identity or approval
@@ -73,6 +74,9 @@ def start(job, ctx, req):
         pick = settings.worker_pick(store, {}, space)
         if pick.get('agent') not in ('codex', 'claude') or pick.get('argv'):
             raise Fail('Advice needs a configured fresh Claude or Codex worker.')
+        bound=settings.selected_registry(pick)
+        if bound and not bound['capabilities']['chat']:
+            raise Fail('Advice needs a verified transcript adapter.')
         argv = settings.bind_account(settings.argv_for(pick))
         kind = settings.agent_key(argv)
         settings.validate_account(argv)
@@ -87,7 +91,7 @@ def start(job, ctx, req):
         guard(call)
     except (Fail, OSError, ValueError, TypeError, KeyError) as error:
         raise Unavailable('Advice worker is unavailable.') from error
-    admission.dispatching()
+    admission.dispatching(scope="advice:" + job["attempt"])
     r = subprocess.run(call, capture_output=True, text=True, timeout=HC_LIMIT)
     try:
         address = json.loads(r.stdout).get('address')
@@ -109,11 +113,11 @@ def matches(job, meta):
             (not job.get('address') or job['address'] == meta['address']))
 
 
-def inspect(job):
+def inspect_matching(job, label, lookup, matches_worker):
     """None = core unavailable/ambiguous, {} = absent, record = exact worker.
     Query the unique attempt label, not a current owner or whichever pane has focus.
     """
-    listing = hc('ls', '--label', f'{LABEL}={job["attempt"]}')
+    listing = lookup('ls', '--label', f'{label}={job["attempt"]}')
     if not isinstance(listing, dict) or not isinstance(listing.get('terminals'), list):
         return None
     rows = listing['terminals']
@@ -121,8 +125,12 @@ def inspect(job):
         return {}
     if len(rows) != 1 or not isinstance(rows[0], dict) or not re.fullmatch(r'[\w.-]+', str(rows[0].get('address', ''))):
         return None
-    meta = hc('get', rows[0]['address'])
-    return meta if isinstance(meta, dict) and matches(job, meta) else None
+    meta = lookup('get', rows[0]['address'])
+    return meta if isinstance(meta, dict) and matches_worker(job, meta) else None
+
+
+def inspect(job):
+    return inspect_matching(job, LABEL, hc, matches)
 
 
 def stop(job, meta):
@@ -130,20 +138,18 @@ def stop(job, meta):
         hc('kill', meta['address'])
 
 
-# The normal chat reader can skip malformed or partial rows for display.
-# Advice must not silently skip a row that might change the user or turn.
+# Advice is a fresh single turn, not a sliding chat-display window. Long
+# startup context or reasoning must not evict the original prompt, and a tail
+# alone cannot rule out another earlier turn. Read the whole bounded recording
+# or reject it; never attach a result after skipping unverified earlier rows.
 def transcript_rows(log):
     try:
         with open(log, 'rb') as stream:
-            stream.seek(0, 2)
-            end = stream.tell()
-            at = max(0, end - 65536)
-            stream.seek(max(0, at - 1))
-            data = stream.read(end - max(0, at - 1))
+            data = stream.read(TRANSCRIPT_BYTES + 1)
     except OSError:
         return None
-    if at:
-        data = data.split(b'\n', 1)[-1] if b'\n' in data else b''
+    if len(data) > TRANSCRIPT_BYTES:
+        raise ValueError('Advice recording exceeds the read budget')
     if not data.endswith(b'\n'):
         return None  # writer may still be appending the last record
     rows = [json.loads(line, object_pairs_hook=unique_object) for line in data.splitlines() if line.strip()]
@@ -193,7 +199,7 @@ def unique_object(pairs):
     return value
 
 
-def result(log, attempt, session=None):
+def marked_reply(log, attempt, session=None, marker_label="Advice assignment marker:", *, expected_prompt=None, strict=False):
     """Read the first marked assignment, not a subsequent or partial turn.
 
     Modern Codex records real prompts in response items (sometimes alongside
@@ -205,7 +211,8 @@ def result(log, attempt, session=None):
     rows = transcript_rows(log)
     if rows is None:
         return None
-    marker = f'Advice assignment marker: {attempt}'
+    marker = f'{marker_label} {attempt}'
+    session_seen = False
     prompt = None
     prompt_formats = set()
     reply = None
@@ -221,6 +228,35 @@ def result(log, attempt, session=None):
         if session and ((kind == 'session_meta' and payload.get('id') != session) or
                         (row.get('sessionId') is not None and row['sessionId'] != session)):
             return None
+        if session and ((kind == 'session_meta' and payload.get('id') == session) or row.get('sessionId') == session):
+            session_seen = True
+        # A reviewer cannot read through any tool evidence (including before
+        # the prompt), or treat an unfamiliar response item as inert context.
+        if strict:
+            if kind == 'response_item' and subtype not in ('message', 'reasoning'):
+                return None
+            if kind == 'event_msg' and subtype not in (
+                'task_started','task_complete','turn_aborted','user_message',
+                'agent_message','agent_reasoning','token_count','context_compacted','warning',
+            ):
+                return None
+            message = row.get('message')
+            content = message.get('content') if isinstance(message, dict) else None
+            if ('tool' in str(kind).lower() or isinstance(content, list) and any(
+                not isinstance(item, dict) or item.get('type') not in ('text','thinking','redacted_thinking')
+                for item in content
+            )):
+                return None
+        if prompt_formats == {'claude'}:
+            # The display reader intentionally discards tool content. Advice
+            # cannot ignore a tool use/result and attach a later plain reply.
+            message = row.get('message')
+            content = message.get('content') if isinstance(message, dict) else None
+            if (kind in ('tool_use', 'tool_result') or
+                    isinstance(content, list) and any(isinstance(item, dict) and
+                    isinstance(item.get('type'), str) and item['type'].endswith(('tool_use', 'tool_result'))
+                    for item in content)):
+                return None
         if kind == 'event_msg':
             if subtype == 'task_started':
                 if turn is not None or prompt is not None or closed:
@@ -232,9 +268,9 @@ def result(log, attempt, session=None):
                 ended = payload.get('turn_id')
                 if subtype == 'turn_aborted' or closed or not isinstance(ended, str) or not ended:
                     return None
-                # Legacy user_message has no native turn ID. If its start
-                # fell out of the tail, the sole marked prompt and core's
-                # first completed turn still bind it to this completion.
+                # Legacy user_message may omit a native turn start/ID. The
+                # sole marked prompt and core's first completed turn still
+                # bind it to this completion.
                 if turn is None and 'event' in prompt_formats:
                     turn = ended
                 if ended != turn:
@@ -256,9 +292,9 @@ def result(log, attempt, session=None):
             if user is None:
                 continue
             modern = True
-            # The 64 KiB tail can begin after task_started (large startup
-            # context). A real prompt's native turn ID plus its matching
-            # completion still proves the boundary, with core at turn 1.
+            # Some recordings omit a separate task_started event. A real
+            # prompt's native turn ID plus its matching completion still
+            # proves the boundary, with core at turn 1.
             info = payload.get('internal_chat_message_metadata_passthrough')
             if turn is None and info is not None:
                 turn = info['turn_id']
@@ -276,8 +312,8 @@ def result(log, attempt, session=None):
                         prompt_formats | {form} != {'event', 'response'}):
                     return None
             else:
-                markers = [line for line in user.splitlines() if line.startswith('Advice assignment marker:')]
-                if markers != [marker]:
+                markers = [line for line in user.splitlines() if line.startswith(marker_label)]
+                if markers != [marker] or expected_prompt is not None and user != expected_prompt:
                     return None
                 prompt = user
             prompt_formats.add(form)
@@ -313,10 +349,17 @@ def result(log, attempt, session=None):
             if closed or reply is not None:
                 return None
             reply = text
-    if not reply or (turn is not None or modern and 'event' not in prompt_formats) and not closed:
+    if not reply or strict and not session_seen or (turn is not None or modern and 'event' not in prompt_formats) and not closed:
         return None
     if len(reply) > 4096:
-        raise ValueError('Oversized advice')
+        raise ValueError('Oversized assignment reply')
+    return reply
+
+
+def result(log, attempt, session=None):
+    reply = marked_reply(log, attempt, session)
+    if reply is None:
+        return None
     value = json.loads(reply, object_pairs_hook=unique_object)
     if not isinstance(value, dict) or set(value) != set(FIELDS) or any(
             not isinstance(value[k], str) or not value[k].strip() or len(value[k]) > 600 for k in FIELDS):
@@ -348,5 +391,6 @@ def observe(job, meta):
     pid = (meta.get('foreground') or {}).get('pid')
     if not pid or not agents.agent_running(meta):
         raise ObservationFailure('worker-ended')
-    session, log = sessions.session_of(pid)
+    bound=settings.observed_registry(meta)
+    session,log=sessions.session_of(pid,strict=True,kind=bound['agent'],home=bound['home']) if bound else sessions.session_of(pid)
     return result(log, job['attempt'], session) if session and log else None

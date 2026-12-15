@@ -46,14 +46,14 @@ const tone = (t, k) => ({ dim: t.dim, muted: t.muted, red: red(), fg: t.foregrou
 // What a strip's height depends on (main.js key()).
 export function sig(s) {
   const n = (v) => String(v ?? "").length;
-  return `${s.kind}.${s.gap ?? ""}.${n(s.text)}.${n(s.who)}.${(s.links ?? []).length}.${s.lines?.length ?? ""}.${s.clip ?? ""}.${n(s.label)}.${n(s.desc)}.${n(s.answer)}.${s.tag ? 1 : 0}.${(s.ctls ?? []).length}`
+  return `${s.quiet?"quiet.":""}${s.kind}.${s.gap ?? ""}.${n(s.text)}.${n(s.who)}.${(s.links ?? []).length}.${s.lines?.length ?? ""}.${s.clip ?? ""}.${n(s.label)}.${n(s.desc)}.${n(s.answer)}.${s.tag ? 1 : 0}.${(s.ctls ?? []).length}`
     + (s.kind === "permission-controls" ? s.ctls.map(c => `:${c.width}`).join("") : s.kind === "permission-space" ? `:${s.height}` : "");
 }
 
 // One strip, in the card's frame. first / last: whether it draws the card's top / bottom edge.
 export function strip(t, s, first, last, pre = "") {
-  const frame = v_flex().w_full().bg(t.surface).border_1().border_color(t.border).px(CARD_PAD)
-    .pt(first ? 10 : s.gap ?? 8).pb(last ? 10 : 0)
+  const frame = v_flex().w_full().bg(s.quiet?t.background:t.surface).border_1().border_color(s.quiet?t.background:t.border).px(CARD_PAD)
+    .pt(first ? s.quiet?4:10 : s.gap ?? (s.quiet?3:8)).pb(last ? s.quiet?4:10 : 0)
     .when(!first, (el) => el.border_t(0)).when(!last, (el) => el.border_b(0))
     .when(first, (el) => el.rounded_t(RADIUS.card)).when(last, (el) => el.rounded_b(RADIUS.card));
   return frame.child(body(t, s, pre));

@@ -6,6 +6,8 @@
 // The web follows the device's light or dark (the window follows Herdr's theme): no page of its own here. A phone
 // lists the pages in one rounded group, as iOS's Settings does, and a tap pushes one over the list; a wider screen
 // keeps the list down its side.
+import { AgentCatalogPanel } from './screens/AgentCatalog.tsx'
+import { ApprovalSettings } from './screens/ApprovalSettings.tsx'
 import clsx from 'clsx'
 import { ModelButton, openRole } from './screens/Role.tsx'
 import { MachineDetails } from './MachineDetails.tsx'
@@ -619,13 +621,13 @@ function Control({ row, phone, set, edit, level }: { row: SettingRow; phone: boo
   const action = row.key in registry.settingActions
   // a role's agent: the window's model button, and on Everywhere "Use other CLI" (a set Reviewer) and Edit
   // instructions (the file every agent of the role is told first)
-  if (row.agent) {
+  if (row.agent || row.file) {
     const role = row.key.split('.')[1]
     const told = ST.ROLES.find((r: { id: string }) => r.id === role)?.told ?? row.label
     return (
       <span className="flex max-w-full flex-wrap items-center justify-end gap-1.5">
-        <ModelButton row={row} level={level ?? 'all'} />
-        {row.agent.other ? <Ghost onClick={() => set(null as unknown as string)}>{ST.USE_OTHER_CLI}</Ghost> : null}
+        {row.agent ? <ModelButton row={row} level={level ?? 'all'} /> : <span className="text-sm text-fg2">{shown(row.value)}</span>}
+        {row.agent?.other ? <Ghost onClick={() => set(null as unknown as string)}>{ST.USE_OTHER_CLI}</Ghost> : null}
         {row.file ? <Ghost onClick={() => openRole({ kind: 'file', role, title: told, file: row.file! })}>{ST.EDIT_INSTRUCTIONS}</Ghost> : null}
       </span>
     )
@@ -674,7 +676,7 @@ function CopyButton({ text }: { text: string }) {
 }
 
 /** a value set here that is what the row would follow anyway unsets it: it follows again */
-const follows = (row: SettingRow, value: string) => (row.inherits && value === row.inherits.value ? null : value)
+const follows = (row: SettingRow, value: string) => (row.key !== 'backup.agent' && row.inherits && value === row.inherits.value ? null : value)
 
 /** the rows whose few short choices sit side by side, as the window's segmented controls */
 const SEGMENTS = new Set(['notify', 'tasks.merge', 'tasks.review_rounds', 'tasks.must_fix', 'tasks.archive_after', 'autopilot.events'])
@@ -749,6 +751,8 @@ function PageBody({ page, phone, set, refused, clear, hint }: { page: Page; phon
       </div>
       {page.vault && page.level ? <SecretsPage level={page.level} page={page} phone={phone} /> : null}
       {page.View ? <page.View phone={phone} /> : null}
+      {page.name === 'Agents' && page.level === 'all' ? <button type="button" className="text-sm text-accent" onClick={()=>setUI({settings:{section:0,agentManager:true}})}>Manage agent profiles…</button> : null}
+      {page.name === 'Agents' && page.level ? <ApprovalSettings key={page.level} level={page.level} roleKey={JSON.stringify(page.rows.filter(r=>r.agent).map(r=>r.agent?.sel))} /> : null}
       {groups.map(({ name, rows }, g) => {
         const Group = name === 'Access and limits' ? 'details' : 'div'
         // a machine's block (Settings › Machines): its name, then its health and plans, then its rows
@@ -1103,7 +1107,14 @@ function SecretsPage({ level, page, phone }: { level: string; page: Page; phone:
   )
 }
 
-export default function Settings() {
+export default function Settings(){
+  const manager=useUI(u=>u.settings?.agentManager===true)
+  return manager?<div className="fixed inset-0 z-20 flex items-center justify-center bg-black/35 p-3"><div className="max-h-[90dvh] w-full max-w-3xl overflow-y-auto rounded-box bg-bg p-4 shadow-dialog">
+    <div className="mb-3 flex items-center justify-between"><h2 className="font-semibold">Agents</h2><button type="button" className="rounded-row border border-line px-3 py-1" onClick={()=>setUI({settings:null})}>Close</button></div><AgentCatalogPanel/>
+  </div></div>:<RoleSettings/>
+}
+
+function RoleSettings() {
   const ui = useUI()
   const snap = useSnap()!
   const s = ui.settings!

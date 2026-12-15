@@ -231,7 +231,7 @@ export interface UI {
   lists: Lists
   /** the section shown (null: a phone's list of them), and the level of defaults it edits (a place id: all, m:…, p:…;
    *  none: the place it was opened from) */
-  settings: { section: number | null; level?: string } | null
+  settings: { section: number | null; level?: string; agentManager?:boolean } | null
   drawer: boolean
   /** the wide screen's sidebar widths, and whether places shows (sidebars.ts) */
   sidebars: Sidebars

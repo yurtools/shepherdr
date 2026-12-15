@@ -160,7 +160,7 @@ test('cancel is shared by exact request and attempt, not a component lifetime',(
  expect(f.j.begin(key,'cancel-advice',next)).not.toBeNull();
 });
 
-test('Ask Assistant receipt with unchanged human status is not a review acknowledgment',()=>{
+test('Delegate decision receipt with unchanged human status is not a review acknowledgment',()=>{
  const f=fixture(),review=f.j.begin(key,'review',person);
  f.j.finish(review,'delivered');f.see();
  expect(permissionFeedback(f.entry(),'decision')).toContain('checking request status');

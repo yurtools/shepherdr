@@ -8,6 +8,10 @@ test('native and hc statuses have the same meaning',()=>{
  expect(featureActivity(feature,[owner({state:'working'})]).state).toBe('working');
  expect(featureActivity(feature,[owner('working')]).label).toBe('Working');
 });
+test('a resumed agent without a status report is idle while a retained shell stays paused',()=>{
+ expect(featureActivity(feature,[{...owner(null),foreground:{name:'codex',pid:42}}]).label).toBe('Idle');
+ expect(featureActivity(feature,[{...owner(null),foreground:{name:'bash',pid:43}}]).label).toBe('Paused');
+});
 test('a waiting or absent owner does not pause its working workers',()=>{
  for(const all of [[owner('done'),worker('working')],[worker('working')]])
   expect(featureActivity(feature,all)).toEqual({state:'working',label:'Working · 1 worker',workers:1});

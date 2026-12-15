@@ -32,10 +32,10 @@ mock.module('herdr',()=>fakeHerdr({theme:()=>theme,settings:()=>({}),props:()=>d
  if(bin==='sh'){reads.push(['progress',c.t]);return c.read(lag,{code:0,stdout:progressClosed?'closed\n':`req\t${JSON.stringify(req)}\n`,stderr:''});}
  if(bin!=='python3'||!args[0].endsWith('/approval-policy.py'))throw Error('Unexpected fixture command');
  const cmd=args[1],space=args.includes('--space')?args[args.indexOf('--space')+1]:'',id=args.includes('--id')?args[args.indexOf('--id')+1]:null;
- if(['revoke','clear-history','grant','history-grant'].includes(cmd)){actions.push([cmd,...args]);return c.read(lag,reply({ok:true,action:'wait',pending_stages:true}));}
+ if(['revoke','clear-history','grant','source-grant','history-grant'].includes(cmd)){actions.push([cmd,...args]);return c.read(lag,reply({ok:true,action:'wait',pending_stages:true}));}
  reads.push([cmd,c.t,space,id]);
- if(cmd==='inspect'||cmd==='history-inspect')return c.read(lag,reply(info));
- if(cmd==='preview'||cmd==='history-preview')return c.read(lag,reply({valid:true,coverage:'Only this exact fixture action.'}));
+ if(cmd==='rule-source'||cmd==='source-inspect'||cmd==='history-inspect')return c.read(lag,reply(info));
+ if(cmd==='source-preview'||cmd==='history-preview')return c.read(lag,reply({valid:true,coverage:'Only this exact fixture action.'}));
  if(cmd==='observe-request')return c.read(lag,reply({complete:true,request_hash:hash,context:info.context}));
  if(!['list','history','observe-rules','observe-history'].includes(cmd))throw Error('Unexpected fixture command');
  const kind=cmd==='list'||cmd==='observe-rules'?'rules':'history';
@@ -50,7 +50,7 @@ mock.module('herdr',()=>fakeHerdr({theme:()=>theme,settings:()=>({}),props:()=>d
 }}));
 const {default:Approvals}=await import('../../mods/workspace-approvals/main.js');
 const baseline=!('refreshList' in Approvals.prototype);
-beforeEach(()=>{c=new Clock();lag=30;dialog={mode:'rules',space:'A',overlay:'fixture'};ruleRows=Array.from({length:120},(_,i)=>rule(i));historyRows=[history(1),history(2)];state=new Map();reads=[];actions=[];failure=null;store=['/fixture/approvals','1','2'];revision='a'.repeat(64);info={context:{...context},command:'git status',tool:'Bash',words:['git','status'],stages:[['git','status']],stage:0,suggested_prefix:'git status',request_hash:hash};preparations=0;rowBuilds=0;progressClosed=false;Date.now=()=>wall+c.t;});
+beforeEach(()=>{c=new Clock();lag=30;dialog={mode:'rules',space:'A',overlay:'fixture'};ruleRows=Array.from({length:120},(_,i)=>rule(i));historyRows=[history(1),history(2)];state=new Map();reads=[];actions=[];failure=null;store=['/fixture/approvals','1','2'];revision='a'.repeat(64);info={context:{...context},command:'git status',tool:'Bash',words:['git','status'],stages:[['git','status']],stage:0,suggested_prefix:'git status',request_hash:hash,rule_source:'captured-original-source'};preparations=0;rowBuilds=0;progressClosed=false;Date.now=()=>wall+c.t;});
 afterEach(()=>{Date.now=realNow;built.length=0;});
 const words=(e:any):string=>typeof e==='string'?e:(e?.kids??[]).map(words).join(' ');
 let rendered:any;
@@ -104,21 +104,27 @@ test('fresh explicit revoke dispatches only after observation; failure never rep
 });
 
 for(const [delay,frame] of [[30,16],[750,250]]){
- test(`grant progress clock unchanged ${delay}ms / ${frame}ms`,async()=>{
-  c=new Clock(frame);lag=delay;dialog={mode:'grant',id:'fixture',terminal:'fixture',requestHash:hash,overlay:'fixture'};const v=open();await c.run(2*delay+frame+1);const initial=c.metrics();const start=c.t;
-  // Actual existing 3s timer, no journal entry pending. The keyboard timer
-  // is independent (measured above), not part of this progress-only replay.
-  for(let i=1;i<=10;i++){await c.run(start+i*3000);c.tick(3000);}await c.run(c.t+frame+1);const idle=diff(initial,c.metrics());
-  // Synthetic receipt for the exact current request, from the real journal observer.
-  const k=JSON.stringify(['fixture',hash]),pending={token:'fixture-attempt',action:'grant',phase:'sending',revision:0,started:wall+c.t,changed:wall+c.t};state.set('chat.permission-progress',{[k]:{at:wall+c.t,decision:pending}});progressClosed=true;
-  const event=c.t;let visible:number|null=null;const oldFrame=c.onframe;c.onframe=()=>{oldFrame();if(words(rendered).includes('Request no longer waiting'))visible??=c.t;};c.tick(3000);await c.run(c.t+delay+frame+1);
-  report('progress replay',{delay,frame,idle,eventToVisibleMs:visible==null?null:visible-event,reads:reads.filter(r=>r[0]==='progress').length,actions:actions.length,timers:c.intervals.map(i=>i.ms)});
-  expect(idle.reads).toBe(0);expect(idle.notifications).toBe(0);expect(idle.frames).toBe(0);expect(visible).toBe(event+delay+frame);expect(reads.filter(r=>r[0]==='progress')).toHaveLength(1);expect(c.intervals.map(i=>i.ms)).toEqual([1500,3000]);expect(actions).toHaveLength(0);v.close();
+ test(`captured editor stays usable after source resolution ${delay}ms / ${frame}ms`,async()=>{
+  c=new Clock(frame);lag=delay;dialog={mode:'grant',id:'fixture',terminal:'fixture',requestHash:hash,overlay:'fixture'};
+  const v=open();await c.run(2*delay+2*frame+1);const initial=c.metrics();
+  progressClosed=true;const k=JSON.stringify(['fixture',hash]);state.set('chat.permission-progress',{[k]:{decision:{phase:'closed',action:'allow'}}});
+  for(let i=1;i<=10;i++){await c.run(c.t+3000);c.tick(1500);}await c.run(c.t+frame+1);
+  expect(diff(initial,c.metrics()).reads).toBe(0);expect(c.intervals.map(i=>i.ms)).toEqual([1500]);
+  draw(v);expect(words(rendered)).not.toContain('not verified for saving');
+  const save=click('approval-save-rule');save({},c.cx);save({},c.cx);await c.run(c.t+delay+frame+1);
+  expect(actions.map(a=>a[0])).toEqual(['source-grant']);expect(actions[0]).toContain('captured-original-source');
+  expect(actions[0]).not.toContain('--respond');expect(actions[0]).not.toContain('--request');
+  expect(reads.some(r=>r[0]==='observe-request'||r[0]==='progress')).toBe(false);
+  save({},c.cx);await c.run(c.t+delay+frame+1);expect(actions).toHaveLength(1);v.close();
  });
 }
 
-test('retained live grant refuses a replaced request context without sending a decision',async()=>{
- dialog={mode:'grant',id:'fixture',terminal:'fixture',requestHash:hash,overlay:'fixture'};const v=open();await c.run(200);draw(v);const old=click('approval-save-rule');info={...info,context:{...info.context,cwd:'/fixture/other'}};old({},c.cx);await c.run(400);expect(actions).toHaveLength(0);expect(words(rendered)).toContain('not verified for saving');v.close();
+test('captured rule source keeps its original context when the request is replaced',async()=>{
+ dialog={mode:'grant',id:'fixture',terminal:'fixture',requestHash:hash,overlay:'fixture'};const v=open();await c.run(200);draw(v);
+ const original=v.info,save=click('approval-save-rule');info={...info,rule_source:'different-source',context:{...info.context,cwd:'/fixture/other'}};
+ save({},c.cx);await c.run(400);
+ expect(actions.map(a=>a[0])).toEqual(['source-grant']);expect(actions[0]).toContain('captured-original-source');expect(actions[0]).not.toContain('different-source');
+ expect(v.info).toBe(original);expect(v.info.context.cwd).toBe('/fixture/project');v.close();
 });
 
 test('keyboard Refresh keeps error visible through retries and coalesces manual overlap',async()=>{
@@ -153,4 +159,15 @@ test('an observed request scope A-B-A switch retires even a pending first inspec
  const original={...dialog},v=open();await c.run(10);dialog={...dialog,id:'replacement',requestHash:'replacement-hash'};draw(v);
  dialog=original;draw(v);await c.run(1800);
  expect(v.info==null).toBe(true);expect(byId('approval-save-rule')).toBeUndefined();expect(words(rendered)).toContain('Approval context changed');expect(actions).toHaveLength(0);v.close();
+});
+
+
+test('an editor opened with a captured source never reopens or polls the old request',async()=>{
+ dialog={mode:'grant',id:'fixture',terminal:'fixture',requestHash:hash,ruleSource:'captured-original-source',overlay:'fixture'};
+ progressClosed=true;const v=open();await c.run(200);draw(v);
+ expect(reads.map(r=>r[0])).toEqual(['source-inspect','source-preview']);
+ expect(byId('approval-save-rule')).toBeDefined();click('approval-save-rule')({},c.cx);await c.run(400);
+ expect(actions.map(a=>a[0])).toEqual(['source-grant']);expect(actions[0]).not.toContain('--respond');
+ const original=dialog;dialog={...dialog,ruleSource:'different-source'};draw(v);dialog=original;draw(v);
+ expect(words(rendered)).toContain('Approval context changed');v.close();
 });

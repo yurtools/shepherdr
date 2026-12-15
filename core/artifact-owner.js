@@ -3,19 +3,40 @@
 export const artifactKey = (a) => a.machine ? `${a.machine}/${a.id}` : `/${a.id}`;
 export const spaceKey = (space, machine = null) => !space ? null : machine && !space.startsWith(`${machine}/`) ? `${machine}/${space}` : space;
 
-export function artifactOwner(a, tasks = []) {
-  if (!a?.id) return null;
-  const machine = a.machine ?? null;
-  const candidates = tasks.filter((t) => (t.machine ?? null) === machine && (
-    (t.proof?.id ?? t.proof) === a.id ||
-    (a.taskKey ? (t.key === a.taskKey || `${t.slug}#${t.id}` === a.taskKey) : a.task && t.folder === a.folder && String(t.ref).toUpperCase() === String(a.task).toUpperCase())
-  ));
-  const owners = new Set(candidates.map((t) => spaceKey(t.space, machine)));
-  if (owners.size > 1) return null;
-  // A recorded task without an owner must not fall back to a similarly named space.
-  if (candidates.length) return [...owners][0];
-  return spaceKey(a.space, machine);
+// Index one observed task inventory once. The same resolution is used by
+// native scoped lists and web projection; each candidate contributes its
+// recorded owner or null, and disagreement never chooses a fallback.
+export function artifactOwnerIndex(tasks = []) {
+  const candidates = new Map();
+  const key = (machine, ...parts) => JSON.stringify([machine, ...parts]);
+  const put = (k, owner) => {
+    const owners = candidates.get(k) ?? new Set();
+    owners.add(owner); candidates.set(k, owners);
+  };
+  for (const t of tasks) {
+    const machine = t.machine ?? null, owner = spaceKey(t.space, machine), proof = t.proof?.id ?? t.proof;
+    if (proof) put(key(machine, "proof", proof), owner);
+    if (t.key) put(key(machine, "key", t.key), owner);
+    put(key(machine, "key", `${t.slug}#${t.id}`), owner);
+    if (typeof t.folder === "string") put(key(machine, "ref", t.folder, String(t.ref).toUpperCase()), owner);
+  }
+  return (a) => {
+    if (!a?.id) return null;
+    const machine = a.machine ?? null;
+    const proof = candidates.get(key(machine, "proof", a.id));
+    const named = a.taskKey ? candidates.get(key(machine, "key", a.taskKey))
+      : a.task && typeof a.folder === "string" ? candidates.get(key(machine, "ref", a.folder, String(a.task).toUpperCase())) : undefined;
+    // A matched task with no owner is not evidence of the stored artifact's
+    // space. Likewise a conflicting proof/ref must not select either owner.
+    if (proof || named) {
+      const owners = new Set([...(proof ?? []), ...(named ?? [])]);
+      return owners.size === 1 ? [...owners][0] : null;
+    }
+    return spaceKey(a.space, machine);
+  };
 }
+
+export function artifactOwner(a, tasks = []) { return artifactOwnerIndex(tasks)(a); }
 
 // A qualified ID is portable through history, async replies and split panes. Old bare links
 // work only when unambiguous; an explicit local request uses machine=null.

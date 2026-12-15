@@ -18,5 +18,5 @@ class NativeInbox(unittest.TestCase):
         r = subprocess.run(["node", os.path.join(root, "test/fixtures/native-request-timing.mjs"), root],
                            capture_output=True, text=True, timeout=30)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("checking=0, new missing metadata=0", r.stdout)
+        self.assertRegex(r.stdout, r"checking=0, new missing metadata=[1-9]\d*")
         self.assertIn("direct refresh 0 ms after receipt", r.stdout)

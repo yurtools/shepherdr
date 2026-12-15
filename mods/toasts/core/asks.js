@@ -4,6 +4,9 @@
 // Shared core: the source is core/asks.js (the window's mods, the service and the web app all use it);
 // bin/sync-shared copies it into each mod in lib/COPIES. Edit core/asks.js, never a copy, then run bin/sync-shared.
 
+import { claudeQuestionRows, codexQuestionRows, legacyQuestionCompatible, normalizeQuestionRequest,
+  legacyQuestionAnswer, legacyAnswerText, displayedOption, projectedCodexRows, validateQuestionAnswer } from "./questions.js";
+
 // A card shows up to this many lines (the whole of any real request), each up to LINE characters.
 const SHOWN = 2000, LINE = 2000;
 // An option's preview, at most this many characters.
@@ -54,7 +57,7 @@ const STATUS_DETAILS = {
   'policy-error': 'Approval policy could not be read. You can decide here.',
   'rule-denied': 'A saved deny rule blocks Assistant approval. You can decide here.',
   'policy-changed': 'The review policy changed during review. You can decide or ask again.',
-  'native-unavailable': 'Codex Auto-review needs a compatible new or restarted Codex launch.',
+  'native-unavailable': 'Native Auto-review is unavailable for this installation or launch. Your decision is needed.',
 };
 
 // Readers accept only known codes bound to this exact request. No tokens, payloads,
@@ -67,7 +70,8 @@ function reviewReason(v, limit = 400) {
     .replace(/((?:token|password|secret|api[_-]?key|authorization|cookie|credential)["']?\s*[=:\s]\s*)("[^"]*"|'[^']*'|[^\s,;]+)/gi, '$1[redacted]').slice(0,limit);
 }
 export const ADVICE_NOTE = 'Advice only. The permission is still waiting; you can decide here.';
-export const INFORMATION_NOTE = 'Advice starts a regular worker with your Worker settings and an advice-only brief. Ask Assistant requests a review that can allow, deny, or return the decision to you.';
+export const DELEGATION_NOTE = 'Delegation continues while these controls are open. The first valid decision wins; opening the controls does not cancel the review or change policy.';
+export const INFORMATION_NOTE = 'Advice starts a regular worker with your Worker settings and an advice-only brief. Delegate decision starts an independent Reviewer with your space’s Reviewer settings to allow, deny, or return the decision to you.';
 const ADVICE_STATES = {
   processing: 'Finding the owning Assistant for advice…',
   unavailable: 'Advice is unavailable. You can try again or decide here.',
@@ -138,7 +142,7 @@ export function permissionAdvice(req, metadata, id) {
     }
     const text = v.source === 'independent' ? knownLabel({
       processing:'Preparing advice…', pending:'Waiting for advice. The permission is still waiting.',
-      unavailable:'Advice is unavailable. You can still decide or ask the Assistant.',
+      unavailable:'Advice is unavailable. You can still decide or delegate the decision.',
       busy:'Advice capacity is busy. Try again shortly.', failed:'Advice did not return a usable explanation.',
       expired:'Advice timed out. Try again or decide here.', cancelled:'Advice cancelled. No decision was sent.',
     },state) : workerAdviceText(state,v);
@@ -169,33 +173,76 @@ function reviewProgress(v, who) {
     : v.owner_availability === 'idle' ? 'Owner last reported idle or done.'
     : v.owner_availability === 'unknown' ? 'Owner activity unknown.' : '';
   return { state:'assistant', text:sending ? `Sending review request to the ${who}…` : `Waiting for ${who} review`,
-    detail:[outcome,activity,'You can decide here.'].filter(Boolean).join(' '), attention:false };
+    detail:[outcome,activity,'You can decide here.'].filter(Boolean).join(' '), attention:false, expires:v.expires };
+}
+const INDEPENDENT_DETAILS = {
+  'assistant-asked': 'The independent reviewer asked you to decide.',
+  'review-expired': 'Independent review expired. You can decide or delegate again.',
+  'review-unavailable': 'Independent review is unavailable. Check the space’s Reviewer settings or decide here.',
+  'review-capacity': 'Independent review capacity is busy. You can decide or delegate again later.',
+  'policy-changed': 'The approval policy changed during review. You can decide or delegate again.',
+  'review-worker-blocked': 'The independent reviewer became blocked. No reply to its request was sent. You can decide here.',
+  'review-worker-ended': 'The independent reviewer ended without a usable decision. You can decide here.',
+  'review-invalid-result': 'The independent reviewer’s decision could not be verified. You can decide here.',
+  'review-observation-unavailable': 'Independent review progress or its result could not be verified. You can decide here.',
+  'rule-denied': 'A saved deny rule blocks independent review approval. You can decide here.',
+};
+function independentProgress(v) {
+  // Keep the existing presentation state so compact activity, manual reveal,
+  // feedback and copied cards use the same request-bound interaction contract.
+  const running = v.state === 'assistant' && v.delivery === 'sent';
+  return { state:'assistant', text:running ? 'Waiting for independent review' : 'Preparing independent review…',
+    detail:running ? 'Reviewer start confirmed; a decision is not yet verified. You can decide here.'
+      : 'Review request admitted; Reviewer start is not confirmed yet. You can decide here.',
+    attention:false, expires:v.expires };
 }
 function decisionStatus(req, metadata) {
   if (!req || ['request_user_input','request_user_input_async','EnterPlanMode'].includes(req.tool_name) || words(req).kind !== 'permission') return undefined;
   const unknown = { state: 'unknown', text: 'Approval status unavailable', detail: 'You can decide here.', attention: true };
   let v; try { v = typeof metadata === 'string' ? JSON.parse(metadata) : metadata; } catch { return unknown; }
   if (v?.version !== 1 || v.request_hash !== requestHash(req)) return unknown;
+  const liveExpiry = max => Number.isFinite(v.expires) && v.expires*1000 > Date.now() && v.expires*1000 <= Date.now()+max;
+  // Only an exact, finite marker establishes quiet operation activity.
+  // Old hooks, missing/invalid receipts and failed delivery require attention.
   if (v.state === 'checking') {
-    // New hooks publish a finite checking marker before the request. Expiry
-    // is display-only: it restores attention, never declares a decision.
-    // Keep legacy markers readable during a rolling upgrade.
-    if (Object.hasOwn(v,'expires') && (!Number.isFinite(v.expires) || v.expires*1000 <= Date.now() || v.expires*1000 > Date.now()+20000)) return unknown;
-    return { state: 'checking', text: 'Checking saved rules…', attention: false };
+    return liveExpiry(20000) ? { state:'checking', text:'Checking saved rules…', attention:false, expires:v.expires } : unknown;
   }
-  if (v.state === 'processing') return { state: 'processing', text: 'Finding the owning Assistant for review…', attention: false };
-  if (v.state === 'assistant') return reviewProgress(v,ownerName(v.reviewer));
+  const independent = v.reviewer === 'independent';
+  if (v.state === 'processing' || v.state === 'assistant') {
+    if (Number.isFinite(v.expires) && v.expires*1000 <= Date.now())
+      return {state:'person',text:'Waiting for your decision',detail:independent ? INDEPENDENT_DETAILS['review-expired'] : STATUS_DETAILS['review-expired'],attention:true};
+    if (!liveExpiry(605000)) return unknown;
+    if (independent) {
+      if (v.state === 'processing' ? v.delivery !== undefined && !['not-sent','sending'].includes(v.delivery) : !['sending','sent'].includes(v.delivery)) return unknown;
+      return independentProgress(v);
+    }
+    if (v.state === 'processing') {
+      if (v.delivery && !['sending','sent'].includes(v.delivery)) return unknown;
+      return {state:'processing',text:'Finding the owning Assistant for review…',attention:false,expires:v.expires};
+    }
+    if (!['feature','space'].includes(v.reviewer) || !['sending','sent'].includes(v.delivery) || v.owner_availability === 'unavailable') return unknown;
+    return reviewProgress(v,ownerName(v.reviewer));
+  }
   if (v.state === 'person') {
-    const detail = v.reason === 'review-unavailable' && v.delivery === 'failed' ? 'Review delivery failed or timed out; receipt was not confirmed. You can decide here.'
+    const independentDetail = independent && (v.reason === 'assistant-asked' && reviewReason(v.review_reason) ? `Independent reviewer asks you: ${reviewReason(v.review_reason)}` : knownLabel(INDEPENDENT_DETAILS,v.reason));
+    const detail = independentDetail || (v.reason === 'review-unavailable' && v.delivery === 'failed' ? 'Review delivery failed or timed out; receipt was not confirmed. You can decide here.'
       : v.reason === 'review-unavailable' && v.delivery === 'not-sent' ? 'No other compatible owning Assistant available for review. You can decide here.'
-      : v.reason === 'review-unavailable' && v.delivery === 'unknown' ? 'Review delivery could not be confirmed. You can decide here.'
+      : v.reason === 'review-unavailable' && v.delivery === 'unknown' ? 'Review delivery could not be confirmed and may still arrive. You can decide here.'
       : v.reason === 'review-unavailable' && v.delivery === 'sent' ? (v.input_read === true ? 'Assistant requested the review details, but is now unavailable. You can decide here.' : 'Review request was sent, but the Assistant is now unavailable; acknowledgment not confirmed. You can decide here.')
-      : v.reason === 'assistant-asked' && reviewReason(v.review_reason) ? `Assistant asks you: ${reviewReason(v.review_reason)}` : v.reason === 'pipeline-stage' && Number.isInteger(v.stage) && v.stage >= 0 && v.stage < 1000 ? `Command ${v.stage+1} needs an allow rule. Every component command must be allowed, including conditional branches.` : STATUS_DETAILS[v.reason] ?? 'You can decide here.';
+      : v.reason === 'assistant-asked' && reviewReason(v.review_reason) ? `Assistant asks you: ${reviewReason(v.review_reason)}` : v.reason === 'pipeline-stage' && Number.isInteger(v.stage) && v.stage >= 0 && v.stage < 1000 ? `Command ${v.stage+1} needs an allow rule. Every component command must be allowed, including conditional branches.` : knownLabel(STATUS_DETAILS,v.reason) ?? 'You can decide here.');
     const note = ['deny-uncertain','rule-partial'].includes(v.rule_note) ? STATUS_DETAILS[v.rule_note] : '';
     return { state: 'person', text: 'Waiting for your decision', detail: note ? `${detail} ${note}` : detail, attention: true };
   }
   return unknown;
 }
+// Presentation-only classification used by cards, notifications and counts.
+// Stale inventories or linked/unsupported permission cards are fail-visible.
+export function permissionActivity(status, stale = false, remote = false) {
+  return !stale && !remote && status?.attention === false &&
+    ['checking','processing','assistant'].includes(status.state) &&
+    Number.isFinite(status.expires) && status.expires*1000 > Date.now();
+}
+
 // A file as the person knows it: from the agent's folder, else from home, else whole; just its
 // name when that would be long (a reason is at most 40 characters).
 function rel(p, cwd) {
@@ -226,18 +273,21 @@ export function words(req) {
   const cwd = String(req?.cwd ?? "");
   switch (tool) {
     case "AskUserQuestion": {
-      // Each question with its options: the chat's question card answers them all at once.
-      const questions = (Array.isArray(v.questions) ? v.questions : []).map((q) => ({
-        text: String(q?.question ?? ""), header: String(q?.header ?? ""), multi: q?.multiSelect === true,
-        options: (Array.isArray(q?.options) ? q.options : []).map((o) => {
-          const label = typeof o === "string" ? o : String(o?.label ?? "");
-          // its preview (SHEP-139): a mockup, code or a diagram the agent drew to compare the options, as its prompt shows it
-          const preview = typeof o === "object" && typeof o?.preview === "string" ? clip(o.preview, PREVIEW) : "";
-          return { label, name: label.replace(/\s*\(recommended\)\s*$/i, ""), recommended: /\(recommended\)\s*$/i.test(label), description: typeof o === "object" ? o?.description ?? "" : "", ...(preview ? { preview } : {}) };
-        }).filter((o) => o.label),
-      })).filter((q) => q.text);
-      return { kind: "questions", title: questions[0]?.text ?? "A question", detail: "", questions, cut: false };
+      const rows=claudeQuestionRows(v);
+      if(!legacyQuestionCompatible(rows,"claude"))return {kind:"questions",title:"Answer in Terminal",detail:"This question cannot be safely represented in Chat.",questions:[],cut:false,terminalOnly:true};
+      const questions=rows.map((q,i)=>({
+        text:q.text,header:q.header,multi:q.selection==="multiple",
+        options:q.options.map((o,j)=>{
+          const raw=v.questions[i].options[j];
+          const preview=typeof raw==="object"&&typeof raw?.preview==="string"?clip(raw.preview,PREVIEW):"";
+          return {label:o.label,name:displayedOption(o),recommended:/\(recommended\)\s*$/i.test(o.label),description:o.description??"",...(preview?{preview}:{})};
+        })
+      }));
+      return {kind:"questions",title:questions[0].text,detail:"",questions,cut:false};
     }
+    case "request_user_input": case "request_user_input_async":
+      // These are Codex question transports, never execution permissions.
+      return {kind:"questions",title:"Answer in Terminal",detail:"Use the original Codex question transport.",questions:[],cut:false,terminalOnly:true};
     case "ExitPlanMode": {
       const l = lines(v.plan);
       return { kind: "plan", title: "Plan to approve", ...l };
@@ -264,13 +314,20 @@ const out = (decision) => JSON.stringify({ hookSpecificOutput: { hookEventName: 
 export const allow = () => out({ behavior: "allow" });
 export const deny = (message = "The person declined this in the chat.") => out({ behavior: "deny", message });
 // A question's answer goes back as the tool's input with `answers`; Claude then goes on.
-export const answer = (req, label) => out({ behavior: "allow", updatedInput: { ...(req.tool_input ?? {}), answers: { [String(req.tool_input?.questions?.[0]?.question ?? "")]: label } } });
-// All of a question card's answers: { [question text]: answer } (several picks joined with ", ",
-// "Other" as written), as Claude's own prompt would give them.
-// annotations (SHEP-139): { [question text]: { preview?, notes? } }, as Claude's prompt adds them: the preview of the
-// option picked, and the person's note.
-export const answers = (req, map, annotations) => out({ behavior: "allow", updatedInput: { ...(req.tool_input ?? {}), answers: map,
-  ...(annotations && Object.keys(annotations).length ? { annotations } : {}) } });
+export const answer = (req, label) => answers(req,{[String(req.tool_input?.questions?.[0]?.question??"")]:label});
+// All question answers, preserving Claude's native updatedInput wire format.
+// The hook's question-text map cannot represent duplicate text or secret rows.
+export function answers(req,map,annotations) {
+  const rows=claudeQuestionRows(req?.tool_input);
+  const q=legacyQuestionCompatible(rows,"claude")&&normalizeQuestionRequest({owner:"legacy-card",session:"legacy-hook",requestId:"question",revision:"exact-map",mode:"blocking",rows});
+  if(req?.tool_name!=="AskUserQuestion"||!q||!map||typeof map!=="object"||Array.isArray(map)||
+      Object.keys(map).length!==rows.length||rows.some(r=>!Object.hasOwn(map,r.text)))throw new Error("The question cannot be answered safely in Chat.");
+  const checked=legacyQuestionAnswer(q,{answers:rows.map(r=>map[r.text])});
+  const got=checked&&legacyAnswerText(q,checked);
+  if(!got)throw new Error("Answer every question with a valid choice or your own words.");
+  return out({behavior:"allow",updatedInput:{...(req.tool_input??{}),answers:Object.fromEntries(rows.map((r,i)=>[r.text,got[i]])),
+    ...(annotations&&Object.keys(annotations).length?{annotations}:{})}});
+}
 // The annotations of a question card's answers: each question's picked option's preview (one pick), and a note for the
 // first question when the person wrote one. w: words(req); map: as answers() takes it.
 export function annotationsOf(w, map, note) {
@@ -318,14 +375,10 @@ export function howAnswered(ask, text, where) {
 
 /** request_user_input's arguments as the card's questions: [{ text, header, choices: [{ label, description? }] }]. */
 export function codexQuestions(args) {
-  let a = args;
-  try { a = typeof a === "string" ? JSON.parse(a) : a; } catch { return []; }
-  return (Array.isArray(a?.questions) ? a.questions : []).map((q) => ({
-    text: String(q?.question ?? ""), header: String(q?.header ?? ""),
-    choices: (Array.isArray(q?.options) ? q.options : []).map((o) => (typeof o === "string" ? { label: o } : { label: String(o?.label ?? ""), ...(o?.description ? { description: String(o.description) } : {}) })).filter((o) => o.label),
-  })).filter((q) => q.text);
+  const rows=codexQuestionRows(args);
+  if(!legacyQuestionCompatible(rows,"codex"))return [];
+  return rows.map(q=>({text:q.text,header:q.header,choices:q.options.map(o=>({label:o.label,...(o.description?{description:o.description}:{})}))}));
 }
-
 /** A choice as the card shows it: "(Recommended)" as its tag, as Claude's. */
 export const codexChoice = (c) => {
   const rec = /\s*\(recommended\)\s*$/i.test(c.label);
@@ -345,16 +398,22 @@ export function codexOnScreen(screen, questions) {
 /** The steps that answer them: [{ keys: [...] } | { paste: words }], one answer per question, each its choice's label
  *  or the person's own words. null when an answer is missing. */
 export function codexSteps(questions, answers) {
-  if (!Array.isArray(answers) || answers.length !== questions.length) return null;
-  const steps = [];
-  for (const [i, q] of questions.entries()) {
-    const said = String(answers[i] ?? "").trim();
-    if (!said) return null;
-    const k = q.choices.findIndex((c) => c.label === said || codexChoice(c).label === said);
-    if (k >= 0 && k < 9) steps.push({ keys: [String(k + 1)] });
-    else if (k >= 0) steps.push({ keys: [...Array(k).fill("down"), "enter"] });
-    // "None of the above", its notes: the words pasted, then Enter (Codex hears "None of the above" and the note)
-    else steps.push({ keys: [...Array(q.choices.length).fill("down"), "tab"] }, { paste: said });
+  const rows=projectedCodexRows(questions);
+  const request=legacyQuestionCompatible(rows,"codex")&&normalizeQuestionRequest({owner:"legacy-picker",session:"legacy-screen",requestId:"question",revision:"exact-picker",mode:"blocking",rows});
+  const checked=request&&legacyQuestionAnswer(request,{answers});
+  return checked?codexStepsFor(request,checked):null;
+}
+export function codexStepsFor(request,answer) {
+  const checked=validateQuestionAnswer(request,answer);
+  if(!checked||!legacyQuestionCompatible(request.rows,"codex"))return null;
+  const steps=[];
+  for(const [i,q] of request.rows.entries()){
+    const a=checked.answers[i];
+    const k=a.optionIds.length?q.options.findIndex(o=>o.id===a.optionIds[0]):-1;
+    if(k>=0&&k<9)steps.push({keys:[String(k+1)]});
+    else if(k>=0)steps.push({keys:[...Array(k).fill("down"),"enter"]});
+    else if(a.text!==undefined)steps.push({keys:[...Array(q.options.length).fill("down"),"tab"]},{paste:a.text});
+    else return null;
   }
   return steps;
 }

@@ -2,6 +2,7 @@
 // remove/add, SSH probe, update, or retry loop. The core owns authentication.
 import { RefreshLane } from "./core/pane-refresh.js";
 import { observeCore } from "./core/core-observation.js";
+import { boundedTerminalName } from "./core/terminal-name.js";
 
 const LOGIN_LABEL = "shepherdr.machine-login";
 const LINK_LABEL = "shepherdr.machine-link";
@@ -12,7 +13,7 @@ const linkKey = m => JSON.stringify([m.id ?? null, m.name]);
 function terminalName(m) {
   let hash = 2166136261;
   for (const c of linkKey(m)) hash = Math.imul(hash ^ c.charCodeAt(0), 16777619);
-  return `machine-login-${(hash >>> 0).toString(16)}`;
+  return boundedTerminalName(`machine-login-${(hash >>> 0).toString(16)}`);
 }
 
 export function connectionStatus(machine, state, active, busy, feedback) {

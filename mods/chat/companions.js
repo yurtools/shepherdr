@@ -2,7 +2,7 @@
 // no relabel, park, restart or kill is part of opening/closing a companion.
 import { shared, setShared, exec, run, focused, hc } from "herdr";
 import { panes, terminals, spaces } from "./live.js";
-import { chatPane, chatLabel } from "./core/spaces.js";
+import { chatPane, chatLabel, runningFeatureAssistant } from "./core/spaces.js";
 import { startRole } from './role-launch.js';
 import { readShepherdr, shepherdrFor } from './coordinator.js';
 import { nativeFeatureRef, queueNativeFeature, REMOTE_FEATURES_GATED } from "./native-feature-routing.js";
@@ -85,8 +85,9 @@ export function besideChoices(pane, { includeSelf = false, spaceId = null } = {}
     });
   // An Assistant that hasn't received its first message can also be placed beside a regular agent.
   for (const [slot, s] of Object.entries(shared("coordinator.slots") ?? {})) {
-    if (s.space !== space.id || (!includeSelf && (s.pane === pane || slot === record?.slot)) || !ps.some(p => p.pane === s.pane) || all.some(k => k.state === "live" && k.labels?.["herdr.chat.slot"] === slot)) continue;
-    rows.unshift({ id: `slot:${slot}`, pane: s.pane, tab: s.tab, label: s.feature ? 'Feature Assistant' : "Assistant", detail: "Starts when opened", slot, space: s.space, folder: s.folder, feature: s.feature });
+    const saved=s.feature&&(shared("workspace.features")??[]).find(r=>r.id===s.feature&&r.space===space.id);
+    if (s.space !== space.id || (!includeSelf && (s.pane === pane || slot === record?.slot)) || !ps.some(p => p.pane === s.pane) || all.some(k => k.state === "live" && k.labels?.["herdr.chat.slot"] === slot && (!saved || runningFeatureAssistant(k,saved)))) continue;
+    rows.unshift({ id: `slot:${slot}`, pane: s.pane, tab: s.tab, label: s.feature ? 'Feature Assistant' : "Assistant", detail: saved&&(saved.session||saved.started)?"Recorded conversation · read-only":"Starts when opened", slot, space: s.space, folder: s.folder, feature: s.feature });
   }
   return rows;
 }
@@ -99,6 +100,18 @@ async function app(command, args) {
 export async function openBeside(pane, choice) {
   const at = panes().find(p => p.pane === pane);
   if (!at) throw new Error("The destination pane has closed.");
+  const savedSlot=choice.slot&&shared('coordinator.slots')?.[choice.slot];
+  if(savedSlot?.feature){
+    const {workspaceCall}=await import('./workspace-store.js');
+    const saved=await workspaceCall('feature-get',{id:savedSlot.feature,space:savedSlot.space});
+    if(!saved||saved.id!==savedSlot.feature||saved.space!==savedSlot.space||saved.creation||saved.misplaced)throw new Error('The Feature is no longer available.');
+    if(saved.session||saved.started){
+      if(savedSlot.pane!==choice.pane||savedSlot.tab!==choice.tab||!spaces().some(s=>s.id===saved.space&&s.tabs.some(t=>t.id===at.tab)))
+        throw new Error('The original Feature or destination pane changed.');
+      const {openFeatureView}=await import('./features.js');
+      return openFeatureView(saved,{beside:pane});
+    }
+  }
   let terminal = choice.terminal ?? boundAgent({ slot: choice.slot })?.address;
   const source=choice.pane??panes().find(p=>p.terminal===terminal||p.pane===chatPane(terminals().find(k=>k.address===terminal)))?.pane;
   const native=nativeFeatureRef(source,terminal);

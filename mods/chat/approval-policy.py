@@ -11,8 +11,8 @@ except ImportError:
  sys.path.insert(0,os.path.realpath(entry));from herdr_task import approvals as A
 
 def parser():
- p=argparse.ArgumentParser();p.add_argument('command',choices=['advice','cancel-advice','evaluate','answer','status-error','inspect','preview','grant','history-inspect','history-preview','history-grant','list','history','observe-rules','observe-history','observe-request','revoke','clear-history','review','review-input','decide','launch','feature-launch','override','record'])
- p.add_argument('--attempt')
+ p=argparse.ArgumentParser();p.add_argument('command',choices=['advice','cancel-advice','evaluate','answer','status-error','inspect','preview','grant','rule-source','source-inspect','source-preview','source-grant','history-inspect','history-preview','history-grant','list','history','observe-rules','observe-history','observe-request','revoke','clear-history','review','review-input','decide','launch','feature-launch','override','record'])
+ p.add_argument('--attempt');p.add_argument('--source')
  p.add_argument('--request');p.add_argument('--terminal');p.add_argument('--space',default='');p.add_argument('--role',default='agent');p.add_argument('--cwd',default='')
  p.add_argument('--scope',choices=['task','space','account','global'],default='task');p.add_argument('--match',choices=['exact','prefix','tool'],default='exact');p.add_argument('--prefix');p.add_argument('--hours',type=float,default=1);p.add_argument('--stage',type=int)
  p.add_argument('--id');p.add_argument('--token');p.add_argument('--decision',choices=['allow','deny','ask'],default='allow');p.add_argument('--reason',default='')
@@ -50,6 +50,10 @@ def main(a):
   from herdr_task import approval_advice as advice
   if a.command=='advice':return advice.request(a.request,a.hash,a.terminal)
   return advice.cancel(a.request,a.hash,a.attempt,a.terminal)
+ if a.command=='rule-source':return A.capture_rule_source(a.request,a.terminal,a.hash)
+ if a.command=='source-inspect':return {**A.inspect_rule_source(a.source),'rule_source':a.source}
+ if a.command=='source-preview':return A.preview_rule(A.inspect_rule_source(a.source),a.match,a.prefix,a.stage)
+ if a.command=='source-grant':return A.grant_rule_source(a.source,a.scope,a.match,a.prefix,a.hours,a.decision,a.stage)
  if a.command=='history-inspect':return A.history_inspect(a.id)
  if a.command=='history-preview':return A.preview_rule(A.history_inspect(a.id),a.match,a.prefix,a.stage)
  if a.command=='history-grant':return A.grant_history(a.id,a.scope,a.match,a.prefix,a.hours,a.decision,a.stage)
@@ -101,7 +105,7 @@ def main(a):
   # delegating the newly saved, potentially partial rule to an Assistant.
   saved=A.rules()
   if saved is None:raise ValueError('Approval rules could not be read. The request is still waiting.')
-  result,_=A.matching_decision(saved,req,ctx)
+  result,_=A.matching_decision(A.rules_for_request(saved,a.request),req,ctx)
   covered=result and result['action'] in ('allow','deny');answered=False
   if a.respond:
    fresh=A.read(a.request)
@@ -128,7 +132,8 @@ def main(a):
   req,ctx=A.request_context(a.request,a.terminal)
   if a.hash and a.hash!=A.status_key(req):raise ValueError('This request changed. Refresh before asking for review.')
   if not A.is_permission(req):raise ValueError('Plans and questions need a human answer.')
-  return A.review_ticket(a.request,req,ctx,True)
+  from herdr_task import approval_review
+  return approval_review.request(a.request,req,ctx,True)
  if a.command=='decide':return A.decide(a.id,a.token,a.decision,a.reason)
  if a.command=='review-input':
   file,ticket,req=A.review_input(a.id,a.token)

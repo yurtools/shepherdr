@@ -45,7 +45,7 @@ const wall=1780000000000, realNow=Date.now;
 const root="/fixture/project", first="fixture", second="other";
 const theme=new Proxy({}, {get:()=>"#555555"});
 const row=(i: number, space=first, folder=root)=>({
-  key:`key-${i}`, kind:"codex", space, folder, cwd:folder, home:`/fixture/account-${i%2}`, path:`/fixture/account-${i%2}/rollout-${i}.jsonl`,
+  key:`key-${i}`, kind:"codex", identity:`1:${i+1}`, space, folder, cwd:folder, home:`/fixture/account-${i%2}`, path:`/fixture/account-${i%2}/rollout-${i}.jsonl`,
   account:`Account ${i%2}`, profile:`profile-${i%2}`, session:`00000000-0000-0000-0000-${String(i).padStart(12,"0")}`,
   title:`Conversation ${i}`, updated:wall-i, argv:[], terminal:null,
 });

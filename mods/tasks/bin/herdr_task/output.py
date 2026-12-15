@@ -16,6 +16,9 @@ def view(s, task, live=None, helper_records=None):
     known, live = live is not None, live if live is not None else []
     running = [k for k in live if agent_running(k)]
     v = dict(task)
+    if task.get("planning"):
+        from .planning import summary
+        v["planning"] = summary(s, task)
     v["key"] = s.key(task)
     v["folder"] = s.loc["folder"]
     # Reuse one detail observation for task status, helper rows and usage. The

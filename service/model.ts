@@ -11,6 +11,7 @@ import { READ_TASK_SNAPSHOT, SNAPSHOT_SCRIPT, taskSnapshot } from "../core/task-
 import { ReadSources } from "./read-sources.ts";
 import { READ_DETAIL, DETAIL_SCRIPT, detailEnvelope } from "../core/detail-snapshot.js";
 import * as T from "../core/tasks.js";
+import { planningRow } from "../core/accept.js";
 import { bareSpace, taskOwner } from "../core/task-owner.js";
 import { subagentsOf } from "../core/chat-view.js";
 import { TaskObservation, type TaskAgent } from "./task-observation.ts";
@@ -336,6 +337,7 @@ export class Model {
           scheduled_for: task.state === "scheduled" ? task.scheduled_for ?? null : null,
           started: task.started ?? null, ready_at: task.ready_at ?? null, done_at: task.done_at ?? null,
           summary: task.summary ?? null, details: task.details ?? null, pr: task.pr ?? null, prompt: String(task.prompt ?? "").slice(0, 500), why: p.why ?? null,
+          planning: planningRow(task),
           worktree: task.worktree ?? list.folder, base: task.base ?? null, start: task.start ?? null, branch: task.branch ?? null,
           lastLog: !worker && last?.log ? { path: last.log, kind: last.agent ?? "claude" } : null,
           // its worker's own helper agents (SHEP-54), for the task's detail

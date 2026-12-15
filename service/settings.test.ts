@@ -191,7 +191,7 @@ test("Agents and Tasks say the window's words: the model button, Other CLI, Must
   s.start();
   s.choices = C.choicesFrom({ claude: { model: "opus[1m]", effort: "high", per: {} }, codex: { models: [{ id: "gpt-5", label: "GPT-5", efforts: ["low", "high"] }] } });
   const agents = s.sections(null).find((x) => x.name === "Agents" && x.level === "all")!;
-  expect(agents.rows.map((r) => r.label)).toEqual(["Assistant", "Feature Assistant", "Workers", "Reviewer", "Backup agent", "Reactions", "Suggested next message", "Feedback offers", "Feedback repo"]);
+  expect(agents.rows.map((r) => r.label)).toEqual(["Assistant", "Feature Assistant", "Planner", "Workers", "Reviewer", "Backup agent", "Reactions", "Suggested next message", "Feedback offers", "Feedback repo"]);
   expect(agents.rows[0].value).toBe("Opus 5.5 · 1M · High");
   expect(agents.rows.find(r=>r.label==="Reviewer")).toMatchObject({ value: "Other CLI (Codex)", agent: { unset: true, other: false } });
   const tasks = s.sections(null).find((x) => x.name === "Tasks" && x.level === "all")!;
@@ -200,6 +200,55 @@ test("Agents and Tasks say the window's words: the model button, Other CLI, Must
   const web = s.sections({ on: true, link: "https://box/shepherdr/", why: null }).find((x) => x.name === "Web")!;
   expect(web.rows.map((r) => r.label)).toEqual(["Shepherdr on the web", "Link"]);
   expect(web.rows[0].hint).toBe("On, private to your tailnet.");
+});
+
+test("Planner settings inherit by field and keep spec approval, plan approval and Worker review separate", () => {
+  writeFileSync(file, "{}");
+  const s = new Settings();
+  s.start();
+  const space = { id: "planner-space", name: "Project", machine: null, folder: "/project" };
+  const rows = (name: string, level = space.id) => s.sections(null, [space])
+    .find((page) => page.name === name && page.level === level)!.rows;
+  const planner = (field: string) => rows("Planner").find((row) => row.key === `planning.${field}`);
+
+  expect(planner("require_plan")).toMatchObject({ label: "Require Assistant to make plan", value: "Off" });
+  expect(planner("enable_spec")).toMatchObject({ value: "Off" });
+  expect(planner("spec_approval")).toBeUndefined();
+  expect(planner("must_fix")).toBeUndefined();
+  expect(planner("approve")).toMatchObject({ value: "On accept", options: ["On accept", "Right away"] });
+  expect(planner("proof")).toMatchObject({ value: "On" });
+  s.set("planning.enable_spec", "On");
+  s.set("planning.spec_approval", "On accept");
+  s.set("planning.approve", "Right away");
+  s.set("planning.review_rounds", "2 rounds", space.id, space);
+  s.set("tasks.plan_review_rounds", "1 round", space.id, space);
+  s.set("planning.spec_approval", "On ready", space.id, space);
+
+  expect(planner("spec_approval")).toMatchObject({ value: "On ready", inherits: { value: "On accept", from: "Everywhere" } });
+  expect(planner("approve")).toMatchObject({ value: "Right away", from: "Everywhere" });
+  expect(planner("must_fix")).toMatchObject({ value: "Major and up" });
+  expect(rows("Tasks").find((row) => row.key === "tasks.review_rounds")).toMatchObject({ value: "Off" });
+  expect(rows("Tasks").find((row) => row.key === "tasks.plan_review_rounds")).toMatchObject({ value: "1 round" });
+  s.set("planning.spec_approval", null, space.id, space);
+  expect(planner("spec_approval")).toMatchObject({ value: "On accept", from: "Everywhere" });
+  s.set("planning.enable_spec", "Off", space.id, space);
+  expect(planner("spec_approval")).toBeUndefined();
+  expect(() => s.set("planning.spec_approval", "Right away")).toThrow("Not one of its choices.");
+});
+
+test("Planner uses the existing Agents profile assignment and resets to the Everywhere role", () => {
+  writeFileSync(file, "{}");
+  const s = new Settings();
+  s.start();
+  const space = { id: "planner-profile", name: "Project", machine: null, folder: "/project" };
+  expect(s.sections(null).find((page) => page.name === "Agents")!.rows.find((row) => row.key === "role.planner"))
+    .toMatchObject({ label: "Planner", file: "planner.md", agent: { role: "planner" } });
+  s.set("role.planner", JSON.stringify({ agent: "codex", profile: "planning-account" }));
+  s.set("role.planner", JSON.stringify({ agent: "claude", model: "sonnet" }), space.id, space);
+  expect(s.role(space.id, "planner")).toMatchObject({ agent: "claude", model: "sonnet" });
+  expect(s.role(space.id, "planner")).not.toHaveProperty("profile");
+  s.set("role.planner", null, space.id, space);
+  expect(s.role(space.id, "planner")).toMatchObject({ agent: "codex", profile: "planning-account" });
 });
 
 // SHEP-48: Reactions, one Agents row for every agent: on by default, off Everywhere, a space's own on, Reset back

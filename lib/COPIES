@@ -8,7 +8,7 @@ inbox.js: spaces-chat tabs-tasks tasks workspace-status-chat
 native-requests.js: chat spaces-chat tabs-tasks tasks workspace-status-chat
 core/voice.js: chat
 core/screen.js: chat
-core/accept.js: accept-card
+core/accept.js: accept-card chat tasks
 core/review.js: accept-card chat jump tasks
 core/toasts.js: toasts
 core/menus.js: spaces-chat tasks tasks-menu menu-tasks new-menu-tasks pane-chat tabs-tasks coordinator
@@ -102,6 +102,7 @@ workspace-browser.js: tabs-tasks
 workspace-store.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks menu-tasks pane-chat workspace-agents
 core/feature-catalog.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks menu-tasks pane-chat workspace-agents
 core/feature-launch.js: tabs-tasks chat workspace-sessions workspace-launchers new-menu-tasks pane-chat workspace-agents
+core/spec-action.js: chat
 
 core/chat-links.js: chat workspace-document
 

@@ -8,6 +8,7 @@ import { currentTask } from '@client/kernel.ts'
 // the window's too); the Assistant does the rest. Done tasks archive themselves: the Archived row at the bottom opens them.
 import clsx from 'clsx'
 import { openAccept, useAccepting } from '@client/screens/Accept.tsx'
+import { planningActionLabel } from '@core/accept.js'
 import { useEffect, useLayoutEffect, useRef, useState, type MouseEvent, type ReactNode } from 'react'
 import {
   archivedIn,
@@ -125,13 +126,15 @@ function TaskRow({ t, ix, where, now }: { t: Task; ix: number; where?: string[];
   const menu = useRowMenu()
   const fresh = useStore(s => s.snapshotFresh)
   const busy = useAccepting(t.id) || !!t.accepting
+  const ready = ['ready', 'deferred'].includes(t.status) && !t.archived
+  const planning = planningActionLabel(t.planning, ready)
   // Review (opens the Accept card) at a Ready row's end, soft as the chat header's Review: one per Ready row, so never the
   // filled look; "Accepting…" while its accept runs
   const accept =
-    ['ready', 'deferred'].includes(t.status) && !t.archived ? (
-      <button type="button" disabled={busy || !fresh || !!t.readError || !!t.actionError} onClick={() => { if (currentTask(t)) openAccept(t.id) }}
+    ready || planning ? (
+      <button type="button" disabled={busy || !fresh || !!t.readError || !!t.actionError} onClick={(event) => { event.stopPropagation(); if (currentTask(t)) openAccept(t.id, !!planning) }}
         className="press-dim pointer-events-auto relative z-1 h-6 shrink-0 rounded-full bg-bubble px-2.5 text-[0.75rem] font-medium whitespace-nowrap text-fg after:absolute after:-inset-x-1 after:-inset-y-2.5 enabled:hover:bg-sel disabled:opacity-60 phone:px-3 phone:text-[0.8125rem]">
-        {busy ? 'Accepting…' : t.actionError ? 'List ambiguous' : 'Review'}
+        {busy ? 'Accepting…' : t.actionError ? 'List ambiguous' : planning ?? 'Review'}
       </button>
     ) : null
   return (

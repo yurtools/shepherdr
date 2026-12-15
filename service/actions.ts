@@ -34,6 +34,8 @@ import { pathOf } from "../core/newspace.js";
 import * as MA from "../core/machine-add.js";
 import { exec } from "./model.ts";
 import { closeSaved, renameSaved, orderSaved, withoutSpace, splitId } from "./saved-spaces.ts";
+import { readSettings } from "./settings.ts";
+import { makeSpecMessage, readyForSpec, specEnabled } from "../core/spec-action.js";
 
 // The window's own space log (lib/spacelog.js): a space the service closed or renamed with no window is traced there too
 export function logSpace(action: string, id: string, name: string | null, extra: Record<string, unknown> = {}) {
@@ -293,6 +295,27 @@ export async function refreshChatRead(hub:Hub,compat:Compat,key:string,historyKe
 }
 
 export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
+  if (b?.type === 'make-feature-spec') {
+    const space = typeof b.space === 'string' && compat.spaceOf(b.space);
+    const a = typeof b.chat === 'string' && compat.addrOf(b.chat);
+    const text = makeSpecMessage(b.request);
+    if (!space || space.machine || space.readError || !a || !ADDR.test(a) || a.includes('/') || b.chat !== `t:${a}` ||
+        typeof b.feature !== 'string' || !b.feature || !specEnabled(readSettings(), space.id)) {
+      throw new Error('Spec creation is unavailable for this conversation.');
+    }
+    return onceFeature(JSON.stringify(['spec', space.id, b.feature, b.request]), async claim => {
+      const observed = await hc(['get', a, '--json']);
+      const terminal = observed.code === 0 ? JSON.parse(observed.stdout) : null;
+      if (!readyForSpec(terminal, { id: b.feature, space: space.id }) || terminal.address !== a ||
+          compat.addrOf(b.chat) !== a || !specEnabled(readSettings(), space.id)) {
+        throw new Error('Wait for the owning Feature Assistant to be ready.');
+      }
+      claim();
+      const sent = await hub.send(a, text, 'idle');
+      if (sent.code !== 0) throw new Error(refusal(sent).message);
+      return { ok: true };
+    });
+  }
   // A retained task row cannot silently dispatch against a replacement.
   // This is an independent read fence; the existing owner-side evidence
   // and task command checks still decide whether the operation is allowed.

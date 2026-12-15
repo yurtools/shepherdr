@@ -2,6 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { ACCEPT, acceptLabel, words, readable, whereNow, commitsLine, filesLine, moreLine, proofTitle } from "./accept.js";
+import { canAcceptEvidence, planningActionLabel, planningRow } from "./accept.js";
 
 const root = join(import.meta.dir, "..");
 const read = (p) => readFileSync(join(root, p), "utf8");
@@ -46,4 +47,29 @@ test("the window's card and the web's read their words from here, not their own"
     expect(mod).not.toContain(w);
     expect(web).not.toContain(w);
   }
+});
+
+test("a ready spec or plan requires the submitted document to be visible before approval", () => {
+  const spec = { kind: "spec", phase: "submitted", revision: 2, body: "The exact spec text." };
+  const evidence = { planning: spec };
+  expect(acceptLabel(evidence)).toBe("Accept spec");
+  expect(canAcceptEvidence(evidence)).toBe(true);
+  expect(canAcceptEvidence({ planning: { ...spec, body: "" } })).toBe(false);
+  expect(canAcceptEvidence({ planning: { ...spec, phase: "draft" } })).toBe(false);
+  expect(canAcceptEvidence({ planning: { ...spec, revision: null } })).toBe(false);
+  expect(acceptLabel({ planning: { ...spec, kind: "plan" } })).toBe("Accept plan");
+  expect(acceptLabel({ merges: true, planning: { ...spec, kind: "work" } })).toBe("Accept & merge");
+});
+
+test("task lists project only a spec or plan reference and phase", () => {
+  const task = { kind: "spec", planning: { revisions: [{ revision: 1, body: "private spec" }, { revision: 2, body: "later draft" }], submitted: 1 } };
+  const submitted = planningRow(task);
+  expect(submitted).toEqual({ kind: "spec", phase: "submitted", revision: 1 });
+  expect(planningActionLabel(submitted, true)).toBe("Review spec");
+  task.planning.approval = { revision: 1 };
+  const approved = planningRow(task);
+  expect(approved).toEqual({ kind: "spec", phase: "approved", revision: 1 });
+  expect(planningActionLabel(approved, false)).toBe("Open spec");
+  expect(planningActionLabel({ kind: "work", phase: "submitted", revision: 1 }, true)).toBeNull();
+  expect(planningRow({ kind: "spec", planning: { revisions: [] } })).toBeNull();
 });

@@ -232,9 +232,28 @@ def news_line(s, t, v, event, words=None):
             "stalled": f"{ref} {words} ({title})",
             "working-again": f"{ref} is working again: {(t.get('back') or {}).get('why') or 'its agent is at work again'} ({title})",
             "backup": f"{ref} backup: {words} ({title})",
+            "worker-plan": f"{ref} submitted its Worker plan for review: revision {words} ({title})",
             "done": f"{ref} is done" + (": merged" if t.get("merged") else ": nothing to merge" if t.get("nothing_to_merge")
                                         else ": accepted" if t.get("accepted_at") else "") + f" ({title})"}[event]
     return f'<herdr-news task="{attr(ref)}" event="{event}" folder="{attr(s.loc["folder"])}">{text.replace("<", "‹").replace(">", "›")}</herdr-news>'
+
+
+def pending_worker_plan(task):
+    plan = task.get("planning") or {}
+    revision = plan.get("submitted")
+    if (not task.get("kind") and task.get("state") in ("running", "ready") and not plan.get("hold")
+            and (plan.get("policy") or {}).get("rounds") and revision
+            and not any(row.get("revision") == revision for row in plan.get("reviews", []))):
+        return revision
+    return None
+
+
+def replaces_notice(event, queued):
+    if event == "worker-plan":
+        return queued == event
+    if event == "backup" or queued in ("backup", "worker-plan"):
+        return False
+    return event == queued or event != "stalled"
 
 
 def news_state(s, t, live, helper_records=None):
@@ -335,10 +354,12 @@ def news_pass(report, folder=None):
                         t.pop("helper_activity", None)
                     s.dirty = True
                 cur = {"status": v["status"], "why": v.get("why"), "stall": stall[0] if stall else None,
-                       "space": t.get("space") if t.get("feature") else bare(t.get("space")), "feature": t.get("feature"), FT.BINDING: t.get(FT.BINDING), "archived":bool(t.get("archived"))}
+                       "space": t.get("space") if t.get("feature") else bare(t.get("space")), "feature": t.get("feature"), FT.BINDING: t.get(FT.BINDING), "archived":bool(t.get("archived")),
+                       "worker_plan": pending_worker_plan(t)}
                 current[key] = cur
                 prev = mine.get(str(t["id"]))
                 mine[str(t["id"])] = {"status": cur["status"], "stall": cur["stall"] or (prev or {}).get("stall"),
+                                      **({"worker_plan": cur["worker_plan"]} if cur["worker_plan"] else {}),
                                       **({"needs": v["needs"]} if v.get("needs") else {})}
                 # Its backup took over (takeover()): told once; on a first look, old news.
                 b = t.get("backup") or {}
@@ -346,25 +367,28 @@ def news_pass(report, folder=None):
                 if backup:
                     b["told"] = True
                     s.dirty = True
-                if first or t.get("archived") or not t.get("space"):
+                plan_changed = cur["worker_plan"] and cur["worker_plan"] != (prev or {}).get("worker_plan")
+                if (first and not plan_changed) or t.get("archived") or not t.get("space"):
                     continue
-                lines = [("backup", news_line(s, t, v, "backup", backup_news(t)))] if backup else []
+                lines = [("backup", news_line(s, t, v, "backup", backup_news(t)))] if backup and not first else []
+                if plan_changed:
+                    lines.append(("worker-plan", news_line(s, t, v, "worker-plan", cur["worker_plan"])))
                 # Taken back to work after it said ready (back_to_work(), busy_again()): told as it happens.
                 # Its agent took up what needed the person (failing checks: on_it()) too.
                 if v["status"] == "working" and ((prev or {}).get("status") in ("ready", "merging")
                                                  or (prev or {}).get("needs") == "attention" and t.get("attention")):
                     event = "working-again"
-                if event and (prev or {}).get("status") != v["status"]:
+                if not first and event and (prev or {}).get("status") != v["status"]:
                     lines.append((event, news_line(s, t, v, event)))
-                if stall and stall[0] != (prev or {}).get("stall"):
+                if not first and stall and stall[0] != (prev or {}).get("stall"):
                     lines.append(("stalled", news_line(s, t, v, "stalled", stall[1])))
                 for ev, text in lines:
                     # A newer word on the same task replaces one not sent yet.
                     # A backup's line stands apart: it neither replaces nor is replaced.
-                    outbox[:] = [x for x in outbox if not (x["key"] == key and "backup" not in (ev, x["event"])
-                                                           and (x["event"] == ev or ev != "stalled"))]
+                    outbox[:] = [x for x in outbox if x["key"] != key or not replaces_notice(ev, x["event"])]
                     outbox.append({"key": key, "space": t["space"] if t.get("feature") else bare(t["space"]), "feature": t.get("feature"), FT.BINDING: t.get(FT.BINDING), "folder": os.path.basename(s.loc["folder"]), "event": ev, "status": v["status"],
-                                   "stall": stall[0] if ev == "stalled" else None, "text": text, "at": now()})
+                                   "stall": stall[0] if ev == "stalled" else None, "text": text, "at": now(),
+                                   **({"worker_plan": cur["worker_plan"]} if ev == "worker-plan" else {})})
             ids = {str(t["id"]) for t in s.data["tasks"]}
             for k in [k for k in mine if k not in ids and k not in ("_init", "_rebootRearm")]:
                 mine.pop(k)
@@ -384,6 +408,8 @@ def news_pass(report, folder=None):
             return True  # another folder's task: not inspected by this pass
         if not c or c.get("archived") or any(x.get(key) != c.get(key) for key in ("space", "feature", FT.BINDING)):
             return False
+        if x["event"] == "worker-plan":
+            return c["worker_plan"] == x.get("worker_plan")
         return x["event"] == "backup" or (c["stall"] == x["stall"] if x["event"] == "stalled" else c["status"] == x["status"])
     outbox[:] = [x for x in outbox if (admission.cutoff("news") and x["at"] < admission.cutoff("news")) or holds(x) and (x.get(FT.BINDING) or now() - x["at"] < NEWS_KEEP_MS)]
     def scope(x):

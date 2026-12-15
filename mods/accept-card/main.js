@@ -17,7 +17,9 @@ import { appHome, closeOverlay, exec, notify, openOverlay, props, shared, setSha
 import { note } from "./usage.js";
 import { dialogFooter, green, red, amber, H, RADIUS, TEXT } from "./ui.js";
 // The card's words, the summary cut and the details as bullets: core/accept.js, shared with the web app's card.
-import { ACCEPT, acceptLabel, consequence, words, readable, commitsLine, filesLine, moreLine, proofTitle, whereNow } from "./core/accept.js";
+import { ACCEPT, acceptLabel, consequence, words, readable, commitsLine, filesLine, moreLine, proofTitle, whereNow,
+  planningName, planningHeading, planningStatus, planningReviewReason, planningReferences, planningHasBody,
+  planningNeedsReview, canAcceptEvidence } from "./core/accept.js";
 import { scopedTaskCommand } from "./task-command.js";
 import { sameFeatureBinding } from "./core/task-owner.js";
 import { inReviewScope, reviewBatch, reviewKey, reviewLabel, reviewEligible, activeReviewSelection, reviewResultsLine, retryableReview } from "./core/review.js";
@@ -164,7 +166,8 @@ export default class AcceptCard extends View {
   }
 
   accept(cx) {
-    if (this.busy || !this.t || this.t.state !== "ready" || !this.t.evidence?.decision_token || this.t.evidence?.decision_error) return;
+    if (this.busy || !this.t || this.t.state !== "ready" || !this.t.evidence?.decision_token
+        || this.t.evidence.decision_error || !canAcceptEvidence(this.t.evidence, props()?.planning ?? this.t.evidence.planning)) return;
     const p = props() ?? {};
     note("act", { type: "accept", task: p.ref });
     this.busy = true;
@@ -259,12 +262,13 @@ export default class AcceptCard extends View {
           .child(button(`select-${key}`, this.selected.has(key) ? "☑" : "☐", { disabled: this.busy || !eligible, onClick: (_e, cx) => { this.selected.has(key) ? this.selected.delete(key) : this.selected.add(key); cx.notify(); } }))
           .child(v_flex().flex_1().min_w(0).gap(4)
             .child(div().font_medium().child(`${x.ref} · ${x.title}`))
-            .child(div().child(`${acceptLabel(x.evidence)}${x.evidence?.merges ? ` → ${x.evidence.destination}` : " · record completed output"}`))
+            .child(div().child(planningNeedsReview(x.evidence?.planning) ? planningHeading(x.evidence.planning)
+              : `${acceptLabel(x.evidence)}${x.evidence?.merges ? ` → ${x.evidence.destination}` : " · record completed output"}`))
             .child(div().text_color(t.muted).child(x.evidence?.checks?.text ?? x.error ?? ""))))
         .when(Boolean(x.evidence?.decision_error), el => el.child(div().text_color(red()).child(x.evidence.decision_error)))
         .when(Boolean(result), el => el.child(div().text_color(result?.state === "refused" ? red() : t.foreground).child(`${result?.state}: ${result?.text}`)))
         .child(h_flex().gap(8).flex_wrap()
-          .child(button(`evidence-${key}`, "Evidence & proof", { disabled: this.busy, onClick: () => openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640, props: { ref: x.ref, folder: x.folder, machine: x.machine, title: x.title, featureOwner:x.featureOwner, key:x.key, space:x.space, feature:x.feature } }) }))
+          .child(button(`evidence-${key}`, planningNeedsReview(x.evidence?.planning) ? `Review ${planningName(x.evidence.planning).toLowerCase()}` : "Evidence & proof", { disabled: this.busy, onClick: () => openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640, props: { ref: x.ref, folder: x.folder, machine: x.machine, title: x.title, featureOwner:x.featureOwner, key:x.key, space:x.space, feature:x.feature } }) }))
           .when(Boolean(x.deferred), el => el.child(button(`restore-${key}`, "Restore to review", { disabled: this.busy, onClick: (_e, cx) => this.later(cx, true, x) }))));
     };
     return v_flex().track_focus(this.handle).on_key_down((ev, cx) => { if (ev.key === "escape" && !this.busy) { this.close(); cx.stop_propagation(); } }).size_full().min_h(0).p(22).gap(14).bg(t.popover).text_size(TEXT.body).text_color(t.foreground)
@@ -393,20 +397,28 @@ export default class AcceptCard extends View {
     const t = theme();
     const p = props() ?? {};
     if (this.scope) return this.renderBatch(t);
-    const x = this.t, e = x?.evidence;
+    const x = this.t, e = x?.evidence ?? {};
+    const plan = e.planning ?? p.planning, document = planningNeedsReview(plan), reviewReason = planningReviewReason(plan);
     const ready = x?.state === "ready" && (!x.status || ["ready", "deferred"].includes(x.status));
     const settled = Boolean(x && !ready);
-    const w = e ? words(e) : null;
+    const w = words(e);
     const body = !x
       ? div().text_color(this.error ? red() : t.dim).child(this.error ?? ACCEPT.reading)
       : v_flex().w_full().gap(16).pb(4)
         .child(div().max_w(560).text_size(TEXT.body).line_height("20px").text_color(w.summary ? t.foreground : t.muted)
           .child(w.summary || ACCEPT.noSummary))
-        .child(div().text_color(t.muted).child(e.decision_error || consequence(e)))
+        .when(ready || !document, el => el.child(div().text_color(t.muted).child(e.decision_error || consequence(e))))
         .when(x.status === "deferred", el => el.child(div().text_color(t.muted).child("Deferred · still Ready and unaccepted")))
-        .child(this.section(t, ACCEPT.changes, this.changes(t, e)))
-        .child(this.section(t, ACCEPT.checks, this.checks(t, e)))
-        .child(this.section(t, ACCEPT.proof, this.proof(t, e)))
+        .when(Boolean(planningName(plan)), el => el.child(this.section(t, planningHeading(plan),
+          v_flex().gap(8).w_full()
+            .child(div().text_color(t.muted).child(planningStatus(plan)))
+            .children(planningReferences(plan).map(reference => div().text_color(t.muted).child(reference)))
+            .when(Boolean(reviewReason), box => box.child(div().text_color(t.muted).child(reviewReason)))
+            .child(div().id("planning-body").w_full().min_w(0).text_color(t.foreground)
+              .child(planningHasBody(plan) ? plan.body : "The document revision is unavailable.")))))
+        .when(!document, el => el.child(this.section(t, ACCEPT.changes, this.changes(t, e)))
+          .child(this.section(t, ACCEPT.checks, this.checks(t, e))))
+        .when(!document || Boolean(e.proof), el => el.child(this.section(t, ACCEPT.proof, this.proof(t, e))))
         .when(Boolean(e.artifacts?.length), (el) => el.child(this.section(t, ACCEPT.artifacts, this.artifacts(t, e))))
         .when(Boolean(w.details), (el) => el.child(this.detailsSection(t, w.details)));
     return v_flex().id("accept-card").track_focus(this.handle)
@@ -420,18 +432,19 @@ export default class AcceptCard extends View {
       .child(h_flex().flex_none().gap(12).items_start()
         .child(v_flex().flex_1().min_w(0).gap(4)
           .child(div().text_size(TEXT.title).font_semibold().text_color(t.foreground)
-            .child(!p.ref ? ACCEPT.accept : settled ? p.ref : ACCEPT.title(p.ref)))
+            .child(!p.ref ? ACCEPT.accept : document ? `${planningName(plan)} · ${p.ref}` : settled ? p.ref : ACCEPT.title(p.ref)))
           .child(div().min_w(0).truncate().text_color(t.muted).child(x?.title ?? p.title ?? "")))
         .child(div().mt(-2).mr(-6).child(this.closeButton(t))))
       .child(div().id("accept-body").flex_1().min_h(0).overflow_y_scrollbar().pr(6).child(body))
       .child(v_flex().flex_none().gap(10)
         .when(Boolean(x && this.error), (el) => el.child(div().text_color(red()).child(this.error)))
-        .when(settled, (el) => el.child(this.where(t, x)))
+        .when(settled && !document, (el) => el.child(this.where(t, x)))
         .when(ready, el => el.child(button("accept-later", x.status === "deferred" ? "Restore to review" : "Later", { disabled: this.busy, onClick: (_e, cx) => this.later(cx, x.status === "deferred") })))
         // The dialog's one footer (ui.js): Cancel, then Accept; only Close once there's nothing
         // to accept.
         .child(settled ? dialogFooter({ onCancel: () => this.close(), cancelLabel: ACCEPT.close })
           : dialogFooter({ onCancel: () => this.close(), cancelLabel: ACCEPT.cancel,
-            primary: { id: "accept", label: this.busy ? ACCEPT.accepting : acceptLabel(e), disabled: !(ready && !this.busy && e?.decision_token && !e?.decision_error), onClick: (_e, cx) => this.accept(cx) } })));
+            primary: { id: "accept", label: this.busy ? ACCEPT.accepting : e.planning ? acceptLabel(e) : acceptLabel({ ...e, planning: plan }),
+              disabled: !(ready && !this.busy && e.decision_token && !e.decision_error && canAcceptEvidence(e, plan)), onClick: (_e, cx) => this.accept(cx) } })));
   }
 }

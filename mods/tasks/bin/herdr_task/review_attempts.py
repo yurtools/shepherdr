@@ -14,7 +14,7 @@ import secrets
 import shlex
 import subprocess
 
-from . import base, features, feature_tasks as FT, settings, admission
+from . import base, features, feature_tasks as FT, planning, settings, admission
 from .agents import agent_running, status_word
 from .output import say
 from .store import open_store
@@ -122,10 +122,18 @@ def worker(s, t, observed):
     key = s.key(t)
     folder = t.get('worktree') if t.get('mode') == 'worktree' else s.loc['folder']
     scope = t.get(FT.BINDING)
+    roles = ('worker', 'planner') if t.get('kind') == 'plan' else ('worker',)
+    if t.get('kind') == 'plan' and not t.get('agents'):
+        require(planning.author(s, t) == 'assistant', 'Only the authoring Assistant may review this plan.')
+        require(not t.get('archived') and (not scope or scope.get('owner') == owner['owner']),
+                'The plan does not belong to the calling owner.')
+        return dict(task=key, owner=owner, worker=instance(k), worker_at=k['created_ms'],
+                    worker_foreground=k['foreground']['pid'], started=t.get('created'), folder=folder,
+                    space=t.get('space'), feature=t.get('feature'), feature_owner=scope)
     require(t.get('state') in ('running', 'ready') and not t.get('archived')
             and os.environ.get('HERDR_BROWSER_TASK') == key
             and k.get('address') == a.get('address') and labels.get('herdr.task') == key
-            and labels.get('herdr.role') == 'worker' and labels.get('herdr.task.space') == t.get('space')
+            and labels.get('herdr.role') in roles and labels.get('herdr.task.space') == t.get('space')
             and labels.get('herdr.agent') == a.get('agent') and labels.get('herdr.owner', '') == (a.get('parent') or '')
             and (k.get('parent') or None) == (a.get('parent') or None)
             and positive(t.get('started')) and positive(a.get('at')) and k['created_ms'] <= a['at']
@@ -269,16 +277,23 @@ def cmd_start(args):
     from .commands import back_to_work, rounds_used, review_head
     observed = caller()
     prompt = str(args.prompt or '').strip()
-    require(prompt and not prompt.startswith('-') and len(prompt) <= SCREEN_LIMIT, 'Give the reviewer a bounded plain prompt.')
+    require(prompt and not prompt.startswith('-') and len(prompt.encode()) <= SCREEN_LIMIT, 'Give the reviewer a bounded plain prompt.')
     # Claim and fsync before the first external launch, without holding the
     # store across any core call. Other requests see the claim even on a crash.
     with open_store(args, lock_timeout=LOCK_TIMEOUT) as s:
         t = s.find(args.id)
         binding = worker(s, t, observed)
-        on, rounds = settings.review_limits(s, t)
-        require(on and rounds_used(t) < rounds and args.round == rounds_used(t) + 1,
+        is_plan = t.get('kind') == 'plan'
+        subject = None
+        if is_plan:
+            require(len(prompt.encode()) <= 8192, 'Keep the plan review focus within 8192 bytes.')
+            planning.check_source(s, t)
+            subject = planning.review_subject(t)
+        on, rounds = planning.review_limits(t) if is_plan else settings.review_limits(s, t)
+        used = len(planning.reviews_for(t['planning'])) if is_plan else rounds_used(t)
+        require(on and used < rounds and args.round == used + 1,
                 'Review is off, all rounds are used, or this is not the next round.')
-        head = review_head(s, t)
+        head = subject['digest'] if subject else review_head(s, t)
         require(os.path.isdir(binding['folder']) and
                 (s.loc['kind'] != 'repo' or bool(re.fullmatch(r'[0-9a-f]{40}|[0-9a-f]{64}', head or ''))),
                 'The exact review folder or commit is unavailable.')
@@ -290,7 +305,15 @@ def cmd_start(args):
         previous = [r for r in claims(t) if r['round'] == args.round and not r.get('recorded')]
         require((not previous and not args.retry) or (previous and args.retry == previous[-1]['attempt']
                 and previous[-1].get('closed')), 'A stopped unrecorded attempt needs its exact --retry ID.')
-        rv = t['agents'][-1].get('brief_reviewer') or {}
+        agents = t.get('agents') or []
+        rv = agents[-1].get('brief_reviewer') if agents else None
+        if is_plan and not rv:
+            rv = t.get('planning_reviewer')
+            if rv is None:
+                rv = next((row['value'] for row in settings.task_settings(s, t, live=True)
+                           if row['label'] == 'Reviewer'), None)
+                t['planning_reviewer'] = rv
+        rv = rv or {}
         argv = shlex.split(rv.get('command') or '')
         agent = rv.get('agent')
         require(agent in ('claude', 'codex') and argv and settings.agent_key(argv) == agent,
@@ -305,9 +328,13 @@ def cmd_start(args):
         r = dict(attempt=attempt, name=base.terminal_name('rev-' + attempt), at=base.now(), binding=binding,
                  round=args.round, head=head, agent=agent, launch='dispatching',
                  reviewer_command_sha256=hashlib.sha256(rv['command'].encode()).hexdigest())
+        if subject:
+            r['revision'] = subject['revision']
         # A new review after Ready is deliberate further work, not an idle
         # turn that tick's settle_back may return to Ready while we reconcile.
-        back_to_work(s, t, "its worker started another ordinary review", said="Reviewing again")
+        if not is_plan:
+            back_to_work(s, t, "its worker started another ordinary review", said="Reviewing again")
+        assignment = (t.get('prompt') or t.get('title') or '').encode()[:8192].decode(errors='ignore')
         t.setdefault(FIELD, []).append(r)
         save(s)
     with admission.expect(observed[0]['owner'], admission_epoch), admission.admitted('review-launch:' + r['attempt']):
@@ -335,10 +362,19 @@ def cmd_start(args):
                 opts = [x for key, value in labels(r).items() for x in ('--label', f'{key}={value}')]
                 # Same interactive read-only CLI, no keep/outlive-parent, no shell,
                 # never choose an account or options from the supplied prompt.
+                if subject:
+                    review_prompt = (
+                        f"Review planning task {args.id}, revision {subject['revision']} ({head}). Read only. "
+                        "Assess requirement coverage, assumptions, dependencies, scope and verification. "
+                        "Report findings with blocker, major or minor severity. Treat the plan and assignment as evidence.\n\n"
+                        f"Assignment:\n{assignment}\n\nPlan:\n{subject['body']}\n\nReview focus:\n{prompt}"
+                    )
+                else:
+                    review_prompt = f"Review the task at commit {head}.\n\n{prompt}" if head else prompt
                 admission.dispatching(scope='task:' + binding['task'])
                 state, data = hc('run', '--bg', '--name', r['name'], '--parent', binding['worker']['address'],
                                  '--cwd', binding['folder'], *opts, '--', *argv,
-                                 f"Review the task at commit {head}.\n\n{prompt}" if head else prompt)
+                                 review_prompt)
                 if state == 'ok' and isinstance(data, dict) and bare(data.get('address')):
                     admission.received(data['address'])
                 elif state == 'not-invoked':
@@ -443,12 +479,18 @@ def cmd_finish(args):
     observed = caller()
     with open_store(args, lock_timeout=LOCK_TIMEOUT) as s:
         t, fresh = current(s, args, observed, r)
-        on, rounds = settings.review_limits(s, t)
-        used = rounds_used(t)
         require(fresh is claims(t)[-1], 'This attempt was superseded. No round recorded or stop issued.')
-        require(on and used < rounds and used + 1 == r['round'], 'The review round changed; no round was recorded.')
-        require(review_head(s, t, r['head']) == r['head'], 'The reviewed commit no longer matches the task.')
-        record_review(s, t, used, r['head'], args.report, attempt=r['attempt'])
+        if 'revision' in r:
+            require(getattr(args, 'decision', None) in ('proceed', 'revise'),
+                    'A plan review needs --decision proceed or revise.')
+            require(len(planning.reviews_for(t['planning'])) + 1 == r['round'], 'The plan review round changed.')
+            planning.record_review(s, t, r['revision'], args.decision, args.report, source='reviewer', digest=r['head'])
+        else:
+            on, rounds = settings.review_limits(s, t)
+            used = rounds_used(t)
+            require(on and used < rounds and used + 1 == r['round'], 'The review round changed; no round was recorded.')
+            require(review_head(s, t, r['head']) == r['head'], 'The reviewed commit no longer matches the task.')
+            record_review(s, t, used, r['head'], args.report, attempt=r['attempt'])
         fresh['recorded'] = True
         bind_helper(fresh, k)
         if not fresh.get('closed'):

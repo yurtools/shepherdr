@@ -25,6 +25,8 @@ export const ACCEPT = {
   close: "Close",
   accept: "Mark done",
   acceptMerge: "Accept & merge",
+  acceptSpec: "Accept spec",
+  acceptPlan: "Accept plan",
   accepting: "Accepting…",
   noTask: "No task to accept.",
 };
@@ -32,7 +34,64 @@ export const ACCEPT = {
 // The Accept button's words (SHEP-225, #1046): what pressing it will do. herdr-task's evidence says `merges` when its
 // branch has work to merge (whatever the Merge setting, Accept merges that first); plain Accept when it only marks the
 // task done (it worked in the folder itself, or nothing is left to merge), and while the card is still being read.
-export const acceptLabel = (e) => (e?.merges ? ACCEPT.acceptMerge : ACCEPT.accept);
+export const planningName = (p) => p?.kind === "spec" ? "Spec" : p?.kind === "plan" || p?.kind === "work" ? "Plan" : null;
+export const planningNeedsReview = (p) => p?.kind === "spec" || p?.kind === "plan";
+export function planningActionLabel(p, ready) {
+  const name = planningName(p);
+  if (!name || ready && p.kind === "work") return null;
+  const action = ready && planningNeedsReview(p) ? "Review" : "Open";
+  return `${action} ${name.toLowerCase()}`;
+}
+export const acceptLabel = (e) => {
+  if (e?.planning?.kind === "spec") return ACCEPT.acceptSpec;
+  if (e?.planning?.kind === "plan") return ACCEPT.acceptPlan;
+  return e?.merges ? ACCEPT.acceptMerge : ACCEPT.accept;
+};
+
+// Only this small projection of a task's stored planning revisions goes in task rows.
+export function planningRow(task) {
+  const p = task?.planning;
+  if (!p) return null;
+  const revision = p.approval?.revision ?? p.submitted ?? p.revisions?.at(-1)?.revision;
+  if (!Number.isInteger(revision) || revision < 1) return null;
+  const kind = task.kind === "spec" || task.kind === "plan" ? task.kind : "work";
+  const phase = p.abandoned ? "abandoned" : p.approval ? "approved" : p.submitted ? "submitted" : "draft";
+  return { kind, phase, revision };
+}
+
+export const planningHasBody = (p) => Number.isInteger(p?.revision) && p.revision > 0 && typeof p.body === "string" && p.body.trim().length > 0;
+export const canAcceptEvidence = (e, current = e?.planning) => !planningNeedsReview(current)
+  || e?.planning?.kind === current.kind && e.planning.phase === "submitted" && planningHasBody(e.planning);
+
+export function planningHeading(p) {
+  const name = planningName(p);
+  return name && Number.isInteger(p.revision) ? `${name} · Revision ${p.revision}` : name;
+}
+
+export function planningStatus(p) {
+  if (p?.phase === "abandoned") return "Abandoned";
+  if (p?.hold?.ref) return `Waiting on ${p.hold.ref}`;
+  if (p?.superseded_by?.ref) return `Superseded by ${p.superseded_by.ref}`;
+  if (p?.phase === "approved") return p.approval?.source === "setting" ? "Approved automatically" : "Approved";
+  if (p?.review?.revision === p?.revision) {
+    if (p?.review?.decision === "revise") return "Revision requested";
+    if (p?.review?.decision === "needs-decision") return "Waiting for a decision";
+    if (p?.review?.decision === "proceed") return p.kind === "work" ? "Ready to implement" : "Plan review complete";
+  }
+  if (p?.phase === "submitted") return "Submitted for review";
+  return "Draft";
+}
+
+export function planningReviewReason(p) {
+  if (p?.phase === "abandoned") return typeof p.abandoned?.reason === "string" ? p.abandoned.reason : null;
+  return p?.review?.revision === p?.revision && typeof p?.review?.reason === "string" ? p.review.reason : null;
+}
+
+export function planningReferences(p) {
+  return [["Spec", p?.spec], ["Plan", p?.parent_plan], ["Revises", p?.revises]]
+    .filter(([, target]) => typeof target?.ref === "string" && Number.isInteger(target.revision))
+    .map(([label, target]) => `${label} ${target.ref} · Revision ${target.revision}`);
+}
 
 export const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 // "3 commits", "12 files changed", "And 4 more"
@@ -107,4 +166,9 @@ export function readable(text) {
   return items.length < 2 ? codify(s) : items.map((x) => `- ${codify(x)}`).join("\n");
 }
 
-export const consequence = (e) => e?.merges ? `Approves merging this work into ${e.destination ?? "its base branch"}. It stays unfinished until the merge succeeds.` : "Records completion of this output. No merge is needed.";
+export const consequence = (e) => {
+  if (planningNeedsReview(e?.planning)) {
+    return e.planning.kind === "spec" ? "Approves this spec revision for planning." : "Approves this plan revision.";
+  }
+  return e?.merges ? `Approves merging this work into ${e.destination ?? "its base branch"}. It stays unfinished until the merge succeeds.` : "Records completion of this output. No merge is needed.";
+};

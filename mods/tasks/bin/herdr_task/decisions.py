@@ -13,6 +13,14 @@ def _decision(s, t):
     # Use the same authority as accept, never a summary or an old nothing_to_merge flag.
     from .commands import branch_tip, in_base, merged_here
     from .github import pr_view, on_github, github, github_unreachable, pr_for_branch
+    from . import planning
+    if planning.kind(t) in planning.DOCUMENT_KINDS:
+        data = {name: t.get(name) for name in ("id", "created", "state", "ready_at", "space", "feature", "featureOwner")}
+        data.update(folder=s.loc["folder"], planning=planning.decision_subject(s, t))
+        token = hashlib.sha256(json.dumps(data, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+        reason = planning.approval_problem(s, t) if t["state"] == "ready" else None
+        return {"merges": False, "destination": None, "decision_token": token,
+                "decision_error": reason, "decision_basis": None}, data
     wt = t.get('mode') == 'worktree' and bool(t.get('worktree'))
     tip = branch_tip(s, t) if wt else None
     base = t.get('base') or 'main'
@@ -65,6 +73,8 @@ def validate(s, t, expected, preceding=()):
     fresh, data = _decision(s, t)
     if fresh['decision_error']: raise Fail(fresh['decision_error'])
     if fresh['decision_token'] == expected: return fresh
+    if 'planning' in data:
+        raise Fail('This planning revision changed since you reviewed it. Refresh and review it again.')
     # Only advances proven to come from successful preceding selections in this batch may be
     # rewound for comparison. A new head, destination, unrelated base change or wait still refuses.
     receipts = {x.get('accept_receipt', {}).get('token'): x.get('accept_receipt') for x in s.data['tasks']}

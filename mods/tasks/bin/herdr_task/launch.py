@@ -603,6 +603,23 @@ def closing_line(s, task, parent=None, argv=None):
     It names this herdr-task by its full path: only that form runs without asking (own_argv)."""
     done = "finished and committed" if task.get("mode") == "worktree" else "finished"
     ht = own_path()
+    target = f"{s.ref(task)} --folder {shlex.quote(s.loc['folder'])}"
+    if task.get("kind") == "plan":
+        on, rounds = review_limits(s, task)
+        guide = (f"Read this task's recorded spec reference and access the exact spec revision with "
+                 f"`{ht} planning show {target} --json` and `{ht} planning show <spec-task> --folder {shlex.quote(s.loc['folder'])} --revision <spec-revision> --json`. "
+                 f"Publish the draft with `{ht} planning publish {target} --file <plan.md> --json`. "
+                 f"Submit the current revision with `{ht} planning submit {target} --revision <revision> --json` "
+                 f"(add `--proof <artifact-id>` if you published supporting evidence). "
+                 "Read the returned state for the next step.")
+        if on:
+            guide += (f" After submission, review the exact plan with `{ht} review-start {target} --round <next round> "
+                      f"--prompt 'Review this plan against the assignment.'`. Collect the Reviewer findings with "
+                      f"`{ht} review-check {target} --attempt <id> --wait 60`. Finish with "
+                      f"`{ht} review-finish {target} --attempt <id> --decision <proceed|revise> --report <findings>`. "
+                      f"Follow Must fix, publish and submit a revision for required fixes, and submit a reviewed revision again to finish. "
+                      f"Use at most {rounds} recorded rounds. Report a blocker to the Assistant if the rounds run out.")
+        return guide
     text = (f"When the work is {done}, run `{ht} ready {s.ref(task)} --folder {shlex.quote(s.loc['folder'])} "
             f"--summary \"<what the person now sees or can do, plain words, at most {SUMMARY_MAX} characters>\"` (optionally "
             f"`--details \"<a few short bullets in plain words, one per line: what changed for the person first, then how it was checked>\"`; with `--agents-md \"<one line>\"` "
@@ -610,7 +627,6 @@ def closing_line(s, task, parent=None, argv=None):
             f"The person accepts it from there; never mark it done yourself.")
     on, rounds = review_limits(s, task)
     if on:
-        target = f"{s.ref(task)} --folder {shlex.quote(s.loc['folder'])}"
         text += (f" Review is on: for ordinary code review use `{ht} review-start {target} --round <next round> "
                  f"--prompt \"<reviewer's prompt>\"` after committing. It starts the exact Reviewer command below and returns an attempt ID. "
                  f"Use `{ht} review-check {target} --attempt <id> --wait 60` to collect its report (omit the attempt ID if the launch reply was lost). "
@@ -651,6 +667,27 @@ def where_line(task):
     return f"You work in {task['worktree']} on branch {task['branch']}{base}."
 
 
+def task_instructions(s, task, space=None):
+    if task.get("kind") != "plan":
+        return worker_instructions(s, task, space, load=instructions)
+    from .space_instructions import space_instructions, append_instructions
+    return append_instructions(instructions("planner"), space_instructions("planner", space or task.get("space"), s))
+
+
+def worker_plan_line(s, task):
+    if task.get("kind"):
+        return ""
+    ht = own_path()
+    target = f"{s.ref(task)} --folder {shlex.quote(s.loc['folder'])}"
+    return (f"Before editing, publish your scoped change and verification: `{ht} planning publish {target} --file <steps.md> --json`. "
+            f"Read the current state with `{ht} planning show {target} --json`. "
+            f"If it names a parent plan, read that revision with `{ht} planning show <plan-task> --folder {shlex.quote(s.loc['folder'])} --revision <plan-revision> --json`. "
+            "When Worker plan review is off, continue after publishing. "
+            f"When Worker plan review is on, submit with `{ht} planning submit {target} --revision <revision> --json`, "
+            "end your turn, and wait for the owning Assistant's recorded Proceed for that revision. "
+            "After a replan or a resumed session, read the current state before editing.")
+
+
 def brief(s, task, parent=None, space=None, argv=None):
     instructions("reviewer")  # the file its review's reviewer gets (WORKER_MD)
     keep_review(s, task, space)
@@ -659,14 +696,15 @@ def brief(s, task, parent=None, space=None, argv=None):
         start += f"\n(The main folder is {s.loc['folder']}.)"
     body = "Your task, " + s.ref(task) + ":\n" + ((task.get("prompt") or "").strip() or task["title"])
     finish = notes_part("Before you say ready", notes(s, task, "finish", space))
-    return "\n\n".join(x for x in [worker_instructions(s,task,space,load=instructions), start, body, where_line(task), finish, closing_line(s, task, parent, argv),
+    return "\n\n".join(x for x in [task_instructions(s, task, space), start, body, worker_plan_line(s, task), where_line(task), finish, closing_line(s, task, parent, argv),
                                     settings_block(s, task, space, argv, live=True, keep_reviewer=True)] if x)
 
 
 def handoff(s, task, prev, parent=None, argv=None):
-    lines = [f"You are taking over task {s.ref(task)} \"{task['title']}\" from another agent.", worker_instructions(s,task,load=instructions)]
+    lines = [f"You are taking over task {s.ref(task)} \"{task['title']}\" from another agent.", task_instructions(s, task)]
     lines.append(where_line(task))
     lines.append("The task:\n" + ((task.get("prompt") or "").strip() or task["title"]))
+    lines.append(worker_plan_line(s, task))
     if prev and prev.get("log"):
         lines.append(f"The previous agent ({prev.get('agent') or 'agent'}) kept its session log at {prev['log']}: read the recent part to pick up where it left off.")
     elif prev:
@@ -905,6 +943,8 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     labels = ["--label", f"herdr.task={key}", "--label", f"herdr.task.space={bare(space)}",
               "--label", f"herdr.agent={agent_key(argv)}", "--label", f"herdr.role={role or 'worker'}",
               "--label", f"herdr.owner={parent or ''}"]
+    if not role and task.get("kind") == "plan":
+        labels += ["--label", "herdr.task.kind=plan"]
     # Only the task's durable record can label a worker as Feature-owned.
     feature = task.get("feature")
     if feature:

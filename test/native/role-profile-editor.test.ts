@@ -55,12 +55,16 @@ test("the native editor saves a reusable profile with complete role choices and 
   render();
   expect(handler(byId("role-profile-approval-worker-codex-review"), "on_click")).toBeUndefined();
   await click("role-profile-agent-worker");
+  await click("role-profile-agent-planner");
   render();
   await click("role-profile-approval-worker-codex-review");
   view.roleProfileEdit.policy.set_value("  New policy.  ");
   await click("role-profile-save");
   const newProfile = Object.values(view.cfg.roleProfiles).find((entry: any) => entry.name === "New setup");
-  expect(newProfile).toEqual({ ...row, name: "New setup", approvals: { worker: "codex-review", policy: "New policy." } });
+  expect(newProfile).toEqual({
+    ...row, name: "New setup", roles: { ...row.roles, planner: pick },
+    approvals: { worker: "codex-review", policy: "New policy." },
+  });
   expect(view.roleProfileEdit).toBeNull();
 });
 

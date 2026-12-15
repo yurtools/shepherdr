@@ -1,7 +1,8 @@
-// A Settings profile configures all four space roles. A role's `profile`
+// A Settings profile configures the space roles. A role's `profile`
 // still identifies the machine-local account in the agent registry.
-export const PROFILE_ROLES = ['coordinator', 'feature', 'worker', 'reviewer'];
-export const PROFILE_APPROVALS = ['mode', ...PROFILE_ROLES, 'policy'];
+const EXISTING_ROLES = ['coordinator', 'feature', 'worker', 'reviewer'];
+export const PROFILE_ROLES = [...EXISTING_ROLES, 'planner'];
+export const PROFILE_APPROVALS = ['mode', ...EXISTING_ROLES, 'policy'];
 
 const object = value => value != null && typeof value === 'object' && !Array.isArray(value);
 const mode = ['manual', 'rules', 'assistant', 'codex-review'];
@@ -17,7 +18,8 @@ export function selectedRoleProfile(cfg, scope) {
   if (id == null) return null;
   const row = object(cfg.roleProfiles) && Object.hasOwn(cfg.roleProfiles, id) ? cfg.roleProfiles[id] : null;
   if (typeof id !== 'string' || !object(row) || typeof row.name !== 'string' || !row.name.trim() || !object(row.roles) || !object(row.approvals) ||
-      !PROFILE_ROLES.every(role => Object.hasOwn(row.roles, role) && (row.roles[role] === null || object(row.roles[role]))) ||
+      !EXISTING_ROLES.every(role => Object.hasOwn(row.roles, role) && (row.roles[role] === null || object(row.roles[role]))) ||
+      (Object.hasOwn(row.roles, 'planner') && row.roles.planner !== null && !object(row.roles.planner)) ||
       !Object.entries(row.approvals).every(([key, value]) => PROFILE_APPROVALS.includes(key) &&
         (key === 'policy' ? typeof value === 'string' : mode.includes(value) || key !== 'mode' && value === 'inherit'))) {
     throw new Error('The assigned Agent Profile is missing or invalid. Choose an available profile in Settings.');

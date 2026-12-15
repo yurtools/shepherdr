@@ -11,6 +11,7 @@ import { inReviewScope } from "./core/review.js";
 import {projectFolder} from './project-folder.js';
 import { startRole, roleStart, featureTask, nativeAdmission } from './role-launch.js';
 import {readShepherdr, shepherdrFor, featureSettings, closeAssistantPane} from './coordinator.js';
+import { makeSpecMessage, readyForSpec, specEnabled } from './core/spec-action.js';
 import LinkedMarkdown from './linked-markdown.js';
 import { fencedParts, isMermaid, mermaidParts } from './core/chat-fences.js';
 import { FIND_LIMITS, literalRanges, containsFind, findContext, findSpans, escapeHtml, diagramLabelTexts } from "./core/chat-find.js";
@@ -2781,8 +2782,37 @@ export default class Chat extends View {
       .when(!!this.historyWindowed&&!!this.start,el=>el.child(div().px(10).py(4).text_size(12).text_color(t.muted)
         .child("Showing recent history to keep Chat responsive. Scroll up to load earlier messages.")))
       .child(h_flex().w_full().h(34).flex_none().px(10).items_center().child(div().flex_1())
+        .when(this.specEnabled === true && this.role === 'feature' && !this.companion && !this.machine,
+          el => el.child(this.button('make-feature-spec', this.specSending ? 'Sending…' : 'Make a spec', null, 'secondary', t, cx => this.makeFeatureSpec(cx))))
         .child(refreshButton("chat-refresh","Refresh recorded conversation",t,click,(e,cx)=>{if(["enter","space"," "].includes(e.key))click(e,cx);})))
       .when(!!detail,el=>el.child(detail));
+  }
+
+  makeFeatureSpec(cx) {
+    if (this.specSending || this.role !== 'feature' || this.machine || this.companion || this.historical) return;
+    const address = this.addr, scope = this.readScope(), feature = this.currentFeature();
+    if (!address || !feature?.id || !feature.space || this.phase !== 'ready' || this.asks.length || openCard(address)) return;
+    const request = this.specRequest?.scope === scope ? this.specRequest.id : `spec-${Date.now().toString(36)}-${Math.random().toString(36).slice(2)}`;
+    this.specRequest = { id: request, scope };
+    this.specSending = true;
+    cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const enabled = specEnabled(await readShepherdr(), feature.space);
+        const result = await hc(['get', address, '--json']);
+        const current = result.code === 0 ? JSON.parse(result.stdout) : null;
+        if (!enabled || this.readScope() !== scope || !readyForSpec(current, feature) || current.address !== address ||
+            current.foreground?.pid !== this.t?.foreground?.pid) throw new Error('Wait for the owning Feature Assistant to be ready.');
+        const sent = await sendAsPerson({hc, exec}, address, makeSpecMessage(request), 'idle');
+        if (sent.code !== 0) throw new Error('Check the conversation before retrying the same spec request.');
+        this.specRequest = null;
+      } catch (error) {
+        toast({ title: 'Spec request unavailable', body: plainError(error), level: 'error' });
+      } finally {
+        this.specSending = false;
+        cx.notify();
+      }
+    });
   }
 
   // The page before what is shown, when the person reaches the top. The row that was first
@@ -2871,6 +2901,12 @@ export default class Chat extends View {
         const locateDue=!this.path||this.logUnverified||Date.now()-last>4000;
         if(locateDue)last=Date.now();
         await this.readLatest(cx,locateDue);
+        if (this.role === 'feature' && !this.machine && !this.historical && !this.companion &&
+            Date.now() - (this.specSettingsAt ?? 0) >= 4000) {
+          this.specSettingsAt = Date.now();
+          const enabled = specEnabled(await readShepherdr(), this.assistant());
+          if (enabled !== this.specEnabled) { this.specEnabled = enabled; cx.notify(); }
+        }
         if(this.historyClosed)return;
         if((this.taskPanelHidden || this.presentationBlocked?.()))continue;
         if((this.role==='feature'||this.machine)&&this.phase==='unsupported') { await cx.sleep(2000); continue; }

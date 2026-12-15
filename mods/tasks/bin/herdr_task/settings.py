@@ -25,9 +25,11 @@ OLD_INSTRUCTIONS = os.path.join(HOME, ".herdr", "instructions")
 ASSISTANT_TEMPLATES = ("assistant", "coordinator")  # "coordinator": Assistants started before the rename
 DEFAULTS = {"tasks": {"merge": "ask", "review_rounds": 0, "must_fix": "major", "max_running": MAX_RUNNING, "worktrees": True,
                       "start_notes": "", "finish_notes": "", "archive_after": 7, "proof": True, "base": "", "branch": "",
-                      "worktree_root": ""},
+                      "worktree_root": "", "plan_review_rounds": 0},
+            "planning": {"enable_spec": False, "require_plan": False, "spec_approval": "ready", "approve": "ask",
+                         "review_rounds": 0, "must_fix": "major", "proof": True},
             "approvals": {"mode": "manual", "coordinator": "inherit", "worker": "inherit", "reviewer": "inherit"},
-            "automations": {"enabled": True}, "worker": {}, "reviewer": {}, "coordinator": {}, "backup": {},
+            "automations": {"enabled": True}, "worker": {}, "planner": {}, "reviewer": {}, "coordinator": {}, "backup": {},
             "agents": {"reactions": True, "suggestions": True, "feedback": True, "feedback_repo": "eliasstravik/shepherdr"}}
 LEVELS = ["blocker", "major", "minor"]
 
@@ -128,15 +130,16 @@ def settings_for(s, space=None, cfg=None):
     return resolve_layers((everywhere, machine, pick))
 
 
-PROFILE_ROLES = ("coordinator", "feature", "worker", "reviewer")
+EXISTING_PROFILE_ROLES = ("coordinator", "feature", "worker", "reviewer")
+PROFILE_ROLES = (*EXISTING_PROFILE_ROLES, "planner")
 ROLE_KEYS = (*PROFILE_ROLES, "backup")
-PROFILE_APPROVAL_FIELDS = (*PROFILE_ROLES, "mode", "policy")
+PROFILE_APPROVAL_FIELDS = (*EXISTING_PROFILE_ROLES, "mode", "policy")
 PROFILE_APPROVAL_MODES = ("manual", "rules", "assistant", "codex-review")
 PROFILE_UNAVAILABLE = "The assigned Agent Profile is missing or invalid. Choose an available profile in Settings."
 
 
 def selected_role_profile(cfg, space_layer):
-    """Resolve an explicitly selected four-role bundle; never fall back from a broken assignment."""
+    """Resolve an explicitly selected role bundle, including profiles created before Planner."""
     selected = space_layer.get("roleProfile")
     if selected is None:
         selected = (cfg.get("everywhere") or {}).get("roleProfile")
@@ -150,7 +153,9 @@ def selected_role_profile(cfg, space_layer):
     if (not selected or not isinstance(profile, dict) or not isinstance(profile.get("name"), str)
             or not profile["name"].strip() or not isinstance(roles, dict)
             or any(role not in roles or (roles[role] is not None and not isinstance(roles[role], dict))
-                   for role in PROFILE_ROLES) or not isinstance(approvals, dict)
+                   for role in EXISTING_PROFILE_ROLES)
+            or roles.get("planner") is not None and not isinstance(roles["planner"], dict)
+            or not isinstance(approvals, dict)
             or any(key not in PROFILE_APPROVAL_FIELDS or not (
                 isinstance(value, str) if key == "policy"
                 else value in PROFILE_APPROVAL_MODES or key in PROFILE_ROLES and value == "inherit"
@@ -166,9 +171,10 @@ def role_profile_layers(cfg, layers):
     if profile is None:
         return layers
 
+    included_roles = tuple(role for role in PROFILE_ROLES if role in profile["roles"])
     projected = []
     for layer in layers:
-        own = {key: value for key, value in layer.items() if key not in PROFILE_ROLES}
+        own = {key: value for key, value in layer.items() if key not in included_roles}
         if isinstance(own.get("approvals"), dict):
             own["approvals"] = {key: value for key, value in own["approvals"].items()
                                 if key not in PROFILE_APPROVAL_FIELDS}
@@ -177,7 +183,7 @@ def role_profile_layers(cfg, layers):
         projected.append(own)
     # Keep the source of an inherited profile visible in settings notes.
     target = projected[-1] if layers[-1].get("roleProfile") is not None else projected[0]
-    target.update({role: profile["roles"][role] for role in PROFILE_ROLES})
+    target.update({role: profile["roles"][role] for role in included_roles})
     target["approvals"] = {**(target.get("approvals") or {}), **profile["approvals"]}
     return tuple(projected)
 
@@ -520,6 +526,11 @@ def worker_pick(s, task, space=None, agent=None):
     roles = settings_for(s, space or task.get("space") or (task.get("queue") or {}).get("space"))
     # Preserve the documented Assistant fallback only when no Worker choice exists. A
     # chosen plain Codex role is complete and must not borrow the Assistant's profile.
+    if task.get("kind") == "plan":
+        pick = dict(roles["planner"] or {})
+        if not pick.get("agent") and not pick.get("argv"):
+            pick["agent"] = "codex" if not shutil.which("claude") and shutil.which("codex") else "claude"
+        return pick
     pick = dict(roles["worker"] or roles.get("coordinator") or {})
     for key in (task.get("agent"), agent):
         if key and key != pick.get("agent"):
@@ -779,7 +790,14 @@ def task_settings(s, t, space=None, argv=None, live=False):
     line is checked against what Codex says now (sign-in and models), not only the last periodic check."""
     space = space or t.get("space")
     cfg = settings_for(s, space)
-    k, sets = cfg["tasks"], t.get("set") or {}
+    planning_policy = (t.get("planning") or {}).get("policy") or {}
+    planner = t.get("kind") == "plan"
+    if planner:
+        k = {**cfg["tasks"], **cfg["planning"], **planning_policy,
+             "review_rounds": planning_policy.get("rounds", cfg["planning"]["review_rounds"])}
+        section, sets = "planning", {}
+    else:
+        k, sets, section = cfg["tasks"], t.get("set") or {}, "tasks"
     lines = []
 
     def add(label, text, value, by):
@@ -796,7 +814,7 @@ def task_settings(s, t, space=None, argv=None, live=False):
     elif kept:
         on, rev_by = bool(kept.get("on")), kept.get("by")
     else:
-        on, rev_by = rounds_cfg > 0, by_layer(s, space, "tasks", "review_rounds", rounds_cfg > 0, False)
+        on, rev_by = rounds_cfg > 0, by_layer(s, space, section, "review_rounds", rounds_cfg > 0, False)
     here = t.get("mode") != "worktree"
     add("Review", "off" if not on else "on", on, rev_by)
     # What it runs on: the given argv, else its last agent's, else what it would start with.
@@ -851,15 +869,19 @@ def task_settings(s, t, space=None, argv=None, live=False):
             text += f"; start it as `{cmd}`"
         add("Reviewer", text, {"agent": who, "model": rv.get("model"), "effort": rv.get("effort"), "command": cmd, **({"profile": rv["profile"]} if rv.get("profile") else {}), **({"installation":rv["installation"]} if rv.get("installation") else {})}, rv_by)
         must = sets.get("must_fix") or (k.get("must_fix") if k.get("must_fix") in LEVELS else "major")
-        add("Must fix", MUST_WORDS[must], must, "task" if "must_fix" in sets else by_layer(s, space, "tasks", "must_fix", must, "major"))
+        add("Must fix", MUST_WORDS[must], must, "task" if "must_fix" in sets else by_layer(s, space, section, "must_fix", must, "major"))
         rounds = sets.get("review_rounds") or (kept or {}).get("rounds") or (rounds_cfg if rounds_cfg > 0 else 3)
         more = int(t.get("review_rounds_added") or 0)
         add("Review rounds", f"at most {rounds + more}" + (f" ({more} added by the assistant)" if more else ""), rounds + more,
             "task" if "review_rounds" in sets else (kept or {}).get("rounds_by") if kept else
-            by_layer(s, space, "tasks", "review_rounds", rounds, 3))
+            by_layer(s, space, section, "review_rounds", rounds, 3))
     policy = sets.get("merge") or (k.get("merge") if k.get("merge") in MERGE_WORDS else "ask")
     m_by = "task" if "merge" in sets else by_layer(s, space, "tasks", "merge", policy, "ask")
-    if here:
+    if planner:
+        approval = k.get("approve", "ask")
+        add("Approve plan", "Right away" if approval == "auto" else "On accept", approval,
+            by_layer(s, space, "planning", "approve", approval, "ask"))
+    elif here:
         add("Merge", "nothing to merge: you work in the folder itself, and the person accepts it", policy, m_by)
     else:
         add("Merge", MERGE_WORDS[policy], policy, m_by)
@@ -868,11 +890,15 @@ def task_settings(s, t, space=None, argv=None, live=False):
                 "folder" if t.get("base_by") == "space" else "task")
     proof = sets["proof"] == "on" if "proof" in sets else k.get("proof") is not False
     add("Proof", PROOF_WORDS["on" if proof else "off"], proof,
-        "task" if "proof" in sets else by_layer(s, space, "tasks", "proof", proof, True))
+        "task" if "proof" in sets else by_layer(s, space, section, "proof", proof, True))
+    if not planner and t.get("kind") != "spec":
+        rounds = planning_policy.get("rounds", 0)
+        add("Worker plan review", f"{rounds} rounds" if rounds else "Off", rounds, None)
     model, effort = argv_model(argv)
     text = agent + (f", model {model}" if model else "") + (f", effort {effort}" if effort else "")
-    a_by = "task" if any(t.get(f) for f in ("agent", "model", "effort")) else \
-        by_layer(s, space, "worker", None, bool(cfg.get("worker")), False)
+    role = "planner" if planner else "worker"
+    a_by = "task" if not planner and any(t.get(f) for f in ("agent", "model", "effort")) else \
+        by_layer(s, space, role, None, bool(cfg.get(role)), False)
     add("Agent", text, {"agent": agent, "model": model, "effort": effort}, a_by)
     # Suggested next message (SHEP-186): the reply ends with the words the person would likely send next (templates/worker.md)
     sug = (cfg.get("agents") or {}).get("suggestions") is not False

@@ -7,6 +7,7 @@ import type { Snapshot, Task, Place } from "../web/shared/types.ts";
 import { navWords, REPLY_MAX, TABS } from "../core/voice.js";
 import { screenParams, screenWords } from "../core/screen.js";
 import { planRows, windowWords, whyWords, healthWords } from "../core/machines.js";
+import { planningNeedsReview, planningName } from "../core/accept.js";
 import { SOURCES, scrub, render, at, search, segments, type SourceArgs } from "./voice-data.ts";
 
 /** Where a call comes from: its app, the chat it started from (if any), and what that app shows now (sent by the page or
@@ -751,6 +752,9 @@ async function act(snap: Snapshot, where: Where, io: VoiceIO, p: any, id: string
   if (TASK.includes(action)) {
     const t = findTask(snap, id, where);
     if (!t) return fail(isHere(id) ? "Which task?" : `I can't find task "${cut(id, 60)}".`);
+    if ((action === "accept" || action === "done") && planningNeedsReview(t.planning)) {
+      return fail(`Open ${spoken(t.id)}'s ${planningName(t.planning)?.toLowerCase()} to review and accept its revision.`);
+    }
     const n = `${spoken(t.id)}, "${cut(t.name, 70)}"`, chat = `${t.id}/worker`;
     switch (action) {
       case "accept":

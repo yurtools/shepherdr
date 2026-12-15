@@ -61,6 +61,20 @@ test('native whole-role saves preserve explicit default, null inheritance, Featu
   expect(resolve(cfg, 'sp').worker).toEqual({});
 });
 
+test('Planner uses the assigned profile choice and can inherit with an existing four-role profile', () => {
+  const planner = { agent: 'codex', model: 'planner-model' };
+  const roles = { coordinator: null, feature: null, worker: { agent: 'claude' }, reviewer: null };
+  const cfg = {
+    everywhere: { planner, roleProfile: 'profile' },
+    roleProfiles: { profile: { name: 'Existing', roles, approvals: {} } },
+  };
+  expect(resolve(cfg, 'sp').planner).toEqual(planner);
+  cfg.roleProfiles.profile.roles = { ...roles, planner: null };
+  expect(resolve(cfg, 'sp').planner).toBeNull();
+  cfg.roleProfiles.profile.roles.planner = { agent: 'claude' };
+  expect(resolve(cfg, 'sp').planner).toEqual({ agent: 'claude' });
+});
+
 test('native named profile resolution requests exact destination and rejects unavailable receipt',async()=>{
  const source=readFileSync(join(import.meta.dir,'../lib/agent.js'),'utf8');
  const fn=source.slice(source.indexOf('export async function profilePick'),source.indexOf('// A live restart')).replace('export ','');

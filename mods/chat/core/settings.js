@@ -12,6 +12,7 @@ import { SERVE } from "./host.js";
 export const SECTIONS = [
   { id: "agents", title: "Agents", icon: "bot", space: true },
   { id: "tasks", title: "Tasks", icon: "list-checks", space: true },
+  { id: "planner", title: "Planner", icon: "file-text", space: true },
   // Everywhere's heartbeat, schedule and events, and a space's own (core/autopilot.js); a space switches it on in its
   // Assistant's header
   { id: "autopilot", title: "Autopilot", icon: "plane", space: true },
@@ -64,6 +65,8 @@ export const ROLES = [
   { id: "coordinator", title: "Assistant", about: "Plans the work and starts a task for each part.", file: "assistant.md",
     told: "What every Assistant is told first" },
   { id: "feature", title: "Feature Assistant", about: "Coordinates one feature with its assigned agent/account and shared workers/reviewer.", file: "feature.md", told: "What every Feature Assistant is told first" },
+  { id: "planner", title: "Planner", about: "Researches and writes plans for the Assistant.", file: "planner.md",
+    told: "What every Planner is told first" },
   { id: "worker", title: "Workers", about: "Do one task each.", file: "worker.md", told: "What every worker is told first" },
   { id: "reviewer", title: "Reviewer", about: "Checks each task's work before it's ready.", file: "reviewer.md",
     told: "What every reviewer is told first" },
@@ -76,6 +79,7 @@ export const INSTRUCTIONS = {
   notes: {
     feature: "Every Feature Assistant uses this. Worker and Reviewer settings are shared with the space Assistant. Changes apply on a new feature start.",
     coordinator: "Every Assistant uses this. Space additions are set in Agents after choosing a space. Changes apply when an Assistant restarts.",
+    planner: "Every Planner gets this first. Space additions apply to the next planning task that starts.",
     worker: "Every worker gets this first. Space additions are set in Agents after choosing a space. Changes apply to the next task that starts.",
     reviewer: "Every reviewer gets this first. Space additions are set in Agents after choosing a space. Changes apply to the next review.",
     heartbeat: "Autopilot's heartbeat, plain text: an Assistant on Autopilot gets it on every wake. Changes apply from the next wake.",
@@ -181,11 +185,19 @@ export function chooseModel(menus, permDefault, sel, agent, id) {
 export const ABOUT = {
   "tasks.merge": "Who merges a task once it's Ready: you, by accepting it, or Herdr.",
   "tasks.review_rounds": "A task's agent has its work reviewed and fixes what's found.",
+  "tasks.plan_review_rounds": "The Assistant reviews a Worker's plan before edits. Code review is set separately.",
   "tasks.must_fix": "What the agent fixes before it says ready. It lists the rest.",
   "tasks.proof": "Each task shows real proof of its work in one artifact, linked from Accept.",
   "tasks.max_running": "Per folder. More wait their turn and start by themselves.",
   "tasks.archive_after": "Done tasks move to Archived, with their chat and summary.",
   "tasks.worktrees": "In a git repo, each task gets its own worktree and branch.",
+  "planning.require_plan": "Require an approved plan before the main implementation work begins.",
+  "planning.enable_spec": "Offer Make a spec in Feature conversations and use an approved spec as the starting point for planning.",
+  "planning.spec_approval": "When the spec can pass into planning.",
+  "planning.approve": "When the plan is approved after its configured review.",
+  "planning.review_rounds": "The configured Reviewer checks the plan against its requirements.",
+  "planning.must_fix": "Which plan findings must be fixed before the plan is ready.",
+  "planning.proof": "Ask for supporting evidence with the plan.",
   "automations.enabled": "Tasks an agent set to start on a schedule or an event.",
 };
 // What a task's agent is told to do first and last (tasks.start_notes / finish_notes), each a box under its words.
@@ -345,7 +357,8 @@ export const ROUNDS = [[0, "Off"], [1, "1 round"], [2, "2 rounds"], [3, "3 round
 export const ARCHIVE = [[0, "Off"], [1, "1 day"], [3, "3 days"], [7, "1 week"], [30, "1 month"]];
 export const ONOFF = [[true, "On"], [false, "Off"]];
 
-export const DEFAULTS = { tasks: { merge: "ask", review_rounds: 0, must_fix: "major", max_running: 10, worktrees: true, archive_after: 7, proof: true }, automations: { enabled: true },
+export const DEFAULTS = { tasks: { merge: "ask", review_rounds: 0, plan_review_rounds: 0, must_fix: "major", max_running: 10, worktrees: true, archive_after: 7, proof: true }, automations: { enabled: true },
+  planning: { require_plan: false, enable_spec: false, spec_approval: "ready", approve: "ask", review_rounds: 0, must_fix: "major", proof: true },
   agents: { reactions: true, suggestions: true, feedback: true, feedback_repo: "" } };
 
 // [section, field, label, choices | { min, max }]
@@ -353,12 +366,29 @@ export const TASK_ROWS = [
   ["tasks", "merge", "Merge", MERGE],
   ["tasks", "review_rounds", "Review", ROUNDS],
   ["tasks", "must_fix", "Must fix", MUST_FIX],
+  ["tasks", "plan_review_rounds", "Worker plan review", ROUNDS],
   ["tasks", "proof", "Proof", ONOFF],
   ["tasks", "max_running", "Tasks at once", { min: 1, max: 10 }],
   ["tasks", "archive_after", "Archive Done after", ARCHIVE],
   ["tasks", "worktrees", "Worktrees", ONOFF],
   ["automations", "enabled", "Run automations", ONOFF],
 ];
+
+export const PLANNER_ROWS = [
+  ["planning", "require_plan", "Require Assistant to make plan", ONOFF],
+  ["planning", "enable_spec", "Enable Spec", ONOFF],
+  ["planning", "spec_approval", "Approve Spec", [["ask", "On accept"], ["ready", "On ready"]]],
+  ["planning", "approve", "Approve", [["ask", "On accept"], ["auto", "Right away"]]],
+  ["planning", "review_rounds", "Review", ROUNDS],
+  ["planning", "must_fix", "Must fix", MUST_FIX],
+  ["planning", "proof", "Proof", ONOFF],
+];
+
+export function plannerRows(planning) {
+  return PLANNER_ROWS.filter(([, field]) =>
+    (field !== "spec_approval" || planning.enable_spec === true) &&
+    (field !== "must_fix" || planning.review_rounds > 0));
+}
 
 // A row's value now, Everywhere's (the file's "everywhere" layer, else the default).
 export function valueOf(file, section, field) {

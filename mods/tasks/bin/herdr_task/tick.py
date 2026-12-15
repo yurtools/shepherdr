@@ -8,7 +8,7 @@ import secrets
 import subprocess
 import time
 
-from . import admission
+from . import admission, planning
 
 from . import feature_tasks as FT
 from .base import Fail, git, guard, hc_json, now, PR_EVERY, run, SHELLS, STORE, stop_note
@@ -294,6 +294,8 @@ def tick_store(s, report):
     for t in s.data["tasks"]:
         if admission.pinned_task(s.key(t),t):
             continue
+        if planning.kind(t) in planning.DOCUMENT_KINDS or planning.implementation_problem(s, t):
+            continue
         if t["state"] == "ready":
             back_pass(s, t, report)
         elif t["state"] == "running" and (t.get("back") or {}).get("auto"):
@@ -324,6 +326,8 @@ def tick_store(s, report):
     budget = [3]  # other machines asked this pass, at most
     for t in queued:
         if admission.pinned_task(s.key(t),t):
+            continue
+        if planning.implementation_problem(s, t):
             continue
         waits = bool(waiting_for(s, t))
         if not waits:

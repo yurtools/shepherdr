@@ -4,6 +4,7 @@ import { openWorkerView } from './task-view.js';
 import { readTaskList } from './task-list-read.js';
 import { taskOwner, liveTaskTerminal } from "./core/task-owner.js";
 import { taskHelpers } from "./core/task-helpers.js";
+import { planningRow, planningActionLabel } from "./core/accept.js";
 // Tasks: named pieces of work with a prompt, one list per folder (the repo root in git, worktrees
 // included). Each folder's list is ~/.herdr/tasks/<slug>.json on the machine the folder is on,
 // changed only through the herdr-task CLI (bin/herdr-task), which coordinators and agents use.
@@ -1465,7 +1466,7 @@ export default class Tasks extends View {
       go: this.guardedTarget(p, token, this.rowThreadAvailable()), glyph: this.glyph(p, w), ref: refOf(list, task), title: task.title,
       sub: list.folderCollision ? ["Multiple lists for this folder", token ? sub : "Last verified"].filter(Boolean).join(" · ") : token ? sub : "Last verified" + (sub ? ` · ${sub}` : ""), usage, left, leftColor: section === "scheduled" ? t.dim : null,
       dim: section === "done", selected: focused, where: bare ? null : this.whereOf(list.machine, placeName(list, task)),
-      action: ["ready", "deferred"].includes(section) ? this.acceptButton(p, t, token) : null,
+      action: planningRow(task) || ["ready", "deferred"].includes(section) ? this.acceptButton(p, t, token) : null,
       pin: this.shelved(p) ? null : { key: pinKey, on: pins.has(pinKey), status: section, token, p, machine: list.machine ?? null, folder: list.folder,
         ref: refOf(list, task), featureOwner:task.featureOwner, taskKey:`${list.slug}#${task.id}`, sub: section === "scheduled" ? sub : null },
     }, t);
@@ -1557,13 +1558,38 @@ export default class Tasks extends View {
   acceptButton(p, t, token) {
     const key = `${p.list.machine ?? ""}:${p.list.folder}:${refOf(p.list, p.task)}`;
     const busy = accepting(key), verified = !!token && taskActionEligible(p.task, p.list), enabled = verified && !busy;
+    const document = planningRow(p.task);
+    const documentAction = planningActionLabel(document, ["ready", "deferred"].includes(p.section));
     // Soft, as the chat header's Review: there is one per Ready row, so never the solid look.
     return h_flex().id(`accept-${key}${p.list.folderCollision ? "@" + encodeURIComponent(p.list.slug) : ""}`).h(24).px(10).flex_none().items_center().rounded(12).whitespace_nowrap()
       .text_size(TEXT.label).font_medium().text_color(t.foreground).bg(t.hover)
       .when(!enabled, (el) => el.opacity(0.6))
       .when(enabled, (el) => el.cursor_pointer().hover((s) => s.bg(t.selected))
-        .on_click((_e, cx) => { cx.stop_propagation(); void this.accept(p, token, this.rowGuard(p, token)); }))
-      .child(busy ? "Accepting…" : verified ? "Review" : p.list.folderCollision ? "List ambiguous" : "Last verified");
+        .on_click((_e, cx) => {
+          cx.stop_propagation();
+          const guard = this.rowGuard(p, token);
+          if (documentAction) void this.openPlanning(token, guard);
+          else void this.accept(p, token, guard);
+        }))
+      .child(busy ? "Accepting…" : verified ? documentAction ?? "Review" : p.list.folderCollision ? "List ambiguous" : "Last verified");
+  }
+
+  async openPlanning(token, guard) {
+    if (!guard || !this.permits(token)) return;
+    const request = ++this.reviewSequence;
+    const current = () => this.permits(token) && this.reviewSequence === request;
+    try {
+      const verified = await verifyTaskAction(guard, current);
+      if (!current()) return;
+      if (!verified || !planningRow(verified.task)) throw new Error("The task changed. Refresh tasks and try again.");
+      const { list, task } = verified;
+      openOverlay({ mod: "accept-card", kind: "dialog", modal: true, width: 640, height: 640,
+        props: { ref: refOf(list, task), folder: list.folder, machine: list.machine ?? null, title: task.title,
+          featureOwner: task.featureOwner, key: `${list.slug}#${task.id}`, feature: task.feature, space: task.space,
+          planning: planningRow(task) } });
+    } catch (error) {
+      if (current()) notify({ title: "Document unavailable", body: String(error?.message ?? error), level: "error" });
+    }
   }
 
   // Accept shows what you approve first: the Accept card (mods/accept-card) runs herdr-task

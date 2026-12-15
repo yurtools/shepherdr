@@ -5,7 +5,7 @@ import { machines } from "herdr";
 import { APPROVAL_MODES } from "./approval.js";
 import { catalogCapabilities } from "./core/agent-catalog.js";
 import { ROLES } from "./core/settings.js";
-import { profileNameKey } from "./core/role-profiles.js";
+import { profileNameKey, PROFILE_APPROVALS } from "./core/role-profiles.js";
 import { choiceIssue, modelButton, settingsLabel } from "./settings.js";
 import { spaces } from "./live.js";
 import { button, segmented } from "./ui.js";
@@ -57,9 +57,12 @@ function begin(view, mode, id, cx) {
     edit.name = InputState.new({ placeholder: "Profile name" });
     const name = nameOf(original);
     edit.name.set_value(mode === "copy" ? `${name.slice(0, 75)} copy` : name);
-    edit.roles = Object.fromEntries(ROLES.map(({ id: role }) => [role, {
-      sel: original?.roles?.[role] ? { ...original.roles[role] } : null,
-    }]));
+    edit.roles = Object.fromEntries(ROLES.map(({ id: role }) => {
+      const saved = original?.roles?.[role];
+      const inherited = role === "planner" && original && saved === undefined;
+      const sel = inherited ? undefined : saved ? { ...saved } : null;
+      return [role, { sel }];
+    }));
     edit.approvals = { ...original?.approvals };
     edit.policy = TextareaState.new({ placeholder: "Describe what a reviewer may approve" });
     edit.policy.set_value(typeof edit.approvals.policy === "string" ? edit.approvals.policy : "");
@@ -95,7 +98,9 @@ function save(view, edit, cx) {
       if (policy) approvals.policy = policy;
       else delete approvals.policy;
     }
-    const roles = Object.fromEntries(ROLES.map(({ id }) => [id, edit.roles[id].sel]));
+    const roles = Object.fromEntries(Object.entries(edit.roles)
+      .filter(([, role]) => role.sel !== undefined)
+      .map(([id, role]) => [id, role.sel]));
     draft = { name, roles, approvals };
   }
   view.roleProfileBusy = true;
@@ -166,9 +171,10 @@ export function roleProfileSection(view, t, cx) {
           .when(Boolean(usage), el => el.child(hint(t, usage))))
         .children(ROLES.map(role => {
           const pick = row.roles?.[role.id];
+          const settings = role.id === "planner" && pick === undefined ? "Inherits Planner settings" : formatRole(view.data, pick);
           return h_flex().gap(8).items_center()
             .child(div().w(120).flex_none().text_size(12).child(role.title))
-            .child(hint(t, [formatRole(view.data, pick), pick && choiceIssue(view.data, pick)].filter(Boolean).join(" · ")));
+            .child(hint(t, [settings, pick && choiceIssue(view.data, pick)].filter(Boolean).join(" · ")));
         }))
         .child(h_flex().gap(6).flex_wrap()
           .child(button(`role-profile-edit-${id}`, "Edit…", { disabled: busy, onClick: (_e, cx) => begin(view, "edit", id, cx) }))
@@ -184,10 +190,11 @@ function profileForm(view, t, cx, edit, busy) {
   const approvals = (key, allowDefault = false) => segmented(`role-profile-approval-${key}`, [
     ...(allowDefault ? [["inherit", "Default"]] : []),
     ...APPROVAL_MODES.map(([mode, label]) => [mode, label, {
-      disabled: mode === "codex-review" && !(allowDefault ? capable(key) : ROLES.some(role => capable(role.id))),
+      disabled: mode === "codex-review" && !(allowDefault ? capable(key) : ROLES.some(role => PROFILE_APPROVALS.includes(role.id) && capable(role.id))),
     }]),
   ], edit.approvals[key] ?? (allowDefault ? "inherit" : "manual"), mode => { edit.approvals[key] = mode; }, { disabled: busy });
   const unsupported = ROLES.filter(({ id }) => {
+    if (!PROFILE_APPROVALS.includes(id)) return false;
     const mode = edit.approvals[id];
     return ((mode && mode !== "inherit") ? mode : edit.approvals.mode) === "codex-review" && !capable(id);
   });
@@ -211,9 +218,9 @@ function profileForm(view, t, cx, edit, busy) {
             kind: "plain", disabled: busy,
             onClick: () => { edit.roles[id] = { sel: null }; },
           })))
-          .when(!role.sel, el => el.child(hint(t, "Role default"))))
+          .when(!role.sel, el => el.child(hint(t, role.sel === undefined ? "Inherits Planner settings" : "Role default"))))
         .when(Boolean(unavailable), el => el.child(hint(t, formatRole(data, role.sel))))
-        .child(approvals(id, true));
+        .when(PROFILE_APPROVALS.includes(id), el => el.child(approvals(id, true)));
     }))
     .when(unsupported.length > 0, el => el.child(hint(t, `Native Auto-review is unavailable on this machine for ${unsupported.map(role => role.title).join(", ")}.`)))
     .child(title("Review policy"))

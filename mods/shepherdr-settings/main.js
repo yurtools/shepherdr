@@ -52,9 +52,9 @@ import { dirs } from "./dirs.js";
 // herdr-task's merge policy (MERGE): "ask" waits for the person's Accept (which merges), the others merge without it.
 // NOTES: what a task's agent is told to do first and last (tasks.start_notes / finish_notes): herdr-task puts them
 // into its starting prompt; Herdr runs nothing itself.
-import { SECTIONS, ROLES, NOTES, MERGE, MUST_FIX, ROUNDS, ARCHIVE, ABOUT, BACKUP, REACTIONS, upgradeReactions, NOTIFY_ABOUT, TITLE, SPACE_TITLE,
+import { SECTIONS, ROLES, NOTES, MERGE, MUST_FIX, ROUNDS, ARCHIVE, ONOFF, ABOUT, BACKUP, REACTIONS, upgradeReactions, NOTIFY_ABOUT, TITLE, SPACE_TITLE,
   EVERYWHERE, CHANGED_HERE, RESET, EDIT_INSTRUCTIONS, USE_OTHER_CLI, LOADING_AGENTS, SAVED, sameAs as sameAsWords,
-  spacesOwn, otherCliWords, notifyMachineAbout, machineLabel, TASK_ROWS, LEVEL } from "./core/settings.js";
+  spacesOwn, otherCliWords, notifyMachineAbout, machineLabel, TASK_ROWS, plannerRows, LEVEL } from "./core/settings.js";
 
 const I = (name) => `mods/shepherdr-settings/${name}.svg`;
 // A page's title, and a Tasks row's (by its key, section.field).
@@ -660,7 +660,7 @@ export default class ShepherdrSettings extends View {
       cx.notify();
     };
     return v_flex().w_full().gap(4)
-      .child(this.row(t,scope?'Agent Profile':'Default Agent Profile',scope?'Applies to all four roles in this space.':'Applies to spaces that follow the default.',
+      .child(this.row(t,scope?'Agent Profile':'Default Agent Profile',scope?'Applies to agent roles in this space.':'Applies to spaces that follow the default.',
         h_flex().gap(8).flex_wrap()
           .when(profiles.length>0, el=>el.child(button('role-profile-selector',label,{disabled,onClick:toggle})))
           .when(!this.cfg.everywhere?.roleProfile,el=>el.child(button('role-profile-migrate','Convert current settings',{disabled,onClick:(_e,cx)=>this.migrateProfiles(cx)})))
@@ -785,6 +785,9 @@ export default class ShepherdrSettings extends View {
         this.scoped("tasks", "review_rounds")))
       .when(rounds > 0, (el) => el.child(this.row(t, rowTitle("tasks.must_fix"), ABOUT["tasks.must_fix"],
         segmented("mustfix", MUST_FIX, k.must_fix, (v, _e, cx) => this.set("tasks", "must_fix", v, cx)), this.scoped("tasks", "must_fix"))))
+      .child(this.row(t, rowTitle("tasks.plan_review_rounds"), ABOUT["tasks.plan_review_rounds"],
+        segmented("worker-plan-review", ROUNDS, k.plan_review_rounds, (v, _e, cx) => this.set("tasks", "plan_review_rounds", v, cx)),
+        this.scoped("tasks", "plan_review_rounds")))
       // As Shepherdr's task agents: one artifact of real proof the Accept card links to. Only a
       // line in each brief's Settings block (herdr-task's Proof line); a task may turn it off.
       .child(this.row(t, rowTitle("tasks.proof"), ABOUT["tasks.proof"],
@@ -808,6 +811,24 @@ export default class ShepherdrSettings extends View {
         toggleSwitch("auto", autoOn, (next, _e, cx) => this.set("automations", "enabled", next, cx)),
         this.scoped("automations", "enabled")))
       .children(NOTES.map((n) => this.noteRow(t, n)));
+  }
+
+  planner(t) {
+    const { planning } = shepherdrFor(this.cfg, this.scope);
+    const rows = plannerRows(planning).map(([section, field, label, choices]) => {
+      const id = `${section}-${field}`;
+      const value = planning[field];
+      const pick = (next, _e, cx) => this.set(section, field, next, cx);
+      const control = field === "require_plan"
+        ? div().id(id).size(18).flex_none().flex().items_center().justify_center().border_1().rounded(4)
+          .border_color(value ? t.accent : t.input).bg(value ? t.accent : t.background)
+          .text_size(TEXT.label).text_color(t.accent_foreground).cursor_pointer()
+          .on_click((e, cx) => { e.stop_propagation(); pick(!value, e, cx); })
+          .child(value ? "✓" : "")
+        : choices === ONOFF ? toggleSwitch(id, value, pick) : segmented(id, choices, value, pick);
+      return this.row(t, label, ABOUT[`${section}.${field}`], control, this.scoped(section, field));
+    });
+    return v_flex().child(this.title(t, page("planner"))).children(rows);
   }
 
   // A note: its title and what it's for, then the text box under them, as wide as the page.
@@ -868,8 +889,8 @@ export default class ShepherdrSettings extends View {
     const shown = q ? all.filter((s) => s.name.toLowerCase().includes(q)) : all;
     const own = (id) => {
       const l = this.cfg.spaces?.[id] ?? {};
-      return ["coordinator", "worker", "reviewer"].filter((k) => l[k] != null).length
-        + ["tasks", "automations", "backup", "autopilot", "agents"].reduce((n, k) => n + Object.keys(l[k] ?? {}).length, 0);
+      return ROLES.filter(({ id }) => l[id] != null).length
+        + ["tasks", "planning", "automations", "backup", "autopilot", "agents"].reduce((n, k) => n + Object.keys(l[k] ?? {}).length, 0);
     };
     const pick = (id) => (_e, cx) => this.pickScope(id, cx);
     const machinesHere = [...new Set(shown.map((s) => s.machine))];
@@ -951,6 +972,7 @@ export default class ShepherdrSettings extends View {
       })));
     const sectionBody = this.section === "agents" ? this.agents(t, cx)
       : this.section === "tasks" ? this.tasks(t)
+      : this.section === "planner" ? this.planner(t)
       : this.section === "secrets" ? secretsSection(this, t)
       : this.section === "window" ? layoutSection(this, t)
       : this.section === "web" ? webSection(this, t)

@@ -5,18 +5,22 @@ import { Compat } from './compat';
 import { attentionCounts } from '../web/src/attention';
 import { inReviewScope, reviewKey } from '../core/review.js';
 
-let properties: any = {}, data = new Map<string, any>(), calls: string[][] = [], rows: any[] = [], pending: Promise<any>[] = [];
+let properties: any = {}, data = new Map<string, any>(), calls: string[][] = [], detached: string[][] = [], rows: any[] = [], pending: Promise<any>[] = [];
 const scope = { kind: 'feature', space: 'sp1', folder: '/repo', machine: null, feature: 'f1', name: 'Shipping' };
 const evidence = { merges: true, destination: 'main', decision_token: 'a'.repeat(64), summary: 'Finished', checks: { state: 'passed', text: 'Checks passed' } };
 const row = (id: number, more: any = {}) => ({ id, key: `repo#${id}`, ref: `APP-${id}`, title: `Task ${id}`, state: 'ready', status: 'ready', folder: '/repo', space: 'sp1', feature: 'f1', machine: null, evidence, ...more });
 const execute = async (_bin: string, args: string[]) => {
+  if (args[0] === '_local-action') {
+    detached.push(args);
+    args = args.slice(1);
+  }
   calls.push(args);
   let result: any;
   if (args[0] === 'list') result = [{ folder: '/repo', tasks: rows }];
   if (args[0] === 'show') result = rows.find(x => x.ref === args[1]);
-  if (args[0] === '_local-action' && args[1] === 'accept') {
+  if (args[0] === 'accept') {
     await Promise.resolve();
-    if (args[2] === 'APP-2') return { code: 1, stderr: 'The worker resumed', stdout: '' };
+    if (args[1] === 'APP-2') return { code: 1, stderr: 'The worker resumed', stdout: '' };
     result = { state: 'done', accept_receipt: { token: evidence.decision_token } };
   }
   if (args[0] === 'later') result = { state: 'ready' };
@@ -33,7 +37,7 @@ const inbox = await import('../mods/tasks/inbox.js');
 const cx: any = { notify() {}, stop_propagation() {}, spawn(fn: any) { const p = Promise.resolve(fn(cx)); pending.push(p); return p; } };
 const settle = async () => { while (pending.length) await Promise.all(pending.splice(0)); };
 const native = () => Object.assign(Object.create(AcceptCard.prototype), { scope, items: [], selected: new Set(), results: [], busy: false });
-beforeEach(() => { properties = { scope }; data.clear(); calls = []; rows = []; pending = []; built.length = 0; });
+beforeEach(() => { properties = { scope }; data.clear(); calls = []; detached = []; rows = []; pending = []; built.length = 0; });
 
 test('native scoped list selects active work only and preserves the exact selection through partial failure', async () => {
   rows = [row(1), row(2), row(3, { status: 'deferred' }), row(4, { feature: 'f2' }), row(5, { space: 'sp2' })];
@@ -45,7 +49,7 @@ test('native scoped list selects active work only and preserves the exact select
   expect([...card.selected]).toEqual(card.items.slice(0, 2).map(reviewKey));
   rows.push(row(6));
   card.acceptBatch(cx); card.acceptBatch(cx); await settle();
-  const accepts = calls.filter(x => x[0] === '_local-action' && x[1] === 'accept');
+  const accepts = detached.filter(x => x[1] === 'accept');
   expect(accepts.map(x => x[2])).toEqual(['APP-1', 'APP-2']);
   expect(accepts[1]).toContain('--after-accept');
   expect(accepts.map(x => x[x.indexOf('--task-key') + 1])).toEqual(['repo#1', 'repo#2']);
@@ -63,6 +67,35 @@ test('Later is a separate native command and rapid clicks issue it once', async 
   card.later(cx); card.later(cx); await settle();
   expect(calls.map(x => x[0])).toEqual(['later']);
   expect(calls[0]).not.toContain('accept');
+});
+
+test('planning documents open the exact revision and stay out of batch acceptance', async () => {
+  const document = (kind: 'spec' | 'plan' | 'work', body?: string) => ({
+    ...evidence, merges: kind === 'work', planning: { kind, phase: 'submitted', revision: 2, body },
+  });
+  rows = [
+    row(1, { evidence: document('spec', 'Exact spec revision') }),
+    row(2, { evidence: document('plan') }),
+    row(3, { evidence: document('work', 'Worker plan') }),
+  ];
+  const batch: any = native(); batch.readBatch(cx); await settle();
+  batch.renderBatch({ foreground: '#fff', muted: '#aaa', border: '#555', popover: '#222' });
+  handler(byId('review-all')!, 'on_click')!({}, cx);
+  expect([...batch.selected]).toEqual([reviewKey(batch.items[2])]);
+
+  properties = { ref: 'APP-1', folder: '/repo', key: 'repo#1' };
+  const card = Object.assign(native(), { scope: null, t: rows[0], close() {} });
+  card.render(cx);
+  expect(byId('planning-body')?.kids).toEqual(['Exact spec revision']);
+  card.accept(cx); await settle();
+  expect(calls.find(x => x[0] === 'accept')).toContain(evidence.decision_token);
+  expect(detached[0]).toEqual(expect.arrayContaining(['_local-action', 'accept', 'APP-1', '--task-key', 'repo#1']));
+
+  calls = [];
+  properties = { ref: 'APP-2', folder: '/repo', key: 'repo#2' };
+  const incomplete = Object.assign(native(), { scope: null, t: rows[1], close() {} });
+  incomplete.accept(cx); await settle();
+  expect(calls).toEqual([]);
 });
 
 test('native tab, space and aggregate attention agree with web counts; Deferred is neither red nor green', () => {

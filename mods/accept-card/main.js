@@ -415,6 +415,19 @@ export default class AcceptCard extends View {
       .child(svg("mods/chat-image/x.svg").size(14));
   }
 
+  resizeButton(t, p) {
+    const label = p.expanded ? "Restore" : "Maximize";
+    const icon = p.expanded ? "restore" : "maximize";
+    const resize = (_e, cx) => { cx.stop_propagation(); this.resize(p); };
+    return div().id("resize-review").size(H.sm).flex_none().flex().items_center().justify_center()
+      .rounded(RADIUS.control).text_color(t.muted).accessibility_label(label).tooltip(label)
+      .when(this.busy || Boolean(this.opening), el => el.opacity(0.5))
+      .when(!this.busy && !this.opening, el => el.cursor_pointer().tab_stop(true)
+        .hover(s => s.bg(t.hover).text_color(t.foreground)).on_click(resize)
+        .on_key_down((e, cx) => { if (["enter", "space", " "].includes(e.key)) resize(e, cx); }))
+      .child(svg(`mods/accept-card/${icon}.svg`).size(14));
+  }
+
   render(cx) {
     const t = theme();
     const p = props() ?? {};
@@ -457,8 +470,7 @@ export default class AcceptCard extends View {
           .child(div().text_size(TEXT.title).font_semibold().text_color(t.foreground)
             .child(!p.ref ? ACCEPT.accept : document ? `${planningName(plan)} · ${p.ref}` : settled ? p.ref : ACCEPT.title(p.ref)))
           .child(div().min_w(0).truncate().text_color(t.muted).child(x?.title ?? p.title ?? "")))
-        .when(Boolean(p.ref && p.overlay), el => el.child(button("resize-review", p.expanded ? "Restore" : "Maximize",
-          { size: "sm", disabled: this.busy || Boolean(this.opening), onClick: () => this.resize(p) })))
+        .when(Boolean(p.ref && p.overlay), el => el.child(this.resizeButton(t, p)))
         .child(div().mt(-2).mr(-6).child(this.closeButton(t))))
       .child(div().id("accept-body").flex_1().min_h(0).overflow_y_scrollbar().pr(6).child(body))
       .child(v_flex().flex_none().gap(10)

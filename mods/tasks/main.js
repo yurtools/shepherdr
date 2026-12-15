@@ -40,7 +40,7 @@ import { RANK, STATUS, ORDER, GROUP_BY, groupBy, groupNow, machineOf, machineNam
   queueReason, reportOf as report, secondLine, leftOf, matches, day, ago, capital, short, autoWhere, fromLine, inSpace, holdingItems, usageOf, usageLabel } from "./core/tasks.js";
 import { loadFilters, saveFilters, normalizeFilters, toggleFilter, filterLabel, filterChoices, splitFilterChoices } from "./core/task-filters.js";
 import { RefreshLane } from "./core/pane-refresh.js";
-import { refreshButton, refreshDetail } from "./pane-refresh-view.js";
+import { refreshDetail } from "./pane-refresh-view.js";
 import { readTaskSnapshot, machineAvailable, sourceIdentity, taskActionEligible, taskActionStamp, verifyTaskAction, ROW_LEASE } from "./task-snapshot.js";
 import { dirs } from "./dirs.js";
 import { TEXT, H, RADIUS, red, amber } from "./ui.js";
@@ -679,7 +679,11 @@ export default class Tasks extends View {
       .child(h_flex().h(42).flex_none().pl(14).pr(8).gap(6).items_center().border_b(1).border_color(t.border)
         .child(div().font_semibold().child("Tasks"))
         .child(div().flex_1())
-        .child(refreshButton("task-refresh", "Refresh tasks", t, this.refreshClick, this.refreshKey))
+        .child(h_flex().id("task-refresh").size(H.sm).flex_none().items_center().justify_center().rounded(RADIUS.control)
+          .cursor_pointer().text_color(t.muted).accessibility_label("Refresh tasks").tooltip("Refresh tasks").tab_stop(true)
+          .hover(s => s.bg(t.hover).text_color(t.foreground))
+          .on_click(this.refreshClick).on_key_down(this.refreshKey)
+          .child(svg("mods/coordinator/rotate-ccw.svg").size(14).flex_none()))
         .child(h_flex().id("task-more").size(H.sm).flex_none().items_center().justify_center().rounded(RADIUS.control).cursor_pointer().text_color(t.muted)
           .hover((s) => s.bg(t.hover).text_color(t.foreground))
           // Its menu (mods/tasks-menu): a 28 heading, then 32 rows (ui.js menuRow).

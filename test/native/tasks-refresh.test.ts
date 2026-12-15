@@ -195,6 +195,8 @@ test.skipIf(baseline)("manual burst, watchdog registration, equal recovery, real
   const query = p.query, focus = p.listFocus, shut = p.shutKeys;
   render(p); const refresh = handler(byId("task-refresh"), "on_click");
   expect(byId("task-refresh").calls).toContainEqual(["accessibility_label", ["Refresh tasks"]]);
+  expect(byId("task-refresh").calls).toContainEqual(["tooltip", ["Refresh tasks"]]);
+  expect(byId("task-refresh").kids.map((el: any) => el.kind)).toEqual(["svg"]);
   expect(byId("task-list").calls).toContainEqual(["track_focus", [focus]]);
   reads.length = 0; prepares = 0;
   // Request during an automatic read; only one trailing manual read.

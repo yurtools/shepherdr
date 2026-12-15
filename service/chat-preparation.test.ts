@@ -22,13 +22,13 @@ function method(name: string) {
   if (!match) return '';
   return source.slice(match.index, source.indexOf('\n  }', match.index) + 4);
 }
-const names = ['rows', 'rowPlan', 'spaced', 'spacedPlan', 'foldOf', 'key', 'guess', 'guessBare', 'projectFind', 'findData', 'findMatches', 'findRow', 'findOccurrence', 'syncFind', 'findStep', 'refreshFindLink',
+const names = ['rows', 'rowPlan', 'putMessageContent', 'layoutMessageContent', 'spaced', 'spacedPlan', 'foldOf', 'key', 'guess', 'guessBare', 'projectFind', 'findData', 'findMatches', 'findRow', 'findOccurrence', 'syncFind', 'findStep', 'refreshFindLink',
   'newsLines', 'newsPlan', 'resolveArts', 'resolveArtsPlan', 'timelineCards', 'timelinePlan', 'askTimelineCard',
   'assistant', 'workerTasks', 'follow_bottom', 'measurer', 'queueMeasurement', 'scheduleMeasurements', 'flushMeasurements', 'refocus', 'pull', 'historyTaskInputs', 'patchTaskNews', 'historyVisible', 'historyIdentity', 'historyCurrent', 'historyEvent', 'historyContext', 'historyStamp', 'historyPlan', 'prepareHistory', 'scheduleHistory', 'clearHistory', 'presentationAbsent', 'render',
   'askScope','copiedAskScope','decisionsReady','askDecisionCurrent','retryPreparation','permissionContextCurrent', 'permissionBindingCurrent', 'currentPermissionRow', 'permissionPaint', 'permissionAppearance', 'permissionPresentation', 'noteHistoryPress', 'historyRowClick', 'historyKeyCurrent', 'notePress',
   'row', 'bar', 'barLayout', 'edges', 'hitBar', 'act'];
 export function historyHost(items: any[], sharedRead: (key: string) => any = () => null, zoom = () => 1, native: Record<string, any> = {}) {
-  const jobs: any[] = [], stats = { items: 0, keys: 0, guesses: 0, lookups: 0, notifies: 0 };
+  const jobs: any[] = [], stats = { items: 0, keys: 0, guesses: 0, layouts: 0, lookups: 0, notifies: 0 };
   const dependencies: any = { viewTrace:()=>({mark(){},finish(){}}), ...fences, ...flow, ...view, ...geometry, ...preparation, ...find, ...markdown, ...permissionLayout, ...permissionInteraction, ...taskTimeline, ...nativeRequests, terminals:()=>[], permissionInner: permissionLayout.innerOf, typed: view.literal,
     // Pending/reply rows belong to "now". Keep calendar arithmetic real and the fixture clock fixed.
     Date: class extends Date { static now() { return 1795132800000; } },
@@ -56,7 +56,7 @@ export function historyHost(items: any[], sharedRead: (key: string) => any = () 
     *resolveArtsPlan() { stats.lookups++; return new Map(); }, *newsPlan() { stats.lookups++; return { inline: new Map(), extra: [] }; },
     loadAskEnds() {}, workerTasks: () => new Map(), timelineCards: () => [], *timelinePlan() { return []; }, brief: () => null, pills: () => [], mentioned: () => [],
     needViews() {}, needPeeks() {}, loadArts() {}, fitThumbs: () => ({ h: 100 }), areaKey: () => 'pane' });
-  for (const [name, counter] of [['key', 'keys'], ['guess', 'guesses']] as const) {
+  for (const [name, counter] of [['key', 'keys'], ['guess', 'guesses'], ['layoutMessageContent', 'layouts']] as const) {
     const fn = v[name]; v[name] = function (...args: any[]) { stats[counter]++; return fn.apply(this, args); };
   }
   function request() {
@@ -410,6 +410,56 @@ test('streamed text, pending flags, status and removals update a coherent snapsh
   h.v.conv = { items }; h.v.end++; h.request(); h.drain();
   expect(h.v.history.snapshot.index.has('m100')).toBe(true);
   expect(h.v.history.snapshot.keys[h.v.history.snapshot.positions.get('m1')]).toBe(plan.keys[plan.positions.get('m1')]);
+});
+
+test('append, status and reveal reuse prepared message content while publishing current rows and actions', () => {
+  const items = large();
+  const h = historyHost(items);
+  h.v.status = () => 'idle';
+  const prepare = () => { h.request(); h.drain(); return h.v.history.snapshot; };
+  const first = prepare();
+  const old = first.index.get('m1'), measuredKey = first.keys[first.positions.get('m1')];
+  const previousLayouts = h.stats.layouts, previousKeys = h.stats.keys;
+  h.v.heights.set(measuredKey, 83);
+  first.measure('m1', measuredKey, 83, Date.now());
+  const next = { kind: 'agent', id: 'newest', text: 'New words', at: items.at(-1)!.at + 1000 };
+  h.v.conv = { items: [...items, next] };
+  const appended = prepare();
+  expect(h.stats.layouts - previousLayouts).toBe(1);
+  expect(h.stats.keys - previousKeys).toBeLessThan(20);
+  expect(appended.index.get('m1')).toBe(old);
+  expect(appended.geometry.values[appended.positions.get('m1')]).toBe(83);
+  expect(appended.index.get('newest').text).toBe('New words');
+  expect(appended.index.has('ab:newest')).toBe(true);
+  expect(first.index.has('newest')).toBe(false);
+
+  const beforeStatus = h.stats.layouts;
+  h.v.status = () => 'working';
+  const working = prepare();
+  expect(h.stats.layouts).toBe(beforeStatus);
+  expect(working.index.has('ab:newest')).toBe(false);
+  expect(working.index.get('m1')).toBe(old);
+  const band = working.index.get('ab:m1');
+  const bandKey = working.keys[working.positions.get(band.id)];
+  h.v.pills = (id: string) => id === 'm1' ? [{ emoji: 'yes', you: true }] : [];
+  h.v.historySourceRevision = 1;
+  const reacted = prepare();
+  expect(reacted.index.get(band.id).bar.pills).toEqual([{ emoji: 'yes', you: true }]);
+  expect(reacted.keys[reacted.positions.get(band.id)]).toBe(bandKey);
+  expect(band.bar.pills).toEqual([]);
+
+  h.v.history.suspend();
+  h.v.conv = { items: [...items, { ...next, text: 'New words recorded while hidden' }] };
+  const revealed = prepare();
+  expect(h.stats.layouts).toBe(beforeStatus + 1);
+  expect(revealed.index.get('newest').text).toBe('New words recorded while hidden');
+  expect(revealed.index.get('m1')).toBe(old);
+  h.v.messageLayouts = null;
+  h.v.history.suspend();
+  const cold = prepare();
+  expect(revealed.rows).toEqual(cold.rows);
+  expect(revealed.keys).toEqual(cold.keys);
+  expect(revealed.sizes).toEqual(cold.sizes);
 });
 
 test('preparation errors retry the same source and reset/close cancel every stale callback', () => {

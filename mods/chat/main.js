@@ -5336,6 +5336,7 @@ export default class Chat extends View {
     this.historyTask?.cancel();this.historyTask=null;
     this.measurementTask?.cancel();this.measurementTask=null;this.measurementPending?.clear();
     this.history?.close();this.history=null;this.preparingHistory=null;this.preparationError=null;
+    this.messageLayouts=null;
     if(closed){this.presentationTrace=null;this.historyClosed=true;this.findProjectionCache=null;this.findSnapshot=null;}
   }
 
@@ -5446,6 +5447,17 @@ export default class Chat extends View {
       const patched=yield* this.patchTaskNews(host,previous,source);
       if(patched)return patched;
     }
+    // Keep immutable message layouts across tail and status updates. Live
+    // actions and chronological overlays still come from this preparation.
+    host.unfolded = new Set(this.unfolded);
+    host.diagramSources = new Set(this.diagramSources);
+    const layout = [this.width, column, this.machine, this.t?.foreground?.cwd ?? this.t?.cwd ?? null,
+      this.machine ? null : home(), JSON.stringify([...host.diagramSources])];
+    if (!q) {
+      if (!equal(this.messageLayouts?.layout, layout)) this.messageLayouts = { layout, rows: new WeakMap() };
+      host.messageLayouts = this.messageLayouts;
+    }
+    host.messageSources = new WeakMap();
     for(const p of this.pending??[]){yield;host.pending.push({...p});}
     for(const p of this.replied??[]){yield;host.replied.push({...p});}
     for(const [id,state] of this.rowRevisions??[]){yield;host.rowRevisions.set(id,{...state});}
@@ -5474,7 +5486,9 @@ export default class Chat extends View {
       rows.push(row);
     }}
     plan.rows=rows;plan.recent=new RecentIndex(rows.length);plan.recordVersions=host.recordVersions;
+    plan.messageKeys = new WeakMap();
     const reconciling=!!host.recordVersions&&host.recordVersions!==previous?.recordVersions;
+    const sameLayout = !q && previous?.generation === plan.generation && previous.recordVersions === host.recordVersions;
     for(let i=0;i<rows.length;i++){
       yield;
       let row=rows[i];
@@ -5491,13 +5505,30 @@ export default class Chat extends View {
           plan.found.push(match);plan.findTotal+=match.n;plan.findEnds.push(plan.findTotal);plan.lit.add(row.id);
         }
       }
-      const key=host.key(row);
+      const content = host.messageSources.get(row);
+      const cached = content && previous?.messageKeys?.get(content);
+      const open = content && host.opened.has(row.id);
+      const state = host.rowRevisions.get(row.id);
+      const reuse = sameLayout && cached && !row.paths?.length && cached.open === open && cached.revision === state?.revision &&
+        cached.row.top0 === row.top0 && cached.row.bot0 === row.bot0;
+      // Spacing and action bands have fixed heights. Their key describes
+      // geometry, while the action payload always comes from the new row.
+      const fixed = row.kind === "gap" || row.kind === "band";
+      const oldPosition = fixed && sameLayout ? previous.positions.get(row.id) : undefined;
+      const oldFixed = oldPosition === undefined ? null : previous.rows[oldPosition];
+      const fixedKey = oldFixed?.kind === row.kind && oldFixed.h === row.h && oldFixed.blk === row.blk &&
+        state?.drawRevision === state?.revision && state?.key === previous.keys[oldPosition] ? state?.key : undefined;
+      const key = (reuse ? cached.key : fixedKey) ?? host.key(row);
+      if (reuse) row = rows[i] = cached.row;
       if(reconciling&&!q&&["agent","user"].includes(row.kind)){
         const old=previous?.index.get(row.id),pos=previous?.positions.get(row.id);
         if(old&&previous.keys[pos]===key&&JSON.stringify(old)===JSON.stringify(row))row=rows[i]=old;
       }
       plan.keys.push(key);plan.index.set(row.id,row);plan.positions.set(row.id,i);
-      const h=this.heights.get(key)??host.guess(row);
+      const measured = this.heights.get(key);
+      const estimate = measured == null ? (fixed ? row.h : reuse ? cached.estimate : undefined) ?? host.guess(row) : undefined;
+      const h = measured ?? estimate;
+      if (content) plan.messageKeys.set(content, { row, key, open, estimate, revision: host.rowRevisions.get(row.id)?.revision });
       plan.geometry.push(Number.isFinite(h)&&h>0?Math.min(h,40000):60);
       plan.missing.push(this.heights.has(key)?0:1);
       if(this.heights.has(key)&&Date.now()-(this.measuredAt.get(key)??0)<4000)plan.recent.set(i,this.measuredAt.get(key));
@@ -5671,30 +5702,7 @@ export default class Chat extends View {
       if (x.kind === "user") {
         const from = out.length;
         if (x.replyTo) out.push({ kind: "replyref", id: `rr:${x.id}`, to: x.replyTo, of: x.id, side: "user" });
-        // Rewind goes to a prompt; a /command isn't one.
-        const query=this.findQuery(),fences=query?[...fencedParts(x.text)]:[];
-        const ps = fences.some(p=>p.type==='code'&&!isMermaid(p)&&containsFind(p.code,query))?fences:[...mermaidParts(x.text)];
-        if (ps.some(p=>p.type==='code')) {
-          yield* prepareDiagrams(ps,x.id,this.diagramSources??new Set(),this.history?.snapshot?.index,this.findQuery());
-          const fold=this.foldOf(x,ps);
-          for (const [n,p] of ps.entries()) {
-            yield;
-            if (fold && !fold.open && n>fold.last) continue;
-            const clip=fold&&!fold.open?fold.clips.get(n):undefined;
-            if (p.type==='md') {
-              if (!p.text.trim()) continue;
-              const chunks=clip?[p.text]:messageChunks(p.text,4000,query?literalRanges(p.text,query).ranges:[]);
-              for (const [j,text] of chunks.entries()) { yield; out.push({...x,id:n||j?`${x.id}:u${n}-${j}`:x.id,text,from:n||j?undefined:x.from,images:0,clip}); }
-            } else out.push(...codeRows(p,x.id,n,clip,'user',this.findQuery(),this.width));
-          }
-          if(fold)out.push({kind:'fold',id:`fold:${x.id}`,of:x.id,open:fold.open});
-          if(x.images>(x.paths?.length??0))out.push({...x,id:`${x.id}:images`,text:'',from:undefined});
-        } else {
-          const fold=this.foldOf(x,[{type:'md',text:x.text??''}]);
-          if(fold&&!fold.open)out.push({...x,clip:fold.clips.get(0)});
-          else for(const [n,text] of messageChunks(x.text,4000,query?literalRanges(x.text,query).ranges:[]).entries()){yield;out.push({...x,id:n?`${x.id}:u${n}`:x.id,text});}
-          if(fold)out.push({kind:'fold',id:`fold:${x.id}`,of:x.id,open:fold.open});
-        }
+        yield* this.putMessageContent(out, x);
         const chips = this.mentioned(x.text);
         if (chips.length) out.push({ kind: "chips", id: `tc:${x.id}`, tasks: chips.map((t) => ({ ...taskLink(t), ref: taskRef(t) })) });
         if (x.paths?.length) out.push({ kind: "imgs", id: `i:${x.id}`, paths: x.paths });
@@ -5709,28 +5717,8 @@ export default class Chat extends View {
         continue;
       }
       if (x.kind === "agent") {
-        // The pictures and videos it named in its words (core/chat-view.js mediaIn, as the web app's chat): the
-        // pictures under its words as the person's are, each video a line that opens it (the window can't play one).
-        const md = mediaIn(x.text, { cwd: this.t?.foreground?.cwd ?? this.t?.cwd ?? null, home: this.machine ? null : home() });
-        const ps = md.text || !md.media.length ? parts(md.text || x.text) : [];
-        yield* prepareDiagrams(ps,x.id,this.diagramSources??new Set(),this.history?.snapshot?.index,this.findQuery());
         const first = out.length;
-        // A long reply: its first lines (the part where they end cut off there), then Show more.
-        const fold = ps.length ? this.foldOf(x, ps) : null;
-        const clip = (n) => (fold && !fold.open ? fold.clips.get(n) : undefined);
-        if (ps.length === 1 && ps[0].type === "md") out.push({ ...x, ...(clip(0) ? { clip: clip(0) } : {}) });
-        else for(const [n,p] of ps.entries()){
-          yield;
-          if (fold && !fold.open && n > fold.last) continue;
-          if (p.type === "md") out.push({ kind: "agent", id: `${x.id}:${n}`, text: p.text, clip: clip(n) });
-          else out.push(...codeRows(p,x.id,n,clip(n),'agent',this.findQuery(),this.width));
-        }
-        if (fold) out.push({ kind: "fold", id: `fold:${x.id}`, of: x.id, open: fold.open });
-        const pics = md.media.filter((m) => m.kind === "image").map((m) => m.path);
-        // (another machine's pictures aren't here to draw: a line saying how many, as a person's the chat can't show)
-        if (pics.length && !this.machine) out.push({ kind: "imgs", id: `i:${x.id}`, paths: pics, left: true });
-        else if (pics.length) out.push({ kind: "video", id: `i:${x.id}`, path: null, text: imagesLine(pics.length), pics: true });
-        md.media.filter((m) => m.kind === "video").forEach((m, n) => out.push({ kind: "video", id: `v:${x.id}:${n}`, path: m.path, text: m.alt || m.name.replace(/\.[^.]+$/, "") }));
+        yield* this.putMessageContent(out, x);
         // Every message of the agent's gets its own actions and reactions, also while it works;
         // only the one it may still be writing (the newest, while working) waits. The actions go
         // under its last row.
@@ -5773,6 +5761,78 @@ export default class Chat extends View {
     if (this.note) out.push({ kind: "note", id: this.note.id, text: this.note.text });
     if (out.length) out.push({ kind: "end", id: "end" });
     return yield* this.spacedPlan(out);
+  }
+
+  *putMessageContent(out, item) {
+    const query = this.findQuery();
+    const cache = !query && this.messageSources ? this.messageLayouts?.rows : null;
+    const unfolded = this.unfolded.has(item.id);
+    let entry = cache?.get(item);
+    if (!entry || entry.unfolded !== unfolded) {
+      const rows = yield* this.layoutMessageContent(item, query);
+      entry = { rows, unfolded };
+      cache?.set(item, entry);
+    }
+    for (const content of entry.rows) {
+      yield;
+      // Spacing and grouping are applied to this pass's rows.
+      const row = { ...content };
+      if (cache) this.messageSources.set(row, content);
+      out.push(row);
+    }
+  }
+
+  *layoutMessageContent(x, query) {
+    const out = [];
+    if (x.kind === "user") {
+      // Rewind goes to a prompt; a /command isn't one.
+      const fences=query?[...fencedParts(x.text)]:[];
+      const ps = fences.some(p=>p.type==='code'&&!isMermaid(p)&&containsFind(p.code,query))?fences:[...mermaidParts(x.text)];
+      if (ps.some(p=>p.type==='code')) {
+        yield* prepareDiagrams(ps,x.id,this.diagramSources??new Set(),this.history?.snapshot?.index,query);
+        const fold=this.foldOf(x,ps);
+        for (const [n,p] of ps.entries()) {
+          yield;
+          if (fold && !fold.open && n>fold.last) continue;
+          const clip=fold&&!fold.open?fold.clips.get(n):undefined;
+          if (p.type==='md') {
+            if (!p.text.trim()) continue;
+            const chunks=clip?[p.text]:messageChunks(p.text,4000,query?literalRanges(p.text,query).ranges:[]);
+            for (const [j,text] of chunks.entries()) { yield; out.push({...x,id:n||j?`${x.id}:u${n}-${j}`:x.id,text,from:n||j?undefined:x.from,images:0,clip}); }
+          } else out.push(...codeRows(p,x.id,n,clip,'user',query,this.width));
+        }
+        if(fold)out.push({kind:'fold',id:`fold:${x.id}`,of:x.id,open:fold.open});
+        if(x.images>(x.paths?.length??0))out.push({...x,id:`${x.id}:images`,text:'',from:undefined});
+      } else {
+        const fold=this.foldOf(x,[{type:'md',text:x.text??''}]);
+        if(fold&&!fold.open)out.push({...x,clip:fold.clips.get(0)});
+        else for(const [n,text] of messageChunks(x.text,4000,query?literalRanges(x.text,query).ranges:[]).entries()){yield;out.push({...x,id:n?`${x.id}:u${n}`:x.id,text});}
+        if(fold)out.push({kind:'fold',id:`fold:${x.id}`,of:x.id,open:fold.open});
+      }
+    } else {
+      // The pictures and videos it named in its words (core/chat-view.js mediaIn, as the web app's chat): the
+      // pictures under its words as the person's are, each video a line that opens it (the window can't play one).
+      const md = mediaIn(x.text, { cwd: this.t?.foreground?.cwd ?? this.t?.cwd ?? null, home: this.machine ? null : home() });
+      const ps = md.text || !md.media.length ? parts(md.text || x.text) : [];
+      yield* prepareDiagrams(ps,x.id,this.diagramSources??new Set(),this.history?.snapshot?.index,query);
+      // A long reply: its first lines (the part where they end cut off there), then Show more.
+      const fold = ps.length ? this.foldOf(x, ps) : null;
+      const clip = (n) => (fold && !fold.open ? fold.clips.get(n) : undefined);
+      if (ps.length === 1 && ps[0].type === "md") out.push({ ...x, ...(clip(0) ? { clip: clip(0) } : {}) });
+      else for(const [n,p] of ps.entries()){
+        yield;
+        if (fold && !fold.open && n > fold.last) continue;
+        if (p.type === "md") out.push({ kind: "agent", id: `${x.id}:${n}`, text: p.text, clip: clip(n) });
+        else out.push(...codeRows(p,x.id,n,clip(n),'agent',query,this.width));
+      }
+      if (fold) out.push({ kind: "fold", id: `fold:${x.id}`, of: x.id, open: fold.open });
+      const pics = md.media.filter((m) => m.kind === "image").map((m) => m.path);
+      // (another machine's pictures aren't here to draw: a line saying how many, as a person's the chat can't show)
+      if (pics.length && !this.machine) out.push({ kind: "imgs", id: `i:${x.id}`, paths: pics, left: true });
+      else if (pics.length) out.push({ kind: "video", id: `i:${x.id}`, path: null, text: imagesLine(pics.length), pics: true });
+      md.media.filter((m) => m.kind === "video").forEach((m, n) => out.push({ kind: "video", id: `v:${x.id}:${n}`, path: m.path, text: m.alt || m.name.replace(/\.[^.]+$/, "") }));
+    }
+    return out;
   }
 
   // How a long reply folds, or null when it's short (or holds what Find looks for): { open,

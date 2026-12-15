@@ -5,7 +5,8 @@ import * as flow from '../core/chat-flowchart.js';
 import {sortPlan} from '../core/chat-preparation.js';
 import {messageChunks} from '../core/chat-layout.js';
 const source=readFileSync(new URL('../mods/chat/main.js',import.meta.url),'utf8');
-const method=(name:string)=>{const at=source.indexOf(`  ${['rowPlan','spacedPlan'].includes(name)?'*':''}${name}(`);return at<0?'':source.slice(at,source.indexOf('\n  }',at)+4);};
+const generators=['rowPlan','spacedPlan','putMessageContent','layoutMessageContent'];
+const method=(name:string)=>{const at=source.indexOf(`  ${generators.includes(name)?'*':''}${name}(`);return at<0?'':source.slice(at,source.indexOf('\n  }',at)+4);};
 test('row ownership keeps source items and reused news immutable across spacing and rebuild',()=>{
  const view=require('../core/chat-view.js');
  const dependencies:any={...fences,...flow,...view,messageChunks,sortPlan,home:()=>'/test-home',cardsOf:()=>[],pilotLine:()=> 'Wake'};
@@ -13,7 +14,7 @@ test('row ownership keeps source items and reused news immutable across spacing 
  const helpers=source.slice(source.indexOf('const wrapLines ='),source.indexOf('const ICONS ='));
  const C=new Function(...Object.keys(dependencies),`const KEEP=2000,ACT=22,BAND_IN=4,ACT_ROW=26,GAP=16,QUIET_IN={top:5,bottom:6},FOLD=20,FOLD_TALL=28,LINE_H=21;
  const norm=s=>String(s??'').replace(/\\s+/g,' ').trim(),taskRef=x=>x.ref;
- ${helpers}\n${parse}\nreturn class {${['rows','rowPlan','spacedPlan','foldOf'].map(method).join('\n')}}`)(...Object.values(dependencies));
+ ${helpers}\n${parse}\nreturn class {${['rows','foldOf',...generators].map(method).join('\n')}}`)(...Object.values(dependencies));
  const at=new Date(2026,2,8,1,30).getTime();
  const items=[{kind:'user',id:'user',text:'Hello',at},{kind:'agent',id:'agent',text:'Reply',at:at+1000},{kind:'tools',id:'tools',steps:[],at:at+2000},{kind:'news',id:'news',at:at+3000}].map(Object.freeze);
  const news=Object.freeze({kind:'tasknews',id:'news',text:'Task started'});

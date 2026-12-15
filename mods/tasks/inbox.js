@@ -1,3 +1,4 @@
+import { chatForTerminal, paneTerminal, paneMode } from "./pane-presentation.js";
 import { RefreshLane } from "./core/pane-refresh.js";
 import { INBOX_REQUESTS, INBOX_REFRESH, TERMINAL_END, inboxSnapshot, requestOwner, ownerMatches, projectNativeRequests, requestedEnds, NATIVE_REQUEST_SAMPLE, parseNativeRequests, requestPollMs } from "./native-requests.js";
 import { BoundedWait, DISPOSED } from "./bounded-wait.js";
@@ -60,13 +61,14 @@ const claudeHere = (k) => k.state === "live" && !String(k.address).includes("/")
 // The chat pane showing a terminal, if one is open.
 export function chatOf(address) {
   const c = chatPane(terminals().find((k) => k.address === address));
-  return c && panes().some((p) => p.pane === c && p.mod === "chat") ? c : null;
+  const matches = chatForTerminal(panes(), address, c, true, shared("workspace.companions") ?? {});
+  return matches.find(p=>p.pane===c)?.pane ?? matches[0]?.pane ?? null;
 }
 
 // On screen as a terminal: its pane is in the shown tab, with no chat showing it.
 function onScreen(address) {
   const tab = focused()?.tab;
-  return Boolean(tab) && panes().some((p) => p.terminal === address && p.tab === tab) && !chatOf(address) && !threadShown(address);
+  return Boolean(tab) && panes().some((p) => paneTerminal(p) === address && p.tab === tab) && !chatOf(address) && !threadShown(address);
 }
 
 // A task worker's thread (mods/chat openThread(): shared "chat.threads" = { [pane]: { terminal,
@@ -74,7 +76,7 @@ function onScreen(address) {
 function threadShown(address) {
   const tab = focused()?.tab;
   return Boolean(tab) && Object.entries(shared("chat.threads") ?? {}).some(([pane, v]) => v?.terminal === address
-    && panes().some((p) => p.pane === pane && p.mod === "chat" && p.tab === tab));
+    && panes().some((p) => p.pane === pane && paneMode(p) === "chat" && p.tab === tab));
 }
 
 // ---- the engine (the tab bar runs it) --------------------------------------------------------

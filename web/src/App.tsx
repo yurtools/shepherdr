@@ -88,13 +88,13 @@ import {
 } from './ui.tsx'
 
 export default function App() {
-  const snap = useSnap()
+  const loaded = useStore(s => !!s.snap)
   const device = useUI((u) => u.device)
   const search = useUI((u) => u.search)
   const taskError = useUI(u => u.taskError)
   const keyboard = useUI((u) => u.keyboard)
   useKeyboard()
-  if (!snap) return <Loading />
+  if (!loaded) return <Loading />
   return (
     // sideways swipes go to the app (the drawer, going back); up and down scroll as the browser does. Wider than a phone, the app
     // keeps clear of the notch, the rounded corners and the home bar
@@ -113,7 +113,7 @@ export default function App() {
         <span>{taskError}</span><button className="rounded px-2 py-1 text-fg2 hover:bg-hover" onClick={() => setUI({ taskError: null })}>Dismiss</button>
       </div> : null}
       <div className="relative flex min-h-0 flex-1 flex-col">
-        {device === 'phone' ? <PhoneLayout snap={snap} /> : <WideLayout snap={snap} />}
+        <WorkspaceLayout device={device} />
         <PanelSheet />
         {registry.overlays.map((O, i) => (
           <O key={i} />
@@ -122,6 +122,12 @@ export default function App() {
       </div>
     </div>
   )
+}
+
+/** Snapshot updates belong to the workspace, not persistent overlays/top bars. */
+function WorkspaceLayout({ device }: { device: string }) {
+  const snap = useSnap()!
+  return device === 'phone' ? <PhoneLayout snap={snap} /> : <WideLayout snap={snap} />
 }
 
 /** before the first snapshot: the mark and a quiet word, in the app's own type; one that can't reach Shepherdr says so

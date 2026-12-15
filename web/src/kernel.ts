@@ -1,5 +1,6 @@
 import { agentTabChat, featureChat, parseFeatureRoute } from "@shared/feature-route.ts"
-import { retainChat, sameJson, readsComplete, chatInventoryComplete } from './chat-state.ts'
+import { retainChat, readsComplete, chatInventoryComplete } from './chat-state.ts'
+import { retainSnapshot, validSnapshot } from './snapshot-state.ts'
 import { taskRoute } from "./task-route.ts";
 import { loadFilters, normalizeFilters, saveFilters, toggleFilter } from "@core/task-filters.js"
 import { findArtifact } from "@core/artifact-owner.js"
@@ -11,7 +12,7 @@ import { buildId } from '@shared/build.ts'
 import { expire, loadOutbox, prune, saveOutbox, settle, type Outgoing } from './outbox.ts'
 import { HttpError, wakeAll } from './uploads.ts'
 import { keptOf, mayReload, type Kept } from './reload.ts'
-import { OPEN_WITHIN, PONG_WITHIN, retryIn, SAY_LOST_AFTER } from './link.ts'
+import { OPEN_WITHIN, PONG_WITHIN, retryIn, SAY_LOST_AFTER, socketUrl } from './link.ts'
 import { groupTasks, loadAllDone, loadGroups, loadShut, keepTasks, namesFor, saveAllDone, saveGroups, saveShut, selectedTaskRows, shownGroup, type GroupBy, type TaskGroup } from './groups.ts'
 import { canDock, CHAT_READ, fit as fitSidebars, focused, loadSidebars, PANEL, RIGHT, saveSidebars, showPanel, toggleFocus as focusTo, type Sidebars } from './sidebars.ts'
 import { hush } from './motion.ts'
@@ -805,9 +806,7 @@ let tried = 0
 export function connect() {
   if (retrying) clearTimeout(retrying)
   retrying = null
-  const url = new URL('api/ws', location.href)
-  url.protocol = url.protocol.replace('http', 'ws')
-  const sock = new WebSocket(url)
+  const sock = new WebSocket(socketUrl(location.href))
   ws = sock
   tried = Date.now()
   opening = setTimeout(() => drop(sock), OPEN_WITHIN)
@@ -836,16 +835,13 @@ export function connect() {
     if (msg.type === 'snapshot') {
       // an add-on switched on or off in Settings › Window: the page starts again with its plugins in or out (main.tsx)
       const booted = (window as { shepherdrOff?: string[] }).shepherdrOff
-      if (booted && msg.snapshot.off && [...msg.snapshot.off].sort().join() !== [...booted].sort().join()) return location.reload()
-      if (!msg.snapshot || (msg.snapshot as any).error || (msg.snapshot as any).partial ||
-          !Array.isArray(msg.snapshot.places) || !msg.snapshot.places.every(p=>p && typeof p.id==='string' && typeof p.chat==='string') ||
-          !Array.isArray(msg.snapshot.tasks) || !msg.snapshot.tasks.every(t=>t && typeof t.id==='string' && typeof t.name==='string') ||
-          !Array.isArray(msg.snapshot.machines) || !msg.snapshot.machines.every(m=>m && typeof m.id==='string')) {
+      if (!validSnapshot(msg.snapshot)) {
         if (state.snapshotFresh) { state = {...state,snapshotFresh:false}; emit() }
         return
       }
-      const same = sameJson(state.snap,msg.snapshot)
-      if (!same || !state.snapshotFresh) state = { ...state, snap: same ? state.snap : msg.snapshot, snapshotFresh:true }
+      if (booted && msg.snapshot.off && [...msg.snapshot.off].sort().join() !== [...booted].sort().join()) return location.reload()
+      const snap = retainSnapshot(state.snap, msg.snapshot)
+      if (snap !== state.snap || !state.snapshotFresh) state = { ...state, snap, snapshotFresh:true }
       followOff(msg.snapshot.off)
       noteView(state.ui)
       stayOnShown()

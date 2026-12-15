@@ -5,7 +5,7 @@ import {mkdtempSync,mkdirSync,writeFileSync,readFileSync,appendFileSync,rmSync,s
 import {tmpdir} from "node:os";
 import {join} from "node:path";
 import {ChatReader} from "./chat-reader.js";
-import {FIND,LOG,foundLog,verifiedRecords,records} from "./chat-log.js";
+import {FIND,LOG,foundLog,verifiedRecords,records,RETAINED_BYTES} from "./chat-log.js";
 
 const uuid=n=>"00000000-0000-0000-0000-"+String(n).padStart(12,"0");
 const line=(ordinal,type,payload)=>JSON.stringify({ordinal,type,payload})+"\n";
@@ -56,6 +56,82 @@ for raw in sys.stdin:
 }
 const force=async(r,t=null)=>{await r.locate(t,true);return r.pull(true);};
 const asFixed=(f,p)=>new ChatReader(f.io,"fixture").fixed(p,"codex");
+
+// Hidden provider data grows raw receipts without growing the projected list.
+const hiddenMiB=n=>line(0,"ignored",{text:"x".repeat(16300)}).repeat(Math.ceil(n*1024*1024/16350));
+
+test("hidden-heavy growth uses the 32 MiB cap and advances a verified recent window on Refresh",async()=>{
+  const f=fixture(),path=join(f.dir,"byte-window.jsonl");
+  try{
+    writeFileSync(path,Array.from({length:500},(_,i)=>reply("Initial "+i+" "+"x".repeat(2000),i)).join(""));
+    const r=asFixed(f,path);await r.pull(true);
+    appendFileSync(path,hiddenMiB(18));await r.pull(true);
+    expect(r.end-r.start).toBeGreaterThan(16*1024*1024);
+    expect(r.records.length).toBeLessThan(2000);
+    const before=r.start;
+    appendFileSync(path,hiddenMiB(16)+Array.from({length:250},(_,i)=>reply("Latest "+i,1000+i)).join(""));
+    await force(r);
+    expect(r.start).toBeGreaterThan(before);expect(r.end-r.start).toBeLessThanOrEqual(24*1024*1024);
+    expect(texts(r).at(-1)).toBe("Latest 249");expect(r.reconcileNeeded).toBe(false);
+    appendFileSync(path,reply("Still following",1300));await r.pull(true);
+    expect(texts(r).at(-1)).toBe("Still following");
+  }finally{f.dispose();}
+});
+
+test("window advancement refuses an old rewrite and retains the last verified conversation",async()=>{
+  const f=fixture(),path=join(f.dir,"window-rewrite.jsonl");
+  try{
+    const initial=reply("Original",1)+hiddenMiB(2);
+    writeFileSync(path,initial);const r=asFixed(f,path);await r.pull(true);
+    const old=r.conv,end=r.end;
+    writeFileSync(path,initial.replace("Original","Replaced")+hiddenMiB(24)+reply("Newest",2));
+    await expect(force(r)).rejects.toThrow("fully verified");
+    expect(r.conv).toBe(old);expect(r.end).toBe(end);expect(r.reconcileNeeded).toBe(true);
+    await expect(r.pull(true)).rejects.toThrow();expect(r.conv).toBe(old);
+    // Repair the actual old bytes. Now full verification and window advance
+    // may succeed; capacity recovery never blesses a changed old receipt.
+    writeFileSync(path,initial+hiddenMiB(24)+reply("Newest",2));await force(r);
+    expect(texts(r).at(-1)).toBe("Newest");
+  }finally{f.dispose();}
+});
+
+test("small hidden records advance before exhausting the full-verification record budget",async()=>{
+  const f=fixture(),path=join(f.dir,"raw-record-window.jsonl");
+  try{
+    writeFileSync(path,line(0,"ignored",{}));const r=asFixed(f,path);await r.pull(true);
+    appendFileSync(path,line(0,"ignored",{}).repeat(11000));
+    // Even an unchanged empty projection must publish its new history boundary.
+    expect(await r.pull(true)).toBe(true);
+    expect(r.start).toBeGreaterThan(0);
+    expect(r.byteReceipt.spans.reduce((n,s)=>n+s[3],0)).toBeLessThanOrEqual(7500);
+    appendFileSync(path,reply("Newest",2));await r.pull(true);
+    await force(r);expect(texts(r).at(-1)).toBe("Newest");
+  }finally{f.dispose();}
+});
+
+test("explicit earlier history is not silently discarded at the raw-byte cap",async()=>{
+  const f=fixture(),path=join(f.dir,"protected-byte-window.jsonl");
+  try{
+    writeFileSync(path,Array.from({length:600},(_,i)=>reply("History "+i+" "+"x".repeat(3000),i)).join(""));
+    const r=asFixed(f,path);await r.pull(true);expect(r.start).toBeGreaterThan(0);
+    await r.earlier(true);expect(r.start).toBe(0);
+    const old=r.conv,end=r.end;
+    appendFileSync(path,hiddenMiB(33)+reply("Newest",1000));
+    await expect(force(r)).rejects.toThrow("fully verified");
+    expect(r.start).toBe(0);expect(r.end).toBe(end);expect(r.conv).toBe(old);
+  }finally{f.dispose();}
+});
+
+test("an oversize single record fails without consuming the old cursor",async()=>{
+  const f=fixture(),path=join(f.dir,"single-oversize.jsonl");
+  try{
+    writeFileSync(path,reply("First",1));const r=asFixed(f,path);await r.pull(true);
+    const old=r.conv,end=r.end;
+    appendFileSync(path,line(2,"ignored",{text:"x".repeat(RETAINED_BYTES+1)}));
+    await expect(r.pull(true)).rejects.toThrow("fully verified");expect(r.conv).toBe(old);expect(r.end).toBe(end);
+    await expect(asFixed(f,path).pull(true)).rejects.toThrow("fully verified");
+  }finally{f.dispose();}
+});
 
 test("a full Refresh verifies earlier retained chunks even when growth leaves the tail boundary intact",async()=>{
   const f=fixture(),path=join(f.dir,"fixed.jsonl");
@@ -109,7 +185,7 @@ test("a full Refresh beyond retained record budget is an explicit failure, not a
   const f=fixture(),path=join(f.dir,"budget.jsonl");
   try{
     const raw='{"type":"ignored"}\n'.repeat(9950)+reply("Visible",1);
-    writeFileSync(path,raw);const r=asFixed(f,path);await r.pull(true);
+    writeFileSync(path,raw);const r=asFixed(f,path);await r.pull(true);r.keep=10000;
     appendFileSync(path,'{"type":"ignored"}\n'.repeat(100));await r.pull(true);
     const old=r.conv,end=r.end;
     await expect(force(r)).rejects.toThrow("read budget");
@@ -234,7 +310,7 @@ test("oversized appended bytes fail without consuming the retained cursor or sen
   try{
     const original=reply("A verified reply",1);writeFileSync(path,original);
     const r=asFixed(f,path);await r.pull(true);const prev=r.conv,end=r.end;
-    appendFileSync(path,reply("x".repeat(17*1024*1024),2));
+    appendFileSync(path,reply("x".repeat(RETAINED_BYTES+1),2));
     await expect(force(r)).rejects.toThrow("read budget");
     expect(r.conv).toBe(prev);expect(r.end).toBe(end);expect(r.reconcileNeeded).toBe(true);
     writeFileSync(path,original+reply("Bounded replacement",2));await force(r);

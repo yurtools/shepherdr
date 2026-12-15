@@ -28,6 +28,7 @@ import { popupBounds, popupAt } from "./popup.js";
 import { switchSource, requestNativeSwitch, switchPending } from "./native-switch.js";
 import { nativeFeatureRef, queueNativeFeature } from "./native-feature-routing.js";
 import { closeAssistantPane } from "./coordinator.js";
+import { paneMode, panePresentation, paneTerminal } from "./pane-presentation.js";
 import { remoteMachine } from "./core/remote-session.js";
 
 const CHAT = "chat";
@@ -44,8 +45,8 @@ function folder(cwd) {
 }
 
 // Chat reads Claude Code's and Codex's own session logs; other agents have no chat.
-const chatty = (p) => Boolean(p?.terminal) && (["claude-code", "codex"].includes(p.app) || ["claude", "codex"].includes(p.program?.key) ||
-  (remoteMachine(p.terminal) && terminals().some(k=>k.address===p.terminal&&(k.labels?.["herdr.resume"]||k.labels?.["herdr.chat.origin"]||k.labels?.["herdr.role"]==="coordinator"))));
+const chatty = (p) => Boolean(paneTerminal(p)) && (["claude-code", "codex"].includes(p.app) || terminals().some(k=>k.address===paneTerminal(p)&&k.state==="live"&&(["claude", "codex"].includes(k.program?.key)||["claude-code","codex"].includes(k.report?.app))) || ["claude", "codex"].includes(p.program?.key) ||
+  (remoteMachine(paneTerminal(p)) && terminals().some(k=>k.address===paneTerminal(p)&&(k.labels?.["herdr.resume"]||k.labels?.["herdr.chat.origin"]||k.labels?.["herdr.role"]==="coordinator"))));
 
 // A Coordinator tab's chat with no agent yet (mods/coordinator records it in shared
 // "coordinator.slots"): it has the switch too; Terminal starts its agent first (mods/chat).
@@ -56,7 +57,13 @@ function featureOf(pane) {
     slots: shared('coordinator.slots') ?? {}, companions: shared('workspace.companions') ?? {} }).byPane.get(pane);
 }
 // The agent a chat pane shows.
-const agentOf = (chat) => terminals().find((x) => chatPane(x) === chat && x.state === "live")?.address ?? null;
+const agentOf = (chat) => {
+  const p=panes().find(p=>p.pane===chat);
+  const native=panePresentation(p);
+  const rows=terminals().filter(x=>x.state==='live'&&(native?.key&&native.mod==='chat'&&p.terminal
+    ? x.address===p.terminal : chatPane(x)===chat));
+  return rows.length===1?rows[0].address:null;
+};
 
 // A parked agent, shown in a chat pane: what the header shows for it.
 function parked(terminal) {
@@ -85,8 +92,8 @@ export default class Pane extends View {
         if (c === "beside") { this.openBeside(self.pane); continue; }
         if (c !== "toggle") continue;
         const extra = companionFor(self.pane);
-        if (extra) this.extraMode(extra, extra.mode === "terminal" ? "chat" : "terminal", cx, switchSource(self.pane), true);
-        else if (self.mod === CHAT) { if (agentOf(self.pane)) this.toTerminal(self.pane, cx, switchSource(self.pane), true); }
+        if (extra) this.extraMode(extra, (panePresentation(self) ? paneMode(self) : extra.mode) === "terminal" ? "chat" : "terminal", cx, switchSource(self.pane), true);
+        else if (paneMode(self) === "chat") { if (agentOf(self.pane) || self.terminal) this.toTerminal(self.pane, cx, switchSource(self.pane), true); }
         else if (chatty(self)) this.toChat(self, cx, switchSource(self.pane), true);
       }
     });
@@ -160,13 +167,21 @@ export default class Pane extends View {
 
   // A chat pane's ✕ does what an agent pane's does: ends the agent, and the pane goes. It asks
   // first, in the header itself ("End Claude Code?" End agent / Cancel): this.ending.
+  refuseCoveredFeatureClose(pane) {
+    const p=panes().find(p=>p.pane===pane), view=panePresentation(p);
+    if(companionFor(pane)||!p?.terminal||!view?.visible||view.mod!==CHAT||
+        !terminals().some(k=>k.address===p.terminal&&k.state==='live'&&k.labels?.['herdr.feature']))return false;
+    toast({title:'Open Terminal before closing this pane',body:'Closing the terminal pane ends its running agent.',level:'info'});
+    return true;
+  }
+
   closeChat(chat) {
     if (switchPending(chat)) return;
     if (companionFor(chat)) { closeCompanion(chat); return; }
     const native=nativeFeatureRef(chat,agentOf(chat));
     if(native){try{queueNativeFeature({...native,type:'close'});}catch(e){toast({title:plainError(e),level:'info'});}return;}
     this.ending = false;
-    if (closeAssistantPane(chat)) return;
+    if (this.refuseCoveredFeatureClose(chat) || closeAssistantPane(chat)) return;
     const terminal = agentOf(chat);
     if (terminal && !terminals().find(k=>k.address===terminal)?.labels?.["herdr.feature"]) run("terminal.kill", { terminal });
     run("pane.close", { pane: chat });
@@ -176,7 +191,7 @@ export default class Pane extends View {
     if (switchPending(pane)) return;
     const native=nativeFeatureRef(pane);
     if(native){try{queueNativeFeature({...native,type:'close'});}catch(e){toast({title:plainError(e),level:'info'});}return;}
-    if (!closeAssistantPane(pane)) run('pane.close',{pane});
+    if (!this.refuseCoveredFeatureClose(pane) && !closeAssistantPane(pane)) run('pane.close',{pane});
   }
 
   // Chat | Terminal: the shared switch (ui.js segmented), as the task view's header has it.
@@ -196,12 +211,12 @@ export default class Pane extends View {
     if (!self) return div();
     // A chat pane wears its agent's header: same name, folder and status.
     const extra = companionFor(self.pane);
-    const chatMode = extra ? extra.mode !== "terminal" : self.mod === CHAT;
-    const agent = extra ? boundAgent(extra)?.address : chatMode ? agentOf(self.pane) : null;
+    const chatMode = panePresentation(self) ? paneMode(self) === "chat" : extra ? extra.mode !== "terminal" : self.mod === CHAT;
+    const agent = extra ? boundAgent(extra)?.address : chatMode ? agentOf(self.pane) : self.mod === CHAT && panePresentation(self)?.visible ? paneTerminal(self) : null;
     const entry = agent ? { terminal: agent } : null;
     // The new header owns the display attachment: closing the replaced pane disposes its
     // caller. Wait until that old pane has gone, then attach only a missing projection.
-    if (!switchPending(self.pane) && extra?.mode === "terminal" && (!extra.changing || Date.now() - extra.changing > 5000) && !panes().some(p => p.pane === extra.pendingPane) && agent && self.focused && !this.projecting && focused()?.shown !== agent) {
+    if (!panePresentation(self)?.key && !switchPending(self.pane) && extra?.mode === "terminal" && (!extra.changing || Date.now() - extra.changing > 5000) && !panes().some(p => p.pane === extra.pendingPane) && agent && self.focused && !this.projecting && focused()?.shown !== agent) {
       this.projecting = true;
       cx.timer.after(0, (cx) => {
         if (focused()?.pane === self.pane && focused()?.shown !== agent) {

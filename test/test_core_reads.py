@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'mods/tasks/bin'))
-from herdr_task import base, core_reads as C, owner_core as O
+from herdr_task import base, core_reads as C, owner_core as O, reboot as B
 
 
 class FakeCore:
@@ -144,7 +144,9 @@ class ScopedReads(unittest.TestCase):
                 self.assertIsNone(C.command(args))
         self.assertEqual(C.command(('ls',)), ('terminal.list', {'all': False}))
 
-    def test_read_transport_rejects_mutating_or_caller_bearing_requests(self):
+    def test_inventory_retains_the_same_transport_and_error_contract(self):
+        self.assertIs(B.OwnerCore, O.OwnerCore)
+        self.assertIs(B.Unknown, O.Unknown)
         for method, params in [('terminal.kill', {'terminal': 't1'}),
                                ('terminal.get', {'terminal': 't1', 'caller': 't2'})]:
             with self.assertRaises(ValueError):

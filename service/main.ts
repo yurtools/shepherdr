@@ -24,7 +24,7 @@ import { Hub } from "./hub.ts";
 import { Store } from "./store.ts";
 import { Host } from "./host.ts";
 import { Sync } from "./sync.ts";
-import { Live } from "./live.ts";
+import { Live, legacyViewsFor } from "./live.ts";
 import { Model } from "./model.ts";
 import { admissionCall } from "../core/managed-admission.js";
 import { checkEvery, runPilot } from "./autopilot.ts";
@@ -723,7 +723,7 @@ async function doAction(body: any): Promise<Response> {
   } catch (err) { return new Response((err as Error).message, { status: 400 }); }
 }
 
-const server = Bun.serve<{ who: string }>({
+const server = Bun.serve<{ who: string; legacyViews?: boolean }>({
   hostname: "127.0.0.1",
   port: PORT,
   // a send with many pictures (copied to another machine, Claude Code reading each) can take longer than Bun's 10 s
@@ -790,7 +790,7 @@ const server = Bun.serve<{ who: string }>({
       const resume = (url.searchParams.get("resume") ?? "").slice(0, 64);
       return srv.upgrade(req, { data: { who: pass.who, voice: { key, resume } } as any }) ? undefined : new Response("upgrade failed", { status: 400 });
     }
-    if (socket) return srv.upgrade(req, { data: { who: pass.who } }) ? undefined : new Response("upgrade failed", { status: 400 });
+    if (socket) return srv.upgrade(req, { data: { who: pass.who, legacyViews: legacyViewsFor(url) } }) ? undefined : new Response("upgrade failed", { status: 400 });
     if(path==='/api/codex-questions') {
       try {
         if(req.method==='GET')return json(codexQuestions.snapshot(url.searchParams.get('address')??undefined));

@@ -27,6 +27,9 @@ def url(value):
  return v
 
 def main(command,p):
+ if command=='feature-open':
+  from herdr_task.features import request_local_open
+  return request_local_open(p,ROOT)
  if command=='features' or command in ('feature-create','feature-get','feature-update','feature-name'):
   from herdr_task.features import legacy
   return legacy(command,p,ROOT)

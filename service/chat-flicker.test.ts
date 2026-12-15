@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test';
+import { InFlightReads } from '../core/in-flight-read.js';
 import { readFileSync } from 'node:fs';
 import { historyHost } from './chat-preparation.test';
 import { element, built, handler } from './fake-gpui';
@@ -206,8 +207,8 @@ function polling() {
   };
   let payload: any = { tasks: [{ ref: 'TEST-1', title: 'Test task', status: 'working' }], folder: '/repo' };
   let release: (() => void) | null = null, gate: Promise<void> | null = null;
-  const C = new Function('exec', 'mentions', 'spaces', 'equal', 'taskTimelineInputs', `return class {${['loadTasks', 'loadReach', 'loadSpaceTasks', 'assistant', 'historyTaskInputs'].map(method).join('\n')}}`)(
-    async () => { if (gate) await gate; return { code: 0, stdout: JSON.stringify(payload) }; }, mentions, () => [], equal, taskTimelineInputs);
+  const C = new Function('exec', 'mentions', 'spaces', 'equal', 'taskTimelineInputs', 'machines', 'spaceTaskReads', `return class {${['loadTasks', 'loadReach', 'loadSpaceTasks', 'assistant', 'historyTaskInputs'].map(method).join('\n')}}`)(
+    async () => { if (gate) await gate; return { code: 0, stdout: JSON.stringify(payload) }; }, mentions, () => [], equal, taskTimelineInputs, () => [], new InFlightReads());
   const v: any = new C(); Object.assign(v, { addr: 'fixture', t: { cwd: '/repo' } });
   return { v, payload(value: any) { payload = value; }, pause() { gate = new Promise(resolve => { release = resolve; }); }, resume() { release?.(); release = null; gate = null; } };
 }

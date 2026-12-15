@@ -13,3 +13,11 @@ export const PONG_WITHIN = 1500
 
 /** the top line says the link is gone only after this long without it: a quick reconnect shows nothing */
 export const SAY_LOST_AFTER = 3000
+
+/** Explicitly opt out of the legacy view channel; older clients remain compatible. */
+export function socketUrl(href: string): URL {
+  const url = new URL('api/ws', href)
+  url.protocol = url.protocol.replace('http', 'ws')
+  url.searchParams.set('protocol', 'snapshot-v1')
+  return url
+}

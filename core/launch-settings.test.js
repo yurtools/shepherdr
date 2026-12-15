@@ -33,7 +33,7 @@ test('an unresolved, wrong-agent, missing or malformed named account never produ
 const source = readFileSync(join(import.meta.dir, '../lib/coordinator.js'), 'utf8');
 const layersSource = source.slice(source.indexOf('export function shepherdrLayers'), source.indexOf('// What applies in a scope:')).replace('export ', '');
 const layers = new Function('machineOfSpace', layersSource + '; return shepherdrLayers;')(id => id.includes('/') ? id.split('/')[0] : 'local');
-const resolveSource = source.slice(source.indexOf('export function shepherdrFor'), source.indexOf('// One app command')).replace('export ', '');
+const resolveSource = source.slice(source.indexOf('export function shepherdrFor'), source.indexOf('// Legacy/programmatic Feature records')).replace('export ', '');
 const resolve = new Function('shepherdrLayers', 'SHEPHERDR_DEFAULTS', 'PROFILE_ROLES', 'selectedRoleProfile', resolveSource + '; return shepherdrFor;')(
   layers, { tasks: {}, agents: {}, automations: {} }, PROFILE_ROLES, selectedRoleProfile);
 const settingsSource = readFileSync(join(import.meta.dir, '../mods/shepherdr-settings/main.js'), 'utf8');

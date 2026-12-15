@@ -7,6 +7,7 @@
 
 import { focused, shared, machines, run, exec, hc, appHome } from "herdr";
 import { panes, terminals, spaces } from "./live.js";
+import { paneMode } from "./pane-presentation.js";
 import { chatPane } from "./core/spaces.js";
 
 export const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
@@ -32,7 +33,7 @@ export function chatAgents() {
     out.push({
       address: e.terminal, pane, space: w?.s.id ?? null, space_name: w?.s.name ?? "", tab: p.tab,
       tab_index: w?.t.index ?? 0, tab_name: w?.t.name ?? "", status, app: k.report?.app ?? null,
-      program: k.program, title: k.title ?? "", seq: k.turn ?? 0, focused: now === pane,
+      program: k.program, title: k.title ?? "", seq: k.turn ?? 0, focused: now === pane && paneMode(p) === "chat",
     });
   }
   return out;

@@ -91,3 +91,4 @@ def default_socket():
     info = path.lstat()
     require(stat.S_ISSOCK(info.st_mode) and info.st_uid == os.getuid(), 'core-unavailable')
     return path
+

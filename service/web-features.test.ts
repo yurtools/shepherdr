@@ -67,7 +67,8 @@ test('guarded send targets original account and foreground; a retained Bash or r
 
 test('exact worker terminal drill-in refuses a local twin, changed binding, or reused foreground',async()=>{
  const f=fixture();await f.features.refresh(a);
- const row=f.compat.taskRow('alpha:SAME-1')!;
+ // Publish a new owner observation, rather than editing Compat's projection.
+ const row:any=f.taskRows.find(r=>r.machine==='alpha'&&r.id===1)!;
  row.worker='alpha/t5';row.agents=[{address:'t5'}];row.section='needs';row.needs='asks';row.started=1000;
  const term:any={address:'alpha/t5',state:'live',created_ms:55,pid:50,cwd:folder,foreground:{name:'codex',pid:51,cwd:folder},status:{app:'codex',state:'blocked'},labels:{'herdr.task':'project#1','herdr.task.space':'sp1','herdr.feature':'f1','herdr.feature.binding':JSON.stringify(row.featureOwner)}};
  f.terms.set(term.address,term);f.snap();

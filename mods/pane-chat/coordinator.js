@@ -164,6 +164,14 @@ export function shepherdrFor(cfg, scope = null, includeRoles = true) {
   for (const k of ["tasks", "automations", "agents"]) out[k] = Object.assign({ ...SHEPHERDR_DEFAULTS[k] }, ...layers.map((l) => own(l, k)));
   return out;
 }
+// Legacy/programmatic Feature records may omit a saved role choice. Resolve
+// them through the same Feature-over-Assistant policy as the create dialog.
+export function featureSettings(cfg) {
+  const base=cfg.coordinator??{}, role=cfg.feature;
+  const pick={...base,...(role??{})};
+  for(const key of ['profile','installation'])if(role&&!Object.prototype.hasOwnProperty.call(role,key))delete pick[key];
+  return pick;
+}
 
 // One app command, waited for, with what it made ({ tab, pane, ... }).
 async function app(name, args) {

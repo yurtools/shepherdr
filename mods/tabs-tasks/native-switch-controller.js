@@ -1,5 +1,6 @@
 // Persistent native switch transaction owner. See the shared native-switch.js
 // admission/identity contract. No header copy runs these structural calls.
+import { executePaneViewSwitch } from "./pane-view-controller.js";
 import { panes, terminals, spaces, machines, focused, shared, setShared, exec, hc } from "herdr";
 import { chatPane, chatLabel } from "./core/spaces.js";
 import { foregroundKind, remoteConnection } from "./core/remote-session.js";
@@ -66,6 +67,14 @@ export async function readNativeTabGeometry(space, tab, machine) {
 export async function executeNativeSwitch(initial, { sleep, workspaceCall: callWorkspace, tabGeometry = readNativeTabGeometry, alive = () => true, trace = null }) {
   const measure=(operation,work)=>trace?.measure?trace.measure(operation,work):work();
   const workspaceCall=(command,payload)=>measure(command,()=>callWorkspace(command,payload));
+  // These read-only observations describe the same transaction phase. Wait
+  // for every result even on failure: a still-running observation must never
+  // patch a receipt after its controller has reported completion/failure.
+  const together = async (...reads) => {
+    const results = await Promise.allSettled(reads.map(read => read()));
+    for (const result of results) if (result.status === "rejected") throw result.reason;
+    return results.map(result => result.value);
+  };
   let r = initial, full = r.full ?? null, link = r.link ?? null;
   const movingMount = () => !r.extra && ["issued", "ack"].includes(
     r.modeTo === "terminal" ? r.placement : r.retirement);
@@ -447,13 +456,27 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall: callW
       if (r.extra && r.modeTo === "terminal" && m.owners.length)
         fail("Herdr cannot project a mounted terminal into a companion. Its Chat was kept.");
       let feature = null;
-      if (r.feature) {
+      const readFeature = async () => {
+        if (!r.feature) return;
         feature = await workspaceCall("feature-get", { id: r.feature[0], space: r.space });
         if (!same(featureStamp(feature), r.feature)) fail("The Feature owner changed.");
         patch({ featurePosition: position(feature) });
+      };
+      // Independent owner/catalog observations belong to one preparation
+      // phase. Geometry must remain LAST: a layout can change its axes or
+      // weights during either read without changing its native leaf inventory.
+      if (!r.extra && !r.shell) {
+        let featureReady = false, ownerFirst = false;
+        await together(async () => { await readFeature(); featureReady = true; },
+          async () => { await verify(); ownerFirst = !featureReady; });
+        // A slow catalog must not leave the earlier owner response as the
+        // final full identity proof. Recheck in that ordering only.
+        if (ownerFirst) await verify();
+      } else {
+        await readFeature();
+        if (r.shell) await verifyShell(r.shell.address, r.shell);
+        await verify();
       }
-      if (r.shell) await verifyShell(r.shell.address, r.shell);
-      await verify();
       m = model(); source(m); checkSelection(m);
       if (!same(selection(m.f), r.selection)) fail("Selection changed before placement.");
       if (!r.extra && r.modeTo === "terminal") {
@@ -607,11 +630,11 @@ export function watchNativeSwitches(cx, onError, { workspaceCall, tabGeometry } 
     trace.mark("admitted");
     cx.spawn(async cx => {
       try {
-        const result = await executeNativeSwitch(admission, { sleep: ms => cx.sleep(ms), workspaceCall, tabGeometry, alive: () => alive, trace });
+        const result = await (admission.presentation ? executePaneViewSwitch : executeNativeSwitch)(admission, { sleep: ms => cx.sleep(ms), workspaceCall, tabGeometry, alive: () => alive, trace });
         trace.finish(result?.reconciled ? "reconciled" : "ready");
         if (alive) remove(admission);
         if (alive && result?.reconciled)
-          onError(new Error("The incomplete switch was reconciled. The original Terminal is kept. Click Chat again to switch."));
+          onError(new Error(r.presentation ? "The incomplete view change was reconciled. Use its current switch to continue." : "The incomplete switch was reconciled. The original Terminal is kept. Click Chat again to switch."));
       } catch (e) {
         trace.finish("error",e);
         const last = journal()[r.owner.address];

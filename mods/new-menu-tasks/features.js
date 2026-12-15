@@ -1,9 +1,9 @@
 import { randomUUID, createHash } from 'crypto';
 import {projectFolder} from './project-folder.js';
 // Feature Assistants have durable IDs; a view, terminal address or tab is not their identity.
-import { appHome, exec, hc, run, shared, setShared, openOverlay, focused, spaces as currentSpaces, panes as currentPanes } from 'herdr';
+import { appHome, exec, hc, run, shared, setShared, openOverlay, focused, readTextFile, writeTextFile, spaces as currentSpaces, panes as currentPanes } from 'herdr';
 import { spaces, panes, terminals } from './live.js';
-import { readShepherdr, shepherdrFor } from './coordinator.js';
+import { readShepherdr, shepherdrFor, featureSettings } from './coordinator.js';
 import { featureViews, isFeatureAssistant, featureOwner, runningFeatureAssistant, chatPane, chatLabel } from './core/spaces.js';
 import { FIND } from './core/session-find.js';
 import * as agent from './agent.js';
@@ -16,13 +16,7 @@ export { REMOTE_FEATURES_ENABLED, REMOTE_FEATURES_GATED, linkedFeatureScope };
 import { startRole, stoppedRoleShell, waitForRoleForeground, withRoleView } from './role-launch.js';
 import { foregroundKind } from './core/remote-session.js';
 export { workspaceCall } from './workspace-store.js';
-export function featureSettings(cfg) {
- const base=cfg.coordinator??{}, role=cfg.feature;
- const pick={...base,...(role??{})};
- // An explicit primary-account choice has no profile key; do not inherit Account 2.
- for(const key of ['profile','installation'])if(role&&!Object.prototype.hasOwnProperty.call(role,key))delete pick[key];
- return pick;
-}
+export { featureSettings } from './coordinator.js';
 export const featureRecords = () => (shared('workspace.features') ?? []).filter(r=>!r.creation&&!r.misplaced&&!r.space?.includes('/'));
 export const misplacedFeatures = () => (shared('workspace.features') ?? []).filter(r=>r.misplaced||r.space?.includes('/'));
 export const featureList = scope => featureCatalog.list(scope);
@@ -75,6 +69,60 @@ export function featureRequest(id, space = null, expected = null, mode = 'view')
   catch(e){toast({title:String(e.message??e),level:'info'});}return;
  }
  setShared('workspace.feature.request', { id, mode, ...(space?{space}:{}), ...(expected?{expected}:{}), at: Date.now(), nonce: Math.random() }); }
+let localFeatureOpen=Promise.resolve();
+const localFeatureOpens=new Map();
+export async function openLocalFeatureRequest(nonce) {
+ if(!/^[0-9a-f]{32}$/.test(nonce))throw new Error('Invalid local Feature request.');
+ const path=`${appHome()}/data/feature-open-requests/${nonce}.json`,text=await readTextFile(path);
+ let request;try{if(typeof text!=='string'||text.length>4096)throw 0;request=JSON.parse(text);}catch{throw new Error('The local Feature request could not be read.');}
+ if(request.phase!=='queued')return; // A repeated host command never replays a settled request.
+ let current=text;
+ const finish=fields=>writeTextFile(path,JSON.stringify({...request,...fields}),current);
+ try{
+  const bare=value=>typeof value==='string'&&/^[a-zA-Z0-9_.-]{1,128}$/.test(value)&&!['.','..'].includes(value);
+  if(request.version!==1||request.nonce!==nonce||!bare(request.id)||!bare(request.space)||!bare(request.owner)||
+     !Number.isInteger(request.at)||Date.now()-request.at<0||Date.now()-request.at>30000)
+   throw new Error('The local Feature request is invalid or expired. Reopen the Feature deliberately.');
+  const claimed=JSON.stringify({...request,phase:'processing'});
+  await writeTextFile(path,claimed,current);current=claimed;
+  const key=JSON.stringify([request.owner,request.space,request.id,request.created??null]);
+  // Distinct concurrent nonces for one Feature share the actual open, even
+  // when the native pane snapshot still lags its completed placement receipt.
+  let work=localFeatureOpens.get(key),owned=false;
+  if(!work){
+   owned=true;
+   work=localFeatureOpen.catch(()=>{}).then(()=>openRequestedLocalFeature(request));
+   localFeatureOpen=work;localFeatureOpens.set(key,work);
+  }
+  try{await finish({phase:'opened',terminal:await work});}
+  finally{if(owned&&localFeatureOpens.get(key)===work)localFeatureOpens.delete(key);}
+ }catch(error){
+  try{await finish({phase:'error',error:String(error.message??error)});}catch{}
+  throw error;
+ }
+}
+async function openRequestedLocalFeature(request) {
+  if(Date.now()-request.at<0||Date.now()-request.at>30000)
+   throw new Error('The queued local Feature request expired. Reopen the Feature deliberately.');
+  const verifyOwner=async()=>{
+   const result=await hc(['server','status','--json']);let status;try{status=JSON.parse(result.stdout);}catch{}
+   if(result.code||status?.core?.id!==request.owner)throw new Error('The Feature owner changed. No agent was started by this request on the replacement owner.');
+  };
+  await verifyOwner();
+  const record=await workspaceCall('feature-get',{id:request.id,space:request.space});
+  if(record?.id!==request.id||record.space!==request.space||(record.created??null)!==(request.created??null))
+   throw new Error('The Feature record changed. No agent was started.');
+  await verifyOwner();
+  await openFeature(record,null,null,request.owner);
+  const opened=await workspaceCall('feature-get',{id:request.id,space:request.space});
+  if(opened?.id!==request.id||opened.space!==request.space||(opened.created??null)!==(request.created??null)||!opened.terminal)
+   throw new Error('The Feature has no verified opened agent yet. Inspect the Feature before retrying.');
+  const owner=await hc(['get',opened.terminal,'--json']);let terminal;try{terminal=JSON.parse(owner.stdout);}catch{}
+  if(owner.code||!runningFeatureAssistant({...terminal,address:opened.terminal},opened))
+   throw new Error('The opened Feature Assistant could not be verified. Inspect its current state.');
+  await verifyOwner();
+  return opened.terminal;
+}
 /** @param {any} space @param {string} context @param {{session:string,message:string|number}|null} source */
 export function startFeature(space = spaces().find(s=>s.active), context = '', source = null) {
  if(!space) return;
@@ -315,20 +363,21 @@ export async function openFeatureView(record, {restore=null,beside=null,check=()
  fence();
  const current=await sameFeature(record);fence();
  const owner=await observeFeatureOwner(current,restartStopped&&!restore&&!beside&&current.view==='terminal'&&current.status!=='completed');fence();
- if(stoppedRoleShell(owner))return openFeature(current,null,null,null,fence,owner);
+ if(stoppedRoleShell(owner))return openFeature(current,null,null,null,null,fence,owner);
  if(owner){
   if(beside){
    const {openBeside}=await import('./companions.js');
    await activeFeatureOwner(current,owner);fence();
    return openBeside(beside,{terminal:owner.address,id:owner.address,label:current.name,origin:owner.labels?.['herdr.chat.origin']||owner.address});
   }
-  return openFeature(current,restore,null,owner,fence);
+  return openFeature(current,restore,null,null,owner,fence);
  }
  const scope=currentHistoryScope(current.space),row=await resolveFeatureHistory(scope,current.id,current);fence();
  return openHistoricalChat(scope,row,beside,fence);
 }
-// Explicit lifecycle only (creation and deliberate Start/Resume). An ordinary view uses openFeatureView.
-export async function openFeature(record, restore = null, born = null, existingOwner = null, viewCheck = ()=>{}, stopped = null) {
+// Explicit lifecycle only (creation, deliberate Start/Resume and the task
+// helper's verified start/bind request). An ordinary view uses openFeatureView.
+export async function openFeature(record, restore = null, born = null, expectedOwner = null, existingOwner = null, viewCheck = ()=>{}, stopped = null) {
  const space=spaces().find(s=>s.id===record.space);
  if(!space)throw new Error('The feature’s space is not open.');
  if(space.machine||record.creation||record.misplaced||record.space.includes('/'))throw new Error(REMOTE_FEATURES_GATED);
@@ -360,9 +409,13 @@ export async function openFeature(record, restore = null, born = null, existingO
  if(stopped){await sameFeature(record);viewCheck();}
  const resuming = born !== null && !restore && Boolean(launchRecord.session);
  if(resuming)viewCheck();
- const spec={role:'feature',template:'feature',space,folder:record.folder,slot,settings,featureRecord:launchRecord,...(stopped?{stopped}:{}),...(restore?{restore:true}:{}) ,...(born!==null?{born}: {})};
+ const spec={role:'feature',template:'feature',space,folder:record.folder,slot,settings,featureRecord:launchRecord,...(stopped?{stopped}:{}),...(restore?{restore:true}:{}) ,...(born!==null?{born}: {}),...(expectedOwner?{expectedOwner}:{})};
  const terminal=existingOwner?await activeFeatureOwner(record,existingOwner):await startRole({...spec,...(existing?.mod==='chat'?{pane:existing.pane,tab:existing.tab}:{})});
  if(!terminal)return true; // An explicitly ended agent stays stopped until Resume.
+ if(expectedOwner){
+  const current=await hc(['server','status','--json']);let identity;try{identity=JSON.parse(current.stdout);}catch{}
+  if(current.code||identity?.core?.id!==expectedOwner)throw new Error('The Feature owner changed before view binding. Reopen it deliberately.');
+ }
  if(resuming){await waitForRoleForeground(terminal,record.kind??'codex');viewCheck();}
  if(restore&&!panes().some(p=>p.mod==='chat'&&p.pane===restore.pane&&p.tab===restore.tab))return false;
  // The core may just have repaired a legacy feature slot before the native
@@ -609,7 +662,7 @@ export function watchFeatures(cx,onError) {
     if(req&&(shared('workspace.feature.request')?.nonce!==req.nonce||Date.now()-req.at>15000||
         (selected&&req.expected&&!featureRowCurrent(rec,req.expected.authority))))throw new Error('The original Feature request changed.');
    };
-   await (deliberate?openFeature(rec,restore,req?.at??null,null,check):openFeatureView(rec,{restore,check,restartStopped:Boolean(req)}));
+   await (deliberate?openFeature(rec,restore,req?.at??null,null,null,check):openFeatureView(rec,{restore,check,restartStopped:Boolean(req)}));
    await refresh();
   }catch(e){onError(e);}finally{busy=false;cx.notify();}});
  };

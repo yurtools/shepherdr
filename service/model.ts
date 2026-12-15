@@ -11,9 +11,10 @@ import { READ_TASK_SNAPSHOT, SNAPSHOT_SCRIPT, taskSnapshot } from "../core/task-
 import { ReadSources } from "./read-sources.ts";
 import { READ_DETAIL, DETAIL_SCRIPT, detailEnvelope } from "../core/detail-snapshot.js";
 import * as T from "../core/tasks.js";
-import { liveTaskTerminal, taskOwner } from "../core/task-owner.js";
-import { taskHelpers, taskHelperMatches } from "../core/task-helpers.js";
-import { isHelper, subagentsOf } from "../core/chat-view.js";
+import { bareSpace, taskOwner } from "../core/task-owner.js";
+import { subagentsOf } from "../core/chat-view.js";
+import { TaskObservation, type TaskAgent } from "./task-observation.ts";
+export { runsCommand } from "./task-observation.ts";
 // The core is plain JavaScript; its defaults read as narrow types to TypeScript.
 const { place, refOf, taskKey, taskPinKey, autoPrefix, reportOf, secondLine, leftOf, queueReason, usageOf, USAGE_FILE } = T as any;
 import * as S from "../core/spaces.js";
@@ -24,17 +25,6 @@ import * as AP from "../core/autopilot.js";
 const { everywhereOf, pilotFor, levelOf, STARTER, currentBeat } = AP as any;
 
 const SHARED = join(HOME, ".config", "herdr-app", "shared.json");
-const SHELL = /^(ba|z|fi|da|k|tc|c)?sh$|^nu$|^pwsh$/;
-/** A shell's argv that runs a command (-c, -ic, -lic, --command), not a plain shell (herdr-task's runs_command()). */
-export function runsCommand(argv: unknown): boolean {
-  if (!Array.isArray(argv)) return true; // unknown: as before, its status decides
-  for (const a of argv.slice(1).map(String)) {
-    if (a === "--command" || a.startsWith("--command=")) return true;
-    if (!a.startsWith("-") || a.startsWith("--")) break;
-    if (a.slice(1).includes("c")) return true;
-  }
-  return false;
-}
 
 /** Runs a command on a machine through herdr-core (null: here). Output comes back base64. */
 export async function exec(hub: Hub, argv: string[], on: string | null = null, timeout = 60) {
@@ -46,6 +36,7 @@ export async function exec(hub: Hub, argv: string[], on: string | null = null, t
 export const sh = (hub: Hub, script: string, args: string[], on: string | null) => exec(hub, ["sh", "-c", script, ...args], on);
 
 type List = any;
+const listTaskKey = (list: List, task: any) => ({ machine: list.machine ?? null, slug: list.slug, id: task.id });
 
 export class Model {
   private taskSources: ReadSources<any>;
@@ -286,38 +277,14 @@ export class Model {
       const exact = list?.tasks.find((t:any) => t.id===row.id);
       if (!exact) return false;
       const normalized={...list,machine:row.machine??null,prefix:list.prefix||autoPrefix(list.folder)};
-      const live=this.agentsOf(normalized,exact);
-      const helpers=this.helpersOf(normalized,exact,live);
+      const observed = new TaskObservation(this.hub.terminals.values());
+      const key = listTaskKey(normalized, exact), live = observed.agents(key, exact);
+      const machine = normalized.machine, available = this.hub.up !== false && (machine == null || this.machines.includes(machine));
+      const helpers = observed.helpers(key, exact, live, available);
       return this.taskStamp(scope,before,task)===this.taskStamp(scope,normalized,exact) &&
         place(normalized,exact,{live,helpers}).section===row.section &&
         this.taskRevisions.get(row.key)?.token===row.readRevision;
     });
-  }
-
-  /** A task's agents now: live terminals labelled with its key, on the folder's machine, not shells. */
-  private agentsOf(list: List, task: any) {
-    const out: { address: string; status: string | null; role: string; turn: number; since: number; created?: number }[] = [];
-    for (const k of this.hub.terminals.values()) {
-      if (!liveTaskTerminal(k, { machine: list.machine ?? null, slug: list.slug, id: task.id }, task)) continue;
-      const st = typeof k.status === "object" ? k.status?.state ?? null : null;
-      // a plain shell in front: its agent is gone, whatever status hc kept (#1022: one that died mid-turn keeps
-      // "working" for good); a shell that runs a command (fish -ic "claude ...", #780) still holds its agent
-      const fg = (k as any).foreground;
-      if (SHELL.test(String(fg?.name ?? "").split("/").pop() ?? "") && (!st || !runsCommand(fg?.argv))) continue;
-      // its worker's own helper (SHEP-54: its reviewer, an hc child): never one of its agents (helpersOf)
-      if (isHelper(k)) continue;
-      // turn: its finished turns, for a Ready task back at work (core busyAgain()); since: when its status last
-      // changed (hc's status_ms), for the grace before a quiet agent needs the person (core GRACE_MS, SHEP-133)
-      out.push({ address: k.address, status: st, role: k.labels?.["herdr.role"] ?? "worker", turn: Number((k as any).turn) || 0, created: (k as any).created_ms, since: Number((k as any).status_ms) || 0 });
-    }
-    return out;
-  }
-
-  /** Its worker's own helper agents now (SHEP-54): core place() counts one at work as the task at work. */
-  private helpersOf(list: List, task: any, live: { address: string }[]) {
-    const machine = list.machine ?? null;
-    const available = this.hub.up !== false && (machine == null || this.machines.includes(machine));
-    return taskHelpers([...this.hub.terminals.values()], { machine, slug: list.slug, id: task.id }, task, live, { available });
   }
 
   private build() {
@@ -330,49 +297,57 @@ export class Model {
       return data?.lists ?? [];
     });
     const readStatuses = new Map(this.taskSources.status().map(s => [s.machine, s]));
+    const observed = new TaskObservation(terminals);
 
     let settles = Infinity;
-    const rows = lists.flatMap((list) => list.tasks.map((task: any) => {
-      const live = this.agentsOf(list, task);
-      const helpers = this.helpersOf(list, task, live);
-      const p = place(list, task, { live, helpers });
-      if (p.settles) settles = Math.min(settles, p.settles);
-      const own = live.map((a) => (this.hub.terminals.get(a.address) as any)?.report).find((r) => typeof r?.progress === "number" && r.progress >= 0);
-      const w = reportOf(task, p.section, own ? { pct: own.progress, msg: own.msg || null } : null);
-      const running = p.section === "queued" ? list.tasks.filter((x: any) => x.state === "running" && this.agentsOf(list, x).length).length : 0;
-      const mine = live.filter((a) => a.role !== "reviewer" && a.role !== "helper");
-      const worker = mine.find((a) => a.status === "blocked")?.address ?? mine[0]?.address ?? null;
-      const last = task.agents?.[task.agents.length - 1];
-      return {
-        key: taskKey(list, task), ref: refOf(list, task), title: task.title, section: p.section, needs: p.needs,
-        sub: secondLine(p, w, p.section === "queued" ? queueReason(list, task, running) : null), left: leftOf(p, w), pct: w?.done ?? null,
-        usage: usageOf(list.usage?.[`${list.slug}#${task.id}`], p.section, live),
-        // what its agent last said (core reportOf), as the window's task header shows it: working, and frozen while it
-        // needs the person
-        said: w?.text ? { text: w.text, done: w.done ?? null, left: w.left ?? null, paused: !!w.paused } : null,
-        machine: list.machine, folder: list.folder, slug: list.slug, id: task.id, list: list.name, created: task.created ?? null,
-        folderCollision: !!list.folderCollision, pinKey: taskPinKey(list, task, pins),
-        sourceScope: this.taskSources.scope(list.machine), readError: readStatuses.get(list.machine)?.error,
-        readRevision: this.taskRevision(list, task, readStatuses.get(list.machine)?.error),
-        // the space whose Assistant started it (herdr-task keeps it): the window counts and lists it there
-        feature: task.feature ?? null, featureOwner: task.featureOwner ?? null,
-        space: task.space ? (list.machine && !task.space.includes("/") ? `${list.machine}/${task.space}` : task.space) : null,
-        worker, archived: !!task.archived, pinned: pins.has(taskPinKey(list, task, pins)),
-        scheduled_for: task.state === "scheduled" ? task.scheduled_for ?? null : null,
-        started: task.started ?? null, ready_at: task.ready_at ?? null, done_at: task.done_at ?? null,
-        summary: task.summary ?? null, details: task.details ?? null, pr: task.pr ?? null, prompt: String(task.prompt ?? "").slice(0, 500), why: p.why ?? null,
-        worktree: task.worktree ?? list.folder, base: task.base ?? null, start: task.start ?? null, branch: task.branch ?? null,
-        lastLog: !worker && last?.log ? { path: last.log, kind: last.agent ?? "claude" } : null,
-        // its worker's own helper agents (SHEP-54), for the task's detail
-        subagents: worker ? subagentsOf(terminals.filter(k => taskHelperMatches(k,
-          { machine: list.machine ?? null, slug: list.slug, id: task.id }, live)), worker, Date.now(),
-          new Map(helpers.map(h => [h.address, h.status]))) : [],
-        // what finds its artifacts (core/task-artifacts.js): its proof, its agents' terminals while they ran, their logs
-        proof: task.proof?.id ?? null,
-        agents: (Array.isArray(task.agents) ? task.agents : []).map((a: any) => ({ address: a.address ?? null, at: a.at ?? 0, ended: a.ended ?? null })),
-        logs: (Array.isArray(task.agents) ? task.agents : []).map((a: any) => a.log).filter((x: unknown) => typeof x === "string"),
-      };
-    }));
+    const rows = lists.flatMap((list) => {
+      // Evaluate each task once in this synchronous observation, including a
+      // running count shared by all queued rows. Action verification below the
+      // UI still takes a new inventory after reading the selected task.
+      const agents: TaskAgent[][] = list.tasks.map((task: any) => observed.agents(listTaskKey(list, task), task));
+      const byId = new Map(list.tasks.map((task: any) => [task.id, task]));
+      const running = list.tasks.reduce((n: number, task: any, i: number) => n + Number(task.state === "running" && agents[i].length > 0), 0);
+      const available = this.hub.up !== false && (list.machine == null || this.machines.includes(list.machine));
+      return list.tasks.map((task: any, i: number) => {
+        const key = listTaskKey(list, task), live = agents[i];
+        const helpers = observed.helpers(key, task, live, available);
+        const p = place(list, task, { live, helpers });
+        if (p.settles) settles = Math.min(settles, p.settles);
+        const own = live.map((a) => (this.hub.terminals.get(a.address) as any)?.report).find((r) => typeof r?.progress === "number" && r.progress >= 0);
+        const w = reportOf(task, p.section, own ? { pct: own.progress, msg: own.msg || null } : null);
+        const mine = live.filter((a) => a.role !== "reviewer" && a.role !== "helper");
+        const worker = mine.find((a) => a.status === "blocked")?.address ?? mine[0]?.address ?? null;
+        const last = task.agents?.[task.agents.length - 1];
+        return {
+          key: taskKey(list, task), ref: refOf(list, task), title: task.title, section: p.section, needs: p.needs,
+          sub: secondLine(p, w, p.section === "queued" ? queueReason(list, task, running, byId) : null), left: leftOf(p, w), pct: w?.done ?? null,
+          usage: usageOf(list.usage?.[`${list.slug}#${task.id}`], p.section, live),
+          // what its agent last said (core reportOf), as the window's task header shows it: working, and frozen while it
+          // needs the person
+          said: w?.text ? { text: w.text, done: w.done ?? null, left: w.left ?? null, paused: !!w.paused } : null,
+          machine: list.machine, folder: list.folder, slug: list.slug, id: task.id, list: list.name, created: task.created ?? null,
+          folderCollision: !!list.folderCollision, pinKey: taskPinKey(list, task, pins),
+          sourceScope: this.taskSources.scope(list.machine), readError: readStatuses.get(list.machine)?.error,
+          readRevision: this.taskRevision(list, task, readStatuses.get(list.machine)?.error),
+          // the space whose Assistant started it (herdr-task keeps it): the window counts and lists it there
+          feature: task.feature ?? null, featureOwner: task.featureOwner ?? null,
+          space: task.space ? (list.machine && !task.space.includes("/") ? `${list.machine}/${task.space}` : task.space) : null,
+          worker, archived: !!task.archived, pinned: pins.has(taskPinKey(list, task, pins)),
+          scheduled_for: task.state === "scheduled" ? task.scheduled_for ?? null : null,
+          started: task.started ?? null, ready_at: task.ready_at ?? null, done_at: task.done_at ?? null,
+          summary: task.summary ?? null, details: task.details ?? null, pr: task.pr ?? null, prompt: String(task.prompt ?? "").slice(0, 500), why: p.why ?? null,
+          worktree: task.worktree ?? list.folder, base: task.base ?? null, start: task.start ?? null, branch: task.branch ?? null,
+          lastLog: !worker && last?.log ? { path: last.log, kind: last.agent ?? "claude" } : null,
+          // its worker's own helper agents (SHEP-54), for the task's detail
+          subagents: worker ? subagentsOf(observed.helperTerminals(key, live), worker, Date.now(),
+            new Map(helpers.map(h => [h.address, h.status]))) : [],
+          // what finds its artifacts (core/task-artifacts.js): its proof, its agents' terminals while they ran, their logs
+          proof: task.proof?.id ?? null,
+          agents: (Array.isArray(task.agents) ? task.agents : []).map((a: any) => ({ address: a.address ?? null, at: a.at ?? 0, ended: a.ended ?? null })),
+          logs: (Array.isArray(task.agents) ? task.agents : []).map((a: any) => a.log).filter((x: unknown) => typeof x === "string"),
+        };
+      });
+    });
     const activeKeys = new Set(rows.map((r:any) => r.key));
     for (const key of this.taskRevisions.keys()) if (!activeKeys.has(key)) this.taskRevisions.delete(key);
     this.live.put("tasks", rows);
@@ -386,12 +361,19 @@ export class Model {
     const own = (Array.isArray(this.doc().spaces) ? this.doc().spaces : []).map((x: any) => ({ id: x.machine ? `${x.machine}/${x.id}` : x.id, machine: x.machine ?? null, name: x.name, folder: x.folder, tabs: [], own: true }));
     const docStatuses = new Map(this.docSources.status().map(s=>[s.machine,s]));
     const fromDocs = this.docSources.machines().flatMap(m => spacesFromDoc(this.docSources.good(m),m).map((s:any)=>({...s,readError:docStatuses.get(m)?.error})));
+    const ownedRows = new Map<string, typeof rows>();
+    for (const r of rows) if (!r.archived && typeof r.space === "string") {
+      const key = JSON.stringify([r.machine ?? null, bareSpace(r.space)]);
+      const group = ownedRows.get(key);
+      if (group) group.push(r); else ownedRows.set(key, [r]);
+    }
     // each machine's spaces in the order the person dragged them into (core/spaces.js inOrder), Herdr's for the rest
     // and the machines in the order the person dragged them into (SHEP-153)
     const spaces = byMachineOrder(inOrder([...fromDocs, ...own.filter((x: any) => !fromDocs.some((y: any) => y.id === x.id))], this.value("spaces-chat")?.order), machineOrderOf(this.value("spaces-chat"))).map((s: any, at: number) => {
       const k = assistantOf(s, terminals as any[]);
       // Count tasks only in their recorded owning space.
-      const here = rows.filter((r) => !r.archived && taskOwner([s], r.machine, r.space) != null);
+      const here = (ownedRows.get(JSON.stringify([s.machine ?? null, bareSpace(s.id)])) ?? [])
+        .filter((r) => taskOwner([s], r.machine, r.space) != null);
       return {
         ...s, at, icon: bar.icons[s.id] ?? null, pinned: bar.pinned.includes(s.id),
         // when something in its tabs last changed state (Herdr's tab changed_at: its terminals' status times), for

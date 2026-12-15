@@ -201,7 +201,8 @@ def sync_locked(root, records, owner, row, request, expected=None, check_only=Fa
 
 
 def sync(root, owner, space, ident, request, expected=None, check_only=False):
-    with F.writer(root, owner) as records:
+    catalog = F.observation(root, owner, space, ident) if check_only else F.writer(root, owner)
+    with base.core_reads(), catalog as records:
         row = F.lookup(records, ident, space)
         return sync_locked(root, records, owner, row, request, expected, check_only)
 
@@ -219,7 +220,7 @@ def by_terminal(k, owner, action):
     if not all(F.bare(x) for x in (space, ident, request)):
         raise base.Fail(R.UNREADY)
     try:
-        with F.writer(root, owner) as records:
+        with base.core_reads(), F.writer(root, owner) as records:
             row = F.lookup(records, ident, space)
             current = owned(owner, row, request)
             if R.stamp(current, k['address']) != R.stamp(k, k['address']):

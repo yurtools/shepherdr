@@ -1,4 +1,5 @@
 import {expect,test} from 'bun:test';
+import { InFlightReads } from '../core/in-flight-read.js';
 import {readFileSync} from 'node:fs';
 import * as links from '../core/chat-links.js';
 import * as find from '../core/chat-find.js';
@@ -24,7 +25,7 @@ function host(native: Record<string, any> = {}){
  const stats={chars:0,scans:0,collects:0,notifies:0,reads:0,reconciled:0,cleanup:0};
  const div=()=>element('div');
  let reload:any=[];const execs:any[]=[];
- const dependencies:any={exec:async(...args:any[])=>{execs.push(args);return {stdout:JSON.stringify(reload)};},...links,...find,...findMarkdown,literal,initialOf,clock,imagesLine,WORDS,mentions,equal,taskTimelineInputs,div,h_flex:div,v_flex:div,svg:div,
+ const dependencies:any={machines:()=>[],spaceTaskReads:new InFlightReads(),exec:async(...args:any[])=>{execs.push(args);return {stdout:JSON.stringify(reload)};},...links,...find,...findMarkdown,literal,initialOf,clock,imagesLine,WORDS,mentions,equal,taskTimelineInputs,div,h_flex:div,v_flex:div,svg:div,
   LINE_H:21,QUIET_PY:1,BgJobs:class {},LinkedMarkdown:class {},zoomOf:()=>v.zoom,
   taskRef:(x:any)=>x?.ref??String(x?.id),TextView:{markdown:(id:string,text:string)=>{const el=element('markdown');el.id(id).child(text);return el;},html:(id:string,text:string)=>{const el=element('html');el.id(id).child(text);return el;}},
   scanChatLink:(scan:any,limit:number)=>{stats.scans++;const n=links.scanChatLink(scan,limit);stats.chars+=n;return n;},

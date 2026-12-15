@@ -167,7 +167,7 @@ export class ChatReader {
     let sample, yielded = false;
     try{
       onSample?.();
-      sample=await recordedSample(args=>this.log(args),this,{manual:this.reconcileNeeded,replace:replace||this.replacement,keep:this.keep,want:PAGE});
+      sample=await recordedSample(args=>this.log(args),this,{manual:this.reconcileNeeded,replace:replace||this.replacement,preserveHistory:this.keep>KEEP,keep:this.keep,want:PAGE});
       if(!current())return fail("Conversation changed. Try again.");
       if(sample.retire){
         if(source&&source[6]!==sample.retire){this.logUnverified=true;return fail("Cannot verify the current session log.");}
@@ -188,13 +188,13 @@ export class ChatReader {
       if(!current())return fail("Conversation changed. Try again.");
       // Yielding allows the source to change during reconstruction. Use the
       // existing receipt check before publishing even an ordinary append.
-      if(this.reconcileNeeded||sample.rewritten||this.replacement||yielded){
+      if(this.reconcileNeeded||sample.rewritten||sample.windowed||this.replacement||yielded){
         await recordedCheck(args=>this.log(args),this,sample,yielded||sample.verifyFull);
         if(!current())return fail("Conversation changed. Try again.");
       }
       if(replace&&!this.replacement&&this.logIdentity&&this.logIdentity!==sample.logIdentity)return fail("Recording changed during the read.");
-      const changed=sample.changed||sample.rewritten||this.replacement||this.state!=="ready";
-      if(sample.rewritten||this.replacement)this.resultRevision++;
+      const changed=sample.changed||sample.rewritten||sample.windowed||this.replacement||this.state!=="ready";
+      if(sample.rewritten||sample.windowed||this.replacement)this.resultRevision++;
       Object.assign(this,{records:sample.records,start:sample.start,end:sample.end,byteReceipt:sample.byteReceipt,
         logIdentity:sample.logIdentity,historyMode:sample.historyMode,conv,state:"ready",reconcileNeeded:false,replacement:false,retainStart:null});
       return changed;

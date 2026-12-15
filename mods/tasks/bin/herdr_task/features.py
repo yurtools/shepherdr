@@ -5,11 +5,13 @@ herdr-task entry use the same file and lock. The core's immutable ID is checked
 against the caller's expected owner, not the name another machine calls it.
 """
 import contextlib
+import copy
 import fcntl
 import json
 import os
 import re
 import sys
+import subprocess
 import tempfile
 import time
 import uuid
@@ -285,6 +287,25 @@ def apply(root, records, command, p, strict=False):
 
 
 @contextlib.contextmanager
+def observation(root, owner, space, ident):
+    """Read-only exact-row snapshot, fenced again after slow observations.
+
+    No shared writer lock, directory creation or catalog mutation is required.
+    Unrelated Feature writes may proceed; a changed target cannot publish a
+    stale read as fresh.
+    """
+    if owner != owner_id():
+        raise CatalogError("owner-mismatch", "The link did not reach the expected owner core.")
+    records = rows(root)
+    expected = copy.deepcopy(lookup(records, ident, space))
+    yield records
+    if owner != owner_id():
+        raise CatalogError("owner-mismatch", "The link did not reach the expected owner core.")
+    if lookup(rows(root), ident, space) != expected:
+        raise CatalogError("view-changed", "The Feature record changed during observation. Refresh it.")
+
+
+@contextlib.contextmanager
 def writer(root, owner=None):
     data = root / "data"
     data.mkdir(parents=True, exist_ok=True)
@@ -316,6 +337,69 @@ def legacy(command, payload, root=None):
     if "owner" in payload or "machine" in payload:
         raise CatalogError("invalid-scope", "Use the owner-scoped Feature API for linked machines.")
     return operate(root or app_home(), command, payload)
+
+
+def request_local_open(payload, root=None):
+    """Ask the already-running local window to use its ordinary Feature path.
+
+    Catalog creation alone is not a launch receipt. This additive operation
+    keeps role selection, admission, view placement and recovery in the native
+    controller; it neither starts a second window nor enables linked launch.
+    """
+    if not isinstance(payload, dict):
+        raise CatalogError('invalid-request', 'Expected a Feature object.')
+    keys(payload, ('id', 'space', 'wait'))
+    ident, space = identity(payload.get('id'), 'Feature'), identity(payload.get('space'), 'space')
+    if type(payload.get('wait', True)) is not bool:
+        raise CatalogError('invalid-request', 'Expected a boolean wait choice.')
+    root = root or app_home()
+    owner = owner_id()
+    check_space(space)
+    row = lookup(rows(root), ident, space)
+    if row.get('creation'):
+        raise CatalogError('unsupported', 'Use the verified managed Feature lifecycle for this record.')
+    nonce = uuid.uuid4().hex
+    directory = root / 'data/feature-open-requests'
+    directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+    # Keep compact settled evidence; never expire an unresolved request or
+    # infer that an interrupted dispatch did not reach the window.
+    settled = []
+    for entry in directory.glob('*.json'):
+        if not re.fullmatch(r'[0-9a-f]{32}\.json', entry.name):
+            continue
+        try:
+            old = load(entry, {})
+            if (isinstance(old, dict) and old.get('version') == 1 and old.get('nonce') == entry.stem
+                    and old.get('phase') in ('opened', 'error') and type(old.get('at')) is int):
+                settled.append((old['at'], entry))
+        except (OSError, ValueError):
+            continue
+    for _, entry in sorted(settled, key=lambda item: item[0], reverse=True)[32:]:
+        with contextlib.suppress(FileNotFoundError):
+            entry.unlink()
+    path = directory / (nonce + '.json')
+    request = dict(version=1, nonce=nonce, id=ident, space=space, owner=owner,
+                   created=row.get('created'), at=int(time.time()*1000), phase='queued')
+    atomic(path, request)
+    try:
+        result = subprocess.run(['herdr-app', 'do', 'tabs-tasks.feature-open-' + nonce],
+                                capture_output=True, text=True, timeout=10)
+        if result.returncode:
+            raise CatalogError('window-unavailable', 'The local IDE did not confirm the Feature open request. Reopen this Feature after the IDE is available.')
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise CatalogError('window-unavailable', 'The local IDE did not confirm the Feature open request. Nothing was restarted.') from error
+    deadline = time.monotonic() + (25 if payload.get('wait', True) else 0)
+    while True:
+        reply = load(path, {})
+        if not isinstance(reply, dict) or any(reply.get(k) != request[k] for k in ('version', 'nonce', 'id', 'space', 'owner', 'created')):
+            raise CatalogError('request-changed', 'The Feature open request changed. Inspect its current view.')
+        if reply.get('phase') == 'opened':
+            return {'id': ident, 'space': space, 'request': nonce, 'opened': True, 'terminal': reply.get('terminal')}
+        if reply.get('phase') == 'error':
+            raise CatalogError('open-failed', str(reply.get('error') or 'The Feature did not open.'))
+        if time.monotonic() >= deadline:
+            return {'id': ident, 'space': space, 'request': nonce, 'pending': True}
+        time.sleep(.1)
 
 
 def catalog(payload):

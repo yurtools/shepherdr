@@ -41,14 +41,38 @@ export function featureViews({ features = [], spaces = [], panes = [], terminals
   const records = new Map(features.filter(r=>!r.creation&&!r.misplaced&&!String(r.space).includes("/")).map(r => [r.id, r]));
   const locations = new Map(spaces.filter(s => !s.machine).flatMap(s => s.tabs.map(t => [t.id, s.id])));
   const extras = new Set(Object.values(companions).map(r => r.pane));
-  const visible = new Set(terminals.filter(k => isFeatureAssistant(k) && !machineOf(k.address) && panes.some(p => !extras.has(p.pane) &&
-    (p.terminal === k.address || (p.mod === "chat" && p.pane === chatPane(k))))).map(k => k.labels["herdr.feature"]));
+  // Build indexes for this observation only. Keep every occurrence and its
+  // original order: duplicate/foreign claimants must still prevent a title.
+  const byAddress = new Map(), byChat = new Map(), shownTerminals = new Set(), shownChats = new Set();
+  const add = (map, key, row) => { if (!map.has(key)) map.set(key, []); map.get(key).push(row); };
+  for (const p of panes) if (!extras.has(p.pane)) {
+    shownTerminals.add(p.terminal);
+    if (p.mod === "chat") shownChats.add(p.pane);
+  }
+  const visible = new Set();
+  terminals.forEach((k, index) => {
+    const chat = chatPane(k), address = k.address;
+    if (isFeatureAssistant(k) && !machineOf(address) &&
+        (shownTerminals.has(address) || shownChats.has(chat))) visible.add(k.labels["herdr.feature"]);
+    if (k.state === "live") {
+      const row = { k, index }; add(byAddress, address, row); add(byChat, chat, row);
+    }
+  });
+  const attachedTo = p => {
+    const a = byAddress.get(p.terminal) ?? [], b = p.mod === "chat" ? byChat.get(p.pane) ?? [] : [];
+    const out = []; let i = 0, j = 0;
+    while (i < a.length || j < b.length) {
+      if (i < a.length && (j === b.length || a[i].index <= b[j].index)) {
+        const row = a[i++]; if (b[j]?.index === row.index) j++; out.push(row.k);
+      } else out.push(b[j++].k);
+    }
+    return out;
+  };
   const byPane = new Map(), byTab = new Map(), ambiguous = new Set();
   for (const p of panes) {
     const space = locations.get(p.tab);
     if (!space) continue;
-    const attached = terminals.filter(k => k.state === "live" &&
-      (k.address === p.terminal || (p.mod === "chat" && chatPane(k) === p.pane)));
+    const attached = attachedTo(p);
     let id;
     if (attached.length) {
       // A stale slot must not claim a pane now occupied by another agent or a worker.

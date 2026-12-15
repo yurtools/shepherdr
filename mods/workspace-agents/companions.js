@@ -6,6 +6,7 @@ import { chatPane, chatLabel, runningFeatureAssistant } from "./core/spaces.js";
 import { startRole } from './role-launch.js';
 import { readShepherdr, shepherdrFor } from './coordinator.js';
 import { nativeFeatureRef, queueNativeFeature, REMOTE_FEATURES_GATED } from "./native-feature-routing.js";
+import { panePresentation } from "./pane-presentation.js";
 import { projectFolder } from './project-folder.js';
 import { requestNativeSwitch, switchSource, switchPending } from "./native-switch.js";
 const KEY = "workspace.companions";
@@ -26,9 +27,9 @@ export function boundAgent(record, all = terminals()) {
 }
 export function companionAgent(id, terminal) {
   const records = companionRecords(), record = records[id];
-  if (!record || record.featureKey || record.terminal === terminal) return;
+  if (!record || record.featureKey || record.terminal === terminal || panePresentation(panes().find(p=>p.pane===record.pane))?.key) return;
   setShared(KEY, { ...records, [id]: { ...record, terminal } });
-  if (record.mode === "terminal") run("terminal.show", { pane: record.pane, terminal });
+  if (record.mode === "terminal" && !panePresentation(panes().find(p=>p.pane===record.pane))?.key) run("terminal.show", { pane: record.pane, terminal });
 }
 export function closeCompanion(pane) {
   if (switchPending(pane)) return;
@@ -136,7 +137,7 @@ export async function openBeside(pane, choice) {
     const role = record ? 'feature' : 'coordinator';
     let kept; try { kept = JSON.parse(localStorage.getItem(`choice:${choice.slot}`) ?? 'null'); } catch {}
     terminal = await startRole({ slot: choice.slot, space, folder: record?.folder ?? await projectFolder(space), role, template: record ? 'feature' : 'assistant',
-      settings: kept ?? record?.settings ?? shepherdrFor(await readShepherdr(), space.id).coordinator, featureRecord: record || null });
+      settings: kept ?? record?.settings ?? (record ? undefined : shepherdrFor(await readShepherdr(), space.id).coordinator), featureRecord: record || null });
     // The lazy original Chat adopts this slot; its ownership stays there, not in the extra view.
     await hc(['label', terminal, `herdr.chat=${chatLabel(slot.pane)}`, `herdr.coordinator.tab=${String(slot.tab).split('/').pop()}`]);
   }

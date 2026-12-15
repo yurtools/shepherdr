@@ -25,9 +25,20 @@ export async function defaults(kind, machine, opts = {}) {
 
 // Restarts the agent `t` (hc get's record) with `argv`, parked behind chat pane `pane`.
 // Resolves with the new agent's address.
-export async function restart(t, built, pane) {
+/** @param {any} t @param {any} built @param {any} pane
+ * @param {{current?:()=>boolean}} options */
+export async function restart(t, built, pane, { current = () => true } = {}) {
+  const requireCurrent = () => {
+    if (current()) return;
+    const error = Object.assign(new Error("The original Chat changed before restart."), { notStarted: true, definitive: true });
+    throw error;
+  };
+  requireCurrent();
   const labels=t.labels??{};
   built={...built,argv:await approvalArgv(built.argv,labels["herdr.task.space"]??labels["herdr.coordinator.space"]??labels["herdr.space"],labels["herdr.role"]??(labels["herdr.task"]?"worker":labels["herdr.coordinator.space"]?"coordinator":"agent"),t.foreground?.cwd??t.cwd)};
+  // Resolving policy is asynchronous. Recheck immediately before the first
+  // external effect; once admitted, keep the existing receipt/cleanup path.
+  requireCurrent();
   const task = t.labels?.["herdr.task"];
   if (task) {
     // herdr-task resumes its own session when the agent stays the same.
@@ -42,7 +53,11 @@ export async function restart(t, built, pane) {
     return out.terminal;
   }
   if (managedCodexResume(t, built)) {
-    return restartRole(argv => exec(argv[0], argv.slice(1)), t, built, chatLabel(pane), { stamp: terminalStamp(t) });
+    let admitted = false;
+    return restartRole(argv => {
+      if (!admitted) { requireCurrent(); admitted = true; }
+      return exec(argv[0], argv.slice(1));
+    }, t, built, chatLabel(pane), { stamp: terminalStamp(t) });
   }
   const env = `HERDR_RESTART_CHAT="$1"${built.resume ? " HERDR_RESTART_RESUME=1" : ""}${built.automatic ? " HERDR_RESTART_AUTO=1" : ""}`;
   const r = await exec("sh", ["-c", `${env} bash "$2" "$3" "$4"`, "x", chatLabel(pane), `${appHome()}/mods/coordinator/restart.sh`, t.address, JSON.stringify(built.argv)]);

@@ -1,29 +1,18 @@
-import { watchTerminalClipboard, workspaceCall } from './workspace-store.js';
-import { watchRoleInstructions } from './role-launch.js';
-import { watchBrowserTabs } from "./workspace-browser.js";
+import { startWorkspaceRuntime } from "./runtime.js";
 import { View, div, svg, image } from "gpui-kit";
 import { h_flex } from "gpui-base";
-import { run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, readTextFile, appHome, home, exec } from "herdr";
-import { roleRestartCall } from './core/role-restart.js';
-import { spacesWithChats as spaces, sweep } from "./parked.js";
-import { agentIn, isCoordinatorTab, closeTab, watchNewSpaces, newSpace, openCoordinator, renameTab, renameSpace } from "./coordinator.js";
-import { startTick, tickOnChange } from "./tick.js";
-import { startInbox, count as inboxCount, countsByTab, operatingTabs, readyCount, readyByTab, showInbox, toAlert } from "./inbox.js";
-import { serveRemote } from "./secrets.js";
-import { watchService } from "./service.js";
-import { startBridge } from "./bridge.js";
+import { run, openOverlay, theme, window, shared, setShared, layout, settings, nextCommand, readTextFile, appHome, home } from "herdr";
+import { spacesWithChats as spaces } from "./parked.js";
+import { agentIn, isCoordinatorTab, closeTab, newSpace, openCoordinator, renameTab, renameSpace } from "./coordinator.js";
+import { count as inboxCount, countsByTab, operatingTabs, readyCount, readyByTab, showInbox, toAlert } from "./inbox.js";
 import { countBadge, H, TEXT, RADIUS, toast, plainError, openSettings } from "./ui.js";
 import { on as addonOn } from "./addons.js";
-import { watchViews } from "./usage.js";
 // A tab's name (what runs in it while Herdr named it): core/menus.js, as the web app's tab bar names it.
 import { tabName } from "./core/menus.js";
-import { inRender, panes } from "./live.js";
-import { dirsReady } from "./dirs.js";
-import { watchNativeSwitches } from "./native-switch-controller.js";
-import { watchFeatures, startFeature, featureViewState } from "./features.js";
+import { inRender, panesByTab } from "./live.js";
+import { startFeature, featureViewState, openLocalFeatureRequest } from "./features.js";
 import { featureViews } from "./core/spaces.js";
-import { watchSessionHistory, openHistory } from "./session-history.js";
-import { watchArtifactTabNames } from "./artifact-tabs.js";
+import { openHistory } from "./session-history.js";
 import { scheduleTaskPanelReconcile } from "./task-view.js";
 
 function find(node, id) {
@@ -37,41 +26,9 @@ function find(node, id) {
 
 export default class Tabs extends View {
   init(_props, cx) {
-    // Observe interrupted restart receipts once after controller creation.
-    // This never submits a restart or stops a live agent.
-    cx.spawn(async () => {
-      try { await roleRestartCall(argv => exec(argv[0], argv.slice(1)), { op: 'startup' }); }
-      catch {} // Explicit Inspect retains the owner error; startup stays usable.
-    });
-    watchRoleInstructions(cx);
-    watchTerminalClipboard(cx,e=>toast({title:"Clipboard action failed",body:plainError(e),level:"error"}));
-    watchBrowserTabs(cx, e => toast({ title: "Browser did not open", body: plainError(e), level: "error" }));
-    this.closeFeatures = watchFeatures(cx, e => toast({ title: "Feature did not open", body: plainError(e), level: "error" }));
-    watchSessionHistory(cx, e => toast({ title: "Session did not open", body: plainError(e), level: "error" }));
-    watchArtifactTabNames(cx);
-    this.closeSwitches = watchNativeSwitches(cx, e => toast({ title: "View didn't switch", body: plainError(e), level: "error" }), { workspaceCall });
-    // Agents parked behind a chat whose tab or space closed end, as their pane would have (the
-    // Agents list did this; the layout has none now).
-    cx.timer.every(5000, () => sweep());
+    this.runtime = startWorkspaceRuntime(cx);
     this.pressed = null;
     this.panels = JSON.parse(localStorage.getItem("panels") ?? "{}");
-    // Shepherdr's service, which does the background work while it runs (lib/service.js).
-    watchService(cx);
-    // The person's pins, sidebar sections, icons and Notify, in step with the web app (lib/bridge.js).
-    startBridge(cx);
-    // Tasks' queue and merge watcher (mods/tasks owns it): left to the service while it runs.
-    startTick(cx);
-    // What needs the person, for Tasks' "Needs you" and the red counts (inbox.js).
-    this.inboxWait = startInbox(cx);
-    // Usage insights (lib/usage.js, the insights add-on): the space and tab shown, and the time on each.
-    watchViews(cx);
-    // The add-ons switched off (lib/addons.js): Everywhere's "off" in ~/.config/shepherdr/settings.json, as
-    // the settings window last saved it (or pushed it here), into shared state the mods read.
-    dirsReady().then((d) => readTextFile(d.settings)).then((s) => {
-      const list = JSON.parse(s ?? "{}")?.everywhere?.off;
-      const want = Array.isArray(list) ? list : [];
-      if (JSON.stringify(want) !== JSON.stringify(shared("addons.off") ?? [])) setShared("addons.off", want);
-    }).catch(() => {});
     // Ctrl+Shift+W comes here so a coordinator with live workers asks first, like its x.
     // The host cancels the pending receive when this copy closes or reloads.
     cx.spawn(async (cx) => {
@@ -80,6 +37,10 @@ export default class Tabs extends View {
         const tab = spaces().find(s => s.active)?.tabs.find(t => t.active);
         if (c === "sessions") openHistory();
         if (c === "feature") startFeature();
+        if (/^feature-open-[0-9a-f]{32}$/.test(c)) cx.spawn(async()=>{
+          try{await openLocalFeatureRequest(c.slice('feature-open-'.length));}
+          catch(error){toast({title:'Feature did not open',body:String(error.message??error),level:'error'});}
+        });
         if (c === "space-settings") {const space=spaces().find(s=>s.active);if(space)openSettings({space:space.id,section:"agents"});}
         if (c === "close" && tab) closeTab(tab.id);
         // F2 / Shift+F2 (keys.json): our Rename dialogs for the shown tab and space.
@@ -145,7 +106,7 @@ export default class Tabs extends View {
   }
 
   // One copy of Herdr's live lists for the whole render (live.js): past ~50 ms Herdr stops it.
-  close() { this.inboxWait?.dispose(); this.closeFeatures?.(); this.closeSwitches?.(); }
+  close() { this.runtime?.dispose(); }
 
   render(cx) {
     return inRender(() => {
@@ -155,17 +116,22 @@ export default class Tabs extends View {
   }
 
   draw(cx) {
-    // Another machine's agent using a secret: answered from here (secrets.js, bin/herdr-secret serve).
-    serveRemote();
-    tickOnChange(cx);
-    watchNewSpaces(spaces());
+    this.runtime?.reconcile(cx);
     const t = theme();
     const space = spaces().find(p => p.active);
     // A coordinator's tab is pinned first.
-    const shown = [...(space?.tabs ?? [])].sort((a, b) => isCoordinatorTab(b.id) - isCoordinatorTab(a.id));
+    const coordinatorTabs = new Map();
+    const coordinator = id => {
+      if (!coordinatorTabs.has(id)) coordinatorTabs.set(id, isCoordinatorTab(id));
+      return coordinatorTabs.get(id);
+    };
+    const shown = [...(space?.tabs ?? [])].sort((a, b) => coordinator(b.id) - coordinator(a.id));
     // The tab menu's height: Rename, Close, and the rows the tab gets (menu-tasks): a coordinator
     // tab's Edit instructions, an agent's Switch agent and Restart.
-    const menuHeight = (id) => 19 + 32 * (2 + (isCoordinatorTab(id) ? 1 : 0) + (agentIn(id) && !agentIn(id).address.includes("/") ? 2 : 0));
+    const menuHeight = id => {
+      const agent = agentIn(id);
+      return 19 + 32 * (2 + (isCoordinatorTab(id) ? 1 : 0) + (agent && !agent.address.includes("/") ? 2 : 0));
+    };
     const stop = (_e, cx) => cx.stop_propagation();
     const button = (id, label, action) => div().id(id).size(H.sm).flex_none().flex().items_center().justify_center().rounded(RADIUS.control).cursor_pointer().text_color(t.dim).hover(s => s.bg(t.hover).text_color(t.foreground))
       .on_mouse_down("left", stop).on_click(action).child(label);
@@ -178,8 +144,10 @@ export default class Tabs extends View {
     // buttons (and its background work), without the tabs.
     const tabsShown = shared("tabbar.tabs") !== false;
     const featureNames = featureViews(featureViewState()).byTab;
+    const tabPanes = panesByTab();
     const item = (c, i) => {
-      const program = panes().find(p => p.tab === c.id && p.program?.agent)?.program ?? panes().find(p => p.tab === c.id)?.program;
+      const ps = tabPanes.get(c.id) ?? [];
+      const program = ps.find(p => p.program?.agent)?.program ?? ps[0]?.program;
       const name = featureNames.get(c.id)?.name ?? (c.named ? c.name : tabName(c.name, program?.name));
       return h_flex().id(`tab-${c.id}`).h(H.sm).px(8).gap(6).rounded(RADIUS.control).items_center().flex_none().text_size(TEXT.body)
         .border(1).border_color(c.active ? t.border : t.chrome).bg(c.active ? t.raised : t.chrome).text_color(c.active ? t.foreground : t.muted)

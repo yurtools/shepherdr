@@ -65,6 +65,7 @@ artifact-sidebar.js: artifacts chat-image jump
 addons.js: chat pane-chat shepherdr-settings tabs-tasks artifacts jump accept-card toasts spaces-chat workspace-chrome-shepherdr
 live.js: workspace-file-search workspace-files workspace-document workspace-file-actions chat coordinator jump menu-tasks new-menu-tasks newspace pane-chat shepherdr-settings spaces-chat tabs-tasks tasks workspace-status-chat workspace-agents workspace-sessions workspace-launchers
 core/bg-jobs.js: chat
+core/in-flight-read.js: chat
 core/audio.js: chat
 usage.js: tabs-tasks chat shepherdr-settings artifacts jump accept-card toasts
 core/usage.js: tabs-tasks chat shepherdr-settings artifacts jump accept-card toasts
@@ -159,9 +160,11 @@ feature-list-refresh.js: tabs-tasks chat workspace-sessions workspace-launchers 
 
 core/core-observation.js: chat tabs-tasks spaces-chat
 
-view-diagnostics.js: chat tabs-tasks
+view-diagnostics.js: chat tabs-tasks tasks
 
 core/role-restart.js: chat newspace shepherdr-settings coordinator menu-tasks new-menu-tasks spaces-chat tabs-tasks tasks workspace-sessions workspace-launchers pane-chat workspace-agents workspace-restarts
+
+pane-presentation.js: chat pane-chat tabs-tasks workspace-agents workspace-sessions spaces-chat tasks workspace-status-chat workspace-launchers new-menu-tasks
 
 core/codex-questions.js: chat
 codex-questions.js: chat

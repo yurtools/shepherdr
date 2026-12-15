@@ -1,3 +1,4 @@
+import { viewTrace } from "./view-diagnostics.js";
 import { BoundedWait, TIMEOUT, DISPOSED } from "./bounded-wait.js";
 import { openWorkerView } from './task-view.js';
 import { readTaskList } from './task-list-read.js';
@@ -275,6 +276,10 @@ export default class Tasks extends View {
       };
       const snapshot = await readTaskSnapshot(machine, {
         cached: source.cached, current,
+        onInvalid: metadata => {
+          if (current()) viewTrace("tasks-snapshot", { terminal: machine ? `${machine}/tasks` : "tasks" })
+            .finish("error", JSON.stringify(metadata));
+        },
         onLink: link => { if (link !== source.link) { source.link = link; source.store = null; rebase(); } },
         onStore: store => { if (store !== source.store) { source.store = store; rebase(); } },
       });

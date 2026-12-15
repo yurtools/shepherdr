@@ -28,6 +28,17 @@ export const panes = once("panes", () => livePanes());
 export const terminals = once("terminals", () => liveTerminals());
 export const spaces = once("spaces", () => liveSpaces());
 
+// Render-local indexes retain array order and every duplicate. Outside a
+// render these rebuild from a fresh native inventory, just like the lists.
+export const panesByTab = once("panesByTab", () => {
+  const out = new Map();
+  for (const pane of panes()) {
+    if (!out.has(pane.tab)) out.set(pane.tab, []);
+    out.get(pane.tab).push(pane);
+  }
+  return out;
+});
+
 // Runs fn (a render) with one copy of each list; a render inside another uses the outer one's.
 export function inRender(fn) {
   const outer = current();

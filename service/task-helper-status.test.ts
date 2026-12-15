@@ -7,6 +7,7 @@ import * as Owner from "../core/task-owner.js";
 import * as CV from "../core/chat-view.js";
 // Before-check archives do not yet contain the shared classifier.
 const Helpers = await import("../core/task-helpers.js").catch(() => ({}));
+const TaskObservation = (await import("./task-observation.ts").catch(() => null))?.TaskObservation;
 
 const fixture = JSON.parse(readFileSync(new URL("../test/fixtures/task-helper-status.json", import.meta.url), "utf8"));
 const key = "demo#7";
@@ -40,6 +41,14 @@ function web(terms: any[]) {
   return { hub, model, puts };
 }
 function section(view: any, l: any, t: any, native = false) {
+  if (!native && TaskObservation) {
+    const observed = new TaskObservation(view.hub.terminals.values());
+    const key = { machine: l.machine ?? null, slug: l.slug, id: t.id };
+    const live = observed.agents(key, t);
+    const available = view.hub.up !== false && (key.machine == null || view.machines.includes(key.machine));
+    return (T.place as any)(l, t, { live, helpers: observed.helpers(key, t, live, available), now }).section;
+  }
+  // Accepted before-check archives used the same classifiers through Model.
   const live = native ? view.live(l, t) : view.agentsOf(l, t);
   const helpers = native ? view.helpers(l, t, live) : view.helpersOf(l, t, live);
   return T.place(l, t, { live, helpers, now }).section;

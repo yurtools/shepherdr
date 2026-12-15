@@ -609,7 +609,8 @@ def check_view_generation(row, identity, generation, mutation=False):
 
 
 def find_view(root, owner, space, ident, request, route=None, generation=None, check_only=False):
-    with F.writer(root, owner) as records:
+    catalog = F.observation(root, owner, space, ident) if check_only else F.writer(root, owner)
+    with base.core_reads(), catalog as records:
         row = F.lookup(records, ident, space)
         identity = verified_launch(root, records, owner, row, request, check_only=check_only)
         check_view_generation(row, identity, generation)

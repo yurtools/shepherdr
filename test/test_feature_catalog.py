@@ -84,6 +84,56 @@ class FeatureCatalog(unittest.TestCase):
             self.assertEqual(self.call(machine, "list", space="sibling")["features"], [])
         print("Three scratch owners kept identical bare space and Feature IDs independent.")
 
+    def test_local_feature_open_dispatches_only_to_the_existing_window_and_distinguishes_pending(self):
+        feature = self.call('here', 'create', id='fresh', name='Fresh')['feature']
+        with mock.patch.dict(os.environ, self.env('here')):
+            with mock.patch.object(F.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '{}', '')) as dispatch:
+                result = F.request_local_open({'id': 'fresh', 'space': 'space', 'wait': False}, self.app('here'))
+            self.assertTrue(result['pending'])
+            nonce = result['request']
+            self.assertEqual(dispatch.call_args.args[0], ['herdr-app', 'do', 'tabs-tasks.feature-open-' + nonce])
+            path = self.app('here') / 'data/feature-open-requests' / (nonce + '.json')
+            self.assertEqual(json.loads(path.read_text())['created'], feature['created'])
+
+            def opened(argv, **kwargs):
+                request_path = self.app('here') / 'data/feature-open-requests' / (argv[-1].removeprefix('tabs-tasks.feature-open-') + '.json')
+                receipt = json.loads(request_path.read_text())
+                F.atomic(request_path, {**receipt, 'phase': 'opened', 'terminal': 't1'})
+                return subprocess.CompletedProcess(argv, 0, '{}', '')
+            with mock.patch.object(F.subprocess, 'run', side_effect=opened):
+                result = F.request_local_open({'id': 'fresh', 'space': 'space'}, self.app('here'))
+            self.assertEqual(result['terminal'], 't1')
+            self.assertTrue(result['opened'])
+            self.assertNotIn('pending', result)
+
+    def test_local_feature_open_refuses_foreign_scope_and_managed_records_without_dispatch(self):
+        self.call('here', 'create', id='fresh', name='Fresh')
+        with mock.patch.dict(os.environ, self.env('here')), mock.patch.object(F.subprocess, 'run') as dispatch:
+            for payload in ({'id': 'fresh', 'space': 'remote/space'}, {'id': 'fresh', 'space': 'sibling'},
+                            {'id': 'fresh', 'space': 'space', 'wait': 'yes'}, {'id': 'fresh', 'space': 'space', 'argv': ['codex']}):
+                with self.subTest(payload=payload), self.assertRaises(F.CatalogError):
+                    F.request_local_open(payload, self.app('here'))
+            rows = json.loads(self.path('here').read_text());rows['fresh']['creation'] = 'native-contract'
+            F.atomic(self.path('here'), rows)
+            with self.assertRaises(F.CatalogError):
+                F.request_local_open({'id': 'fresh', 'space': 'space'}, self.app('here'))
+            dispatch.assert_not_called()
+
+    def test_local_open_retains_unresolved_requests_and_bounds_settled_history(self):
+        self.call('here', 'create', id='fresh', name='Fresh')
+        directory = self.app('here') / 'data/feature-open-requests'
+        directory.mkdir()
+        for number in range(34):
+            nonce = f'{number:032x}'
+            F.atomic(directory / (nonce + '.json'), dict(version=1, nonce=nonce, phase='opened', at=number))
+        nonce = 'f' * 32
+        F.atomic(directory / (nonce + '.json'), dict(version=1, nonce=nonce, phase='processing', at=0))
+        with mock.patch.dict(os.environ, self.env('here')), mock.patch.object(F.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '{}', '')):
+            F.request_local_open({'id': 'fresh', 'space': 'space', 'wait': False}, self.app('here'))
+        self.assertFalse((directory / ('0' * 32 + '.json')).exists())
+        self.assertTrue((directory / (nonce + '.json')).exists())
+        self.assertEqual(sum(json.loads(path.read_text())['phase'] == 'opened' for path in directory.glob('*.json')), 32)
+
     def test_actual_owner_scope_unknown_space_and_invalid_fields(self):
         self.call("alpha", "create", id="same")
         before = self.path("alpha").read_bytes()

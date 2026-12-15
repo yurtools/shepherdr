@@ -10,7 +10,7 @@ import { taskOwner, featureTaskBinding, scopedTask, qualifyAddress } from "./cor
 import { inReviewScope } from "./core/review.js";
 import {projectFolder} from './project-folder.js';
 import { startRole, roleStart, featureTask, nativeAdmission } from './role-launch.js';
-import {readShepherdr, closeAssistantPane} from './coordinator.js';
+import {readShepherdr, shepherdrFor, featureSettings, closeAssistantPane} from './coordinator.js';
 import LinkedMarkdown from './linked-markdown.js';
 import { fencedParts, isMermaid, mermaidParts } from './core/chat-fences.js';
 import { FIND_LIMITS, literalRanges, containsFind, findContext, findSpans, escapeHtml, diagramLabelTexts } from "./core/chat-find.js";
@@ -52,10 +52,13 @@ import { v_flex, h_flex, TextareaState, Textarea, Scrollbar, VirtualListScrollHa
 import { focused, props, run, theme, home, hc, exec, shared, setShared, watchFolder, window as appWindow, settings, playSound, notify, appHome, readTextFile, writeTextFile, nextCommand, openOverlay, knownAgents, machines, layout, spaces as currentSpaces, panes as currentPanes } from "herdr";
 import { agents, panes, terminals, spaces, inRender } from "./live.js";
 import { bindChatMount, paneMayBeAbsent, paneMount, layoutMount } from "./presentation.js";
+import { chatPresentation } from "./presentation-state.js";
 import { chatPane, chatLabel, runningFeatureAssistant } from "./core/spaces.js";
 import * as fs from "fs/promises";
 import { FIND, LOG, Conversation, records, verifiedRecords, foundLog, logOwner, sameLogThread, recordedSample, recordedCheck, recordedOutput, resultText, summary, excerpt, names, pilotLine, discardableTurn } from "./core/chat-log.js";
 import { BgJobs } from "./core/bg-jobs.js";
+import { BackgroundObservation } from "./background-observation.js";
+import { InFlightReads } from "./core/in-flight-read.js";
 import { ChatReader } from "./core/chat-reader.js";
 import { preview } from "./core/recipe.js";
 import { words, permissionStatus, permissionActivity, requestHash, howAnswered, codexOnScreen, codexSteps, chatAbout } from "./core/asks.js";
@@ -91,6 +94,11 @@ import * as choices from "./settings.js";
 import { Dictation, BUN_PATH, warmAudio } from "./dictate.js";
 
 // Writing down after Done this long says it's taking longer than usual (SHEP-63).
+// Only same-context local Chat readers share a running helper. Separate mod
+// contexts retain independent reads; no task payload enters persisted shared
+// state, and strict Tasks reads / Inbox maintenance keep their own contracts.
+const spaceTaskReads = new InFlightReads();
+
 const DICT_SLOW = 5000;
 const UNREAD_APPROVAL = "Approval request details unavailable";
 const approvalTitle = title => title === "Claude asks for something the chat can't read" ? UNREAD_APPROVAL : title;
@@ -442,6 +450,9 @@ export default class Chat extends View {
     // host prop also names a terminal, role, companion or resume record.
     this.savedHistory = raw?.savedHistory ?? null;
     const P = this.savedHistory ? {thread:true,historical:true,title:raw.title} : raw;
+    this.explicitPresentation = !this.inner && P?.presentationMount != null;
+    this.alternatePresentation = P?.presentationMount?.alternate === true;
+    if (this.explicitPresentation) this.presentationMount = P.presentationMount;
     this.companion = P?.companion ?? null;
     this.nativeFeatureBinding=P?.featureBinding??(this.companion&&companionRecords()[this.companion]?.featureBinding)??null;
     this.origin = P?.terminal ?? null;
@@ -470,7 +481,7 @@ export default class Chat extends View {
     this.taskRef = P?.task ?? null;
     // Tells the Tasks panel threads can be asked for (shared "chat.threadreq").
     if (!this.savedHistory && shared("chat.threads.v") !== 1) setShared("chat.threads.v", 1);
-    if (!this.thread && this.role && this.slot && (!this.addr || this.role==='feature'&&!this.companion)) this.addr = this.slotAgent() ?? this.addr;
+    if (!this.alternatePresentation && !this.thread && this.role && this.slot && (!this.addr || this.role==='feature'&&!this.companion)) this.addr = this.slotAgent() ?? this.addr;
     this.machine = this.addr?.includes("/") ? this.addr.split("/")[0] : null;
     this.phase = "finding";
     this.conv = null;
@@ -664,7 +675,8 @@ export default class Chat extends View {
     // subagents, its background shells) count seconds for their first minute, then minutes.
     let ticks = 0;
     cx.timer.every(1000, (cx) => {
-      if (this.taskPanelHidden) return;
+      this.syncPresentation(cx);
+      if ((this.taskPanelHidden || this.presentationBlocked?.())) return;
       this.forgetHidden();
       if (this.call) return;
       ticks++;
@@ -681,7 +693,7 @@ export default class Chat extends View {
     // terminal RPCs on this presentation clock. Remote routes keep their poll.
     let receiptSeen=shared(INBOX_REFRESH);
     cx.timer.every(250, cx=>{
-      if(this.taskPanelHidden||this.machine||this.historyClosed||this.historical)return;
+      if((this.taskPanelHidden || this.presentationBlocked?.())||this.machine||this.historyClosed||this.historical)return;
       const cards=[...this.asks,...(this.wasks??[])].filter(a=>a.words?.kind==='permission'&&a.req);
       if(cards.length||this.permissionProgressStamp!==null){
         const progress=cards.length?JSON.stringify(cards.map(a=>nativePermission(a,a.terminal?null:this.machine))):null;
@@ -705,7 +717,7 @@ export default class Chat extends View {
     // An Assistant's chat keeps its tasks current for their news lines (newsLines()): herdr-task's own
     // statuses, the same as the Tasks panel's and the news it sends.
     cx.timer.every(8000, (cx) => {
-      if (!this.assistant() || this.tasksLoading) return;
+      if (this.presentationBlocked?.() || !this.assistant() || this.tasksLoading) return;
       this.tasksLoading = true;
       cx.spawn(async (cx) => {
         const was = this.taskSig();
@@ -716,7 +728,7 @@ export default class Chat extends View {
     // ... and its workers' start screens and lost sessions, as their own chats would (those are
     // seldom open): only workers that look starting, or that ended at a shell after a resume.
     cx.timer.every(2500, (cx) => {
-      if (!this.assistant() || this.workersLooking) return;
+      if (this.presentationBlocked?.() || !this.assistant() || this.workersLooking) return;
       const by = this.workerTasks();
       const look = terminals().filter((k) => by.has(k.address) && (starting(k) || openCard(k.address) || this.lostCandidate(k)));
       if (!look.length) return;
@@ -753,13 +765,13 @@ export default class Chat extends View {
     if (this.addr) cx.spawn(async (cx) => this.follow(cx));
     // A Coordinator tab's chat that missed its agent (started, or Herdr restarted, before this
     // copy saw it) takes the slot's live agent as soon as one shows, instead of staying empty.
-    if (this.slot && !this.thread) cx.timer.every(2000, (cx) => this.adoptSlot(cx));
+    if (this.slot && !this.thread && !this.alternatePresentation) cx.timer.every(2000, (cx) => this.adoptSlot(cx));
     // a call still on from before this copy (the mod reloaded): carried on (SHEP-173)
-    if (this.addr && !this.historical) cx.timer.after(7000, (cx) => { cx.spawn(async (cx) => this.adoptCall(cx)); });
+    if (this.addr && !this.historical) cx.timer.after(7000, (cx) => { cx.spawn(async (cx) => this.presentationBlocked?.() ? null : this.adoptCall(cx)); });
     // The list drew nothing while it has rows (scrolled past its end, a height gone wrong):
     // forget the heights and go to the newest again. Checked rarely; redraws only then.
     cx.timer.every(1500, (cx) => {
-      if (this.taskPanelHidden || !this.blank) return;
+      if ((this.taskPanelHidden || this.presentationBlocked?.()) || !this.blank) return;
       this.blank = false;
       this.heights.clear(); this.measuredAt.clear(); this.measureGen++;
       this.anchor = null; this.pinned = true; this.stick = true;
@@ -771,7 +783,7 @@ export default class Chat extends View {
     cx.spawn(async (cx) => {
       for (;;) {
         const c = await nextCommand();
-        if (this.taskPanelHidden) continue;
+        if ((this.taskPanelHidden || this.presentationBlocked?.())) continue;
         // From the shell: data/chat-sendreq.json = { pane, text, files? }, then `herdr-app do
         // chat.send` (with fill: true, the words go into the box instead; with thread:
         // { terminal, task, title }, that worker's thread opens beside this chat).
@@ -827,6 +839,79 @@ export default class Chat extends View {
     });
   }
 
+  presentationState() {
+    if(this.savedHistory)return {supported:false,active:!this.historyClosed,token:null};
+    const mount=this.presentationMount;
+    if (this.explicitPresentation && (mount?.kind !== "pane" || typeof mount.pane !== "string" || !mount.pane ||
+        typeof mount.tab !== "string" || !mount.tab || typeof mount.alternate !== "boolean"))
+      return {supported:false,active:false,token:null};
+    if (this.presentationUnsupported || mount?.kind !== "pane")
+      return { supported: false, active: !this.alternatePresentation && !this.explicitPresentation, token: null };
+    const companion=this.companion ? {id:this.companion,record:companionRecords()[this.companion]} : null;
+    const state=chatPresentation(this.presentationMount, currentPanes(), this.addr, companion);
+    // A host upgrade recreates mods. Older hosts need no repeated model reads.
+    if (!state.supported && !this.alternatePresentation && !this.explicitPresentation) this.presentationUnsupported=true;
+    return state;
+  }
+
+  presentationBlocked(state = this.presentationState()) { return !state.active; }
+
+  presentationCurrent(token) {
+    const state = this.presentationState();
+    return state.active && (token == null ? !state.supported : state.token === token);
+  }
+
+  presentationVerified(state = this.presentationState()) {
+    return state.active && (!state.supported || this.presentationRead === state.token);
+  }
+
+  syncPresentation(cx) {
+    if (this.historyClosed || this.host) return;
+    const state = this.presentationState();
+    if (!state.supported && !this.alternatePresentation && !this.explicitPresentation) return;
+    if (this.presentationObserved === state.token && this.presentationActive === state.active) return;
+    const previouslyActive = this.presentationActive;
+    const first = this.presentationObserved === undefined;
+    this.presentationObserved = state.token;
+    this.presentationActive = state.active;
+    if (first && state.active) return;
+    this.decisionRevision = (this.decisionRevision ?? 0) + 1;
+    this.permissionPress = null;
+    this.wasFocused = false;
+    this.chatRead?.dispose(); this.chatRead = null; this.logRead = null;
+    this.askRead?.dispose(); this.askRead = null;
+    this.jobObservation?.invalidate();
+    if (!state.active) {
+      this.logWait?.clear(); this.askWait?.clear();
+      this.historyTask?.cancel(); this.historyTask = null;
+      this.history?.suspend(); this.preparingHistory = null;
+      this.dict?.cancel(); this.notePresentationVoice?.();
+      if (this.call) cx.spawn(async cx => { await this.hangup(); cx.notify(); });
+    } else if (previouslyActive !== undefined && this.addr && !this.historical) {
+      // Re-observe before restoring decisions. This does not drain messages or
+      // restart an agent; the existing follower resumes after its bounded wait.
+      cx.spawn(async cx => { await this.readLatest(cx, true, true); });
+      cx.spawn(async cx => { await this.readRequests(cx, true); });
+    }
+    cx.notify();
+  }
+
+  // Only active audio is published, tied to the exact native presentation.
+  // A stale row can never block a new pane lifetime or a different epoch.
+  notePresentationVoice() {
+    const state=this.presentationState(), mount=this.presentationMount;
+    if (!state.supported && !this.presentationVoice) return;
+    const all={...(shared("chat.presentation.voice") ?? {})};
+    const busy=!this.historyClosed && Boolean(this.call || this.dict?.state === "recording" || this.dict?.state === "writing");
+    if (busy && state.active && state.supported) {
+      const p=currentPanes().find(p=>p.pane===mount.pane && p.tab===mount.tab)?.presentation;
+      all[mount.pane]=this.presentationVoice={source:p.source,epoch:p.epoch,key:p.key,busy:true};
+    } else if (this.presentationVoice && JSON.stringify(all[mount.pane]) === JSON.stringify(this.presentationVoice)) {
+      delete all[mount.pane]; this.presentationVoice=null;
+    } else return;
+    setShared("chat.presentation.voice",all);
+  }
+
   // Forget what was read: another log file, or this one replaced.
   reset(read = null, retain = false) {
     if (!retain) {
@@ -849,7 +934,7 @@ export default class Chat extends View {
     this.sourceReceipt=null;this.logOwnerStamp=null;this.reconcileNeeded=false;
     this.resultEpoch=(this.resultEpoch??0)+1;
     if (!retain) {
-      this.byteReceipt=null;this.replacement=false;this.retainStart=null;this.keepHistory=false;this.timelineIdentity=null;this.recordVersions=null;this.rewriteAnchor=null;
+      this.byteReceipt=null;this.replacement=false;this.retainStart=null;this.keepHistory=false;this.historyWindowed=false;this.timelineIdentity=null;this.recordVersions=null;this.rewriteAnchor=null;
       this.records = [];
       this.rowRevisions = new Map();
       this.start = null;
@@ -861,6 +946,7 @@ export default class Chat extends View {
     }
     // What the agent left running in the background (core/bg-jobs.js), the row opened, and the
     // last lines each printed (job id -> text, while open), the ones being stopped.
+    this.jobObservation?.invalidate();
     this.bgJobs = new BgJobs();
     this.jobOpen = null;
     this.jobOut = new Map();
@@ -878,6 +964,7 @@ export default class Chat extends View {
     this.chatClosed = true;
     this.asyncCards?.keep([]);
     this.askWait?.dispose(); this.logWait?.dispose(); this.voiceWait?.dispose();
+    this.jobObservation?.dispose();
     if (this.host) return this.host.close(cx);
     if(this.savedHistory){
       this.clearHistory(true);this.chatRead?.dispose();this.askRead?.dispose();
@@ -890,16 +977,16 @@ export default class Chat extends View {
     try { switching = this.rememberSwitchView(); } catch {} // optional handoff must not block close
     this.draftClosing = true;
     this.draftTimer?.cancel(); this.draftTimer = null;
-    const draft = this.draftFile && (this.machine || switching && (this.draftRevision ?? 0) > (this.draftSaved ?? 0))
-      ? this.saveDraft() : switching ? this.draftWrite : null;
+    const draft = this.draftFile && (this.machine || (switching || this.alternatePresentation) && (this.draftRevision ?? 0) > (this.draftSaved ?? 0))
+      ? this.saveDraft() : switching || this.alternatePresentation ? this.draftWrite : null;
     this.clearHistory(true);
     this.chatRead?.dispose(); this.askRead?.dispose();
     const cleanup = this.clearLinkedMarkdown(true, cx);
-    const release = () => { this.box.release(); this.findBox.release(); this.scroll.release(); this.dict.cancel(); };
+    const release = () => { this.box.release(); this.findBox.release(); this.scroll.release(); this.dict.cancel(); this.notePresentationVoice?.(); };
     if (!draft) release();
     // Start the hook handoff before yielding to child cleanup: close has a
     // short host deadline, and Codex must still be able to ask in Terminal.
-    const handoff = this.addr && !this.machine && !this.companion && !this.historical
+    const handoff = !this.alternatePresentation && this.addr && !this.machine && !this.companion && !this.historical
       ? exec("sh", ["-c", 'rm -f "$1/open/$2"; for f in "$1/req/$2".*.json; do [ -f "$f" ] && grep -q \'"turn_id"\' "$f" && : > "$1/ans/${f##*/}"; done; true', "x", this.askDir, this.addr]) : null;
     // Save captures only data; no pending writer reads a released textarea.
     // Keep the permission hand-back concurrent with the final local write.
@@ -1006,7 +1093,7 @@ export default class Chat extends View {
   // minute while they stay, removed once they're sent or cleared): Herdr's news and other
   // automatic messages wait for them (herdr-task's news.py, HERD-71).
   markTyping(on) {
-    if(this.gatedFeature())return;
+    if(this.alternatePresentation || this.gatedFeature())return;
     const addr = this.phase === "ended" ? null : this.addr, at = Date.now(), was = this.typing;
     if (on && addr && was?.addr === addr && at - was.at < 60000) return;
     if (!on && !was) return;
@@ -1026,7 +1113,7 @@ export default class Chat extends View {
   // moment the chat knows its agent (not only once its conversation shows): an agent started
   // from here may ask in its first seconds, and without the flag the hook leaves it to the CLI.
   async flag() {
-    if (this.historical || this.machine || !this.addr || this.phase === "ended" || this.companion || this.role==='feature'&&this.phase==='unsupported') return;
+    if (this.presentationBlocked?.() || this.historical || this.machine || !this.addr || this.phase === "ended" || this.companion || this.role==='feature'&&this.phase==='unsupported') return;
     await exec("sh", ["-c", 'mkdir -p "$1/open" "$1/req" "$1/ans" && touch "$1/open/$2"', "x", this.askDir, this.addr]);
   }
 
@@ -1040,7 +1127,7 @@ export default class Chat extends View {
       await exec("sh", ["-c", 'mkdir -p "$1/open" "$1/req" "$1/ans"', "x", this.askDir]).catch(() => {});
       for (;;) {
         if (this.historyClosed||wait.disposed)return;
-        if (this.taskPanelHidden) { wait.clear(); await cx.sleep(1000); continue; }
+        if ((this.taskPanelHidden || this.presentationBlocked?.())) { wait.clear(); await cx.sleep(1000); continue; }
         if (!this.addr) { wait.clear(); await cx.sleep(3000); continue; }
         if (this.machine) {
           wait.clear();
@@ -1117,13 +1204,13 @@ export default class Chat extends View {
   }
 
   async readRequests(cx,manual=false) {
-    const address=this.addr,machine=this.machine,epoch=this.readEpoch,scope=this.askScope();
-    if(!address||this.taskPanelHidden||this.historyClosed||this.historical)return;
+    const address=this.addr,machine=this.machine,epoch=this.readEpoch,scope=this.askScope(),presentation=this.presentationState?.().token ?? null;
+    if(!address||(this.taskPanelHidden || this.presentationBlocked?.())||this.historyClosed||this.historical)return;
     let lane=this.askRead;
     if(!lane||lane.scope!==scope){
       lane?.dispose();lane=this.askRead=new RefreshLane(scope);
     }
-    const current=()=>this.askRead===lane&&!this.taskPanelHidden&&!this.historyClosed&&!this.historical&&scope===this.askScope();
+    const current=()=>this.presentationCurrent?.(presentation)!==false&&this.askRead===lane&&!(this.taskPanelHidden || this.presentationBlocked?.())&&!this.historyClosed&&!this.historical&&scope===this.askScope();
     await lane.request(async ticket=>{
       if(machine&&this.taskView?.featureOwner)await checkedTaskCore(machine,this.taskView.featureOwner);
       if(!current()||!lane.current(ticket))return {ok:false,error:"Conversation changed."};
@@ -1160,6 +1247,7 @@ export default class Chat extends View {
         this.cards.keep(kept.map(a=>a.id));
         if(added)this.askAlert();
       }
+      this.presentationRequests = presentation;
       return {ok:true,data:this.asks,contentKey:key};
     },({content,status,authority})=>{
       if(!current())return;
@@ -1228,9 +1316,10 @@ export default class Chat extends View {
   }
 
   async verifyAskDecision(ask,worker,revision,approval,hash,inboxRevision=ask.inboxRevision) {
+    const presentation=this.presentationState?.().token ?? null;
     const pendingLog=this.logPending&&!this.path&&!this.chatRead?.good,logLease=this.chatRead?.authority(),askLease=worker?null:this.askRead?.authority();
     const expected=worker?copiedTaskBinding(this.workerTasks().get(ask.terminal)):JSON.stringify(terminalStamp(this.t));
-    const current=()=>revision===this.decisionRevision&&(this.chatRead?.permits(logLease)||pendingLog&&this.logPending&&!this.path&&!this.chatRead?.good)&&
+    const current=()=>this.presentationCurrent?.(presentation)!==false&&revision===this.decisionRevision&&(this.chatRead?.permits(logLease)||pendingLog&&this.logPending&&!this.path&&!this.chatRead?.good)&&
       (worker?inboxSnapshot(shared).revision===inboxRevision:this.askRead?.permits(askLease))&&this.askDecisionCurrent(ask,worker)&&requestHash(ask.req)===hash&&
       JSON.stringify(ask.approval)===approval&&expected===(worker?copiedTaskBinding(this.workerTasks().get(ask.terminal)):JSON.stringify(terminalStamp(this.t)));
     const refused=()=>{throw new Error("The request changed or is not verified. Refresh before deciding.");};
@@ -1265,11 +1354,11 @@ export default class Chat extends View {
   startVerifiedPermission(ask,machine,action,cx,run,worker=false) {
     if(!this.askDecisionCurrent(ask,worker))return false;
     const revision=this.decisionRevision,approval=JSON.stringify(ask.approval),hash=requestHash(ask.req),inboxRevision=ask.inboxRevision;
-    const origin=worker?null:this.myPane?.();
+    const origin=worker?null:this.myPane?.(),presentation=this.presentationState?.().token ?? null;
     return startNativePermission(ask,machine,action,cx,async workCx=>{
       try {
         await this.verifyAskDecision(ask,worker,revision,approval,hash,inboxRevision);
-        if(worker&&inboxSnapshot(shared).revision!==inboxRevision||revision!==this.decisionRevision||!this.askDecisionCurrent(ask,worker)||requestHash(ask.req)!==hash||JSON.stringify(ask.approval)!==approval)
+        if(this.presentationCurrent?.(presentation)===false||worker&&inboxSnapshot(shared).revision!==inboxRevision||revision!==this.decisionRevision||!this.askDecisionCurrent(ask,worker)||requestHash(ask.req)!==hash||JSON.stringify(ask.approval)!==approval)
           throw new Error("The request changed before dispatch.");
       } catch (error) {
         // This exact verification failed before the helper was invoked. A
@@ -1294,6 +1383,8 @@ export default class Chat extends View {
 
   // The card's answer goes to the waiting hook; it prints it as Claude's decision.
   reply(ask, text, cx) {
+    if (this.presentationBlocked?.()) return false;
+    const presentation=this.presentationState?.().token ?? null;
     const where = howAnswered(ask, text, this.thread || this.t?.labels?.["herdr.task"] ? "in the task's chat" : "in its chat");
     if (ask.words.kind === "permission" && ask.req) {
       if (!this.asks.includes(ask)) return false;
@@ -1304,7 +1395,7 @@ export default class Chat extends View {
     const how = howAnswered(ask, text, "in the chat");
     if (how) this.askEnded(ask, how);
     cx.notify();
-    cx.spawn(async () => ask.machine ? answerRemote(ask.machine, ask.id, text, where, ask.req) : answerAsk(this.askDir, ask.id, text, where, ask.req));
+    cx.spawn(async () => { if(this.presentationCurrent?.(presentation)===false)return; return ask.machine ? answerRemote(ask.machine, ask.id, text, where, ask.req) : answerAsk(this.askDir, ask.id, text, where, ask.req); });
     return true;
   }
 
@@ -1483,7 +1574,8 @@ export default class Chat extends View {
       this.workerAskEnded(ask, picked ? `${how}: ${picked}` : how);
     }
     cx.notify();
-    cx.spawn(async () => answerAsk(this.askDir, ask.id, text, where, ask.req));
+    const presentation=this.presentationState?.().token ?? null;
+    cx.spawn(async () => { if(this.presentationCurrent?.(presentation)!==false)return answerAsk(this.askDir, ask.id, text, where, ask.req); });
     return true;
   }
 
@@ -1862,13 +1954,19 @@ export default class Chat extends View {
   }
 
   pressScreen(card, i, cx) {
+    if(this.presentationBlocked?.())return;
     if (this.screenBusy.has(card.id)) return;
+    const presentation=this.presentationState?.().token ?? null;
     this.historyRevision=(this.historyRevision??0)+1;
     this.screenBusy.add(card.id);
     this.screenErr.delete(card.id);
     cx.notify();
     cx.spawn(async (cx) => {
-      const err = await this.screens.press(card, i).catch((e) => String(e?.message ?? e));
+      const screen = presentation == null ? this.screens : Object.assign(Object.create(this.screens), {
+        io: {...this.screens.io, hc: args => this.presentationCurrent(presentation)
+          ? this.screens.io.hc(args) : Promise.resolve({code:1,stdout:"",stderr:"Chat view changed."})},
+      });
+      const err = await screen.press(card, i).catch((e) => String(e?.message ?? e));
       this.historyRevision=(this.historyRevision??0)+1;
       this.screenBusy.delete(card.id);
       if (err) this.screenErr.set(card.id, err);
@@ -1885,15 +1983,20 @@ export default class Chat extends View {
   // Did the agent at `addr` stop because the session it resumed is gone ("No conversation
   // found")? Then a new one starts by itself. Looked at once per agent.
   async checkLost(addr, cx, t = null) {
-    if (this.companion || addr.includes("/")) return false; // remote recovery is explicit and exact
+    if (this.presentationBlocked?.() || this.alternatePresentation || this.companion || addr.includes("/")) return false; // remote recovery is explicit and exact
+    const presentation=this.presentationState?.().token ?? null,owner=this.addr,epoch=this.readEpoch;
+    const current=()=>this.presentationCurrent?.(presentation)!==false&&!this.historyClosed&&this.addr===owner&&this.readEpoch===epoch;
+    const abandon=()=>{this.lostTried.delete(addr);return false;};
     if (this.lostTried.has(addr)) return false;
     this.lostTried.add(addr);
     if (!t) { try { t = JSON.parse((await hc(["get", addr, "--json"])).stdout || "null"); } catch {} }
+    if(!current())return abandon();
     const kind = cliOf({ agent: (t?.argv ?? []).map((a) => String(a).split("/").pop()).find((a) => /^(claude|codex)$/.test(a)) });
     const fresh = kind ? agent.freshArgv(kind, t?.argv) : null;
     if (!fresh) return false;
     if (t.state !== "live" && (t.exit_code ?? 1) === 0) return false;
     const screen = (await hc(["read", addr, "--lines", "40"]).catch(() => null))?.stdout ?? "";
+    if(!current())return abandon();
     if (!LOST.test(screen.split("\n").slice(-30).join("\n"))) return false;
     // Explicit history resumes must never silently turn into a fresh conversation.
     if (t.labels?.["herdr.session"] || t.labels?.["herdr.role"] === 'feature' || this.role==='feature') { this.resumeMissing = true; return false; }
@@ -1901,8 +2004,15 @@ export default class Chat extends View {
     // = { [address]: when }.
     const lost = shared("chat.lost") ?? {};
     if (Date.now() - (lost[addr] ?? 0) < 120000) return true;
-    setShared("chat.lost", { ...Object.fromEntries(Object.entries(lost).filter(([, at]) => Date.now() - at < 120000)), [addr]: Date.now() });
-    await this.lostSession(t, kind, fresh, cx);
+    if(!current())return abandon();
+    const claim=Date.now();
+    setShared("chat.lost", { ...Object.fromEntries(Object.entries(lost).filter(([, at]) => claim - at < 120000)), [addr]: claim });
+    const started=await this.lostSession(t, kind, fresh, cx, current);
+    if(started===false){
+      const all={...(shared("chat.lost")??{})};
+      if(all[addr]===claim){delete all[addr];setShared("chat.lost",all);}
+      return abandon();
+    }
     return true;
   }
 
@@ -1910,39 +2020,60 @@ export default class Chat extends View {
   // handover, and the chat says so in one quiet line (brief()). The agent still at its shell
   // (a task's worker) gets the new agent typed into that shell: the same terminal, labels and
   // task. One whose terminal ended starts again the way the model picker restarts (agent.js).
-  async lostSession(t, kind, fresh, cx) {
+  async lostSession(t, kind, fresh, cx, lease = null) {
+    const presentation=this.presentationState?.().token ?? null,owner=this.addr,epoch=this.readEpoch;
+    const current=()=>lease?.()!==false&&this.presentationCurrent?.(presentation)!==false&&!this.historyClosed&&!this.alternatePresentation&&this.addr===owner&&this.readEpoch===epoch;
+    if(!current())return false;
+    let admitted=false;
+    let noticeCurrent=current;
     // A task's worker: its task's id (herdr-task names its agents hat-4-fix-login).
     const named = /^([a-z][a-z0-9]*)-(\d+)(?:-|$)/.exec(t.name ?? "");
     const ref = this.workerTasks().get(t.address)?.ref ?? (t.labels?.["herdr.task"] && named ? `${named[1].toUpperCase()}-${named[2]}` : null);
     // An Assistant's role is in its first message (its template): it gets that again.
     const template = assistant(t) && !t.address.includes("/") ? await readTextFile(`${home()}/.config/herdr-core/templates/assistant.md`).catch(() => null) : null;
+    if(!current())return false;
     const msg = lostMessage({ ref, template });
     const mine = t.address === this.addr;
     if (mine) { this.note = { id: `note-${Date.now()}`, text: WORDS.sessionGone }; cx.notify(); }
     try {
       if (t.state === "live") {
         // hc send pastes the line into the shell and presses Enter.
-        const send=()=>hc(["send",t.address,[...fresh,msg].map(shellWord).join(" ")]);
+        const send=()=>{
+          if(!current())return Promise.resolve({code:1,stderr:"Chat view changed before recovery."});
+          admitted=true;
+          return hc(["send",t.address,[...fresh,msg].map(shellWord).join(" ")]);
+        };
         const managed=assistant(t)||t.labels?.["herdr.task"]||t.labels?.["herdr.role"]==="feature";
         const r=managed?await nativeAdmission({kind:"lost-session",scope:`terminal:${t.address}:${t.created_ms}`,lane:"recovery",born:t.created_ms??0,terminal:t.address,created:t.created_ms},permit=>permit.effect(send)):await send();
+        if(!admitted)return false;
         if (r.code !== 0) throw new Error(refusal(r).message);
       } else {
         const pane = this.myPane();
-        if (!mine || !pane) return;
+        if (!mine || !pane || !current()) return current();
         // herdr-task would resume the same gone session again: its task starts it anew.
         if (t.labels?.["herdr.task"]) throw new Error("ask the Assistant to resume its task.");
         this.swapping = true;
-        const next = await agent.restart(t, { argv: [...fresh, msg], resume: true, base: fresh, automatic:true }, pane);
-        this.follow_to(next);
+        admitted=true; // unknown failures after this boundary must not replay
+        const next = await agent.restart(t, { argv: [...fresh, msg], resume: true, base: fresh, automatic:true }, pane, {current});
+        if(current()){
+          this.follow_to(next);
+          // Rebinding intentionally retires the action lease. Only the success
+          // notice belongs to the new scope; it grants no further agent action.
+          const address=this.addr,readEpoch=this.readEpoch;
+          noticeCurrent=()=>!this.historyClosed&&this.addr===address&&this.readEpoch===readEpoch;
+        }
       }
-      if (mine) this.note = { id: `note-${Date.now()}`, text: sessionStarted };
+      if (mine && noticeCurrent()) this.note = { id: `note-${Date.now()}`, text: sessionStarted };
     } catch (e) {
-      if (mine) this.note = { id: `note-${Date.now()}`, text: sessionFailed(String(e?.message ?? e)) };
+      if(e?.notStarted)admitted=false;
+      if (mine && current()) this.note = { id: `note-${Date.now()}`, text: sessionFailed(String(e?.message ?? e)) };
     } finally {
       this.swapping = false;
     }
-    if (mine) cx.timer.after(8000, (cx) => { this.note = null; cx.notify(); });
-    cx.notify();
+    const notice=this.note;
+    if (mine && noticeCurrent()) cx.timer.after(8000, (cx) => { if(noticeCurrent()&&this.note===notice){this.note = null; cx.notify();} });
+    if(noticeCurrent())cx.notify();
+    return admitted || current();
   }
 
   // ---- following the log --------------------------------------------------------------------
@@ -1950,7 +2081,8 @@ export default class Chat extends View {
   // The agent's process and its log, again every few seconds: a /clear, a resume or a new
   // agent started in the same terminal writes another file.
   async locate(cx, readOnly = false, read = null) {
-    if (this.swapping || this.historyClosed || (readOnly&&this.remoteReopening)) {
+    readOnly ||= this.alternatePresentation;
+    if (this.presentationBlocked?.() || this.swapping || this.historyClosed || (readOnly&&this.remoteReopening)) {
       if (readOnly) throw new Error("Conversation is changing. Try again.");
       return false;
     }
@@ -1959,7 +2091,8 @@ export default class Chat extends View {
     // A recorded history is not a live address, even if core has reused its name.
     if (this.historical) return this.locateRecordedTask(cx, read);
     const address=this.addr, epoch=this.readEpoch;
-    const current=()=>address===this.addr&&epoch===this.readEpoch&&!this.historyClosed&&!this.swapping;
+    const presentation=this.presentationState?.().token ?? null;
+    const current=()=>this.presentationCurrent?.(presentation)!==false&&address===this.addr&&epoch===this.readEpoch&&!this.historyClosed&&!this.swapping;
     if(this.taskView?.featureOwner)try{await checkedTaskCore(this.taskKey.machine,this.taskView.featureOwner);}
     catch(e){if(!current())return false;if(readOnly)throw e;this.remoteUnavailable=true;this.set("unsupported",cx);return false;}
     const r = await observeCore(hc,["get", address, "--json"],current);
@@ -2000,6 +2133,7 @@ export default class Chat extends View {
       if(source[0]!==pid||source[2]!==kind){this.logUnverified=true;throw new Error("Cannot verify the current session log.");}
       this.t=t;
       this.acceptLog(source[5],kind,read,source,logOwner(t));
+      if(this.alternatePresentation)this.loadAgentMetadata?.(t,kind,cx);
       return true;
     }
     if (!gone && (failed || !t || t.address !== address || !["live","finished"].includes(t.state))) {
@@ -2058,36 +2192,9 @@ export default class Chat extends View {
     // Back at its shell because the session it resumed is gone: a new agent starts there.
     if (!kind) { if (!(await this.checkLost(this.addr, cx, t))) this.set("unsupported", cx); return false; }
     this.t = t;
-    this.loadFirst(cx, t.labels);
-    this.argv = t.foreground?.argv ?? t.argv ?? null;
-    if (this.dflt?.home && this.dfltFor === `${kind}|${t.foreground?.pid}`) {
-      const raw = this.argv ?? [], at = agent.agentAt(raw);
-      this.argv = [...agent.launchPrefix(kind, t.argv ?? raw, this.dflt.home), ...raw.slice(at + 1)];
-    }
-    const pid = t.foreground?.pid;
+    this.loadAgentMetadata?.(t, kind, cx);
+    const pid=t.foreground?.pid;
     if (!Number.isInteger(pid)||pid<=0) { this.logUnverified=true; if (this.phase !== "ready") this.set("none", cx); return false; }
-    // What the agent's own settings say (model, effort, speed), once per process.
-    if (this.dfltFor !== `${kind}|${pid}`) {
-      this.dfltFor = `${kind}|${pid}`;
-      cx.spawn(async (cx) => {
-        try {
-          const defaults = await agent.defaults(kind, this.machine, { pid });
-          if (this.dfltFor !== `${kind}|${pid}`) return;
-          this.dflt = defaults;
-          this.skills = kind === "codex" ? await slash.skills(this.machine, t.foreground?.cwd ?? t.cwd, defaults.home) : [];
-          const profiles=await agent.profiles(this.machine);
-          if (this.dfltFor !== `${kind}|${pid}`) return;
-          this.profileName = profiles.find(x => x.agent===kind&&x.home === defaults.home)?.name ?? agent.NAMES[kind];
-          const raw=t.foreground?.argv??t.argv??[];
-          this.argv=[...agent.launchPrefix(kind,t.argv??raw,defaults.home),...raw.slice(agent.agentAt(raw)+1)];
-        } catch (e) { this.dfltFor = null; this.note = { id: "account-unavailable", text: String(e.message ?? e) }; }
-        cx.notify();
-      });
-      cx.spawn(async (cx) => { this.cmds = await slash.commands(kind, this.machine, t.foreground?.cwd ?? t.cwd); cx.notify(); });
-      cx.spawn(async (cx) => { await this.loadTasks(); cx.notify(); });
-      cx.spawn(async (cx) => { await this.loadReach(); cx.notify(); });
-      if (this.assistant()) cx.spawn(async (cx) => { await this.loadSpaceTasks(); cx.notify(); });
-    }
     const findEpoch=this.readEpoch;
     const f = await exec("sh", ["-c", FIND, "chat", kind, String(pid), "receipt"], { on: this.machine });
     if(address!==this.addr||findEpoch!==this.readEpoch||this.historyClosed||this.swapping)return false;
@@ -2115,6 +2222,38 @@ export default class Chat extends View {
       const signature=`${address}|${pid}|${this.path}`;this.remoteSaving=true;this.remoteAttempt=Date.now();
       cx.spawn(async()=>{try{await reopenRemote({hc,exec:(on,args)=>exec(args[0],args.slice(1),{on,timeout:30000})},address,terminalStamp(t));this.remoteSaved=signature;}catch{}finally{this.remoteSaving=false;}});
     }
+  }
+
+  // Process/account discovery has no launch, label, keep or placement effects.
+  // Both the ordinary lifecycle and a cold retained alternate reuse it.
+  loadAgentMetadata(t, kind, cx) {
+    const pid=t.foreground?.pid,address=this.addr,machine=this.machine,presentation=this.presentationState?.().token ?? null;
+    if(!Number.isInteger(pid)||pid<=0||this.presentationBlocked?.())return;
+    this.loadFirst(cx,t.labels);
+    this.argv=t.foreground?.argv ?? t.argv ?? null;
+    const key=`${kind}|${pid}`;
+    if(this.dflt?.home&&this.dfltFor===key){
+      const raw=this.argv??[],at=agent.agentAt(raw);
+      this.argv=[...agent.launchPrefix(kind,t.argv??raw,this.dflt.home),...raw.slice(at+1)];
+    }
+    if(this.dfltFor===key&&this.metadataPresentation===presentation)return;
+    this.dfltFor=key;this.metadataPresentation=presentation;
+    const current=()=>this.presentationCurrent?.(presentation)!==false&&!this.historyClosed&&this.addr===address&&this.machine===machine&&
+      this.t?.foreground?.pid===pid&&this.dfltFor===key&&this.metadataPresentation===presentation;
+    cx.spawn(async cx=>{
+      try{
+        const defaults=await agent.defaults(kind,machine,{pid});if(!current())return;
+        const skills=kind==="codex"?await slash.skills(machine,t.foreground?.cwd??t.cwd,defaults.home):[];if(!current())return;
+        const profiles=await agent.profiles(machine);if(!current())return;
+        this.dflt=defaults;this.skills=skills;this.profileName=profiles.find(x=>x.agent===kind&&x.home===defaults.home)?.name??agent.NAMES[kind];
+        const raw=t.foreground?.argv??t.argv??[],at=agent.agentAt(raw);
+        this.argv=[...agent.launchPrefix(kind,t.argv??raw,defaults.home),...raw.slice(at+1)];
+      }catch(error){if(current()){this.dfltFor=null;this.note={id:"account-unavailable",text:String(error.message??error)};cx.notify();}}
+      if(current())cx.notify();
+    });
+    cx.spawn(async cx=>{const cmds=await slash.commands(kind,machine,t.foreground?.cwd??t.cwd);if(current()){this.cmds=cmds;cx.notify();}});
+    for(const load of [()=>this.loadTasks(),()=>this.loadReach(),...(this.assistant()?[()=>this.loadSpaceTasks()]:[])])
+      cx.spawn(async cx=>{if(current()){await load();if(current())cx.notify();}});
   }
 
   // The selected task's recorded path is a different source of identity
@@ -2249,6 +2388,7 @@ export default class Chat extends View {
 
   // Shows another terminal from now on (the agent was restarted).
   follow_to(addr) {
+    if(this.alternatePresentation)return;
     this.addr = addr;
     if (this.companion) companionAgent(this.companion, addr);
     this.flag();
@@ -2366,7 +2506,7 @@ export default class Chat extends View {
         return result;
       };
       sample=await recordedSample(log,this,{manual:forced,replace:replace||this.replacement,
-        want:PAGE,keep:this.finding||this.keepHistory?FIND_LIMITS.pageRecords:KEEP});
+        preserveHistory:!!this.finding||!!this.keepHistory,want:PAGE,keep:this.finding||this.keepHistory?FIND_LIMITS.pageRecords:KEEP});
       read?.mark?.("projection-read");
       if(!current())return false;
       if(this.savedHistory&&(sample.retire||sample.byteReceipt?.identity.at(-1)?.[1]!==this.savedHistory.identity))
@@ -2391,7 +2531,7 @@ export default class Chat extends View {
       if(sample.changed&&!next||!current())return false;
       // Forced reconciliation (and an automatically detected rewrite) checks
       // the sampled retained bytes again at the publication boundary.
-      if(this.savedHistory||forced||this.reconcileNeeded||sample.rewritten||this.replacement||read?.readOnly&&sample.verifyFull){
+      if(this.savedHistory||forced||this.reconcileNeeded||sample.rewritten||sample.windowed||this.replacement||read?.readOnly&&sample.verifyFull){
         read?.mark?.("byte-check-start");
         await recordedCheck(log,this,sample);
         read?.mark?.("bytes-verified");
@@ -2400,12 +2540,12 @@ export default class Chat extends View {
       await read?.verify?.();
       if(!current())return false;
       if(replace&&!this.replacement&&this.logIdentity&&this.logIdentity!==sample.logIdentity)throw Error("Recording changed during the read.");
-      const replacing=this.replacement||sample.rewritten;
+      const replacing=this.replacement||sample.rewritten||sample.windowed;
       if(replacing){
         // Cached output text is not in the projected record. Any changed
         // suffix can alter it even if the displayed row itself is equal.
         this.resultEpoch=(this.resultEpoch??0)+1;
-        const from=this.replacement?0:sample.from;
+        const from=this.replacement||sample.windowed?0:sample.from;
         for(const item of this.conv?.items??[])if(item.kind==="tools")
           for(const step of item.steps??[])if(step.out>=from||this.results?.get(step.id)===null)this.results?.delete(step.id);
         this.historyRevision=(this.historyRevision??0)+1;
@@ -2457,7 +2597,8 @@ export default class Chat extends View {
 
       }
       const state={records:sample.records,start:sample.start,end:sample.end,byteReceipt:sample.byteReceipt,
-        logIdentity:sample.logIdentity,historyMode:sample.historyMode,reconcileNeeded:false,replacement:false,retainStart:null};
+        logIdentity:sample.logIdentity,historyMode:sample.historyMode,historyWindowed:this.historyWindowed||sample.windowed,
+        reconcileNeeded:false,replacement:false,retainStart:null};
       if(next)this.commitConversation(next,state);else Object.assign(this,state);
       const changed=this.phase!=="ready"||sample.changed||replacing;
       this.phase="ready";
@@ -2474,7 +2615,7 @@ export default class Chat extends View {
     } catch(e) {
       if(read?.readerError&&e&&typeof e==="object")e.readerDiagnostic=read.readerError;
       if(current()){
-        if(forced||this.reconcileNeeded||sample?.rewritten||this.replacement||e?.reconcile||read?.readOnly&&sample?.verifyFull)this.reconcileNeeded=true;
+        if(forced||this.reconcileNeeded||sample?.rewritten||sample?.windowed||this.replacement||e?.reconcile||read?.readOnly&&sample?.verifyFull)this.reconcileNeeded=true;
         if(source&&String(e?.message??e).includes("session log"))this.logUnverified=true;
       }
       throw e;
@@ -2513,18 +2654,16 @@ export default class Chat extends View {
       const mark=stage=>{trace.mark(stage);this.presentationTrace?.mark(stage);};
       const locate=lane.locateDue, alternate=!!this.alternatePresentation;
       const readOnly=!!lane.reconcile||alternate;
-      // An optional retained presentation establishes a fully verified receipt
-      // before receiving incremental updates. This does not mount or enable
-      // a retained native pane on hosts that lack its presentation contract.
+      // Cold or newly presented alternate sessions still establish a fully
+      // verified initial receipt before regaining decision authority. Later
+      // samples follow the incremental reader unless a full check is due.
       const reconcile=!!lane.reconcile||alternate&&(!lane.good||this.presentationRead!==presentation);
       lane.locateDue=lane.reconcile=false;
       lane.sampled=false;
       const transaction={
         readOnly,reconcile,mark,
         sample:()=>{lane.sampled=true;},
-        current:()=>this.presentationCurrent?.(presentation)!==false&&
-          (!alternate||typeof this.presentationCurrent==='function'&&presentation!==null)&&
-          this.chatRead===lane&&lane.current(ticket)&&!this.historyClosed&&this.addr===address,
+        current:()=>this.presentationCurrent?.(presentation)!==false&&this.chatRead===lane&&lane.current(ticket)&&!this.historyClosed&&this.addr===address,
         rebase:()=>lane.rebase(ticket,this.readScope(),changed),
       };
       if(this.earlierRead)await this.earlierRead;
@@ -2587,7 +2726,7 @@ export default class Chat extends View {
           return {ok:false,error:"Conversation changed. Try again."};
         transaction.rebase();
         this.retryPreparation(cx);
-        if(alternate)this.presentationRead=presentation;
+        this.presentationRead=presentation;
         mark("verified");if(profile)trace.finish("ready");
         return {ok:true,data:this.conv,contentKey:this.conv,authorityKey:lane.scope};
       }catch(e){
@@ -2607,7 +2746,7 @@ export default class Chat extends View {
 
   refreshChat(cx) {
     if(this.savedHistory){cx.spawn(async cx=>this.readSavedHistory(cx,true));return;}
-    if(!this.addr||this.historyClosed)return;
+    if(!this.addr||this.historyClosed||this.presentationBlocked?.())return;
     if(this.chatRead?.manual){if(this.chatRead.sampled)this.readLatest(cx,true,true);return;}
     if(this.refreshQueued)return;
     const queued=this.refreshQueued={};
@@ -2639,6 +2778,8 @@ export default class Chat extends View {
     ];
     const detail=refreshDetail("chat-refresh-status",statuses,t);
     return v_flex().flex_none()
+      .when(!!this.historyWindowed&&!!this.start,el=>el.child(div().px(10).py(4).text_size(12).text_color(t.muted)
+        .child("Showing recent history to keep Chat responsive. Scroll up to load earlier messages.")))
       .child(h_flex().w_full().h(34).flex_none().px(10).items_center().child(div().flex_1())
         .child(refreshButton("chat-refresh","Refresh recorded conversation",t,click,(e,cx)=>{if(["enter","space"," "].includes(e.key))click(e,cx);})))
       .when(!!detail,el=>el.child(detail));
@@ -2647,11 +2788,11 @@ export default class Chat extends View {
   // The page before what is shown, when the person reaches the top. The row that was first
   // stays where it was: the list is scrolled back to it once the new rows are in.
   loadEarlier(cx) {
-    if (this.logRead || this.loadingEarlier || !this.start || !this.path || this.records.length>=FIND_LIMITS.pageRecords) return;
+    if (this.presentationBlocked?.() || this.logRead || this.loadingEarlier || !this.start || !this.path || this.records.length>=FIND_LIMITS.pageRecords) return;
     this.loadingEarlier = true;
     let finish;
     const earlier=this.earlierRead=new Promise(resolve=>{finish=resolve;});
-    const path = this.path, before = this.start, epoch=this.readEpoch, previous=this.records, end=this.end;
+    const path = this.path, before = this.start, epoch=this.readEpoch, previous=this.records, end=this.end, presentation=this.presentationState?.().token ?? null;
     const rows = this.rows();
     const first = rows[Math.min(rows.length - 1, Math.max(1, this.range?.start ?? 1))]?.id;
     cx.notify();
@@ -2659,14 +2800,14 @@ export default class Chat extends View {
       try {
         const link=this.readLink;
         if(this.machine&&(!link||JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,this.addr))))throw new Error("Remote link changed.");
-        if(path!==this.path||epoch!==this.readEpoch||this.historyClosed)return;
+        if(path!==this.path||epoch!==this.readEpoch||(this.historyClosed || this.presentationCurrent?.(presentation)===false))return;
         const sample=await recordedSample(args=>this.log(args),this,{earlier:true,want:Math.min(PAGE,FIND_LIMITS.pageRecords-this.records.length)});
-        if (path!==this.path||epoch!==this.readEpoch||this.historyClosed)return;
+        if (path!==this.path||epoch!==this.readEpoch||(this.historyClosed || this.presentationCurrent?.(presentation)===false))return;
         const next=await this.rebuild(sample.records,cx);
-        if(!next||path!==this.path||before!==this.start||epoch!==this.readEpoch||previous!==this.records||end!==this.end||this.historyClosed)return;
+        if(!next||path!==this.path||before!==this.start||epoch!==this.readEpoch||previous!==this.records||end!==this.end||(this.historyClosed || this.presentationCurrent?.(presentation)===false))return;
         await recordedCheck(args=>this.log(args),this,sample,true);
         if(this.machine&&JSON.stringify(link)!==JSON.stringify(await remoteConnection(hc,this.addr)))throw new Error("Remote link changed.");
-        if(path!==this.path||before!==this.start||epoch!==this.readEpoch||previous!==this.records||end!==this.end||this.historyClosed)return;
+        if(path!==this.path||before!==this.start||epoch!==this.readEpoch||previous!==this.records||end!==this.end||(this.historyClosed || this.presentationCurrent?.(presentation)===false))return;
         if(this.savedHistory&&sample.byteReceipt.identity.at(-1)?.[1]!==this.savedHistory.identity)throw Error("The saved recording changed.");
         this.commitConversation(next,{start:sample.start,records:sample.records,byteReceipt:sample.byteReceipt,keepHistory:true});
         this.anchor = first ? { id: first, until: Date.now() + 3000 } : null;
@@ -2674,28 +2815,33 @@ export default class Chat extends View {
         if(this.finding&&!this.findSelected)this.findJump=true;
         this.earlierError=null;
       } catch (e) {
-        if(epoch===this.readEpoch&&!this.historyClosed)this.earlierError=String(e?.message??e);
+        if(epoch===this.readEpoch&&!(this.historyClosed || this.presentationCurrent?.(presentation)===false))this.earlierError=String(e?.message??e);
       } finally {
         if(this.earlierRead===earlier)this.earlierRead=null;
         finish();
-        if(epoch===this.readEpoch&&!this.historyClosed){this.loadingEarlier = false;cx.notify();}
+        if(epoch===this.readEpoch&&!this.historyClosed){this.loadingEarlier = false;if(this.presentationCurrent?.(presentation)!==false)cx.notify();}
       }
     });
   }
 
   // An opened tools row shows each call's output, read from the log only now.
   loadResults(row, cx) {
+    if(this.presentationBlocked?.())return;
     const want = row.steps.filter((s) => s.out !== undefined && !this.results.has(s.id));
     if (!want.length || !this.path) return;
     this.historyRevision=(this.historyRevision??0)+1;
     for (const s of want) this.results.set(s.id, null);
     for (const k of this.results.keys()) { if (this.results.size <= KEEP) break; this.results.delete(k); }
     const offs = [...new Set(want.map((s) => s.out))].slice(0, 40);
-    const path = this.path,epoch=this.readEpoch,resultEpoch=this.resultEpoch;
+    const path = this.path,epoch=this.readEpoch,resultEpoch=this.resultEpoch,presentation=this.presentationState?.().token ?? null;
     cx.spawn(async (cx) => {
       try {
         const output=await recordedOutput(args=>this.log(args),this,offs);
         if (path !== this.path || epoch!==this.readEpoch || resultEpoch!==this.resultEpoch || this.historyClosed) return;
+        if(this.presentationCurrent?.(presentation)===false){
+          for(const s of want)if(this.results.get(s.id)===null)this.results.delete(s.id);
+          return;
+        }
         for (const part of output.split("\x1e").slice(1)) {
           const nl = part.indexOf("\n");
           const off = Number(part.slice(0, nl));
@@ -2706,6 +2852,8 @@ export default class Chat extends View {
         if(path===this.path&&epoch===this.readEpoch&&resultEpoch===this.resultEpoch)
           for(const s of want)if(this.results.get(s.id)===null)this.results.delete(s.id);
       }
+      if(this.presentationCurrent?.(presentation)===false && path===this.path && epoch===this.readEpoch && resultEpoch===this.resultEpoch)
+        for(const s of want)if(this.results.get(s.id)===null)this.results.delete(s.id);
       this.historyRevision=(this.historyRevision??0)+1;
       cx.notify();
     });
@@ -2719,16 +2867,16 @@ export default class Chat extends View {
     try { for (;;) {
       try {
         if(this.historyClosed)return;
-        if(this.taskPanelHidden) { wait.clear(); await cx.sleep(1000); continue; }
+        if((this.taskPanelHidden || this.presentationBlocked?.())) { wait.clear(); await cx.sleep(1000); continue; }
         const locateDue=!this.path||this.logUnverified||Date.now()-last>4000;
         if(locateDue)last=Date.now();
         await this.readLatest(cx,locateDue);
         if(this.historyClosed)return;
-        if(this.taskPanelHidden)continue;
+        if((this.taskPanelHidden || this.presentationBlocked?.()))continue;
         if((this.role==='feature'||this.machine)&&this.phase==='unsupported') { await cx.sleep(2000); continue; }
         if (this.phase === "ended" && !this.swapping) {
           // A thread stays open on its notice; ✕ closes it.
-          if (this.thread || this.companion) return;
+          if (this.thread || this.companion || this.alternatePresentation) return;
           // An Assistant that ran and ended (its /exit, GitHub #1039): its tab stays, with Restart Assistant (the same
           // conversation, resumed) where its chat was. Closing it is the person's call.
           if (this.resumable()) { this.endedAssistant = true; cx.notify(); return; }
@@ -2750,8 +2898,10 @@ export default class Chat extends View {
           return;
         }
         if (this.historical) return;
-        const verified=()=>!this.historyClosed&&!this.askRead?.error&&(this.chatRead?.phase==="ready"||this.logPending&&!this.path);
-        await this.lookJobs(cx);
+        const verified=()=>this.presentationVerified?.()!==false&&!this.historyClosed&&!this.askRead?.error&&(this.chatRead?.phase==="ready"||this.logPending&&!this.path);
+        // Process/output inspection is unrelated to transcript availability.
+        // Its own single-flight owner rejects replies from an old agent.
+        this.observeJobs(cx);
         await this.flag();
         // Its own start screen, while it has no session (or a card is still open).
         const k = this.ownTerminal();
@@ -2799,7 +2949,7 @@ export default class Chat extends View {
   // works: held, and sent by itself once it is free.
   send(cx, hold = false) {
     if(this.savedHistory)return;
-    if (this.taskPanelHidden) return;
+    if ((this.taskPanelHidden || this.presentationBlocked?.())) return;
     if((this.machine||this.gatedFeature()) && this.phase!=="ready"){toast({title:"Remote conversation is not ready",body:REMOTE_UNREADY});return;}
     if (this.clipboardPaste) { toast({ title: 'Paste is still loading', body: 'Wait for the attachment to appear, then send.' }); return; }
     if(this.asks[0]&&this.cards.compactPermission?.(this.asks[0])){toast({title:"Approval in progress",body:"Your draft is kept. Wait for approval or choose Decide myself when available."});return;}
@@ -2834,6 +2984,7 @@ export default class Chat extends View {
   // "/" command while the list shows, else sends (held with Ctrl).
   enter(cx, hold) {
     if(this.savedHistory)return;
+    if(this.presentationBlocked?.())return;
     if (Date.now() - (this.enterAt ?? 0) < 120) return;
     this.enterAt = Date.now();
     const list = this.suggestions();
@@ -2855,6 +3006,7 @@ export default class Chat extends View {
 
   // A held message goes once the agent stops working (and isn't asking something).
   drainQueue(cx) {
+    if(this.presentationBlocked?.() || this.presentationVerified?.()===false)return;
     if (!this.queue.length || this.phase !== "ready") return;
     const st = this.status();
     if (st === "working" || st === "blocked" || this.asks.length || openCard(this.addr) || this.pending.some((p) => !p.failed && !p.late)) return;
@@ -2867,7 +3019,7 @@ export default class Chat extends View {
 
   deliver(msg, cx, verified = false) {
     if(this.savedHistory)return;
-    if (this.taskPanelHidden) return;
+    if ((this.taskPanelHidden || this.presentationBlocked?.())) return;
     if(this.machine && this.addr && !verified){
       const address=this.addr,io=this.sendIo(cx,address,this.kind,msg.remoteTarget);
       cx.spawn(async(cx)=>{try{const target=await io.verify();if(this.addr!==address)throw new Error(REMOTE_UNREADY);msg.remoteTarget=target.stamp;this.deliver(msg,cx,true);}catch{
@@ -2962,9 +3114,15 @@ export default class Chat extends View {
 
   // What core/send.js needs from here: hc, a sleep, the agent's status now.
   sendIo(cx,address=this.addr,kind=this.kind,expected=this.machine?terminalStamp(this.t):null) {
-    const path=this.path;
-    const io={ hc: personHc, send:(a,text,condition)=>sendAsPerson({hc,exec},a,text,condition), sleep: (ms) => cx.sleep(ms), status: () => this.status(),
+    const path=this.path, presentation=this.presentationState?.().token ?? null;
+    const guard=fn=>(...args)=>{if(this.presentationCurrent?.(presentation)===false)return Promise.reject(new Error("Chat view changed. Retry from the displayed conversation."));return fn(...args);};
+    // The person transport may fall back after an unacknowledged connect.
+    // Fence its raw transports too, not just the initial outer call.
+    const person= presentation!==null || this.alternatePresentation ? {hc:guard(hc),exec:guard(exec)} : {hc,exec};
+    const io={ hc: presentation!==null || this.alternatePresentation ? asPerson(person) : personHc,
+      send:(a,text,condition)=>sendAsPerson(person,a,text,condition), sleep: (ms) => cx.sleep(ms), status: () => this.status(),
       ...(address?.includes('/')&&kind&&agent.sessionOf(kind,path)?{checkSession:async t=>{const f=await exec("sh",["-c",FIND,"chat",kind,String(t.foreground.pid)],{on:address.split('/')[0]});return f.code===0&&sameSession(kind,path,f.stdout.trim().split('\n').pop());}}:{}) };
+    if(presentation!==null || this.alternatePresentation){io.hc=guard(io.hc);io.send=guard(io.send);}
     if(this.gatedFeature()){
       if(!REMOTE_FEATURES_ENABLED||!address?.includes('/')||!this.nativeFeatureBinding)return {...io,verify:async()=>{throw new Error(REMOTE_UNREADY);},hc:async()=>remoteFailure()};
       return remoteChatIo({...io,checkSession:async t=>{
@@ -2993,6 +3151,7 @@ export default class Chat extends View {
   }
 
   retry(p, cx) {
+    if(this.presentationBlocked?.())return;
     this.pending = this.pending.filter((x) => x !== p);
     if(this.machine && p.msg)p.msg.remoteTarget=terminalStamp(this.t);
     this.deliver(p.msg, cx);
@@ -3024,6 +3183,7 @@ export default class Chat extends View {
 
   // A held message sent at once (the agent takes it mid-turn).
   sendQueued(msg, cx) {
+    if(this.presentationBlocked?.())return;
     if (!this.takeQueued(msg)) return;
     if (msg.raw) this.sendIo(cx,this.addr,this.kind,msg.remoteTarget).hc(["send", this.addr, msg.text]);
     else this.deliver(msg, cx);
@@ -3137,6 +3297,7 @@ export default class Chat extends View {
     return (shared('workspace.features')??[]).find(r=>r.id===this.feature&&!r.misplaced&&!r.space?.includes('/')) ?? this.featureRecord ?? {id:this.feature,space:this.slotRec()?.space??props()?.space};
   }
   rebindFeature(resume,cx) {
+    if(this.alternatePresentation)return;
     if(this.gatedFeature()||this.slotRec()?.pane!==resume.pane||this.slotRec()?.space!==resume.record.space)return;
     this.featureRecord=resume.record;
     this.resumeMissing=false;
@@ -3162,6 +3323,7 @@ export default class Chat extends View {
 
   // An empty slot chat whose agent is running after all: follow it, as if found at the start.
   adoptSlot(cx) {
+    if(this.alternatePresentation || this.presentationBlocked?.())return;
     if (this.addr || this.phase !== "fresh") return;
     // Older saved first messages cannot authorize a launch on reconnect.
     const waited = this.pending.filter((p) => p.waiting);
@@ -3200,7 +3362,8 @@ export default class Chat extends View {
   // The first message starts the agent (its template), parked behind this chat, with the
   // message as its task; then the chat follows it as usual.
   startAgent(msg, cx, thenTerminal = false) {
-    if (this.taskPanelHidden) return;
+    if(this.alternatePresentation)return;
+    if ((this.taskPanelHidden || this.presentationBlocked?.())) return;
     if(this.gatedFeature()){
       if(msg&&!this.box.value().trim()){
         this.box.set_value(msg.text);this.files=msg.files;this.quote=msg.quote;this.saveSoon(cx);
@@ -3307,7 +3470,8 @@ export default class Chat extends View {
         const data = await choices.loadChoices(space?.machine ?? null);
         let kept = null;
         try { kept = JSON.parse(localStorage.getItem(`choice:${this.slot}`) ?? "null"); } catch {}
-        const st = props()?.settings ?? kept;
+        let st = props()?.settings ?? kept;
+        if(st==null&&this.role==='feature')st=this.featureRecord?.settings??featureSettings(shepherdrFor(await readShepherdr(),space?.id));
         // A saved assignment on a linked machine is not permission to switch
         // to a different CLI or account when that assignment is unavailable.
         const sel = st?.agent ? { perm: data.permDefault[st.agent], effort: null, fast: false, ...st } : data.defaults ? { ...data.defaults } : null;
@@ -3349,14 +3513,17 @@ export default class Chat extends View {
   // ---- find (Ctrl+F) ----------------------------------------------------------------------------
 
   openFind(cx) {
+    if(this.presentationBlocked?.())return;
+    const presentation=this.presentationState?.().token ?? null;
     if(!this.savedHistory)note("feature", { type: "chat-find" });
     this.finding = true;
     this.findJump = true;
-    cx.timer.after(0, () => { if(this.finding&&!this.historyClosed&&focused()?.pane===this.myPane())this.findBox.focus(); });
+    cx.timer.after(0, () => { if(this.presentationCurrent?.(presentation)!==false&&this.finding&&!this.historyClosed&&focused()?.pane===this.myPane())this.findBox.focus(); });
     cx.notify();
   }
 
   closeFind(cx) {
+    if(this.presentationBlocked?.())return;
     this.findCloseAnchor=this.findSelected?.logicalId??this.findSelected?.id;
     this.finding = false;
     this.findBox.set_value("");
@@ -3562,9 +3729,9 @@ export default class Chat extends View {
   // The spaces the agent's machine reaches, from its herdr-task reach map (what tell-assistant
   // follows); none there yet: the spaces on its own machine.
   async loadReach() {
-    const address=this.addr,machine=this.machine,pid=this.t?.foreground?.pid;
+    const address=this.addr,machine=this.machine,pid=this.t?.foreground?.pid,presentation=this.presentationState?.().token ?? null;
     const r = await exec("sh", ["-c", mentions.REACH_FILE], { on: machine }).catch(() => null);
-    if(this.historyClosed||address!==this.addr||machine!==this.machine||pid!==this.t?.foreground?.pid)return;
+    if(this.presentationCurrent?.(presentation)===false||this.historyClosed||address!==this.addr||machine!==this.machine||pid!==this.t?.foreground?.pid)return;
     let graph = null;
     try { graph = JSON.parse(r?.stdout || "null")?.graph ?? null; } catch {}
     const here = graph ? null : (spaces() ?? []).filter((x) => (x.machine ?? null) === (this.machine ?? null))
@@ -3625,7 +3792,7 @@ export default class Chat extends View {
   async loadTasks() {
     const folder = this.t?.foreground?.cwd ?? this.t?.cwd;
     if (!folder) return;
-    const address=this.addr,machine=this.machine,pid=this.t?.foreground?.pid;
+    const address=this.addr,machine=this.machine,pid=this.t?.foreground?.pid,presentation=this.presentationState?.().token ?? null;
     const args = [...(machine ? ["--on", machine] : []), "list", "--read-only", "--json", "--folder", folder];
     let results;
     if(this.nativeFeatureBinding) {
@@ -3634,7 +3801,7 @@ export default class Chat extends View {
       results=await Promise.all([scoped,[...scoped,"--archived"]].map(a=>exec("sh",["-c",'exec "$HOME/.local/bin/herdr-task" "$@"',"feature-tasks",...a],{on:machine}).catch(()=>null)));
     } else results=await Promise.all([args,[...args,"--archived"]].map(a=>exec("herdr-task",a).catch(()=>null)));
     const [r,old]=results;
-    if(this.historyClosed||address!==this.addr||machine!==this.machine||pid!==this.t?.foreground?.pid||folder!==(this.t?.foreground?.cwd??this.t?.cwd))return;
+    if(this.presentationCurrent?.(presentation)===false||this.historyClosed||address!==this.addr||machine!==this.machine||pid!==this.t?.foreground?.pid||folder!==(this.t?.foreground?.cwd??this.t?.cwd))return;
     const tasks = (out) => { try { const d = JSON.parse(out?.stdout ?? "{}"); return (d.tasks ?? []).map((x) => ({ ...x, folder: d.folder })); } catch { return null; } };
     const now = tasks(r);
     if (now) {
@@ -3702,7 +3869,7 @@ export default class Chat extends View {
   // Every folder's tasks on its machine (herdr-task list --all): a space's tasks can be in any
   // folder, not only where its Assistant runs.
   async loadSpaceTasks() {
-    const address=this.addr,machine=this.machine,pid=this.t?.foreground?.pid,feature=this.feature,epoch=this.readEpoch;
+    const address=this.addr,machine=this.machine,pid=this.t?.foreground?.pid,feature=this.feature,epoch=this.readEpoch,presentation=this.presentationState?.().token ?? null;
     let binding = null, r;
     if (this.nativeFeatureBinding) {
       // No --on auto-install from a Feature read. Verify the selected
@@ -3715,11 +3882,24 @@ export default class Chat extends View {
         const after = await this.verifyNativeFeature(undefined,true);
         if (JSON.stringify(live.stamp)!==JSON.stringify(after.stamp)) throw new Error(REMOTE_UNREADY);
       } catch {
-        if(address===this.addr && machine===this.machine && epoch===this.readEpoch && !this.historyClosed){this.spaceTasks=[];this.spaceTasksPayload="unavailable";this.featureTaskOwner=null;this.remoteTaskError=true;}
+        if(this.presentationCurrent?.(presentation)!==false&&address===this.addr && machine===this.machine && epoch===this.readEpoch && !this.historyClosed){this.spaceTasks=[];this.spaceTasksPayload="unavailable";this.featureTaskOwner=null;this.remoteTaskError=true;}
         return;
       }
-    } else r = await exec("herdr-task", [...(machine ? ["--on", machine] : []), "list", "--all", "--read-only", "--json"]).catch(() => null);
-    if(this.historyClosed||address!==this.addr||machine!==this.machine||pid!==this.t?.foreground?.pid||feature!==this.feature||(binding&&epoch!==this.readEpoch))return;
+    } else {
+      const args = [...(machine ? ["--on", machine] : []), "list", "--all", "--read-only", "--json"];
+      const read = () => exec("herdr-task", args).catch(() => null);
+      if (machine) r = await read(); // Linked owner/connection proofs remain independent.
+      else {
+        const connection = () => {
+          const m = machines().find(m => (m.name ?? null) === null);
+          return JSON.stringify([m?.id ?? null, m?.session ?? null, m?.layout ?? null]);
+        };
+        const observed = connection(), key = JSON.stringify([machine ?? null, observed, "herdr-task", args]);
+        r = await spaceTaskReads.read(key, read, { current: () => this.presentationCurrent?.(presentation)!==false&&!this.historyClosed && address === this.addr &&
+          pid === this.t?.foreground?.pid && feature === this.feature && connection() === observed });
+      }
+    }
+    if(this.presentationCurrent?.(presentation)===false||this.historyClosed||address!==this.addr||machine!==this.machine||pid!==this.t?.foreground?.pid||feature!==this.feature||(binding&&epoch!==this.readEpoch))return;
     try {
       const d = JSON.parse(r?.stdout ?? "null");
       if (Array.isArray(d)) {
@@ -3844,7 +4024,7 @@ export default class Chat extends View {
   // this pane's spot. Route the exact pane and agent, without a focus + broadcast race.
   toTerminal() {
     if(this.savedHistory)return;
-    if (this.taskPanelHidden) return;
+    if ((this.taskPanelHidden || this.presentationBlocked?.())) return;
     // A thread's worker has no pane: the Tasks panel's header switches to its terminal there.
     if (this.thread) { if (!this.ended) requestWorkerTerminal(this.addr); return; }
     const mine = this.myPane();
@@ -3892,38 +4072,47 @@ export default class Chat extends View {
   }
 
   restartAssistant(cx) {
+    if(this.presentationBlocked?.())return;
+    if(this.alternatePresentation){toast({title:"Open Terminal",body:"Open Terminal to change or restart this agent.",level:"info"});return;}
     if(this.gatedFeature()){this.reopenRemoteChat(cx);return;}
     if(this.machine){this.reopenRemoteChat(cx);return;}
     if(this.role==='feature'){featureRequest(this.feature,null,null,'resume');return;}
     const mine = this.myPane() ?? this.lastPane;
     if (this.restarting || !mine || !this.addr) return;
+    const address=this.addr,epoch=this.readEpoch,presentation=this.presentationState?.().token ?? null;
+    const current=()=>this.presentationCurrent?.(presentation)!==false&&!this.historyClosed&&this.addr===address&&this.readEpoch===epoch;
     this.restarting = true;
     cx.notify();
     cx.spawn(async (cx) => {
       try {
-        const r = await hc(["get", this.addr, "--json"]);
+        if(!current())return;
+        const r = await hc(["get", address, "--json"]);
+        if(!current())return;
         let t = null;
         try { t = JSON.parse(r.stdout || "null"); } catch {}
         if (!t || t.error) throw new Error("Its old terminal is gone. Start a new Assistant instead.");
         const argv = agent.resumeArgv(this.kind, this.argv ?? t.argv ?? [this.kind], agent.sessionOf(this.kind, this.path));
         this.swapping = true;
-        const next = await agent.restart(t, { argv, resume: true, base: argv }, mine);
+        const next = await agent.restart(t, { argv, resume: true, base: argv }, mine, {current});
+        if(!current())return;
         this.endedAssistant = false;
         this.follow_to(next);
         this.note = { id: `note-${Date.now()}`, text: "Restarted. The conversation continues." };
         cx.timer.after(6000, (cx) => { this.note = null; cx.notify(); });
         cx.spawn(async (cx) => this.follow(cx));
       } catch (e) {
-        toast({ title: "The Assistant didn't restart", body: plainError(e), level: "error" });
+        if(current())toast({ title: "The Assistant didn't restart", body: plainError(e), level: "error" });
+      } finally {
+        this.swapping = false;
+        this.restarting = false;
+        cx.notify();
       }
-      this.swapping = false;
-      this.restarting = false;
-      cx.notify();
     });
   }
 
   // The agent ended: its pane would have closed, so this one does.
   closeSelf() {
+    if(this.alternatePresentation || this.presentationBlocked?.())return;
     if (this.inner) { backToTasks(); return; }
     const mine = this.myPane() ?? this.lastPane;
     if(this.gatedFeature()&&!this.companion){try{queueNativeFeature({...nativeFeatureRef(mine,this.addr),type:'close'});}catch(e){toast({title:String(e.message??e),level:'info'});}return;}
@@ -4100,26 +4289,29 @@ export default class Chat extends View {
   }
 
   openDiscard(req, cx) {
+    if(this.presentationBlocked?.())return;
+    const presentation=this.presentationState?.().token ?? null;
     cx.spawn(async (cx) => {
       try {
-        const same = () => this.addr === req.address && this.path === req.path && this.kind === "codex" &&
+        const same = () => this.presentationCurrent?.(presentation)!==false&&!this.historyClosed&&this.addr === req.address && this.path === req.path && this.kind === "codex" &&
           !this.queue.length && !this.pending.length && !this.asks.length && !openCard(this.addr);
         const check = async () => {
           if (!same()) throw new Error("The conversation changed. Select its latest prompt again.");
           const r = await hc(["get", req.address, "--json"]);
           const t = JSON.parse(r.stdout || "null");
-          if (r.code !== 0 || t?.state !== "live" || t.foreground?.pid !== req.pid ||
+          if (!same() || r.code !== 0 || t?.state !== "live" || t.foreground?.pid !== req.pid ||
               !["idle", "done"].includes(t.status?.state)) throw new Error("The original agent is not idle.");
         };
         await check();
         const f = await exec("sh", ["-c", FIND, "chat", "codex", String(req.pid)], { on: this.machine });
         if (f.code || f.stdout.trim() !== req.path) throw new Error("The active session changed. Select the latest prompt again.");
+        if(!same())throw new Error("The conversation changed. Select its latest prompt again.");
         const result = await this.log(["page", req.path, "999999999999999", String(PAGE)]);
         const parsed = records(result.stdout);
         const latest = !result.code && parsed.head[3] === "paginated" && discardableTurn(parsed.records, agent.sessionOf("codex", req.path));
         if (!latest?.closed || latest.id !== req.id || latest.token !== req.token) throw new Error("That is no longer the latest completed or interrupted turn.");
         await check();
-        this.toTerminal();
+        if(same())this.toTerminal();
       } catch (e) { toast({ title: "Discard not started", body: plainError(e), level: "error" }); }
     });
   }
@@ -4128,21 +4320,27 @@ export default class Chat extends View {
   // the prompts with the newest last (Up once per later prompt); Codex's Esc Esc browses the
   // transcript from the last prompt (Left once per later prompt). Then the terminal shows it.
   rewind(row, cx) {
+    if(this.presentationBlocked?.())return;
     if (this.status() === "working") { toast({ title: "The agent is working", body: "Stop it first, then rewind.", level: "info" }); return; }
     const users = (this.conv?.items ?? []).filter((x) => x.kind === "user" && !x.from && !/^\//.test(x.text ?? ""));
     const i = users.findIndex((u) => u.id === row.of);
     const back = i < 0 ? 1 : users.length - i;
+    const address=this.addr,kind=this.kind,path=this.path,presentation=this.presentationState?.().token ?? null,io=this.sendIo(cx);
+    const current=()=>this.presentationCurrent?.(presentation)!==false&&!this.historyClosed&&this.addr===address&&this.kind===kind&&this.path===path;
     cx.spawn(async (cx) => {
-      if (this.kind === "claude") {
-        await this.sendIo(cx).hc(["send", this.addr, "/rewind"]);
-        await cx.sleep(700);
-        await hc(["keys", this.addr, ...Array(back).fill("up")]);
-      } else {
-        await hc(["keys", this.addr, "esc", "esc"]);
-        await cx.sleep(500);
-        if (back > 1) await hc(["keys", this.addr, ...Array(back - 1).fill("left")]);
-      }
-      this.toTerminal();
+      try {
+        if(!current())return;
+        if (kind === "claude") {
+          const sent=await io.hc(["send", address, "/rewind"]);if(sent?.code!==0||!current())return;
+          await cx.sleep(700);if(!current())return;
+          const keys=await io.hc(["keys", address, ...Array(back).fill("up")]);if(keys?.code!==0)return;
+        } else {
+          const keys=await io.hc(["keys", address, "esc", "esc"]);if(keys?.code!==0||!current())return;
+          await cx.sleep(500);if(!current())return;
+          if (back > 1) {const keys=await io.hc(["keys", address, ...Array(back - 1).fill("left")]);if(keys?.code!==0)return;}
+        }
+        if(current())this.toTerminal();
+      } catch (error) { if(current())toast({title:"Rewind did not open",body:plainError(error),level:"info"}); }
     });
   }
 
@@ -4288,6 +4486,7 @@ export default class Chat extends View {
 
   // Ctrl+Shift+D, the mic button and Done: start recording, or stop and write it down.
   toggleDictation(cx) {
+    if(this.presentationBlocked?.())return;
     if (this.dict.state === "writing") return;
     if (this.dict.state === "recording") {
       cx.notify();
@@ -4296,7 +4495,8 @@ export default class Chat extends View {
       cx.spawn(async (cx) => { await cx.sleep(DICT_SLOW); if (this.dict.state === "writing" && this.dict.n === writing) cx.notify(); });
       cx.spawn(async (cx) => {
         cx.notify();
-        const text = await this.dict.stop();
+        const stopping=this.dict.stop(); this.notePresentationVoice?.();
+        const text = await stopping; this.notePresentationVoice?.();
         // Into the box where the cursor is (the box is the text's place either way).
         if (text) {
           if (!this.box.value().trim()) this.box.set_value(text);
@@ -4310,7 +4510,8 @@ export default class Chat extends View {
     }
     note("feature", { type: "dictation" });
     cx.spawn(async (cx) => {
-      await this.dict.start();
+      const starting=this.dict.start(); this.notePresentationVoice?.();
+      await starting; this.notePresentationVoice?.();
       cx.notify();
       // The mic's level for the wave, while recording.
       await this.followLevels(cx, () => this.dict.level(), () => this.dict.state === "recording");
@@ -4319,7 +4520,7 @@ export default class Chat extends View {
 
   // Cancel: the recording goes, the box stays as it was.
   cancelDictation(cx) {
-    this.dict.cancel();
+    this.dict.cancel(); this.notePresentationVoice?.();
     this.box.focus();
     cx.notify();
   }
@@ -4347,6 +4548,7 @@ export default class Chat extends View {
   get callDir() { return `${appHome()}/data/chat-voice/${safe(this.originKey)}`; }
 
   toggleCall(cx) {
+    if(this.presentationBlocked?.())return;
     if (this.call) { cx.spawn(async (cx) => { await this.hangup(); cx.notify(); }); return; }
     if (this.dict.state === "recording") this.dict.cancel();
     this.call = { phase: "connecting", who: null, muted: false, error: null, started: Date.now() };
@@ -4614,6 +4816,7 @@ export default class Chat extends View {
   // The call for the sidebar's call card (mods/spaces-chat voiceRow): shared "chat.calls" =
   // { <chat pane>: { phase, who, muted, started, beat, name, tab, said } }.
   callShared() {
+    this.notePresentationVoice?.();
     const mine = this.myPane() ?? this.lastPane;
     if (!mine) return;
     const all = { ...(shared("chat.calls") ?? {}) };
@@ -4715,39 +4918,44 @@ export default class Chat extends View {
 
   // Restarts the agent with what the picker chose; this chat follows the new one.
   applyPick(pick, cx) {
+    if(this.presentationBlocked?.())return;
+    if(this.alternatePresentation){toast({title:"Open Terminal",body:"Open Terminal to change or restart this agent.",level:"info"});return;}
     if (this.thread) return this.switchTask(pick, cx);
     const mine = this.companion ? chatPane(terminals().find(x => x.address === this.addr)) : this.myPane();
     if (this.companion && !panes().some(p => p.pane === mine && p.mod === "chat")) {
       toast({ title: "Use the original agent tab", body: "Switch its terminal to Chat to apply settings here." }); return;
     }
     if (this.restarting || !mine || !this.t) return;
+    const address=this.addr,epoch=this.readEpoch,presentation=this.presentationState?.().token ?? null;
+    const current=()=>this.presentationCurrent?.(presentation)!==false&&!this.historyClosed&&this.addr===address&&this.readEpoch===epoch;
     this.restarting = true;
     cx.spawn(async (cx) => {
       try {
-        const address=this.addr,kind=this.kind,machine=this.machine,path=this.path;
-        const current=()=>!this.historyClosed&&this.addr===address&&this.kind===kind&&this.machine===machine&&this.path===path;
-        const t=JSON.parse((await hc(["get",address,"--json"])).stdout);
-        if(!current())throw new Error("The conversation changed before restart.");
-        if(!t.foreground?.pid)throw new Error("This account's process is no longer running.");
-        const account=await agent.defaults(kind,machine,{pid:t.foreground.pid});
-        if(!current())throw new Error("The conversation changed before restart.");
+        if(!current())return;
+        const t = JSON.parse((await hc(["get", address, "--json"])).stdout);
+        if(!current())return;
+        if (!t.foreground?.pid) throw new Error("This account's process is no longer running.");
+        const account=await agent.defaults(this.kind,this.machine,{pid:t.foreground.pid});
+        if(!current())return;
         const raw=t.foreground?.argv??[],at=agent.agentAt(raw);
-        const argv=[...agent.launchPrefix(kind,t.argv??raw,account.home),...raw.slice(at+1)];
-        const chosen=await agent.restartPick(pick,kind,argv,account.home,machine);
-        if(!current())throw new Error("The conversation changed before restart.");
-        const built=agent.argvFor(chosen,{agent:kind,argv,home:account.home,session:agent.sessionOf(kind,path)});
+        const argv=[...agent.launchPrefix(this.kind,t.argv??raw,account.home),...raw.slice(at+1)];
+        const chosen=await agent.restartPick(pick,this.kind,argv,account.home,this.machine);
+        if(!current())return;
+        const built=agent.argvFor(chosen,{agent:this.kind,argv,home:account.home,session:agent.sessionOf(this.kind,this.path)});
         this.swapping = true;
-        const next = await agent.restart(t, built, mine);
+        const next = await agent.restart(t, built, mine, {current});
+        if(!current())return;
         this.follow_to(next);
         this.note = { id: `note-${Date.now()}`, text: built.resume ? "Restarted. The conversation continues." : `Started ${agent.NAMES[pick.agent]} with a handoff.` };
         cx.timer.after(6000, (cx) => { this.note = null; cx.notify(); });
       } catch (e) {
-        toast({ title: "The agent didn't restart", body: plainError(e), level: "error",
+        if(current())toast({ title: "The agent didn't restart", body: plainError(e), level: "error",
           ...(e?.restart ? { action: { name: 'mod.open', args: { name: 'workspace-restarts' } } } : {}) });
+      } finally {
+        this.swapping = false;
+        this.restarting = false;
+        cx.notify();
       }
-      this.swapping = false;
-      this.restarting = false;
-      cx.notify();
     });
   }
 
@@ -4757,7 +4965,7 @@ export default class Chat extends View {
   }
 
   taskSelectionCurrent() {
-    return !this.taskPanelHidden && !this.historyClosed && (!this.inner || threadIdentity(activeTaskThread()) === threadIdentity(this.taskView));
+    return !(this.taskPanelHidden || this.presentationBlocked?.()) && !this.historyClosed && (!this.inner || threadIdentity(activeTaskThread()) === threadIdentity(this.taskView));
   }
 
   // A task's chat: herdr-task switch starts its worker again on the pick, in the same session
@@ -5058,7 +5266,7 @@ export default class Chat extends View {
       cx.notify();
       const rule=/^ask-rule-/.test(control.id);
       const address=this.addr,epoch=this.readEpoch;
-      const ruleCurrent=()=>!this.historyClosed&&!this.taskPanelHidden&&this.addr===address&&this.readEpoch===epoch&&exactPayload(current.permission);
+      const ruleCurrent=()=>!this.historyClosed&&!(this.taskPanelHidden || this.presentationBlocked?.())&&this.addr===address&&this.readEpoch===epoch&&exactPayload(current.permission);
       const ask=current.ask,worker=current.owner===this.workerCards,revision=this.decisionRevision;
       const approval=JSON.stringify(ask.approval),hash=requestHash(ask.req);
       cx.spawn(async cx=>{
@@ -5119,7 +5327,7 @@ export default class Chat extends View {
   // step. Never the render cache (which may survive an interrupted JS call),
   // focus, a terminal's owner label, or another visibility timer.
   presentationAbsent() {
-    if (this.taskPanelHidden) return true;
+    if ((this.taskPanelHidden || this.presentationBlocked?.())) return true;
     const mount=this.presentationMount;
     if(!mount)return false;
     try {
@@ -6427,31 +6635,65 @@ export default class Chat extends View {
     return exec("sh", ["-c", script, ...args], { on: this.machine });
   }
 
-  // A look at the agent's processes when one is due, and the open row's last lines again.
-  async lookJobs(cx) {
+  jobIdentity() {
+    return JSON.stringify([this.addr, this.machine, this.kind, this.readEpoch,
+      this.t?.created_ms, this.t?.pid, this.t?.foreground?.pid]);
+  }
+
+  observeJobs(cx) {
+    const key = this.jobIdentity();
+    cx.spawn(async cx => {
+      try { await this.lookJobs(cx); }
+      catch (e) {
+        if (!this.historyClosed && !(this.taskPanelHidden || this.presentationBlocked?.()) && this.jobIdentity() === key) {
+          this.error = String(e?.message ?? e); cx.notify();
+        }
+      }
+    });
+  }
+
+  // The observer owns process and output reads together. Row-open requests
+  // join the same flight and request one trailing look using the latest row.
+  lookJobs(cx) {
     const pid = this.t?.foreground?.pid;
-    if (!pid || !this.conv || this.phase !== "ready") return;
-    const jobs = this.bgJobs;
-    if (jobs.due(this.kind, this.conv) && await jobs.look((s, a) => this.runThere(s, a), this.kind, pid, this.conv)) cx.notify();
-    const open = this.jobs().find((j) => j.id === this.jobOpen);
-    if (this.jobOpen && !open) { this.jobOpen = null; cx.notify(); }
-    if (open?.path) {
-      const text = await jobs.output((s, a) => this.runThere(s, a), open);
-      if (text !== null && text !== this.jobOut.get(open.id)) { this.jobOut.set(open.id, text); cx.notify(); }
-    }
+    if (!pid || !this.conv || this.phase !== "ready" || this.historyClosed || (this.taskPanelHidden || this.presentationBlocked?.())) return Promise.resolve();
+    const observer = this.jobObservation ??= new BackgroundObservation(), key = this.jobIdentity(), presentation=this.presentationState?.().token ?? null;
+    return observer.request(key, async active => {
+      const jobs = this.bgJobs, kind = this.kind, conv = this.conv, machine = this.machine;
+      const current = () => this.presentationCurrent?.(presentation)!==false && active() && !this.historyClosed && !(this.taskPanelHidden || this.presentationBlocked?.()) && !this.historical &&
+        this.phase === "ready" && this.bgJobs === jobs && this.jobIdentity() === key;
+      if (!current()) return;
+      const run = (script, args) => exec("sh", ["-c", script, ...args], { on: machine });
+      if (jobs.due(kind, conv) && await jobs.look(run, kind, pid, conv, { current }) && current()) cx.notify();
+      if (!current()) return;
+      const open = jobs.list(kind, this.conv).find(j => j.id === this.jobOpen);
+      if (this.jobOpen && !open) { this.jobOpen = null; cx.notify(); }
+      if (open?.path) {
+        const text = await jobs.output(run, open);
+        if (!current() || this.jobOpen !== open.id) return;
+        if (text !== null && text !== this.jobOut.get(open.id)) { this.jobOut.set(open.id, text); cx.notify(); }
+      }
+    });
   }
 
   // Stop on an open row: its processes end; its CLI then tells the agent, as when it stops one.
   stopJob(job, cx) {
+    if(this.presentationBlocked?.())return;
     const pid = this.t?.foreground?.pid;
     if (!pid || this.jobStopping.has(job.id)) return;
     this.jobStopping.add(job.id);
-    const jobs = this.bgJobs;
+    const jobs = this.bgJobs,kind=this.kind,presentation=this.presentationState?.().token ?? null;
+    const identity=()=>JSON.stringify([this.addr,this.machine,this.kind,this.readEpoch,this.t?.created_ms,this.t?.pid,this.t?.foreground?.pid]);
+    const owner=identity(),current=()=>this.presentationCurrent?.(presentation)!==false&&!this.historyClosed&&this.bgJobs===jobs&&identity()===owner;
     cx.spawn(async (cx) => {
-      await jobs.stop((s, a) => this.runThere(s, a), this.kind, pid, job).catch(() => {});
-      this.jobStopping.delete(job.id);
-      if (this.jobOpen === job.id) this.jobOpen = null;
-      cx.notify();
+      try {
+        if(!current())return;
+        await jobs.stop((s,a)=>current()?this.runThere(s,a):Promise.resolve({code:1,stdout:"",stderr:"Chat view changed."}),kind,pid,job).catch(()=>{});
+      } finally {
+        this.jobStopping.delete(job.id);
+        if (current() && this.jobOpen === job.id) this.jobOpen = null;
+        cx.notify();
+      }
     });
   }
 
@@ -6498,7 +6740,7 @@ export default class Chat extends View {
           cx.stop_propagation();
           this.jobOpen = on ? null : h.id;
           cx.notify();
-          if (!on) cx.spawn(async (cx) => this.lookJobs(cx));
+          if (!on) this.observeJobs(cx);
         })
         .child(svg(h.kind === "monitor" ? "mods/chat/eye.svg" : "mods/workspace-chrome/terminal.svg").size(12).flex_none().text_color(t.working))
         .child(div().flex_1().min_w(0).truncate().font_medium().text_color(t.foreground).child(h.label))
@@ -7202,6 +7444,7 @@ export default class Chat extends View {
 
   myPane() {
     if(this.savedHistory)return historicalPane(this.savedHistory.view,this.savedHistory);
+    if(this.alternatePresentation)return this.presentationMount?.pane ?? null;
     if (this.companion) {
       const pane = companionPane(this.companion);
       if (pane && panes().some(p => p.pane === pane && p.mod === "chat")) this.lastPane = pane;
@@ -7220,6 +7463,8 @@ export default class Chat extends View {
   // The message box gets the keyboard back when its pane does (opened, clicked, gone to), or after a notice; from
   // render, the focus itself from a timer right after.
   refocus(paneFocused, showsBox, cx) {
+    if(this.presentationBlocked?.())return;
+    const presentation=this.presentationState?.().token ?? null;
     // Focus moves only outside render: from a timer callback right after it.
     // Never while a dialog over it holds the keyboard (New space's field, #752): Herdr counts this pane focused under it.
     // Never over a text selection (GitHub #916, SHEP-192): a drag over the messages selects them, and the box taking the
@@ -7243,13 +7488,13 @@ export default class Chat extends View {
     });
     if(this.finding){
       if(paneFocused&&!dialog&&!this.pressMoved&&!this.wasFocused)cx.timer.after(0,()=>{
-        if(this.finding&&!this.historyClosed&&!this.pressMoved&&!cardFocused()&&!dialogHolds(shared(KEY_HOLDER)))this.findBox.focus();
+        if(this.finding&&this.presentationCurrent?.(presentation)!==false&&!this.historyClosed&&!this.pressMoved&&!cardFocused()&&!dialogHolds(shared(KEY_HOLDER)))this.findBox.focus();
       });
       return;
     }
     if (paneFocused && showsBox && !dialog && !this.pressMoved && (!this.wasFocused || !this.hadBox)) {
-      cx.timer.after(0, () => { if (!this.historyClosed && !this.finding && !this.pressMoved && !cardFocused() && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
-      cx.timer.after(600, () => { if (!this.historyClosed && !this.finding && !this.pressMoved && !cardFocused() && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
+      cx.timer.after(0, () => { if (this.presentationCurrent?.(presentation)!==false&&!this.historyClosed && !this.finding && !this.pressMoved && !cardFocused() && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
+      cx.timer.after(600, () => { if (this.presentationCurrent?.(presentation)!==false&&!this.historyClosed && !this.finding && !this.pressMoved && !cardFocused() && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
     }
     // The pane focused again (a command, a click on its header) can leave the box without the
     // keyboard: give it back, unless the person just pressed something inside the chat.
@@ -7259,7 +7504,7 @@ export default class Chat extends View {
       && !keysElsewhere(liveHolder(shared(KEY_HOLDER)), this.areaKey())
       && Date.now() - (this.refocusAt ?? 0) > 1000) {
       this.refocusAt = Date.now();
-      cx.timer.after(0, () => { if (!this.historyClosed && !this.finding && !this.pressMoved && !cardFocused() && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
+      cx.timer.after(0, () => { if (this.presentationCurrent?.(presentation)!==false&&!this.historyClosed && !this.finding && !this.pressMoved && !cardFocused() && !dialogHolds(shared(KEY_HOLDER))) this.box.focus(); });
     }
   }
 
@@ -7313,12 +7558,12 @@ export default class Chat extends View {
   }
 
   draw(cx) {
-    if (this.taskPanelHidden) return div();
+    if ((this.taskPanelHidden || this.presentationBlocked?.())) return div();
     if (this.host) return this.host.render(cx);
     const mine=this.myPane();
     if(!this.savedHistory){
     const resume=shared('workspace.feature.resume');
-    if(this.role==='feature'&&!this.gatedFeature()&&!this.companion&&!this.thread&&resume?.record?.id&&resume.address&&resume.record.id===this.feature&&resume.nonce!==this.featureResumeNonce&&Date.now()-resume.at<15000){
+    if(!this.alternatePresentation&&this.role==='feature'&&!this.gatedFeature()&&!this.companion&&!this.thread&&resume?.record?.id&&resume.address&&resume.record.id===this.feature&&resume.nonce!==this.featureResumeNonce&&Date.now()-resume.at<15000){
       this.featureResumeNonce=resume.nonce;
       cx.timer.after(0,cx=>this.rebindFeature(resume,cx));
     }
@@ -7523,7 +7768,7 @@ export default class Chat extends View {
     if(this.machine&&this.phase==="unsupported"&&!this.historical&&!this.conv)return root.child(this.notice(t,"Remote conversation is not ready",this.remoteError??"The agent is not verified. Your draft is kept; reopening never sends it.",[
       this.button("chat-reopen-remote",this.remoteReopening?"Reopening…":"Reopen conversation",null,"primary",t,cx=>this.reopenRemoteChat(cx)),open])).child(this.composer(t,this.status(),cx));
     if (this.phase === "unsupported"&&this.role==='feature'&&!this.conv) return root.child(this.notice(t,this.resumeMissing?'Couldn’t resume this conversation':'Feature Assistant is stopped',this.resumeMissing?'The saved session was not found. No new conversation was started.':'Resume its saved conversation with its original account.',[
-      this.button('chat-resume-feature','Resume Feature Assistant',null,'primary',t,()=>featureRequest(this.feature,null,null,'resume'))]));
+      this.button('chat-resume-feature','Resume Feature Assistant',null,'primary',t,()=>{if(this.presentationBlocked?.())return;if(this.alternatePresentation){toast({title:"Open Terminal",body:"Open Terminal to change or restart this agent.",level:"info"});return;}featureRequest(this.feature,null,null,'resume');})]));
     if (this.phase === "unsupported"&&!this.conv) return root.child(this.notice(t, this.resumeMissing ? "Couldn’t resume this conversation" : WORDS.unsupported,
       this.resumeMissing ? "Codex couldn’t find the saved session in its original account. Open Terminal to inspect the error." : WORDS.unsupportedBody, [open]));
     if (this.phase === "none") return root.child(this.notice(t, WORDS.notFound, WORDS.notFoundBody, [open]));
@@ -7543,7 +7788,7 @@ export default class Chat extends View {
     if (this.focusSecret) {
       const ask = this.sasks.find((a) => !a.kept) ?? this.wasks.find((a) => a.secret)?.secret;
       if (Date.now() - this.focusSecret > 5000) this.focusSecret = null;
-      else if (ask && this.secretCards.ready(ask)) { this.focusSecret = null; cx.timer.after(0, () => this.secretCards.focus(ask)); }
+      else if (ask && this.secretCards.ready(ask)) { this.focusSecret = null; const presentation=this.presentationState?.().token ?? null; cx.timer.after(0, () => {if(this.presentationCurrent?.(presentation)!==false)this.secretCards.focus(ask);}); }
     }
     if (this.heightsColumn !== this.column() || Math.abs(this.heightsFor - this.width) > 1 || (this.heightsZoom ?? 1) !== zoomOf()) {
       this.heights.clear(); this.measuredAt.clear(); this.heightsFor = this.width; this.heightsColumn = this.column(); this.heightsZoom = zoomOf(); this.measureGen++;

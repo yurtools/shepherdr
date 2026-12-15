@@ -519,7 +519,11 @@ export class Compat {
   }
 
   snapshot(input: { host: string; user: string; machines: { name: string; here: boolean; state: string; coreId?: string }[]; spaces: Space[]; sections: any[]; rows: Row[]; artifacts?: any[]; settings?: SettingSection[]; off?: string[]; offPlugins?: string[]; automations?: any[]; taskReads?: Snapshot["taskReads"]; spaceReads?: Snapshot["spaceReads"]; artifactReads?: Snapshot["artifactReads"] }): Snapshot {
-    const { host, spaces, rows } = input;
+    const { host, spaces } = input;
+    // Collision flags belong to this projection. The Model's rows also back
+    // the legacy view source; decorating them must not change that payload
+    // after publication, including while its JSON is deferred for no clients.
+    const rows = input.rows.map(row => ({ ...row }));
     this.worktreeScopes = new Map();
     const core = (machine: string | null) => input.machines.find(m => machine ? !m.here && m.name === machine : m.here)?.coreId ?? null;
     const spaceScope = (s: Space) => JSON.stringify([core(s.machine ?? null), s.id, s.folder]);

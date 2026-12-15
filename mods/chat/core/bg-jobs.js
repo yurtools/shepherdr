@@ -83,13 +83,14 @@ export class BgJobs {
   }
 
   // Looks at the agent's processes (pid: its CLI's). -> true when what shows changed.
-  async look(run, kind, pid, conv) {
+  async look(run, kind, pid, conv, { current = () => true } = {}) {
     const before = this.sig(kind, conv);
     this.busy = true;
     this.at = Date.now();
     let out = null;
     try { out = (await run(JOBS, ["jobs", "alive", kind, String(pid)]))?.stdout ?? null; } catch {}
     finally { this.busy = false; }
+    if (!current()) return false;
     this.read(kind, pid, out, Date.now());
     return this.sig(kind, conv) !== before;
   }

@@ -87,5 +87,5 @@ export function fixture() {
  const snap=()=>compat.snapshot({host:'local',user:'Person',spaces,machines:links.map(l=>({...l,coreId:l.id,here:false})).concat([{name:'local',state:'connected',id:'core-local',coreId:'core-local',here:true}]),sections:[],rows:taskRows});
  const hub:any={connected:true,connectionEpoch:1,terminals:terms,call:async(method:string,params:any)=>{if(method==='machine.list')return {machines:links};if(method==='terminal.get')return terms.get(params.terminal);throw Error(method);},send:async(...v:any[])=>{sends.push(v);return ok({});}};
  snap();
- return {compat,features,controller,snap,links,terms,alphaTerm,betaTerm,alphaRow,calls,launches,reader,hub,sends,recoveries,delayReply:(v:Promise<void>)=>replyDelay=v,setLayout:(v:boolean)=>layoutAvailable=v,setCap:(v:boolean)=>capability=v,setRefused:(v:string)=>refused=v,delay:(v:Promise<void>|null)=>delayed=v,loseCreate:()=>lostCreate=true,loseStart:()=>lostStart=true};
+ return {compat,features,controller,snap,taskRows,links,terms,alphaTerm,betaTerm,alphaRow,calls,launches,reader,hub,sends,recoveries,delayReply:(v:Promise<void>)=>replyDelay=v,setLayout:(v:boolean)=>layoutAvailable=v,setCap:(v:boolean)=>capability=v,setRefused:(v:string)=>refused=v,delay:(v:Promise<void>|null)=>delayed=v,loseCreate:()=>lostCreate=true,loseStart:()=>lostStart=true};
 }

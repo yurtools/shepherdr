@@ -9,8 +9,17 @@
 import { randomUUID, createHash } from "crypto";
 import { panes, terminals, spaces, focused, shared, setShared } from "herdr";
 import { chatPane } from "./core/spaces.js";
+import { panePresentation, paneMode } from "./pane-presentation.js";
 
 const KEY = "workspace.native-switches";
+const PRESENTATIONS = "workspace.pane-presentations";
+const presentations = () => shared(PRESENTATIONS) ?? {};
+function rememberPresentation(record) {
+  const rows=Object.fromEntries(Object.entries(presentations()).filter(([pane])=>panes().some(p=>p.pane===pane)));
+  if(!rows[record.pane]&&Object.keys(rows).length>=64)fail("Too many retained views. Close an unused pane first.");
+  setShared(PRESENTATIONS,{...rows,[record.pane]:record});
+  if(!same(presentations()[record.pane],record))fail("The retained view owner changed.");
+}
 // Shared JSON may be round-tripped with a different property order by the host.
 function same(a, b) {
   if (a === b) return true;
@@ -109,24 +118,35 @@ export function switchSource(pane, ps = panes(), ts = terminals(), ss = spaces()
   if (Object.values(records).filter(r => r.pane === pane).length > 1) return null;
   const extra = extraAt(pane, records);
   if (extra?.featureKey) return null; // owner-native Feature gate owns these
-  const mode = extra?.mode ?? (p.mod === "chat" ? "chat" : "terminal");
-  if (!modes.includes(mode) || (mode === "chat" ? p.mod !== "chat" : !p.terminal || p.mod)) return null;
+  const presentation = panePresentation(p);
+  if (p.presentation?.version === 1 && !presentation) return null;
+  const baseMode = extra?.mode ?? (p.mod === "chat" ? "chat" : "terminal");
+  const mode = presentation ? paneMode(p) : baseMode;
+  if (!modes.includes(mode) || (baseMode === "chat" ? p.mod !== "chat" : !p.terminal || p.mod)) return null;
+  if (presentation && (!presentation.source || (presentation.key &&
+      (p.mod === "chat" ? presentation.terminal == null || presentation.mod != null : presentation.mod !== "chat" || presentation.terminal != null)))) return null;
   const t = extra ? extraOwner(extra, ts) : unique(ts.filter(t => t.state === "live" &&
-    (mode === "chat" ? chatPane(t) === pane : t.address === p.terminal)));
+    (baseMode === "chat" ? chatPane(t) === pane : t.address === p.terminal)));
   if (!t || (extra && (extra.tab !== p.tab || extra.terminal !== t.address))) return null;
+  if (presentation?.key && p.mod === "chat" && presentation.terminal !== t.address) return null;
   // A companion's owner may be parked or mounted, but its display shell is
   // never the owner. Bind the shell separately before any close.
-  const shell = extra && mode === "terminal" ? unique(ts.filter(t => t.address === p.terminal && t.state === "live")) : null;
-  if (extra && mode === "terminal" && (!shell || shell.address === t.address || !lifetime(stamp(shell)))) return null;
+  const shell = extra && baseMode === "terminal" ? unique(ts.filter(t => t.address === p.terminal && t.state === "live")) : null;
+  if (extra && baseMode === "terminal" && (!shell || shell.address === t.address || !lifetime(stamp(shell)))) return null;
   let feature = null;
   try { if (!extra) feature = featureFor(t, s.id, features); } catch { return null; }
   const identity = stamp(t);
   if (!lifetime(identity) || (!extra && !inMountSpace(identity, s.id))) return null;
+  if(presentation?.key){
+    const known=presentations()[pane];
+    if(!known||known.key!==presentation.key||known.source!==presentation.source||known.tab!==p.tab||!agrees(known.owner,identity))return null;
+  }
   // Parking removes the mount label; a Feature needs its durable space label
   // to remain an exact Feature owner on either side of that operation.
   if (feature && (t.labels?.["herdr.coordinator.space"] !== s.id ||
       shared("workspace.feature.placements")?.[feature.id])) return null;
   return { space: s.id, tab: p.tab, pane, mode, source: shape(p), owner: identity,
+    ...(presentation ? { presentation: { ...presentation }, baseMode, presentationOwner: presentation.key ? presentations()[pane].verified ?? null : null } : {}),
     chat: chatPane(t), extra: extraStamp(extra),
     shell: shell && stamp(shell), feature: featureStamp(feature),
     slot: feature ? slotStamp(shared("coordinator.slots")?.[`feature-${feature.id}`]) : null };
@@ -159,6 +179,12 @@ export function requestNativeSwitch(expected, mode, { key = false, observed = nu
     fail("Another view switch is still being verified. Retry when it settles.");
   }
   if (old && same([old.owner.created, old.owner.pid], [expected.owner.created, expected.owner.pid])) {
+    if (old.presentation) {
+      // A lost reply is reconciled by its exact native receipt. Never issue a
+      // second create or apply a new intent over an uncertain one.
+      write({ ...old, phase: "queued", retry: true, attempt: randomUUID(), queuedAt: Date.now(), selection: selection(f) });
+      return true;
+    }
     if (![old.pane, old.replacement].includes(expected.pane))
       fail("A switch of this agent is unresolved. Retry from one of its surviving views.");
     write({ ...old, phase: "queued", retry: true, attempt: randomUUID(), queuedAt: Date.now(), selection: selection(f) });
@@ -194,7 +220,7 @@ export function switchPending(pane) {
 // persistent mod, so a recreated pane header does not load that machinery.
 export const switchState = { same, unique, fail, journal, active, location, selection,
   companionRows, stamp, agrees, ownerMatches, lifetime, ownerKeys, shape, featureStamp, position,
-  slotStamp, extraStamp, extraOwner, featureFor, write, remove };
+  slotStamp, extraStamp, extraOwner, featureFor, write, remove, presentations, rememberPresentation };
 
 // Small, data-only viewport handoff for a verified native round trip. It is
 // not a draft store, a retained entity, or evidence for any agent action.

@@ -1,6 +1,7 @@
 import { featureChat } from "../web/shared/feature-route.ts";
-// Live updates for web pages: one socket each. The service keeps a few named views ("machines", "state", ...);
-// a page gets all of them when it joins, then only the views whose content changed (never the whole lot again).
+// Live updates for web pages: Snapshot plus selected Chat. Older clients also
+// receive named views; keep that protocol available without computing or
+// serializing its payloads for pages that explicitly negotiate snapshot-v1.
 import type { ServerWebSocket } from "bun";
 import type { Hub } from "./hub.ts";
 import type { Store } from "./store.ts";
@@ -10,13 +11,20 @@ import type { Chats, Watcher } from "./chats.ts";
 import type { Compat } from "./compat.ts";
 
 // A page's socket: the chats it follows (by 2.1's chat key), each with the terminal and the watcher it holds.
-type WS = ServerWebSocket<{ who: string; keys?: string[]; chats?: Map<string, { addr: string; watcher: Watcher; refresh?: () => void }>; push?: string | null; visible?: boolean; seen?: number }>;
+type WS = ServerWebSocket<{ who: string; legacyViews?: boolean; keys?: string[]; chats?: Map<string, { addr: string; watcher: Watcher; refresh?: () => void }>; push?: string | null; visible?: boolean; seen?: number }>;
+
+/** Unknown clients keep the original protocol. Only this exact capability opts out. */
+export const legacyViewsFor = (url: URL) => url.searchParams.get("protocol") !== "snapshot-v1";
 
 export class Live {
   private pages = new Set<WS>();
+  private legacyPages = new Set<WS>();
+  private values = new Map<string, unknown>(); // newest sources, even while no legacy page is connected
   private views = new Map<string, string>();   // name -> its JSON, as last sent
   private pending = new Set<string>();
   private timer: ReturnType<typeof setTimeout> | null = null;
+  private machineTimer: ReturnType<typeof setInterval> | null = null;
+  private legacyGeneration = 0;
 
   chats: Chats | null = null;
   /** told which devices have the app on screen (they get no push) */
@@ -26,21 +34,36 @@ export class Live {
 
   constructor(private hub: Hub, private store: Store, private me: () => Me | null, private version: string, private link: () => string | null = () => null) {
     hub.on((e) => {
+      if (!this.legacyPages.size) return;
       if (e.type === "reset") { void this.machines(); this.agents(); }
       else if ("terminal" in e && e.terminal) this.agents();
     });
     store.on((d) => this.put("state", d));
-    setInterval(() => void this.machines(), 15_000);
   }
 
   join(ws: WS) {
     ws.data.seen = Date.now();
     this.pages.add(ws);
-    const me = this.me();
-    ws.send(JSON.stringify({ type: "hello", version: this.version, login: ws.data.who, machine: me?.host ?? null, link: this.link() }));
-    for (const [name, text] of this.views) ws.send(`{"type":"view","name":${JSON.stringify(name)},"value":${text}}`);
+    if (ws.data.legacyViews !== false) {
+      const first = !this.legacyPages.size;
+      // Terminal changes need not maintain an unused aggregate. Reconstruct it
+      // from the current inventory before an older client first subscribes.
+      if (first) this.agents();
+      this.legacyPages.add(ws);
+      const me = this.me();
+      ws.send(JSON.stringify({ type: "hello", version: this.version, login: ws.data.who, machine: me?.host ?? null, link: this.link() }));
+      for (const [name, value] of this.values) {
+        const text = this.views.get(name) ?? JSON.stringify(value);
+        this.views.set(name, text);
+        ws.send(`{"type":"view","name":${JSON.stringify(name)},"value":${text}}`);
+      }
+      if (!this.values.has("state")) void this.store.load().then((d) => this.put("state", d));
+      if (first) {
+        void this.machines();
+        this.machineTimer = setInterval(() => void this.machines(), 15_000);
+      }
+    }
     if (this.snap) ws.send(this.snap);
-    if (!this.views.has("state")) void this.store.load().then((d) => this.put("state", d));
   }
 
   /** The terminals web pages show now. */
@@ -52,6 +75,18 @@ export class Live {
 
   leave(ws: WS) {
     this.pages.delete(ws);
+    if (this.legacyPages.delete(ws) && !this.legacyPages.size) {
+      this.legacyGeneration++;
+      if (this.machineTimer) clearInterval(this.machineTimer);
+      this.machineTimer = null;
+      if (this.timer) clearTimeout(this.timer);
+      this.timer = null;
+      this.pending.clear();
+      this.views.clear();
+      // Machine/agent views are reconstructed on the next legacy subscription.
+      this.values.delete("machines");
+      this.values.delete("agents");
+    }
     this.visibleNow();
     for (const w of ws.data.chats?.values() ?? []) this.chats?.unwatch(w.addr, w.watcher);
     ws.data.chats?.clear();
@@ -162,6 +197,8 @@ export class Live {
 
   /** Sets a view; pages hear about it shortly after, once, if it really changed. */
   put(name: string, value: unknown) {
+    this.values.set(name, value);
+    if (!this.legacyPages.size) return;
     const text = JSON.stringify(value);
     if (this.views.get(name) === text) return;
     this.views.set(name, text);
@@ -173,14 +210,17 @@ export class Live {
     this.timer = null;
     for (const name of this.pending) {
       const msg = `{"type":"view","name":${JSON.stringify(name)},"value":${this.views.get(name)}}`;
-      for (const ws of this.pages) if (ws.getBufferedAmount() < 1 << 20) ws.send(msg); else ws.close(1013, "too slow");
+      for (const ws of this.legacyPages) if (ws.getBufferedAmount() < 1 << 20) ws.send(msg); else ws.close(1013, "too slow");
     }
     this.pending.clear();
   }
 
   private async machines() {
+    if (!this.legacyPages.size) return;
+    const generation = this.legacyGeneration;
     try {
       const r = await this.hub.call<{ machines: any[] }>("machine.list", {});
+      if (!this.legacyPages.size || generation !== this.legacyGeneration) return;
       const me = this.me();
       const here = { name: me?.host ?? "this machine", here: true, state: "connected" };
       this.put("machines", [here, ...r.machines.map((m) => ({ name: m.name, here: false, state: m.state, version: m.version ?? null }))]);

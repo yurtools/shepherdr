@@ -3,7 +3,7 @@
 import '../preload.ts';
 import { join } from 'node:path';
 import { activity, Compat, newsKey } from '../../service/compat.ts';
-import { Live } from '../../service/live.ts';
+import { Live, legacyViewsFor } from '../../service/live.ts';
 import { permissionStatus } from '../../core/asks.js';
 import type { Watcher } from '../../service/chats.ts';
 const [dist, portArg, messagesArg, tasksArg] = process.argv.slice(2);
@@ -52,7 +52,7 @@ snapshot();
 const state=()=>({connections,preparations,watched:live.watched()});
 Bun.serve({hostname:'127.0.0.1',port,async fetch(req,server){
   const path=new URL(req.url).pathname;
-  if(path==='/api/ws')return server.upgrade(req,{data:{who:'fixture'}})?undefined:new Response('upgrade failed',{status:400});
+  if(path==='/api/ws')return server.upgrade(req,{data:{who:'fixture',legacyViews:legacyViewsFor(new URL(req.url))}})?undefined:new Response('upgrade failed',{status:400});
   if(path==='/fixture/state')return Response.json(state());
   if(path==='/fixture/control'&&req.method==='POST'){
     const {kind,addr='assistant',n=1}=await req.json() as any;

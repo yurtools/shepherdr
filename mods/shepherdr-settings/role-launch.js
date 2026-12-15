@@ -5,7 +5,7 @@ import { chatLabel, featureOwner, runningFeatureAssistant } from './core/spaces.
 import { terminals } from './live.js';
 import * as agent from './agent.js';
 import { approvalArgv } from './approval.js';
-import { readShepherdr } from './coordinator.js';
+import { readShepherdr, shepherdrFor, featureSettings } from './coordinator.js';
 import { appendInstructions, spaceInstructions } from './core/instructions.js';
 import { cleanCommand } from './core/clean-env.js';
 import { asPerson } from './core/person.js';
@@ -69,10 +69,14 @@ export function featureTask(record, task = '') {
 }
 
 export async function roleTemplate({ template, settings, space, role, folder }) {
+  // Agent-created Features use the same configured choice as dialog-created
+  // ones; an absent record choice must not select the template's old CLI.
+  const config=await readShepherdr();
+  if(settings==null){const scoped=shepherdrFor(config,space?.id);settings=role==='feature'?featureSettings(scoped):scoped[role];}
   const machine = space?.machine ?? null, on = machine ? { on: machine } : {};
   const src = (await exec('sh', ['-c', TEMPLATE + 'cat "$dir/$1.md"', 'x', template], on)).stdout ?? '';
   const head = /^---\n([\s\S]*?)\n---\n?/.exec(src);
-  const body = appendInstructions(head ? src.slice(head[0].length) : src, spaceInstructions(await readShepherdr(), space?.id, role));
+  const body = appendInstructions(head ? src.slice(head[0].length) : src, spaceInstructions(config, space?.id, role));
   const own = /^command:[ \t]*(.+)$/m.exec(head?.[1] ?? '')?.[1]?.trim();
   if (settings?.agent && !['claude', 'codex'].includes(settings.agent))
     throw new Error('The assigned agent is not supported for this role.');
@@ -99,6 +103,20 @@ export async function roleTemplate({ template, settings, space, role, folder }) 
 const STARTS = 'workspace.role.starts';
 const startKey = spec => `${spec.space?.machine ?? ''}:${spec.slot}`;
 export function roleStart(spec) { return shared(STARTS)?.[startKey(spec)]; }
+function failedInitialFeature(t,record) {
+  // Only an executable failure before any first message is known not to
+  // contain a conversation. Missing/lost replies and ordinary exits remain
+  // non-replayable. This never resumes or replaces an established session.
+  if(!record||record.started!==false||['session','terminal','pane','tab','creation'].some(k=>record[k])||
+      t?.state!=='finished'||t.reason!=='exited'||![126,127].includes(t.exit_code)||
+      t.turn!==0||t.first_message?.sent!==false||t.status||t.report||t.foreground||
+      !Number.isInteger(t.created_ms)||t.created_ms<=0||!Number.isInteger(t.pid)||t.pid<=0||
+      !Number.isInteger(t.finished_ms)||t.finished_ms<t.created_ms||
+      !featureOwner({...t,state:'live'},record)||
+      ['herdr.resume','herdr.session','herdr.chat'].some(k=>t.labels?.[k]))return null;
+  return {address:t.address,created:t.created_ms,pid:t.pid,finished:t.finished_ms,exitCode:t.exit_code};
+}
+const initialFailureMessage=failure=>`The Feature Assistant exited with status ${failure.exitCode} before its first message. Check its configured agent executable, then reopen the Feature to retry its initial start.`;
 async function verifyRemoteRole(spec,address,core=null) {
   const {t,link}=await remoteTerminal(hc,address), labels=t.labels??{};
   if((core&&link.id!==core)||address.split('/')[0]!==spec.space.machine || !foregroundKind(t) || labels['herdr.chat.slot']!==spec.slot || labels['herdr.role']!==spec.role || (spec.featureRecord&&labels['herdr.feature']!==spec.featureRecord.id) || labels['herdr.coordinator.space']!==String(spec.space.id).split('/').pop() || (spec.folder&&t.foreground.cwd!==spec.folder))
@@ -131,6 +149,8 @@ export async function startRole(spec) {
   if(spec.role==='feature' && (spec.featureRecord?.creation || spec.space?.machine || spec.space?.id?.includes('/')))
     throw new Error('Linked Feature Assistants are not enabled yet.');
   const key = startKey(spec), prior = roleStart(spec);
+  let failedInitial=null;
+  const previousFirst=prior?.address?shared(FIRST)?.[prior.address]:null;
   if (prior) {
     // A launch claim is persisted with shared state. An old Feature claim may
     // predate a stopped core; let the authoritative lookup below settle it.
@@ -152,6 +172,8 @@ export async function startRole(spec) {
       if(spec.space?.machine){if(!prior.core)throw new Error(REMOTE_UNREADY);return verifyRemoteRole(spec,prior.address,prior.core);}
       const r = await hc(['get', prior.address, '--json']);
       let t; try { t = JSON.parse(r.stdout); } catch {}
+      if(!r.code&&!t?.error)failedInitial=failedInitialFeature({...t,address:prior.address},spec.featureRecord);
+      if(failedInitial&&(spec.restore||spec.automatic))throw new Error(initialFailureMessage(failedInitial));
       const replacing = spec.stopped?.address === prior.address;
       if (!replacing&&!r.code&&!t?.error&&t?.state === 'live' && (!spec.featureRecord || runningFeatureAssistant({...t,address:prior.address},spec.featureRecord)&&(!spec.restore||t.foreground?.name))) return prior.address;
       // A verified shell in the Feature's last bound terminal is past startup.
@@ -165,37 +187,59 @@ export async function startRole(spec) {
     }
     if (roleStart(spec)?.token !== prior.token) return startRole(spec);
   }
-  const hadPreviousStart = Boolean(prior?.address || prior?.pending || prior?.hadPreviousStart);
-  const found=await findRole(spec,hadPreviousStart);
+  const hadPreviousStart = !failedInitial&&Boolean(prior?.address || prior?.pending || prior?.hadPreviousStart);
+  const found=await findRole(spec,hadPreviousStart,failedInitial);
   if(found){
     if(found.stopped)return null;
     return found.address;
   }
-  return nativeAdmission({machine:spec.space?.machine,kind:"role-start",scope:roleAdmissionScope(spec.space?.id,spec.slot,spec.role),pending:!!spec.pending,...(spec.restore||spec.automatic?{lane:"native",born:spec.born??0}:spec.born!==undefined?{born:spec.born}:{})},async permit=>{
+  const failedStarts=failedInitial?[...(prior?.failedStarts??[]),failedInitial].slice(-5):prior?.failedStarts;
+  const history=failedStarts?.length?{failedStarts}:{};
+  const address=await nativeAdmission({machine:spec.space?.machine,kind:"role-start",scope:roleAdmissionScope(spec.space?.id,spec.slot,spec.role),pending:!!spec.pending,...(spec.restore||spec.automatic?{lane:"native",born:spec.born??0}:spec.born!==undefined?{born:spec.born}:{})},async permit=>{
+  if(spec.expectedOwner&&permit.owner!==spec.expectedOwner)throw new Error('The Feature owner changed before launch. No agent was started.');
   // The owner claim precedes the controller receipt. Recheck after the await.
   if(roleStart(spec)?.token!==prior?.token){
     const current=roleStart(spec);
     if(current?.address){if(spec.space?.machine)return verifyRemoteRole(spec,current.address,current.core);const r=await hc(["get",current.address,"--json"]);let t;try{t=JSON.parse(r.stdout);}catch{}if(!r.code&&t?.state==="live")return current.address;}
     throw new Error("The role request changed. Open it again deliberately.");
   }
+  if(failedInitial&&previousFirst&&JSON.stringify(shared(FIRST)?.[prior.address])===JSON.stringify(previousFirst)){
+    const pending={...(shared(FIRST)??{})};delete pending[prior.address];setShared(FIRST,pending);
+  }
   // Reserve before the first await: the old lazy Chat and the tab owner share this claim.
   const token = `${Date.now()}-${Math.random()}`;
-  setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, pending: true, at: Date.now() } });
+  setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, ...history, pending: true, at: Date.now() } });
   try {
-    const { address, started, stopped, firstSent, core } = await launchRole(spec, hadPreviousStart, permit);
+    const { address, started, stopped, firstSent, core } = await launchRole(spec, hadPreviousStart, permit,failedInitial);
     if (stopped) {
       setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, skipped:true, hadPreviousStart:true, at:Date.now() } });
       return null;
     }
-    setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, address, ...(core?{core}:{}), ...(started && (!spec.space?.machine || firstSent!==false) && !spec.featureRecord?.session ? { task: spec.task } : {}), at: Date.now() } });
+    setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, ...history, address, ...(core?{core}:{}), ...(started && (!spec.space?.machine || firstSent!==false) && !spec.featureRecord?.session ? { task: spec.task } : {}), at: Date.now() } });
     return address;
   } catch (error) {
-    setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, pending: !!error.uncertain, ...(spec.featureRecord&&(hadPreviousStart||error.hadPreviousStart)?{hadPreviousStart:true}:{}), error: String(error.message ?? error), at: Date.now() } });
+    setShared(STARTS, { ...(shared(STARTS) ?? {}), [key]: { token, ...history, pending: !!error.uncertain, ...(spec.featureRecord&&(hadPreviousStart||error.hadPreviousStart)?{hadPreviousStart:true}:{}), error: String(error.message ?? error), at: Date.now() } });
     throw error;
   }
   });
+  // The owner acknowledged dispatch, so settle admission before presenting a
+  // verified executable failure. A failed command is not an uncertain launch.
+  if(address&&!spec.space?.machine&&spec.featureRecord){
+    const receipt=roleStart(spec),first=shared(FIRST)?.[address],result=await hc(['get',address,'--json']);let terminal;
+    try{terminal=JSON.parse(result.stdout);}catch{}
+    const failure=!result.code&&failedInitialFeature({...terminal,address},spec.featureRecord);
+    if(failure&&roleStart(spec)?.token===receipt?.token&&receipt?.address===address){
+      const error=initialFailureMessage(failure);
+      setShared(STARTS,{...(shared(STARTS)??{}),[key]:{...receipt,pending:false,error,initialFailure:failure}});
+      if(JSON.stringify(shared(FIRST)?.[address])===JSON.stringify(first)){
+        const pending={...(shared(FIRST)??{})};delete pending[address];setShared(FIRST,pending);
+      }
+      throw new Error(error);
+    }
+  }
+  return address;
 }
-async function findRole(spec, hadPreviousStart) {
+async function findRole(spec, hadPreviousStart, failedInitial=null) {
   const { slot, space, folder, role, featureRecord: record } = spec;
   const machine = space?.machine ?? null;
   if (spec.stopped) {
@@ -216,7 +260,7 @@ async function findRole(spec, hadPreviousStart) {
     }
     const addresses = new Set();
     for (const label of [`herdr.feature=${record.id}`,`herdr.chat.slot=${slot}`]) {
-      const listed = await hc(['ls', '--json', ...(spec.restore?['--all']:[]), '--label',label]);
+      const listed = await hc(['ls', '--json', ...(spec.restore||failedInitial?['--all']:[]), '--label',label]);
       let all; try { all = JSON.parse(listed.stdout).terminals; } catch {}
       if (listed.code || !Array.isArray(all)) throw new Error('Cannot check the running Feature Assistant. Try again once connected.');
       for (const row of all) if (row.address&&!row.address.includes('/')) addresses.add(row.address);
@@ -232,7 +276,7 @@ async function findRole(spec, hadPreviousStart) {
       if (result.code || !terminal || terminal.error || (spec.restore&&!['live','finished'].includes(terminal.state))) throw new Error('Cannot check the running Feature Assistant. Try again once connected.');
       const candidate = {...terminal,address};
       if (featureOwner(candidate,record)) owners.push(candidate);
-      else if(spec.restore&&candidate.state==='finished'&&featureOwner({...candidate,state:'live'},record))history.push(candidate);
+      else if((spec.restore||failedInitial)&&candidate.state==='finished'&&featureOwner({...candidate,state:'live'},record))history.push(candidate);
       else if (candidate.state==='live'&&candidate.labels?.['herdr.chat.slot']===slot) {
         // Older explicit restarts kept the feature slot but dropped its role
         // and feature labels. Reclaim only a verified original conversation.
@@ -255,6 +299,9 @@ async function findRole(spec, hadPreviousStart) {
       }
     }
     const running = owners.filter(k => runningFeatureAssistant(k,record)&&(!spec.restore||k.foreground?.name));
+    if(failedInitial&&!running.length&&(!history.some(t=>JSON.stringify(failedInitialFeature(t,record))===JSON.stringify(failedInitial))||
+        history.some(t=>!failedInitialFeature(t,record))))
+      throw new Error('The previous Feature history could not be verified as an initial executable failure. Its conversation was not replaced.');
     if (running.length > 1) throw new Error('More than one agent owns this feature. Resolve the duplicate before reopening it.');
     if (!running.length && owners.some(k => !k.foreground?.name)) throw new Error('The Feature Assistant may still be starting. Try again in a moment.');
     // Only a restart/missing backing process is automatically reconciled. An
@@ -275,15 +322,15 @@ async function findRole(spec, hadPreviousStart) {
   return findExisting();
 }
 
-async function launchRole(spec, hadPreviousStart, permit) {
+async function launchRole(spec, hadPreviousStart, permit,failedInitial=null) {
   const { slot,space,folder,role,featureRecord:record }=spec;
   const machine=space?.machine??null;
-  const found=await findRole(spec,hadPreviousStart);
+  const found=await findRole(spec,hadPreviousStart,failedInitial);
   if(found)return {address:found.address,started:false,stopped:found.stopped,core:found.core};
   const tpl = record?.session ? { name: null, words: '', done: async () => {} } : await roleTemplate(spec);
   try {
     // A lazy Chat may have completed its start while settings were being resolved.
-    const started = await findRole(spec,hadPreviousStart);
+    const started = await findRole(spec,hadPreviousStart,failedInitial);
     if (started) return { address: started.address, started: false, stopped: started.stopped,core:started.core };
     const task = spec.task ?? featureTask(record, record?.context && !record.session ? 'Start this feature from the supplied context. Plan its work and coordinate the implementation.' : '');
     const link=machine?await remoteConnection(hc,`${machine}/t0`):null;

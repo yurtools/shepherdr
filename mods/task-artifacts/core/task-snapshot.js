@@ -129,7 +129,8 @@ const validStore = s => Array.isArray(s) && s.length === 3 && typeof s[0] === "s
 // The caller can observe a verified store identity even on a read failure
 // (the collector was able to stat the new root before reading its contents).
 // No raw stderr, file body or paths appear in the error message.
-export function taskSnapshot(result, cached = null) {
+/** @param {((metadata: any) => void) | null} [onInvalid] Diagnostic only; never receives payloads. */
+export function taskSnapshot(result, cached = null, onInvalid = null) {
   const failure = (error, store = null) => ({ ok: false, error, store });
   if (result?.code !== 0) return failure(Number.isInteger(result?.code)
     ? `Task list reader exited with code ${result.code}.` : "Task list reader did not finish successfully.");
@@ -137,7 +138,19 @@ export function taskSnapshot(result, cached = null) {
   if (typeof raw !== "string") return failure("Task list output is missing.");
   if (cached?.ok === true && cached.raw === raw) return cached;
   let envelope;
-  try { envelope = JSON.parse(raw); } catch { return failure("Task list output is malformed or incomplete."); }
+  try { envelope = JSON.parse(raw); } catch (error) {
+    // A native execution interruption is not necessarily malformed JSON.
+    // Report the original catch, without parsing again or exposing its body.
+    if (typeof onInvalid === "function") try {
+      const name = ["SyntaxError", "InternalError", "RangeError", "TypeError", "Error"].includes(error?.name) ? error.name : "other";
+      const category = name === "InternalError" && /interrupt/i.test(String(error?.message ?? "")) ? "interrupted" : name === "SyntaxError" ? "syntax" : "other";
+      const first = raw.slice(0, 64).trimStart()[0], last = raw.slice(-64).trimEnd().at(-1);
+      onInvalid({ code: Number.isInteger(result.code) ? result.code : null, stdoutType: typeof raw, stdoutChars: raw.length,
+        startsObject: first === "{", endsObject: last === "}", startsArray: first === "[", endsArray: last === "]",
+        errorName: name, parseCategory: category });
+    } catch {} // Observation cannot change rejection or cached authority.
+    return failure("Task list output is malformed or incomplete.");
+  }
   if (envelope?.version !== 1) return failure("Task list source or output is invalid.");
   const store = validStore(envelope.store) ? JSON.stringify(envelope.store) : null;
   const validReceipt = value => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);

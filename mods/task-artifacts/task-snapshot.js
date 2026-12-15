@@ -13,7 +13,7 @@ export const machineAvailable = machine => machine == null || machines().some(m 
 
 // A changed link or store path/inode is a new identity, not a stale read
 // of the old one. A disconnected link alone doesn't prove a new identity.
-export async function readTaskSnapshot(machine, { cached = null, onLink = () => {}, onStore = () => {}, current = () => true } = {}) {
+export async function readTaskSnapshot(machine, { cached = null, onLink = () => {}, onStore = () => {}, current = () => true, onInvalid = _metadata => {} } = {}) {
   let link = null;
   try {
     if (!machineReadable(machine)) throw new Error("Machine is not available.");
@@ -34,7 +34,7 @@ export async function readTaskSnapshot(machine, { cached = null, onLink = () => 
     if (!machineReadable(machine)) throw new Error("Machine is not available.");
     // A different link can coincidentally return byte-identical data and
     // store metadata. Validate/parse anew rather than borrow the old epoch.
-    const snapshot = taskSnapshot(r, previous);
+    const snapshot = taskSnapshot(r, previous, onInvalid);
     if (snapshot.store) onStore(snapshot.store);
     return { ...snapshot, link };
   } catch {

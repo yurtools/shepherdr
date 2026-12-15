@@ -130,9 +130,6 @@
                 {
                   "id": "panel-body",
                   "type": "stack",
-                  "size": {
-                    "weight": 1
-                  },
                   "children": [
                     {
                       "id": "agents",
@@ -202,13 +199,6 @@
                                   }
                                 },
                                 {
-                                  "id": "tasks-thread-term",
-                                  "type": "block",
-                                  "content": {
-                                    "agent": "focused"
-                                  }
-                                },
-                                {
                                   "id": "tasks-thread-pr",
                                   "type": "block",
                                   "content": {
@@ -222,9 +212,6 @@
                                     {
                                       "id": "tasks-thread-browser-host",
                                       "type": "block",
-                                      "size": {
-                                        "weight": 1
-                                      },
                                       "content": {
                                         "mod": "task-browser"
                                       }
@@ -286,7 +273,7 @@
                               "id": "artifacts-view-body",
                               "type": "block",
                               "content": {
-                                "mod": "artifacts"
+                                "mod": "art-plan-project-discovery-k-861b"
                               }
                             }
                           ],
@@ -302,15 +289,18 @@
                       "active": "artifacts-list"
                     }
                   ],
-                  "active": "tasks"
+                  "active": "tasks",
+                  "size": {
+                    "weight": 1
+                  }
                 }
               ],
-              "resizable": false,
               "size": {
                 "px": 510
               },
               "min": 280,
-              "max": 900
+              "max": 900,
+              "resizable": false
             }
           ],
           "padding": 8,

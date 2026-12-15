@@ -28,6 +28,7 @@ class Host {
   peakActive = 0; unsafe = 0; launches = 0; selectionChange: (() => void) | null = null;
   beforeExec: ((cmd: string) => void) | null = null; afterLabel: (() => void) | null = null;
   holdGet: (() => Promise<void>) | null = null;
+  holdGeometry: (() => Promise<void>) | null = null; holdFeatureGet: (() => Promise<void>) | null = null;
   afterFeatureGet: (() => void) | null = null; afterFeatureUpdate: (() => void) | null = null;
   layoutReadMs = 0; layoutTimeouts: number[] = [];
   commands: string[] = []; reusedReceipt = ""; errorAfterApply = "";
@@ -142,6 +143,7 @@ class Host {
   }
   async exec(bin:string,a:string[],options:any = {}) {
     if (bin === "sh" && a[2] === "native-switch-layout") {
+      if (this.holdGeometry) await this.holdGeometry();
       this.layoutTimeouts.push(options.timeout);
       if (this.layoutReadMs > (options.timeout ?? Infinity)) throw Error('fixture read-only geometry timeout');
       this.advance(this.rpc + this.layoutReadMs);this.note("doc.get");
@@ -194,7 +196,7 @@ class Host {
   }
   async call(cmd:string,p:any) {
     this.advance(this.rpc); this.note(cmd,{pane:p.pane});
-    if (cmd === "feature-get") { this.afterFeatureGet?.(); return clone(this.feature); }
+    if (cmd === "feature-get") { if (this.holdFeatureGet) await this.holdFeatureGet(); this.afterFeatureGet?.(); return clone(this.feature); }
     if (cmd === "feature-update") {
       const r=this.getRecord();
       const restoring = r?.retry && r.placement === 'ack' && r.placementPending === false && !r.retirement &&
@@ -839,4 +841,76 @@ test('read-only geometry has a bounded budget that tolerates an observed slow co
  setup('terminal');h.layoutReadMs=10001;
  press();await h.drain();expect(h.errors[0]).toContain('geometry timeout');expect(count('pane.split')).toBe(0);
  expect(count('label')).toBe(0);expect(count('terminal.park')).toBe(0);untouched();
+});
+
+test("transcript following arms its next read while process inspection is still pending",async()=>{
+  const chat:any=Object.create(Chat.prototype),events:string[]=[],jobs:Promise<any>[]=[];
+  let finish!:()=>void;const blocked=new Promise<void>(yes=>finish=yes);
+  Object.assign(chat,{historyClosed:false,taskPanelHidden:false,machine:"peer",addr:"peer/agent",readEpoch:1,
+    phase:"ready",path:null,pending:[],chatRead:{phase:"ready"},
+    readLatest:async()=>{events.push("transcript");},lookJobs:async()=>{events.push("jobs-start");await blocked;events.push("jobs-end");},
+    flag:async()=>{events.push("heartbeat");},ownTerminal:()=>null,status:()=>"idle",alerts:()=>events.push("alerts"),drainQueue:()=>events.push("queue")});
+  const cx:any={notify:()=>{},spawn:(fn:any)=>{const job=fn(cx);jobs.push(job);return job;},sleep:async()=>{events.push("next-read-wait");chat.historyClosed=true;}};
+  await chat.follow(cx);
+  expect(events).toEqual(["transcript","jobs-start","heartbeat","alerts","queue","next-read-wait"]);
+  finish();await Promise.all(jobs);expect(events.at(-1)).toBe("jobs-end");
+});
+
+const microtasks = async () => { for(let i=0;i<120;i++) await Promise.resolve(); };
+test("preparation overlaps independent owner/Feature reads and keeps geometry last",async()=>{
+ setup("terminal",true);let featureDone!:()=>void,ownerDone!:()=>void,gets=0;
+ const featureWait=new Promise<void>(yes=>featureDone=yes),ownerWait=new Promise<void>(yes=>ownerDone=yes),started:string[]=[];
+ h.holdFeatureGet=async()=>{started.push("feature");await featureWait;};
+ h.holdGet=async()=>{if(++gets===2){started.push("owner");await ownerWait;}};
+ h.holdGeometry=async()=>{started.push("layout");};
+ press();const work=h.drain();await microtasks();
+ expect(started).toEqual(["feature","owner"]);expect(count("pane.split")).toBe(0);
+ featureDone();await microtasks();expect(started).toEqual(["feature","owner"]);expect(count("pane.split")).toBe(0);
+ ownerDone();await work;success("chat",true);
+ expect(started[2]).toBe("layout");
+ expect(count("get")).toBe(9);expect(count("feature-get")).toBe(5);expect(count("doc.get")).toBe(4);
+ expect(count("pane.split")).toBe(1);expect(count("terminal.park")).toBe(1);
+});
+test("owner identity changing during parallel pre-placement reads prevents every ownership mutation",async()=>{
+ for(const change of ["account","session","foreground"]){
+  setup("terminal",true);let finish!:()=>void;const held=new Promise<void>(yes=>finish=yes);let reads=0;
+  h.holdFeatureGet=async()=>{reads++;await held;};
+  press();const work=h.drain();await microtasks();expect(reads).toBe(1);
+  if(change==="account") h.agent.argv=["env","CODEX_HOME=/different/account","codex"];
+  if(change==="session") h.agent.report.session_id="different-session";
+  if(change==="foreground") h.agent.foreground.pid++;
+  finish();await work;expect(h.errors.length).toBeGreaterThan(0);
+  expect(count("pane.split")).toBe(0);expect(count("label")).toBe(0);expect(count("feature-update")).toBe(0);expect(count("terminal.park")).toBe(0);
+ }
+});
+test("failed parallel phase waits for its other observation before the receipt can be finalized",async()=>{
+ setup("terminal",true);let finish!:()=>void,gets=0;const held=new Promise<void>(yes=>finish=yes);let pending=true;
+ h.holdGet=async()=>{if(++gets===2)await held;};h.afterFeatureGet=()=>{h.feature.home="/foreign/account";};
+ press();const work=h.drain().finally(()=>{pending=false;});await microtasks();
+ expect(pending).toBe(true);expect(h.getRecord()?.phase).toBe("running");expect(count("pane.split")).toBe(0);
+ finish();await work;expect(pending).toBe(false);expect(h.errors.length).toBeGreaterThan(0);expect(count("pane.split")).toBe(0);
+});
+test("geometry changed during the final pre-placement owner read uses the new axes",async()=>{
+ setup("terminal",true);let gets=0;h.holdGet=async()=>{if(++gets===2)h.root("tab").type="column";};
+ press();await h.drain();success("chat",true);expect(count("pane.split")).toBe(1);expect(count("terminal.park")).toBe(1);
+});
+
+test("geometry changed during the final retirement owner read keeps the original pane",async()=>{
+ setup("terminal",true);let gets=0;h.holdGet=async()=>{if(++gets===7){await microtasks();h.root("tab").type="column";}};
+ press();await h.drain();expect(h.errors.some(e=>e.includes("geometry changed"))).toBe(true);
+ expect(count("pane.split")).toBe(1);expect(count("terminal.park")).toBe(0);expect(h.ps.some(p=>p.pane==="old")).toBe(true);untouched();
+});
+test("an owner read finishing before a slow Feature read is refreshed before placement",async()=>{
+ for(const changed of ["session","foreground"]){
+  setup("terminal",true);let finish!:()=>void;const held=new Promise<void>(yes=>finish=yes);
+  h.holdFeatureGet=async()=>{await held;};h.summaryForeground=false;
+  // Hide session/foreground in summaries: only a fresh full core read can
+  // detect a change after its earlier response. Inventories are not authority.
+  const summary=h.summary.bind(h);h.summary=()=>summary().map(t=>{delete t.report;return t;});
+  press();const work=h.drain();await microtasks();expect(count("get")).toBe(2);
+  if(changed==="session")h.agent.report.session_id="changed-while-catalog-pending";
+  else h.agent.foreground.pid++;
+  finish();await work;
+  expect(count("get")).toBe(3);expect(count("pane.split")).toBe(0);expect(h.errors.length).toBeGreaterThan(0);
+ }
 });

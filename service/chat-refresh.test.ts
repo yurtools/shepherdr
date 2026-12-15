@@ -29,10 +29,26 @@ function host(path: string, watchFolder: () => Promise<unknown>, io?: {hc:Functi
   `)(observeCore,BoundedWait,DISPOSED,Conversation,records,verifiedRecords,RefreshLane,BgJobs,io?.remoteConnection,ownWords,watchFolder,()=>false,()=>false,io?.hc,io?.exec,FIND,foregroundKind,terminalStamp,()=>true,()=>true,foundLog,recordedSample,recordedCheck,logOwner,sameLogThread,FIND_LIMITS,()=>[],()=>({mark(){},finish(){}}),(error:any)=>String(error?.message??error??''));
   const v: any = new C();
   Object.assign(v,{path,kind:'codex',addr:'fixture',readEpoch:0,start:null,end:0,records:[],pending:[],replied:[],myReacts:new Map(),phase:'finding',
-    log:async(args:string[])=>log(args),...(!io?{locate:async()=>{}}:{}),retryPreparation:()=>{},clearHistory(){},clearLinkedMarkdown(){},lookJobs:async()=>{},flag:async()=>{},status:()=>null,ownTerminal:()=>null,alerts:()=>{},drainQueue:()=>{},range:{start:9}});
+    log:async(args:string[])=>log(args),...(!io?{locate:async()=>{}}:{}),retryPreparation:()=>{},clearHistory(){},clearLinkedMarkdown(){},observeJobs(){},flag:async()=>{},status:()=>null,ownTerminal:()=>null,alerts:()=>{},drainQueue:()=>{},range:{start:9}});
   const cx = {sleep:async()=>{},notify(){},timer:{after(ms:number,fn:()=>void){const id=setTimeout(fn,1);return{cancel:()=>clearTimeout(id)}}}};
   return {v,cx};
 }
+
+test('native Chat advances hidden-heavy history and publishes the recent-history notice state',async()=>{
+  const dir=mkdtempSync(join(tmpdir(),'native-byte-window-')),path=join(dir,'fixture.jsonl');
+  try{
+    writeFileSync(path,line('First recorded reply'));
+    const {v,cx}=host(path,async()=>null);await v.pull(cx);
+    const hidden=JSON.stringify({type:'ignored',payload:{text:'x'.repeat(16300)}})+'\n';
+    appendFileSync(path,hidden.repeat(1700)+Array.from({length:250},(_,i)=>line('Recent '+i)).join(''));
+    await v.pull(cx);
+    expect(v.historyWindowed).toBe(true);expect(v.start).toBeGreaterThan(0);
+    expect(v.end-v.start).toBeLessThanOrEqual(24*1024*1024);
+    expect(v.conv.items.at(-1).text).toBe('Recent 249');
+    appendFileSync(path,line('Still following'));await v.pull(cx);
+    expect(v.conv.items.at(-1).text).toBe('Still following');
+  }finally{rmSync(dir,{recursive:true,force:true});}
+});
 
 test('a rejected folder watch cannot permanently stop native automatic transcript updates',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'chat-watch-')),path=join(dir,'fixture.jsonl');
@@ -160,22 +176,11 @@ test('retained Chat establishes one full receipt, follows incrementally, and pre
   }finally{rmSync(dir,{recursive:true,force:true});}
 });
 
-test('retained reader without its presentation contract cannot acquire receipt authority',async()=>{
-  const dir=mkdtempSync(join(tmpdir(),'chat-retained-unavailable-'));
-  try{
-    const h=manualFixture(dir),{v,cx}=h;
-    v.alternatePresentation=true;
-    await v.readLatest(cx,true);
-    expect(v.chatRead.phase).toBe('error');expect(v.conv).toBeUndefined();
-    expect(h.counts()).toEqual({lookups:0,finds:0});
-  }finally{rmSync(dir,{recursive:true,force:true});}
-});
-
 test('retained incremental reads keep rewrite verification and reject an owner changed after sampling',async()=>{
   const dir=mkdtempSync(join(tmpdir(),'chat-retained-fence-'));
   try{
     const h=manualFixture(dir),{v,cx,path}=h,ops:any[]=[];
-    Object.assign(v,{alternatePresentation:true,presentationState:()=>({token:"fixture"}),presentationCurrent:(t:string)=>t==="fixture"});
+    v.alternatePresentation=true;
     v.log=async(args:string[])=>{const {op,full}=JSON.parse(args[2]);ops.push([op,full]);return log(args,dir);};
     await v.readLatest(cx,true);expect(v.chatRead.phase).toBe('ready');ops.length=0;
     writeFileSync(path,claudeLine('Edited recording','one'));

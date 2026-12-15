@@ -226,8 +226,8 @@ if(helper) {
   test('actual Chat transcript follower: quiet ticks, event, folder replacement and close',async()=>{
     const c=clock(),watches=[];let pulls=0;
     const readLatest=method('mods/chat/main.js','readScope','\n  refreshChat');
-    const proto=makeMethod(readLatest+method('mods/chat/main.js','async follow','\n  // ---- sending'),{...helper,RefreshLane,starting:()=>false,openCard:()=>false,watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
-    const self={path:'/a/log',pending:[],phase:'running',status:()=> 'idle',ownTerminal:()=>null,locate:async()=>{},pull:async()=>{pulls++;return true;},conv:{},retryPreparation(){},lookJobs:async()=>{},flag:async()=>{},alerts(){},drainQueue(){}};
+    const proto=makeMethod(readLatest+method('mods/chat/main.js','async follow','\n  // ---- sending'),{...helper,RefreshLane,viewTrace:()=>({mark(){},finish(){}}),starting:()=>false,openCard:()=>false,watchFolder:()=>{const d=deferred();watches.push(d);return d.promise;}});
+    const self={path:'/a/log',pending:[],phase:'running',status:()=> 'idle',ownTerminal:()=>null,locate:async()=>{},pull:async()=>{pulls++;return true;},conv:{},retryPreparation(){},observeJobs(){},flag:async()=>{},alerts(){},drainQueue(){}};
     self.readScope=proto.readScope;self.readLatest=proto.readLatest;
     const job=proto.follow.call(self,c.cx);await flush();for(let i=0;i<3000;i++)await c.tick();
     assert.equal(pulls,3001);assert.equal(watches[0].subscriptions,1);assert.equal([...c.timers][0].ms,4000);

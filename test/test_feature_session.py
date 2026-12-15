@@ -1,5 +1,6 @@
 import home_guard  # noqa: F401; real scratch records, fake core and provider observations
 import copy
+import fcntl
 import json
 import sys
 import unittest
@@ -196,3 +197,47 @@ class NativeFeatureRecovery(unittest.TestCase):
         self.assertFalse(claim('duplicate',1)['viewGranted'])
         self.assertEqual(self.call('view-find')['viewPending'],'may-have-opened')
         print('Unused reservation revoked via CAS; dispatched result remains uncertain and prevents duplicate creation.')
+
+    def test_read_only_checks_allow_other_feature_writes_during_slow_provider_io(self):
+        self.capture()
+        original = R.session_of
+        for op, extra in [('session-check', {}), ('view-find', {'checkOnly': True})]:
+            wrote = False
+            def while_reading(*args, **kw):
+                nonlocal wrote
+                if not wrote:
+                    wrote = True
+                    # Fail immediately rather than deadlock if a reader still
+                    # owns the global writer lock.
+                    with (self.app / 'data/workspace-state.lock').open('a') as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                        fcntl.flock(lock, fcntl.LOCK_UN)
+                    with F.writer(self.app, CORE) as rows:
+                        rows['other'] = {'id':'other','space':'s1','name':op}
+                        F.atomic(self.path, rows)
+                return original(*args, **kw)
+            with mock.patch.object(R, 'session_of', side_effect=while_reading):
+                self.call(op, **extra)
+            self.assertTrue(wrote)
+            self.assertEqual(F.rows(self.app)['other']['name'], op)
+        self.assertEqual(self.sent, [])
+
+    def test_read_only_check_rejects_changed_target_without_overwriting_writer(self):
+        self.capture()
+        original = R.session_of
+        for op, extra in [('session-check', {}), ('view-find', {'checkOnly': True})]:
+            wrote = False
+            def while_reading(*args, **kw):
+                nonlocal wrote
+                if not wrote:
+                    wrote = True
+                    with F.writer(self.app, CORE) as rows:
+                        rows['f1']['name'] += ' changed'
+                        F.atomic(self.path, rows)
+                return original(*args, **kw)
+            before = self.saved()['name']
+            with mock.patch.object(R, 'session_of', side_effect=while_reading), self.assertRaises(F.CatalogError) as error:
+                self.call(op, **extra)
+            self.assertEqual(error.exception.code, 'view-changed')
+            self.assertEqual(self.saved()['name'], before + ' changed')
+        self.assertEqual(self.sent, [])

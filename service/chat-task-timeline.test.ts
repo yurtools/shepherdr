@@ -5,7 +5,7 @@ import { element } from './fake-gpui';
 import { model, node } from '../test/fixtures/chat-presentation';
 
 const at = 1772946000000;
-const messages = () => Array.from({ length: 160 }, (_, i) => ({
+const messages = (count = 160) => Array.from({ length: count }, (_, i) => ({
   id: `m${i}`, kind: i % 3 ? 'agent' : 'user', at: at + i * 1000,
   text: `Message ${i}\n${'A paragraph with [notes](/repo/notes.md).\n'.repeat(i % 5 ? 8 : 70)}`,
 }));
@@ -14,8 +14,8 @@ const task = (ref: string, space: string, feature: string | null, id: number) =>
   status: 'working', state: 'running', why: '', report: { text: 'Checking', left: 15, done: 20 },
   live: [{ address: `worker-${id}`, status: 'working', role: 'worker' }], subagents: [],
 });
-function fixture(role: string, pinned: boolean, native: Record<string, any> = {}) {
-  const h = historyHost(messages(), () => null, () => 1, native);
+function fixture(role: string, pinned: boolean, native: Record<string, any> = {}, items = messages()) {
+  const h = historyHost(items, () => null, () => 1, native);
   delete h.v.newsPlan; delete h.v.workerTasks;
   const feature = role === 'feature' ? 'feature-a' : null;
   const own = task('TEST-1', 'space-a', feature, 1);
@@ -216,16 +216,19 @@ test('SHEP-107 replay: measured preparation under delayed task scheduling', () =
 // SHEP-107 v2 visibility schedule: same 519-row Assistant, first plan unit,
 // state switch, four quiet progress events, latest event, reveal. The 1/20ms
 // unit costs are injected (not JS/GPUI wall time); freeze Preparation.step's
-// clock to compare the exact 32-visit units across runs, not CPU contention.
+// clock to compare the actual visit budgets across runs, not CPU contention.
 for (const delay of [1,20]) for (const variant of ['off-tab','off-space','zoomed-away','layout-hidden','visible-unfocused','covered','split-companion','ambiguous-copy','ambiguous-hidden']) {
   test(`hidden preparation replay: ${variant}, ${delay}ms units`,()=>{
+    // Keep work pending across the first real 4096-visit callback. A short
+    // transcript can finish before exclusion and never exercise suspension.
+    const history = () => messages(1600);
     const env=model();
     if(variant.startsWith('ambiguous'))Object.assign(env.other,{mod:'chat'});
     if(variant==='layout-hidden'){
       Object.assign(env.target,{mod:undefined,terminal:'inert-terminal'});
       node(env.tree,'panel-body').active='tasks';node(env.tree,'tasks').active='tasks-thread';node(env.tree,'tasks-thread-body').active='tasks-thread-chat';
     }
-    const h=fixture('coordinator',false,env.native), ready={...h.own,status:'ready',ready_at:at+3000,summary:'Synthetic ready'};
+    const h=fixture('coordinator',false,env.native,history()), ready={...h.own,status:'ready',ready_at:at+3000,summary:'Synthetic ready'};
     h.v.draw=()=>h.request();
     if(variant==='layout-hidden'){
       // Actual top-level render binds the PanelHost, then the nested Chat
@@ -251,10 +254,11 @@ for (const delay of [1,20]) for (const variant of ['off-tab','off-space','zoomed
     };
     const drain=()=>{let left=10000;while(h.jobs.length&&left--)advance();expect(left).toBeGreaterThan(0);};
     h.v.clickRow=()=>reviewClicks++;
-    h.v.conv={items:[...messages(),{id:'reply',kind:'agent',at:at+200000,text:'First update'}]};request();advance();
+    h.v.conv={items:[...history(),{id:'reply',kind:'agent',at:at+200000,text:'First update'}]};request();advance();
+    expect(h.v.history.busy).toBe(true); // The exclusion must interrupt actual pending work.
     visible=!absent;env.hide(variant==='ambiguous-hidden'?'off-tab':variant);if(variant==='layout-hidden')node(env.tree,'tasks-thread-body').active='tasks-thread-pr';
     h.v.spaceTasks=[{...ready,status:'deferred'},h.other];
-    h.v.conv={items:[...messages(),{id:'reply',kind:'agent',at:at+200000,text:'Second update'}]};
+    h.v.conv={items:[...history(),{id:'reply',kind:'agent',at:at+200000,text:'Second update'}]};
     h.v.historyRowClick(old,row.id,h.cx,old.sizes);expect(reviewClicks).toBe(0);
     const beforeHideUnits=units, beforeHideNotifies=h.metrics().notifies;
     presentationNotifies++;request();drain();
@@ -262,7 +266,7 @@ for (const delay of [1,20]) for (const variant of ['off-tab','off-space','zoomed
     const quietBefore=units;
     for(let i=0;i<4;i++){now+=1000;h.v.spaceTasks=[{...ready,status:'deferred',report:{done:i}},h.other];presentationNotifies++;request();drain();}
     const quietUnits=units-quietBefore,eventAt=now;
-    h.v.conv={items:[...messages(),{id:'reply',kind:'agent',at:at+200000,text:'Latest update hidden or visible'}]};presentationNotifies++;request();drain();
+    h.v.conv={items:[...history(),{id:'reply',kind:'agent',at:at+200000,text:'Latest update hidden or visible'}]};presentationNotifies++;request();drain();
     const beforeReveal=h.v.history.snapshot.index.get('reply')?.text??null, beforeCommits=commits;
     now+=1000;const reveal=now;visible=true;env.reveal();if(variant==='layout-hidden')node(env.tree,'tasks-thread-body').active='tasks-thread-chat';request();drain();const p=h.v.history.snapshot;
     const report={variant,stepMs:delay,modelDurationMs:now,renderRequests,scheduled,units,hiddenUnits:absent?hiddenUnits:0,hiddenCommits,hiddenPrepNotifies:absent?hiddenPrepNotifies:0,

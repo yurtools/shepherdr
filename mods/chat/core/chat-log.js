@@ -15,6 +15,12 @@ import { asyncQuestions, questionFrame, questionReplies } from "./codex-question
 import { FIND_RECEIPT } from './session-find.js';
 export { FIND, CODEX_LOG_PICKER, foundLog } from './session-find.js';
 
+// Raw receipts include hidden provider records. Leave headroom for appends;
+// projected-message counts alone cannot keep these windows bounded.
+export const RETAINED_BYTES = 32 * 1024 * 1024;
+const WINDOW_BYTES = 24 * 1024 * 1024;
+const WINDOW_ROWS = 7500;
+
 // Paginated Codex reverts and forks create a new physical rollout which references
 // an exclusive prefix of an earlier physical file. Map logical offsets to the
 // retained byte ranges without rewriting, copying, or reading a discarded tail.
@@ -163,7 +169,9 @@ except (OSError, ValueError, KeyError, TypeError) as e:
 // The old LOG wire remains available for independent history/action readers.
 const LOG_RECEIPTS = String.raw`
 import hashlib
-LIMIT = 16 * 1024 * 1024
+LIMIT = ${RETAINED_BYTES}
+WINDOW = ${WINDOW_BYTES}
+WINDOW_ROWS = ${WINDOW_ROWS}
 WIRE = 8 * 1024 * 1024
 ROWS = 10000
 CHUNK = 256 * 1024
@@ -413,28 +421,45 @@ def verify_spans(segments, old, all_ranges):
         last_verified=(lo,hi,h,raw)
     return None
 
-def page_start(segments, end, want):
+def page_start(segments, end, want, budget=LIMIT, row_budget=ROWS):
     import subprocess
     # Match the old newest-page policy (at least one 1MB window, then
     # increasing windows until enough messages). Never scan unbounded history.
-    start, width, count = end, 1000000, 0
+    start, width, count, rows = end, 1000000, 0, 0
     while start > 0 and count < want:
-        lo = max(0, start-width)
-        if end-lo > LIMIT:
-            raise ValueError("page byte budget")
+        lo = max(0, start-width, end-budget)
+        at_budget = end-lo >= budget
         data = raw_range(segments, lo, start)
         if lo:
             first = data.find(b"\n")
             if first < 0 or first+1 == len(data):
+                if at_budget:
+                    raise ValueError("single record exceeds retained byte budget")
                 width *= 2
                 continue
             lo += first+1
             data = data[first+1:]
+        added = data.count(b"\n")
+        if rows + added > row_budget:
+            keep = row_budget - rows
+            data = b"\n".join(data.rsplit(b"\n", keep+1)[-keep-1:])
+            lo = start-len(data)
+            at_budget = True
+        rows += data.count(b"\n")
         p = subprocess.run(["awk", "-v", "base="+str(lo), "-v", "limit="+str(start), "-v", "skip=0", "-v", "count=1", sys.argv[1]], input=data, stdout=subprocess.PIPE, check=True, env={**os.environ, "LC_ALL":"C"})
         count += int(p.stdout.split(b"\t")[2])
         start = lo
+        if at_budget:
+            return start
         width = min(width*2, LIMIT)
     return start
+
+def window_start(segments, old, end, want):
+    if verify_spans(segments, old, True) is not None:
+        raise ValueError("retained history changed; cannot advance the history window")
+    if not boundary(segments,end):
+        raise ValueError("incomplete recording")
+    return page_start(segments, end, want, WINDOW, WINDOW_ROWS)
 
 def projection(data, lo, hi, source):
     if not data:
@@ -539,6 +564,7 @@ def read_sample(file, options):
             raise ValueError("recording changed during sample")
         print("retire "+ident+"\n#done")
         return
+    rolling = False
     if op in ("page", "earlier"):
         if not boundary(segments,end):
             raise ValueError("incomplete recording")
@@ -552,36 +578,50 @@ def read_sample(file, options):
         page = True
     else:
         valid_spans(old)
-        if size-old["start"] > LIMIT:
-            raise ValueError("retained byte budget")
         full = op == "reconcile" or size == old["size"] and observed != old.get("observed")
-        if full:
+        rolling = options.get("allowWindow") is True and size > old["end"] and (size-old["start"] > WINDOW or sum(s[3] for s in old["spans"]) >= WINDOW_ROWS)
+        if rolling:
+            # Verify the complete old authority before dropping anything. A
+            # failed Refresh/rewrite must never be cleared by skipping its bytes.
             reconciling = True
-        mismatch = verify_spans(segments, old, full)
-        if mismatch is not None:
-            reconciling = True
-            # Full reconciliation of the affected suffix. If an auto boundary
-            # changed, check *every* retained chunk before keeping a prefix.
-            if not full:
-                mismatch = verify_spans(segments, old, True)
-            start = mismatch
-            # An overwritten newline can straddle a receipt boundary. Re-read
-            # from a known retained boundary, never parse a record fragment.
-            while start > old["start"] and not boundary(segments, start):
-                start = next(lo for lo, hi, *_ in old["spans"] if hi == start)
-            if not boundary(segments,start):
-                start=align_before(segments,start)
-            if end-start>LIMIT:
-                raise ValueError("retained byte budget")
-            prefix = [s for s in old["spans"] if s[1] <= start]
-            page = False
+            start = window_start(segments, old, end, options["want"])
+            prefix, page = [], True
         else:
-            start = old["end"]
-            prefix = old["spans"]
-            page = False
+            if size-old["start"] > LIMIT:
+                raise ValueError("retained history exceeds 32 MiB; reopen recent history to continue")
+            if full:
+                reconciling = True
+            mismatch = verify_spans(segments, old, full)
+            if mismatch is not None:
+                reconciling = True
+                # Full reconciliation of the affected suffix. If an auto boundary
+                # changed, check *every* retained chunk before keeping a prefix.
+                if not full:
+                    mismatch = verify_spans(segments, old, True)
+                start = mismatch
+                # An overwritten newline can straddle a receipt boundary. Re-read
+                # from a known retained boundary, never parse a record fragment.
+                while start > old["start"] and not boundary(segments, start):
+                    start = next(lo for lo, hi, *_ in old["spans"] if hi == start)
+                if not boundary(segments,start):
+                    start=align_before(segments,start)
+                if end-start>LIMIT:
+                    raise ValueError("retained byte budget")
+                prefix = [s for s in old["spans"] if s[1] <= start]
+                page = False
+            else:
+                start = old["end"]
+                prefix = old["spans"]
+                page = False
     raw = raw_range(segments, start, end)
-    out = projection(raw, start, end, source)
     new_spans = spans(raw, start)
+    if not page and options.get("allowWindow") is True and size > old["end"] and sum(s[3] for s in prefix+new_spans) > WINDOW_ROWS:
+        reconciling = True
+        start = window_start(segments, old, end, options["want"])
+        prefix, page, rolling = [], True, True
+        raw = raw_range(segments, start, end)
+        new_spans = spans(raw, start)
+    out = projection(raw, start, end, source)
     if not page and prefix and new_spans and prefix[-1][1]-prefix[-1][0] + len(raw) <= CHUNK and prefix[-1][3] + raw.count(b"\n") <= 128:
         # Coalesce a succession of small appends into a bounded receipt.
         lo, hi, h, _ = prefix[-1]
@@ -607,7 +647,7 @@ def read_sample(file, options):
     if not unchanged(observed, file) or source and (not same_processes(source)):
         raise ValueError("recording changed during sample")
     if page:
-        header = "P %d %d %s %s %d" % (start, end, history, ident, size)
+        header = ("W" if rolling else "P") + " %d %d %s %s %d" % (start, end, history, ident, size)
     else:
         header = "T %d %d %d %s" % (size, start, end, ident)
     wire = header.encode()+b"\n"+out+b"#receipt\t"+json.dumps(receipt,separators=(",",":")).encode()+b"\n#done\n"
@@ -640,7 +680,7 @@ finally:
 const FAST_APPEND = String.raw`
 import {openSync,closeSync,readSync,writeSync,fstatSync,statSync,realpathSync,readFileSync} from "node:fs";
 import {createHash} from "node:crypto";
-const LIMIT=16*1024*1024, CHUNK=256*1024;
+const LIMIT=${RETAINED_BYTES}, WINDOW=${WINDOW_BYTES}, WINDOW_ROWS=${WINDOW_ROWS}, CHUNK=256*1024;
 const hash=raw=>createHash("sha256").update(raw).digest("hex");
 const [file,request]=process.argv.slice(-2);
 let fd;
@@ -682,6 +722,7 @@ try{
     fd=openSync(file,"r");
     const observed=observe(file,fstatSync(fd,{bigint:true})),id=observed[1],size=observed[2];
     require(id===old.identity[0][1]&&(!source||source[6]===id)&&size>old.end&&size-old.end<=65536&&size-old.start<=LIMIT);
+    require(!options.allowWindow||size-old.start<=WINDOW);
     const metadata=old.identity[0][3];
     if(metadata){
         let bytes=raw(0,Math.min(size,4096)),nl=bytes.indexOf(10);
@@ -715,6 +756,7 @@ try{
     require(spans.length<=512);
     require(JSON.stringify(observed)===JSON.stringify(observe(file,fstatSync(fd,{bigint:true})))&&
         JSON.stringify(observed)===JSON.stringify(observe(file,statSync(file,{bigint:true})))&&realpathSync(file)===file&&current(source));
+    require(!options.allowWindow||spans.reduce((n,s)=>n+s[3],0)<=WINDOW_ROWS);
     const receipt={path:file,identity:old.identity,start:old.start,end:size,size,spans,observed:[observed]};
     const out="T "+size+" "+old.end+" "+size+" "+id+"\n"+projected.join("")+"#\t"+old.end+"\t"+msgs+"\t"+lines.length+"\n#receipt\t"+JSON.stringify(receipt)+"\n#done\n";
     if(options.trace)writeSync(2,JSON.stringify({producer:"bun-append",rawRangeBytes:checked,hashedRecords:last?.[3]??0,parsedRecords:lines.length})+"\n");
@@ -1949,7 +1991,7 @@ export function verifiedRecords(result, page, before = null, requireReceipt = fa
     const safe = n => Number.isSafeInteger(n) && n >= 0;
     if (typeof receipt.path!=="string"||!receipt.path.startsWith("/")||![receipt.start,receipt.end,receipt.size].every(safe) || receipt.start > start ||
         receipt.end < end || receipt.size !== size || receipt.start > receipt.end || receipt.end > size ||
-        receipt.end-receipt.start > 16*1024*1024 || !Array.isArray(receipt.identity) || !receipt.identity.length ||
+        receipt.end-receipt.start > RETAINED_BYTES || !Array.isArray(receipt.identity) || !receipt.identity.length ||
         receipt.identity.length > 128 || receipt.identity.at(-1)?.[1] !== head[4] ||
         !Array.isArray(receipt.spans) || receipt.spans.length > 512 ||
         !Array.isArray(receipt.observed) || receipt.observed.length !== receipt.identity.length) fail();
@@ -2086,7 +2128,7 @@ export const sameLogThread = (a,b) => !!a && !!b && [0,1,2,3,4,7,8].every(i=>a[i
 
 // Request a bounded snapshot, compare exact overlap, and retain only the
 // affected suffix of the projection. Caller still owns the publication fence.
-export async function recordedSample(log,state,{manual=false,replace=false,earlier=false,want=200,keep=2000}={}) {
+export async function recordedSample(log,state,{manual=false,replace=false,earlier=false,preserveHistory=false,want=200,keep=2000}={}) {
   // Capture only immutable reader fields before yielding to transport. A
   // close/route change must not mix its new arrays into a late old sample.
   const {path,start,end,records,conv,historyMode,byteReceipt,sourceReceipt,reconcileNeeded,retainStart}=state;
@@ -2095,7 +2137,7 @@ export async function recordedSample(log,state,{manual=false,replace=false,earli
   const source = state.sourceReceipt ?? null;
   const page = replace || state.start===null || !old;
   const op = earlier ? "earlier" : page ? "page" : manual || state.reconcileNeeded ? "reconcile" : "tail";
-  const options = {op,source,old:page&&!earlier?null:old,want,
+  const options = {op,source,old:page&&!earlier?null:old,want,allowWindow:!page&&!earlier&&!preserveHistory,
     ...(earlier?{before:state.start}:{}),
     ...(replace&&state.retainStart!=null?{retainStart:state.retainStart}:{})};
   const args=["receipt",state.path,JSON.stringify(options)];
@@ -2123,16 +2165,19 @@ export async function recordedSample(log,state,{manual=false,replace=false,earli
     error.reconcile=String(response.stdout).startsWith("partial reconcile");
     throw error;
   }
-  const decoded=verifiedRecords(response,page||earlier,earlier?state.start:null,true);
+  const windowed=String(response?.stdout).startsWith("W ");
+  if(windowed&&!options.allowWindow)throw Error("Unexpected history window replacement.");
+  const decoded=verifiedRecords(windowed?{...response,stdout:"P "+response.stdout.slice(2)}:response,page||earlier||windowed,earlier?state.start:null,true);
   const {head,receipt}=decoded;
-  const from=Number(head[page||earlier?1:2]);
+  const from=Number(head[page||earlier||windowed?1:2]);
   if (receipt.path!==state.path || source && (receipt.identity.at(-1)?.[0]!==state.path||receipt.identity.at(-1)?.[1]!==source[6])) throw Error("Recording changed during the read.");
-  const rewritten=!page&&!earlier&&from<state.end;
-  if (!page&&!earlier && (!old || from>state.end ||
+  if(windowed&&(!old||receipt.start<=old.start||receipt.end<old.end||JSON.stringify(receipt.identity)!==JSON.stringify(old.identity)))throw Error("Recording changed during history window advance.");
+  const rewritten=!page&&!earlier&&!windowed&&from<state.end;
+  if (!page&&!earlier&&!windowed && (!old || from>state.end ||
       from<old.start&&(receipt.start!==from||old.start-from>256*1024) ||
       JSON.stringify(receipt.identity)!==JSON.stringify(old.identity))) throw Error("Recorded conversation changed during the read.");
   if (earlier && (!old || JSON.stringify(receipt.identity)!==JSON.stringify(old.identity))) throw Error("Earlier history changed.");
-  let all=page&&!earlier?decoded.records:earlier?[...decoded.records,...state.records]:
+  let all=(page&&!earlier)||windowed?decoded.records:earlier?[...decoded.records,...state.records]:
     rewritten?[...state.records.filter(r=>r.off<from),...decoded.records]:
     decoded.records.length?[...state.records,...decoded.records]:state.records;
   // Drop whole verified chunks, never the middle of a record or hash range.
@@ -2168,9 +2213,9 @@ export async function recordedSample(log,state,{manual=false,replace=false,earli
     if(equal)all=before;
   }
   return {records:all,changed:all!==before||!state.conv,
-    rewritten,from,byteReceipt:retained,start:retained.start,end:retained.end,
-    logIdentity:head[4],historyMode:page&&!earlier?head[3]:state.historyMode,
-    verifyFull:manual||op==="reconcile"||earlier||page||rewritten};
+    rewritten,windowed,from,byteReceipt:retained,start:retained.start,end:retained.end,
+    logIdentity:head[4],historyMode:(page&&!earlier)||windowed?head[3]:state.historyMode,
+    verifyFull:manual||op==="reconcile"||earlier||page||rewritten||windowed};
 }
 
 // Recheck the sampled bytes after cooperative reconstruction, not merely the

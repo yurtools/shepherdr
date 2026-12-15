@@ -89,11 +89,11 @@ const inside = (path: string, dir: string) => {
 const paths_new = () => P.pathsFrom(HOME, P.roots(HOME, process.env, process.platform === "darwin"), true);
 
 /** A file to write under Herdr's or Shepherdr's homes: a test is refused anything in the person's real
- *  ~/.config/herdr-app, ~/.herdr or Shepherdr's own folders (test/preload.ts points them away), so no import order can
+ *  ~/.config/herdr-app, ~/.config/herdr-core, ~/.herdr or Shepherdr's own folders, so no import order can
  *  have a test write their data. */
 export function writable(path: string): string {
   const r = paths_new().roots;
-  if (underTest() && [REAL_APP, REAL_HERDR, r.config, r.data, r.state].some((d) => inside(path, d))) throw new Error(`A test may not write the real ${path}.`);
+  if (underTest() && [REAL_APP, join(HOME, ".config", "herdr-core"), REAL_HERDR, r.config, r.data, r.state].some((d) => inside(path, d))) throw new Error(`A test may not write the real ${path}.`);
   return path;
 }
 

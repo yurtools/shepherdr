@@ -62,6 +62,24 @@ class SpaceInstructions(unittest.TestCase):
   self.assertIn('/tools/b.md',worker)
   self.assertNotIn('/tools/review.md',worker)
 
+ def test_tooling_uses_the_edited_guide_metadata_and_configured_descriptions(self):
+  guide=self.root/prompts.TOOLING_DIRECTORY/'SKILL.md'
+  guide.parent.mkdir(parents=True)
+  guide.write_text('---\nname: shepherdr\ndescription: >-\n  Use for your assigned\n  review procedure.\n---\nPrivate guide body.\n')
+  self.cfg['spaces']['a']['tooling']=[
+   {'name':'Build', 'path':'/tools/build.md', 'description':'Check the build.', 'roles':['worker']},
+  ]
+  with patch.object(prompts,'HOME',str(self.root)):
+   worker=prompts.tooling_block('worker','a',cfg=self.cfg)
+   reviewer=prompts.tooling_block('reviewer','a',cfg=self.cfg)
+   self.assertIn('"description": "Use for your assigned review procedure."',worker)
+   self.assertIn('"description": "Use for your assigned review procedure."',reviewer)
+   self.assertIn('"description": "Check the build."',worker)
+   self.assertNotIn("Check the build.",reviewer)
+   self.assertNotIn("Private guide body.",worker)
+   guide.write_text('---\ndescription: Follow the updated review procedure.\n---\n')
+   self.assertIn("Follow the updated review procedure.", prompts.tooling_block('worker','a',cfg=self.cfg))
+
  def test_resume_hook_only_refreshes_the_managed_roles_tooling(self):
   self.cfg['spaces']['a']['tooling']=[{'name':'Worker only','path':'/tools/worker.md','roles':['worker']}]
   labels={'herdr.role':'worker','herdr.task.space':'a'}

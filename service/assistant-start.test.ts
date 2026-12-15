@@ -73,12 +73,15 @@ test('a web-started Assistant receives global instructions followed by the space
 test("a linked web Assistant gets its owner's built-in and applicable skill paths in its first message", async () => {
   const { hub, home, calls, made } = machine(["claude"]);
   const settingsDir = join(home, ".herdr");
+  const guideDir = join(home, ".config/herdr-core/tooling/shepherdr");
+  mkdirSync(guideDir, { recursive: true });
+  writeFileSync(join(guideDir, "SKILL.md"), "---\ndescription: Use the owner’s Shepherdr procedures.\n---\n");
   mkdirSync(settingsDir, { recursive: true });
   writeFileSync(join(settingsDir, "shepherdr.json"), JSON.stringify({
     everywhere: { tooling: [{ name: "Everywhere guide", path: "~/guides/everywhere.md" }] },
     spaces: {
       project: { tooling: [
-        { name: "Project guide", path: "~/guides/project.md", roles: ["coordinator"] },
+        { name: "Project guide", path: "~/guides/project.md", description: "Use for project coordination.", roles: ["coordinator"] },
         { name: "Worker guide", path: "~/guides/worker.md", roles: ["worker"] },
       ] },
       other: { tooling: [{ name: "Other guide", path: "~/guides/other.md" }] },
@@ -89,6 +92,8 @@ test("a linked web Assistant gets its owner's built-in and applicable skill path
   expect(t.words).toContain(join(home, ".config/herdr-core/tooling/shepherdr/SKILL.md"));
   expect(t.words).toContain(join(home, "guides/everywhere.md"));
   expect(t.words).toContain(join(home, "guides/project.md"));
+  expect(t.words).toContain('"description": "Use the owner’s Shepherdr procedures."');
+  expect(t.words).toContain('"description": "Use for project coordination."');
   expect(t.words).not.toMatch(/Worker guide|Other guide/);
   expect(made()[0]).toContain(t.words);
   expect(calls.find(c => c.argv.includes("--tooling-only"))).toMatchObject({ on: "destination" });

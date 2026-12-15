@@ -1108,6 +1108,7 @@ export interface TriggerRow {
 export interface ToolingEntry {
   name: string
   path: string
+  description?: string
   roles?: string[]
 }
 

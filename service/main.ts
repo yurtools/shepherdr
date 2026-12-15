@@ -678,6 +678,13 @@ async function doAction(body: any): Promise<Response> {
     try { return json({ ok: true, text: settings.template(body.role, typeof body.text === "string" ? body.text : undefined) }); }
     catch (err) { return json({ ok: false, error: (err as Error).message }); }
   }
+  if (body?.type === "tooling-guide" && typeof body.page === "string") {
+    try {
+      if (body.text === undefined) return json({ ok: true, text: settings.toolingGuide(body.page) });
+      if (typeof body.text !== "string" || typeof body.expected !== "string") throw new Error("Read the guide before saving edits.");
+      return json({ ok: true, text: settings.toolingGuide(body.page, { text: body.text, expected: body.expected }) });
+    } catch (err) { return json({ ok: false, error: (err as Error).message }); }
+  }
   if (body?.type === "limits-check") { await machines.checkNow(); return json({ ok: true }); }
   if (body?.type === "secrets-move") {
     // Settings › Secrets › Kept on: the vault moves (shepherdr secrets move-to); the page sees it as it goes

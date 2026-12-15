@@ -4,10 +4,10 @@ import {spaceInstructions} from '../core/instructions.js';
 // keeping everything else in it. The window's settings read the file when they open; herdr-task reads it each time.
 // Levels as the window's scopes: Everywhere ("everywhere"), a space ("spaces"[its id], with its repo folder, which is
 // how herdr-task finds it), and for the Machines page each machine ("machines"[its name, "local" here]).
-import { existsSync, readFileSync, renameSync, watch, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, rmSync, watch, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { dirname, join } from "node:path";
-import { HOME, settingsFile, where, writableSettings } from "./paths.ts";
+import { HOME, settingsFile, where, writable, writableSettings } from "./paths.ts";
 import * as C from "../core/settings.js";
 import { PUSH, pushBody } from "../core/settings-mirror.js";
 import * as M from "../core/machines.js";
@@ -25,6 +25,7 @@ const AP = APc as any;
 export type PilotEverywhere = { every: string | null; events: string[]; words: string; trigger?: string };
 const { HOLD } = M as any;
 const TEMPLATES = join(HOME, ".config", "herdr-core", "templates");
+const TOOLING_GUIDES = join(HOME, dirname(TOOLING.path.slice(2)));
 const HOME_ROUND = join(where().tasks, ".home.json");
 const LOCAL = "local";
 const { SERVE } = HC as any;
@@ -89,6 +90,8 @@ export class Settings {
   private host = LOCAL;
   private machineNames: string[] = [];
   private listeners = new Set<() => void>();
+
+  constructor(private readonly guideDirectory = TOOLING_GUIDES) {}
 
   on(fn: () => void) { this.listeners.add(fn); return () => this.listeners.delete(fn); }
 
@@ -418,6 +421,22 @@ export class Settings {
     return text;
   }
 
+  toolingGuide(page: string, update?: { text: string; expected: string }) {
+    if (!C.TOOLING.pages.some(({ file }) => file === page)) throw new Error("Unknown Shepherdr guide page.");
+    const file = join(this.guideDirectory, page);
+    const current = readFileSync(file, "utf8");
+    if (!update || update.text === current) return current;
+    if (current !== update.expected) throw new Error("The guide changed while you were editing. Copy your edits, then reopen the page.");
+    const next = `${writable(file)}.${randomUUID()}.tmp`;
+    try {
+      writeFileSync(next, update.text, { mode: 0o600, flag: "wx" });
+      renameSync(next, file);
+    } finally {
+      rmSync(next, { force: true });
+    }
+    return update.text;
+  }
+
   /** A row changed on the web, at a level ("all", a space's id, "m:<machine>"): its new words, written as the value
    *  the file keeps. null: back to what it follows. scope: the space's name, machine and repo folder (herdr-task
    *  finds a space's settings by its folder). */
@@ -478,9 +497,14 @@ export class Settings {
         if (Object.keys(m).length) layer.machine = m; else delete layer.machine;
       }
       if (machine && !Object.keys(layer).length) delete next.machines[machine];
-    } else if (key === "tooling.add" || key === "tooling.remove") {
+    } else if (key === "tooling.add" || key === "tooling.remove" || key === "tooling.edit") {
       let entry: ToolingEntry | null = null;
-      try { if (word !== null) entry = toolingEntry(JSON.parse(word)); } catch {}
+      let previous: ToolingEntry | null = null;
+      try {
+        const value = word === null ? null : JSON.parse(word);
+        entry = toolingEntry(key === "tooling.edit" ? value?.entry : value);
+        if (key === "tooling.edit") previous = toolingEntry(value?.previous);
+      } catch {}
       if (!entry || entry.path === TOOLING.path) throw new Error("Enter a skill name and an absolute or ~/ path to a Markdown file.");
       const { path } = entry;
       const own: ToolingEntry[] = toolingOwn(file, space);
@@ -491,11 +515,18 @@ export class Settings {
           throw new Error("This path is already added at this level.");
         }
         put("tooling", null, [...own, entry]);
-      } else {
+      } else if (key === "tooling.remove") {
         if (!match) return;
         if (JSON.stringify(match) !== JSON.stringify(entry)) throw new Error("This entry changed. Reload Settings and try again.");
         const remaining = own.filter((skill) => skill.path !== path);
         put("tooling", null, remaining.length ? remaining : null);
+      } else {
+        if (!previous || previous.path === TOOLING.path) throw new Error("Open the skill and try again.");
+        const index = own.findIndex((skill) => skill.path === previous.path);
+        if (JSON.stringify(match) === JSON.stringify(entry) && (index < 0 || own[index].path === path)) return;
+        if (JSON.stringify(own[index]) !== JSON.stringify(previous)) throw new Error("This entry changed. Reload Settings and try again.");
+        if (path !== previous.path && match) throw new Error("This path is already added at this level.");
+        put("tooling", null, own.map((skill, i) => i === index ? entry : skill));
       }
     } else if (choice) {
       const [, , , choices] = choice;

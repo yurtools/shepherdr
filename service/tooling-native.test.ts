@@ -5,6 +5,7 @@ import { fakeHerdr } from "./fake-herdr";
 const space = { id: "project-space", name: "Project", folder: "/project" };
 const theme = new Proxy({}, { get: () => "#000000" });
 let saved = "{}";
+const overlays: unknown[] = [];
 
 mock.module("gpui-kit", () => fakeGpuiKit());
 mock.module("gpui-base", () => fakeGpuiBase({
@@ -19,6 +20,7 @@ mock.module("herdr", () => fakeHerdr({
   machines: () => [],
   exec: async () => ({ code: 1, stdout: "", stderr: "" }),
   theme: () => theme,
+  openOverlay: (overlay: unknown) => { overlays.push(overlay); },
   readTextFile: async () => saved,
   writeTextFile: async (_path: string, contents: string) => { saved = contents; },
 }));
@@ -47,6 +49,10 @@ test("Tooling saves skills at both levels and protects the built-in and inherite
   expect(view.shows("tooling")).toBe(true);
   render();
   expect(byId("tooling-remove-0")).toBeUndefined();
+  await click("tooling-guide-SKILL.md");
+  expect(overlays.at(-1)).toMatchObject({ mod: "coordinator", props: {
+    view: "instructions", toolingPage: "SKILL.md", file: "/nonexistent-home/.config/herdr-core/tooling/shepherdr/SKILL.md",
+  } });
 
   await click("tooling-add");
   view.tooling.edit.name.set_value("Build");
@@ -57,6 +63,10 @@ test("Tooling saves skills at both levels and protects the built-in and inherite
   view.tooling.edit.path.set_value("~/skills/build/SKILL.md");
   await click("tooling-save");
   expect(JSON.parse(saved).everywhere.tooling).toEqual([{ name: "Build", path: "~/skills/build/SKILL.md" }]);
+  await click("tooling-edit-1");
+  view.tooling.edit.description.set_value("Run the project's build checks.");
+  await click("tooling-save");
+  expect(JSON.parse(saved).everywhere.tooling[0].description).toBe("Run the project's build checks.");
 
   view.scope = space.id;
   view.tooling = {};
@@ -64,6 +74,9 @@ test("Tooling saves skills at both levels and protects the built-in and inherite
   render();
   expect(byId("tooling-remove-0")).toBeUndefined();
   expect(byId("tooling-remove-1")).toBeUndefined();
+  expect(byId("tooling-edit-1")).toBeUndefined();
+  await click("tooling-guide-review.md");
+  expect(overlays.at(-1)).toMatchObject({ props: { file: "/nonexistent-home/.config/herdr-core/tooling/shepherdr/review.md" } });
   await click("tooling-add");
   view.tooling.edit.name.set_value("Review");
   view.tooling.edit.path.set_value("/project/skills/review/SKILL.md");

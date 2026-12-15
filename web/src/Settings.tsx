@@ -17,7 +17,7 @@ import * as STc from '@core/settings.js'
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 const ST = STc as any
 import { useEffect, useLayoutEffect, useRef, useState, type ComponentType, type FC, type ReactNode } from 'react'
-import { machineName, type SettingRow, type SettingSection, type Snapshot, type ToolingRow } from '@shared/types.ts'
+import { machineName, type SettingRow, type SettingSection, type Snapshot, type ToolingEntry, type ToolingRow } from '@shared/types.ts'
 import { useCopy } from './copy.ts'
 import { act, getState, registry, setUI, useSnap, useUI, type UI } from './kernel.ts'
 // Autopilot's schedule words (Custom…, its example), the window's: core/autopilot.js
@@ -703,32 +703,57 @@ function ToolingPage({ entries, everywhere, phone, set, refused, clear }: {
 }) {
   const [name, setName] = useState('')
   const [path, setPath] = useState('')
+  const [description, setDescription] = useState('')
   const [roles, setRoles] = useState(allToolingRoles)
+  const [previous, setPrevious] = useState<ToolingEntry | null>(null)
   const [busy, setBusy] = useState(false)
   const editable = everywhere ? 'everywhere' : 'space'
-  const error = refused('tooling.add') || refused('tooling.remove')
+  const editKey = previous ? 'tooling.edit' : 'tooling.add'
+  const error = refused(editKey) || refused('tooling.remove')
   const input = clsx(field, 'h-10 w-full rounded-row px-3 text-sm')
 
-  const change = async (op: 'add' | 'remove', value: string) => {
+  const change = async (op: 'add' | 'edit' | 'remove', value: string) => {
     clear('tooling.add')
+    clear('tooling.edit')
     clear('tooling.remove')
     setBusy(true)
     try { return await set(`tooling.${op}`, value) }
     finally { setBusy(false) }
   }
 
+  const populate = (entry: ToolingEntry | null) => {
+    setPrevious(entry)
+    setName(entry?.name ?? '')
+    setPath(entry?.path ?? '')
+    setDescription(entry?.description ?? '')
+    setRoles(entry?.roles ?? allToolingRoles)
+    clear('tooling.edit')
+    clear('tooling.add')
+  }
+
   return <>
     <dl className={phone ? card : undefined}>
-      {entries.map(({ name, path, roles, source }) => (
-        <div key={`${source}:${path}`} className={rowLook(phone)}>
+      {entries.map(({ source, ...entry }) => (
+        <div key={`${source}:${entry.path}`} className={rowLook(phone)}>
           <dt className="flex min-w-0 flex-col gap-0.5">
-            <span className="break-words font-medium">{name}</span>
-            <Small className="[overflow-wrap:anywhere]">{path}</Small>
-            <Small>{roles?.length ? toolingRoles.filter((role) => roles.includes(role.id)).map((role) => role.title).join(', ') : 'All roles'}</Small>
+            <span className="break-words font-medium">{entry.name}</span>
+            <Small className="[overflow-wrap:anywhere]">{entry.path}</Small>
+            <Small>{entry.roles?.length ? toolingRoles.filter((role) => entry.roles?.includes(role.id)).map((role) => role.title).join(', ') : 'All roles'}</Small>
+            {entry.description ? <Small className="text-pretty">{entry.description}</Small> : null}
+            {source === 'built-in' ? <div className="flex flex-wrap items-center gap-1">
+              <Small>View or edit guide</Small>
+              {ST.TOOLING.pages.map(({ file, title }: { file: string; title: string }) =>
+                <Ghost key={file} type="button" aria-label={`View or edit Shepherdr guide · ${title}`}
+                  onClick={() => openRole({ kind: 'guide', page: file, title: `Shepherdr guide · ${title}` })}>{title}</Ghost>
+              )}
+            </div> : null}
           </dt>
           <dd className="shrink-0">
             {source === editable
-              ? <Ghost type="button" disabled={busy} aria-label={`Remove ${name}`} onClick={() => void change('remove', JSON.stringify({ name, path, roles }))}>Remove</Ghost>
+              ? <span className="flex flex-wrap justify-end gap-1">
+                <Ghost type="button" disabled={busy} aria-label={`Edit ${entry.name}`} onClick={() => populate(entry)}>Edit</Ghost>
+                <Ghost type="button" disabled={busy} aria-label={`Remove ${entry.name}`} onClick={() => void change('remove', JSON.stringify(entry))}>Remove</Ghost>
+              </span>
               : <Small>{source === 'built-in' ? 'Built-in' : 'Inherited from Everywhere'}</Small>}
           </dd>
         </div>
@@ -736,16 +761,18 @@ function ToolingPage({ entries, everywhere, phone, set, refused, clear }: {
     </dl>
     <form className={clsx('flex flex-col gap-3', phone && 'px-4')} onSubmit={async (event) => {
       event.preventDefault()
-      if (!await change('add', JSON.stringify({ name, path, roles }))) return
-      setName('')
-      setPath('')
-      setRoles(allToolingRoles)
+      const entry = { name, path, description, roles }
+      if (await change(previous ? 'edit' : 'add', JSON.stringify(previous ? { previous, entry } : entry))) populate(null)
     }}>
       <label className="flex flex-col gap-1 text-sm">Skill name
-        <input className={input} value={name} required onChange={(e) => { setName(e.target.value); clear('tooling.add') }} />
+        <input className={input} value={name} required onChange={(e) => { setName(e.target.value); clear(editKey) }} />
       </label>
       <label className="flex flex-col gap-1 text-sm">Markdown file path
-        <input className={input} value={path} required onChange={(e) => { setPath(e.target.value); clear('tooling.add') }} placeholder="~/skills/example/SKILL.md" spellCheck={false} autoCapitalize="off" />
+        <input className={input} value={path} required onChange={(e) => { setPath(e.target.value); clear(editKey) }} placeholder="~/skills/example/SKILL.md" spellCheck={false} autoCapitalize="off" />
+      </label>
+      <label className="flex flex-col gap-1 text-sm">{ST.TOOLING.descriptionLabel} (optional)
+        <input className={input} value={description} maxLength={ST.TOOLING.descriptionLimit} placeholder={ST.TOOLING.descriptionPlaceholder}
+          onChange={(e) => { setDescription(e.target.value); clear(editKey) }} />
       </label>
       <fieldset className="flex flex-wrap gap-x-4 gap-y-1">
         <legend className="mb-1 text-sm">Available to</legend>
@@ -760,7 +787,10 @@ function ToolingPage({ entries, everywhere, phone, set, refused, clear }: {
         ))}
       </fieldset>
       {error ? <Small role="status" className="text-need-fg!">{error}</Small> : null}
-      <Ghost type="submit" className="self-start" disabled={busy || !name.trim() || !path.trim() || !roles.length}>Add skill</Ghost>
+      <div className="flex items-center gap-2">
+        <Ghost type="submit" disabled={busy || !name.trim() || !path.trim() || !roles.length}>{previous ? 'Save changes' : 'Add skill'}</Ghost>
+        {previous ? <Ghost type="button" disabled={busy} onClick={() => populate(null)}>Cancel</Ghost> : null}
+      </div>
     </form>
   </>
 }

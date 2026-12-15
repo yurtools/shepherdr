@@ -161,7 +161,7 @@ def manifest():
         for name in sorted(names):
             path = os.path.join(directory, name)
             if name.endswith(".md") and os.path.isfile(path) and not os.path.islink(path):
-                add(os.path.relpath(path, HOME), _read(path), 0o644, [path])
+                add(os.path.relpath(path, HOME), _read(path), 0o644, [path], protect=True)
     h = hashlib.sha256()
     for f in sorted(files, key=lambda f: f["path"]):
         h.update(f"{f['path']} {f['sha']} {f['mode']}\n".encode())

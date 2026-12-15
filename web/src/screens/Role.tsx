@@ -6,7 +6,7 @@ import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
 import type { AgentPick, ModelMenus, SettingRow } from '@shared/types.ts'
 import { act, useSnap } from '../kernel.ts'
 import { ModelList } from '../restart.tsx'
-import { CheckIcon, DownIcon, ic, Menu, MenuItem, MenuLabel, MenuSeparator, MenuSwitch, ModeIcon, NextIcon, Primary, SpeedIcon, Tab, Tabs, TextBox } from '../ui.tsx'
+import { CheckIcon, DownIcon, Ghost, ic, Menu, MenuItem, MenuLabel, MenuSeparator, MenuSwitch, ModeIcon, NextIcon, Primary, SpeedIcon, Tab, Tabs, TextBox } from '../ui.tsx'
 import * as AG from '@core/agents.js'
 import * as ST from '@core/settings.js'
 
@@ -17,7 +17,9 @@ const { MODEL_MENU, chooseModel, modelLabel } = ST as unknown as {
   modelLabel: (menus: ModelMenus['menus'] | undefined, sel: AgentPick | null | undefined) => string
 }
 
-type Open = { kind: 'file'; role: string; title: string; file: string } | null
+type FileTarget = { kind: 'file'; role: string; title: string; file: string }
+  | { kind: 'guide'; page: string; title: string }
+type Open = FileTarget | null
 let open: Open = null
 const listeners = new Set<() => void>()
 const tell = () => { for (const f of listeners) f() }
@@ -27,7 +29,7 @@ const close = () => { open = null; tell() }
 export function RoleSheet() {
   const o = useSyncExternalStore((f) => { listeners.add(f); return () => listeners.delete(f) }, () => open)
   if (!o) return null
-  return <FileSheet key={o.role} o={o} />
+  return <FileSheet key={o.kind === 'guide' ? o.page : o.role} o={o} />
 }
 
 /** the agents on offer here (read once, as the window's settings read them when they open) */
@@ -166,27 +168,41 @@ function ModelMenu({ start, levelKey,owner,up, onClose, save }: { start: AgentPi
 
 /** the instructions editor over Settings, as the window's (mods/coordinator's instructions view): its title and Done,
  *  the text saved shortly after typing stops (and on Done), and the role's note under it with "Saved." */
-function FileSheet({ o }: { o: Extract<Open, { kind: 'file' }> }) {
+function FileSheet({ o }: { o: FileTarget }) {
   const [saved, setSaved] = useState<string | null>(null)
   const [text, setText] = useState('')
   const [error, setError] = useState<string | null>(null)
   const [status, setStatus] = useState('')
+  const [saving, setSaving] = useState(false)
+  const inFlight = useRef(false)
   const later = useRef<ReturnType<typeof setTimeout>>(undefined)
   const shade = useRef<HTMLDivElement>(null)
+  const guide = o.kind === 'guide'
+  const target = o.kind === 'guide' ? { type: 'tooling-guide', page: o.page } : { type: 'template', role: o.role }
   const W = ST.INSTRUCTIONS as { title: string; done: string; saved: string; notSaved: (why: string) => string; notes: Record<string, string> }
   useEffect(() => {
-    act({ type: 'template', role: o.role } as never).then((r: any) => (r.ok === false ? setError(r.error) : (setSaved(r.text ?? ''), setText(r.text ?? ''))), (e: Error) => setError(e.message))
-  }, [o.role])
+    let active = true
+    act(target as never).then((r: any) => {
+      if (!active) return
+      if (r.ok === false) setError(r.error)
+      else { setSaved(r.text ?? ''); setText(r.text ?? '') }
+    }, (e: Error) => { if (active) setError(e.message) })
+    return () => { active = false; clearTimeout(later.current) }
+  }, [o])
   const save = async (t: string) => {
     clearTimeout(later.current)
-    if (saved === null || t === saved) return
-    const r: any = await act({ type: 'template', role: o.role, text: t } as never).catch((e: Error) => ({ ok: false, error: e.message }))
-    if (r?.ok === false) return setError(W.notSaved(r.error ?? 'it did not save'))
+    if (saved === null || t === saved) return true
+    if (guide && inFlight.current) return false
+    if (guide) { inFlight.current = true; setSaving(true) }
+    const r: any = await act({ ...target, text: t, ...(guide ? { expected: saved } : {}) } as never).catch((e: Error) => ({ ok: false, error: e.message }))
+    if (guide) { inFlight.current = false; setSaving(false) }
+    if (r?.ok === false) { setError(W.notSaved(r.error ?? 'it did not save')); return false }
     setSaved(t)
     setError(null)
     setStatus(W.saved)
+    return true
   }
-  const done = () => { void save(text).finally(close) }
+  const done = () => { void save(text).then((ok) => { if (ok || !guide) close() }) }
   useEffect(() => {
     const on = (e: KeyboardEvent) => { if (e.key === 'Escape') { e.preventDefault(); e.stopImmediatePropagation(); done() } }
     addEventListener('keydown', on, true)
@@ -197,17 +213,20 @@ function FileSheet({ o }: { o: Extract<Open, { kind: 'file' }> }) {
       <div role="dialog" aria-modal="true" aria-label={o.title} className="flex max-h-full w-full max-w-[760px] flex-col overflow-hidden rounded-box bg-bg shadow-dialog">
         <div className="flex h-11 shrink-0 items-center gap-3 border-b border-line pr-2 pl-4 phone:h-12">
           <h2 className="min-w-0 flex-1 truncate font-semibold">{o.title || W.title}</h2>
-          <Primary className="h-7! px-3! text-[0.8125rem] phone:h-9!" onClick={done}>{W.done}</Primary>
+          {guide && saved !== null && text !== saved ? <Ghost disabled={saving} onClick={close}>Cancel</Ghost> : null}
+          <Primary className="h-7! px-3! text-[0.8125rem] phone:h-9!" disabled={saving} onClick={done}>{saving ? 'Saving…' : W.done}</Primary>
         </div>
         {saved === null ? <p className={clsx('px-4 py-3', error ? 'text-need-fg' : 'text-fg3')}>{error ?? 'Reading…'}</p> : (
           <div className="h-[60dvh] min-h-0 overflow-y-auto overscroll-contain">
-            <TextBox label={o.title} value={text} spellCheck={false} autoFocus
-              onChange={(t) => { setText(t); setStatus(''); clearTimeout(later.current); later.current = setTimeout(() => void save(t), 600) }}
+            <TextBox label={o.title} value={text} spellCheck={false} autoFocus readOnly={saving}
+              onChange={(t) => { setText(t); setStatus(''); if (!guide) { clearTimeout(later.current); later.current = setTimeout(() => void save(t), 600) } }}
               className="block min-h-full w-full resize-none bg-transparent px-4 py-3 font-mono text-[0.8125rem]/5 outline-none phone:text-[0.875rem]/[1.375rem]" />
           </div>
         )}
         <div className="flex shrink-0 items-start gap-3 border-t border-line px-3 py-2 text-[0.75rem] phone:text-[0.8125rem]">
-          <p className="min-w-0 flex-1 text-pretty text-fg3">{W.notes[o.role] ?? W.notes.coordinator}</p>
+          <p className="min-w-0 flex-1 text-pretty text-fg3">{o.kind === 'guide'
+            ? o.page === 'SKILL.md' ? ST.TOOLING.overviewNote : ST.TOOLING.editNote
+            : W.notes[o.role] ?? W.notes.coordinator}</p>
           {error || status ? <p role="status" className={clsx('shrink-0', error ? 'text-need-fg' : 'text-fg3')}>{error ?? status}</p> : null}
         </div>
       </div>

@@ -76,16 +76,31 @@ export const TOOLING = {
   name: "Shepherdr",
   path: "~/.config/herdr-core/tooling/shepherdr/SKILL.md",
   description: "Skills are available on new agent launches. File paths are resolved on the machine running the agent.",
+  descriptionLimit: 240,
+  descriptionLabel: "Description",
+  descriptionPlaceholder: "When should an agent use this skill?",
+  editNote: "Shared by all roles and spaces on this machine. The guide is read when a procedure is needed.",
+  overviewNote: "Shared by all roles and spaces on this machine. The description at the top of this file appears in their Tooling lists.",
+  pages: [
+    { file: "SKILL.md", title: "Overview" },
+    { file: "planning.md", title: "Planning" },
+    { file: "tasks.md", title: "Tasks" },
+    { file: "review.md", title: "Review" },
+  ],
 };
 
 export function toolingEntry(entry) {
   if (typeof entry?.name !== "string" || typeof entry.path !== "string") return null;
   const name = entry.name.trim(), path = entry.path.trim();
+  if (entry.description !== undefined && typeof entry.description !== "string") return null;
+  const description = entry.description?.trim() ?? "";
   if (!name || name.length > 80 || path.length > 1024 ||
-      /[\x00-\x1f\x7f]/.test(name + path) || !/^~?\/.+\.md$/i.test(path)) return null;
+      description.length > TOOLING.descriptionLimit ||
+      /[\x00-\x1f\x7f]/.test(name + path + description) || !/^~?\/.+\.md$/i.test(path)) return null;
   if (entry.roles !== undefined && (!Array.isArray(entry.roles) || entry.roles.some((id) => !ROLES.some((role) => role.id === id)))) return null;
   const roles = ROLES.map(({ id }) => id).filter((id) => entry.roles?.includes(id));
-  return roles.length && roles.length < ROLES.length ? { name, path, roles } : { name, path };
+  return { name, path, ...(description ? { description } : {}),
+    ...(roles.length && roles.length < ROLES.length ? { roles } : {}) };
 }
 
 export function toolingOwn(file, scope) {

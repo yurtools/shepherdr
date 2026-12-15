@@ -14,7 +14,7 @@ import { TEXT, H, RADIUS, button as uiButton, heading, dialogFooter } from "./ui
 // Switch agent's words: core/menus.js (the web app's Switch agent reads the same).
 import { SWITCH_AGENT } from "./core/menus.js";
 // The instructions view's words (its note per role, Saved., Done): core/settings.js (the web app's editor reads the same).
-import { INSTRUCTIONS } from "./core/settings.js";
+import { INSTRUCTIONS, TOOLING } from "./core/settings.js";
 
 // The instructions view edits props.file (default: the assistant template); props.role picks its note.
 // Panes saved before the roles became templates name the old files: they open the templates.
@@ -24,7 +24,8 @@ const MOVED = () => ({ [`${TEMPLATES()}/coordinator.md`]: `${TEMPLATES()}/assist
 const FILE = () => { const f = props()?.file ?? `${TEMPLATES()}/assistant.md`; return MOVED()[f] ?? f; };
 const DIR = () => FILE().split("/").slice(0, -1).join("/");
 const NOTES = INSTRUCTIONS.notes;
-const NOTE = () => NOTES[props()?.role] ?? NOTES.coordinator;
+const NOTE = () => props()?.toolingPage === "SKILL.md" ? TOOLING.overviewNote
+  : props()?.toolingPage ? TOOLING.editNote : NOTES[props()?.role] ?? NOTES.coordinator;
 
 export default class Coordinator extends View {
   init(_props, cx) {

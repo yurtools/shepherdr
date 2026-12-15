@@ -8,6 +8,27 @@ from .settings import ASSISTANT_TEMPLATES, read_settings, TEMPLATES, bare
 ROLES=('coordinator','feature','worker','reviewer','planner')
 
 TOOLING_DIRECTORY = ".config/herdr-core/tooling/shepherdr"
+DESCRIPTION_LIMIT = 240
+
+
+def guide_description(path):
+    """Read the built-in skill's front matter, without adding its body to prompts."""
+    if not os.path.isfile(path):
+        return ""
+    try:
+        with open(path, encoding="utf-8") as guide:
+            front = re.match(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|$)", guide.read(4096), re.S)
+    except (OSError, UnicodeError):
+        return ""
+    desc = re.search(r"^description:[ \t]*([^\n]*)(\n(?:[ \t]+[^\n]*\n?)*)?", front[1], re.M) if front else None
+    if not desc:
+        return ""
+    value = desc[1].strip()
+    if value in (">", ">-", "|", "|-"):
+        value = desc[2] or ""
+    else:
+        value = value.strip("\"'")
+    return " ".join(value.split())[:DESCRIPTION_LIMIT]
 
 
 def space_layer(cfg, space, s=None):
@@ -35,7 +56,15 @@ def tooling_block(role, space, s=None, cfg=None):
     role = "coordinator" if role == "assistant" else role
     cfg = read_settings() if cfg is None else cfg
     built_in = os.path.join(HOME, TOOLING_DIRECTORY, "SKILL.md")
-    tools = {built_in: "Shepherdr"}
+    tools = {}
+
+    def add(name, path, description):
+        row = {"name": name, "path": path}
+        if isinstance(description, str) and description.strip():
+            row["description"] = " ".join(description.split())[:DESCRIPTION_LIMIT]
+        tools.setdefault(path, row)
+
+    add("Shepherdr", built_in, guide_description(built_in))
     for layer in (cfg.get("everywhere"), space_layer(cfg, space, s)):
         entries = layer.get("tooling") if isinstance(layer, dict) else None
         for entry in entries if isinstance(entries, list) else ():
@@ -51,15 +80,14 @@ def tooling_block(role, space, s=None, cfg=None):
                     or any(ord(char) < 32 or ord(char) == 127 for char in name + path)):
                 continue
             path = os.path.normpath(os.path.join(HOME, path[2:]) if path.startswith("~/") else path)
-            tools.setdefault(path, name.strip())
+            add(name.strip(), path, entry.get("description"))
     rows = "\n".join(
-        "- " + json.dumps({"name": name, "path": path}, ensure_ascii=False)
-        for path, name in tools.items()
+        "- " + json.dumps(row, ensure_ascii=False)
+        for row in tools.values()
     )
     return (
         "## Tooling\n\n"
-        "Use the built-in Shepherdr guide listed first for managed tasks, planning, reviews, progress, proof and recovery. "
-        "Read the procedure for your role when it applies. Open additional guides only when relevant. "
+        "Use the descriptions to find guides relevant to your work. Read the procedure for your role when it applies. "
         "Follow your role, the resolved settings, exact task or revision and current authorization. "
         "Answer routine questions directly. The files below are on the machine where you run.\n\n"
         + rows

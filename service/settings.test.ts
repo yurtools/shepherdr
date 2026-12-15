@@ -11,6 +11,18 @@ process.env.HERDR_TASK_SETTINGS = file;
 const { Settings } = await import("./settings.ts");
 const CORE: any = await import("../core/settings.js");
 
+test("the Tooling editor reads and saves only built-in guide pages and detects concurrent edits", () => {
+  const dir = mkdtempSync(join(tmpdir(), "shep-guide-"));
+  const page = join(dir, "planning.md");
+  writeFileSync(page, "# Planning\n");
+  const s = new Settings(dir);
+  expect(s.toolingGuide("planning.md")).toBe("# Planning\n");
+  expect(() => s.toolingGuide("../planning.md")).toThrow("Unknown Shepherdr guide page");
+  expect(s.toolingGuide("planning.md", { text: "# Custom planning\n", expected: "# Planning\n" })).toBe("# Custom planning\n");
+  expect(() => s.toolingGuide("planning.md", { text: "# Stale edit\n", expected: "# Planning\n" })).toThrow("changed while you were editing");
+  expect(readFileSync(page, "utf8")).toBe("# Custom planning\n");
+});
+
 test('web settings consume the complete assigned bundle and keep its role edits in Profiles', async () => {
   const previous = readFileSync(file);
   const scope = { id: 'peer/sp', name: 'Linked', machine: 'peer', folder: '/repo' };
@@ -93,16 +105,21 @@ test("Tooling edits own entries, with the built-in guide and Everywhere skills i
       { ...review, roles: ["planner", "reviewer"], source: "space" },
       { ...checks, source: "space" },
     ]);
+    const updated = { ...checks, description: "Run for changes to the build." };
+    second.set("tooling.edit", JSON.stringify({ previous: checks, entry: updated }), scope.id, scope);
+    second.set("tooling.edit", JSON.stringify({ previous: checks, entry: updated }), scope.id, scope);
+    expect(() => second.set("tooling.edit", JSON.stringify({ previous: checks, entry: { ...checks, description: "Stale edit" } }), scope.id, scope))
+      .toThrow("entry changed");
     expect(() => second.set("tooling.add", JSON.stringify({ ...checks, name: "Duplicate" }), scope.id, scope)).toThrow("already added");
     expect(() => second.set("tooling.add", JSON.stringify({ name: "Relative", path: "SKILL.md" }), scope.id, scope)).toThrow("Markdown file");
     expect(() => second.set("tooling.remove", JSON.stringify({ name: "Shepherdr", path: CORE.TOOLING.path }))).toThrow();
     second.set("tooling.remove", JSON.stringify(build), scope.id, scope);
     second.set("tooling.remove", JSON.stringify(review), scope.id, scope);
     second.set("tooling.remove", JSON.stringify(review), scope.id, scope);
-    expect(rows(scope.id)).toEqual([...rows("all")!, { ...checks, source: "space" }]);
+    expect(rows(scope.id)).toEqual([...rows("all")!, { ...updated, source: "space" }]);
     const saved = JSON.parse(readFileSync(file, "utf8"));
     expect(saved.everywhere).toEqual({ machine: { start_load: 2 }, tooling: [build] });
-    expect(saved.spaces[scope.id]).toEqual({ folder: "/repo", name: "Project", machine: "peer", tooling: [checks] });
+    expect(saved.spaces[scope.id]).toEqual({ folder: "/repo", name: "Project", machine: "peer", tooling: [updated] });
   } finally {
     writeFileSync(file, previous);
   }

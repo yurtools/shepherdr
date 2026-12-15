@@ -823,7 +823,7 @@ export default class ShepherdrSettings extends View {
         ? div().id(id).size(18).flex_none().flex().items_center().justify_center().border_1().rounded(4)
           .border_color(value ? t.accent : t.input).bg(value ? t.accent : t.background)
           .text_size(TEXT.label).text_color(t.accent_foreground).cursor_pointer()
-          .on_click((e, cx) => { e.stop_propagation(); pick(!value, e, cx); })
+          .on_click((e, cx) => { cx.stop_propagation(); pick(!value, e, cx); })
           .child(value ? "✓" : "")
         : choices === ONOFF ? toggleSwitch(id, value, pick) : segmented(id, choices, value, pick);
       return this.row(t, label, ABOUT[`${section}.${field}`], control, this.scoped(section, field));

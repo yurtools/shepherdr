@@ -10,7 +10,7 @@ import { taskOwner, featureTaskBinding, scopedTask, qualifyAddress } from "./cor
 import { inReviewScope } from "./core/review.js";
 import {projectFolder} from './project-folder.js';
 import { startRole, roleStart, featureTask, nativeAdmission } from './role-launch.js';
-import { appendLaunchContext, INSTRUCTION_ROLES } from './core/instructions.js';
+import { appendTooling, INSTRUCTION_ROLES } from './core/instructions.js';
 import {readShepherdr, shepherdrFor, featureSettings, closeAssistantPane} from './coordinator.js';
 import LinkedMarkdown from './linked-markdown.js';
 import { fencedParts, isMermaid, mermaidParts } from './core/chat-fences.js';
@@ -2043,7 +2043,7 @@ export default class Chat extends View {
     const machine = t.address.includes("/") ? t.address.split("/")[0] : null;
     let msg = lostMessage({ ref, template });
     if (role && INSTRUCTION_ROLES.includes(role)) {
-      msg = await appendLaunchContext(msg, argv => exec(argv[0], argv.slice(1), { on: machine, timeout: 5000 }), role, space);
+      msg = await appendTooling(msg, argv => exec(argv[0], argv.slice(1), { on: machine, timeout: 5000 }), role, space);
       if(!current())return false;
     }
     const mine = t.address === this.addr;

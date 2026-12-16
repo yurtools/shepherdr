@@ -24,7 +24,7 @@ export function appendInstructions(body, extra) {
  * @param {string | null} [space]
  * @param {string} [extra]
  */
-export async function appendLaunchContext(body, invoke, role, space = null, extra = '') {
+export async function appendTooling(body, invoke, role, space = null, extra = '') {
   const id = typeof space === 'string' ? space.split('/').at(-1) : null;
   const read = mode => invoke(['herdr-task', 'instructions', '--role', role, ...mode,
     ...(id ? ['--space', id] : [])]).catch(() => null);

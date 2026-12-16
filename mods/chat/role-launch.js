@@ -6,7 +6,7 @@ import { terminals } from './live.js';
 import * as agent from './agent.js';
 import { approvalArgv } from './approval.js';
 import { readShepherdr, shepherdrFor, featureSettings } from './coordinator.js';
-import { appendLaunchContext, spaceInstructions } from './core/instructions.js';
+import { appendTooling, spaceInstructions } from './core/instructions.js';
 import { cleanCommand } from './core/clean-env.js';
 import { asPerson } from './core/person.js';
 import { remoteTerminal, remoteConnection, foregroundKind, terminalStamp, REMOTE_UNREADY } from './core/remote-session.js';
@@ -90,7 +90,7 @@ export async function roleTemplate({ template, settings, space, role, folder }) 
   const argv = selected?.agent ? await approvalArgv(agent.argvFor(selected, { agent: null, argv: [] }).argv, space?.id, role, folder, machine) : null;
   const command = argv ? argv.map(quote).join(' ') : own;
   if (!instructions.trim() || !command) throw new Error(`The ${template} template has no launch command or instructions.`);
-  const body = await appendLaunchContext(instructions, argv => exec(argv[0], argv.slice(1), { ...on, timeout: 5000 }),
+  const body = await appendTooling(instructions, argv => exec(argv[0], argv.slice(1), { ...on, timeout: 5000 }),
     role, space?.id, spaceInstructions(config, space?.id, role));
   const name = `herdr-${template}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
   const launchCommand = cleanCommand(command);

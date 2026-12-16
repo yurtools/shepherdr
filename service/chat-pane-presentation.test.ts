@@ -236,7 +236,7 @@ test("a canceled admitted recovery preparation releases only its own unstarted c
 
 for(const boundary of ["template","tooling","admission"])test(`lost-session restart cannot launch after ${boundary} preparation crosses cover/reveal`,async()=>{
   const f=fixture(),c=f.chat;let writes=0;
-  const lost=new Function("assistant","readTextFile","home","lostMessage","INSTRUCTION_ROLES","appendLaunchContext","nativeAdmission","hc","shellWord","refusal","WORDS","sessionStarted","sessionFailed",`return ({${method("lostSession")}}).lostSession`)(
+  const lost=new Function("assistant","readTextFile","home","lostMessage","INSTRUCTION_ROLES","appendTooling","nativeAdmission","hc","shellWord","refusal","WORDS","sessionStarted","sessionFailed",`return ({${method("lostSession")}}).lostSession`)(
     ()=>true,async()=>{if(boundary==="template"){f.show(true);f.show(false);}return"fictional template";},()=>"/fictional",()=>"fictional handoff",
     ["coordinator"],async(_body: string, _invoke: unknown, role: string, space: string)=>{
       expect([role,space]).toEqual(["coordinator","fictional-space"]);

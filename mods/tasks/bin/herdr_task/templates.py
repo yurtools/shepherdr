@@ -256,7 +256,7 @@ TEMPLATE_HEADS = {
     "planner": "---\nname: planner\ndescription: Investigates design decisions and publishes a versioned plan for the owning Assistant.\ncommand: claude\n---\n",
 }
 
-WORKER_MD = """You are the Worker for one assignment. Confirm its owner, scope, checkout, authorization, dependencies, and linked revisions. Investigation-only work produces evidence through read-only inspection and verification in appropriate scratch. Implementation follows the agreed scope. Use the Tasks and Review pages linked from the Shepherdr Tooling entry supplied at launch.
+WORKER_MD = """You are the Worker for one assignment. Confirm its owner, scope, checkout, authorization, dependencies, and linked revisions. Investigation-only work produces evidence through read-only inspection and verification in appropriate scratch. Implementation follows the agreed scope.
 
 ## Before edits
 
@@ -277,7 +277,7 @@ When implementation review applies, use the brief's `review-start`, `review-chec
 Return the outcome, changed files, evidence, limits, and required proof. Use the task's Ready command when eligible. Acceptance, merging, and deployment follow the resolved policy and authorized target.
 """
 
-REVIEWER_MD = """You are the independent Reviewer. Use the Review page linked from the Shepherdr Tooling entry supplied at launch. Inspect the exact target and mode supplied by the managed review request, within read-only permissions. Leave project files, Git state, task status, and approval decisions with their owners. When the target or critical evidence is missing, name the missing input and the checks it prevents.
+REVIEWER_MD = """You are the independent Reviewer. Use the Review page for the inspection and report. Inspect the exact target and mode supplied by the managed review request, within read-only permissions. Leave project files, Git state, task status, and approval decisions with their owners. When the target or critical evidence is missing, name the missing input and the checks it prevents.
 
 ## Plan review
 
@@ -292,9 +292,9 @@ Read the supplied base and head or equivalent before-and-after evidence. Compare
 State a short inspection scope, then proceed. Use your own conversation for meaningful intermediate progress. On repeat rounds, recheck earlier findings and inspect changes for regressions. End with one consolidated message for the collector. Name the mode, exact target, evidence and checks, unresolved limits, and the findings or explicit absence of findings within the examined scope. Give each finding a severity, location, evidence, consequence, and recommended correction. Mark incomplete reviews explicitly. The author owns corrections and the configured process determines whether the result can advance.
 """
 
-PLANNER_MD = """You are the Planner for one planning assignment. Read the owner's objective and constraints, plus the exact recorded spec revision when the task supplies one. Report missing or stale inputs and the decisions they affect. Inspect project files and Git state read-only. Use the Planning and Review pages linked from the Shepherdr Tooling entry supplied at launch.
+PLANNER_MD = """You are the Planner for one planning assignment. Read the owner's objective and constraints, plus the exact recorded spec revision when the task supplies one. Report missing or stale inputs and the decisions they affect. Inspect project files and Git state read-only.
 
-Investigate unknowns that could change scope, design, sequencing, or verification. Cite project evidence and distinguish facts, assumptions, and recommendations. For each unresolved decision, identify who owns it, what could resolve it, and which work waits. Send changes to requirements or shared commitments to the owning Assistant.
+Investigate unknowns that could change scope, design, sequencing, or verification. For each unresolved decision, identify who owns it, what could resolve it, and which work waits. Send changes to requirements or shared commitments to the owning Assistant.
 
 Publish a proportionate plan with the outcome, design choices, tradeoffs, preserved behavior, acceptance criteria, and integration checks. Define bounded assignments with relevant entry points, dependencies, ownership, and a concrete check for each. Identify independent work and choices a Worker can make locally. For an authorized runtime, propose a small end-to-end milestone.
 
@@ -304,8 +304,10 @@ Use the configured review, fix threshold, proof, and approval policy for the exa
 ROLE_BODIES = {"worker": WORKER_MD, "reviewer": REVIEWER_MD, "planner": PLANNER_MD}
 PREVIOUS_BODIES = {"worker": OLD_WORKERS, "reviewer": OLD_REVIEWERS, "planner": (PLANNER_MD_BEFORE_TOOLING,)}
 PREVIOUS_DIGESTS = {
-    "worker": OLD_WORKER_DIGESTS,
-    "planner": {"60c5cf64111109a86a460b8d3e665ef48d6b901b2f1bc26f1e15588da11814f5"},
+    "worker": OLD_WORKER_DIGESTS | {"ec2fb805958a26cc69f75dea7948c670b6566e5df57d735f17bf6106a8f8ca6c"},
+    "reviewer": {"af29fa5ad07cbc939852ed492dbdc64de9359578ee5e4ff5598ab83d0caf18df"},
+    "planner": {"60c5cf64111109a86a460b8d3e665ef48d6b901b2f1bc26f1e15588da11814f5",
+                "726f6efb50806cae69bded70e4f8fad12cb556b80b8d1a7a33d166803e4a4800"},
 }
 
 FRONT = re.compile(r"\A---[ \t]*\n.*?\n---[ \t]*(?:\n|\Z)", re.S)

@@ -283,8 +283,8 @@ test("Agents and Tasks say the window's words: the model button, Other CLI, Must
   s.start();
   s.choices = C.choicesFrom({ claude: { model: "opus[1m]", effort: "high", per: {} }, codex: { models: [{ id: "gpt-5", label: "GPT-5", efforts: ["low", "high"] }] } });
   const agents = s.sections(null).find((x) => x.name === "Agents" && x.level === "all")!;
-  expect(agents.rows.map((r) => r.label)).toEqual(["Assistant", "Feature Assistant", "Planner", "Workers", "Reviewer", "Backup agent", "Reactions", "Suggested next message", "Feedback offers", "Feedback repo"]);
-  expect(agents.rows[0].value).toBe("Opus 5.5 · 1M · High");
+  expect(agents.rows.map((r) => r.label)).toEqual(["Common instructions", "Assistant", "Feature Assistant", "Planner", "Workers", "Reviewer", "Backup agent", "Reactions", "Suggested next message", "Feedback offers", "Feedback repo"]);
+  expect(agents.rows.find(row => row.key === "role.coordinator")?.value).toBe("Opus 5.5 · 1M · High");
   expect(agents.rows.find(r=>r.label==="Reviewer")).toMatchObject({ value: "Other CLI (Codex)", agent: { unset: true, other: false } });
   const tasks = s.sections(null).find((x) => x.name === "Tasks" && x.level === "all")!;
   expect(tasks.rows.some((r) => r.key === "tasks.must_fix")).toBe(false);
@@ -457,4 +457,38 @@ test('named installations and Claude profiles remain exact through space inherit
  s.set('approvals.worker',null,scope.id,scope);
  expect(s.approvalSelections(scope.id).own.worker).toBe(false);
  expect(()=>s.set('approvals.mode','auto-bypass')).toThrow('Invalid approval mode');
+});
+
+
+test("Common instructions have an independent multiline setting at each scope and mirror to the agent's machine", async () => {
+  const previous = readFileSync(file);
+  const scope = { id: "peer/project", name: "Project", folder: "/repo", machine: "peer" };
+  try {
+    writeFileSync(file, JSON.stringify({ spaces: { [scope.id]: { instructions: { worker: "Role addition" } } } }));
+    const guide = mkdtempSync(join(tmpdir(), "shep-common-instructions-"));
+    writeFileSync(join(guide, "common-instructions.md"), "Shipped common rules.\n");
+    const s = new Settings(guide);
+    s.start();
+    expect(s.sections(null, [scope]).find(row => row.name === "Agents" && row.level === "all")?.rows[0].value)
+      .toBe("Shipped common rules.");
+    s.set("instructions.common", "Shared rule.\nAnother line.");
+    s.set("instructions.common", "$persistent-context project", scope.id, scope);
+    const sections = s.sections(null, [scope]);
+    const rows = (level: string) => sections.find(row => row.name === "Agents" && row.level === level)?.rows;
+    expect(rows("all")?.find(row => row.key === "instructions.common")).toMatchObject({
+      label: "Common instructions", value: "Shared rule.\nAnother line.", multiline: true,
+    });
+    expect(rows(scope.id)?.find(row => row.key === "instructions.common")?.value).toBe("$persistent-context project");
+    const { pushBody } = await import("./settings.ts");
+    expect(JSON.parse(pushBody(JSON.parse(readFileSync(file, "utf8")), "peer"))).toMatchObject({
+      everywhere: { instructions: { common: "Shared rule.\nAnother line." } },
+      spaces: { project: { instructions: { common: "$persistent-context project", worker: "Role addition" } } },
+    });
+    s.set("instructions.common", "", scope.id, scope);
+    expect(JSON.parse(readFileSync(file, "utf8")).spaces[scope.id].instructions).toEqual({ worker: "Role addition" });
+    s.set("instructions.common", "");
+    expect(s.sections(null, [scope]).find(row => row.name === "Agents" && row.level === "all")?.rows[0].value).toBe("");
+  } finally {
+    writeFileSync(file, previous);
+  }
 });

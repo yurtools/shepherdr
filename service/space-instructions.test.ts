@@ -1,9 +1,9 @@
 import {expect,test,mock} from 'bun:test';
 import {fakeHerdr} from './fake-herdr';
-import {fakeGpuiBase,fakeGpuiKit} from './fake-gpui';
+import {built,byId,dispatch,fakeGpuiBase,fakeGpuiKit} from './fake-gpui';
 import {appendInstructions,spaceInstructions} from '../core/instructions.js';
-mock.module('herdr',()=>fakeHerdr({}));mock.module('gpui-kit',()=>fakeGpuiKit());mock.module('gpui-base',()=>fakeGpuiBase());
-const {flushSpaceInstructions}=await import('../mods/shepherdr-settings/space-instructions.js');
+mock.module('herdr',()=>fakeHerdr({theme:()=>({})}));mock.module('gpui-kit',()=>fakeGpuiKit());mock.module('gpui-base',()=>fakeGpuiBase());
+const {flushSpaceInstructions,resetSpaceInstructions,spaceInstructionButton,spaceInstructionEditor}=await import('../mods/shepherdr-settings/space-instructions.js');
 test('space instructions append to the latest global prompt and never replace or mutate its configuration',()=>{
  const cfg={everywhere:{coordinator:{agent:'codex',profile:'second'}},spaces:{a:{instructions:{coordinator:'Only A',feature:'Feature A'}},b:{instructions:{coordinator:'Only B'}}}};
  const before=JSON.stringify(cfg);expect(appendInstructions('GLOBAL ONE',spaceInstructions(cfg,'a','coordinator'))).toBe('GLOBAL ONE\n\n## Space-specific instructions\n\nOnly A\n');
@@ -32,4 +32,43 @@ test('Everywhere does not write a space instruction draft',async()=>{
 
 test('prompt saves preserve existing space metadata instead of recomputing the project folder',async()=>{
  const {v}=view();v.target=()=>{throw Error('must not replace existing metadata')};await flushSpaceInstructions(v);expect(v.cfg.spaces.a.folder).toBe('/correct/project');
+});
+
+
+test('the native common instruction entry edits Everywhere and the selected space independently', async () => {
+ const {v} = view();
+ const box = { draft: '', set_value(value: string) { this.draft = value }, value() { return this.draft }, focus() {} };
+ const role = { id: 'common', title: 'Common instructions' };
+ v.spacePrompts = { common: { box, saved: '', gen: 0 } };
+ v.defaultCommonInstructions = 'Shipped common rules';
+ v.scope = null;
+ resetSpaceInstructions(v);
+ built.length = 0;
+ spaceInstructionButton(v, role, {});
+ const button = byId('space-instructions-common');
+ expect(button).toBeDefined();
+ dispatch(button, 'on_click');
+ expect(v.promptOpen).toBe('common');
+ expect(box.value()).toBe('Shipped common rules');
+ spaceInstructionEditor(v, role, {});
+ expect(byId('space-instructions-editor-common')).toBeDefined();
+ box.set_value('Shared rules');
+ await flushSpaceInstructions(v);
+ expect(v.cfg.everywhere.instructions).toEqual({ common: 'Shared rules' });
+
+ v.scope = 'a';
+ resetSpaceInstructions(v);
+ expect(box.value()).toBe('');
+ box.set_value('$persistent-context project-a');
+ await flushSpaceInstructions(v);
+ expect(v.cfg.spaces.a.instructions).toEqual({ common: '$persistent-context project-a', reviewer: 'Keep reviewer' });
+ expect(v.cfg.everywhere.instructions).toEqual({ common: 'Shared rules' });
+ expect(v.cfg.spaces.b.instructions).toEqual({ coordinator: 'Other space' });
+ v.scope = null;
+ resetSpaceInstructions(v);
+ box.set_value('');
+ await flushSpaceInstructions(v);
+ resetSpaceInstructions(v);
+ expect(v.cfg.everywhere.instructions).toEqual({ common: '' });
+ expect(box.value()).toBe('');
 });

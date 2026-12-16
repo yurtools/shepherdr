@@ -320,7 +320,7 @@ def plan(k, rec, running):
         return None
     # Without a record, an Assistant starts as its template does: without the person's shell.
     message = lost_message(task_ref(k), template)
-    tooling = terminal_tooling(k)
+    tooling = terminal_tooling(k, fresh=True)
     if tooling:
         message += "\n\n" + tooling
     return ("fresh", [*argv, message], not (rec or {}).get("shell"))

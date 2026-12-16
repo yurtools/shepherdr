@@ -1,14 +1,16 @@
-"""Append-only space instructions; global templates are never modified here."""
+"""Compose role templates with common instructions, space additions and Tooling."""
 import hashlib
 import json
 import os
 import re
+from pathlib import Path
 from .base import Fail, HOME
 from .settings import ASSISTANT_TEMPLATES, read_settings, TEMPLATES, bare
 ROLES=('coordinator','feature','worker','reviewer','planner')
 
 TOOLING_DIRECTORY = ".config/herdr-core/tooling/shepherdr"
 DESCRIPTION_LIMIT = 240
+COMMON_DEFAULTS = "common-instructions.md"
 
 
 def guide_description(path):
@@ -46,9 +48,33 @@ def space_instructions(role, space, s=None, cfg=None):
     role='coordinator' if role=='assistant' else role
     if role not in ROLES:return ''
     cfg=read_settings() if cfg is None else cfg
-    values=space_layer(cfg, space, s).get('instructions')
-    value=values.get(role) if isinstance(values,dict) else None
-    return value.strip() if isinstance(value,str) else ''
+    return instruction_text(space_layer(cfg, space, s), role)
+
+
+def instruction_text(layer, key):
+    values = layer.get("instructions") if isinstance(layer, dict) else None
+    value = values.get(key) if isinstance(values, dict) else None
+    return value.strip() if isinstance(value, str) else ""
+
+
+def common_context(cfg, space, s=None):
+    everywhere = cfg.get("everywhere")
+    instructions = everywhere.get("instructions") if isinstance(everywhere, dict) else None
+    common = instructions.get("common") if isinstance(instructions, dict) else None
+    if not isinstance(common, str):
+        try:
+            common = Path(HOME, TOOLING_DIRECTORY, COMMON_DEFAULTS).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            common = ""
+    return {
+        "common": common.strip(),
+        "spaceCommon": instruction_text(space_layer(cfg, space, s), "common"),
+    }
+
+
+def launch_context(role, space, s=None, cfg=None):
+    cfg = read_settings() if cfg is None else cfg
+    return {**common_context(cfg, space, s), "tooling": tooling_block(role, space, s, cfg)}
 
 
 def tooling_block(role, space, s=None, cfg=None):
@@ -94,7 +120,7 @@ def tooling_block(role, space, s=None, cfg=None):
     )
 
 
-def terminal_tooling(terminal):
+def terminal_tooling(terminal, *, fresh=False):
     labels = terminal.get("labels") or {}
     role = labels.get("herdr.role")
     if role is None and terminal.get("template") in ASSISTANT_TEMPLATES:
@@ -104,17 +130,35 @@ def terminal_tooling(terminal):
     if role not in ROLES:
         return ""
     space = labels.get("herdr.task.space") or labels.get("herdr.space") or labels.get("herdr.coordinator.space")
+    if fresh:
+        context = launch_context(role, space)
+        common = append_common("", context)
+        return "\n\n".join(part for part in (common.strip(), context["tooling"]) if part)
     return tooling_block(role, space)
 
 
-def append_instructions(body,extra):
-    return body.rstrip()+'\n\n## Space-specific instructions\n\n'+extra.strip()+'\n' if extra and extra.strip() else body
+def append_section(body, title, text):
+    if not text.strip():
+        return body
+    prefix = body.rstrip()
+    return (prefix + "\n\n" if prefix else "") + f"## {title}\n\n{text.strip()}\n"
+
+
+def append_common(body, context):
+    body = append_section(body, "Common instructions", context["common"])
+    return append_section(body, "Common instructions for this space", context["spaceCommon"])
+
+
+def append_instructions(body, extra):
+    return append_section(body, "Space-specific instructions", extra or "")
 
 
 def role_instructions(body, role, space, s=None, cfg=None):
     cfg = read_settings() if cfg is None else cfg
+    context = launch_context(role, space, s, cfg)
+    body = append_common(body, context)
     body = append_instructions(body, space_instructions(role, space, s, cfg))
-    return body.rstrip() + "\n\n" + tooling_block(role, space, s, cfg)
+    return body.rstrip() + "\n\n" + context["tooling"]
 
 
 def worker_instructions(s,task,space=None,load=None):
@@ -123,23 +167,26 @@ def worker_instructions(s,task,space=None,load=None):
     space=space or task.get('space') or (task.get('queue') or {}).get('space')
     cfg=read_settings()
     body=role_instructions(instructions('worker'),'worker',space,s,cfg)
-    extra=space_instructions('reviewer',space,s,cfg)
-    if extra:
+    reviewer_common = append_common("", common_context(cfg, space, s))
+    additions = append_instructions(reviewer_common, space_instructions("reviewer", space, s, cfg))
+    if additions:
         suffix=hashlib.sha256(str(space or '').encode()).hexdigest()[:10]
         path=f'{s.path}.{task["id"]}.{suffix}.reviewer.md'
         instructions('reviewer')  # ensure the global file exists, but keep reading it at review time
-        text=append_instructions('',extra).lstrip()
         os.makedirs(os.path.dirname(path),exist_ok=True)
         tmp=f'{path}.{os.getpid()}.tmp'
-        with open(tmp,'w',encoding='utf8') as f:f.write(text)
+        with open(tmp,'w',encoding='utf8') as f:f.write(additions)
         os.replace(tmp,path)
         body=body.replace('~/.config/herdr-core/templates/reviewer.md','~/.config/herdr-core/templates/reviewer.md followed by '+path)
-        body+='\n\nFor this task’s reviewer, read '+os.path.join(TEMPLATES,'reviewer.md')+' first, then append the space instructions from '+path+'. Keep the global file unchanged.\n'
+        body+='\n\nFor this task’s reviewer, read '+os.path.join(TEMPLATES,'reviewer.md')+' first, then append the additional instructions from '+path+'. Keep the global file unchanged.\n'
     return body
 
 def cmd_instructions(args):
     role='coordinator' if args.role=='assistant' else args.role
     cfg=read_settings()
+    if getattr(args, "launch_context", False):
+        print(json.dumps(launch_context(role, args.space, cfg=cfg), ensure_ascii=False))
+        return
     if getattr(args,'tooling_only',False):
         text=tooling_block(role,args.space,cfg=cfg)
     elif args.extra_only:

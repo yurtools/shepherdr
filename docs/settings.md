@@ -16,10 +16,14 @@ model, thinking level and permissions. Workers and Reviewer settings are shared
 by both coordinating roles. Account selection retains independent Codex and Claude configuration homes
 and logins; the combined executable/account **Agent profiles** are edited under the standalone **Agents** sidebar entry. Terminal-only launcher definitions remain under **+ → Manage…**.
 
-Per-space **Space instructions** append text to the current global prompt for
-each of Assistant, Feature Assistant, Workers and Reviewer. These additions
-autosave independently. Clear removes just that role's space addition. Fresh
-conversations/tasks pick them up; resumed conversations keep their context.
+**Agents › Common instructions** applies to the Assistant, Feature Assistant,
+Planner, Worker and Reviewer. Put shared rules under Everywhere and add project
+rules under the space, such as its branch conventions or persistent-context
+project. Fresh launches receive the role template, Everywhere's common instructions,
+the space's common instructions and the role's **Space instructions**, in that order.
+
+In the native settings, these entries autosave. Clear removes the text from the
+selected entry. Resumed conversations keep their existing context.
 
 The Agents page also holds approval defaults and role overrides. Approved rules,
 Independent review and Native Auto-review have distinct semantics; Autopilot remains

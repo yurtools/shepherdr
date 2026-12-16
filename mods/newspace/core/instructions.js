@@ -1,4 +1,4 @@
-// Global template bodies remain the source of truth. Spaces store only their additions.
+// Role templates are composed with common instructions and space additions at launch.
 export const INSTRUCTION_ROLES=['coordinator','feature','planner','worker','reviewer'];
 export function spaceInstructions(cfg,space,role) {
  role=role==='assistant'?'coordinator':role;
@@ -6,21 +6,42 @@ export function spaceInstructions(cfg,space,role) {
  const value=cfg?.spaces?.[space]?.instructions?.[role];
  return typeof value==='string'?value.trim():'';
 }
-export function appendInstructions(global,extra) {
- return typeof extra==='string'&&extra.trim()?`${String(global??'').trimEnd()}\n\n## Space-specific instructions\n\n${extra.trim()}\n`:global;
+function appendSection(body, title, extra) {
+  if (typeof extra !== 'string' || !extra.trim()) return body;
+  const prefix = String(body ?? '').trimEnd();
+  return `${prefix ? prefix + '\n\n' : ''}## ${title}\n\n${extra.trim()}\n`;
 }
 
-// Ask the helper on the agent's machine so linked spaces use the owner's paths
-// and settings. Older helpers can still start a role with its full template.
+export function appendInstructions(body, extra) {
+  return appendSection(body, 'Space-specific instructions', extra);
+}
+
+// Resolve shared instructions and Tooling on the agent's machine. An older
+// linked helper still supplies its Tooling list using the previous command.
 /** @param {string} body
  * @param {(argv: string[]) => Promise<{code: number, stdout: string}>} invoke
  * @param {string} role
  * @param {string | null} [space]
+ * @param {string} [extra]
  */
-export async function appendTooling(body, invoke, role, space = null) {
+export async function appendLaunchContext(body, invoke, role, space = null, extra = '') {
   const id = typeof space === 'string' ? space.split('/').at(-1) : null;
-  const argv = ['herdr-task', 'instructions', '--role', role, '--tooling-only', ...(id ? ['--space', id] : [])];
-  const result = await invoke(argv).catch(() => null);
-  const tooling = result?.code === 0 && typeof result.stdout === 'string' ? result.stdout.trim() : '';
-  return tooling ? `${body.trimEnd()}\n\n${tooling}\n` : body;
+  const read = mode => invoke(['herdr-task', 'instructions', '--role', role, ...mode,
+    ...(id ? ['--space', id] : [])]).catch(() => null);
+  const result = await read(['--launch-context', '--json']);
+  let context;
+  if (result?.code === 0) {
+    try { context = JSON.parse(result.stdout); } catch {}
+  }
+  const valid = typeof context?.common === 'string' && typeof context.spaceCommon === 'string' &&
+    typeof context.tooling === 'string';
+  if (valid) {
+    body = appendSection(body, 'Common instructions', context.common);
+    body = appendSection(body, 'Common instructions for this space', context.spaceCommon);
+  } else {
+    const legacy = await read(['--tooling-only']);
+    context = { tooling: legacy?.code === 0 && typeof legacy.stdout === 'string' ? legacy.stdout : '' };
+  }
+  body = appendInstructions(body, extra);
+  return context.tooling.trim() ? `${body.trimEnd()}\n\n${context.tooling.trim()}\n` : body;
 }

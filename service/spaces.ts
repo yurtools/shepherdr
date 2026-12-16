@@ -1,5 +1,5 @@
 import { withOwnerAdmission } from "../core/managed-admission.js";
-import { appendInstructions, appendTooling } from '../core/instructions.js';
+import { appendInstructions, appendLaunchContext } from '../core/instructions.js';
 // New spaces from the web, and spaces without a Herdr window. With the window (Shepherdr's layout installed), a space
 // is the window's: it makes it (herdr-app do space.new), names it as New space does, and gives it its Assistant (new
 // spaces get one). A web-only install has no window: its spaces are the service's own list (the shared document's
@@ -105,7 +105,7 @@ export async function execTemplate(hub: Hub, name: string, machine: string | nul
   }
   if (!cmd) {if(extra)throw new Error("The global Assistant template has no launch command.");return plain;}
   const instructions = appendInstructions(src.slice(head[0].length), extra);
-  const body = await appendTooling(instructions, argv => exec(hub, argv, machine, 5), "coordinator", scope?.space);
+  const body = await appendLaunchContext(src.slice(head[0].length), argv => exec(hub, argv, machine, 5), "coordinator", scope?.space, extra);
   const one = `herdr-${name}-${Date.now().toString(36)}`;
   const file = `---\nname: ${one}\ndescription: A one-off ${name} start that execs its command (Shepherdr's service), removed after use.\ncommand: ${cleanCommand(cmd)}\n---\n${body}`;
   const w = await exec(hub, ["sh", "-c", DIR + 'printf "%s" "$2" > "$dir/$1.md"', "x", one, file], machine).catch(() => null);

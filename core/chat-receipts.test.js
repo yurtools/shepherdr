@@ -30,7 +30,7 @@ function fixture(){
 // the shared CI runner its unrelated children/runtime descriptors are not a
 // provider's descriptor inventory. Every mutation is acknowledged by the same
 // synthetic foreground before FIND, without sleeps or a PID/age guess.
-function writer(f){
+function writer(f, config = {}){
   const p=Bun.spawn(["python3","-u","-c",`
 import json, sys
 opened = {}
@@ -41,7 +41,7 @@ for raw in sys.stdin:
     else:
         opened.pop(key).close()
     print("ok", flush=True)
-`],{env:{PATH:process.env.PATH,HOME:f.dir},stdin:"pipe",stdout:"pipe",stderr:"inherit"});
+`],{env:{PATH:process.env.PATH,HOME:f.dir,...config},stdin:"pipe",stdout:"pipe",stderr:"inherit"});
   const reader=p.stdout.getReader();let next=0;
   async function command(args){
     p.stdin.write(JSON.stringify(args)+"\n");p.stdin.flush();
@@ -214,17 +214,18 @@ test("receipt discovery never selects a guardian, read-only parent, or another w
 });
 
 test("Claude registry parse is exact and ambiguity, stale generation and wrong recorded UUID fail closed",async()=>{
-  const f=fixture();
+  const f=fixture(), config=join(f.dir,".claude"), w=writer(f,{CLAUDE_CONFIG_DIR:config});
   try{
-    const registry=join(f.dir,".claude","sessions",process.pid+".json"),project=join(f.dir,".claude","projects","a");
-    mkdirSync(join(f.dir,".claude","sessions"),{recursive:true});mkdirSync(project,{recursive:true});
-    const path=join(project,uuid(1)+".jsonl"),reg={pid:process.pid,sessionId:uuid(1)};
+    const registry=join(config,"sessions",w.pid+".json"),project=join(config,"projects","a");
+    mkdirSync(join(config,"sessions"),{recursive:true});mkdirSync(project,{recursive:true});
+    const path=join(project,uuid(1)+".jsonl"),reg={pid:w.pid,sessionId:uuid(1)};
     writeFileSync(registry,JSON.stringify(reg,null,2));writeFileSync(path,claude("Current",1));
-    const r=new ChatReader(f.io,"fixture"),t=term("claude");await r.locate(t,true);await r.pull(true);const old=r.conv;
-    const duplicate=join(f.dir,".claude","projects","b");mkdirSync(duplicate);
+    await w.open(path,"r");
+    const r=new ChatReader(f.io,"fixture"),t=term("claude",w.pid);await r.locate(t,true);await r.pull(true);const old=r.conv;
+    const duplicate=join(config,"projects","b");mkdirSync(duplicate);
     writeFileSync(join(duplicate,uuid(1)+".jsonl"),claude("Unrelated",1));
     await expect(r.locate(t,true)).rejects.toThrow("Cannot read");expect(r.conv).toBe(old);
-    rmSync(duplicate,{recursive:true});writeFileSync(registry,JSON.stringify({...reg,pid:process.pid+1}));
+    rmSync(duplicate,{recursive:true});writeFileSync(registry,JSON.stringify({...reg,pid:w.pid+1}));
     await expect(r.locate(t,true)).rejects.toThrow("Cannot read");
     if(process.platform==="linux"){
       writeFileSync(registry,JSON.stringify({...reg,startedAt:1}));await expect(r.locate(t,true)).rejects.toThrow("Cannot read");
@@ -234,7 +235,7 @@ test("Claude registry parse is exact and ambiguity, stale generation and wrong r
     writeFileSync(path,claude("Current corrected",1));await force(r,t);expect(texts(r)).toEqual(["Current corrected"]);
     writeFileSync(registry,JSON.stringify({...reg,sessionId:uuid(2)}));
     await expect(r.locate(t,true)).rejects.toThrow("Cannot read");expect(texts(r)).toEqual(["Current corrected"]);
-  }finally{f.dispose();}
+  }finally{await w.dispose();f.dispose();}
 });
 
 test("same logical Codex generation retains only validated lineage, and invalid cuts never mix histories",async()=>{

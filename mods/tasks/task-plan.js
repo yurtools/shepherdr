@@ -120,7 +120,7 @@ export function* preparePlan(input) {
   const extra = [], pinned = [], pinsForYou = [], pinNamed = new Set(), pinLive = new Set();
   const groups = new Map(), workGroups = new Map(), found = [], archived = [], accepted = [];
   const owners = new Map(), groupMeta = new Map(), namesByGroup = new Map([[groups, new Map()], [workGroups, new Map()]]);
-  const extraEntries = partial ? input.scheduledEntries : revived;
+  const extraEntries = partial ? input.waitingEntries : revived;
   const search = searchWords(q), today = new Date(now).toDateString();
   let doneToday = true, count = 0, started = performance.now();
   const ownerOf = (list, task) => {
@@ -286,24 +286,54 @@ export function combinePlans(base, current, index, view = null) {
 
 // During a same-scope rebuild the current frame still owns live rows and
 // actions. Keep the previous completed rows visible until the new index is
-// ready, excluding any task that has already reappeared as live work.
-export function retainCompleted(current, previous, live, revived) {
+// ready, excluding tasks that have already reappeared as live work. Large
+// waiting groups reuse their previous order and bind to current records.
+export function retainCompleted(current, previous, live, revived, { waitingLookup, query, by } = {}) {
+  const waiting = ["scheduled", "todo"];
   const active = new Set([...live.values()].map(exactRoute));
-  for (const row of current.tasksOf.scheduled) active.add(exactRoute(row));
-  const completed = rows => rows.filter(p => !active.has(exactRoute(p)));
+  for (const status of waiting) for (const row of current.tasksOf[status]) active.add(exactRoute(row));
+  const lists = new Map(), matched = new Map();
+  const lookup = p => {
+    if (!waitingLookup) return null;
+    if (!lists.has(p.list)) lists.set(p.list, waitingLookup.get(terminalKey(p.list.machine, p.list.slug)));
+    const next = lists.get(p.list)?.get(p.task.id);
+    return next?.list.folder === p.list.folder ? next : null;
+  };
+  const waitingNow = p => {
+    if (!waitingLookup || !waiting.includes(p.section)) return null;
+    if (!matched.has(p)) {
+      const next = lookup(p), a = p.task, b = next?.task;
+      const sameSearch = !query || !!b && a.title === b.title && a.summary === b.summary &&
+        a.pr?.number === b.pr?.number && a.scheduled_for === b.scheduled_for;
+      matched.set(p, next?.section === p.section && a.created === b.created && a.space === b.space && sameSearch ? next : null);
+    }
+    return matched.get(p);
+  };
+  const stillDone = p => !active.has(exactRoute(p)) && !lookup(p);
+  const completed = rows => rows.filter(stillDone);
+  const keep = p => p.section === "done" && stillDone(p) ? p : waitingNow(p);
   const archived = rows => revived.size ? completed(rows) : rows;
-  const groups = new Map(current.groups.map(g => [g.key, g]));
-  for (const g of previous.groups) {
-    if (!g.done) continue;
-    const done = completed(g.items.slice(-g.done));
-    if (!done.length) continue;
-    const existing = groups.get(g.key);
-    groups.set(g.key, { ...(existing ?? g), done: done.length, items: [...(existing?.items ?? []), ...done] });
-  }
-  return { ...current, groups: [...groups.values()], doneToday: previous.doneToday,
-    tasksOf: { ...current.tasksOf, done: completed(previous.tasksOf.done) },
-    restOf: { ...current.restOf, done: completed(previous.restOf.done) },
-    pinned: [...current.pinned, ...completed(previous.pinned.filter(p => p.section === "done"))],
-    pinsForYou: [...current.pinsForYou, ...completed(previous.pinsForYou.filter(p => p.section === "done"))],
+  const retainGroups = key => {
+    const groups = new Map(current[key].map(g => [g.key, g]));
+    for (const g of previous[key]) {
+      const rows = waitingLookup ? g.items : g.done ? g.items.slice(-g.done) : [];
+      const items = rows.map(keep).filter(Boolean);
+      if (!items.length) continue;
+      const existing = groups.get(g.key);
+      const done = (existing?.done ?? 0) + items.filter(p => p.section === "done").length;
+      groups.set(g.key, { ...(existing ?? g), done, items: [...(existing?.items ?? []), ...items] });
+    }
+    return [...groups.values()];
+  };
+  const sectionsOf = key => {
+    const next = { ...current[key], done: completed(previous[key].done) };
+    if (waitingLookup) for (const status of waiting) next[status] = previous[key][status].map(waitingNow).filter(Boolean);
+    return next;
+  };
+  return { ...current, groups: by === "space" ? retainGroups("groups") : current.groups,
+    workGroups: by === "you" && waitingLookup ? retainGroups("workGroups") : current.workGroups, doneToday: previous.doneToday,
+    tasksOf: sectionsOf("tasksOf"), restOf: sectionsOf("restOf"),
+    pinned: [...current.pinned, ...previous.pinned.map(keep).filter(Boolean)],
+    pinsForYou: [...current.pinsForYou, ...previous.pinsForYou.map(keep).filter(Boolean)],
     archived: archived(previous.archived), found: archived(previous.found) };
 }

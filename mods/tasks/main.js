@@ -314,17 +314,23 @@ export default class Tasks extends View {
     if (this.indexWanted === this.lists && lists.length === this.lists.length && lists.every((l, i) => l === this.lists[i])) return;
     this.lists = lists;
     this.critical = new Map();
-    this.scheduledEntries = new Map();
+    this.waitingEntries = new Map();
+    let waitingCount = 0;
     for (const list of lists) {
-      const entries = [], scheduled = [];
+      const entries = [], waiting = [];
       this.critical.set(list, entries);
-      this.scheduledEntries.set(list, scheduled);
+      this.waitingEntries.set(list, waiting);
       for (let index = 0; index < list.tasks.length; index++) {
         const task = list.tasks[index];
         if (projectInFrame(task)) entries.push({ list, task, index });
-        else if (task.state === "scheduled") scheduled.push({ list, task, index, p: place(list, task) });
+        else if (task.state === "scheduled" || task.state === "todo") waiting.push({ list, task, index, p: place(list, task) });
       }
+      waitingCount += waiting.length;
     }
+    // Large backlogs reuse the last prepared grouping while the new one is
+    // built. Index current records so that staging never revives an old row.
+    this.waitingLookup = waitingCount >= LARGE_LIST ? new Map([...this.waitingEntries].map(([list, entries]) =>
+      [terminalTaskKey(list.machine, list.slug), new Map(entries.map(e => [e.task.id, e.p]))])) : null;
     this.planWanted = null; this.planResult = null; this.pruneTicket = null;
     this.indexWanted = lists;
     if (!cx || lists.reduce((n, l) => n + l.tasks.length, 0) < LARGE_LIST) {
@@ -573,9 +579,10 @@ export default class Tasks extends View {
     const { input, key, inbox, archivePending, live } = this.planInputs(visibleLists, here, inboxRead, filters, cx);
     const q = input.q, selected = filters ? this.filters : [];
     const complete = this.prepared(this.staticInputs(input), key, cx), pending = !complete;
-    // Overlay current live rows. During a rebuild, also show the schedules
-    // from the newly verified lists until the full static plan is ready.
-    const current = finish(preparePlan({ ...input, partial: true, scheduledEntries: pending ? this.scheduledEntries : null }));
+    // During a rebuild, show To do and Scheduled alongside current live
+    // rows from the verified lists until the full static plan is ready.
+    const waitingLookup = pending ? this.waitingLookup : null;
+    const current = finish(preparePlan({ ...input, partial: true, waitingEntries: pending && !waitingLookup ? this.waitingEntries : null }));
     const by = groupNow(shared);
     const historyScope = JSON.stringify([here?.id, here?.machine, here?.folder, q, by,
       visibleLists.map(l => [l.machine, l.slug, l.folder, this.sources.get(l.machine ?? "")?.lane.scope])]);
@@ -583,7 +590,9 @@ export default class Tasks extends View {
     let plan = combinePlans(complete, current, input.index, { by, grouped: !selected.length && !this.archivedOpen });
     if (!pending && !archivePending) this.completedView = { scope: historyScope, plan };
     else if (this.completedView) {
-      if (pending) plan = retainCompleted(current, this.completedView.plan, live, input.revived);
+      if (pending) plan = retainCompleted(current, this.completedView.plan, live, input.revived, {
+        waitingLookup, query: q, by: !selected.length && !this.archivedOpen ? by : null,
+      });
       else plan.found = this.completedView.plan.found;
     }
     const { tasksOf, restOf, pinned, pinsForYou, groups, workGroups, doneToday, pinNamed, pinLive, archived, found } = plan;

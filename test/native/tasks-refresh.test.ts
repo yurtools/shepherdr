@@ -532,9 +532,10 @@ function visibleTaskIds() {
 }
 const handlerIfPresent = (id: string) => byId(id) ? handler(byId(id), "on_click") : undefined;
 
-for (const state of ["queued", "scheduled"]) test(`a ${state} task stays visible in All statuses while an unrelated snapshot is indexed and prepared`, async () => {
-  const p=panel(); shared.set("tasks.group", "status");
-  const waiting=task(1,state,{title:"Waiting on the fixture",...(state==="scheduled"?{scheduled_for:wall+3600000}:{})});
+for (const [state, grouping] of [["queued", "status"], ["scheduled", "status"], ["todo", "status"], ["todo", "you"], ["todo", "space"]]) test(`a ${state} task stays visible during refresh (grouped by ${grouping})`, async () => {
+  const p=panel(); shared.set("tasks.group", grouping);
+  const waiting=task(1,state,{title:"Waiting on the fixture",
+    ...(state==="scheduled"?{scheduled_for:wall+3600000}:{}),...(state==="todo"?{after:[2]}:{})});
   const others=Array.from({length:330},(_,i)=>task(i+2,i%2===0?"todo":"done",i%2===0?{}:{archived:wall-1000}));
   put([waiting,...others]); await once(p); await c.run(c.t+70);
   expect(p.filters).toEqual([]);
@@ -542,10 +543,12 @@ for (const state of ["queued", "scheduled"]) test(`a ${state} task stays visible
 
   const merge=p.merge.bind(p);
   let duringIndex: string[] | null=null;
+  let duringWords="";
   p.merge=(cx:any)=>{
     merge(cx);
     expect(p.archiveIndex.lists).not.toBe(p.lists);
     render(p); duringIndex=visibleTaskIds();
+    duringWords=words(byId("task-list"));
     expect(words(byId("tasks"))).toContain("Preparing tasks");
   };
   const current=[waiting,...others.slice(0,-1),{...others.at(-1),summary:"An unrelated task changed"}];
@@ -555,8 +558,9 @@ for (const state of ["queued", "scheduled"]) test(`a ${state} task stays visible
 
   // All statuses with a large current list takes a second deferred pass
   // after indexing. The waiting row still comes from the current snapshot.
-  put(current.map((row,i)=>i?{...row,state:"todo",archived:undefined}:row));
+  put(current.map((row,i)=>i?{...row,state:"todo",archived:undefined}:{...row,title:"Waiting on the updated fixture"}));
   await once(p); await c.run(c.t+70);
+  expect(duringWords).toContain("Waiting on the updated fixture");
   p.planResult=null;
   render(p);
   expect(words(byId("tasks"))).toContain("Preparing tasks");

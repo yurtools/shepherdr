@@ -532,11 +532,11 @@ function visibleTaskIds() {
 }
 const handlerIfPresent = (id: string) => byId(id) ? handler(byId(id), "on_click") : undefined;
 
-test("a queued task stays visible in All statuses while an unrelated snapshot is indexed and prepared", async () => {
+for (const state of ["queued", "scheduled"]) test(`a ${state} task stays visible in All statuses while an unrelated snapshot is indexed and prepared`, async () => {
   const p=panel(); shared.set("tasks.group", "status");
-  const queued=task(1,"queued",{title:"Waiting on the fixture"});
+  const waiting=task(1,state,{title:"Waiting on the fixture",...(state==="scheduled"?{scheduled_for:wall+3600000}:{})});
   const others=Array.from({length:330},(_,i)=>task(i+2,i%2===0?"todo":"done",i%2===0?{}:{archived:wall-1000}));
-  put([queued,...others]); await once(p); await c.run(c.t+70);
+  put([waiting,...others]); await once(p); await c.run(c.t+70);
   expect(p.filters).toEqual([]);
   render(p); expect(visibleTaskIds()).toContain("task-:/synthetic#1");
 
@@ -548,13 +548,13 @@ test("a queued task stays visible in All statuses while an unrelated snapshot is
     render(p); duringIndex=visibleTaskIds();
     expect(words(byId("tasks"))).toContain("Preparing tasks");
   };
-  const current=[queued,...others.slice(0,-1),{...others.at(-1),summary:"An unrelated task changed"}];
+  const current=[waiting,...others.slice(0,-1),{...others.at(-1),summary:"An unrelated task changed"}];
   put(current); await once(p); await c.run(c.t+70);
   expect(duringIndex).toContain("task-:/synthetic#1");
   render(p); expect(visibleTaskIds()).toContain("task-:/synthetic#1");
 
   // All statuses with a large current list takes a second deferred pass
-  // after indexing. The queued row still comes from the current snapshot.
+  // after indexing. The waiting row still comes from the current snapshot.
   put(current.map((row,i)=>i?{...row,state:"todo",archived:undefined}:row));
   await once(p); await c.run(c.t+70);
   p.planResult=null;

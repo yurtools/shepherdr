@@ -314,11 +314,15 @@ export default class Tasks extends View {
     if (this.indexWanted === this.lists && lists.length === this.lists.length && lists.every((l, i) => l === this.lists[i])) return;
     this.lists = lists;
     this.critical = new Map();
+    this.scheduledEntries = new Map();
     for (const list of lists) {
-      const entries = []; this.critical.set(list, entries);
+      const entries = [], scheduled = [];
+      this.critical.set(list, entries);
+      this.scheduledEntries.set(list, scheduled);
       for (let index = 0; index < list.tasks.length; index++) {
         const task = list.tasks[index];
         if (projectInFrame(task)) entries.push({ list, task, index });
+        else if (task.state === "scheduled") scheduled.push({ list, task, index, p: place(list, task) });
       }
     }
     this.planWanted = null; this.planResult = null; this.pruneTicket = null;
@@ -569,9 +573,9 @@ export default class Tasks extends View {
     const { input, key, inbox, archivePending, live } = this.planInputs(visibleLists, here, inboxRead, filters, cx);
     const q = input.q, selected = filters ? this.filters : [];
     const complete = this.prepared(this.staticInputs(input), key, cx), pending = !complete;
-    // Current live rows are never part of a retained plan. Overlay them in
-    // the same exact order, including during a pending static preparation.
-    const current = finish(preparePlan({ ...input, partial: true }));
+    // Overlay current live rows. During a rebuild, also show the schedules
+    // from the newly verified lists until the full static plan is ready.
+    const current = finish(preparePlan({ ...input, partial: true, scheduledEntries: pending ? this.scheduledEntries : null }));
     const by = groupNow(shared);
     const historyScope = JSON.stringify([here?.id, here?.machine, here?.folder, q, by,
       visibleLists.map(l => [l.machine, l.slug, l.folder, this.sources.get(l.machine ?? "")?.lane.scope])]);

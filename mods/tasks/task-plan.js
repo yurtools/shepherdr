@@ -120,6 +120,7 @@ export function* preparePlan(input) {
   const extra = [], pinned = [], pinsForYou = [], pinNamed = new Set(), pinLive = new Set();
   const groups = new Map(), workGroups = new Map(), found = [], archived = [], accepted = [];
   const owners = new Map(), groupMeta = new Map(), namesByGroup = new Map([[groups, new Map()], [workGroups, new Map()]]);
+  const extraEntries = partial ? input.scheduledEntries : revived;
   const search = searchWords(q), today = new Date(now).toDateString();
   let doneToday = true, count = 0, started = performance.now();
   const ownerOf = (list, task) => {
@@ -161,9 +162,9 @@ export function* preparePlan(input) {
     if (rest && p.section === 'done' && (!p.task.done_at || new Date(p.task.done_at * (p.task.done_at < 1e12 ? 1000 : 1)).toDateString() !== today)) doneToday = false;
   };
   for (const list of visibleLists) {
-    // Reinsert revived archive entries in source order, not terminal order.
+    // Merge supplemental entries in source order.
     const normal = partial ? input.partialEntries.get(list) ?? [] : staticOnly ? index.records.get(list).statics : index.byList.get(list);
-    const again = partial || staticOnly ? [] : revived.get(list) ?? [];
+    const again = staticOnly ? [] : extraEntries?.get(list) ?? [];
     let i = 0, j = 0;
     while (i < normal.length || j < again.length) {
       const e = j >= again.length || i < normal.length && normal[i].index < again[j].index ? normal[i++] : again[j++];
@@ -288,6 +289,7 @@ export function combinePlans(base, current, index, view = null) {
 // ready, excluding any task that has already reappeared as live work.
 export function retainCompleted(current, previous, live, revived) {
   const active = new Set([...live.values()].map(exactRoute));
+  for (const row of current.tasksOf.scheduled) active.add(exactRoute(row));
   const completed = rows => rows.filter(p => !active.has(exactRoute(p)));
   const archived = rows => revived.size ? completed(rows) : rows;
   const groups = new Map(current.groups.map(g => [g.key, g]));

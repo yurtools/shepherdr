@@ -16,6 +16,7 @@ export function resetSpaceInstructions(view) {
  view.promptScope=view.scope;view.promptOpen=null;view.promptError=null;
  for(const [role,p] of Object.entries(view.spacePrompts??{})){
   p.gen++;
+  p.cleared = null;
   const layer = view.scope ? view.cfg.spaces?.[view.scope] : view.cfg.everywhere;
   const value = (!view.scope && role !== COMMON_INSTRUCTIONS.id) ? '' : layer?.instructions?.[role];
   const defaults = !view.scope && role === COMMON_INSTRUCTIONS.id ? view.defaultCommonInstructions : '';
@@ -26,27 +27,43 @@ export function resetSpaceInstructions(view) {
 export function flushSpaceInstructions(view) {
  const scope=view.promptScope;
  if (scope === undefined) return view.promptWriting ?? Promise.resolve(true);
- const changes = Object.entries(view.spacePrompts ?? {})
-  .filter(([role, p]) => (scope || role === COMMON_INSTRUCTIONS.id) && text(p) !== p.saved)
-  .map(([role, p]) => ({ role, p, text: text(p) }));
+ const changes = [];
+ for (const [role, prompt] of Object.entries(view.spacePrompts ?? {})) {
+  if (!scope && role !== COMMON_INSTRUCTIONS.id) continue;
+  const draft = text(prompt);
+  const queued = prompt.queued;
+  const expected = queued?.scope === scope ? queued.text : prompt.saved;
+  if (draft === expected) continue;
+  const change = { role, prompt, text: draft, scope };
+  prompt.queued = change;
+  changes.push(change);
+ }
  if (!changes.length) return view.promptWriting ?? Promise.resolve(true);
- const write=async()=>{
-  const ok=await view.apply(next=>{
+ const defaults = view.defaultCommonInstructions;
+ const write = async () => {
+  const ok = await view.apply(next => {
    const own = (scope ? next.spaces?.[scope] : next.everywhere) ?? view.target(next, scope);
    const values = { ...(own.instructions ?? {}) };
    for (const { role, text } of changes) {
-    if (text.trim() || (!scope && role === COMMON_INSTRUCTIONS.id)) values[role] = text;
+    const everywhere = !scope && role === COMMON_INSTRUCTIONS.id;
+    if (everywhere ? text !== defaults : text.trim()) values[role] = text;
     else delete values[role];
    }
-   if(Object.keys(values).length)own.instructions=values;else delete own.instructions;
+   if (Object.keys(values).length) own.instructions = values;
+   else delete own.instructions;
   });
-  if(view.promptScope===scope){
-   if(ok){for(const {p,text} of changes)p.saved=text;view.promptError=null;}
-   else view.promptError='The instructions could not be saved. Your text is still in the editor.';
+  for (const change of changes) {
+   const { prompt, text } = change;
+   if (prompt.queued === change) prompt.queued = null;
+   if (ok && view.promptScope === scope) prompt.saved = text;
+  }
+  if (view.promptScope === scope) {
+   view.promptError = ok ? null : 'The instructions could not be saved. Your text is still in the editor.';
   }
   return ok;
  };
- view.promptWriting=(view.promptWriting??Promise.resolve()).then(write);return view.promptWriting;
+ view.promptWriting = (view.promptWriting ?? Promise.resolve()).then(write);
+ return view.promptWriting;
 }
 function saveSpaceInstructions(view,cx){cx.spawn(async cx=>{await flushSpaceInstructions(view);cx.notify();});}
 export function spaceInstructionButton(view,role,t) {
@@ -68,13 +85,42 @@ export function spaceInstructionButton(view,role,t) {
     }
   }));
 }
+function editorButton(id, label, disabled, onClick) {
+ return button(id, label, { kind: 'plain', disabled, onClick })
+  .when(!disabled, el => el.tab_stop(true).on_key_down((event, cx) => {
+   if (['enter', 'space', ' '].includes(event.key)) {
+    cx.stop_propagation();
+    onClick(event, cx);
+   }
+  }));
+}
+
 export function spaceInstructionEditor(view,role,t) {
  const p = view.spacePrompts[role.id], common = role.id === COMMON_INSTRUCTIONS.id;
  const title = common ? COMMON_INSTRUCTIONS.title : `${role.title}: additional instructions for this space`;
  const help = common ? COMMON_INSTRUCTIONS.editor : 'These additions follow the role and common instructions on the next fresh launch.';
+ const scope = view.promptScope;
+ const active = () => view.promptScope === scope && view.scope === scope && view.promptOpen === role.id;
+ const clear = (_e, cx) => {
+  const draft = text(p);
+  if (!active() || !draft) return;
+  p.cleared = draft;
+  p.box.set_value('');
+  saveSpaceInstructions(view,cx);
+  cx.notify();
+ };
+ const undo = (_e, cx) => {
+  if (!active() || !p.cleared || text(p)) return;
+  const draft = p.cleared;
+  p.cleared = null;
+  p.box.set_value(draft);
+  saveSpaceInstructions(view,cx);
+  cx.notify();
+ };
  return v_flex().id(`space-instructions-editor-${role.id}`).w_full().px(16).py(12).gap(8).bg(t.raised)
   .child(h_flex().items_center().gap(8).child(div().flex_1().text_size(13).font_medium().child(title))
-   .child(button(`space-instructions-clear-${role.id}`,'Clear',{kind:'plain',disabled:!text(p),onClick:(_e,cx)=>{p.box.set_value('');saveSpaceInstructions(view,cx);cx.notify();}})))
+   .when(Boolean(p.cleared && !text(p)), el => el.child(editorButton(`space-instructions-undo-${role.id}`, 'Undo', false, undo)))
+   .child(editorButton(`space-instructions-clear-${role.id}`, 'Clear', !text(p), clear)))
   .child(div().text_size(12).text_color(t.dim).child(help))
   .child(div().p(8).rounded(6).border_1().border_color(t.border).bg(t.background).child(Textarea.new(p.box).w_full().text_size(13)))
   .when(Boolean(view.promptError),el=>el.child(div().text_size(12).text_color(t.blocked).child(view.promptError)));

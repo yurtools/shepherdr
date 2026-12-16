@@ -893,7 +893,10 @@ function PageBody({ page, phone, set, refused, clear, hint }: { page: Page; phon
                     {under(row)}
                   </dt>
                   <dd>
-                    <DocValue label={row.label} file={row.key.endsWith('_notes') ? 'Every task here' : 'Private · this role only'} privateRules={row.multiline} empty={row.key.endsWith('_notes') ? 'Empty: nothing extra' : undefined} phone={phone} value={row.value} onSave={(x) => set(row.key, follows(row, x))} />
+                    <DocValue label={row.label}
+                      file={row.key === ST.COMMON_INSTRUCTIONS.key ? 'All agent roles' : row.key.endsWith('_notes') ? 'Every task here' : 'Private · this role only'}
+                      privateRules={row.multiline} empty={row.key === ST.COMMON_INSTRUCTIONS.key || row.key.endsWith('_notes') ? 'Empty: nothing extra' : undefined}
+                      phone={phone} value={row.value} onSave={(x) => set(row.key, follows(row, x))} />
                     {row.instructions ? <p className="mt-3 whitespace-pre-wrap text-base leading-relaxed [overflow-wrap:anywhere]">{row.instructions}</p> : null}
                   </dd>
                 </div>

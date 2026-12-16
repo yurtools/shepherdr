@@ -55,7 +55,7 @@ import { dirs } from "./dirs.js";
 // NOTES: what a task's agent is told to do first and last (tasks.start_notes / finish_notes): herdr-task puts them
 // into its starting prompt; Herdr runs nothing itself.
 import { SECTIONS, ROLES, NOTES, MERGE, MUST_FIX, ROUNDS, ARCHIVE, ONOFF, ABOUT, BACKUP, REACTIONS, upgradeReactions, NOTIFY_ABOUT, TITLE, SPACE_TITLE,
-  EVERYWHERE, CHANGED_HERE, RESET, EDIT_INSTRUCTIONS, USE_OTHER_CLI, LOADING_AGENTS, SAVED, sameAs as sameAsWords,
+  EVERYWHERE, CHANGED_HERE, RESET, EDIT_INSTRUCTIONS, COMMON_INSTRUCTIONS, USE_OTHER_CLI, LOADING_AGENTS, SAVED, sameAs as sameAsWords,
   spacesOwn, otherCliWords, notifyMachineAbout, machineLabel, TASK_ROWS, plannerRows, LEVEL } from "./core/settings.js";
 
 const I = (name) => `mods/shepherdr-settings/${name}.svg`;
@@ -153,7 +153,9 @@ export default class ShepherdrSettings extends View {
       note.box.on("blur", (_e, cx) => { this.noteFocus = null; this.saveNotes(cx); });
     }
     cx.spawn(async (cx) => {
-      await this.load();
+      const defaultFile = `${home()}/.config/herdr-core/tooling/shepherdr/${COMMON_INSTRUCTIONS.defaultsFile}`;
+      const [, common] = await Promise.all([this.load(), readTextFile(defaultFile).catch(() => null)]);
+      this.defaultCommonInstructions = common?.trim() ?? "";
       if (this.scopeRevision === 0) {
         this.resetNotes(); resetSpaceInstructions(this);
         this.roleScopeBusy = false;
@@ -332,7 +334,7 @@ export default class ShepherdrSettings extends View {
   // Into a space's own settings (null: Everywhere's). A page the space doesn't have goes to Agents.
   pickScope(id, cx) {
     const saving = Promise.all([this.flushNotes(), flushSpaceInstructions(this), autopilotFlush(this), approvalsFlush(this)]);
-    this.promptScope=null;this.promptOpen=null;
+    this.promptScope=undefined;this.promptOpen=null;
     this.profileSelectOpen=false;this.profileSelectionError=null;
     this.backupOpen = false;
     this.scope = id;
@@ -604,6 +606,7 @@ export default class ShepherdrSettings extends View {
     if (!configured) this.saveRoles(cx);
     return v_flex()
       .child(this.title(t, page("agents")))
+      .child(this.commonInstructionRow(t))
       .child(this.profileSelector(t))
       .when(!configured && (this.roleCatalog?.status === "error" || (this.roleCatalog?.status === "ready" && !Object.keys(this.data?.menus ?? {}).length)),
         el => el.child(button("role-agents-retry", "Check agents again", { kind: "plain", onClick: (_e, cx) => this.refreshRoleChoices(cx, true) })))
@@ -613,6 +616,13 @@ export default class ShepherdrSettings extends View {
       .child(this.reactionsRow(t))
       .child(feedbackRow(this, t))
       .children([feedbackRepoRow(this, t)].filter(Boolean));
+  }
+
+  commonInstructionRow(t) {
+    const item = COMMON_INSTRUCTIONS;
+    return v_flex().w_full()
+      .child(this.row(t, item.title, this.scope ? item.space : item.everywhere, spaceInstructionButton(this, item, t)))
+      .when(this.promptOpen === item.id, el => el.child(spaceInstructionEditor(this, item, t)));
   }
 
   migrateProfiles(cx) {

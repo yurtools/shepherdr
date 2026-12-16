@@ -38,6 +38,41 @@ class SpaceInstructions(unittest.TestCase):
    text=json.loads(output.getvalue())['text'];self.assertLess(text.index('GLOBAL ONE'),text.index('Assistant A'));self.assertNotIn('command:',text)
    self.assertEqual(path.read_text(),'---\ncommand: codex\n---\nGLOBAL ONE\n')
 
+ def test_common_instructions_are_added_once_for_every_role_and_only_the_selected_space(self):
+  self.cfg["everywhere"]["instructions"] = {"common": "Shared verification"}
+  self.cfg["spaces"]["a"]["instructions"]["common"] = "Project A branch rules"
+  self.cfg["spaces"]["b"]["instructions"]["common"] = "Project B context"
+  for role in prompts.ROLES:
+   with self.subTest(role=role):
+    body = prompts.role_instructions("Role instructions", role, "a", cfg=self.cfg)
+    self.assertTrue(body.startswith("Role instructions\n\n## Common instructions\n\nShared verification"))
+    self.assertEqual(body.count("Shared verification"), 1)
+    self.assertIn("## Common instructions for this space\n\nProject A branch rules", body)
+    self.assertNotIn("Project B context", body)
+    extra = prompts.space_instructions(role, "a", cfg=self.cfg)
+    if extra:
+     self.assertLess(body.index("Project A branch rules"), body.index(extra))
+  s = SimpleNamespace(loc={"folder": "/repo"}, path=str(self.root / "tasks.json"))
+  with patch.object(prompts, "read_settings", return_value=self.cfg):
+   fresh = prompts.terminal_tooling({"labels": {"herdr.role": "worker", "herdr.task.space": "a"}}, fresh=True)
+   self.assertIn("Project A branch rules", fresh)
+   prompts.worker_instructions(s, {"id": 7, "space": "a"}, load=lambda role: role)
+  reviewer = next(self.root.glob("*.reviewer.md")).read_text()
+  self.assertIn("Shared verification", reviewer)
+  self.assertIn("Project A branch rules", reviewer)
+  self.assertIn("Reviewer A", reviewer)
+
+ def test_shipped_common_rules_are_used_until_the_global_setting_is_edited(self):
+  guide = self.root / prompts.TOOLING_DIRECTORY / prompts.COMMON_DEFAULTS
+  guide.parent.mkdir(parents=True)
+  guide.write_text("Shipped common rules.\n")
+  with patch.object(prompts, "HOME", str(self.root)):
+   self.assertIn("Shipped common rules.", prompts.role_instructions("Reviewer", "reviewer", "a", cfg=self.cfg))
+   self.cfg["everywhere"]["instructions"] = {"common": ""}
+   self.assertNotIn("## Common instructions", prompts.role_instructions("Reviewer", "reviewer", "a", cfg=self.cfg))
+   self.cfg["everywhere"]["instructions"] = {"common": "Custom rules."}
+   self.assertIn("Custom rules.", prompts.role_instructions("Planner", "planner", None, cfg=self.cfg))
+
  def test_tooling_inherits_by_space_and_filters_by_role(self):
   self.cfg['everywhere']['tooling']=[
    {'name':'Build','path':'~/skills/build/SKILL.md'},

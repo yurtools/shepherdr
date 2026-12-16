@@ -231,9 +231,17 @@ export class Settings {
 
   private agents(s: Scope | null): SettingSection {
     const scope = s?.id ?? null;
+    const common = C.COMMON_INSTRUCTIONS;
+    const saved = this.layer(scope)?.instructions?.[common.id];
+    let instructions = typeof saved === "string" ? saved : "";
+    if (!s && typeof saved !== "string") {
+      try { instructions = readFileSync(join(this.guideDirectory, common.defaultsFile), "utf8").trim(); } catch {}
+    }
+    const commonRow: SettingRow = { key: common.key, label: common.title, multiline: true,
+      value: instructions, hint: s ? common.space : common.everywhere };
     try { selectedRoleProfile(this.file, scope); }
     catch (error) {
-      return { name: title('agents'), level: scope ?? 'all', rows: [{ key: 'role-profile', label: 'Agent Profile', value: String((error as Error).message) }] };
+      return { name: title('agents'), level: scope ?? 'all', rows: [commonRow, { key: 'role-profile', label: 'Agent Profile', value: String((error as Error).message) }] };
     }
     const worker = this.pick(scope, "worker", null).value?.agent ?? "claude";
     const choices=s?.machine?null:this.choices;
@@ -256,6 +264,7 @@ export class Settings {
           ...this.follows(s, p, button, r.id, null),
         }), ...(s ? {} : { file: r.file }) } as SettingRow;
     });
+    rows.unshift(commonRow);
     const backup = this.pick(scope, "backup", null);
     const name = (pick: any) => pick?.arm && this.file.roleProfiles?.[pick.roleProfile]?.name;
     const selected = name(backup.value);
@@ -591,6 +600,8 @@ export class Settings {
       } else if (word !== null && field === "direction") v = AP.directionOf(word) || null;
       else if (word !== null) v = word.slice(0, 8000);
       put("autopilot", field, v);
+    } else if (key === C.COMMON_INSTRUCTIONS.key) {
+      put("instructions", C.COMMON_INSTRUCTIONS.id, space && !word?.trim() ? null : word);
     } else if (key === "agents.reactions" || key === "assistant.reactions") {
       // on or off (assistant.reactions: its key before it was for every agent); the same as what this level would
       // inherit unsets it, so it follows again (as the window's)

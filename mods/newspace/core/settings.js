@@ -118,6 +118,15 @@ export function toolingRows(file, scope) {
 }
 
 export const EDIT_INSTRUCTIONS = "Edit instructions";
+export const COMMON_INSTRUCTIONS = {
+  id: "common",
+  key: "instructions.common",
+  title: "Common instructions",
+  defaultsFile: "common-instructions.md",
+  everywhere: "Shared by all agent roles across spaces. Applied on the next fresh launch.",
+  space: "Added to Everywhere’s instructions for every agent role in this space.",
+  editor: "Use this for rules shared by the Assistant, Feature Assistant, Planner, Worker, and Reviewer.",
+};
 // The instructions editor (mods/coordinator's instructions view, over Settings): its note under the text, by role,
 // and what it says once a change is in the file.
 export const INSTRUCTIONS = {

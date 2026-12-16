@@ -574,6 +574,48 @@ for (const role of ["coordinator", "feature"]) test(`switching back to ${role} r
   expect(f.events.some((entry:any)=>entry.op==="page")).toBe(false);
 });
 
+test("cold Assistant Chat limits its first page and keeps earlier and concurrent messages reachable",async()=>{
+  const f=await setup();
+  const props={terminal:"cold-assistant",role:"coordinator",space:"fixture-space"};
+  f.want=props;
+  f.terminal={address:props.terminal,state:"live",created_ms:200,pid:42,cwd:"/fixture",
+    foreground:{pid:f.writer.pid,name:"codex",cwd:"/fixture"},status:{state:"idle",app:"codex"},
+    labels:{"herdr.role":props.role,"herdr.coordinator.space":props.space}};
+  const header=readFileSync(f.path,"utf8").split("\n")[0]+"\n";
+  const replies=Array.from({length:2000},(_,i)=>message("Synthetic reply "+i+"\n\nChecked **a path**.\n\n"+("text "+i+" ").repeat(20)));
+  writeFileSync(f.path,header+replies.join(""));
+  const h=cxFor();
+  f.props=props;
+  const chat=inertChat(Chat,props,h);
+  f.props=null;
+  const added="Reply recorded while the first page was being verified";
+  f.delayRead=async()=>{
+    f.delayRead=null;
+    appendFileSync(f.path,message(added));
+  };
+  const texts=()=>chat.conv.items.map((item:any)=>item.text.split("\n")[0]);
+  await chat.readLatest(h.cx,true,true);
+  expect(chat.chatRead.phase).toBe("ready");
+  expect(chat.tailAhead).toBe(true);
+  const first=texts();
+  expect(first).toHaveLength(200);
+  expect(first[0]).toBe("Synthetic reply 1800");
+  expect(first.at(-1)).toBe("Synthetic reply 1999");
+  expect(prepare(chat,h)?.length).toBeLessThan(700);
+
+  await chat.readLatest(h.cx,false);
+  expect(texts()).toEqual([...first,added]);
+  const start=chat.start, spawned=h.spawned.length;
+  chat.loadEarlier(h.cx);
+  expect(h.spawned).toHaveLength(spawned+1);
+  await h.spawned.at(-1)(h.cx);
+  expect(chat.earlierError).toBeNull();
+  expect(chat.start).toBeLessThan(start);
+  const earlier=texts();
+  expect(earlier[0]).toBe("Synthetic reply 0");
+  expect(earlier.slice(-201)).toEqual([...first,added]);
+});
+
 // Opt-in measurement only. Copy this fixture into an exact accepted archive
 // and run the same test there; the bridge handles the old wire as well.
 if(process.env.SHEP_RECONCILE_BENCH==="1")test("matched recorded read and row-plan benchmark",async()=>{

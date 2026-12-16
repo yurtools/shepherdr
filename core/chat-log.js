@@ -472,10 +472,10 @@ def verified_leaf_size(segments, observed, identity, file, receipt):
     after = grown_leaf_size(observed, file)
     return after if after is not None and after >= grown else None
 
-def page_start(segments, end, want, budget=LIMIT, row_budget=ROWS):
+def page_start(segments, end, want, budget=LIMIT, row_budget=ROWS, cold_page=False):
     import subprocess
-    # Match the old newest-page policy (at least one 1MB window, then
-    # increasing windows until enough messages). Never scan unbounded history.
+    # Scan backward in bounded windows. On cold open, stop the initial
+    # projection at the message target instead of including the whole window.
     start, width, count, rows = end, 1000000, 0, 0
     while start > 0 and count < want:
         lo = max(0, start-width, end-budget)
@@ -497,8 +497,15 @@ def page_start(segments, end, want, budget=LIMIT, row_budget=ROWS):
             lo = start-len(data)
             at_budget = True
         rows += data.count(b"\n")
-        p = subprocess.run(["awk", "-v", "base="+str(lo), "-v", "limit="+str(start), "-v", "skip=0", "-v", "count=1", sys.argv[1]], input=data, stdout=subprocess.PIPE, check=True, env={**os.environ, "LC_ALL":"C"})
-        count += int(p.stdout.split(b"\t")[2])
+        remaining = want-count
+        p = subprocess.run(["awk", "-v", "base="+str(lo), "-v", "limit="+str(start), "-v", "skip=0", "-v", "count=1",
+                            "-v", "newest="+str(remaining if cold_page else 0), sys.argv[1]],
+                           input=data, stdout=subprocess.PIPE, check=True, env={**os.environ, "LC_ALL":"C"})
+        fields = p.stdout.split(b"\t")
+        messages = int(fields[2])
+        if cold_page and messages > remaining:
+            return int(fields[1])
+        count += messages
         start = lo
         if at_budget:
             return start
@@ -621,7 +628,7 @@ def read_sample(file, options):
     if op in ("page", "earlier"):
         if not boundary(segments,end):
             raise ValueError("incomplete recording")
-        start = page_start(segments, end, options["want"])
+        start = page_start(segments, end, options["want"], cold_page=op == "page" and options.get("coldPage") is True)
         retain = options.get("retainStart")
         if retain is not None and 0 <= retain < start:
             start=align_before(segments,retain)
@@ -892,7 +899,10 @@ BEGIN { pos = base; first = base; msgs = 0 }
     keep = 1
   }
   if (!keep) next
-  if (index(line, "\"type\":\"text\"") || index(line, "\"role\":\"user\",\"content\":\"") || index(head, "\"type\":\"message\"")) msgs++
+  if (index(line, "\"type\":\"text\"") || index(line, "\"role\":\"user\",\"content\":\"") || index(head, "\"type\":\"message\"")) {
+    msgs++
+    if (newest) message_end[msgs] = pos
+  }
   if (count) next
   gsub(/"data":"[^"]*"/, "\"data\":\"\"", line)
   gsub(/"image_url":"data:[^"]*"/, "\"image_url\":\"\"", line)
@@ -908,7 +918,14 @@ BEGIN { pos = base; first = base; msgs = 0 }
   }
   rows++; print off "\tJ\t" line
 }
-END { if (pos != limit) exit 1; if (first > pos) first = pos; print "#\t" first "\t" msgs "\t" rows+0 }'
+END {
+  if (pos != limit) exit 1
+  if (first > pos) first = pos
+  # Keep non-message records between the preceding message and the first
+  # retained message. A page boundary must remain an exact byte offset.
+  if (newest && msgs > newest) printf "#\t%.0f\t%d\t%d\n", message_end[msgs-newest], msgs, rows+0
+  else print "#\t" first "\t" msgs "\t" rows+0
+}'
 # Interactive reader protocol, separate from the established projection wire.
 if [ "$mode" = receipt ]; then
   generation() {
@@ -2185,7 +2202,7 @@ export const sameLogThread = (a,b) => !!a && !!b && [0,1,2,3,4,7,8].every(i=>a[i
 
 // Request a bounded snapshot, compare exact overlap, and retain only the
 // affected suffix of the projection. Caller still owns the publication fence.
-export async function recordedSample(log,state,{manual=false,replace=false,earlier=false,preserveHistory=false,want=200,keep=2000}={}) {
+export async function recordedSample(log,state,{manual=false,replace=false,earlier=false,preserveHistory=false,want=200,keep=2000,coldPage=false}={}) {
   // Capture only immutable reader fields before yielding to transport. A
   // close/route change must not mix its new arrays into a late old sample.
   const {path,start,end,records,conv,historyMode,byteReceipt,sourceReceipt,reconcileNeeded,retainStart}=state;
@@ -2195,6 +2212,7 @@ export async function recordedSample(log,state,{manual=false,replace=false,earli
   const page = replace || state.start===null || !old;
   const op = earlier ? "earlier" : page ? "page" : manual || state.reconcileNeeded ? "reconcile" : "tail";
   const options = {op,source,old:page&&!earlier?null:old,want,allowWindow:!page&&!earlier&&!preserveHistory,
+    ...(coldPage&&op==="page"?{coldPage:true}:{}),
     ...(earlier?{before:state.start}:{}),
     ...(replace&&state.retainStart!=null?{retainStart:state.retainStart}:{})};
   const args=["receipt",state.path,JSON.stringify(options)];

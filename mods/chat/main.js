@@ -2526,6 +2526,7 @@ export default class Chat extends View {
         return result;
       };
       sample=await recordedSample(log,this,{manual:forced,replace:replace||this.replacement,
+        coldPage:!this.conv&&!this.historical&&!this.savedHistory&&!this.thread&&!this.machine&&!replace&&!this.replacement,
         preserveHistory:!!this.finding||!!this.keepHistory,want:PAGE,keep:this.finding||this.keepHistory?FIND_LIMITS.pageRecords:KEEP});
       read?.mark?.("projection-read");
       if(!current())return false;

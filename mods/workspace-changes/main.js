@@ -7,6 +7,7 @@ import { RefreshLane } from './core/pane-refresh.js';
 import { DiffPreparation, EMPTY_DIFF } from './core/changes-diff.js';
 import { remoteConnection } from './core/remote-session.js';
 import { refreshButton, refreshDetail } from './pane-refresh-view.js';
+import { FeatureChanges } from './feature-panel.js';
 
 const current = () => {
   const space = spaces().find(s => s.active);
@@ -83,12 +84,37 @@ function snapshotData(data) {
 }
 
 export default class WorkspaceChanges extends View {
-  init(_props, cx) {
+  init(props, cx) {
     this.repos = []; this.roots = [];
     this.drafts = {}; this.filter = ''; this.collapsed = new Set();
     this.handle = cx.focus_handle();
+    this.checkout = props?.checkout === true;
+    if (!this.checkout) this.featurePanel = new FeatureChanges(current);
+    this.refreshVisible(cx, true);
+    cx.timer.every(10000, cx => this.refreshVisible(cx));
+  }
+  showingFeatures() {
+    return this.featurePanel && !this.checkout && !current().space?.machine;
+  }
+  refreshVisible(cx, manual = false) {
+    if (this.closed) return;
+    if (this.showingFeatures()) this.featurePanel.refresh(cx, manual);
+    else this.refresh(cx, manual);
+  }
+  openCheckout(cx) {
+    this.featurePanel?.reset();
+    this.checkout = true;
     this.refresh(cx, true);
-    cx.timer.every(10000, cx => this.refresh(cx));
+    cx.notify();
+  }
+  openFeatures(cx) {
+    if (this.busy) return;
+    this.save();
+    this.retire(this.context);
+    this.context = null;
+    this.checkout = false;
+    this.featurePanel.refresh(cx, true);
+    cx.notify();
   }
   save() {
     if (!this.stateKey) return;
@@ -422,6 +448,7 @@ export default class WorkspaceChanges extends View {
   }
   close() {
     this.save(); this.closed = true; this.retire(this.context);
+    this.featurePanel?.reset();
     this.input?.release(); this.retiredInput?.release();
   }
   button(id, text, click, t, enabled = true) {
@@ -475,6 +502,7 @@ export default class WorkspaceChanges extends View {
       .child(div().flex_1().min_w(0).truncate().child(text));
   }
   render(cx) {
+    if (this.showingFeatures()) return this.featurePanel.render(cx, cx => this.openCheckout(cx), row => this.diffRow(row, theme()));
     if (current().key !== this.context?.key) this.refresh(cx, false, true);
     return this.view(cx);
   }
@@ -492,6 +520,7 @@ export default class WorkspaceChanges extends View {
     return v_flex().id('workspace-changes').size_full().min_h(0).rounded(10).overflow_hidden().bg(t.background).border_1().border_color(t.border).text_color(t.foreground).text_size(12).track_focus(this.handle)
       .child(h_flex().h(40).px(10).gap(8).items_center().flex_none()
         .child(div().font_semibold().child('Changes')).child(div().text_color(t.dim).child(context.snapshot.good ? `${files} files` : 'Files not read'))
+        .when(Boolean(this.featurePanel && !context.on), e => e.child(this.button('changes-open-features', 'Features', (_e, cx) => this.openFeatures(cx), t, !this.busy)))
         .child(div().flex_1()).child(div().text_color(t.ansi2).child(`+${add}`)).child(div().text_color(t.ansi1).child(`−${del}`))
         .child(refreshButton('changes-refresh', 'Refresh changes', t, context.refreshClick, context.refreshKey)))
       .child(h_flex().px(10).pb(6).gap(6).items_center().flex_none()

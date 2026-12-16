@@ -38,7 +38,7 @@ function harness(){
   localStorage:{getItem:(k:string)=>storage.get(k),setItem:(k:string,v:string)=>storage.set(k,v)}});
  view=new Class();let preparations=0;lastRows=view.rows;
  if(view.prepareList){const prepare=view.prepareList;view.prepareList=()=>{preparations++;return prepare.call(view)}}
- view.init({},cx);
+ view.init({checkout:true},cx);
  const settle=async()=>{for(let n=0;n<tasks.length;n++)await tasks[n]};
  return {view,cx,calls,settle,virtualLists,setSleep:(f:typeof sleep)=>sleep=f,get sleeps(){return sleeps},setSpace:(s:any)=>space={active:true,...s},setRoots:(r:any)=>roots=r,setBackend:(f:any)=>backend=f,type:(s:string)=>view.input.set_value(s),get value(){return view.input.value()},setLink:(s:string)=>link=s,setConnected:(b:boolean)=>connected=b,metrics:()=>({notifications,preparations,diffPreparations,reads:calls.length}),timers,storage};
 }
@@ -523,4 +523,66 @@ test('the synchronous publication fence rejects a scope replaced after the reade
  expect(changes).toBe(2);expect(lane.contentRevision).toBe(rev);expect(h.view.rows).toBe(old);
  h.setBackend((p:any)=>response(p.folder,[]));h.view.refresh(h.cx);await h.settle();
  expect(lane.disposed).toBe(true);expect(h.view.rows).toEqual([]);
+});
+
+test('Feature Changes groups files, shows full paths, and filters task contributions with history', async () => {
+  const factory = () => element('div');
+  const lists = new Map<string, any>();
+  const v_virtual_list = (id: string, length: number, _height: number, key: any, rows: any) => {
+    const list = element('v_virtual_list');
+    lists.set(id, { list, key, materialize: () => rows({ start: 0, end: length }) });
+    return list;
+  };
+  const path = 'services/app/very/long/parent/path/config.ts';
+  const task = (id: number, root: string, status: string) => ({
+    task: [root, id], created: id, ref: `TASK-${id}`, title: `Task ${id}`, feature: 'feature',
+    root, base: 'integration', branch: `task/${id}`, files: [{ path, committed: true, working: false }], status,
+    start: 'a'.repeat(40), head: 'b'.repeat(40),
+  });
+  const tasks = [task(1, '/fixture/backend', 'Merged'), task(2, '/fixture/backend', 'In progress'),
+    task(3, '/fixture/ui', 'Ready')].map(t => ({ ...t, task: [t.root.split('/').pop(), t.created] }));
+  const code = readFileSync(new URL('../mods/workspace-changes/feature-panel.js', import.meta.url), 'utf8')
+    .replace(/^import[^\n]+\n/gm, '').replaceAll('export ', '');
+  const { FeatureChanges } = new Function('api', `
+    const {div,h_flex,v_flex,v_virtual_list,shared,theme,RefreshLane,DiffPreparation}=api;
+    const TEXT={label:12},RADIUS={control:6,card:8},red=()=>"#f00";
+    ${refreshView}
+    ${code}
+    return {FeatureChanges};
+  `)({
+    div: factory, h_flex: factory, v_flex: factory, v_virtual_list, RefreshLane, DiffPreparation, theme: () => ({}),
+    shared: () => [{ id: 'feature', name: 'Roll out config', space: 'space' }],
+  });
+  const current = () => ({ key: 'space', space: { id: 'space' } });
+  const view = new FeatureChanges(current);
+  const pending: Promise<unknown>[] = [];
+  const cx = { notify() {}, spawn: (fn: any) => pending.push(fn(cx)), sleep: () => Promise.resolve() };
+  const settle = async () => { while (pending.length) await Promise.all(pending.splice(0)); };
+  view.read = async (command: string, scope: any) => command === 'feature-summary' ? { tasks, partial: false } :
+    { task: scope.task, path: scope.path, basis: 'Working changes', commits: [['b'.repeat(40), 'Update config']],
+      committed: ['+new config'], working: [], partial: false };
+  const words = (rows: any[]): string[] => rows.flatMap(row => typeof row === 'string' ? [row] : words(row.kids));
+  const render = () => { reset(); return view.render(cx, () => {}, factory); };
+  render(); await settle(); render();
+  const overview = lists.get('feature-changes-features');
+  expect(words(overview.materialize())).toEqual(['Roll out config', '2 changed files · 2 repos']);
+  handler(overview.list, 'on_item_click')!(overview.key(0), cx);
+  await settle(); render();
+  let files = lists.get('feature-changes-files');
+  const rows = files.materialize();
+  expect(words(rows)).toContain('task/1, task/2 → integration');
+  expect(words(rows).filter(word => word === 'config.ts')).toHaveLength(2);
+  expect(rows[1].calls).toContainEqual(['tooltip', [path]]);
+  handler(byId('feature-changes-task-picker'), 'on_click')!({}, cx);
+  render();
+  handler(byId('feature-task-filter-["backend",2]'), 'on_click')!({}, cx);
+  render();
+  files = lists.get('feature-changes-files');
+  expect(words(files.materialize())).toEqual(['backend · 1 changed file', 'task/2 → integration', 'config.ts',
+    'services/app/very/long/parent/path', 'In progress']);
+  handler(files.list, 'on_item_click')!(files.key(1), cx);
+  await settle(); render();
+  handler(byId('feature-file-history'), 'on_click')!({}, cx);
+  expect(words([render()])).toContain('bbbbbbbb  Update config');
+  expect(words([render()])).toContain('TASK-2 · task/2 · In progress');
 });

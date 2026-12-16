@@ -1,6 +1,7 @@
 """Real temporary Git repositories: discovery, diffs and commits never touch live projects."""
 import home_guard  # noqa: F401
 import importlib.util
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,6 +13,7 @@ SOURCE = Path(__file__).resolve().parents[1] / "mods/workspace-changes/repositor
 spec = importlib.util.spec_from_file_location("workspace_changes", SOURCE)
 changes = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(changes)
+exec(compile(SOURCE.with_name("feature-changes.py").read_bytes(), "feature-changes.py", "exec"), vars(changes))
 
 
 class WorkspaceChanges(unittest.TestCase):
@@ -41,6 +43,75 @@ class WorkspaceChanges(unittest.TestCase):
         self.assertEqual([r["count"] for r in result["repos"]], [1, 1])
         for repo, word in [(a, "+alpha"), (b, "+beta")]:
             self.assertIn(word, changes.diff(str(self.folder), str(repo), "same.txt")["lines"])
+
+    def test_feature_changes_tracks_worktree_submitted_and_landed_files_across_repos(self):
+        backend = self.repo("services/region/team/product/backend")
+        ui = self.repo("ui")
+        pre = self.git(backend, "rev-parse", "HEAD").strip()
+        landed_tree = self.folder / "landed"
+        self.git(backend, "worktree", "add", "-b", "task/landed", str(landed_tree))
+        (landed_tree / "same.txt").write_text("landed\n")
+        self.git(landed_tree, "commit", "-am", "Land a change")
+        post = self.git(landed_tree, "rev-parse", "HEAD").strip()
+        self.git(backend, "merge", "--ff-only", "task/landed")
+        self.git(backend, "worktree", "remove", str(landed_tree))
+        self.git(backend, "branch", "-d", "task/landed")
+
+        active_tree = self.folder / "active"
+        self.git(backend, "worktree", "add", "-b", "task/active", str(active_tree))
+        for value in ("first", "second"):
+            (active_tree / "same.txt").write_text(value + "\n")
+            self.git(active_tree, "commit", "-am", value)
+        (active_tree / "same.txt").write_text("uncommitted\n")
+        (active_tree / "new.txt").write_text("new file\n")
+        ready_tree = self.folder / "ready"
+        ui_start = self.git(ui, "rev-parse", "HEAD").strip()
+        self.git(ui, "worktree", "add", "-b", "task/ui", str(ready_tree))
+        (ready_tree / "same.txt").write_text("ready file\n")
+        self.git(ready_tree, "commit", "-am", "Submit UI")
+        submitted = self.git(ready_tree, "rev-parse", "HEAD").strip()
+        (ready_tree / "same.txt").write_text("changed after submit\n")
+
+        common = {"space": "space", "feature": "feature", "mode": "worktree", "base": "main"}
+        landed = {**common, "id": 1, "created": 1, "state": "done", "merged": True, "branch": "task/landed",
+                  "worktree": str(landed_tree), "start": pre, "head": post, "accept_receipt": {
+                      "accepted": "merged", "before": {"local": pre}, "after": {"local": post}}}
+        native = {"creation": "created", "request": "launch", "session": "session"}
+        active = {**common, "feature": "native", "featureOwner": {
+                      **native, "owner": "local-core", "space": "space", "feature": "native"},
+                  "id": 2, "created": 2, "state": "running", "branch": "task/active", "worktree": str(active_tree), "start": post}
+        ready = {**common, "id": 3, "created": 3, "state": "ready", "branch": "task/ui",
+                 "worktree": str(ready_tree), "head": submitted, "start": ui_start}
+        tasks = self.folder / "task store"; tasks.mkdir()
+        foreign = {**active, "id": 5, "featureOwner": {**active["featureOwner"], "creation": "other"}}
+        (tasks / "backend.json").write_text(json.dumps({"folder": str(backend), "tasks": [
+            landed, active, {**active, "id": 4, "space": "other"}, foreign,
+        ]}))
+        (tasks / "ui.json").write_text(json.dumps({"folder": str(ui), "tasks": [ready]}))
+        request = {"command": "feature-summary", "space": "space", "features": ["feature", "native"],
+                   "taskStore": str(tasks), "bindings": {"native": native}}
+        snapshot = changes.main(request)
+        source = SOURCE.with_name("feature-changes.py").read_text() + "\n" + SOURCE.read_text()
+        wire = subprocess.check_output(["python3", "-c", source, json.dumps(request), str(tasks)], text=True)
+        self.assertEqual(json.loads(wire), snapshot)
+        self.assertFalse(snapshot["partial"])
+        contributions = {t["task"][1]: t for t in snapshot["tasks"]}
+        self.assertEqual(set(contributions), {1, 2, 3})
+        self.assertEqual(contributions[1]["basis"], "Landed changes")
+        self.assertEqual(contributions[1]["branch"], "task/landed")
+        self.assertEqual(contributions[3]["head"], submitted)
+        self.assertEqual([f["path"] for f in contributions[2]["files"]], ["new.txt", "same.txt"])
+        def inspect(task):
+            return changes.main({**request, "command": "feature-file", "task": task["task"], "created": task["created"],
+                                 "start": task["start"], "head": task["head"], "path": "same.txt"})
+        self.assertIn("+landed", inspect(contributions[1])["committed"])
+        detail = inspect(contributions[2])
+        self.assertEqual([commit[1] for commit in detail["commits"]], ["second", "first"])
+        self.assertIn("+uncommitted", detail["working"])
+        self.assertIn("+ready file", inspect(contributions[3])["committed"])
+        self.assertFalse(inspect(contributions[3])["working"])
+        with self.assertRaisesRegex(ValueError, "task changed"):
+            changes.main({**request, "space": "other", "command": "feature-file", "task": ["backend", 2], "created": 2})
 
     def test_deep_workspace_catalog_includes_nested_and_sibling_repos(self):
         a = self.repo("shallow")

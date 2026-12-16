@@ -161,14 +161,26 @@ def nested_paths(root, roots):
     return [os.path.relpath(p, root).replace(os.sep, "/") for p in roots if p != root and within(p, root)]
 
 
+def changed_entries(root, roots):
+    raw = required(root, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])
+    if raw and not raw.endswith("\0"):
+        raise ValueError("Incomplete Git status")
+    nested = nested_paths(root, roots)
+    for entry in filter(None, raw.split("\0")):
+        xy, path = entry[:2], entry[3:]
+        if not path or entry[2:3] != " " or any(c not in " MTADRCU?!" for c in xy):
+            raise ValueError("Malformed Git status")
+        # A nested untracked repo belongs in its own group. Tracked submodule refs remain in the parent.
+        if xy == "??" and (path.endswith("/") or any(path.rstrip("/") == p or path.startswith(p + "/") for p in nested)):
+            continue
+        yield xy, path
+
+
 def status(root, roots):
     stamp = repo_identity(root)
     branch, head = head_state(root)
     has_head = head is not None
-    raw = required(root, ["status", "--porcelain=v1", "-z", "--no-renames", "--untracked-files=all"])
-    if raw and not raw.endswith("\0"):
-        raise ValueError("Incomplete Git status")
-    entries = raw.split("\0")
+    entries = list(changed_entries(root, roots))
     stats = {}
     commands = [["diff", "HEAD", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"]] if has_head else [
         ["diff", "--cached", "--numstat", "-z", "--no-renames", "--no-ext-diff", "--no-textconv"],
@@ -185,14 +197,8 @@ def status(root, roots):
             prev = stats.get(path, {"add": 0, "del": 0})
             stats[path] = {"add": prev["add"] + (int(a) if a.isdigit() else 0),
                            "del": prev["del"] + (int(d) if d.isdigit() else 0), "binary": a == "-"}
-    nested, files = nested_paths(root, roots), []
-    for entry in filter(None, entries):
-        xy, path = entry[:2], entry[3:]
-        if not path or entry[2:3] != " " or any(c not in " MTADRCU?!" for c in xy):
-            raise ValueError("Malformed Git status")
-        # A nested untracked repo belongs in its own group. Tracked submodule refs remain in the parent.
-        if xy == "??" and (path.endswith("/") or any(path.rstrip("/") == p or path.startswith(p + "/") for p in nested)):
-            continue
+    files = []
+    for xy, path in entries:
         conflict = "U" in xy or xy in ("AA", "DD")
         kind = "U" if conflict else "D" if "D" in xy else "A" if xy == "??" or "A" in xy else "M"
         files.append({"path": path, "status": kind, "fresh": xy == "??", **stats.get(path, {"add": 0, "del": 0})})
@@ -445,8 +451,10 @@ def explorer(folder, groups):
 
 
 def main(request):
-    folder = canonical(request.get("folder"))
     command = request.get("command")
+    if command in ("feature-summary", "feature-file") and "feature_changes" in globals():
+        return feature_changes(request)
+    folder = canonical(request.get("folder"))
     if command == "snapshot":
         result = snapshot(folder, request.get("known"))
     elif command == "explorer":
@@ -465,8 +473,10 @@ def main(request):
 if __name__ == "__main__":
     try:
         request = json.loads(sys.argv[1])
-        if request.get("command") == "explorer":
+        if request.get("command") in ("explorer", "feature-summary", "feature-file"):
             os.environ["GIT_NO_LAZY_FETCH"] = "1"
+        if request["command"] in ("feature-summary", "feature-file"):
+            request["taskStore"] = sys.argv[2]
         print(json.dumps(main(request), ensure_ascii=True))
     except Exception as error:
         print(json.dumps({"error": str(error)}, ensure_ascii=True))

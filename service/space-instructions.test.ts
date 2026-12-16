@@ -72,3 +72,69 @@ test('the native common instruction entry edits Everywhere and the selected spac
  expect(v.cfg.everywhere.instructions).toEqual({ common: '' });
  expect(box.value()).toBe('');
 });
+
+function commonEditor() {
+ const { v } = view();
+ const draft = { value: '', focus() {} };
+ const box = { set_value(value: string) { draft.value = value }, value: () => draft.value, focus: draft.focus };
+ const role = { id: 'common', title: 'Common instructions' };
+ v.spacePrompts = { common: { box, saved: '', gen: 0 } };
+ v.defaultCommonInstructions = 'Shipped common rules';
+ v.scope = null;
+ resetSpaceInstructions(v);
+ v.promptOpen = role.id;
+ const render = () => {
+  built.length = 0;
+  spaceInstructionEditor(v, role, {});
+ };
+ const click = (action: string) => {
+  render();
+  const button = byId(`space-instructions-${action}-common`);
+  expect(button).toBeDefined();
+  let work: Promise<unknown> | undefined;
+  dispatch(button, 'on_click', { spawn: (fn: any) => { work = fn({ notify() {} }); } });
+  expect(work).toBeDefined();
+  return work!;
+ };
+ return { v, box, render, click };
+}
+
+test('Undo restores the cleared common instructions after autosave', async () => {
+ const { v, box, click, render } = commonEditor();
+ await click('clear');
+ expect(v.cfg.everywhere.instructions).toEqual({ common: '' });
+ await click('undo');
+ expect(box.value()).toBe('Shipped common rules');
+ expect(v.cfg.everywhere.instructions).toBeUndefined();
+ render();
+ expect(byId('space-instructions-undo-common')).toBeUndefined();
+});
+
+test('Undo queues the original text even when the Clear write is still in flight', async () => {
+ const { v, box, click } = commonEditor();
+ box.set_value('A custom common prompt');
+ await flushSpaceInstructions(v);
+ let release!: () => void, saving!: () => void;
+ const blocked = new Promise<void>(done => { release = done; });
+ const began = new Promise<void>(done => { saving = done; });
+ const apply = v.apply;
+ v.apply = async (edit: any) => { saving(); await blocked; return apply(edit); };
+ const clear = click('clear');
+ await began;
+ const undo = click('undo');
+ expect(box.value()).toBe('A custom common prompt');
+ release();
+ await Promise.all([clear, undo]);
+ expect(v.cfg.everywhere.instructions).toEqual({ common: 'A custom common prompt' });
+});
+
+test('switching scopes discards the previous Common instructions Undo', async () => {
+ const { v, click, render } = commonEditor();
+ await click('clear');
+ v.scope = 'a';
+ resetSpaceInstructions(v);
+ v.promptOpen = 'common';
+ render();
+ expect(byId('space-instructions-undo-common')).toBeUndefined();
+ expect(v.cfg.everywhere.instructions).toEqual({ common: '' });
+});

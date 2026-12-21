@@ -26,11 +26,9 @@ class FakeTelegram implements TelegramAPI {
   offsets: (number | undefined)[] = [];
   downloads: TelegramMedia[] = [];
   failNextText = false;
-  usernameAvailable = true;
   onUsernameLookup?: () => void;
   async getUsername() {
     this.onUsernameLookup?.();
-    if (!this.usernameAvailable) throw new Error("Lookup failed");
     return "shepherdr_bot";
   }
   async updates(offset?: number) {
@@ -109,7 +107,7 @@ function fixture(dir = mkdtempSync(join(tmpdir(), "shep-telegram-")), started = 
 }
 
 const buttonCommands = (message?: { buttons?: readonly TelegramButton[] }) =>
-  message?.buttons?.map(button => "url" in button ? new URL(button.url).searchParams.get("text") ?? "" : button.copy_text.text) ?? [];
+  message?.buttons?.map(button => button.copy_text.text) ?? [];
 
 test("Telegram settings inherit credentials, hide tokens, and require a screenshot grant for a different target", () => {
   const dir = mkdtempSync(join(tmpdir(), "shep-telegram-config-"));
@@ -167,10 +165,12 @@ test("scoped status, messages, documents, and screenshots only reach the admitte
   telegram.close();
 }, 15_000);
 
-test("private buttons draft commands and channel buttons use the clipboard", async () => {
+test("private and channel buttons copy full commands without needing the bot username", async () => {
   const { telegram, api, command } = fixture();
   telegram.settings.save(null, { mode: "enabled", token: TOKEN, target: direct });
   telegram.settings.save("beta", { mode: "enabled", target: channel });
+  let lookups = 0;
+  api.onUsernameLookup = () => { lookups++; };
 
   await command("/start");
   expect(api.sent).toHaveLength(1);
@@ -178,43 +178,36 @@ test("private buttons draft commands and channel buttons use the clipboard", asy
     "/updates", "/status", "/questions", "/ready", "/on", "/agents", "/new",
   ]));
   expect(api.sent[0]?.buttons).toContainEqual({
-    text: "/status", url: "tg://resolve?domain=shepherdr_bot&text=%2Fstatus",
+    text: "/status", copy_text: { text: "/status" },
   });
   expect(telegram.settings.followingSince(telegram.settings.route(null)!)).toBeNull();
   await command("/agents");
   expect(api.sent.at(-1)?.text).toContain("Alpha → Report export");
   expect(api.sent.at(-1)?.text).toContain(`/with ${agentCode(agent)}`);
-  expect(api.sent.at(-1)?.buttons).toContainEqual(expect.objectContaining({ text: expect.stringMatching(/^With\b/) }));
-  expect(buttonCommands(api.sent.at(-1))).toContain(`/with ${agentCode(agent)}`);
+  expect(api.sent.at(-1)?.buttons).toContainEqual({
+    text: "With Report export", copy_text: { text: `/with ${agentCode(agent)}` },
+  });
   await command("/agents", {}, channel);
   expect(api.sent.at(-1)?.text).toContain("Beta → Billing");
-  expect(api.sent.at(-1)?.buttons).toContainEqual(expect.objectContaining({
-    copy_text: { text: `/send ${agentCode(other)} ` },
-  }));
+  expect(api.sent.at(-1)?.buttons).toContainEqual({
+    text: "Send message", copy_text: { text: `/send ${agentCode(other)} ` },
+  });
   expect(buttonCommands(api.sent.at(-1)).some(command => command.startsWith("/with "))).toBe(false);
   await command("/unknown");
   expect(api.sent.at(-1)?.text).toContain("Unknown command");
   expect(buttonCommands(api.sent.at(-1))).toEqual(expect.arrayContaining(["/agents", "/help"]));
+  expect(lookups).toBe(0);
   telegram.close();
 }, 15_000);
 
-test("a Telegram username lookup failure keeps the menu usable", async () => {
-  const { telegram, api, command } = fixture();
-  telegram.settings.save(null, { mode: "enabled", token: TOKEN, target: direct });
-  api.usernameAvailable = false;
-  await command("/start");
-  expect(api.sent[0]?.buttons).toContainEqual({ text: "/on", copy_text: { text: "/on" } });
-  telegram.close();
-});
-
-test("draft preparation does not send a reply after the destination changes", async () => {
+test("an addressed command does not send a reply after the destination changes during username lookup", async () => {
   const { telegram, api, command } = fixture();
   telegram.settings.save(null, { mode: "enabled", token: TOKEN, target: direct });
   api.onUsernameLookup = () => {
     telegram.settings.save(null, { mode: "enabled", target: "987" });
     telegram.changed();
   };
-  await command("/start");
+  await command("/status@shepherdr_bot");
   expect(api.sent).toEqual([]);
   telegram.close();
 });

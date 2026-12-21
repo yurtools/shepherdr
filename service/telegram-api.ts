@@ -14,7 +14,7 @@ export type TelegramMessage = {
   document?: TelegramMedia
 }
 export type TelegramUpdate = { update_id: number; message?: TelegramMessage; channel_post?: TelegramMessage }
-export type TelegramButton = { text: string } & ({ url: string } | { copy_text: { text: string } })
+export type TelegramButton = { text: string; copy_text: { text: string } }
 
 export interface TelegramAPI {
   getUsername(signal?: AbortSignal): Promise<string>

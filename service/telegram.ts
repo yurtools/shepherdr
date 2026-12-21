@@ -435,10 +435,6 @@ export class Telegram {
     return username;
   }
 
-  private async draftRecipient(ctx: Context) {
-    return inputs(ctx.route) === "private" ? this.botUsername(ctx).catch(() => undefined) : undefined;
-  }
-
   private menu(ctx: Context) {
     const sameChat = this.view.spaces.filter(space => this.allowed(ctx, space.id));
     return commandButtons(...MENU, "/on", ...(this.settings.followingSince(ctx.route) === null ? [] : ["/off"]),
@@ -461,26 +457,22 @@ export class Telegram {
     return route && inputs(route) === "private" ? this.withButton(target) : this.sendButton(target);
   }
 
-  private keyboard(ctx: Context, username: string | undefined, buttons?: TelegramCommandButton[]): TelegramButton[] {
+  private keyboard(ctx: Context, buttons?: TelegramCommandButton[]): TelegramButton[] {
     const actions = buttons?.length ? buttons : this.menu(ctx);
     const all = actions.some(button => button.command === "/help" || button.command === "/start")
       ? actions : [...actions, commandButton("Menu", "/start")];
-    return all.map(button => {
-      const text = this.settings.redact(button.text);
-      const command = this.settings.redact(button.command);
-      return username
-        ? { text, url: `tg://resolve?domain=${username}&text=${encodeURIComponent(command)}` }
-        : { text, copy_text: { text: command } };
-    });
+    return all.map(button => ({
+      text: this.settings.redact(button.text),
+      copy_text: { text: this.settings.redact(button.command) },
+    }));
   }
 
   private async text(ctx: Context, text: string, guard: () => boolean = () => true, { buttons, omitPreview }: MessageOptions = {}) {
     const chunks = split(this.settings.redact(text));
     if (!chunks.length || !this.allowed(ctx) || !guard()) return false;
-    const username = await this.draftRecipient(ctx);
     for (const [index, chunk] of chunks.entries()) {
       const words = chunk.startsWith("/") ? "Shepherdr\n" + chunk : chunk;
-      const keyboard = this.keyboard(ctx, username, index === chunks.length - 1 ? buttons : undefined);
+      const keyboard = this.keyboard(ctx, index === chunks.length - 1 ? buttons : undefined);
       if (!await this.out(ctx, async () => {
         await ctx.lane.api.sendText(ctx.route.target, words, ctx.lane.abort.signal, keyboard);
         this.audit.record({ direction: "outgoing", result: "sent", chat: ctx.route.target, sender: null, preview: omitPreview ? undefined : words });
@@ -491,8 +483,7 @@ export class Telegram {
 
   private async sendFile(ctx: Context, file: File, caption: string, guard: () => boolean, buttons?: TelegramCommandButton[]) {
     if (!this.allowed(ctx) || !guard()) return false;
-    const username = await this.draftRecipient(ctx);
-    const keyboard = this.keyboard(ctx, username, buttons);
+    const keyboard = this.keyboard(ctx, buttons);
     return this.out(ctx, () => ctx.lane.api.sendFile(ctx.route.target, file, this.settings.redact(caption), ctx.lane.abort.signal, keyboard), guard);
   }
 
@@ -545,7 +536,7 @@ export class Telegram {
       if (found.length !== 1) throw new TelegramInputError(help);
       return found[0];
     };
-    if (verb === "start") return reply("Shepherdr\nChoose a command, then send it here. Use /help for all commands.",
+    if (verb === "start") return reply("Shepherdr\nTap a button, then paste and send the command here.",
       undefined, this.menu(ctx));
     if (verb === "help") return reply(HELP, undefined, this.menu(ctx));
     if (verb === "quit" || verb === "exit") return reply(leftDialog ? "Dialog closed. Choose another agent when you’re ready." : "No active dialog.",

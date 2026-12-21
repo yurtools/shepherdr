@@ -1,8 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { TelegramAPIError, TelegramClient, type TelegramAPI, type TelegramMedia, type TelegramMessage, type TelegramUpdate } from "./telegram-api.ts";
-import { agentCode, argument, commandOf, describeQuestion, fileCode, HELP, parseAnswer, questionCode, sum, taskCode, TelegramInputError } from "./telegram-commands.ts";
+import { TelegramAPIError, TelegramClient, type TelegramAPI, type TelegramCopyButton, type TelegramMedia, type TelegramMessage, type TelegramUpdate } from "./telegram-api.ts";
+import { TelegramAudit } from "./telegram-audit.ts";
+import { agentCode, answerButtons, argument, commandOf, copyCommand, describeQuestion, fileCode, HELP, parseAnswer, questionCode, sum, taskCode, TelegramInputError } from "./telegram-commands.ts";
 import { privateJson, TelegramSettings, type TelegramRoute } from "./telegram-settings.ts";
 import type { TelegramState, TelegramTask, TelegramWorkspace } from "./telegram-workspace.ts";
 
@@ -10,10 +11,13 @@ const DAY = 86_400_000;
 const CODE_LIFETIME = 10 * 60_000;
 const MAX_QUEUE = 100;
 const LIMIT = 3900;
+const PAGE_SIZE = 6;
+const MENU = ["/updates", "/status", "/questions", "/ready"];
 const EMPTY: TelegramState = { online: false, spaces: [], targets: [], tasks: [], questions: [], posts: [] };
 type Workspace = Pick<TelegramWorkspace, "sample" | "close" | "watched" | "currentTarget" | "send" | "answer" | "review" | "accept" | "file" | "screenshot">;
 
-type Notice = { space: string; route: TelegramRoute; text: string; key: string; since: number; mini?: string };
+type MessageOptions = { buttons?: TelegramCopyButton[]; omitPreview?: boolean };
+type Notice = MessageOptions & { space: string; route: TelegramRoute; text: string; key: string; since: number; mini?: string };
 type Cursor = { id: number; at: number };
 type Review = { route: TelegramRoute; task: TelegramTask; stamp: string; expires: number };
 type Lane = {
@@ -25,10 +29,13 @@ type Lane = {
   username?: string;
 };
 type Context = { lane: Lane; route: TelegramRoute };
+type Card = MessageOptions & { text: string; buttons: TelegramCopyButton[] };
 
 const same = (a: TelegramRoute | null, b: TelegramRoute) => a?.token === b.token && a.target === b.target;
 const pair = (r: TelegramRoute) => r.token + "\0" + r.target;
 const inputs = (r: TelegramRoute) => r.target.startsWith("-") ? "channel" : "private";
+const commandButtons = (...commands: string[]) => commands.map(command => copyCommand(`Copy ${command}`, command));
+const telegramId = (value: number | undefined) => Number.isSafeInteger(value) ? String(value) : null;
 const taskState = (state: string) => ({
   work: "Working", need: "Needs you", ready: "Ready for review", merging: "Merging",
   done: "Done", queued: "Queued", scheduled: "Scheduled", deferred: "Later", todo: "To do",
@@ -69,6 +76,7 @@ function mediaOf(message: TelegramMessage): TelegramMedia | undefined {
 
 export class Telegram {
   readonly settings: TelegramSettings;
+  readonly audit: TelegramAudit;
   private cursorFile: string;
   private cursors: Record<string, Cursor>;
   private lanes = new Map<string, Lane>();
@@ -94,6 +102,7 @@ export class Telegram {
     now?: () => number;
   }) {
     this.settings = new TelegramSettings(join(o.dir, "telegram.json"));
+    this.audit = new TelegramAudit(join(o.dir, "telegram-audit.json"), () => this.now());
     this.cursorFile = join(o.dir, "telegram-updates.json");
     try {
       const stored = JSON.parse(readFileSync(this.cursorFile, "utf8"));
@@ -168,6 +177,7 @@ export class Telegram {
   }
 
   async tick() {
+    this.audit.expire();
     if (!this.o.serving() || !this.settings.active()) { this.suspend(); return; }
     this.suspended = false;
     try {
@@ -209,14 +219,16 @@ export class Telegram {
     const priorQuestions = new Set(prior.questions.map(questionCode));
     for (const q of next.questions) {
       const key = questionCode(q);
+      const command = `/question ${key}`;
       if (!priorQuestions.has(key) && this.first(key)) this.notice(q.space, key,
-        `${sum(q.title)}\nOpen it with /question ${key}.`, undefined, `question-${key}`);
+        `${this.source(q.space, { chat: q.chat, name: q.from })}\n${sum(q.title)}\n${command}`,
+        { deepLink: `question-${key}`, buttons: [copyCommand("Copy open command", command)] });
     }
     const features = new Map(prior.targets.filter(t => t.kind === "feature").map(t => [agentCode(t), t]));
     for (const t of next.targets) {
       if (t.kind !== "feature" || !["working", "blocked"].includes(t.state) || features.get(agentCode(t))?.state === t.state) continue;
       const status = t.state === "working" ? "Working" : "Needs you";
-      this.notice(t.space, agentCode(t), `${sum(t.name)} · ${status}`);
+      this.notice(t.space, agentCode(t), `${this.source(t.space, { chat: t.chat, name: t.name })}\n${status}`);
     }
     const before = new Map(prior.tasks.map(task => [taskCode(task), task]));
     for (const task of next.tasks) {
@@ -225,14 +237,19 @@ export class Telegram {
       const progress = (v: number | undefined) => v === undefined ? -1 : Math.floor(v / 10);
       if (old?.state !== task.state || (task.state === "work" && progress(task.progress) > progress(old?.progress))) {
         const key = taskCode(task);
-        this.notice(task.space, key, this.taskLine(task) + (task.ready ? `\n/review ${key}` : ""), undefined, task.ready ? `task-${key}` : undefined);
+        const command = `/review ${key}`;
+        this.notice(task.space, key, this.taskLine(task) + (task.ready ? `\n${command}` : ""), task.ready
+          ? { deepLink: `task-${key}`, buttons: [copyCommand("Copy review command", command)] } : undefined);
       }
     }
     const found = new Set(prior.posts.map(fileCode));
     for (const post of next.posts) {
       if (post.at <= this.cutoff || found.has(fileCode(post)) || !this.first(fileCode(post))) continue;
-      const attachment = post.file ? `\n${sum(post.file.name)} · /file ${fileCode(post)}` : "";
-      this.notice(post.space, fileCode(post), `${sum(post.from)}\n${sum(post.text ?? "", 3200)}${attachment}`, post.at);
+      const key = fileCode(post);
+      const command = `/file ${key}`;
+      const attachment = post.file ? `\n${sum(post.file.name)} · ${command}` : "";
+      this.notice(post.space, key, `${this.source(post.space, { chat: post.chat, name: post.from })}\n${sum(post.text ?? "", 3200)}${attachment}`,
+        { occurredAt: post.at, omitPreview: !!post.file, buttons: post.file ? [copyCommand("Copy download command", command)] : undefined });
     }
   }
 
@@ -243,18 +260,32 @@ export class Telegram {
     return true;
   }
 
-  private taskLine(t: TelegramTask) {
-    return `${taskCode(t)} · ${t.ref} ${sum(t.name)} · ${taskState(t.state)}${t.progress === undefined ? "" : ` · ${t.progress}%`}${t.planning ? ` · ${t.planning}` : ""}`;
+  private source(space: string, { chat, feature, name }: { chat?: string; feature?: string; name?: string }) {
+    const place = this.view.spaces.find(item => item.id === space);
+    const target = chat ? this.view.targets.find(item => item.space === space && item.chat === chat) : undefined;
+    const owner = target ?? this.view.features?.find(item => item.space === space &&
+      ((feature !== undefined && item.id === feature) || (chat !== undefined && item.chat === chat)));
+    const label = owner?.kind === "assistant" ? "Main Assistant" : owner?.name || name || "Conversation unavailable";
+    return `${sum(place?.name ?? "Space", 80)} → ${sum(label, 120)}`;
   }
 
-  private notice(space: string, key: string, text: string, occurredAt?: number, deepLink?: string) {
+  private taskSource(task: TelegramTask) {
+    return this.source(task.space, { feature: task.feature, name: task.feature ? "Feature unavailable" : "Main Assistant" });
+  }
+
+  private taskLine(t: TelegramTask) {
+    return `${this.taskSource(t)} · ${t.ref} ${sum(t.name)} · ${taskState(t.state)}${t.progress === undefined ? "" : ` · ${t.progress}%`}${t.planning ? ` · ${t.planning}` : ""}`;
+  }
+
+  private notice(space: string, key: string, text: string,
+    { occurredAt, deepLink, ...options }: MessageOptions & { occurredAt?: number; deepLink?: string } = {}) {
     const route = this.settings.route(space);
     if (!route) return;
     const since = this.settings.followingSince(route);
     const mini = this.settings.miniRoute(space);
     if (since === null || (occurredAt !== undefined && occurredAt <= since) || (mini && !deepLink)) return;
     if (this.queue.size >= MAX_QUEUE) this.queue.delete(this.queue.keys().next().value!);
-    this.queue.set(key, { space, route, text, key, since, mini: mini ? deepLink : undefined });
+    this.queue.set(key, { space, route, text, key, since, mini: mini ? deepLink : undefined, ...options });
   }
 
   private follow(route: TelegramRoute, on: boolean) {
@@ -281,8 +312,8 @@ export class Telegram {
         handled.add(k);
         const send = async () => {
           const link = item.mini ? await this.appLink(ctx, item.mini).catch(() => null) : null;
-          const text = link ? `${item.text.split("\n")[0]}\nOpen in Shepherdr ${link}` : item.text;
-          await this.text(ctx, text, current);
+          const text = link ? `${item.text.slice(0, item.text.lastIndexOf("\n"))}\nOpen in Shepherdr ${link}` : item.text;
+          await this.text(ctx, text, current, { buttons: link ? undefined : item.buttons, omitPreview: item.omitPreview });
         };
         return [send().catch(error => {
             if (error instanceof TelegramAPIError && error.status === 429 && !this.queue.has(item.key) && this.queue.size < MAX_QUEUE && current())
@@ -309,9 +340,21 @@ export class Telegram {
         privateJson(this.cursorFile, next);
         this.cursors = next;
         const m = update.message ?? update.channel_post;
-        if (!m?.chat || !Number.isSafeInteger(m.chat.id) || !Number.isFinite(m.date)) continue;
-        const route = this.routes().get(token + "\0" + String(m.chat.id));
-        if (!route || !admitted(route, update) || m.date <= Math.floor(this.cutoff / 1000)) continue;
+        if (!m) continue;
+        const chat = telegramId(m.chat?.id);
+        const sender = telegramId(m.from?.id);
+        const route = chat && this.routes().get(token + "\0" + chat);
+        const reason = !chat || !Number.isFinite(m.date) ? "Invalid Telegram message metadata." :
+          !route ? "Chat is not configured for this bot." :
+          m.forward_origin || m.forward_date ? "Forwarded message." :
+          !admitted(route, update) ? "Sender did not match the configured chat." :
+          m.date <= Math.floor(this.cutoff / 1000) ? "Message predates the current connection." : undefined;
+        if (reason || !route) {
+          this.audit.record({ direction: "incoming", result: "ignored", chat, sender, reason });
+          continue;
+        }
+        const preview = typeof m.text === "string" && !mediaOf(m) ? this.settings.redact(m.text) : undefined;
+        this.audit.record({ direction: "incoming", result: "admitted", chat, sender, preview });
         const ctx = { lane, route };
         try {
           await this.dispatch(ctx, m);
@@ -353,17 +396,26 @@ export class Telegram {
     }
   }
 
-  private async text(ctx: Context, text: string, guard: () => boolean = () => true) {
+  private safeButtons(buttons?: TelegramCopyButton[]) {
+    return (buttons?.length ? buttons : commandButtons("/start"))
+      .map(button => copyCommand(this.settings.redact(button.text), this.settings.redact(button.copy_text.text)));
+  }
+
+  private async text(ctx: Context, text: string, guard: () => boolean = () => true, { buttons, omitPreview }: MessageOptions = {}) {
     const chunks = split(this.settings.redact(text));
-    for (const chunk of chunks) {
+    for (const [index, chunk] of chunks.entries()) {
       const words = chunk.startsWith("/") ? "Shepherdr\n" + chunk : chunk;
-      if (!await this.out(ctx, () => ctx.lane.api.sendText(ctx.route.target, words, ctx.lane.abort.signal), guard)) return false;
+      const keyboard = this.safeButtons(index === chunks.length - 1 ? buttons : undefined);
+      if (!await this.out(ctx, async () => {
+        await ctx.lane.api.sendText(ctx.route.target, words, ctx.lane.abort.signal, keyboard);
+        this.audit.record({ direction: "outgoing", result: "sent", chat: ctx.route.target, sender: null, preview: omitPreview ? undefined : words });
+      }, guard)) return false;
     }
     return chunks.length > 0;
   }
 
-  private sendFile(ctx: Context, file: File, caption: string, guard: () => boolean) {
-    return this.out(ctx, () => ctx.lane.api.sendFile(ctx.route.target, file, this.settings.redact(caption), ctx.lane.abort.signal), guard);
+  private sendFile(ctx: Context, file: File, caption: string, guard: () => boolean, buttons?: TelegramCopyButton[]) {
+    return this.out(ctx, () => ctx.lane.api.sendFile(ctx.route.target, file, this.settings.redact(caption), ctx.lane.abort.signal, this.safeButtons(buttons)), guard);
   }
 
   private async appLink(ctx: Context, open = "") {
@@ -388,14 +440,31 @@ export class Telegram {
     const [code, rest] = argument(input);
     const inScope = (space: string) => this.allowed(ctx, space) && this.view.online;
     const guardSpaces = (spaces: string[]) => () => spaces.every(inScope);
-    const label = (space: string) => this.view.spaces.find(s => s.id === space)?.name ?? "Space";
-    const reply = (words: string, guard?: () => boolean) => this.text(ctx, words, guard);
+    const reply = (words: string, guard?: () => boolean, buttons?: TelegramCopyButton[]) => this.text(ctx, words, guard, { buttons });
+    const cards = async <T extends { space: string }>(items: T[], empty: string, render: (item: T) => Card, reverse = false) => {
+      const page = input ? Number(input) : 1;
+      if (!/^[1-9]\d*$/.test(input || "1") || !Number.isSafeInteger(page)) throw new TelegramInputError(`Use /${verb} or /${verb} 2 for the next page.`);
+      if (!items.length) return reply(empty);
+      const start = (page - 1) * PAGE_SIZE;
+      const batch = items.slice(start, start + PAGE_SIZE);
+      if (!batch.length) return reply("No more items on that page.", undefined, commandButtons(`/${verb}`));
+      if (reverse) batch.reverse();
+      for (const [index, item] of batch.entries()) {
+        const card = render(item);
+        if (index === batch.length - 1 && start + batch.length < items.length)
+          card.buttons.push(copyCommand("Copy next page command", `/${verb} ${page + 1}`));
+        if (!await this.text(ctx, card.text, () => inScope(item.space), card)) return false;
+      }
+      return true;
+    };
     const choose = <T>(items: T[], key: (item: T) => string, wanted: string, help: string): T => {
       const found = items.filter(item => key(item) === wanted);
       if (found.length !== 1) throw new TelegramInputError(help);
       return found[0];
     };
-    if (verb === "help" || verb === "start") return reply(HELP);
+    if (verb === "start") return reply("Shepherdr\nTap a button to copy a command, then paste and send it here. Use /help for all commands.",
+      undefined, commandButtons(...MENU, "/on"));
+    if (verb === "help") return reply(HELP, undefined, commandButtons(...MENU, "/agents", "/files", "/screenshot", "/on", "/off"));
     if (verb === "app") {
       const configured = [null, ...this.view.spaces.map(space => space.id)]
         .some(space => same(this.settings.miniRoute(space), ctx.route));
@@ -404,7 +473,7 @@ export class Telegram {
     }
     if (verb === "on" || verb === "off") {
       if (input || media) throw new TelegramInputError(`Send /${verb} by itself.`);
-      return reply(this.follow(ctx.route, verb === "on"));
+      return reply(this.follow(ctx.route, verb === "on"), undefined, commandButtons(verb === "on" ? "/off" : "/on", ...MENU));
     }
     if (!this.view.online) return reply("Shepherdr is reconnecting. Try again when the workspace is available.");
     const targets = this.view.targets.filter(t => inScope(t.space));
@@ -412,7 +481,7 @@ export class Telegram {
     const questions = this.view.questions.filter(q => inScope(q.space));
     const files = this.view.posts.filter(p => p.file && inScope(p.space));
     const ready = tasks.filter(t => t.ready);
-    const agentLine = (t: typeof targets[number]) => `${agentCode(t)} · ${label(t.space)} / ${sum(t.name)} · ${t.state}`;
+    const agentLine = (t: typeof targets[number]) => `${this.source(t.space, { chat: t.chat, name: t.name })} · ${t.state}`;
     switch (verb) {
       case "status": {
         const features = targets.filter(t => t.kind === "feature");
@@ -422,25 +491,35 @@ export class Telegram {
           features.length ? "Running Features\n" + lines(features, agentLine) : "No running Features.",
           active.length ? "Active tasks\n" + lines(active, t => this.taskLine(t)) : "No active tasks.",
           `${questions.length} question(s) · ${ready.length} ready for review`,
-        ].join("\n\n"), guardSpaces([...targets, ...tasks, ...questions].map(i => i.space)));
+        ].join("\n\n"), guardSpaces([...targets, ...tasks, ...questions].map(i => i.space)),
+        commandButtons("/updates", "/questions", "/ready", "/agents"));
       }
       case "updates": {
         const recent = this.view.posts.filter(p => (p.text || p.file) && inScope(p.space))
-          .sort((a, b) => b.at - a.at).slice(0, 6).reverse();
-        const updates = recent.map(p => [
-          `${sum(label(p.space), 60)} / ${sum(p.from, 120)}`,
-          p.text ? sum(p.text, 350) : "",
-          p.file ? `${sum(p.file.name, 90)} · /file ${fileCode(p)}` : "",
-        ].filter(Boolean).join("\n")).join("\n\n");
-        return reply(updates || "No recent conversation updates. Use /status for current progress.", guardSpaces(recent.map(p => p.space)));
+          .sort((a, b) => b.at - a.at);
+        return cards(recent, "No recent conversation updates. Use /status for current progress.", p => {
+          const date = new Date(p.at);
+          const time = p.at > 0 && Number.isFinite(date.getTime()) ? date.toISOString().replace("T", " ").slice(0, 16) + " UTC" : "";
+          const download = `/file ${fileCode(p)}`;
+          return {
+            text: [this.source(p.space, { chat: p.chat, name: p.from }), time, p.text && sum(p.text, 3200),
+              p.file && `${sum(p.file.name, 90)} · ${download}`].filter(Boolean).join("\n"),
+            buttons: p.file ? [copyCommand("Copy download command", download)] : commandButtons("/agents"),
+            omitPreview: !!p.file,
+          };
+        }, true);
       }
       case "agents":
-        return reply(lines(targets, agentLine) || "No running Assistants or Features.", guardSpaces(targets.map(t => t.space)));
+        return cards(targets, "No running Assistants or Features.", t => {
+          const use = `/${inputs(ctx.route) === "channel" ? "send" : "use"} ${agentCode(t)}`;
+          return { text: `${agentLine(t)}\n${use}`, buttons: [copyCommand(inputs(ctx.route) === "channel" ? "Copy send command" : "Copy use command", use)] };
+        });
       case "use": {
         if (inputs(ctx.route) !== "private") throw new TelegramInputError("Use /send AGENT MESSAGE in a channel.");
         const t = choose(targets, agentCode, code, "Choose a running conversation from /agents.");
         this.choices.set(pair(ctx.route), agentCode(t));
-        return reply(`Selected ${label(t.space)} / ${t.name}. Send a message or an attachment in this private chat.`, () => inScope(t.space));
+        return reply(`${this.source(t.space, { chat: t.chat, name: t.name })}\nSelected. Send a message or an attachment here.`,
+          () => inScope(t.space), commandButtons("/agents"));
       }
       case "send": {
         const selected = this.choices.get(pair(ctx.route));
@@ -453,18 +532,29 @@ export class Telegram {
         const file = media ? await ctx.lane.api.download(media, ctx.lane.abort.signal) : undefined;
         if (!guard()) return;
         await this.o.workspace.send(t, message, file, guard);
-        return reply(`Sent to ${t.name}.`, guard);
+        return reply(`${this.source(t.space, { chat: t.chat, name: t.name })}\nMessage sent.`, guard, commandButtons("/updates"));
       }
       case "questions":
-        return reply(lines(questions, q => `${questionCode(q)} · ${label(q.space)} · ${sum(q.title)}`) || "No questions waiting.",
-          guardSpaces(questions.map(q => q.space)));
+        return cards(questions, "No questions waiting.", q => {
+          const source = this.source(q.space, { chat: q.chat, name: q.from });
+          const open = `/question ${questionCode(q)}`;
+          const simple = !q.plan && !q.parts?.length && !q.multi && q.choices.length <= 8;
+          return {
+            text: `${simple ? describeQuestion(q, source) : `${source}\n${sum(q.title)}`}\n${open}`,
+            buttons: [copyCommand(q.plan ? "Copy read plan command" : "Copy open question command", open),
+              ...(simple ? answerButtons(q) : [])],
+          };
+        });
       case "question": {
         const q = choose(questions, questionCode, code, "This question is unavailable or changed. Refresh with /questions.");
         const guard = () => inScope(q.space);
-        const detail = describeQuestion(q);
+        const source = this.source(q.space, { chat: q.chat, name: q.from });
+        const detail = describeQuestion(q, source);
+        const buttons = answerButtons(q);
         const delivered = detail.length > LIMIT && q.plan
-          ? await this.sendFile(ctx, new File([this.settings.redact(detail)], "plan.txt", { type: "text/plain" }), q.title, guard)
-          : await reply(detail, guard);
+          ? await this.sendFile(ctx, new File([this.settings.redact(detail)], "plan.txt", { type: "text/plain" }),
+            `${source}\n${q.title}\nRead the plan before sending your decision.`, guard, buttons)
+          : await reply(detail, guard, buttons);
         if (delivered && q.plan && guard()) this.readPlans.set(pair(ctx.route) + "\0" + code, this.now() + CODE_LIFETIME);
         return;
       }
@@ -477,24 +567,30 @@ export class Telegram {
           throw new TelegramInputError("Read the current plan with /question before approving it.");
         await this.o.workspace.answer(q, answer, guard);
         this.readPlans.delete(key);
-        return reply("Answer sent.", guard);
+        return reply(`${this.source(q.space, { chat: q.chat, name: q.from })}\nAnswer sent.`, guard, commandButtons("/questions"));
       }
       case "ready":
-        return reply(lines(ready, t => this.taskLine(t)) || "No tasks or plans waiting for acceptance.", guardSpaces(ready.map(t => t.space)));
+        return cards(ready, "No tasks or plans waiting for acceptance.", t => {
+          const review = `/review ${taskCode(t)}`;
+          return { text: `${this.taskLine(t)}\n${review}`, buttons: [copyCommand("Copy review command", review)] };
+        });
       case "review": {
         const t = choose(ready, taskCode, code, "Choose a ready item from /ready.");
         const guard = () => inScope(t.space);
         const reviewed = await this.o.workspace.review(t);
         if (!guard()) return;
-        const evidence = this.settings.redact(reviewed.text);
+        const source = this.taskSource(t);
+        const evidence = this.settings.redact(`${source}\n${reviewed.text}`);
         const delivered = evidence.length > LIMIT
-          ? await this.sendFile(ctx, new File([evidence], "review.txt", { type: "text/plain" }), `Review for ${t.ref}`, guard)
-          : await reply(evidence, guard);
+          ? await this.sendFile(ctx, new File([evidence], "review.txt", { type: "text/plain" }), `${source}\nReview for ${t.ref}`, guard, commandButtons("/ready"))
+          : await reply(evidence, guard, commandButtons("/ready"));
         if (!delivered || !guard()) return;
         const confirmation = randomBytes(6).toString("hex");
         if (this.reviews.size >= MAX_QUEUE) this.reviews.delete(this.reviews.keys().next().value!);
         this.reviews.set(confirmation, { route: ctx.route, task: t, stamp: reviewed.stamp, expires: this.now() + CODE_LIFETIME });
-        return reply(`If this revision is ready to accept, send /accept ${confirmation} within 10 minutes.`, guard);
+        const accept = `/accept ${confirmation}`;
+        return reply(`${source}\n${t.ref} · ${reviewed.label}\nAfter reading the review, send ${accept} within 10 minutes.`, guard,
+          [copyCommand("Copy accept command", accept)]);
       }
       case "accept": {
         const review = this.reviews.get(code);
@@ -503,13 +599,21 @@ export class Telegram {
         this.reviews.delete(code);
         const guard = () => inScope(review.task.space);
         await this.o.workspace.accept(review.task, review.stamp, guard);
-        return reply(`Accepted ${review.task.ref}.`, guard);
+        return reply(`${this.taskSource(review.task)}\nAccepted ${review.task.ref}.`, guard, commandButtons("/ready", "/status"));
       }
       case "files":
-        return reply(lines(files, p => `${fileCode(p)} · ${label(p.space)} · ${p.file!.name}`) || "No recent conversation files.", guardSpaces(files.map(p => p.space)));
+        return cards(files, "No recent conversation files.", p => {
+          const download = `/file ${fileCode(p)}`;
+          return {
+            text: `${this.source(p.space, { chat: p.chat, name: p.from })}\n${p.file!.name} · ${download}`,
+            buttons: [copyCommand("Copy download command", download)],
+            omitPreview: true,
+          };
+        });
       case "file": {
         const p = choose(files, fileCode, code, "Choose a file from /files.");
-        return this.sendFile(ctx, await this.o.workspace.file(p), p.file!.name, () => inScope(p.space));
+        return this.sendFile(ctx, await this.o.workspace.file(p), `${this.source(p.space, { chat: p.chat, name: p.from })}\n${p.file!.name}`,
+          () => inScope(p.space), commandButtons("/files"));
       }
       case "screenshot": {
         const guard = () => this.view.online && this.allowed(ctx) && [null, ...this.view.spaces.map(s => s.id)].some(space => {

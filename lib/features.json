@@ -301,6 +301,7 @@
       "service": [
         "telegram.ts",
         "telegram-api.ts",
+        "telegram-audit.ts",
         "telegram-commands.ts",
         "telegram-settings.ts",
         "telegram-workspace.ts",

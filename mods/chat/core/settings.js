@@ -23,7 +23,41 @@ export const SECTIONS = [
   { id: "machines", title: "Machines", icon: "network" },
   { id: "window", title: "Window", icon: "layout" },
   { id: "web", title: "Web", icon: "globe" },
+  { id: "telegram", title: "Telegram", icon: "plane", space: true },
 ];
+export const TELEGRAM = {
+  title: "Telegram",
+  about: "Guide work from a private bot chat or a channel. Send /on in Telegram to receive automatic updates.",
+  access: "The private chat recipient or anyone who can post in the configured channel can guide development.",
+  mode: "Connection",
+  modes: (space) => [...(space ? [["inherit", "Follow Everywhere"]] : []), ["enabled", "On"], ["disabled", "Off"]],
+  target: "Chat or channel ID",
+  targetHint: (space, inherited) => space && inherited ? `Blank uses Everywhere’s target (${inherited}).` : "Use the numeric Telegram chat or channel ID.",
+  token: "Bot token",
+  tokenHint: (space, own, inherited) => own ? "A token is saved. Enter a new one to replace it."
+    : space && inherited ? "Blank uses Everywhere’s bot token." : "Enter the token from @BotFather.",
+  miniUser: "Mini App user ID",
+  miniUserHint: "Enter the Telegram user ID allowed to open the Mini App. For a private chat, use its chat ID. Leave blank to keep Mini App access off here.",
+  miniUserInherited: (user) => user ? `Inherits Telegram user ${user} from Everywhere.` : "No Mini App user is inherited for this bot and chat.",
+  miniUserFollow: "Use Everywhere’s Mini App user",
+  miniUserMatch: "The Everywhere user applies when the space uses the same bot and chat.",
+  miniUserPlaceholder: "Telegram user ID",
+  clearToken: "Clear saved token",
+  undoToken: "Keep saved token",
+  screenshots: "Editor screenshots",
+  screenshotHint: (space) => space ? "The full editor window may show other spaces. If this space uses a different bot or chat, choose Allow here."
+    : "The screenshot includes the full editor window and any other spaces it shows.",
+  screenshotOptions: (space) => [...(space ? [[null, "Follow Everywhere"]] : []), [true, "Allow"], [false, "Off"]],
+  setup: "Start a private chat with the bot, or add the bot to your channel as an administrator that can post.",
+  status: ({ enabled, hasToken, target }) => !enabled ? "Telegram is off."
+    : hasToken && target ? `Enabled for ${target}.` : "Set a bot token and chat or channel ID to connect.",
+  load: "Loading Telegram settings…",
+  retry: "Try again",
+  save: "Save",
+  saving: "Saving…",
+  saved: "Saved",
+  unavailable: "Telegram settings are unavailable. Check that the Shepherdr service is running.",
+};
 // The window's title over its pages: Everywhere's, or a space's own.
 export const TITLE = "Settings";
 export const SPACE_TITLE = "Space settings";

@@ -14,6 +14,11 @@ export default defineConfig({
   base: './',
   plugins: [react(), tailwindcss()],
   resolve: { alias: { '@shared': at('./shared'), '@client': at('./src'), '@plugins': at('./plugins'), '@core': at('../core') } },
-  build: { outDir: at('./dist'), emptyOutDir: true, chunkSizeWarningLimit: 900 },
+  build: {
+    outDir: at('./dist'),
+    emptyOutDir: true,
+    chunkSizeWarningLimit: 900,
+    rolldownOptions: { input: { index: at('./index.html'), telegram: at('./telegram.html') } },
+  },
   server: { host: '127.0.0.1', allowedHosts: ['.ts.net'], proxy: { '/api': { target: process.env.SHEPHERDR_API_URL || `http://127.0.0.1:${process.env.SHEPHERDR_PORT || 7788}`, ws: true } } },
 })

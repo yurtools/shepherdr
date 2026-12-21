@@ -48,6 +48,7 @@ import { NOTIFY, NOTIFY_DEFAULT, notifyMachine, notifyMachineOwn, notifyOf, noti
 import { machinesSection } from "./machines-section.js";
 import { TEXT, RADIUS, H, button, link, toggleSwitch, segmented, menuRow } from "./ui.js";
 import { webSection } from "./web-section.js";
+import { closeTelegram, openTelegram, telegramSection } from "./telegram-section.js";
 import { PUSH, pushBody } from "./core/settings-mirror.js";
 import { dirs } from "./dirs.js";
 // Every page's, row's and button's words, and the rows' choices: core/settings.js, shared with the web app.
@@ -176,6 +177,7 @@ export default class ShepherdrSettings extends View {
       this.profileEvent=event;
       cx.spawn(async cx=>{await this.load();this.resetRoles();cx.notify();});
     });
+    if (this.section === "telegram") openTelegram(this, cx);
   }
 
   // Whether a page shows in this scope.
@@ -347,6 +349,7 @@ export default class ShepherdrSettings extends View {
     this.listOpen = null;
     this.levelOpen = false;
     if (!this.shows(this.section)) this.section = "agents";
+    if (this.section === "telegram") openTelegram(this, cx);
     this.secFor();
     this.handle.focus();
     cx.spawn(async (cx) => {
@@ -510,6 +513,7 @@ export default class ShepherdrSettings extends View {
     dropKeys(this.approvalKeyHolder);
     const saving = Promise.all([this.flushNotes(), flushSpaceInstructions(this), autopilotFlush(this), approvalsFlush(this)]);
     this.sec?.value.set_value("");
+    closeTelegram(this);
     closeOverlay(props().overlay);
     return saving;
   }
@@ -978,6 +982,10 @@ export default class ShepherdrSettings extends View {
       .child(div().px(10).pt(6).pb(12).text_size(TEXT.title).font_semibold().text_color(t.foreground)
         .child(this.scope ? SPACE_TITLE : TITLE))
       .children(SECTIONS.filter((s) => this.shows(s.id)).map((s) => navRow(s.id, s.title, I(s.icon), s.id === this.section, (_e, cx) => {
+        if (s.id !== this.section) {
+          if (s.id === "telegram") openTelegram(this, cx);
+          else if (this.section === "telegram") closeTelegram(this);
+        }
         this.section = s.id;
         note("view", { view: "settings", section: s.id });
         this.listOpen = null;
@@ -993,6 +1001,7 @@ export default class ShepherdrSettings extends View {
       : this.section === "secrets" ? secretsSection(this, t)
       : this.section === "window" ? layoutSection(this, t)
       : this.section === "web" ? webSection(this, t)
+      : this.section === "telegram" ? telegramSection(this, t)
       : this.section === "notify" ? this.notify(t)
       : this.section === "autopilot" ? autopilotSection(this, t, cx)
       : machinesSection(this, t, cx);

@@ -1335,6 +1335,8 @@ export type Action = (
   | { type: 'permission-info'; question: string; hash: string; command: 'advice' | 'review' }
   | { type: 'permission-info'; question: string; hash: string; command: 'cancel-advice'; attempt: string }
   | { type: 'evidence'; task: string }
+  | { type: 'template'; role: string; text?: string }
+  | { type: 'tab-agents'; place: string }
   | { type: 'accept'; task: string; expect?: string; preceding?: string[] }
   | { type: 'later'; task: string; restore?: boolean }
   | { type: 'plugin'; plugin: string; method: string; input?: unknown; cid: string }

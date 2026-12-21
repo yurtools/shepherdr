@@ -44,10 +44,13 @@ export const NOT_DATA: Record<string, string> = {
   "api:terminal": "a live terminal's raw screen: its agent's chat is look chat, and screen reads what the page shows",
   "api:browser": "a task's live browser video: screen reads what the page shows",
   "api:voice": "the call itself",
+  "api:telegram": "bot account and destination setup is managed by the operator in Telegram settings",
+  "api:telegram-mini": "the Telegram-authenticated session and control surface. Workspace content uses the existing voice data sources",
   "api:push": "this device's own notification subscription (the notification settings are in the snapshot's settings)",
   "api:commands": "the / picker's command list above the message box",
   "api:reach": "the # picker's spaces above the message box (the same spaces as the snapshot's places)",
   "api:machines": "Find machines (Settings › Machines): reading it lists hosts nobody linked, pressing it logs in to them; only the person starts it (#967)",
+  "action:agent-catalog": "operator-managed agent installations and accounts in Settings",
   "action:permission-state": "request-bound reconciliation for an in-flight card; its ordinary approval status is already in the chat snapshot",
   "action:earlier": "a chat's older messages: look chat reads further back itself",
   "action:chat-refresh": "rechecks the open chat log; look chat already reads the conversation",
@@ -63,7 +66,7 @@ export const NOT_DATA: Record<string, string> = {
 export const WRITES = ["plugin", "limits-check", "send", "react", "secret", "secret-saved", "answer", "permission-info", "page-send", "page-note", "artifact-send",
   "artifact-note", "artifact-say", "artifact-delete", "browser-notes", "mode", "autopilot-run", "setting", "accept", "later", "close", "delete", "archive",
   "reopen", "task-resume", "schedule", "stop", "stop-job", "steer", "pin", "rename", "order", "move", "section", "space-remove", "space-commit",
-  "assistant-close", "tab-new", "tab-close", "tab-rename", "tab-switch", "tab-move", "restart", "model-pin", "rewind", "discard-latest", "fork", "handback", "held-drop",
+  "assistant-close", "assistant-hide", "tab-new", "tab-close", "tab-rename", "tab-switch", "tab-move", "restart", "model-pin", "rewind", "discard-latest", "fork", "handback", "held-drop",
   "held-now", "read", "keys", "text", "dictation", "call", "machine-add", "machine-mac-open", "secrets-move", "serve-from", "pause", "usage",
   "automation", "effort", "model"];
 

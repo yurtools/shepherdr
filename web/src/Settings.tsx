@@ -11,6 +11,7 @@ import { ApprovalSettings } from './screens/ApprovalSettings.tsx'
 import clsx from 'clsx'
 import { ModelButton, openRole } from './screens/Role.tsx'
 import { MachineDetails } from './MachineDetails.tsx'
+import { TelegramSettings } from './TelegramSettings.tsx'
 import { askServeFrom } from './screens/ServeFrom.tsx'
 // The window's words for every page: core/settings.js (mods/shepherdr-settings reads the same)
 import * as STc from '@core/settings.js'
@@ -487,6 +488,7 @@ const ICONS: Record<string, ComponentType<{ className?: string }>> = {
   Window: SplitIcon,
   Web: GlobeIcon,
   Secrets: KeyIcon,
+  Telegram: ChatIcon,
 }
 
 /** every level defaults are set at: Everywhere, then each machine and its spaces */
@@ -544,7 +546,9 @@ const SPACE_PAGES = new Set<string>(ST.SECTIONS.filter((s: { space?: unknown }) 
 function groupsOf(sections: SettingSection[], ui: UI): { name: string; pages: Page[] }[] {
   const level = levelOf(sections, ui)
   const space = level !== 'all'
-  const pages = [...sections.filter((x) => x.level === level && !x.global), ...(space ? [] : sections.filter((x) => x.global))]
+  const telegram = level.startsWith('m:') ? [] : [{ name: ST.TELEGRAM.title as string, level, rows: [] }]
+  const pages = [...sections.filter((x) => x.level === level && !x.global && x.name !== ST.TELEGRAM.title), ...telegram,
+    ...(space ? [] : sections.filter((x) => x.global))]
     .filter((x) => ORDER.includes(x.name) && (!space || SPACE_PAGES.has(x.name)))
     .sort((a, b) => ORDER.indexOf(a.name) - ORDER.indexOf(b.name))
   const plugged = registry.settingsPages.filter((x) => x.when(ui))
@@ -866,6 +870,7 @@ function PageBody({ page, phone, set, refused, clear, hint }: { page: Page; phon
         {hint ? <p className={clsx('text-pretty text-fg3', phone ? 'text-[0.9375rem]' : 'text-[0.8125rem]')}>{hint}</p> : null}
       </div>
       {page.vault && page.level ? <SecretsPage level={page.level} page={page} phone={phone} /> : null}
+      {page.name === ST.TELEGRAM.title ? <TelegramSettings space={page.level === 'all' ? undefined : page.level} /> : null}
       {page.View ? <page.View phone={phone} /> : null}
       {page.tooling ? <ToolingPage entries={page.tooling} everywhere={page.level === 'all'} phone={phone} set={set} refused={refused} clear={clear} /> : null}
       {page.name === 'Agents' && page.level === 'all' ? <button type="button" className="text-sm text-accent" onClick={()=>setUI({settings:{section:0,agentManager:true}})}>Manage agent profiles…</button> : null}

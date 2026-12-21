@@ -152,6 +152,32 @@ test("exports only recent project-contained agent files and cleans up screenshot
   await expect(lstat(f.captures[0])).rejects.toThrow("ENOENT");
 });
 
+test("tail retains older agent output independently of user messages and verifies the current route", async () => {
+  const f = await fixture();
+  const state = f.workspace.sample(() => true);
+  const assistant = state.targets.find(t => t.chat === "p:sp")!;
+  const other = state.targets.find(t => t.chat === "p:private")!;
+  const old = Date.now() - 60 * 60_000;
+  const items = Array.from({ length: 13 }, (_, i) => ({
+    id: `agent-${i + 1}`, kind: "agent", at: old + i, text: `Agent reply ${i + 1}`,
+  }));
+  items.splice(12, 0, ...Array.from({ length: 42 }, (_, i) => ({
+    id: `user-${i + 1}`, kind: "user", at: old + i, text: `User message ${i + 1}`,
+  })));
+  const reader = { historyKey: "agent-history", kind: "claude", conv: { items } };
+  f.watches.get("t1")!(reader as never, f.terminals.get("t1")!);
+  expect(f.workspace.sample(() => true).posts).toEqual([]);
+  expect(f.workspace.tail(assistant, 2).map(parts => parts[0].text)).toEqual(["Agent reply 12", "Agent reply 13"]);
+  expect(f.workspace.tail(other, 10)).toEqual([]);
+
+  f.watches.get("t1")!({ ...reader, logUnverified: true } as never, f.terminals.get("t1")!);
+  expect(f.workspace.tail(assistant, 10)).toEqual([]);
+  f.watches.get("t1")!(reader as never, f.terminals.get("t1")!);
+  f.hub.connectionEpoch++;
+  expect(f.workspace.tail(assistant, 10)).toEqual([]);
+  f.workspace.close();
+});
+
 test("transcript cards expose structured, current Codex questions only", async () => {
   const f = await fixture();
   const structured = {

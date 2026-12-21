@@ -60,6 +60,7 @@ function fixture(dir = mkdtempSync(join(tmpdir(), "shep-telegram-")), started = 
   const decisions: { q: TelegramQuestion; answer: TelegramAnswer }[] = [];
   const accepted: [TelegramTask, string][] = [];
   const created: { space: string; name: string }[] = [];
+  const history = new Map<string, TelegramPost[][]>();
   const state: TelegramState = {
     online: true, spaces: [{ id: "alpha", name: "Alpha", canCreate: true }, { id: "beta", name: "Beta", canCreate: false }],
     targets: [agent, other], tasks: [readyPlan], questions: [question, plan], posts: [post], features: [agent, other],
@@ -73,6 +74,7 @@ function fixture(dir = mkdtempSync(join(tmpdir(), "shep-telegram-")), started = 
       posts: state.posts.filter(p => allows(p.space)),
     }),
     currentTarget: () => true,
+    tail: (target, count) => history.get(target.id)?.slice(-count) ?? [],
     close() {},
     watched: () => [],
     async createFeature(space, name, allowed) {
@@ -100,7 +102,7 @@ function fixture(dir = mkdtempSync(join(tmpdir(), "shep-telegram-")), started = 
   };
   const command = async (...args: Parameters<typeof add>) => { add(...args); await telegram.tick(); };
   return {
-    telegram, api, state, dir, sent, decisions, accepted, created, add, command,
+    telegram, api, state, dir, sent, decisions, accepted, created, history, add, command,
     advance: (milliseconds: number) => { clock += milliseconds; },
     stopServing: () => { serving = false; },
   };
@@ -268,6 +270,41 @@ test("focus survives a restart, and exit or any other slash command clears it", 
   expect(sent.map(m => m.text)).toEqual(["After restarting", "One message outside the dialog"]);
   telegram.close();
 }, 20_000);
+
+test("tail replays the selected agent's latest messages in order and leaves the dialog open", async () => {
+  const { telegram, api, command, history, sent } = fixture();
+  telegram.settings.save(null, { mode: "enabled", token: TOKEN, target: direct });
+  history.set(agent.id, Array.from({ length: 12 }, (_, i) => [
+    { ...post, id: `agent-${i + 1}`, at: TIME - 60_000 + i, text: `Reply #${i + 1}`, file: undefined },
+  ]));
+  history.set(other.id, [[{ ...post, space: other.space, chat: other.chat, text: "Other agent history", file: undefined }]]);
+
+  await command("/tail");
+  expect(api.sent.at(-1)?.text).toContain("Open a dialog");
+  await command(`/with ${agentCode(agent)}`);
+  expect(buttonCommands(api.sent.at(-1))).toContain("/tail");
+  const start = api.sent.length;
+  await command("/tail");
+  expect(api.sent.slice(start).map(m => m.text.split("\n").at(-1))).toEqual(
+    Array.from({ length: 10 }, (_, i) => `Reply #${i + 3}`),
+  );
+  expect(api.sent.slice(start).every(m => m.text.startsWith("Alpha → Report export"))).toBe(true);
+
+  await command("/tail 2");
+  expect(api.sent.slice(-2).map(m => m.text.split("\n").at(-1))).toEqual(["Reply #11", "Reply #12"]);
+  await command("/tail 41");
+  expect(api.sent.at(-1)?.text).toContain("a count from 1 to 40");
+  await command("Continue the work");
+  expect(sent.map(m => [m.t.id, m.text])).toEqual([[agent.id, "Continue the work"]]);
+
+  await command(`/with ${agentCode(other)}`);
+  await command("/tail 1");
+  expect(api.sent.at(-1)?.text).toContain("Other agent history");
+  await command("/exit");
+  await command("/tail 1");
+  expect(api.sent.at(-1)?.text).toContain("Open a dialog");
+  telegram.close();
+}, 30_000);
 
 test("a focused dialog stops routing in either direction after its space changes destinations", async () => {
   const { telegram, state, command, api, sent } = fixture();

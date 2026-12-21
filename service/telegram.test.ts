@@ -219,13 +219,15 @@ test("with routes private messages and attachments exclusively to the selected t
   telegram.settings.save(null, { mode: "enabled", token: TOKEN, target: direct });
   await command(`/with ${agentCode(agent)}`);
   expect(api.sent.at(-1)?.text).toContain("Alpha → Report export");
-  expect(buttonCommands(api.sent.at(-1))).toEqual(expect.arrayContaining(["/agents", "/exit", "/start"]));
+  expect(buttonCommands(api.sent.at(-1))).toEqual(["/tail", "/agents", "/start", "/exit"]);
 
   await command(`/with ${agentCode(other)}`, { from: { id: 999 } });
   await command("/exit", { forward_origin: {} });
   await command("/exit@another_bot");
   await command("Keep the PDF layout");
+  expect(api.sent.at(-1)?.buttons).toEqual([{ text: "Exit", copy_text: { text: "/exit" } }]);
   await command("", { document: { file_id: "image", file_name: "design.png", mime_type: "image/png" } });
+  expect(buttonCommands(api.sent.at(-1))).toEqual(["/exit"]);
   expect(sent.map(m => [m.t.id, m.text, m.file?.name])).toEqual([
     [agent.id, "Keep the PDF layout", undefined],
     [agent.id, "", "design.png"],
@@ -271,7 +273,7 @@ test("focus survives a restart, and exit or any other slash command clears it", 
   telegram.close();
 }, 20_000);
 
-test("tail replays the selected agent's latest messages in order and leaves the dialog open", async () => {
+test("tail replays the selected agent's messages together in order and leaves the dialog open", async () => {
   const { telegram, api, command, history, sent } = fixture();
   telegram.settings.save(null, { mode: "enabled", token: TOKEN, target: direct });
   history.set(agent.id, Array.from({ length: 12 }, (_, i) => [
@@ -285,15 +287,18 @@ test("tail replays the selected agent's latest messages in order and leaves the 
   expect(buttonCommands(api.sent.at(-1))).toContain("/tail");
   const start = api.sent.length;
   await command("/tail");
-  expect(api.sent.slice(start).map(m => m.text.split("\n").at(-1))).toEqual(
+  expect(api.sent.slice(start)).toHaveLength(1);
+  expect(api.sent.at(-1)?.text.split("\n").filter(line => /^Reply #\d+$/.test(line))).toEqual(
     Array.from({ length: 10 }, (_, i) => `Reply #${i + 3}`),
   );
-  expect(api.sent.slice(start).every(m => m.text.startsWith("Alpha → Report export"))).toBe(true);
+  expect(api.sent.at(-1)?.text).toStartWith("Alpha → Report export");
+  expect(buttonCommands(api.sent.at(-1))).toEqual(["/exit"]);
 
   await command("/tail 2");
-  expect(api.sent.slice(-2).map(m => m.text.split("\n").at(-1))).toEqual(["Reply #11", "Reply #12"]);
+  expect(api.sent.at(-1)?.text.split("\n").filter(line => /^Reply #\d+$/.test(line))).toEqual(["Reply #11", "Reply #12"]);
   await command("/tail 41");
   expect(api.sent.at(-1)?.text).toContain("a count from 1 to 40");
+  expect(buttonCommands(api.sent.at(-1))).toEqual(["/exit"]);
   await command("Continue the work");
   expect(sent.map(m => [m.t.id, m.text])).toEqual([[agent.id, "Continue the work"]]);
 
@@ -306,6 +311,28 @@ test("tail replays the selected agent's latest messages in order and leaves the 
   telegram.close();
 }, 30_000);
 
+test("long tail replays are delivered together in one file with only Exit", async () => {
+  const { telegram, api, command, history } = fixture();
+  telegram.settings.save(null, { mode: "enabled", token: TOKEN, target: direct });
+  const first = "First reply " + "x".repeat(2300);
+  const last = "Last reply " + "y".repeat(2300);
+  history.set(agent.id, [
+    [{ ...post, id: "first", text: first, file: undefined }],
+    [{ ...post, id: "last", text: last, file: undefined }, post],
+  ]);
+  await command(`/with ${agentCode(agent)}`);
+  await command("/tail 2");
+  expect(api.sent).toHaveLength(1);
+  expect(api.files).toHaveLength(1);
+  expect(api.files[0]?.file.name).toBe("recent-messages.txt");
+  const transcript = await api.files[0].file.text();
+  expect(transcript.indexOf(first)).toBeGreaterThan(0);
+  expect(transcript.indexOf(last)).toBeGreaterThan(transcript.indexOf(first));
+  expect(transcript).toContain(`report.pdf · /file ${fileCode(post)}`);
+  expect(buttonCommands(api.files[0])).toEqual(["/exit"]);
+  telegram.close();
+});
+
 test("a focused dialog stops routing in either direction after its space changes destinations", async () => {
   const { telegram, state, command, api, sent } = fixture();
   telegram.settings.save(null, { mode: "enabled", token: TOKEN, target: direct });
@@ -316,11 +343,11 @@ test("a focused dialog stops routing in either direction after its space changes
   await command("Do not send across routes");
   expect(sent).toEqual([]);
   expect(api.sent.some(m => m.text.includes("Reply after route change"))).toBe(false);
-  expect(buttonCommands(api.sent.at(-1))).toContain("/agents");
+  expect(buttonCommands(api.sent.at(-1))).toEqual(["/exit"]);
   telegram.close();
 });
 
-test("with delivers new replies, questions, and progress only from its target while the general feed is paused", async () => {
+test("with delivers only the selected agent's replies, questions, and progress, all with only Exit", async () => {
   const { telegram, state, command, api, advance } = fixture();
   telegram.settings.save(null, { mode: "enabled", token: TOKEN, target: direct });
   state.posts = [];
@@ -328,6 +355,7 @@ test("with delivers new replies, questions, and progress only from its target wh
   state.tasks = [{ ...readyPlan, state: "work", progress: 10, ready: false }];
   await telegram.tick();
   await command(`/with ${agentCode(agent)}`);
+  const start = api.sent.length;
   advance(1500);
   state.posts = [
     { ...post, id: "old-reply", at: TIME + 1000, text: "Older reply", file: undefined },
@@ -336,13 +364,19 @@ test("with delivers new replies, questions, and progress only from its target wh
       text: "Reply from another Feature", file: undefined },
   ];
   state.questions = [question, { ...question, id: "remote", space: other.space, chat: other.chat, title: "An unrelated question" }];
+  state.targets = [{ ...agent, state: "working" }, other];
   state.tasks = [{ ...state.tasks[0], progress: 40 }];
   await telegram.tick();
   await telegram.tick();
   await telegram.tick();
+  await telegram.tick();
+  const focused = api.sent.slice(start);
+  expect(focused).toHaveLength(4);
+  expect(focused.some(m => m.text.endsWith("\nWorking"))).toBe(true);
+  expect(focused.map(buttonCommands)).toEqual([["/exit"], ["/exit"], ["/exit"], ["/exit"]]);
   expect(api.sent.filter(m => m.text.includes("Reply from the selection"))).toHaveLength(1);
   expect(api.sent.filter(m => m.text.includes("40%"))).toHaveLength(1);
-  expect(buttonCommands(api.sent.find(m => m.text.includes(question.title)))).toContain(`/question ${questionCode(question)}`);
+  expect(focused.find(m => m.text.includes(question.title))?.text).toContain(`/question ${questionCode(question)}`);
   expect(api.sent.some(m => /Older reply|Reply from another Feature|An unrelated question/.test(m.text))).toBe(false);
 
   await command("/quit");

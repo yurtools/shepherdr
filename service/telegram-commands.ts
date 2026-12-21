@@ -9,8 +9,10 @@ export const HELP = [
   "/off · Pause automatic updates",
   "/updates · Read recent conversation updates on demand",
   "/status · Running Features and tasks",
-  "/agents · Conversation addresses",
-  "/use AGENT · Select a conversation for private messages and attachments",
+  "/agents · Choose a running Feature or Assistant",
+  "/with AGENT · Talk to a Feature or Assistant in a private chat",
+  "/quit or /exit · Leave the current dialog. Other slash commands also leave it.",
+  "/new · Choose a local space and create a Feature",
   "/send AGENT MESSAGE · Send to an Assistant or Feature (works with an attachment caption)",
   "/questions · Waiting questions and CLI plans",
   "/question QUESTION · Read the exact question or plan",
@@ -24,7 +26,8 @@ export const HELP = [
 ].join("\n");
 
 const handle = (prefix: string, parts: unknown[]) => prefix + createHash("sha256").update(JSON.stringify(parts)).digest("hex").slice(0, 12);
-export const agentCode = (item: TelegramTarget) => handle("a", [item.space, item.id]);
+export const agentCode = (item: Pick<TelegramTarget, "space" | "id">) => handle("a", [item.space, item.id]);
+export const spaceCode = (id: string) => handle("s", [id]);
 export const taskCode = (item: TelegramTask) => handle("t", [item.space, item.id, item.taskKey]);
 export const questionCode = (item: TelegramQuestion) => handle("q", [item.space, item.chat, item.id, item.revision]);
 export const fileCode = (item: TelegramPost) => handle("f", [item.space, item.chat, item.id]);

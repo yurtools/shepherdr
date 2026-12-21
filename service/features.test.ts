@@ -3,6 +3,7 @@ import { fakeHerdr } from './fake-herdr';
 import {fakeGpuiKit,fakeGpuiBase} from './fake-gpui';
 mock.module('gpui-kit',()=>fakeGpuiKit());mock.module('gpui-base',()=>fakeGpuiBase());
 let calls:any[],ps:any[],ts:any[],ss:any[],rows:any[],state:Map<string,any>,focusSpace:string;
+let files=new Map<string,string>(),coreOwner='fixture-owner';
 const ok=(value:any={})=>({code:0,stdout:JSON.stringify(value),stderr:''});
 function launch(args:string[]){
  const labels=Object.fromEntries(args.flatMap((a,i)=>a==='--label'?[args[i+1].split(/=(.*)/s).slice(0,2)]:[]));
@@ -11,8 +12,14 @@ function launch(args:string[]){
 }
 mock.module('herdr',()=>fakeHerdr({appHome:()=>'/app',home:()=>'/person',spaces:()=>ss,panes:()=>ps,terminals:()=>ts,focused:()=>({space:focusSpace}),
  shared:(k:string)=>state.get(k),setShared:(k:string,v:any)=>state.set(k,v),run:(cmd:string,args:any)=>calls.push([cmd,args]),openOverlay:(spec:any)=>calls.push(['overlay',spec]),
+ readTextFile:async(path:string)=>files.get(path)??null,
+ writeTextFile:async(path:string,text:string,expected:string)=>{
+  if(files.get(path)!==expected)throw new Error('The fixture receipt changed.');
+  files.set(path,text);
+ },
  hc:async(args:any)=>{
   calls.push(['hc',args]);
+  if(args[0]==='server')return ok({core:{id:coreOwner}});
   if(args[0]==='label'){
    const owner=ts.find(t=>t.address===args[1]);
    if(owner)for(const field of args.slice(2)){const at=field.indexOf('=');owner.labels[field.slice(0,at)]=field.slice(at+1);}
@@ -21,6 +28,15 @@ mock.module('herdr',()=>fakeHerdr({appHome:()=>'/app',home:()=>'/person',spaces:
  },
  exec:async(bin:string,args:string[])=>{
   calls.push([bin,args]);
+  if(bin==='sh'&&args[1]?.includes('cat "$dir/$1.md"'))
+   return {...ok(),stdout:'---\ncommand: codex\n---\nFeature assistant instructions.'};
+  if(bin==='herdr-task'&&args[0]==='agent-catalog'&&args[1]==='resolve'){
+   const {agent,profile}=JSON.parse(args[2]),home='/account',installation='fixture-installation',executable='/bin/codex';
+   return ok({agent,profile,home,installation,executable,capabilities:{managed:true},
+    prefix:['env',`CODEX_HOME=${home}`,`SHEPHERDR_AGENT_INSTALLATION=${installation}`,`SHEPHERDR_AGENT_PROFILE=${profile}`,executable]});
+  }
+  if(bin==='python3'&&args[0].endsWith('/approval-policy.py')&&args[1]==='launch')
+   return ok({argv:JSON.parse(args[3])});
   if(bin==='sh'&&args[2]==='managed-admission'){
    const req=JSON.parse(args[3]),owner='fixture-owner';
    if(req.op==='claim')return ok({version:1,admissionMode:"scoped",owner,epoch:0,token:'fixture'});
@@ -29,6 +45,13 @@ mock.module('herdr',()=>fakeHerdr({appHome:()=>'/app',home:()=>'/person',spaces:
     return ok({version:1,admissionMode:"scoped",owner,epoch:0,result:ok(launch(req.argv))});
    }
    return ok({version:1,admissionMode:"scoped",owner,epoch:0});
+  }
+  if(args[1]==='feature-create-request'){
+   const p=JSON.parse(args[2]),q=JSON.parse(files.get(`/app/data/feature-open-requests/${p.nonce}.json`)!);
+   if(q.phase!=='processing')throw new Error('The native request was not claimed.');
+   const row={id:q.id,space:q.space,name:q.name,created:q.at,started:false,folder:p.folder,settings:p.settings};
+   rows.push(row);
+   return ok(row);
   }
   if(args[1]==='feature-get'){const p=JSON.parse(args[2]);return ok(rows.find(r=>r.id===p.id));}
   if(args[1]==='feature-update'){const p=JSON.parse(args[2]);rows=rows.map(r=>r.id===p.id?{...r,...p}:r);return ok(rows.find(r=>r.id===p.id));}
@@ -44,9 +67,9 @@ mock.module('herdr',()=>fakeHerdr({appHome:()=>'/app',home:()=>'/person',spaces:
   }
   return ok({features:rows});
  }}));
-const {openFeature,featureSettings,startFeature,watchFeatures,executeNativeFeature,refreshLinkedFeatures}=await import('../mods/workspace-launchers/features.js');
+const {openFeature,openLocalFeatureRequest,featureSettings,startFeature,watchFeatures,executeNativeFeature,refreshLinkedFeatures}=await import('../mods/workspace-launchers/features.js');
 const {nativeFeatureDraftKey}=await import('../mods/workspace-launchers/native-feature-routing.js');
-beforeEach(()=>{calls=[];ps=[];ts=[];ss=[{id:'space',tabs:[]}];rows=[{...record}];state=new Map();focusSpace='space';});
+beforeEach(()=>{calls=[];ps=[];ts=[];ss=[{id:'space',tabs:[]}];rows=[{...record}];state=new Map();files=new Map();coreOwner='fixture-owner';focusSpace='space';});
 const record:any={id:'stable-feature',space:'space',name:'Browser tabs',created:123,status:'active',folder:'/repo',settings:{agent:'codex',profile:'account-two'},session:'saved-id',home:'/account-two',argv:['env','CODEX_HOME=/account-two','codex']};
 test('a feature opens with its persistent identity, original account and resumable record',async()=>{
  await openFeature(record);
@@ -55,6 +78,28 @@ test('a feature opens with its persistent identity, original account and resumab
  expect(args).toEqual({terminal:'t-new',place:'tab'});
  const launch=calls.find(c=>c[0]==='hc'&&c[1][0]==='run')[1];expect(launch).toContain('CODEX_HOME=/account-two');expect(launch).toContain('saved-id');expect(launch).toContain('herdr.feature=stable-feature');
  expect(state.get('coordinator.slots')['feature-stable-feature']).toMatchObject({feature:'stable-feature',pane:'feature-pane'});
+});
+test('a claimed local create request uses the native role, folder, and verified Feature placement once',async()=>{
+ const id='a'.repeat(32), path=`/app/data/feature-open-requests/${id}.json`;
+ files.set(path,JSON.stringify({id,nonce:id,version:1,phase:'queued',owner:coreOwner,space:'space',name:'Remote feature',created:null,at:Date.now()}));
+ files.set('/app/data/workspace-folders.json',JSON.stringify({space:'/space/project'}));
+ files.set('/person/.herdr/shepherdr.json',JSON.stringify({spaces:{space:{feature:{agent:'codex',profile:'space-account'}}}}));
+ await openLocalFeatureRequest(id);
+ expect(rows.find(r=>r.id===id)).toMatchObject({
+  id,name:'Remote feature',folder:'/space/project',settings:{agent:'codex',profile:'space-account'},terminal:'t-new',started:true,
+ });
+ expect(calls.find(c=>c[0]==='hc'&&c[1][0]==='run')[1]).toContain(`herdr.feature=${id}`);
+ expect(JSON.parse(files.get(path)!)).toMatchObject({phase:'opened',terminal:'t-new'});
+ await openLocalFeatureRequest(id);
+ expect(calls.filter(c=>c[0]==='python3'&&c[1][1]==='feature-create-request')).toHaveLength(1);
+});
+test('a queued create request cannot launch against a replacement owner',async()=>{
+ const id='b'.repeat(32), path=`/app/data/feature-open-requests/${id}.json`;
+ files.set(path,JSON.stringify({id,nonce:id,version:1,phase:'queued',owner:'old-owner',space:'space',name:'Remote feature',created:null,at:Date.now()}));
+ await expect(openLocalFeatureRequest(id)).rejects.toThrow('owner changed');
+ expect(calls.some(c=>c[0]==='python3'&&c[1][1]==='feature-create-request')).toBe(false);
+ expect(calls.some(c=>c[0]==='hc'&&c[1][0]==='run')).toBe(false);
+ expect(JSON.parse(files.get(path)!).phase).toBe('error');
 });
 test('clicking a running feature focuses its existing view without launching a duplicate',async()=>{
  ts=[{address:'t-feature',state:'live',program:{agent:true},labels:{'herdr.feature':'stable-feature','herdr.role':'feature','herdr.coordinator.space':'space','herdr.chat':'p-feature'}}];

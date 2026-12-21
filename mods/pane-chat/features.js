@@ -74,14 +74,16 @@ const localFeatureOpens=new Map();
 export async function openLocalFeatureRequest(nonce) {
  if(!/^[0-9a-f]{32}$/.test(nonce))throw new Error('Invalid local Feature request.');
  const path=`${appHome()}/data/feature-open-requests/${nonce}.json`,text=await readTextFile(path);
- let request;try{if(typeof text!=='string'||text.length>4096)throw 0;request=JSON.parse(text);}catch{throw new Error('The local Feature request could not be read.');}
+ let request;try{if(typeof text!=='string'||text.length>4096)throw 0;request=JSON.parse(text);if(!request||typeof request!=='object')throw 0;}catch{throw new Error('The local Feature request could not be read.');}
  if(request.phase!=='queued')return; // A repeated host command never replays a settled request.
  let current=text;
  const finish=fields=>writeTextFile(path,JSON.stringify({...request,...fields}),current);
  try{
   const bare=value=>typeof value==='string'&&/^[a-zA-Z0-9_.-]{1,128}$/.test(value)&&!['.','..'].includes(value);
   if(request.version!==1||request.nonce!==nonce||!bare(request.id)||!bare(request.space)||!bare(request.owner)||
-     !Number.isInteger(request.at)||Date.now()-request.at<0||Date.now()-request.at>30000)
+     !Number.isInteger(request.at)||Date.now()-request.at<0||Date.now()-request.at>30000||
+     ('name' in request&&(request.id!==nonce||request.created!==null||typeof request.name!=='string'||
+      !request.name.trim()||[...request.name.trim()].length>80||request.name.includes('\0'))))
    throw new Error('The local Feature request is invalid or expired. Reopen the Feature deliberately.');
   const claimed=JSON.stringify({...request,phase:'processing'});
   await writeTextFile(path,claimed,current);current=claimed;
@@ -109,19 +111,30 @@ async function openRequestedLocalFeature(request) {
    if(result.code||status?.core?.id!==request.owner)throw new Error('The Feature owner changed. No agent was started by this request on the replacement owner.');
   };
   await verifyOwner();
-  const record=await workspaceCall('feature-get',{id:request.id,space:request.space});
-  if(record?.id!==request.id||record.space!==request.space||(record.created??null)!==(request.created??null))
+  const record='name' in request
+   ? await createRequestedLocalFeature(request,verifyOwner)
+   : await workspaceCall('feature-get',{id:request.id,space:request.space});
+  if(record?.id!==request.id||record.space!==request.space||
+     ('name' in request?!Number.isInteger(record.created):(record.created??null)!==(request.created??null)))
    throw new Error('The Feature record changed. No agent was started.');
   await verifyOwner();
-  await openFeature(record,null,null,request.owner);
+  await openFeature(record,null,'name' in request?request.at:null,request.owner);
   const opened=await workspaceCall('feature-get',{id:request.id,space:request.space});
-  if(opened?.id!==request.id||opened.space!==request.space||(opened.created??null)!==(request.created??null)||!opened.terminal)
+  if(opened?.id!==request.id||opened.space!==request.space||(opened.created??null)!==(record.created??null)||!opened.terminal)
    throw new Error('The Feature has no verified opened agent yet. Inspect the Feature before retrying.');
   const owner=await hc(['get',opened.terminal,'--json']);let terminal;try{terminal=JSON.parse(owner.stdout);}catch{}
   if(owner.code||!runningFeatureAssistant({...terminal,address:opened.terminal},opened))
    throw new Error('The opened Feature Assistant could not be verified. Inspect its current state.');
   await verifyOwner();
   return opened.terminal;
+}
+async function createRequestedLocalFeature(request,verifyOwner) {
+ const space=spaces().find(s=>s.id===request.space&&!s.machine);
+ if(!space)throw new Error('The local space is unavailable.');
+ const settings=featureSettings(shepherdrFor(await readShepherdr(),space.id));
+ const folder=await projectFolder(space);
+ await verifyOwner();
+ return workspaceCall('feature-create-request',{nonce:request.nonce,folder,settings});
 }
 /** @param {any} space @param {string} context @param {{session:string,message:string|number}|null} source */
 export function startFeature(space = spaces().find(s=>s.active), context = '', source = null) {

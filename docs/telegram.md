@@ -18,16 +18,22 @@ With a Mini App user configured, `/on` pushes questions and work ready for revie
 
 ## Work from Telegram
 
-Send `/start` for `/updates`, `/status`, `/questions`, `/ready`, and `/on` buttons. In a private bot chat, a button opens an editable command draft in Telegram. Channels use clipboard buttons. Questions, reviews, agents, and files include buttons for their next action. Opening a plan delivers the current revision before showing the acceptance command. Item messages include their space and conversation or Feature.
+Send `/start` for the bot menu. In a private bot chat, a button opens an editable command draft in Telegram. Channels use clipboard buttons. Status and Agents show a **With** button for each conversation on the current page. Questions, reviews, and files include buttons for their next action. Opening a plan delivers the current revision before showing the acceptance command. Item messages include their space and conversation or Feature.
+
+To start a Feature from Telegram, send `/new` in a private chat and choose a local space. The button drafts the command with the space selected. Type a name and send it. Shepherdr uses the running IDE on its serving machine to start the Feature, with the space's configured Feature agent. The response gives you a **With** button.
+
+When you send `/with AGENT`, plain messages and attachments in that private chat go to the selected conversation. The chat automatically receives new replies, questions, and progress from that conversation alone, even with the general feed paused. `/with` switches conversations. `/quit`, `/exit`, and other slash commands leave the dialog before they run. If the general feed was on, it resumes with new updates when you leave.
 
 | Command | What it does |
 | --- | --- |
 | `/app` | Opens the configured Shepherdr Mini App. |
 | `/on`, `/off` | Start or pause automatic updates for this bot and chat. |
 | `/updates` | Shows up to six recent conversation updates as separate messages, with download buttons for shared files. |
-| `/status` | Shows running Features, active tasks, progress, and counts for questions and reviews. |
-| `/agents` | Lists running Assistants and Feature Assistants and gives each an address for Telegram. |
-| `/use AGENT` | Selects a conversation for plain private messages and attachments. |
+| `/status` | Shows running conversations with selection buttons, active tasks, and counts for questions and reviews. |
+| `/agents` | Lists running Assistants and Features with buttons for talking to them or sending one message. |
+| `/with AGENT` | Opens a dialog for plain private messages and attachments. `/use` is an alias. |
+| `/quit`, `/exit` | Leave the current dialog. |
+| `/new` | Choose a local space and draft a new Feature request. |
 | `/send AGENT MESSAGE` | Sends text to that conversation. Use the command in an attachment caption to send the attachment there too. A channel requires this command for ordinary messages and attachments. |
 | `/questions`, `/question QUESTION` | Lists waiting questions and opens a specific question or CLI plan with its choices. |
 | `/answer QUESTION ANSWER` | Replies with an option number or custom text where the question allows it. Use commas for multiple selections and a pipe between parts. Read a CLI plan with `/question` before approving it. |

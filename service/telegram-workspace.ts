@@ -17,6 +17,7 @@ import type { Compat } from "./compat.ts";
 import type { Hub } from "./hub.ts";
 import { appHome, writable } from "./paths.ts";
 import { privateJson } from "./telegram-settings.ts";
+import { createTelegramFeature } from "./telegram-feature-create.ts";
 
 export type TelegramTarget = { id: string; space: string; chat: string; name: string; kind: "assistant" | "feature"; state: string };
 export type TelegramQuestion = {
@@ -31,7 +32,7 @@ export type TelegramTask = {
 export type TelegramPost = { id: string; at: number; space: string; chat: string; from: string; text?: string; file?: { name: string; path: string }; who?: "you" | "agent" };
 export type TelegramFeature = { id: string; space: string; name: string; kind: "assistant" | "feature"; state: string; chat?: string; lastOutput?: number };
 export type TelegramState = {
-  online: boolean; spaces: { id: string; name: string }[]; targets: TelegramTarget[]; tasks: TelegramTask[];
+  online: boolean; spaces: { id: string; name: string; canCreate?: boolean }[]; targets: TelegramTarget[]; tasks: TelegramTask[];
   questions: TelegramQuestion[]; posts: TelegramPost[]; features?: TelegramFeature[]; dialog?: TelegramPost[];
 };
 export type TelegramAnswer = { choice?: number; choices?: number[]; answers?: string[]; other?: string; note?: string };
@@ -285,10 +286,10 @@ export class TelegramWorkspace {
     return null;
   }
 
-  sample(inScope: (space: string) => boolean): TelegramState {
+  sample(inScope: (space: string) => boolean, focused: (target: TelegramTarget) => boolean = () => false): TelegramState {
     const snap = this.io.compat.last, online = this.io.hub.up && !!snap;
-    const spaces = snap?.places.map(({ id, name }) => ({ id, name })) ?? [];
-    const targets: TelegramTarget[] = [], routes: Route[] = [], workerRoutes: Route[] = [], tasks: TelegramTask[] = [];
+    const spaces = snap?.places.map(({ id, name }) => ({ id, name, canCreate: this.canCreate(id) })) ?? [];
+    const targets: TelegramTarget[] = [], routes: Route[] = [], focusedRoutes: Route[] = [], workerRoutes: Route[] = [], tasks: TelegramTask[] = [];
     const scoped = snap?.places.filter(place => inScope(place.id)) ?? [];
     const spaceIds = new Set(scoped.map(place => place.id));
     const localIds = new Set(scoped.filter(place => !place.id.includes("/")).map(place => place.id));
@@ -341,11 +342,11 @@ export class TelegramWorkspace {
       if (!live || !term) continue;
       const target: TelegramTarget = { id: choice.id, space: place.id, chat, name: choice.name, kind: choice.kind, state };
       this.targetStamp.set(target, this.stamp(term));
-      routes.push({ ...target, feature: id, owner: owners.get(place.id) });
+      (focused(target) ? focusedRoutes : routes).push({ ...target, feature: id, owner: owners.get(place.id) });
       targets.push(target);
     }
     this.features = features;
-    this.follow([...routes, ...workerRoutes]);
+    this.follow([...focusedRoutes, ...routes, ...workerRoutes]);
     const questions = this.questions();
     const recent = Date.now() - RECENT;
     const current = [...this.follows.values()].filter(f => this.routeCurrent(f.route, f.address, f.stamp));
@@ -385,6 +386,18 @@ export class TelegramWorkspace {
   currentTarget(target: TelegramTarget): boolean {
     const term = this.terminal(target.chat), stamp = this.targetStamp.get(target);
     return !!stamp && !!term && this.routeCurrent(target, term.address, stamp);
+  }
+
+  private canCreate(id: string) {
+    const place = this.io.compat.last?.places.find(space => space.id === id);
+    const space = this.io.compat.spaceOf(id);
+    return this.io.hub.up && !id.includes("/") && !!place && place.status !== "off" && !!space && !space.machine && !space.readError;
+  }
+
+  async createFeature(space: string, name: string, allowed: () => boolean) {
+    const current = () => allowed() && this.canCreate(space);
+    if (!current()) throw new Error("That local space is no longer available for Feature creation.");
+    return createTelegramFeature(space, name, current);
   }
 
   private follow(routes: Route[]) {

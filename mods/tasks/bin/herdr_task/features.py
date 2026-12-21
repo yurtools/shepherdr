@@ -21,6 +21,8 @@ from . import admission
 
 VERSION = 1
 MAX_REQUEST = 96_000  # bounded single JSON argv, including UTF-8/context
+LOCAL_REQUEST_MS = 30_000
+CREATE_RECEIPT_GRACE_MS = 300_000
 CREATE = ("folder", "settings", "context", "source", "autoName")
 SESSION = ("tab", "pane", "session", "home", "argv", "terminal", "model", "effort", "kind", "view", "started")
 LEGACY_UPDATE = ("name", "status", *SESSION, "sandbox", "approval")
@@ -339,7 +341,7 @@ def legacy(command, payload, root=None):
     return operate(root or app_home(), command, payload)
 
 
-def request_local_open(payload, root=None):
+def request_local_open(payload, root=None, *, create=False):
     """Ask the already-running local window to use its ordinary Feature path.
 
     Catalog creation alone is not a launch receipt. This additive operation
@@ -348,30 +350,38 @@ def request_local_open(payload, root=None):
     """
     if not isinstance(payload, dict):
         raise CatalogError('invalid-request', 'Expected a Feature object.')
-    keys(payload, ('id', 'space', 'wait'))
-    ident, space = identity(payload.get('id'), 'Feature'), identity(payload.get('space'), 'space')
+    keys(payload, ('name', 'space', 'wait') if create else ('id', 'space', 'wait'))
+    space = identity(payload.get('space'), 'space')
     if type(payload.get('wait', True)) is not bool:
         raise CatalogError('invalid-request', 'Expected a boolean wait choice.')
     root = root or app_home()
     owner = owner_id()
     check_space(space)
-    row = lookup(rows(root), ident, space)
-    if row.get('creation'):
-        raise CatalogError('unsupported', 'Use the verified managed Feature lifecycle for this record.')
     nonce = uuid.uuid4().hex
+    if create:
+        ident, name, created = nonce, title(payload.get('name')), None
+    else:
+        ident = identity(payload.get('id'), 'Feature')
+        row = lookup(rows(root), ident, space)
+        if row.get('creation'):
+            raise CatalogError('unsupported', 'Use the verified managed Feature lifecycle for this record.')
+        created = row.get('created')
     directory = root / 'data/feature-open-requests'
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # Keep compact settled evidence; never expire an unresolved request or
-    # infer that an interrupted dispatch did not reach the window.
+    # Keep compact settled evidence. Old creation receipts expire after a
+    # grace period so an IDE crash cannot retain their names indefinitely.
     settled = []
+    now = int(time.time() * 1000)
     for entry in directory.glob('*.json'):
         if not re.fullmatch(r'[0-9a-f]{32}\.json', entry.name):
             continue
         try:
             old = load(entry, {})
-            if (isinstance(old, dict) and old.get('version') == 1 and old.get('nonce') == entry.stem
-                    and old.get('phase') in ('opened', 'error') and type(old.get('at')) is int):
-                settled.append((old['at'], entry))
+            if isinstance(old, dict) and old.get('version') == 1 and old.get('nonce') == entry.stem and type(old.get('at')) is int:
+                if old.get('phase') in ('opened', 'error'):
+                    settled.append((old['at'], entry))
+                elif old.get('name') and now - old['at'] > CREATE_RECEIPT_GRACE_MS:
+                    entry.unlink()
         except (OSError, ValueError):
             continue
     for _, entry in sorted(settled, key=lambda item: item[0], reverse=True)[32:]:
@@ -379,27 +389,72 @@ def request_local_open(payload, root=None):
             entry.unlink()
     path = directory / (nonce + '.json')
     request = dict(version=1, nonce=nonce, id=ident, space=space, owner=owner,
-                   created=row.get('created'), at=int(time.time()*1000), phase='queued')
+                   created=created, at=now, phase='queued')
+    if create:
+        request['name'] = name
     atomic(path, request)
+    dispatched = True
     try:
         result = subprocess.run(['herdr-app', 'do', 'tabs-tasks.feature-open-' + nonce],
-                                capture_output=True, text=True, timeout=10)
-        if result.returncode:
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+        dispatched = result.returncode == 0
+        if not dispatched and not create:
             raise CatalogError('window-unavailable', 'The local IDE did not confirm the Feature open request. Reopen this Feature after the IDE is available.')
-    except (OSError, subprocess.TimeoutExpired) as error:
+    except OSError as error:
+        if create:
+            path.unlink(missing_ok=True)
+            raise CatalogError('window-unavailable', 'The local IDE is unavailable. Open the IDE before retrying.') from error
         raise CatalogError('window-unavailable', 'The local IDE did not confirm the Feature open request. Nothing was restarted.') from error
-    deadline = time.monotonic() + (25 if payload.get('wait', True) else 0)
+    except subprocess.TimeoutExpired as error:
+        if not create:
+            raise CatalogError('window-unavailable', 'The local IDE did not confirm the Feature open request. Nothing was restarted.') from error
+        dispatched = False
+    deadline = time.monotonic() + (25 if dispatched and payload.get('wait', True) else 0)
+    receipt = {'id': ident, 'space': space, 'request': nonce}
+    immutable = ('version', 'nonce', 'id', 'space', 'owner', 'created', 'at') + (('name',) if create else ())
     while True:
         reply = load(path, {})
-        if not isinstance(reply, dict) or any(reply.get(k) != request[k] for k in ('version', 'nonce', 'id', 'space', 'owner', 'created')):
+        if not isinstance(reply, dict) or any(reply.get(k) != request[k] for k in immutable):
             raise CatalogError('request-changed', 'The Feature open request changed. Inspect its current view.')
         if reply.get('phase') == 'opened':
-            return {'id': ident, 'space': space, 'request': nonce, 'opened': True, 'terminal': reply.get('terminal')}
+            if create and (owner_id() != owner or not bare(reply.get('terminal'))):
+                return {**receipt, 'pending': True}
+            return {**receipt, 'opened': True, 'terminal': reply.get('terminal')}
         if reply.get('phase') == 'error':
+            if create:
+                record = rows(root).get(ident)
+                if record and record.get('space') == space:
+                    return {**receipt, 'pending': True}
+                raise CatalogError('open-failed', 'The IDE could not create the Feature. Check the space and its Feature Assistant settings.')
             raise CatalogError('open-failed', str(reply.get('error') or 'The Feature did not open.'))
         if time.monotonic() >= deadline:
-            return {'id': ident, 'space': space, 'request': nonce, 'pending': True}
+            return {**receipt, 'pending': True}
         time.sleep(.1)
+
+
+def create_local_open_record(payload, root=None):
+    """Reserve the stable local Feature ID while the native request is claimed."""
+    if not isinstance(payload, dict):
+        raise CatalogError('invalid-request', 'Expected a Feature object.')
+    keys(payload, ('nonce', 'folder', 'settings'))
+    nonce = payload.get('nonce')
+    if not isinstance(nonce, str) or not re.fullmatch(r'[0-9a-f]{32}', nonce):
+        raise CatalogError('invalid-request', 'Invalid local Feature request.')
+    root = root or app_home()
+    owner = owner_id()
+    path = root / 'data/feature-open-requests' / (nonce + '.json')
+    with writer(root, owner) as records:
+        request = load(path, {})
+        if (not isinstance(request, dict) or request.get('version') != 1 or request.get('nonce') != nonce
+                or request.get('id') != nonce or request.get('phase') != 'processing' or request.get('owner') != owner
+                or request.get('created') is not None or type(request.get('at')) is not int
+                or not 0 <= int(time.time() * 1000) - request['at'] <= LOCAL_REQUEST_MS):
+            raise CatalogError('invalid-request', 'The local Feature creation request is invalid or expired.')
+        space = identity(request.get('space'), 'space')
+        check_space(space)
+        fields = {key: payload[key] for key in ('folder', 'settings') if key in payload}
+        return apply(root, records, 'feature-create',
+                     dict(fields, id=nonce, space=space, name=title(request.get('name'))), strict=True)
 
 
 def catalog(payload):

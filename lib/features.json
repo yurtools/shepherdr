@@ -303,6 +303,7 @@
         "telegram-api.ts",
         "telegram-audit.ts",
         "telegram-commands.ts",
+        "telegram-feature-create.ts",
         "telegram-settings.ts",
         "telegram-workspace.ts",
         "telegram-mini.ts",

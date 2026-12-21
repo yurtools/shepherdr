@@ -4,7 +4,8 @@ import { writable } from "./paths.ts";
 
 type Mode = "inherit" | "enabled" | "disabled";
 type Layer = { mode: Mode; token: string | null; target: string | null; screenshots: boolean | null; miniUser: string | null };
-type Settings = { everywhere: Layer; spaces: Record<string, Layer>; following: Record<string, number>; followed: Record<string, number> };
+export type TelegramFocus = { space: string; agent: string; since: number };
+type Settings = { everywhere: Layer; spaces: Record<string, Layer>; following: Record<string, number>; followed: Record<string, number>; focus: Record<string, TelegramFocus> };
 export type TelegramRoute = { token: string; target: string; screenshots: boolean };
 export type TelegramMiniRoute = TelegramRoute & { miniUser: string };
 
@@ -23,6 +24,20 @@ function followTimes(raw: unknown): Record<string, number> {
   return Object.fromEntries(Object.entries(raw).filter(
     ([key, at]) => RECIPIENT.test(key) && typeof at === "number" && Number.isSafeInteger(at) && at > 0,
   ));
+}
+
+function focusedChats(raw: unknown): Record<string, TelegramFocus> {
+  const entries: [string, TelegramFocus][] = [];
+  if (!raw || typeof raw !== "object") return {};
+  for (const [key, value] of Object.entries(raw)) {
+    const focus = value as Partial<TelegramFocus> | undefined;
+    if (!RECIPIENT.test(key) || key.includes("/-") || !focus ||
+        typeof focus.space !== "string" || !SPACE.test(focus.space) ||
+        typeof focus.agent !== "string" || !/^a[0-9a-f]{12}$/.test(focus.agent) ||
+        typeof focus.since !== "number" || !Number.isSafeInteger(focus.since) || focus.since <= 0) continue;
+    entries.push([key, { space: focus.space, agent: focus.agent, since: focus.since }]);
+  }
+  return Object.fromEntries(entries);
 }
 
 export function privateJson(file: string, value: unknown) {
@@ -49,7 +64,7 @@ function layer(value: unknown, global: boolean): Layer {
 }
 
 export class TelegramSettings {
-  private config: Settings = { everywhere: OFF, spaces: {}, following: {}, followed: {} };
+  private config: Settings = { everywhere: OFF, spaces: {}, following: {}, followed: {}, focus: {} };
   private broken = false;
 
   constructor(private file: string) {
@@ -60,6 +75,7 @@ export class TelegramSettings {
         everywhere: layer(stored.everywhere, true),
         following: followTimes(stored.following),
         followed: { ...followTimes(stored.followed), ...followTimes(stored.following) },
+        focus: focusedChats(stored.focus),
         spaces: Object.fromEntries(Object.entries(stored.spaces).map(([key, value]) => {
           if (!SPACE.test(key)) throw new Error();
           return [key, layer(value, false)];
@@ -154,6 +170,23 @@ export class TelegramSettings {
 
   lastFollowedAt(route: TelegramRoute) {
     return this.config.followed[recipient(route)] ?? null;
+  }
+
+  focusFor(route: TelegramRoute): TelegramFocus | undefined {
+    return this.config.focus[recipient(route)];
+  }
+
+  setFocus(route: TelegramRoute, value?: TelegramFocus) {
+    if (this.broken) throw new Error("Telegram settings could not be read.");
+    if (route.target.startsWith("-")) throw new Error("Feature dialogs require a private chat.");
+    const key = recipient(route);
+    if (!value && !this.config.focus[key]) return;
+    const focus = { ...this.config.focus };
+    if (value) focus[key] = value;
+    else delete focus[key];
+    const next = { ...this.config, focus };
+    privateJson(this.file, next);
+    this.config = next;
   }
 
   follow(route: TelegramRoute, since: number | null) {

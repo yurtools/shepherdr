@@ -27,9 +27,12 @@ def url(value):
  return v
 
 def main(command,p):
- if command=='feature-open':
+ if command in ('feature-open','feature-create-open'):
   from herdr_task.features import request_local_open
-  return request_local_open(p,ROOT)
+  return request_local_open(p,ROOT,create=command=='feature-create-open')
+ if command=='feature-create-request':
+  from herdr_task.features import create_local_open_record
+  return create_local_open_record(p,ROOT)
  if command=='features' or command in ('feature-create','feature-get','feature-update','feature-name'):
   from herdr_task.features import legacy
   return legacy(command,p,ROOT)
@@ -87,4 +90,9 @@ def main(command,p):
   raise ValueError('Unknown workspace operation.')
 if __name__=='__main__':
  try:print(json.dumps(main(sys.argv[1],json.loads(sys.argv[2]) if len(sys.argv)>2 else {}),ensure_ascii=False))
- except Exception as e:print(json.dumps({'error':str(e)}));sys.exit(1)
+ except Exception as e:
+  result={'error':str(e)}
+  if sys.argv[1:2]==['feature-create-open']:
+   from herdr_task.features import CatalogError
+   if isinstance(e,CatalogError):result['code']=e.code
+  print(json.dumps(result));sys.exit(1)

@@ -260,7 +260,7 @@
         ]
       },
       "forms": {
-        "herdr": "Dialog: Agents, Tasks, Autopilot, Notify, Secrets, Machines, Window, Web",
+        "herdr": "Dialog: Agents, Tasks, Autopilot, Notify, Secrets, Machines, Window, Web, Telegram",
         "desktop": "Page with a side list",
         "tablet": "Same",
         "phone": "Grouped list, pages slide in"
@@ -270,6 +270,42 @@
         "role-catalog.ts",
         "window.ts",
         "autopilot.ts"
+      ]
+    },
+    {
+      "id": "telegram",
+      "addon": "core",
+      "title": "Telegram integration",
+      "core": [
+        "settings"
+      ],
+      "herdr": {
+        "mods": [
+          "shepherdr-settings"
+        ]
+      },
+      "web": {
+        "files": [
+          "src/Settings.tsx",
+          "src/TelegramSettings.tsx",
+          "telegram.html",
+          "src/telegram-mini/main.tsx"
+        ]
+      },
+      "forms": {
+        "herdr": "Telegram tab in Settings and Space settings",
+        "desktop": "Telegram settings page with an Everywhere or space scope",
+        "tablet": "Telegram settings page with an Everywhere or space scope",
+        "phone": "Telegram settings page from the grouped Settings list"
+      },
+      "service": [
+        "telegram.ts",
+        "telegram-api.ts",
+        "telegram-commands.ts",
+        "telegram-settings.ts",
+        "telegram-workspace.ts",
+        "telegram-mini.ts",
+        "telegram-mini-auth.ts"
       ]
     },
     {

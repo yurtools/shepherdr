@@ -160,6 +160,13 @@ task values a machine set before (the old machine scope) still apply there until
   `everywhere`) and its heartbeat file (`~/.config/herdr-core/autopilot/everywhere.md`) are what Everywhere inherits
   until it's set.
 
+## Telegram
+
+Use **Telegram** in Settings or Space settings to connect a private Telegram chat
+or a channel. A space can inherit the Everywhere bot and chat, use its own, or turn
+Telegram off. See [Telegram setup and commands](telegram.md) for status, chat,
+attachments, questions, approvals, and editor screenshots.
+
 ## Reactions
 
 Agents › Reactions, on by default: every agent reacts to some of your messages with one emoji, as a person would:

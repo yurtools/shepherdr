@@ -35,6 +35,10 @@ import { Chats } from "./chats.ts";
 import { CodexQuestions } from "./codex-questions.ts";
 import { act, refreshChatRead, findMachines, hc as hcRun } from "./actions.ts";
 import { rebootAction } from "./reboot-ui.ts";
+import { Telegram } from "./telegram.ts";
+import { TelegramWorkspace } from "./telegram-workspace.ts";
+import { TelegramMiniAuth } from "./telegram-mini-auth.ts";
+import { TelegramMini } from "./telegram-mini.ts";
 import { AgentWatch } from "./watch.ts";
 import { Compat, activity, placeKey } from "./compat.ts";
 import { keep, served as fileResponse, smaller } from "./media.ts";
@@ -311,7 +315,7 @@ compat.asks = asks;
 asks.on(() => { model.rebuild(); live.chats?.refreshAll(); });
 asks.start();
 // another machine's agents a page shows (the web served from a machine other than theirs): their asks too
-asks.remote(hub, () => live.watched());
+asks.remote(hub, () => [...live.watched(), ...telegram.watched()]);
 // Chat's history and request inventories are independent read lanes.
 // Refresh observes both without invoking delivery or retrying an action.
 compat.refreshChat = async (addr, historyKey) => {
@@ -365,6 +369,22 @@ model.start();
 const APP_DATA = join(process.env.HERDR_APP_HOME || join(HOME, ".config", "herdr-app"), "data", "shepherdr");
 /** where files from a page's message box are kept (the window keeps pasted ones there too) */
 const ATTACH = join(process.env.HERDR_APP_HOME || join(HOME, ".config", "herdr-app"), "data", "chat-attach");
+const telegramWorkspace = new TelegramWorkspace({
+  hub, compat, chats: live.chats, attachedDir: ATTACH, activityFile: join(DATA, "telegram-feature-activity.json"),
+  act: body => act(hub, body, compat),
+  async capture(filename) {
+    const p = Bun.spawn([process.env.SHEPHERDR_HERDR_APP || "herdr-app", "shot", filename], {
+      stdin: "ignore", stdout: "ignore", stderr: "ignore", signal: AbortSignal.timeout(12_000),
+    });
+    if (await p.exited !== 0) throw new Error("The editor screenshot is unavailable.");
+  },
+});
+const telegram = new Telegram({ dir: DATA, serving: () => host.serving(), workspace: telegramWorkspace });
+const telegramMini = new TelegramMini({
+  workspace: telegramWorkspace, state: () => telegram.snapshot(),
+  settings: telegram.settings, auth: new TelegramMiniAuth(telegram.settings),
+  available: () => host.serving() && webOn(),
+});
 function webOn() {
   if (process.env.SHEPHERDR_WEB === "off") return false;
   try { return !(JSON.parse(readFileSync(settingsFile(), "utf8"))?.everywhere?.off ?? []).includes("web"); } catch { return true; }
@@ -456,6 +476,9 @@ function file(path: string): Response {
     "cache-control": immutable ? "public, max-age=31536000, immutable" : "no-cache",
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
+    ...(rel === "telegram.html" ? {
+      "content-security-policy": "default-src 'self'; script-src 'self' https://telegram.org; style-src 'self'; img-src 'self' blob: data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'",
+    } : {}),
   } });
 }
 
@@ -758,6 +781,10 @@ const server = Bun.serve<{ who: string; legacyViews?: boolean }>({
       if (why !== pass.why && why !== saidPeer) console.error(`web: ${(saidPeer = why)}`);
       return new Response(why, { status: pass.status });
     }
+    const miniOperation = /^\/api\/telegram-mini\/([a-z]+)$/.exec(path)?.[1];
+    if (miniOperation) return telegramMini.handle(req, miniOperation, pass.who);
+    if (path === "/telegram.html" && !existsSync(join(WEB, "telegram.html")))
+      return new Response("The Telegram Mini App isn't built: run bun run build.", { status: 503 });
     if (path === "/api/browser") {
       // a task's browser (2.1's Browser panel): this machine's tasks
       const t = compat.taskOf(url.searchParams.get("task") ?? "");
@@ -811,6 +838,24 @@ const server = Bun.serve<{ who: string; legacyViews?: boolean }>({
         await codexQuestions.answer(body.id,body.answer,body.revision);
         return json(codexQuestions.snapshot(typeof body.viewAddress==='string'?body.viewAddress:undefined));
       }catch(error){return json({error:(error as Error).message},409);}
+    }
+    if (path === "/api/telegram" && (req.method === "GET" || req.method === "POST")) {
+      if (!host.serving()) return json({ ok: false, error: "Open Telegram settings on the machine serving Shepherdr." }, 409);
+      const body = req.method === "POST" ? await req.json().catch(() => null) : null;
+      if (req.method === "POST" && (!body || typeof body !== "object" || Array.isArray(body)))
+        return json({ ok: false, error: "Enter Telegram settings." }, 400);
+      const scope = body ? body.space : url.searchParams.get("space");
+      if (scope != null && (typeof scope !== "string" || !model.spaceById(scope)))
+        return json({ ok: false, error: "That space is unavailable." }, 404);
+      try {
+        if (!body) return json(telegram.settings.view(scope ?? null));
+        const result = telegram.settings.save(scope ?? null, body);
+        telegram.changed();
+        return json(result);
+      } catch (error) {
+        const message = (error as NodeJS.ErrnoException).code ? "Telegram settings could not be saved." : (error as Error).message;
+        return json({ ok: false, error: message }, 400);
+      }
     }
     if (path === "/api/me") return json({ login: pass.who, via: pass.via, machine: me?.host ?? null, link: ownLink(), version: VERSION, off: offPlugins() });
     if (path === "/api/state" && req.method === "GET") return json(store.doc.version ? store.doc : await store.load());
@@ -1081,6 +1126,7 @@ setInterval(() => {
   if (callsOn() || !existsSync(RESTART_WHEN_FREE)) return;
   console.log("Starting again on the update that waited for a call to end.");
   try { rmSync(RESTART_WHEN_FREE); } catch {}
-  server.stop(true); try { rmSync(SERVICE_FILE); } catch {} release(); process.exit(0);
+  telegram.close(); server.stop(true); try { rmSync(SERVICE_FILE); } catch {} release(); process.exit(0);
 }, 5000);
-for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => { server.stop(true); try { rmSync(SERVICE_FILE); } catch {} release(); process.exit(0); });
+telegram.start();
+for (const sig of ["SIGINT", "SIGTERM"] as const) process.on(sig, () => { telegram.close(); server.stop(true); try { rmSync(SERVICE_FILE); } catch {} release(); process.exit(0); });

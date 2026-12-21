@@ -18,7 +18,7 @@ With a Mini App user configured, `/on` pushes questions and work ready for revie
 
 ## Work from Telegram
 
-Send `/start` for buttons that copy `/updates`, `/status`, `/questions`, and `/ready`. Paste a copied command into Telegram, edit it if needed, and send it. Questions, reviews, agents, and files include copy buttons for their next action. Opening a plan delivers the current revision before offering a command to accept it. Item messages include their space and conversation or Feature.
+Send `/start` for buttons that copy `/updates`, `/status`, `/questions`, `/ready`, and `/on`. Paste a copied command into Telegram, edit it if needed, and send it. Questions, reviews, agents, and files include copy buttons for their next action. Opening a plan delivers the current revision before offering a command to accept it. Item messages include their space and conversation or Feature.
 
 | Command | What it does |
 | --- | --- |

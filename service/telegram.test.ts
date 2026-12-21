@@ -153,9 +153,10 @@ test("start, agents, and error replies expose useful copy commands", async () =>
 
   await command("/start");
   expect(api.sent).toHaveLength(1);
-  expect(api.sent[0]?.buttons).toEqual(["/updates", "/status", "/questions", "/ready"].map(text => ({
+  expect(api.sent[0]?.buttons).toEqual(["/updates", "/status", "/questions", "/ready", "/on"].map(text => ({
     text: `Copy ${text}`, copy_text: { text },
   })));
+  expect(telegram.settings.followingSince(telegram.settings.route(null)!)).toBeNull();
   await command("/agents");
   expect(api.sent.at(-1)?.text).toContain("Alpha → Report export");
   expect(copied(api.sent.at(-1))).toEqual([`/use ${agentCode(agent)}`]);

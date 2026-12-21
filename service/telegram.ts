@@ -463,7 +463,7 @@ export class Telegram {
       return found[0];
     };
     if (verb === "start") return reply("Shepherdr\nTap a button to copy a command, then paste and send it here. Use /help for all commands.",
-      undefined, commandButtons(...MENU));
+      undefined, commandButtons(...MENU, "/on"));
     if (verb === "help") return reply(HELP, undefined, commandButtons(...MENU, "/agents", "/files", "/screenshot", "/on", "/off"));
     if (verb === "app") {
       const configured = [null, ...this.view.spaces.map(space => space.id)]

@@ -288,14 +288,14 @@ test("tail replays the selected agent's messages together in order and leaves th
   const start = api.sent.length;
   await command("/tail");
   expect(api.sent.slice(start)).toHaveLength(1);
-  expect(api.sent.at(-1)?.text.match(/^Reply #\d+$/gm)).toEqual(
+  expect(api.sent.at(-1)?.text.split("\n").filter(line => /^Reply #\d+$/.test(line))).toEqual(
     Array.from({ length: 10 }, (_, i) => `Reply #${i + 3}`),
   );
   expect(api.sent.at(-1)?.text).toStartWith("Alpha → Report export");
   expect(buttonCommands(api.sent.at(-1))).toEqual(["/exit"]);
 
   await command("/tail 2");
-  expect(api.sent.at(-1)?.text.match(/^Reply #\d+$/gm)).toEqual(["Reply #11", "Reply #12"]);
+  expect(api.sent.at(-1)?.text.split("\n").filter(line => /^Reply #\d+$/.test(line))).toEqual(["Reply #11", "Reply #12"]);
   await command("/tail 41");
   expect(api.sent.at(-1)?.text).toContain("a count from 1 to 40");
   expect(buttonCommands(api.sent.at(-1))).toEqual(["/exit"]);

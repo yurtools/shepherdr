@@ -22,7 +22,7 @@ Send `/start` for the bot menu. Tap a button to copy the command, then paste it 
 
 To start a Feature from Telegram, send `/new` in a private chat and choose a local space. Tap the space button, paste the command, append the Feature name, and send it. Shepherdr uses the running IDE on its serving machine to start the Feature, with the space's configured Feature agent. The response gives you a **With** button.
 
-When you send `/with AGENT`, plain messages and attachments in that private chat go to the selected conversation. The chat automatically receives new replies, questions, and progress from that conversation alone, even with the general feed paused. Use `/tail` or `/tail N` to replay that agent’s recent messages and keep the dialog open. `/with` switches conversations. `/quit`, `/exit`, and the remaining slash commands leave the dialog before they run. If the general feed was on, it resumes with new updates when you leave.
+When you send `/with AGENT`, plain messages and attachments in that private chat go to the selected conversation. The opening message includes the dialog controls. Later messages have an **Exit** button. The chat automatically receives new replies, questions, and progress from that conversation alone, even with the general feed paused. Use `/tail` or `/tail N` to replay that agent’s recent messages in one response and keep the dialog open. Long replays arrive as one text file. `/with` switches conversations. `/quit`, `/exit`, and the remaining slash commands leave the dialog before they run. If the general feed was on, it resumes with new updates when you leave.
 
 | Command | What it does |
 | --- | --- |

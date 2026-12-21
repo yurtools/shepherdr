@@ -36,10 +36,12 @@ const same = (a: TelegramRoute | null, b: TelegramRoute) => a?.token === b.token
 const pair = (r: TelegramRoute) => r.token + "\0" + r.target;
 const inputs = (r: TelegramRoute) => r.target.startsWith("-") ? "channel" : "private";
 const commandButtons = (...commands: string[]) => commands.map(command => commandButton(command, command));
-const DIALOG_BUTTONS = [
+const EXIT_DIALOG = [commandButton("Exit", "/exit")];
+const DIALOG_MENU = [
   commandButton("Recent messages", "/tail"),
-  commandButton("Exit dialog", "/exit"),
   commandButton("Switch agent", "/agents"),
+  commandButton("Menu", "/start"),
+  ...EXIT_DIALOG,
 ];
 const telegramId = (value: number | undefined) => Number.isSafeInteger(value) ? String(value) : null;
 const taskState = (state: string) => ({
@@ -254,12 +256,9 @@ export class Telegram {
       const key = fileCode(post);
       const command = `/file ${key}`;
       const attachment = post.file ? `\n${sum(post.file.name)} · ${command}` : "";
-      const focus = this.focusedSource(post);
       this.notice(post.space, key, `${this.source(post.space, { chat: post.chat, name: post.from })}\n${sum(post.text ?? "", 3200)}${attachment}`,
-        { occurredAt: post.at, focus, omitPreview: !!post.file, buttons: [
-          ...(post.file ? [commandButton("Download", command)] : []),
-          ...(focus ? DIALOG_BUTTONS : []),
-        ] });
+        { occurredAt: post.at, focus: this.focusedSource(post), omitPreview: !!post.file,
+          buttons: post.file ? [commandButton("Download", command)] : undefined });
     }
   }
 
@@ -462,9 +461,10 @@ export class Telegram {
     return route && inputs(route) === "private" ? this.withButton(target) : this.sendButton(target);
   }
 
-  private keyboard(ctx: Context, buttons?: TelegramCommandButton[]): TelegramButton[] {
-    const actions = buttons?.length ? buttons : this.menu(ctx);
-    const all = actions.some(button => button.command === "/help" || button.command === "/start")
+  private keyboard(ctx: Context, buttons?: TelegramCommandButton[], dialogMenu = false): TelegramButton[] {
+    const focused = this.settings.focusFor(ctx.route);
+    const actions = focused ? (dialogMenu ? DIALOG_MENU : EXIT_DIALOG) : buttons?.length ? buttons : this.menu(ctx);
+    const all = focused || actions.some(button => button.command === "/help" || button.command === "/start")
       ? actions : [...actions, commandButton("Menu", "/start")];
     return all.map(button => ({
       text: this.settings.redact(button.text),
@@ -472,12 +472,14 @@ export class Telegram {
     }));
   }
 
-  private async text(ctx: Context, text: string, guard: () => boolean = () => true, { buttons, omitPreview }: MessageOptions = {}) {
+  private async text(ctx: Context, text: string, guard: () => boolean = () => true,
+    { buttons, omitPreview, dialogMenu }: MessageOptions & { dialogMenu?: boolean } = {}) {
     const chunks = split(this.settings.redact(text));
     if (!chunks.length || !this.allowed(ctx) || !guard()) return false;
     for (const [index, chunk] of chunks.entries()) {
       const words = chunk.startsWith("/") ? "Shepherdr\n" + chunk : chunk;
-      const keyboard = this.keyboard(ctx, index === chunks.length - 1 ? buttons : undefined);
+      const last = index === chunks.length - 1;
+      const keyboard = this.keyboard(ctx, last ? buttons : undefined, last && dialogMenu);
       if (!await this.out(ctx, async () => {
         await ctx.lane.api.sendText(ctx.route.target, words, ctx.lane.abort.signal, keyboard);
         this.audit.record({ direction: "outgoing", result: "sent", chat: ctx.route.target, sender: null, preview: omitPreview ? undefined : words });
@@ -503,29 +505,27 @@ export class Telegram {
     if (!current()) return;
     const source = this.source(target.space, target);
     const history = this.o.workspace.tail(target, count);
-    if (!history.length) return this.text(ctx, `${source}\nNo agent messages are available yet.`, current, { buttons: DIALOG_BUTTONS });
+    if (!history.length) return this.text(ctx, `${source}\nNo agent messages are available yet.`, current);
 
     const downloads = new Set(this.view.posts.filter(p => p.space === target.space && p.chat === target.chat && p.file).map(fileCode));
-    for (const parts of history) {
-      const body: string[] = [source];
+    const messages = history.map(parts => {
+      const body: string[] = [];
       const time = new Date(parts[0].at);
       if (parts[0].at > 0 && Number.isFinite(time.getTime())) body.push(time.toISOString().replace("T", " ").slice(0, 16) + " UTC");
-      const buttons = [...DIALOG_BUTTONS];
       for (const part of parts) {
         if (part.text) body.push(part.text);
         if (!part.file) continue;
         const name = sum(part.file.name, 90);
-        const command = `/file ${fileCode(part)}`;
-        const available = downloads.has(fileCode(part));
-        body.push(available ? `${name} · ${command}` : name);
-        if (available) buttons.push(commandButton(`Download ${name}`, command));
+        const key = fileCode(part);
+        body.push(downloads.has(key) ? `${name} · /file ${key}` : name);
       }
-      const text = body.join("\n");
-      const delivered = text.length > LIMIT
-        ? await this.sendFile(ctx, new File([this.settings.redact(text)], "message.txt", { type: "text/plain" }), source, current, buttons)
-        : await this.text(ctx, text, current, { buttons, omitPreview: parts.some(part => !!part.file) });
-      if (!delivered) return;
-    }
+      return body.join("\n");
+    });
+    const title = `${source}\nRecent messages · ${history.length}`;
+    const text = this.settings.redact([title, ...messages].join("\n\n"));
+    if (text.length > LIMIT)
+      return this.sendFile(ctx, new File([text], "recent-messages.txt", { type: "text/plain" }), title, current);
+    return this.text(ctx, text, current, { omitPreview: history.some(parts => parts.some(part => !!part.file)) });
   }
 
   private async dispatch(ctx: Context, m: TelegramMessage) {
@@ -639,16 +639,16 @@ export class Telegram {
         const selection = { space: t.space, agent: agentCode(t), since: this.now() };
         this.settings.setFocus(ctx.route, selection);
         for (const [key, notice] of this.queue) if (same(notice.route, ctx.route)) this.queue.delete(key);
-        return reply(`${this.source(t.space, { chat: t.chat, name: t.name })}\nDialog open. Type a message or send an attachment. Only this conversation’s updates will arrive here. /tail replays recent messages. Other commands leave the dialog or switch agents.`,
+        return this.text(ctx, `${this.source(t.space, { chat: t.chat, name: t.name })}\nDialog open. Type a message or send an attachment. Only this conversation’s updates will arrive here. /tail replays recent messages. Other commands leave the dialog or switch agents.`,
           () => inScope(t.space) && this.settings.focusFor(ctx.route) === selection,
-          DIALOG_BUTTONS);
+          { dialogMenu: true });
       }
       case "tail": {
         const selection = this.settings.focusFor(ctx.route);
         if (!selection) return reply("Open a dialog with /with before requesting its messages.", undefined, commandButtons("/agents"));
         const count = input ? Number(input) : 10;
         if (!/^[1-9]\d*$/.test(input || "10") || count > TELEGRAM_TAIL_LIMIT || media)
-          return reply(`Use /tail for 10 messages or /tail N with a count from 1 to ${TELEGRAM_TAIL_LIMIT}.`, undefined, DIALOG_BUTTONS);
+          return reply(`Use /tail for 10 messages or /tail N with a count from 1 to ${TELEGRAM_TAIL_LIMIT}.`);
         const t = choose(targets.filter(t => t.space === selection.space), agentCode, selection.agent,
           "The selected conversation is unavailable. Choose a running conversation from /agents.");
         return this.replay(ctx, t, selection, count);
@@ -689,7 +689,7 @@ export class Telegram {
         if (!guard()) return;
         await this.o.workspace.send(t, message, file, guard);
         return reply(`${this.source(t.space, { chat: t.chat, name: t.name })}\nMessage sent.`, guard,
-          selection ? DIALOG_BUTTONS :
+          selection ? undefined :
             [...(personal ? [this.withButton(t)] : []), ...commandButtons("/updates", "/agents")]);
       }
       case "questions":

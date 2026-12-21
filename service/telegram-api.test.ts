@@ -41,12 +41,14 @@ test('never puts bot credentials or Telegram response bodies into errors', async
   expect(() => new TelegramClient(token + '/getMe')).toThrow('Enter a valid Telegram bot token.')
 })
 
-test('serializes copy-only buttons for both text and document delivery', async () => {
+test('serializes draft-link and clipboard buttons for text and documents', async () => {
   const { bot, calls } = mock(ok({ message_id: 19 }), ok({ message_id: 20 }))
-  const button = { text: 'Copy answer', copy_text: { text: '/answer q123 1' } }
-  const keyboard = { inline_keyboard: [[button]] }
-  await bot.sendText('10', 'Choose an option', undefined, [button])
-  await bot.sendFile('10', new File(['Plan body'], 'plan.txt', { type: 'text/plain' }), 'Review this plan', undefined, [button])
+  const link = { text: 'Answer', url: 'tg://resolve?domain=example_bot&text=%2Fanswer%20q123%201' }
+  const clipboard = { text: 'Question', copy_text: { text: '/question q123' } }
+  const buttons = [link, clipboard]
+  const keyboard = { inline_keyboard: [[link], [clipboard]] }
+  await bot.sendText('10', 'Choose an option', undefined, buttons)
+  await bot.sendFile('10', new File(['Plan body'], 'plan.txt', { type: 'text/plain' }), 'Review this plan', undefined, buttons)
   const message = JSON.parse(calls[0].init.body as string)
   const document = calls[1].init.body as FormData
   expect(message.reply_markup).toEqual(keyboard)

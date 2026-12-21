@@ -134,6 +134,91 @@ class FeatureCatalog(unittest.TestCase):
         self.assertTrue((directory / (nonce + '.json')).exists())
         self.assertEqual(sum(json.loads(path.read_text())['phase'] == 'opened' for path in directory.glob('*.json')), 32)
 
+    def test_local_create_waits_for_the_window_claim_and_uses_one_feature_id(self):
+        root = self.app('here')
+        name = "Read docs; $(printf ignored)"
+        run_helper = subprocess.run
+
+        def create_in_window(argv, **kwargs):
+            nonce = argv[-1].removeprefix('tabs-tasks.feature-open-')
+            self.assertEqual(argv, ['herdr-app', 'do', f'tabs-tasks.feature-open-{nonce}'])
+            path = root / 'data/feature-open-requests' / (nonce + '.json')
+            request = F.load(path, {})
+            settings = {'agent': 'codex', 'profile': 'space-account'}
+            args = {'nonce': nonce, 'folder': '/space/project', 'settings': settings}
+            self.assertEqual(request['id'], nonce)
+            self.assertEqual(request['name'], name)
+            self.assertEqual(request['owner'], 'core-here')
+            with self.assertRaises(F.CatalogError):
+                F.create_local_open_record(args, root)
+            self.assertFalse(self.path('here').exists())
+            F.atomic(path, {**request, 'phase': 'processing'})
+            helper = run_helper([sys.executable, str(LEGACY), 'feature-create-request', json.dumps(args)],
+                                capture_output=True, text=True, env=self.env('here'), timeout=10)
+            row = json.loads(helper.stdout)
+            self.assertEqual(helper.returncode, 0, row)
+            self.assertEqual({k: row[k] for k in ('id', 'name', 'folder', 'settings')},
+                             {'id': nonce, 'name': name, 'folder': '/space/project', 'settings': settings})
+            self.assertNotIn('creation', row)
+            with self.assertRaises(F.CatalogError) as err:
+                F.create_local_open_record(args, root)
+            self.assertEqual(err.exception.code, 'already-exists')
+            F.atomic(path, {**request, 'phase': 'opened', 'terminal': 'local-terminal'})
+            return subprocess.CompletedProcess(argv, 0)
+
+        with mock.patch.dict(os.environ, self.env('here')), mock.patch.object(F.subprocess, 'run', side_effect=create_in_window):
+            result = F.request_local_open({'space': 'space', 'name': name}, root, create=True)
+        self.assertEqual(result, {'id': result['request'], 'request': result['request'], 'space': 'space',
+                                  'opened': True, 'terminal': 'local-terminal'})
+
+    def test_local_create_refuses_foreign_space_and_changed_owner(self):
+        root = self.app('here')
+        with mock.patch.dict(os.environ, self.env('here')), mock.patch.object(F.subprocess, 'run') as dispatch:
+            for payload in ({'name': 'New', 'space': 'remote/space'}, {'name': 'New', 'space': 'foreign'},
+                            {'name': ' ', 'space': 'space'}, {'name': 'New', 'space': 'space', 'folder': '/arbitrary'}):
+                with self.subTest(payload=payload), self.assertRaises(F.CatalogError):
+                    F.request_local_open(payload, root, create=True)
+            dispatch.assert_not_called()
+            dispatch.return_value = subprocess.CompletedProcess([], 0)
+            result = F.request_local_open({'space': 'space', 'name': 'New', 'wait': False}, root, create=True)
+            path = root / 'data/feature-open-requests' / (result['request'] + '.json')
+            request = F.load(path, {})
+            F.atomic(path, {**request, 'phase': 'processing', 'owner': 'core-replacement'})
+            with self.assertRaises(F.CatalogError):
+                F.create_local_open_record({'nonce': result['id']}, root)
+            self.assertFalse(self.path('here').exists())
+
+    def test_local_create_preserves_id_when_open_or_dispatch_is_unconfirmed(self):
+        root = self.app('here')
+
+        def fail_after_create(argv, **kwargs):
+            nonce = argv[-1].removeprefix('tabs-tasks.feature-open-')
+            path = root / 'data/feature-open-requests' / (nonce + '.json')
+            request = F.load(path, {})
+            F.atomic(path, {**request, 'phase': 'processing'})
+            F.create_local_open_record({'nonce': nonce}, root)
+            F.atomic(path, {**request, 'phase': 'error', 'error': 'native output'})
+            return subprocess.CompletedProcess(argv, 1)
+
+        with mock.patch.dict(os.environ, self.env('here')):
+            with mock.patch.object(F.subprocess, 'run', side_effect=fail_after_create):
+                result = F.request_local_open({'space': 'space', 'name': 'Needs a view'}, root, create=True)
+            self.assertEqual(result, {'id': result['request'], 'request': result['request'], 'space': 'space', 'pending': True})
+            self.assertIn(result['id'], F.rows(root))
+            with mock.patch.object(F.subprocess, 'run', side_effect=subprocess.TimeoutExpired('herdr-app', 10)):
+                result = F.request_local_open({'space': 'space', 'name': 'Confirmation lost'}, root, create=True)
+            self.assertTrue(result['pending'])
+            self.assertNotIn(result['id'], F.rows(root))
+            path = root / 'data/feature-open-requests' / (result['request'] + '.json')
+            receipt = F.load(path, {})
+            self.assertEqual(receipt['phase'], 'queued')
+            F.atomic(path, {**receipt, 'at': receipt['at'] - F.CREATE_RECEIPT_GRACE_MS - 1000})
+            with mock.patch.object(F.subprocess, 'run', side_effect=FileNotFoundError):
+                with self.assertRaises(F.CatalogError) as err:
+                    F.request_local_open({'space': 'space', 'name': 'IDE unavailable'}, root, create=True)
+            self.assertEqual(err.exception.code, 'window-unavailable')
+            self.assertFalse(path.exists())
+
     def test_actual_owner_scope_unknown_space_and_invalid_fields(self):
         self.call("alpha", "create", id="same")
         before = self.path("alpha").read_bytes()

@@ -5,7 +5,7 @@ import { TelegramAPIError, TelegramClient, type TelegramAPI, type TelegramButton
 import { TelegramAudit } from "./telegram-audit.ts";
 import { agentCode, answerButtons, argument, commandButton, commandOf, describeQuestion, fileCode, HELP, parseAnswer, questionCode, spaceCode, sum, taskCode, TelegramInputError, type TelegramCommandButton } from "./telegram-commands.ts";
 import { privateJson, TelegramSettings, type TelegramFocus, type TelegramRoute } from "./telegram-settings.ts";
-import type { TelegramPost, TelegramState, TelegramTarget, TelegramTask, TelegramWorkspace } from "./telegram-workspace.ts";
+import { TELEGRAM_TAIL_LIMIT, type TelegramPost, type TelegramState, type TelegramTarget, type TelegramTask, type TelegramWorkspace } from "./telegram-workspace.ts";
 
 const DAY = 86_400_000;
 const CODE_LIFETIME = 10 * 60_000;
@@ -14,7 +14,7 @@ const LIMIT = 3900;
 const PAGE_SIZE = 6;
 const MENU = ["/updates", "/status", "/questions", "/ready"];
 const EMPTY: TelegramState = { online: false, spaces: [], targets: [], tasks: [], questions: [], posts: [] };
-type Workspace = Pick<TelegramWorkspace, "sample" | "close" | "watched" | "currentTarget" | "createFeature" | "send" | "answer" | "review" | "accept" | "file" | "screenshot">;
+type Workspace = Pick<TelegramWorkspace, "sample" | "close" | "watched" | "currentTarget" | "tail" | "createFeature" | "send" | "answer" | "review" | "accept" | "file" | "screenshot">;
 
 type MessageOptions = { buttons?: TelegramCommandButton[]; omitPreview?: boolean };
 type FocusedSource = { selection: TelegramFocus; chat: string };
@@ -36,6 +36,11 @@ const same = (a: TelegramRoute | null, b: TelegramRoute) => a?.token === b.token
 const pair = (r: TelegramRoute) => r.token + "\0" + r.target;
 const inputs = (r: TelegramRoute) => r.target.startsWith("-") ? "channel" : "private";
 const commandButtons = (...commands: string[]) => commands.map(command => commandButton(command, command));
+const DIALOG_BUTTONS = [
+  commandButton("Recent messages", "/tail"),
+  commandButton("Exit dialog", "/exit"),
+  commandButton("Switch agent", "/agents"),
+];
 const telegramId = (value: number | undefined) => Number.isSafeInteger(value) ? String(value) : null;
 const taskState = (state: string) => ({
   work: "Working", need: "Needs you", ready: "Ready for review", merging: "Merging",
@@ -253,7 +258,7 @@ export class Telegram {
       this.notice(post.space, key, `${this.source(post.space, { chat: post.chat, name: post.from })}\n${sum(post.text ?? "", 3200)}${attachment}`,
         { occurredAt: post.at, focus, omitPreview: !!post.file, buttons: [
           ...(post.file ? [commandButton("Download", command)] : []),
-          ...(focus ? [commandButton("Exit dialog", "/exit"), commandButton("Switch agent", "/agents")] : []),
+          ...(focus ? DIALOG_BUTTONS : []),
         ] });
     }
   }
@@ -492,6 +497,37 @@ export class Telegram {
     return `https://t.me/${username}?startapp${open ? `=${encodeURIComponent(open)}` : ""}`;
   }
 
+  private async replay(ctx: Context, target: TelegramTarget, selection: TelegramFocus, count: number) {
+    const current = () => this.view.online && this.allowed(ctx, target.space) &&
+      this.settings.focusFor(ctx.route) === selection && this.o.workspace.currentTarget(target);
+    if (!current()) return;
+    const source = this.source(target.space, target);
+    const history = this.o.workspace.tail(target, count);
+    if (!history.length) return this.text(ctx, `${source}\nNo agent messages are available yet.`, current, { buttons: DIALOG_BUTTONS });
+
+    const downloads = new Set(this.view.posts.filter(p => p.space === target.space && p.chat === target.chat && p.file).map(fileCode));
+    for (const parts of history) {
+      const body: string[] = [source];
+      const time = new Date(parts[0].at);
+      if (parts[0].at > 0 && Number.isFinite(time.getTime())) body.push(time.toISOString().replace("T", " ").slice(0, 16) + " UTC");
+      const buttons = [...DIALOG_BUTTONS];
+      for (const part of parts) {
+        if (part.text) body.push(part.text);
+        if (!part.file) continue;
+        const name = sum(part.file.name, 90);
+        const command = `/file ${fileCode(part)}`;
+        const available = downloads.has(fileCode(part));
+        body.push(available ? `${name} · ${command}` : name);
+        if (available) buttons.push(commandButton(`Download ${name}`, command));
+      }
+      const text = body.join("\n");
+      const delivered = text.length > LIMIT
+        ? await this.sendFile(ctx, new File([this.settings.redact(text)], "message.txt", { type: "text/plain" }), source, current, buttons)
+        : await this.text(ctx, text, current, { buttons, omitPreview: parts.some(part => !!part.file) });
+      if (!delivered) return;
+    }
+  }
+
   private async dispatch(ctx: Context, m: TelegramMessage) {
     if (!this.allowed(ctx)) return;
     const raw = m.text ?? m.caption;
@@ -503,7 +539,7 @@ export class Telegram {
     if (command?.username) {
       if (command.username !== await this.botUsername(ctx) || !this.allowed(ctx)) return;
     }
-    const leftDialog = text.startsWith("/") && this.leaveDialog(ctx.route);
+    const leftDialog = text.startsWith("/") && command?.verb !== "tail" && this.leaveDialog(ctx.route);
     if (!command && text.startsWith("/")) return this.text(ctx, "Choose a command from the buttons.");
     const verb = command?.verb ?? "send";
     const input = command?.input ?? "";
@@ -603,9 +639,19 @@ export class Telegram {
         const selection = { space: t.space, agent: agentCode(t), since: this.now() };
         this.settings.setFocus(ctx.route, selection);
         for (const [key, notice] of this.queue) if (same(notice.route, ctx.route)) this.queue.delete(key);
-        return reply(`${this.source(t.space, { chat: t.chat, name: t.name })}\nDialog open. Type a message or send an attachment. Only this conversation’s updates will arrive here. /with switches agent. /quit, /exit, or any other slash command leaves the dialog.`,
+        return reply(`${this.source(t.space, { chat: t.chat, name: t.name })}\nDialog open. Type a message or send an attachment. Only this conversation’s updates will arrive here. /tail replays recent messages. Other commands leave the dialog or switch agents.`,
           () => inScope(t.space) && this.settings.focusFor(ctx.route) === selection,
-          [commandButton("Exit dialog", "/exit"), commandButton("Switch agent", "/agents")]);
+          DIALOG_BUTTONS);
+      }
+      case "tail": {
+        const selection = this.settings.focusFor(ctx.route);
+        if (!selection) return reply("Open a dialog with /with before requesting its messages.", undefined, commandButtons("/agents"));
+        const count = input ? Number(input) : 10;
+        if (!/^[1-9]\d*$/.test(input || "10") || count > TELEGRAM_TAIL_LIMIT || media)
+          return reply(`Use /tail for 10 messages or /tail N with a count from 1 to ${TELEGRAM_TAIL_LIMIT}.`, undefined, DIALOG_BUTTONS);
+        const t = choose(targets.filter(t => t.space === selection.space), agentCode, selection.agent,
+          "The selected conversation is unavailable. Choose a running conversation from /agents.");
+        return this.replay(ctx, t, selection, count);
       }
       case "new": {
         if (!personal) throw new TelegramInputError("Create Features from an authorized private chat.");
@@ -643,7 +689,7 @@ export class Telegram {
         if (!guard()) return;
         await this.o.workspace.send(t, message, file, guard);
         return reply(`${this.source(t.space, { chat: t.chat, name: t.name })}\nMessage sent.`, guard,
-          selection ? [commandButton("Exit dialog", "/exit"), commandButton("Switch agent", "/agents")] :
+          selection ? DIALOG_BUTTONS :
             [...(personal ? [this.withButton(t)] : []), ...commandButtons("/updates", "/agents")]);
       }
       case "questions":

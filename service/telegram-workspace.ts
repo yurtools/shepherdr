@@ -50,6 +50,7 @@ type Route = { space: string; chat: string; name: string; feature?: string; owne
 type Followed = {
   address: string; stamp: string; route: Route; watcher: Watcher;
   questions: TelegramQuestion[]; posts: TelegramPost[]; dialog: TelegramPost[]; folder?: string;
+  history?: { key?: string; replies: Message[] };
 };
 type Terminal = NonNullable<ReturnType<Hub["terminals"]["get"]>> & { foreground?: { pid: number; name?: string; cwd?: string } | null };
 type Evidence = {
@@ -59,6 +60,7 @@ type Evidence = {
 };
 
 const MAX_FOLLOWED = 32;
+export const TELEGRAM_TAIL_LIMIT = 40;
 const RECENT = 10 * 60_000;
 const ACTIVE_FEATURES = 2048;
 const CATALOG_BUDGET = 4 * 1024 * 1024;
@@ -388,6 +390,17 @@ export class TelegramWorkspace {
     return !!stamp && !!term && this.routeCurrent(target, term.address, stamp);
   }
 
+  tail(target: TelegramTarget, count: number): TelegramPost[][] {
+    const f = this.follows.get(target.chat);
+    const history = f?.history;
+    if (!f || !history || f.route.space !== target.space ||
+        f.stamp !== this.targetStamp.get(target) || !this.currentTarget(target)) return [];
+    return history.replies.flatMap(message => {
+      const parts = this.post(f, `${history.key}:${message.id}`, message);
+      return parts.length ? [parts] : [];
+    }).slice(-count);
+  }
+
   private canCreate(id: string) {
     const place = this.io.compat.last?.places.find(space => space.id === id);
     const space = this.io.compat.spaceOf(id);
@@ -433,6 +446,7 @@ export class TelegramWorkspace {
           const recent = Date.now() - RECENT;
           const visible = currentMessages.filter(m => !m.brief && !m.news && !m.question && !m.secret && !m.asked && !m.updated);
           const replies = visible.filter(m => m.who === "agent" && (m.text?.trim() || m.file));
+          f.history = { key: reader.historyKey, replies: replies.slice(-TELEGRAM_TAIL_LIMIT) };
           this.rememberOutput(route, Math.max(0, ...replies.map(m => m.at ?? 0)));
           f.posts = replies.filter(m => (m.at ?? 0) >= recent).slice(-40)
             .flatMap(m => this.post(f, `${reader.historyKey}:${m.id}`, m));
@@ -449,7 +463,12 @@ export class TelegramWorkspace {
         const pending = ++generation;
         const failed = () => {
           const f = this.follows.get(chat);
-          if (f && pending === generation && current()) { f.questions = []; f.posts = []; f.dialog = []; }
+          if (f && pending === generation && current()) {
+            f.questions = [];
+            f.posts = [];
+            f.dialog = [];
+            f.history = undefined;
+          }
         };
         if (featureChat(chat)) {
           void this.io.compat.features?.verify(chat, reader).then(live => {

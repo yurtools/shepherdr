@@ -22,7 +22,7 @@ Send `/start` for the bot menu. Tap a button to copy the command, then paste it 
 
 To start a Feature from Telegram, send `/new` in a private chat and choose a local space. Tap the space button, paste the command, append the Feature name, and send it. Shepherdr uses the running IDE on its serving machine to start the Feature, with the space's configured Feature agent. The response gives you a **With** button.
 
-When you send `/with AGENT`, plain messages and attachments in that private chat go to the selected conversation. The chat automatically receives new replies, questions, and progress from that conversation alone, even with the general feed paused. `/with` switches conversations. `/quit`, `/exit`, and other slash commands leave the dialog before they run. If the general feed was on, it resumes with new updates when you leave.
+When you send `/with AGENT`, plain messages and attachments in that private chat go to the selected conversation. The chat automatically receives new replies, questions, and progress from that conversation alone, even with the general feed paused. Use `/tail` or `/tail N` to replay that agent’s recent messages and keep the dialog open. `/with` switches conversations. `/quit`, `/exit`, and the remaining slash commands leave the dialog before they run. If the general feed was on, it resumes with new updates when you leave.
 
 | Command | What it does |
 | --- | --- |
@@ -32,6 +32,7 @@ When you send `/with AGENT`, plain messages and attachments in that private chat
 | `/status` | Shows running conversations with selection buttons, active tasks, and counts for questions and reviews. |
 | `/agents` | Lists running Assistants and Features with buttons for talking to them or sending one message. |
 | `/with AGENT` | Opens a dialog for plain private messages and attachments. `/use` is an alias. |
+| `/tail [N]` | Resends the last 10 available messages from the selected agent. Set a count from 1 to 40. |
 | `/quit`, `/exit` | Leave the current dialog. |
 | `/new` | Choose a local space and create a Feature. |
 | `/send AGENT MESSAGE` | Sends text to that conversation. Use the command in an attachment caption to send the attachment there too. A channel requires this command for ordinary messages and attachments. |

@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { mkdtempSync, readFileSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { TelegramAPI, TelegramCopyButton, TelegramMedia, TelegramMessage, TelegramUpdate } from "./telegram-api.ts";
+import type { TelegramAPI, TelegramButton, TelegramMedia, TelegramMessage, TelegramUpdate } from "./telegram-api.ts";
 import { agentCode, fileCode, questionCode, taskCode } from "./telegram-commands.ts";
 import { TelegramSettings } from "./telegram-settings.ts";
 import { Telegram } from "./telegram.ts";
@@ -16,29 +16,35 @@ const agent: TelegramTarget = { space: "alpha", id: "report", chat: "t:report", 
 const other: TelegramTarget = { space: "beta", id: "other", chat: "t:other", name: "Billing", kind: "feature", state: "Working" };
 const readyPlan: TelegramTask = { space: "alpha", id: "task1", ref: "SHEP-10", name: "Export plan", state: "ready", planning: "Plan", ready: true, feature: agent.id };
 const question: TelegramQuestion = { space: "alpha", chat: agent.chat, revision: "rev1", id: "q1", title: "Which format?", choices: ["PDF", "HTML"] };
-const plan = { ...question, id: "q2", title: "Approve this plan?", plan: "Implementation. ".repeat(320), choices: ["Approve", "Keep planning"] };
+const plan = { ...question, id: "q2", title: "Approve this plan?", plan: "Implementation. ".repeat(320), choices: ["Approve", "Keep planning"], noteRequiredFor: 1 };
 const post: TelegramPost = { space: "alpha", chat: agent.chat, id: "file1", at: TIME + 10_000, from: agent.name, file: { name: "report.pdf", path: "/test/report.pdf" } };
 
 class FakeTelegram implements TelegramAPI {
   incoming: TelegramUpdate[] = [];
-  sent: { chat: string; text: string; buttons?: readonly TelegramCopyButton[] }[] = [];
-  files: { chat: string; file: File; caption?: string; buttons?: readonly TelegramCopyButton[] }[] = [];
+  sent: { chat: string; text: string; buttons?: readonly TelegramButton[] }[] = [];
+  files: { chat: string; file: File; caption?: string; buttons?: readonly TelegramButton[] }[] = [];
   offsets: (number | undefined)[] = [];
   downloads: TelegramMedia[] = [];
   failNextText = false;
-  async getUsername() { return "shepherdr_bot"; }
+  usernameAvailable = true;
+  onUsernameLookup?: () => void;
+  async getUsername() {
+    this.onUsernameLookup?.();
+    if (!this.usernameAvailable) throw new Error("Lookup failed");
+    return "shepherdr_bot";
+  }
   async updates(offset?: number) {
     this.offsets.push(offset);
     return this.incoming.splice(0);
   }
-  async sendText(chat: string, text: string, _signal?: AbortSignal, buttons?: readonly TelegramCopyButton[]) {
+  async sendText(chat: string, text: string, _signal?: AbortSignal, buttons?: readonly TelegramButton[]) {
     if (this.failNextText) {
       this.failNextText = false;
       throw new Error("Delivery failed");
     }
     this.sent.push({ chat, text, buttons });
   }
-  async sendFile(chat: string, file: File, caption?: string, _signal?: AbortSignal, buttons?: readonly TelegramCopyButton[]) {
+  async sendFile(chat: string, file: File, caption?: string, _signal?: AbortSignal, buttons?: readonly TelegramButton[]) {
     this.files.push({ chat, file, caption, buttons });
   }
   async download(media: TelegramMedia) {
@@ -90,8 +96,8 @@ function fixture(dir = mkdtempSync(join(tmpdir(), "shep-telegram-"))) {
   return { telegram, api, state, dir, sent, decisions, accepted, add, command, stopServing: () => { serving = false; } };
 }
 
-const copied = (message?: { buttons?: readonly TelegramCopyButton[] }) =>
-  message?.buttons?.map(button => button.copy_text.text) ?? [];
+const buttonCommands = (message?: { buttons?: readonly TelegramButton[] }) =>
+  message?.buttons?.map(button => "url" in button ? new URL(button.url).searchParams.get("text") ?? "" : button.copy_text.text) ?? [];
 
 test("Telegram settings inherit credentials, hide tokens, and require a screenshot grant for a different target", () => {
   const dir = mkdtempSync(join(tmpdir(), "shep-telegram-config-"));
@@ -146,7 +152,7 @@ test("scoped status, messages, documents, and screenshots only reach the admitte
   telegram.close();
 }, 15_000);
 
-test("start, agents, and error replies expose useful copy commands", async () => {
+test("private buttons draft commands and channel buttons use the clipboard", async () => {
   const { telegram, api, command } = fixture();
   telegram.settings.save(null, { mode: "enabled", token: TOKEN, target: direct });
   telegram.settings.save("beta", { mode: "enabled", target: channel });
@@ -154,20 +160,43 @@ test("start, agents, and error replies expose useful copy commands", async () =>
   await command("/start");
   expect(api.sent).toHaveLength(1);
   expect(api.sent[0]?.buttons).toEqual(["/updates", "/status", "/questions", "/ready", "/on"].map(text => ({
-    text: `Copy ${text}`, copy_text: { text },
+    text, url: `tg://resolve?domain=shepherdr_bot&text=${encodeURIComponent(text)}`,
   })));
   expect(telegram.settings.followingSince(telegram.settings.route(null)!)).toBeNull();
   await command("/agents");
   expect(api.sent.at(-1)?.text).toContain("Alpha → Report export");
-  expect(copied(api.sent.at(-1))).toEqual([`/use ${agentCode(agent)}`]);
+  expect(buttonCommands(api.sent.at(-1))).toEqual([`/use ${agentCode(agent)}`]);
   await command("/agents", {}, channel);
   expect(api.sent.at(-1)?.text).toContain("Beta → Billing");
-  expect(copied(api.sent.at(-1))).toEqual([`/send ${agentCode(other)}`]);
+  expect(api.sent.at(-1)?.buttons).toEqual([{
+    text: "Send message", copy_text: { text: `/send ${agentCode(other)} ` },
+  }]);
   await command("/unknown");
   expect(api.sent.at(-1)?.text).toContain("Unknown command");
-  expect(copied(api.sent.at(-1))).toContain("/start");
+  expect(buttonCommands(api.sent.at(-1))).toContain("/start");
   telegram.close();
 }, 15_000);
+
+test("a Telegram username lookup failure keeps the menu usable", async () => {
+  const { telegram, api, command } = fixture();
+  telegram.settings.save(null, { mode: "enabled", token: TOKEN, target: direct });
+  api.usernameAvailable = false;
+  await command("/start");
+  expect(api.sent[0]?.buttons?.at(-1)).toEqual({ text: "/on", copy_text: { text: "/on" } });
+  telegram.close();
+});
+
+test("draft preparation does not send a reply after the destination changes", async () => {
+  const { telegram, api, command } = fixture();
+  telegram.settings.save(null, { mode: "enabled", token: TOKEN, target: direct });
+  api.onUsernameLookup = () => {
+    telegram.settings.save(null, { mode: "enabled", target: "987" });
+    telegram.changed();
+  };
+  await command("/start");
+  expect(api.sent).toEqual([]);
+  telegram.close();
+});
 
 test("questions use the exact revision, and accepting a plan requires reading the evidence", async () => {
   const { telegram, api, state, command, decisions, accepted } = fixture();
@@ -178,12 +207,12 @@ test("questions use the exact revision, and accepting a plan requires reading th
   expect(api.sent[0]?.text).toContain(question.title);
   expect(api.sent[1]?.text).toContain(plan.title);
   const openQuestion = `/question ${questionCode(question)}`;
-  expect(copied(api.sent[0])).toEqual(expect.arrayContaining([
+  expect(buttonCommands(api.sent[0])).toEqual(expect.arrayContaining([
     openQuestion, `/answer ${questionCode(question)} 1`, `/answer ${questionCode(question)} 2`,
   ]));
-  expect(copied(api.sent[1])).toEqual([`/question ${questionCode(plan)}`]);
+  expect(buttonCommands(api.sent[1])).toEqual([`/question ${questionCode(plan)}`]);
   await command(openQuestion);
-  const options = copied(api.sent.at(-1));
+  const options = buttonCommands(api.sent.at(-1));
   expect(options).toEqual([1, 2].map(index => `/answer ${questionCode(question)} ${index}`));
   await command(options[0]);
   expect(decisions).toEqual([{ q: question, answer: { choice: 0 } }]);
@@ -196,17 +225,19 @@ test("questions use the exact revision, and accepting a plan requires reading th
   const reviewed = api.files[0];
   expect(reviewed?.caption).toContain("Alpha → Report export");
   expect(await reviewed?.file.text()).toContain(plan.plan);
-  expect(copied(reviewed)).toEqual([1, 2].map(index => `/answer ${questionCode(plan)} ${index}`));
-  await command(copied(reviewed)[0]);
+  expect(buttonCommands(reviewed)).toEqual([
+    `/answer ${questionCode(plan)} 1`, `/answer ${questionCode(plan)} 2 `,
+  ]);
+  await command(buttonCommands(reviewed)[0]);
   expect(decisions[1]?.q).toEqual(plan);
   await command("/ready");
   expect(api.sent.at(-1)?.text).toContain("Alpha → Report export");
-  const reviewCommand = copied(api.sent.at(-1))[0];
+  const reviewCommand = buttonCommands(api.sent.at(-1))[0];
   expect(reviewCommand).toBe(`/review ${taskCode(readyPlan)}`);
   await command(reviewCommand);
   expect(api.sent.at(-2)?.text).toContain("Evidence for Export plan");
-  expect(copied(api.sent.at(-2)).some(command => command.startsWith("/accept "))).toBe(false);
-  const [acceptCommand] = copied(api.sent.at(-1));
+  expect(buttonCommands(api.sent.at(-2)).some(command => command.startsWith("/accept "))).toBe(false);
+  const [acceptCommand] = buttonCommands(api.sent.at(-1));
   expect(acceptCommand).toMatch(/^\/accept [\da-f]{12}$/);
   await command(acceptCommand);
   await command(acceptCommand);
@@ -231,10 +262,10 @@ test("updates send one sourced message per item, six items per request, with old
     ]);
     expect(message.text.match(/Update \d+/g)).toHaveLength(1);
   }
-  expect(copied(api.sent.at(-1))).toEqual([`/file ${fileCode(state.posts[7])}`, "/updates 2"]);
+  expect(buttonCommands(api.sent.at(-1))).toEqual([`/file ${fileCode(state.posts[7])}`, "/updates 2"]);
   await command("/updates 2");
   expect(api.sent.slice(6).map(message => message.text.split("\n").at(-1))).toEqual(["Update 0", "Update 1"]);
-  expect(copied(api.sent.at(-1))).not.toContain("/updates 3");
+  expect(buttonCommands(api.sent.at(-1))).not.toContain("/updates 3");
   telegram.close();
 }, 15_000);
 

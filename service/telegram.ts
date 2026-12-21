@@ -1,9 +1,9 @@
 import { randomBytes } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { TelegramAPIError, TelegramClient, type TelegramAPI, type TelegramCopyButton, type TelegramMedia, type TelegramMessage, type TelegramUpdate } from "./telegram-api.ts";
+import { TelegramAPIError, TelegramClient, type TelegramAPI, type TelegramButton, type TelegramMedia, type TelegramMessage, type TelegramUpdate } from "./telegram-api.ts";
 import { TelegramAudit } from "./telegram-audit.ts";
-import { agentCode, answerButtons, argument, commandOf, copyCommand, describeQuestion, fileCode, HELP, parseAnswer, questionCode, sum, taskCode, TelegramInputError } from "./telegram-commands.ts";
+import { agentCode, answerButtons, argument, commandButton, commandOf, describeQuestion, fileCode, HELP, parseAnswer, questionCode, sum, taskCode, TelegramInputError, type TelegramCommandButton } from "./telegram-commands.ts";
 import { privateJson, TelegramSettings, type TelegramRoute } from "./telegram-settings.ts";
 import type { TelegramState, TelegramTask, TelegramWorkspace } from "./telegram-workspace.ts";
 
@@ -16,7 +16,7 @@ const MENU = ["/updates", "/status", "/questions", "/ready"];
 const EMPTY: TelegramState = { online: false, spaces: [], targets: [], tasks: [], questions: [], posts: [] };
 type Workspace = Pick<TelegramWorkspace, "sample" | "close" | "watched" | "currentTarget" | "send" | "answer" | "review" | "accept" | "file" | "screenshot">;
 
-type MessageOptions = { buttons?: TelegramCopyButton[]; omitPreview?: boolean };
+type MessageOptions = { buttons?: TelegramCommandButton[]; omitPreview?: boolean };
 type Notice = MessageOptions & { space: string; route: TelegramRoute; text: string; key: string; since: number; mini?: string };
 type Cursor = { id: number; at: number };
 type Review = { route: TelegramRoute; task: TelegramTask; stamp: string; expires: number };
@@ -29,12 +29,12 @@ type Lane = {
   username?: string;
 };
 type Context = { lane: Lane; route: TelegramRoute };
-type Card = MessageOptions & { text: string; buttons: TelegramCopyButton[] };
+type Card = MessageOptions & { text: string; buttons: TelegramCommandButton[] };
 
 const same = (a: TelegramRoute | null, b: TelegramRoute) => a?.token === b.token && a.target === b.target;
 const pair = (r: TelegramRoute) => r.token + "\0" + r.target;
 const inputs = (r: TelegramRoute) => r.target.startsWith("-") ? "channel" : "private";
-const commandButtons = (...commands: string[]) => commands.map(command => copyCommand(`Copy ${command}`, command));
+const commandButtons = (...commands: string[]) => commands.map(command => commandButton(command, command));
 const telegramId = (value: number | undefined) => Number.isSafeInteger(value) ? String(value) : null;
 const taskState = (state: string) => ({
   work: "Working", need: "Needs you", ready: "Ready for review", merging: "Merging",
@@ -222,7 +222,7 @@ export class Telegram {
       const command = `/question ${key}`;
       if (!priorQuestions.has(key) && this.first(key)) this.notice(q.space, key,
         `${this.source(q.space, { chat: q.chat, name: q.from })}\n${sum(q.title)}\n${command}`,
-        { deepLink: `question-${key}`, buttons: [copyCommand("Copy open command", command)] });
+        { deepLink: `question-${key}`, buttons: [commandButton(q.plan ? "Read plan" : "Open question", command)] });
     }
     const features = new Map(prior.targets.filter(t => t.kind === "feature").map(t => [agentCode(t), t]));
     for (const t of next.targets) {
@@ -239,7 +239,7 @@ export class Telegram {
         const key = taskCode(task);
         const command = `/review ${key}`;
         this.notice(task.space, key, this.taskLine(task) + (task.ready ? `\n${command}` : ""), task.ready
-          ? { deepLink: `task-${key}`, buttons: [copyCommand("Copy review command", command)] } : undefined);
+          ? { deepLink: `task-${key}`, buttons: [commandButton("Review", command)] } : undefined);
       }
     }
     const found = new Set(prior.posts.map(fileCode));
@@ -249,7 +249,7 @@ export class Telegram {
       const command = `/file ${key}`;
       const attachment = post.file ? `\n${sum(post.file.name)} · ${command}` : "";
       this.notice(post.space, key, `${this.source(post.space, { chat: post.chat, name: post.from })}\n${sum(post.text ?? "", 3200)}${attachment}`,
-        { occurredAt: post.at, omitPreview: !!post.file, buttons: post.file ? [copyCommand("Copy download command", command)] : undefined });
+        { occurredAt: post.at, omitPreview: !!post.file, buttons: post.file ? [commandButton("Download", command)] : undefined });
     }
   }
 
@@ -396,16 +396,35 @@ export class Telegram {
     }
   }
 
-  private safeButtons(buttons?: TelegramCopyButton[]) {
-    return (buttons?.length ? buttons : commandButtons("/start"))
-      .map(button => copyCommand(this.settings.redact(button.text), this.settings.redact(button.copy_text.text)));
+  private async botUsername(ctx: Context) {
+    if (ctx.lane.username) return ctx.lane.username;
+    const username = (await ctx.lane.api.getUsername(ctx.lane.abort.signal)).toLowerCase();
+    if (!/^[a-z0-9_]{1,64}$/.test(username)) throw new TelegramInputError("Telegram did not identify this bot.");
+    ctx.lane.username = username;
+    return username;
+  }
+
+  private async draftRecipient(ctx: Context) {
+    return inputs(ctx.route) === "private" ? this.botUsername(ctx).catch(() => undefined) : undefined;
+  }
+
+  private keyboard(username: string | undefined, buttons?: TelegramCommandButton[]): TelegramButton[] {
+    return (buttons?.length ? buttons : commandButtons("/start")).map(button => {
+      const text = this.settings.redact(button.text);
+      const command = this.settings.redact(button.command);
+      return username
+        ? { text, url: `tg://resolve?domain=${username}&text=${encodeURIComponent(command)}` }
+        : { text, copy_text: { text: command } };
+    });
   }
 
   private async text(ctx: Context, text: string, guard: () => boolean = () => true, { buttons, omitPreview }: MessageOptions = {}) {
     const chunks = split(this.settings.redact(text));
+    if (!chunks.length || !this.allowed(ctx) || !guard()) return false;
+    const username = await this.draftRecipient(ctx);
     for (const [index, chunk] of chunks.entries()) {
       const words = chunk.startsWith("/") ? "Shepherdr\n" + chunk : chunk;
-      const keyboard = this.safeButtons(index === chunks.length - 1 ? buttons : undefined);
+      const keyboard = this.keyboard(username, index === chunks.length - 1 ? buttons : undefined);
       if (!await this.out(ctx, async () => {
         await ctx.lane.api.sendText(ctx.route.target, words, ctx.lane.abort.signal, keyboard);
         this.audit.record({ direction: "outgoing", result: "sent", chat: ctx.route.target, sender: null, preview: omitPreview ? undefined : words });
@@ -414,14 +433,16 @@ export class Telegram {
     return chunks.length > 0;
   }
 
-  private sendFile(ctx: Context, file: File, caption: string, guard: () => boolean, buttons?: TelegramCopyButton[]) {
-    return this.out(ctx, () => ctx.lane.api.sendFile(ctx.route.target, file, this.settings.redact(caption), ctx.lane.abort.signal, this.safeButtons(buttons)), guard);
+  private async sendFile(ctx: Context, file: File, caption: string, guard: () => boolean, buttons?: TelegramCommandButton[]) {
+    if (!this.allowed(ctx) || !guard()) return false;
+    const username = await this.draftRecipient(ctx);
+    const keyboard = this.keyboard(username, buttons);
+    return this.out(ctx, () => ctx.lane.api.sendFile(ctx.route.target, file, this.settings.redact(caption), ctx.lane.abort.signal, keyboard), guard);
   }
 
   private async appLink(ctx: Context, open = "") {
-    ctx.lane.username ??= (await ctx.lane.api.getUsername(ctx.lane.abort.signal)).toLowerCase();
-    if (!/^[a-z0-9_]{1,64}$/.test(ctx.lane.username)) throw new TelegramInputError("This bot has no Mini App link.");
-    return `https://t.me/${ctx.lane.username}?startapp${open ? `=${encodeURIComponent(open)}` : ""}`;
+    const username = await this.botUsername(ctx);
+    return `https://t.me/${username}?startapp${open ? `=${encodeURIComponent(open)}` : ""}`;
   }
 
   private async dispatch(ctx: Context, m: TelegramMessage) {
@@ -432,15 +453,14 @@ export class Telegram {
     const media = mediaOf(m);
     if (!command && (text.startsWith("/") || inputs(ctx.route) === "channel" || (!media && !text))) return;
     if (command?.username) {
-      ctx.lane.username ??= (await ctx.lane.api.getUsername(ctx.lane.abort.signal)).toLowerCase();
-      if (command.username !== ctx.lane.username || !this.allowed(ctx)) return;
+      if (command.username !== await this.botUsername(ctx) || !this.allowed(ctx)) return;
     }
     const verb = command?.verb ?? "send";
     const input = command?.input ?? "";
     const [code, rest] = argument(input);
     const inScope = (space: string) => this.allowed(ctx, space) && this.view.online;
     const guardSpaces = (spaces: string[]) => () => spaces.every(inScope);
-    const reply = (words: string, guard?: () => boolean, buttons?: TelegramCopyButton[]) => this.text(ctx, words, guard, { buttons });
+    const reply = (words: string, guard?: () => boolean, buttons?: TelegramCommandButton[]) => this.text(ctx, words, guard, { buttons });
     const cards = async <T extends { space: string }>(items: T[], empty: string, render: (item: T) => Card, reverse = false) => {
       const page = input ? Number(input) : 1;
       if (!/^[1-9]\d*$/.test(input || "1") || !Number.isSafeInteger(page)) throw new TelegramInputError(`Use /${verb} or /${verb} 2 for the next page.`);
@@ -452,7 +472,7 @@ export class Telegram {
       for (const [index, item] of batch.entries()) {
         const card = render(item);
         if (index === batch.length - 1 && start + batch.length < items.length)
-          card.buttons.push(copyCommand("Copy next page command", `/${verb} ${page + 1}`));
+          card.buttons.push(commandButton("Next page", `/${verb} ${page + 1}`));
         if (!await this.text(ctx, card.text, () => inScope(item.space), card)) return false;
       }
       return true;
@@ -462,7 +482,7 @@ export class Telegram {
       if (found.length !== 1) throw new TelegramInputError(help);
       return found[0];
     };
-    if (verb === "start") return reply("Shepherdr\nTap a button to copy a command, then paste and send it here. Use /help for all commands.",
+    if (verb === "start") return reply("Shepherdr\nChoose a command, then send it here. Use /help for all commands.",
       undefined, commandButtons(...MENU, "/on"));
     if (verb === "help") return reply(HELP, undefined, commandButtons(...MENU, "/agents", "/files", "/screenshot", "/on", "/off"));
     if (verb === "app") {
@@ -504,15 +524,16 @@ export class Telegram {
           return {
             text: [this.source(p.space, { chat: p.chat, name: p.from }), time, p.text && sum(p.text, 3200),
               p.file && `${sum(p.file.name, 90)} · ${download}`].filter(Boolean).join("\n"),
-            buttons: p.file ? [copyCommand("Copy download command", download)] : commandButtons("/agents"),
+            buttons: p.file ? [commandButton("Download", download)] : commandButtons("/agents"),
             omitPreview: !!p.file,
           };
         }, true);
       }
       case "agents":
         return cards(targets, "No running Assistants or Features.", t => {
-          const use = `/${inputs(ctx.route) === "channel" ? "send" : "use"} ${agentCode(t)}`;
-          return { text: `${agentLine(t)}\n${use}`, buttons: [copyCommand(inputs(ctx.route) === "channel" ? "Copy send command" : "Copy use command", use)] };
+          const channel = inputs(ctx.route) === "channel";
+          const use = `/${channel ? "send" : "use"} ${agentCode(t)}`;
+          return { text: `${agentLine(t)}\n${use}`, buttons: [commandButton(channel ? "Send message" : "Select agent", channel ? `${use} ` : use)] };
         });
       case "use": {
         if (inputs(ctx.route) !== "private") throw new TelegramInputError("Use /send AGENT MESSAGE in a channel.");
@@ -541,7 +562,7 @@ export class Telegram {
           const simple = !q.plan && !q.parts?.length && !q.multi && q.choices.length <= 8;
           return {
             text: `${simple ? describeQuestion(q, source) : `${source}\n${sum(q.title)}`}\n${open}`,
-            buttons: [copyCommand(q.plan ? "Copy read plan command" : "Copy open question command", open),
+            buttons: [commandButton(q.plan ? "Read plan" : "Open question", open),
               ...(simple ? answerButtons(q) : [])],
           };
         });
@@ -572,7 +593,7 @@ export class Telegram {
       case "ready":
         return cards(ready, "No tasks or plans waiting for acceptance.", t => {
           const review = `/review ${taskCode(t)}`;
-          return { text: `${this.taskLine(t)}\n${review}`, buttons: [copyCommand("Copy review command", review)] };
+          return { text: `${this.taskLine(t)}\n${review}`, buttons: [commandButton("Review", review)] };
         });
       case "review": {
         const t = choose(ready, taskCode, code, "Choose a ready item from /ready.");
@@ -590,7 +611,7 @@ export class Telegram {
         this.reviews.set(confirmation, { route: ctx.route, task: t, stamp: reviewed.stamp, expires: this.now() + CODE_LIFETIME });
         const accept = `/accept ${confirmation}`;
         return reply(`${source}\n${t.ref} · ${reviewed.label}\nAfter reading the review, send ${accept} within 10 minutes.`, guard,
-          [copyCommand("Copy accept command", accept)]);
+          [commandButton("Accept reviewed revision", accept)]);
       }
       case "accept": {
         const review = this.reviews.get(code);
@@ -606,7 +627,7 @@ export class Telegram {
           const download = `/file ${fileCode(p)}`;
           return {
             text: `${this.source(p.space, { chat: p.chat, name: p.from })}\n${p.file!.name} · ${download}`,
-            buttons: [copyCommand("Copy download command", download)],
+            buttons: [commandButton("Download", download)],
             omitPreview: true,
           };
         });

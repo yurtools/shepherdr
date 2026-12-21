@@ -57,6 +57,23 @@ export const TELEGRAM = {
   saving: "Saving…",
   saved: "Saved",
   unavailable: "Telegram settings are unavailable. Check that the Shepherdr service is running.",
+  audit: {
+    title: "Message log",
+    about: "See when messages arrived, who sent them, and whether Shepherdr admitted or ignored them.",
+    show: "Show message log",
+    hide: "Hide message log",
+    refresh: "Refresh log",
+    loading: "Loading the Telegram message log…",
+    empty: "No Telegram messages have been logged yet.",
+    unavailable: "The Telegram message log is unavailable.",
+    ignoredCount: (count) => `${count} ignored`,
+    outcome: ({ direction, result }) => direction === "outgoing" ? "Outgoing · Sent"
+      : result === "ignored" ? "Incoming · Ignored" : "Incoming · Admitted",
+    identity: ({ chat, sender }) => [
+      sender ? `Sender ID ${sender}` : "",
+      chat ? `Chat ID ${chat}` : "",
+    ].filter(Boolean).join(" · "),
+  },
 };
 // The window's title over its pages: Everywhere's, or a space's own.
 export const TITLE = "Settings";

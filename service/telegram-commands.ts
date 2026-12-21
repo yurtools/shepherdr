@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { TelegramCopyButton } from "./telegram-api.ts";
 import type { TelegramAnswer, TelegramQuestion, TelegramTarget, TelegramTask, TelegramPost } from "./telegram-workspace.ts";
 
 export class TelegramInputError extends Error {}
@@ -29,6 +30,7 @@ export const taskCode = (item: TelegramTask) => handle("t", [item.space, item.id
 export const questionCode = (item: TelegramQuestion) => handle("q", [item.space, item.chat, item.id, item.revision]);
 export const fileCode = (item: TelegramPost) => handle("f", [item.space, item.chat, item.id]);
 export const sum = (text: string, max = 220) => text.length <= max ? text : text.slice(0, max - 1) + "…";
+export const copyCommand = (label: string, command: string): TelegramCopyButton => ({ text: label, copy_text: { text: command } });
 
 export function commandOf(text: string) {
   const match = /^\/([a-z]+)(?:@([a-z\d_]+))?(?:\s+([\s\S]*))?$/i.exec(text.trim());
@@ -40,15 +42,29 @@ export function argument(input: string): [string, string] {
   return [match?.[1] ?? "", match?.[2]?.trim() ?? ""];
 }
 
-export function describeQuestion(q: TelegramQuestion) {
+export function describeQuestion(q: TelegramQuestion, source: string) {
   const choices = (items: string[]) => items.map((label, index) => `${index + 1}. ${sum(label)}`).join("\n");
-  const lines = [`${questionCode(q)} · ${sum(q.title)}`];
+  const lines = [source, `${questionCode(q)} · ${sum(q.title)}`];
   if (q.plan) lines.push(q.plan);
   if (q.parts?.length) {
     lines.push(...q.parts.map(part => sum(part.title) + "\n" + choices(part.choices)));
     lines.push("Separate answers with |. Use comma-separated option numbers for multiple selections.");
-  } else if (q.choices.length) lines.push(choices(q.choices));
+  } else if (q.choices.length) {
+    lines.push(choices(q.choices));
+    if (q.multi) lines.push("Use comma-separated option numbers for multiple selections.");
+    if (q.noteRequiredFor !== undefined) lines.push(`Add a note after option ${q.noteRequiredFor + 1}.`);
+  }
   return lines.join("\n");
+}
+
+export function answerButtons(q: TelegramQuestion) {
+  const command = `/answer ${questionCode(q)}`;
+  const copyAnswer = copyCommand("Copy answer command", command);
+  if (q.parts?.length || q.multi) return [copyAnswer];
+  const buttons = q.choices.slice(0, 8).map((label, index) =>
+    copyCommand(`Copy ${index + 1} · ${sum(label, 34)}`, `${command} ${index + 1}`));
+  if (q.other || q.choices.length > buttons.length) buttons.push(copyAnswer);
+  return buttons;
 }
 
 function indices(text: string, size: number) {

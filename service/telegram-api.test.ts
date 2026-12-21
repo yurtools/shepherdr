@@ -41,6 +41,19 @@ test('never puts bot credentials or Telegram response bodies into errors', async
   expect(() => new TelegramClient(token + '/getMe')).toThrow('Enter a valid Telegram bot token.')
 })
 
+test('serializes copy-only buttons for both text and document delivery', async () => {
+  const { bot, calls } = mock(ok({ message_id: 19 }), ok({ message_id: 20 }))
+  const button = { text: 'Copy answer', copy_text: { text: '/answer q123 1' } }
+  const keyboard = { inline_keyboard: [[button]] }
+  await bot.sendText('10', 'Choose an option', undefined, [button])
+  await bot.sendFile('10', new File(['Plan body'], 'plan.txt', { type: 'text/plain' }), 'Review this plan', undefined, [button])
+  const message = JSON.parse(calls[0].init.body as string)
+  const document = calls[1].init.body as FormData
+  expect(message.reply_markup).toEqual(keyboard)
+  expect(JSON.parse(document.get('reply_markup') as string)).toEqual(keyboard)
+  expect(calls.map(({ url }) => url.split('/').at(-1))).toEqual(['sendMessage', 'sendDocument'])
+})
+
 test('sends PNG screenshots as images and falls back to a document on an explicit image rejection', async () => {
   const { bot, calls } = mock(Response.json({ ok: false, error_code: 400 }), ok({}), ok({}))
   await bot.sendFile('10', new File(['png'], '../editor shot.png', { type: 'image/png' }), 'Editor screenshot')

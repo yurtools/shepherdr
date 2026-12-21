@@ -18,11 +18,13 @@ With a Mini App user configured, `/on` pushes questions and work ready for revie
 
 ## Work from Telegram
 
+Send `/start` for buttons that copy `/updates`, `/status`, `/questions`, and `/ready`. Paste a copied command into Telegram, edit it if needed, and send it. Questions, reviews, agents, and files include copy buttons for their next action. Opening a plan delivers the current revision before offering a command to accept it. Item messages include their space and conversation or Feature.
+
 | Command | What it does |
 | --- | --- |
 | `/app` | Opens the configured Shepherdr Mini App. |
 | `/on`, `/off` | Start or pause automatic updates for this bot and chat. |
-| `/updates` | Shows up to six recent conversation updates, with download commands for shared files. |
+| `/updates` | Shows up to six recent conversation updates as separate messages, with download buttons for shared files. |
 | `/status` | Shows running Features, active tasks, progress, and counts for questions and reviews. |
 | `/agents` | Lists running Assistants and Feature Assistants and gives each an address for Telegram. |
 | `/use AGENT` | Selects a conversation for plain private messages and attachments. |
@@ -35,5 +37,7 @@ With a Mini App user configured, `/on` pushes questions and work ready for revie
 | `/screenshot` | Sends a PNG of the editor on the serving machine when full editor screenshots are enabled and the editor is open. |
 
 Telegram starts in on-demand mode. For destinations that use bot commands alone, `/on` pushes new questions, Feature and task progress, and Assistant replies from routed spaces. Send `/off` to pause those updates. The choice is saved for this bot and chat. Resuming starts with new conversation messages, and the rest of the commands work in either mode. Use `/help` for the command list. Execution-permission and secret prompts remain in the IDE.
+
+Open **Settings → Telegram → Message log** at the Everywhere level to check which Telegram messages reached Shepherdr. Incoming entries show whether the sender was admitted or ignored, with the reported Telegram IDs and a reason for ignored messages. Admitted means the message passed the sender and destination checks. Successful outgoing text is logged separately. The local log keeps up to 100 ignored and 100 other entries from the last seven days. It stores previews of admitted and sent messages, with bot tokens and acceptance codes hidden. Ignored message content, attachment names, and attachment contents are excluded.
 
 Incoming Telegram files can be up to 20 MB. File downloads from Shepherdr cover recent images and supported documents in the posting agent's local project folder. A linked conversation follows the existing Shepherdr connection and authorization rules. The screenshot setting grants access to the **whole editor window**, including any other spaces or apps visible inside it. A space that selects a different destination needs its own screenshot opt-in.

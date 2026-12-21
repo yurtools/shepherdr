@@ -1,5 +1,6 @@
 import { useEffect, useState, type FormEvent } from 'react'
 import { TELEGRAM as W } from '@core/settings.js'
+import type { TelegramAuditEntry } from '@shared/telegram-audit.ts'
 import { field, Ghost, Primary, Small } from './ui.tsx'
 
 type Mode = 'inherit' | 'enabled' | 'disabled'
@@ -25,6 +26,82 @@ const input = `${field} min-h-11 w-full rounded-row bg-bg px-3 text-base placeho
 const label = 'flex min-w-0 flex-col gap-1.5 text-sm font-medium'
 const help = 'text-xs font-normal text-fg2 phone:text-[0.8125rem]'
 const describeError = (error: unknown) => error instanceof Error ? error.message : W.unavailable
+
+function TelegramMessageLog() {
+  const [open, setOpen] = useState(false)
+  const log = W.audit
+
+  return <section aria-labelledby="telegram-message-log-title" className="flex flex-col gap-2 border-t border-line pt-4">
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h3 id="telegram-message-log-title" className="text-sm font-medium">{log.title}</h3>
+      <Ghost aria-expanded={open} aria-controls="telegram-message-log" onClick={() => setOpen(!open)}>
+        {open ? log.hide : log.show}
+      </Ghost>
+    </div>
+    <Small>{log.about}</Small>
+    <div id="telegram-message-log" hidden={!open}>
+      {open ? <TelegramAuditEntries /> : null}
+    </div>
+  </section>
+}
+
+function TelegramAuditEntries() {
+  const [entries, setEntries] = useState<TelegramAuditEntry[] | null>(null)
+  const [attempt, setAttempt] = useState(0)
+  const [busy, setBusy] = useState(true)
+  const [error, setError] = useState('')
+  const [warning, setWarning] = useState('')
+  const log = W.audit
+
+  useEffect(() => {
+    const abort = new AbortController()
+    async function load() {
+      try {
+        const response = await fetch('api/telegram?audit=1', { cache: 'no-store', signal: abort.signal })
+        const result: { ok: true; entries: TelegramAuditEntry[]; warning?: string } | { ok: false; error?: string } | null =
+          await response.json().catch(() => null)
+        if (result?.ok === false) throw new Error(result.error || log.unavailable)
+        if (!response.ok || result?.ok !== true || !Array.isArray(result.entries)) throw new Error(log.unavailable)
+        if (!abort.signal.aborted) {
+          setEntries(result.entries)
+          setWarning(result.warning ?? '')
+        }
+      } catch (error) {
+        if (!abort.signal.aborted) setError(error instanceof Error ? error.message : log.unavailable)
+      } finally {
+        if (!abort.signal.aborted) setBusy(false)
+      }
+    }
+    void load()
+    return () => abort.abort()
+  }, [attempt, log.unavailable])
+
+  return <div className="flex flex-col gap-2">
+    <div className="flex flex-wrap items-center gap-2">
+      <Ghost disabled={busy} onClick={() => { setError(''); setBusy(true); setAttempt((n) => n + 1) }}>{log.refresh}</Ghost>
+      {busy ? <Small role="status">{log.loading}</Small> : null}
+      {entries?.length ? <Small>{log.ignoredCount(entries.filter((entry) => entry.result === 'ignored').length)}</Small> : null}
+    </div>
+    {error || warning ? <Small role="alert" className="text-need-fg!">{error || warning}</Small> : null}
+    {entries?.length === 0 && !busy && !error ? <Small>{log.empty}</Small> : null}
+    {entries?.length ? <ul aria-label={log.title} tabIndex={0} className="max-h-80 divide-y divide-line overflow-y-auto">
+      {entries.map((entry, index) => {
+        const time = new Date(entry.at)
+        const timestamp = Number.isFinite(time.getTime()) ? time.toISOString() : undefined
+        const identity = log.identity(entry)
+        const detail = entry.reason || entry.preview
+        return <li key={`${entry.at}-${index}`} className="flex flex-col gap-1 py-2">
+          <div className="flex flex-wrap gap-x-2 text-xs">
+            <time className="tabular-nums text-fg2" dateTime={timestamp}>{time.toLocaleString()}</time>
+            <span className={entry.result === 'ignored' ? 'font-medium text-need-fg' : 'font-medium'}>{log.outcome(entry)}</span>
+          </div>
+          {identity ? <Small className="break-all tabular-nums">{identity}</Small> : null}
+          {detail ? <p className="whitespace-pre-wrap [overflow-wrap:anywhere] text-sm">{detail}</p> : null}
+        </li>
+      })}
+    </ul> : null}
+  </div>
+}
 
 export function TelegramSettings({ space }: { space?: string }) {
   const [loaded, setLoaded] = useState<Extract<Response, { ok: true }> | null>(null)
@@ -146,6 +223,7 @@ export function TelegramSettings({ space }: { space?: string }) {
         <Primary type="submit" disabled={busy}>{busy ? W.saving : W.save}</Primary>
         {saved ? <Small role="status">{W.saved}</Small> : null}
       </div>
+      {isSpace ? null : <TelegramMessageLog />}
     </form>
   )
 }

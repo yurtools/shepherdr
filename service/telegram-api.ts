@@ -14,12 +14,13 @@ export type TelegramMessage = {
   document?: TelegramMedia
 }
 export type TelegramUpdate = { update_id: number; message?: TelegramMessage; channel_post?: TelegramMessage }
+export type TelegramCopyButton = { text: string; copy_text: { text: string } }
 
 export interface TelegramAPI {
   getUsername(signal?: AbortSignal): Promise<string>
   updates(offset?: number, signal?: AbortSignal): Promise<TelegramUpdate[]>
-  sendText(target: string, text: string, signal?: AbortSignal): Promise<void>
-  sendFile(target: string, file: File, caption?: string, signal?: AbortSignal): Promise<void>
+  sendText(target: string, text: string, signal?: AbortSignal, buttons?: readonly TelegramCopyButton[]): Promise<void>
+  sendFile(target: string, file: File, caption?: string, signal?: AbortSignal, buttons?: readonly TelegramCopyButton[]): Promise<void>
   download(media: TelegramMedia, signal?: AbortSignal): Promise<File>
 }
 
@@ -49,6 +50,10 @@ function timeout(ms: number, caller?: AbortSignal): AbortSignal {
 
 function filename(name: string): string {
   return name.split(/[\\/]/).at(-1)?.replace(/[^\w.-]+/g, '-').replace(/^[-.]+/, '').slice(-120) || 'file'
+}
+
+function copyKeyboard(buttons: readonly TelegramCopyButton[]) {
+  return { inline_keyboard: buttons.map(button => [button]) }
 }
 
 function apiError(response: Response, body?: { error_code?: number; parameters?: { retry_after?: number } }): TelegramAPIError {
@@ -105,12 +110,15 @@ export class TelegramClient implements TelegramAPI {
     return result.filter(update => Number.isSafeInteger(update?.update_id))
   }
 
-  async sendText(target: string, text: string, signal?: AbortSignal): Promise<void> {
+  async sendText(target: string, text: string, signal?: AbortSignal, buttons?: readonly TelegramCopyButton[]): Promise<void> {
     if (!text.trim() || text.length > 4096) throw new TelegramAPIError('Telegram messages must contain 1 to 4,096 characters.')
-    await this.call('sendMessage', { chat_id: target, text, link_preview_options: { is_disabled: true } }, 15_000, signal)
+    await this.call('sendMessage', {
+      chat_id: target, text, link_preview_options: { is_disabled: true },
+      ...(buttons?.length ? { reply_markup: copyKeyboard(buttons) } : {}),
+    }, 15_000, signal)
   }
 
-  async sendFile(target: string, file: File, caption?: string, signal?: AbortSignal): Promise<void> {
+  async sendFile(target: string, file: File, caption?: string, signal?: AbortSignal, buttons?: readonly TelegramCopyButton[]): Promise<void> {
     if (!file.size || file.size > DOCUMENT_LIMIT) throw new TelegramAPIError('Telegram attachments must be between 1 byte and 50 MB.')
     const photo = file.size <= PHOTO_LIMIT && /^(image\/jpeg|image\/png)$/.test(file.type)
     const name = filename(file.name)
@@ -119,6 +127,7 @@ export class TelegramClient implements TelegramAPI {
       const form = new FormData()
       form.set('chat_id', target)
       if (caption) form.set('caption', caption.slice(0, 1024).replace(/[\uD800-\uDBFF]$/, ''))
+      if (buttons?.length) form.set('reply_markup', JSON.stringify(copyKeyboard(buttons)))
       form.set(asPhoto ? 'photo' : 'document', upload)
       await this.call(asPhoto ? 'sendPhoto' : 'sendDocument', form, 90_000, signal)
     }

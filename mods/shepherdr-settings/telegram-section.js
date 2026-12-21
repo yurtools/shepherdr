@@ -4,10 +4,11 @@ import { TELEGRAM as W } from "./core/settings.js";
 import { localService, localToken } from "./local.js";
 import { button, H, RADIUS, segmented, TEXT } from "./ui.js";
 
-async function request(scope, cx, body) {
+async function request(scope, cx, body, audit = false) {
+  const unavailable = audit ? W.audit.unavailable : W.unavailable;
   const [service, token] = await Promise.all([localService(cx), localToken()]);
-  if (!service || !token) throw new Error(W.unavailable);
-  const query = scope && !body ? `?space=${encodeURIComponent(scope)}` : "";
+  if (!service || !token) throw new Error(unavailable);
+  const query = audit ? "?audit=1" : scope && !body ? `?space=${encodeURIComponent(scope)}` : "";
   const r = await fetch(`${service.base}/api/telegram${query}`, {
     method: body ? "POST" : "GET",
     headers: {
@@ -17,7 +18,7 @@ async function request(scope, cx, body) {
     ...(body ? { body: JSON.stringify({ ...body, ...(scope ? { space: scope } : {}) }) } : {}),
   });
   const response = await r.json().catch(() => null);
-  if (!r.ok || !response?.ok) throw new Error(response?.error || W.unavailable);
+  if (!r.ok || !response?.ok || (audit && !Array.isArray(response.entries))) throw new Error(response?.error || unavailable);
   return response;
 }
 
@@ -41,7 +42,7 @@ export function openTelegram(view, cx) {
     token: InputState.new({ placeholder: "Bot token" }),
     miniUser: InputState.new({ placeholder: W.miniUserPlaceholder }),
     miniUserMode: view.scope ? "inherit" : "set",
-    loaded: null, mode: null, screenshots: null, clearToken: false, busy: true, error: "", saved: false,
+    loaded: null, mode: null, screenshots: null, clearToken: false, busy: true, error: "", saved: false, audit: null,
   };
   view.telegram = s;
   s.token.set_masked(true);
@@ -111,6 +112,62 @@ function save(view, cx) {
   });
 }
 
+function refreshAudit(view, cx) {
+  const s = view.telegram;
+  const audit = s?.audit;
+  if (!audit || s.scope || audit.busy) return;
+  const current = () => view.telegram === s && s.audit === audit;
+  audit.busy = true;
+  audit.error = "";
+  cx.spawn(async (cx) => {
+    try {
+      const response = await request(null, cx, undefined, true);
+      if (current()) {
+        audit.entries = response.entries;
+        audit.warning = response.warning || "";
+      }
+    } catch (error) {
+      if (current()) audit.error = error?.message || W.audit.unavailable;
+    } finally {
+      audit.busy = false;
+      if (current()) cx.notify();
+    }
+  });
+}
+
+function auditSection(view, s, t) {
+  const Wlog = W.audit;
+  const audit = s.audit;
+  const summary = (text, color = t.muted) => div().text_size(TEXT.label).whitespace_normal().text_color(color).child(text);
+  const controls = h_flex().gap(6)
+    .when(Boolean(audit), (el) => el.child(button("telegram-log-refresh", Wlog.refresh, {
+      disabled: audit?.busy, onClick: (_e, cx) => refreshAudit(view, cx),
+    })))
+    .child(button("telegram-log-toggle", audit ? Wlog.hide : Wlog.show, { onClick: (_e, cx) => {
+      if (view.telegram !== s) return;
+      s.audit = s.audit ? null : { entries: null, busy: false, error: "", warning: "" };
+      if (s.audit) refreshAudit(view, cx);
+    } }));
+  if (!audit) return view.row(t, Wlog.title, Wlog.about, controls);
+  const entries = audit.entries ?? [];
+  const body = v_flex().gap(6)
+    .when(audit.busy, (el) => el.child(summary(Wlog.loading)))
+    .when(Boolean(audit.error || audit.warning), (el) => el.child(summary(audit.error || audit.warning, t.blocked)))
+    .when(audit.entries !== null && !entries.length && !audit.busy && !audit.error, (el) => el.child(summary(Wlog.empty)))
+    .when(entries.length > 0, (el) => el.child(summary(Wlog.ignoredCount(entries.filter((entry) => entry.result === "ignored").length)))
+      .child(v_flex().id("telegram-log-entries").max_h(280).overflow_y_scrollbar().pr(8)
+        .children(entries.map((entry) => {
+          const identity = Wlog.identity(entry);
+          const message = entry.reason || entry.preview;
+          return v_flex().gap(3).py(6).border_b(1).border_color(t.border)
+            .child(summary(`${new Date(entry.at).toLocaleString()} · ${Wlog.outcome(entry)}`,
+              entry.result === "ignored" ? t.blocked : t.foreground))
+            .when(Boolean(identity), (el) => el.child(summary(identity)))
+            .when(Boolean(message), (el) => el.child(summary(message)));
+        }))));
+  return view.row(t, Wlog.title, Wlog.about, controls, null, body);
+}
+
 export function telegramSection(view, t) {
   const s = view.telegram;
   const summary = (text, color = t.muted) => div().text_size(TEXT.label).line_height("17px").text_color(color).child(text);
@@ -142,5 +199,6 @@ export function telegramSection(view, t) {
     .child(h_flex().gap(10).items_center().child(button("telegram-save", s.busy ? W.saving : W.save,
       { kind: "primary", size: "lg", disabled: s.busy, onClick: (_e, cx) => save(view, cx) }))
       .when(s.saved, (el) => el.child(summary(W.saved))))
-    .when(Boolean(s.error), (el) => el.child(summary(s.error, t.blocked)));
+    .when(Boolean(s.error), (el) => el.child(summary(s.error, t.blocked)))
+    .when(!isSpace, (el) => el.child(auditSection(view, s, t)));
 }

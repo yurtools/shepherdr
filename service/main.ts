@@ -841,6 +841,10 @@ const server = Bun.serve<{ who: string; legacyViews?: boolean }>({
     }
     if (path === "/api/telegram" && (req.method === "GET" || req.method === "POST")) {
       if (!host.serving()) return json({ ok: false, error: "Open Telegram settings on the machine serving Shepherdr." }, 409);
+      if (req.method === "GET" && url.searchParams.get("audit") === "1") {
+        if (url.searchParams.has("space")) return json({ ok: false, error: "Open the message log in Everywhere settings." }, 400);
+        return json({ ok: true, ...telegram.audit.snapshot() });
+      }
       const body = req.method === "POST" ? await req.json().catch(() => null) : null;
       if (req.method === "POST" && (!body || typeof body !== "object" || Array.isArray(body)))
         return json({ ok: false, error: "Enter Telegram settings." }, 400);

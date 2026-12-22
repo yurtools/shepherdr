@@ -36,7 +36,8 @@ export function ctlEl(t, c, pre = "") {
     .when(live, (el) => el.cursor_pointer())
     .when(Boolean(c.done), (el) => el.child(svg("mods/chat/check.svg").size(11).flex_none().text_color(t.dim)))
     .child(c.label);
-  return button(`${pre}${c.id}`, c.label, { kind: c.look ?? "secondary", disabled: Boolean(c.disabled) })
+  return button(`${pre}${c.id}`, c.label, { kind: c.look ?? "secondary", size: c.size, disabled: Boolean(c.disabled) })
+    .when(c.width != null, (el) => el.w(c.width).justify_center())
     .when(live, (el) => el.cursor_pointer().hover((s) => (c.look === "primary" ? s.opacity(0.88)
       : c.look === "plain" ? s.bg(t.hover).text_color(t.foreground) : s.bg(t.hover))));
 }
@@ -104,6 +105,7 @@ function body(t, s, pre) {
           .when(Boolean(s.on) && Boolean(s.multi), (el) => el.child(svg("mods/chat/check.svg").size(10).text_color(t.background)))
           .when(Boolean(s.on) && !s.multi, (el) => el.child(div().size(6).rounded(3).bg(t.background)));
       return h_flex().w_full().px(8).py(6).gap(10).items_start().rounded(RADIUS.card)
+        .when(Boolean(s.tall), (el) => el.min_h(34))
         .when(Boolean(s.disabled), (el) => el.opacity(0.6))
         .when(!s.disabled, (el) => el.cursor_pointer().hover((st) => st.bg(s.on ? t.selected : t.hover)))
         .when(Boolean(s.on), (el) => el.bg(t.selected))
@@ -132,9 +134,9 @@ function body(t, s, pre) {
 export function hit(s, x, inner, widths) {
   if (s.kind === "permission-controls") return permissionHit(s, x, inner);
   if (x == null) return null;
-  if (s.kind === "option" || s.kind === "review") return s.disabled || !s.fn ? null : s;
-  if (s.kind === "input") return s;
-  const w = (c) => widths.get(c.id) ?? String(c.label).length * 7 + 18;
+  if (s.kind === "option" || s.kind === "review") return x < inner.left || x >= inner.right || s.disabled || !s.fn ? null : s;
+  if (s.kind === "input") return x < inner.left || x >= inner.right ? null : s;
+  const w = (c) => c.width ?? widths.get(c.id) ?? String(c.label).length * 7 + (c.size === "lg" ? 24 : 18);
   const run = (ctls, gap, end, from) => {
     if (end) {
       let r = from;

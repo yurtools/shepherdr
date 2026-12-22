@@ -135,7 +135,7 @@ export class AskCards {
   }
 
   dismiss(ask, cx) {
-    if(ask.words.terminalOnly)return;
+    if (ask.words.terminalOnly || (ask.words.kind === "questions" && this.host.sending?.(ask))) return;
     if (ask.words.kind !== "permission" && !this.host.retainDraft) this.drop(ask);
     this.host.reply(ask, dismiss(ask.words.kind), cx);
   }
@@ -156,8 +156,8 @@ export class AskCards {
 
   answerOf(ask, q, i) {
     const qq = ask.words.questions[i];
-    const other = q.boxes[i]?.value().trim() || q.other[i]?.trim();
-    if (q.other[i] !== null && other) return other;
+    const other = q.other[i]?.trim();
+    if (other) return other;
     return [...q.picks[i]].sort((a, b) => a - b).map((k) => qq.options[k].name).join(", ");
   }
 
@@ -221,11 +221,12 @@ export class AskCards {
   }
 
   submit(ask, cx) {
+    if (this.host.sending?.(ask)) return;
     const q = this.state(ask);
-    if (!this.done(ask, q)) return;
+    if ((ask.words.questions.length > 1 && q.step !== ask.words.questions.length) || !this.done(ask, q)) return;
     const map = Object.fromEntries(ask.words.questions.map((qq, i) => [qq.text, this.answerOf(ask, q, i)]));
     if (!this.host.retainDraft) this.drop(ask);
-    this.host.reply(ask, answers(ask.req, map, annotationsOf(ask.words, map)), cx);
+    return this.host.reply(ask, answers(ask.req, map, annotationsOf(ask.words, map)), cx);
   }
 
   // A press on one of this ask's strips: its card takes the keys (Esc; a questions card's arrows,
@@ -247,48 +248,65 @@ export class AskCards {
     if(this.compactPermission(ask)||ask.words.terminalOnly)return;
     if (e.key === "escape") { cx.stop_propagation(); this.dismiss(ask, cx); cx.notify(); return; }
     if (ask.words.kind !== "questions" || !ask.words.questions.length) return;
+    if (this.host.sending?.(ask)) return;
     const w = ask.words, q = this.state(ask), n = w.questions.length;
     const last = n > 1 ? n : n - 1, step = Math.min(q.step, last);
     const k = e.key;
     if (k === "right" || k === "tab") { cx.stop_propagation(); this.go(ask, step + 1); }
     else if (k === "left") { cx.stop_propagation(); this.go(ask, step - 1); }
     else if (/^[1-9]$/.test(k) && step < n && Number(k) <= w.questions[step].options.length) { cx.stop_propagation(); this.pick(ask, step, Number(k) - 1); }
+    else if (k === "enter") {
+      cx.stop_propagation();
+      if (n === 1 || step === n) this.submit(ask, cx);
+      else if (this.answerOf(ask, q, step)) this.go(ask, step + 1);
+    }
     else return;
     cx.notify();
   }
 
   go(ask, k) {
+    if (this.host.sending?.(ask)) return;
     const q = this.state(ask), n = ask.words.questions.length;
     const step = Math.max(0, Math.min(n > 1 ? n : n - 1, k));
     if(q.step!==step){q.step=step;this.revision++;}
   }
 
   pick(ask, i, k) {
-    this.revision++;
     const w = ask.words, q = this.state(ask), n = w.questions.length, qq = w.questions[i];
+    if (q.step !== i || this.host.sending?.(ask)) return;
     if (qq.multi) { if (q.picks[i].has(k)) q.picks[i].delete(k); else q.picks[i].add(k); }
     else {
+      const hadOther = q.other[i] !== null;
+      const changed = !q.picks[i].has(k);
       q.picks[i] = new Set([k]); q.other[i] = null;
       // one pick moves on, unless it has previews: it stays to show the one picked (SHEP-139)
-      if (qq.options.some((o) => o.preview)) return;
-      if (n > 1 && i < n - 1) q.step = i + 1; else if (n > 1) q.step = n;
+      if (qq.options.some((o) => o.preview)) {
+        if (changed || hadOther) this.revision++;
+      } else if (n > 1) this.go(ask, i + 1);
+      else if (hadOther) this.revision++;
     }
   }
 
   // "Other…": its box, made here (never in render), then the keyboard in it.
   openOther(ask, i, cx) {
-    this.revision++;
     const q = this.state(ask);
-    q.other[i] = q.other[i] ?? "";
+    if (q.step !== i || this.host.sending?.(ask)) return;
+    if (q.other[i] === null) this.revision++;
+    q.other[i] = q.other[i] ?? q.boxes[i]?.value() ?? "";
     if (!ask.words.questions[i].multi) q.picks[i] = new Set();
     if (!q.boxes[i]) {
       q.boxes[i] = InputState.new({ placeholder: "Your answer" });
-      q.boxes[i].on("change", (_e, cx) => {this.revision++;cx.notify();});
+      q.boxes[i].on("change", (_e, cx) => {
+        if (q.other[i] !== null) q.other[i] = q.boxes[i].value();
+        cx.notify();
+      });
       q.boxes[i].on("focus", (_e, cx) => { q.focused.add(i); cx.notify(); });
       q.boxes[i].on("blur", (_e, cx) => { q.focused.delete(i); cx.notify(); });
     }
     const box = q.boxes[i];
-    cx.timer.after(0, () => box.focus());
+    cx.timer.after(0, () => {
+      if (this.states.get(ask.id) === q && q.step === i && q.other[i] !== null) box.focus();
+    });
   }
 
   // One card for the whole ask: steps when there are several questions (and a last one to
@@ -296,6 +314,8 @@ export class AskCards {
   // this" to talk instead; one Submit. Arrows or Tab move between steps, digits pick.
   questions(ask, opts) {
     const w = ask.words, q = this.state(ask), id = ask.id;
+    const card = this;
+    const sending = () => Boolean(this.host.sending?.(ask));
     const n = w.questions.length, many = n > 1;
     const last = many ? n : n - 1;
     const step = Math.min(q.step, last);
@@ -303,8 +323,10 @@ export class AskCards {
     const out = [headStrip({ who: opts.who, links })];
     if (many) {
       out.push({ key: "title", kind: "title", text: `${n} questions` });
-      out.push({ key: "steps", kind: "controls", align: "start", ctls: [...w.questions.map((qq, i) => ({ label: qq.header || `Question ${i + 1}`, i })), { label: "Submit", i: n }]
-        .map(({ label, i }) => ({ id: `q-step-${id}-${i}`, label, look: "pill", on: i === step, done: i < n && Boolean(this.answerOf(ask, q, i)), fn: () => this.go(ask, i) })) });
+      out.push({ key: "steps", kind: "controls", align: "start", ctls: [...w.questions.map((qq, i) => ({ label: qq.header || `Question ${i + 1}`, i })), { label: "Review", i: n }]
+        .map(({ label, i }) => ({ id: `q-step-${id}-${i}`, label, look: "pill", on: i === step,
+          done: i < n && i !== step && Boolean(this.answerOf(ask, q, i)),
+          get disabled() { return sending(); }, fn: () => this.go(ask, i) })) });
     }
     if (step === n) {
       // The answers to check, each opening its question again.
@@ -316,7 +338,10 @@ export class AskCards {
       const qq = w.questions[step];
       out.push({ key: `q${step}`, kind: "title", text: qq.text });
       if (qq.multi) out.push({ key: `multi${step}`, kind: "text", tone: "dim", gap: 2, text: "Pick any that apply." });
-      qq.options.forEach((o, k) => out.push({ key: `q${step}-${k}`, kind: "option", gap: k ? 2 : 6, on: q.picks[step].has(k), multi: qq.multi,
+      // Read cosmetic draft changes from the retained strips. Only changes
+      // that add, remove or reflow strips need to prepare the timeline again.
+      qq.options.forEach((o, k) => out.push({ key: `q${step}-${k}`, kind: "option", gap: k ? 2 : 6, tall: true,
+        get on() { return q.picks[step].has(k); }, get disabled() { return q.step !== step || sending(); }, multi: qq.multi,
         label: o.name, desc: o.description, tag: o.recommended ? "Recommended" : null, fn: () => this.pick(ask, step, k) }));
       // The picked option's preview (else the first one's), as Claude's prompt shows the one in focus (SHEP-139).
       const shown = !qq.multi && q.picks[step].size === 1 && qq.options[[...q.picks[step]][0]]?.preview ? [...q.picks[step]][0] : qq.options.findIndex((o) => o.preview);
@@ -324,15 +349,24 @@ export class AskCards {
         out.push({ key: `q${step}-preview-label`, kind: "text", tone: "dim", gap: 6, text: `Preview · ${qq.options[shown].name}` });
         out.push({ key: `q${step}-preview`, kind: "detail", gap: 2, lines: qq.options[shown].preview.split("\n"), clip: null });
       }
-      out.push({ key: `q${step}-other`, kind: "option", gap: 2, on: q.other[step] !== null, multi: qq.multi, label: "Other…", fn: (cx) => this.openOther(ask, step, cx) });
+      out.push({ key: `q${step}-other`, kind: "option", gap: 2, tall: true,
+        get on() { return q.other[step] !== null; }, get disabled() { return q.step !== step || sending(); },
+        multi: qq.multi, label: "Other…", fn: (cx) => this.openOther(ask, step, cx) });
       if (q.other[step] !== null) out.push({ key: `q${step}-box`, kind: "input", gap: 2, indent: 32, state: q.boxes[step] ?? null, placeholder: "Your answer" });
       out.push({ key: `q${step}-chat`, kind: "option", gap: 2, label: "Chat about this", desc: opts.chatHint ?? "Or type your answer below.",
         fn: (cx) => { if (this.host.navigateChat) return this.host.navigateChat(ask, cx); if(!this.host.retainDraft)this.drop(ask); this.host.reply(ask, chatAbout(), cx); if(!this.host.navAfterReply)this.host.chatAbout(ask, cx); } });
-      if (many && (step < n - 1 || shown >= 0)) out.push({ key: `next${step}`, kind: "controls", align: "end", gap: 4, ctls: [{ id: `q-next-${id}-${step}`, label: "Next", look: "plain", fn: () => this.go(ask, step + 1) }] });
+      if (many) out.push({ key: `next${step}`, kind: "controls", align: "end", gap: 4, ctls: [{
+        id: `q-next-${id}-${step}`, label: step === n - 1 ? "Review answers" : "Next", look: "primary", size: "lg",
+        get disabled() { return q.step !== step || sending() || !card.answerOf(ask, q, step); },
+        fn: () => this.go(ask, step + 1),
+      }] });
     }
     if (!many || step === n) {
-      const ready = this.done(ask, q);
-      out.push({ key: "submit", kind: "controls", align: "end", ctls: [{ id: `q-submit-${id}`, label: "Submit", look: "primary", disabled: !ready, fn: ready ? (cx) => this.submit(ask, cx) : null }] });
+      out.push({ key: "submit", kind: "controls", align: "end", ctls: [{ id: `q-submit-${id}`, look: "primary", size: "lg", width: 100,
+        get label() { return sending() ? "Sending…" : "Submit"; },
+        get disabled() { return q.step !== step || sending() || !card.done(ask, q); },
+        fn: (cx) => this.submit(ask, cx),
+      }] });
     }
     return out;
   }

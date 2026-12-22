@@ -579,6 +579,7 @@ export default class Chat extends View {
     // Question cards: their state per ask, and the keyboard for their arrows and digits.
     this.cards = new AskCards({
       retainDraft:true,navAfterReply:true,
+      sending: ask => this.questionAnswers?.has(this.humanQuestionKey(ask)),
       terminal: () => this.addr, machine: () => this.machine,
       presentation: ask => nativePermission(ask,this.machine),
       startPermission: (ask,action,cx,run) => this.startVerifiedPermission(ask,this.machine,action,cx,run),
@@ -591,6 +592,7 @@ export default class Chat extends View {
     // by id, the requests being read, those answered here (until the hook lets them go).
     this.workerCards = new AskCards({
       retainDraft:true,navAfterReply:true,
+      sending: ask => this.questionAnswers?.has(this.humanQuestionKey(ask)),
       presentation: ask => nativePermission(ask,null),
       startPermission: (ask,action,cx,run) => this.startVerifiedPermission(ask,null,action,cx,run,true),
       stopAdvice: ask => stopNativeAdvice(ask,null),
@@ -601,6 +603,8 @@ export default class Chat extends View {
     // Codex's own questions (request_user_input, no hook): the same question card, its answer
     // pressed on Codex's screen (codexCard(), answerCodex()).
     this.codexCards = new AskCards({
+      retainDraft:true,
+      sending: () => Boolean(this.codexAnswerBusy),
       navigateTerminal:()=>this.toTerminal(),
       reply: (ask, text, cx) => this.answerCodex(ask, text, cx),
       toTerminal: () => this.toTerminal(),
@@ -616,6 +620,7 @@ export default class Chat extends View {
     this.asyncQuestionErrors = new Map();
     this.asyncCards = new AskCards({
       retainDraft: true,
+      sending: ask => this.asyncQuestionBusy.has(ask.questionId),
       reply: (ask, text, cx) => this.answerAsyncCodex(ask, text, cx),
       navigateTerminal: ask => this.navigateAsyncCodex(ask, "terminal"),
       navigateChat: ask => this.navigateAsyncCodex(ask, "chat"),
@@ -1403,13 +1408,18 @@ export default class Chat extends View {
     return true;
   }
 
+  humanQuestionKey(ask) {
+    return JSON.stringify([ask.id,ask.requestHash??requestHash(ask.req),ask.fileReceipt,ask.sourceEpoch,ask.inboxIdentity]);
+  }
+
   submitHumanQuestion(ask,text,how,cx,worker){
     if(!this.askDecisionCurrent(ask,worker)||ask.words.kind!=="questions"||ask.words.terminalOnly&&text)return false;
     const hash=requestHash(ask.req),revision=this.decisionRevision,approval=JSON.stringify(ask.approval);
-    const key=JSON.stringify([ask.id,hash,ask.fileReceipt,ask.sourceEpoch,ask.inboxIdentity]);
+    const key=this.humanQuestionKey(ask);
     this.questionAnswers??=new Set();
     if(this.questionAnswers.has(key))return false;
     this.questionAnswers.add(key);
+    cx.notify();
     const address=this.addr,epoch=this.readEpoch,presentation=this.presentationState?.().token??null;
     const machine=ask.machine??this.machine;
     cx.spawn(async workCx=>{
@@ -1424,11 +1434,11 @@ export default class Chat extends View {
         }
       }catch(error){toast({title:"Question",body:String(error?.message??"The question could not be sent."),level:"alert"});}
       finally{
-        this.questionAnswers.delete(key);
         try{
           setShared(INBOX_REFRESH,{at:Date.now(),id:ask.id,origin:this.myPane?.()});
           if(!worker&&!this.historyClosed&&this.addr===address&&this.readEpoch===epoch)await this.readRequests(workCx);
         }catch{}
+        this.questionAnswers.delete(key);
         workCx.notify();
       }
     });
@@ -1747,7 +1757,7 @@ export default class Chat extends View {
   // the card keeps its picks.
   codexCard() {
     if (this.kind !== "codex" || this.status() !== "blocked") return null;
-    const x = [...(this.conv?.items ?? [])].reverse().find((i) => i.kind === "ask" && !i.async);
+    const x = this.conv?.items?.findLast(i => i.kind === "ask" && !i.async);
     if (!x || x.closed || !x.questions?.length) return null;
     if (this.codexAsk?.item === x) return this.codexAsk;
     const req = { tool_name: "AskUserQuestion", tool_input: { questions: x.questions.map((q) => ({ question: q.text, header: q.header, multiSelect: false, options: q.choices })) } };
@@ -1930,6 +1940,7 @@ export default class Chat extends View {
     if (!this.t?.created_ms || !this.t?.pid || !this.t?.foreground?.pid || !current()||this.codexAnsweredQuestion===claim) return;
     const ticket = {};
     this.codexAnswerBusy = ticket;
+    cx.notify();
     cx.spawn(async (cx) => {
       const failed = (body) => toast({ title: "Codex", body, level: "alert" });
       try {
@@ -5288,6 +5299,10 @@ export default class Chat extends View {
           (!this.decisionsReady()||paintedPermissions?.get("authority")!==this.decisionRevision))return;
       if(row?.kind==="cardstrip"&&row.ask&&(!this.decisionsReady()||paintedPermissions?.get("authority")!==this.decisionRevision||
           (row.owner===this.cards&&!this.askDecisionCurrent(row.ask,false)||row.owner===this.workerCards&&!this.askDecisionCurrent(row.ask,true))))return;
+      if (row?.kind === "cardstrip" && row.ask?.words.kind === "questions" && ["option", "input", "review", "controls"].includes(row.s.kind)) {
+        this.questionRowClick(plan,row,press,cx);
+        return;
+      }
       // News-only refreshes leave the rest of the committed layout interactive,
       // but an old Review/Needs-you action must not act on a new task state.
       if (this.historyCurrent(plan) && (row?.kind !== "tasknews" || plan.source?.[0] === this.historyTaskInputs().news)) this.clickRow(key, plan.rows, cx, sizes);
@@ -5327,6 +5342,27 @@ export default class Chat extends View {
         cx.notify();
       });
     }else control?.fn(cx);
+    cx.notify();
+  }
+
+  questionRowClick(plan, row, press, cx) {
+    if (this.savedHistory || !press || this.pressMoved || press.revision !== this.decisionRevision ||
+        press.zoom !== zoomOf() || press.column !== this.column() || Math.abs(press.width - this.width) > 1 ||
+        press.plan.context !== plan.context || !this.permissionContextCurrent(plan)) return;
+    const current = this.history.snapshot.index.get(row.id), pressed = press.plan.index.get(row.id);
+    if (!current || current.ask !== row.ask || current.owner !== row.owner ||
+        pressed?.ask !== row.ask || pressed.owner !== row.owner || pressed.s.kind !== current.s.kind) return;
+    if (row.owner === this.asyncCards && !this.asyncQuestionCurrent(row.ask) ||
+        row.owner === this.codexCards && this.codexCard() !== row.ask) return;
+    const inner = permissionInner(columnEdges(press.width, press.column));
+    const control = strips.hit(current.s, press.x, inner, this.cardW);
+    const pressedControl = strips.hit(pressed.s, press.x, inner, this.cardW);
+    if (!control || !pressedControl || (control.id ?? control.key) !== (pressedControl.id ?? pressedControl.key)) return;
+    if (control.kind === "input") control.state?.focus();
+    else {
+      current.owner.pressed(current.ask, this.history.snapshot);
+      control.fn(cx);
+    }
     cx.notify();
   }
 
@@ -6013,7 +6049,7 @@ export default class Chat extends View {
         if (fixed !== null) return edge + fixed + (x.first ? 1 : 0) + (x.last ? 1 : 0);
         const h = s.kind === "title" || s.kind === "text" ? 18 * lines(s.text, w)
           : s.kind === "detail" ? 12 + 16 * Math.min(s.clip ? 11 : Infinity, s.lines?.length ?? 1)
-          : { head: 18, controls: 24, option: 32 + (s.desc ? 16 : 0), review: 31, input: 32 }[s.kind] ?? 24;
+          : { head: 18, controls: s.ctls?.some(c => c.size === "lg") ? 32 : 24, option: (s.tall ? 34 : 32) + (s.desc ? 16 : 0), review: 31, input: 32 }[s.kind] ?? 24;
         return edge + h;
       }
       default: return 60;
@@ -7906,6 +7942,8 @@ export default class Chat extends View {
     // An Assistant's chat: its tasks' workers' asks, before the rows (their live rows say so).
     this.wasks = this.savedHistory?[]:this.workerAsks(cx);
     this.asyncAsks = this.savedHistory?[]:this.asyncCodexAsks();
+    const codexQuestion = this.savedHistory ? null : this.codexCard();
+    this.codexCards.keep(codexQuestion ? [codexQuestion.id] : []);
     // Secrets asked for: this agent's, and its workers' (shown with their asks); another machine's
     // agents using one are answered from here (secrets.js serveRemote()).
     this.sasks = this.addr && !this.historical ? this.secretCards.items(this.addr) : [];

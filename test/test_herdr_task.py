@@ -2325,7 +2325,7 @@ class DoneWorktreesGo(unittest.TestCase):
         wt = self.task["worktree"]
         self.live = [{"address": "t1", "state": "live", "agent": "claude", "status": status, "cwd": wt,
                       "labels": {"herdr.role": "worker"}}]
-        self.task.update(state="ready", merged=False, auto_merge="checks", pr={"number": 5, "repo": "o/r"})
+        self.task.update(state="ready", merged=False, auto_merge="checks", pr={"number": 5, "repo": "o/r"}, set={"proof": "off"})
         merged = {"state": "MERGED", "mergeCommit": {"oid": "f00"}}
         for name, value in (("pr_view", lambda t: merged), ("note_checks", lambda s, t, v: None),
                             ("watch_main", lambda *a: None), ("update_main", lambda *a: None)):
@@ -3337,6 +3337,7 @@ class ChecksUnreadable(PrLooks):
     def test_accept_merges_without_check_access(self):
         t = self.said_ready()
         t["state"], t["ready_at"] = "ready", 1  # past the moment GitHub gets to start checks (#1044)
+        t["set"] = {"proof": "off"}
         self.github_says("CLEAN")
         for name in ("watch_main", "update_main"):
             p = unittest.mock.patch.object(self.commands, name, lambda *a, **k: None)

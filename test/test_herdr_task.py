@@ -772,22 +772,36 @@ class CheckpointEvidence(unittest.TestCase):
             folder, store = os.path.join(tmp, 'project'), os.path.join(tmp, 'store')
             os.mkdir(folder)
             env = {**os.environ, 'HERDR_TASK_STORE': store}
-            def run(*args):
-                p = subprocess.run([sys.executable, os.path.join(BIN, 'herdr-task'), *args, '--folder', folder, '--json'],
+            # Stub only the owner-core metadata read; the real CLI and author check run under home_guard.
+            wrapper = ("import json, os, runpy, sys; sys.path.insert(0, sys.argv[1]); "
+                       "import herdr_task.base as base; "
+                       "base.hc_json = lambda *args: json.loads(os.environ['TEST_CALLER']); "
+                       "sys.argv = sys.argv[2:]; runpy.run_path(sys.argv[0], run_name='__main__')")
+            def run(*args, success=True):
+                p = subprocess.run([sys.executable, '-c', wrapper, BIN, os.path.join(BIN, 'herdr-task'), *args, '--folder', folder, '--json'],
                                    capture_output=True, text=True, env=env)
-                self.assertEqual(p.returncode, 0, p.stderr or p.stdout)
+                self.assertEqual(p.returncode, 0 if success else 1, p.stderr or p.stdout)
                 return json.loads(p.stdout)
             task = run('add', 'Old task', '--here')
             ref = task['ref']
             self.assertEqual(run('checkpoint', ref, '--show')['checkpoints'], [])
             path = next(Path(store).glob('*.json'))
             data = json.loads(path.read_text())
-            data['tasks'][0].update(state='running', agents=[{'address': 'worker-one'}],
+            data['tasks'][0].update(state='running', space='sp1', agents=[{'address': 'worker-one'}],
                                     progress={'text': 'Doing work', 'at': 123, 'set': 123, 'left': 60000})
             path.write_text(json.dumps(data))
+            labels = {'herdr.task': data['slug'] + '#1', 'herdr.task.space': 'sp1', 'herdr.role': 'worker'}
+            def caller(address, extra=None):
+                env['HC_TERMINAL_ID'] = address
+                env['TEST_CALLER'] = json.dumps({'address': address, 'state': 'live', 'labels': {**labels, **(extra or {})}})
+            caller('worker-old')
             fields = ['--baseline', 'accepted base', '--target', 'commit A', '--dependencies', 'Python 3',
                       '--milestone', 'checkpoint path', '--check', 'CLI run', '--result', 'visible result',
                       '--limits', 'offline', '--next', 'inspect failure']
+            before = path.read_bytes()
+            self.assertIn('recorded task author', run('checkpoint', ref, *fields, success=False)['error'])
+            self.assertEqual(path.read_bytes(), before)
+            caller('worker-one')
             self.assertIsNone(run('checkpoint', ref, *fields)['advisory'])
             fields[fields.index('visible result')] = 'correction failed'
             fields[fields.index('inspect failure')] = 'inspect environment'
@@ -799,6 +813,16 @@ class CheckpointEvidence(unittest.TestCase):
             saved = json.loads(path.read_text())['tasks'][0]
             self.assertEqual(saved['state'], 'running')
             self.assertEqual(saved['progress'], {'text': 'Doing work', 'at': 123, 'set': 123, 'left': 60000})
+            binding = {'owner': 'owner', 'space': 'sp1', 'feature': 'feature1'}
+            data = json.loads(path.read_text())
+            data['tasks'][0].update(feature='feature1', featureOwner=binding)
+            path.write_text(json.dumps(data))
+            before = path.read_bytes()
+            self.assertIn('recorded task author', run('checkpoint', ref, *fields, success=False)['error'])
+            self.assertEqual(path.read_bytes(), before)
+            caller('worker-one', {'herdr.feature': 'feature1', 'herdr.feature.binding': json.dumps(binding)})
+            self.assertEqual(run('checkpoint', ref, *fields)['checkpoint']['worker'], 'worker-one')
+            self.assertEqual(len(run('checkpoint', ref, '--show')['checkpoints']), 3)
 
 
 def home_round(home, machines_mod, world, here, store, cfg=None, at=None, down=()):

@@ -1,5 +1,8 @@
 """Worker-reported milestone evidence, independent of task lifecycle and acceptance."""
 
+import os
+
+from . import planning
 from .base import Fail, now
 from .output import say
 from .store import open_store
@@ -39,8 +42,9 @@ def cmd_checkpoint(args):
         task = s.find(args.id)
         if task.get("state") not in ("running", "ready"):
             raise Fail("Only a task being worked on can record a checkpoint.")
-        worker = (task.get("agents") or [{}])[-1]
-        row = {**values, "at": now(), "worker": worker.get("address"), "no_progress": bool(args.no_progress)}
+        if planning.author(s, task) != "worker":
+            raise Fail("Only the current task Worker can record a checkpoint.")
+        row = {**values, "at": now(), "worker": os.environ["HC_TERMINAL_ID"], "no_progress": bool(args.no_progress)}
         task.setdefault("checkpoints", []).append(row)
         s.dirty = True
         s.save(durable=True)

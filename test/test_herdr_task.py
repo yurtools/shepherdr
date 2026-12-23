@@ -753,7 +753,7 @@ class AcceptWhenHcCantStart(unittest.TestCase):
         [path] = [os.path.join(store, f) for f in os.listdir(store) if f.endswith(".json")]
         with open(path) as f:
             d = json.load(f)
-        d["tasks"][0].update(state="ready", ready_at=1, ready_turns={})
+        d["tasks"][0].update(state="ready", ready_at=1, ready_turns={}, set={"proof": "off"})
         with open(path, "w") as f:
             json.dump(d, f)
         with open(hc, "w") as f:
@@ -2513,7 +2513,8 @@ class MergedOnlyWithOwnWork(unittest.TestCase):
                                  (tick, "watch_main", lambda *a: None), (commands, "finish", done),
                                  (commands, "open_store", lambda args, write=True: self.store),
                                  (commands, "view", lambda s, t, live=None: dict(t)), (commands, "say", lambda *a: None),
-                                 (commands, "live_agents", lambda key: self.live), (commands, "detail", lambda k: k)):
+                                 (commands, "live_agents", lambda key: self.live), (commands, "detail", lambda k: k),
+                                 (commands, "task_settings", lambda *a: [])):
             p = mock.patch.object(mod, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -5776,7 +5777,11 @@ class DoubleStart(unittest.TestCase):
 class ReadyMergeGit(unittest.TestCase):
     """SHEP-231: ready, merge and git fixes (#1007, #1004, #988, #989, #1041, #1052, #1023), in TaskFlow's
     throwaway repo and store; hc and gh are never run."""
-    setUp, patch, git, commit, args = TaskFlow.setUp, TaskFlow.patch, TaskFlow.git, TaskFlow.commit, TaskFlow.args
+    patch, git, commit, args = TaskFlow.patch, TaskFlow.git, TaskFlow.commit, TaskFlow.args
+
+    def setUp(self):
+        TaskFlow.setUp(self)
+        self.patch(self.commands, "task_settings", lambda *a: [])
 
     def patch_new(self, mod, name, value):
         """A name the fix adds (create: so the same test runs against the code before it)."""
@@ -6587,3 +6592,79 @@ class MovedListCollision(unittest.TestCase):
             self.assertEqual([t["title"] for g in groups if g["folder"] == self.other_folder for t in g["tasks"]], ["Unrelated task"])
             self.assertEqual(self.current.read_bytes(), before[self.current.name])
             self.assertEqual(self.alias.read_bytes(), before[self.alias.name])
+
+
+class ReadyProof(unittest.TestCase):
+    run_cmd, add, task = Scheduled.run_cmd, Scheduled.add, Scheduled.task
+
+    def setUp(self):
+        Scheduled.setUp(self)
+
+    def test_missing_stale_and_current_proof_before_ready(self):
+        from unittest.mock import patch
+        from herdr_task import proof
+        from herdr_task import github
+        ref = self.add('Proof work', space='sp1')['ref']
+        start = subprocess.check_output(['git', '-C', self.folder, 'rev-parse', 'HEAD'], text=True).strip()
+        wt = os.path.join(self.tmp, 'worktree')
+        subprocess.run(['git', '-C', self.folder, 'worktree', 'add', '-q', '-b', 'worker', wt], check=True)
+        subprocess.run(['git', '-C', wt, 'commit', '-q', '--allow-empty', '-m', 'work'], check=True)
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+            t = s.find(ref)
+            t.update(state='running', started=123, mode='worktree', worktree=wt, branch='worker', base='main', start=start)
+            s.dirty = True
+        arts = []
+        root = Path(self.tmp, 'artifacts')
+        settings = lambda *_: [{'label': 'Proof', 'value': True}]
+        def open_pr(s, t, repo, summary):
+            t['pr'] = {'number': 1, 'url': 'https://example.invalid/1', 'repo': repo}
+            return t['pr']
+        with patch.object(proof, 'ARTIFACTS', str(root)), patch.object(proof, 'artifacts_of', lambda _: arts), \
+                patch.object(self.commands, 'task_settings', settings), patch.object(self.commands, 'review_refusal', return_value=None), \
+                patch.object(self.commands, 'ready_turns', return_value={}), \
+                patch.object(self.commands, 'already_merged', return_value=None), \
+                patch.object(self.commands, 'github', return_value='fake/repo'), \
+                patch.object(self.commands, 'merge_policy', return_value='ask'), \
+                patch.object(self.commands, 'pr_open', side_effect=open_pr) as final:
+            args = dict(id=ref, summary='Done', details=None, proof=None, agents_md=None)
+            before = self.task(ref)
+            with self.assertRaisesRegex(self.Fail, 'Proof is required'):
+                self.run_cmd(self.commands.cmd_ready, **args)
+            self.assertEqual(self.task(ref), before)
+            final.assert_not_called()
+            with self.store_mod.Store(self.store_mod.locate(self.folder), write=False) as s:
+                t = s.find(ref)
+                identity = {'subject': proof.subject(s, t), 'role': 'worker', 'publisher': 't1'}
+                key = s.key(t)
+            path = root / 'files' / 'proof-1' / 'v1'
+            path.mkdir(parents=True)
+            (path / 'recipe.json').write_text('{}')
+            arts.append({'id': 'proof-1', 'title': ref + ': Proof', 'task': ref, 'taskKey': key, 'at': 123,
+                         'version': 1, 'files': ['recipe.json'], 'versions': [
+                             {'v': 1, 'kind': 'recipe', 'publisher': 't1', 'proofIdentity': identity}]})
+            self.run_cmd(self.commands.cmd_ready, **args)
+            self.run_cmd(self.commands.cmd_ready, **args)
+            self.assertEqual(final.call_count, 2)
+            subprocess.run(['git', '-C', wt, 'commit', '-q', '--allow-empty', '-m', 'new work'], check=True)
+            before = self.task(ref)
+            with self.assertRaisesRegex(self.Fail, 'stale'):
+                self.run_cmd(self.commands.cmd_ready, **args)
+            self.assertEqual(self.task(ref), before)
+            self.assertEqual(final.call_count, 2)
+            with self.store_mod.Store(self.store_mod.locate(self.folder), write=False) as s:
+                current = {'subject': proof.subject(s, s.find(ref)), 'role': 'worker', 'publisher': 't1'}
+            path2 = root / 'files' / 'proof-1' / 'v2'
+            path2.mkdir(parents=True)
+            (path2 / 'recipe.json').write_text('{}')
+            arts[0]['version'] = 2
+            arts[0]['versions'].append({'v': 2, 'kind': 'recipe', 'publisher': 't1', 'proofIdentity': current})
+            self.run_cmd(self.commands.cmd_ready, **args)
+            with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+                s.find(ref).pop('pr', None)
+                s.dirty = True
+            tip = subprocess.check_output(['git', '-C', wt, 'rev-parse', 'HEAD'], text=True).strip()
+            with patch.object(self.commands, 'own_open_pr', return_value=False), \
+                    patch.object(github, 'live_agents', return_value=[]), patch.object(github, 'live_helpers', return_value=[]):
+                result = self.run_cmd(self.commands.cmd_accept, id=ref, expect=None)
+            self.assertEqual(result['accepted'], 'merged')
+            self.assertEqual(subprocess.check_output(['git', '-C', self.folder, 'rev-parse', 'main'], text=True).strip(), tip)

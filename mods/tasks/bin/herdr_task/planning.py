@@ -416,6 +416,11 @@ def approve(s, task, source, token):
     if error:
         raise Fail(error)
     record = task["planning"]
+    if kind(task) == "plan" and record["policy"].get("proof"):
+        from .proof import require_proof
+        saved = task.get("proof") or {}
+        if require_proof(s, task, saved.get("id")) != saved:
+            raise Fail("The proof changed. Publish current proof and submit the revision again.")
     item = latest(record)
     at = now()
     record["approval"] = {"source": source, "revision": item["revision"], "digest": item["digest"], "at": at}
@@ -449,8 +454,11 @@ def accept(s, task, expected):
 def decision_subject(s, task):
     record = task["planning"]
     current = latest(record)
-    return {"kind": kind(task), "task": s.key(task), "revision": current.get("revision"), "digest": current.get("digest"),
-            "submitted": record.get("submitted"), "spec": record.get("spec"), "policy": record["policy"]}
+    out = {"kind": kind(task), "task": s.key(task), "revision": current.get("revision"), "digest": current.get("digest"),
+           "submitted": record.get("submitted"), "spec": record.get("spec"), "policy": record["policy"]}
+    if (task.get("proof") or {}).get("identity"):
+        out["proof"] = task["proof"]
+    return out
 
 
 def read_new(path):
@@ -470,7 +478,7 @@ def read_new(path):
 
 def submit(s, task, revision, proof=None):
     from .decisions import decision
-    from .proof import find_proof
+    from .proof import find_proof, require_proof
     author(s, task)
     check_implementation(s, task)
     record = task.get("planning") or {}
@@ -487,12 +495,12 @@ def submit(s, task, revision, proof=None):
     problem = approval_problem(s, task)
     if problem:
         return problem
+    found = (require_proof(s, task, proof) if record["policy"].get("proof") else
+             find_proof(s, task, proof) if proof else None)
     if task.get("state") != "ready":
         task.update(state="ready", ready_at=now())
-    if proof or record["policy"].get("proof"):
-        found = find_proof(s, task, proof)
-        if found:
-            task["proof"] = found
+    if found:
+        task["proof"] = found
     if record["policy"]["approve"] in ("auto", "ready"):
         approve(s, task, "setting", decision(s, task)["decision_token"])
         return "The configured policy approved this exact revision."

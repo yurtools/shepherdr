@@ -142,6 +142,27 @@ class Ownership(unittest.TestCase):
         self.assertEqual(listed, [shown])
         self.assertEqual(self.snapshot(self.tasks), before)
 
+    def test_proof_publication_records_each_version_identity(self):
+        source = Path(self.root, 'recipe')
+        source.mkdir()
+        (source / 'recipe.json').write_text('{"recipe":1,"blocks":[]}')
+        folder = Path(self.root, 'project')
+        folder.mkdir()
+        self.write_task('a', str(folder), 'A')
+        receipt = {'subject': {'task': 'a#4', 'kind': 'work', 'started': 1}, 'role': 'worker', 'publisher': 't1'}
+        opts = dict(id=None, title='Proof', folder=str(folder), task=None, note=None, json=True,
+                    custom=False, dir=str(source), no_install=True)
+        with mock.patch.object(A, 'APP', os.path.join(self.root, 'app')), \
+                mock.patch.object(A, 'check', return_value=(None, [], None)), \
+                mock.patch.object(A, 'proof_identity', return_value=receipt) as identity, \
+                mock.patch.object(A, 'me', return_value=dict(terminal='t1', task='SHOP-4', taskKey='a#4', space='A')):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out):
+                A.cmd_publish(types.SimpleNamespace(**opts))
+            published = json.loads(out.getvalue())
+            self.assertEqual(published['versions'][-1]['proofIdentity'], receipt)
+            identity.assert_called_once_with(str(folder), 'SHOP-4')
+
     def test_cli_selects_owner_before_opening(self):
         calls = []
         def run(args):

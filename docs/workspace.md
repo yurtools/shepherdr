@@ -156,6 +156,15 @@ scope coverage, sampling, memory units and unavailable states.
 output only needs completion recorded. Both use the same acceptance checks; a
 merge must succeed before its task finishes. The card names the merge destination.
 
+When Proof is on, Ready requires a published recipe belonging to the task's
+current attempt. Publication records the verified author and the current task
+commit, or the exact planning revision and digest. Work without a commit target
+is associated with the task attempt and artifact version. If the result changes,
+or the same artifact is updated after review, publish current proof and say Ready
+again. Older unstamped artifacts remain readable but need republishing for a new
+Proof-on Ready. The receipt associates the artifact with the result; it does not
+verify the claims or checks described inside the recipe.
+
 **Later** keeps the task Ready and unaccepted, with its branch, pull request,
 proof and dependencies intact. It moves to **Deferred** and leaves the active
 green counts. Review it there, or choose **Restore to review**. Reloading and

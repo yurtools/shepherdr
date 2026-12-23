@@ -30,6 +30,48 @@ def artifacts_of(folder):
     return []
 
 
+def subject(s, t):
+    """Identity of the current task attempt and its relevant result."""
+    from . import planning
+    result = {"task": s.key(t), "created": t.get("created"), "started": t.get("started")}
+    if planning.kind(t) in planning.DOCUMENT_KINDS:
+        item = planning.latest(t.get("planning") or {})
+        if not item:
+            raise Fail("Publish the planning revision before publishing its proof.")
+        result.update(kind=planning.kind(t), revision=item["revision"], digest=item["digest"])
+    else:
+        result["kind"] = "work"
+        wt = t.get("worktree") if t.get("mode") == "worktree" else None
+        if t.get("mode") == "worktree" and (not wt or not os.path.isdir(wt)):
+            raise Fail("The task worktree is unavailable; restore it before publishing or validating proof.")
+        if wt:
+            ok, head, _ = git(wt, "rev-parse", "--verify", "HEAD")
+            start = t.get("start")
+            if start and (not ok or not head):
+                raise Fail("Cannot read the task's current commit for proof.")
+            if t.get("branch"):
+                branch_ok, tip, _ = git(wt, "rev-parse", "--verify", "--quiet", f"refs/heads/{t['branch']}")
+                if not branch_ok or tip != head:
+                    raise Fail("The task checkout and branch do not match; restore the assigned branch before using proof.")
+            if ok and head and start and head != start:
+                result["head"] = head
+    return result
+
+
+def cmd_identity(args):
+    """Internal publisher query: authorize against the task's actual owner."""
+    from . import planning
+    from .store import open_store
+    from .output import say
+    with open_store(args, write=False) as s:
+        t = s.find(args.id)
+        if t.get("state") == "done":
+            raise Fail("This task is already complete.")
+        role = planning.author(s, t)
+        out = {"subject": subject(s, t), "role": role, "publisher": os.environ.get("HC_TERMINAL_ID")}
+    say(args, out, "")
+
+
 def find_proof(s, t, given=None):
     """The task's proof artifact, {id, title}: the one given (ready --proof <id>), else its newest
     artifact titled as a proof ("HAT-2: ... · Proof") since it started. None: it made none. A proof
@@ -51,6 +93,28 @@ def find_proof(s, t, given=None):
         raise Fail(f"Your proof {a['id']} is a custom panel, which the person can't open on their phone. Make it a recipe "
                    f"(recipe.json; `herdr-artifact guide`, A task's proof), `herdr-artifact update {a['id']} <dir>`, then run ready again.")
     return {"id": a["id"], "title": a.get("title") or a["id"]}
+
+
+def require_proof(s, t, given=None):
+    """Resolve a current recipe whose publication receipt names this exact result."""
+    found = find_proof(s, t, given)
+    error = "Publish or update this task's proof for the current result, then retry with --proof <id>."
+    if not found:
+        raise Fail("Proof is required. " + error)
+    art = next((a for a in artifacts_of(s.loc["folder"]) if a.get("id") == found["id"]), None)
+    if not art or (art.get("task") or "").upper() != s.ref(t).upper() or (art.get("taskKey") and art["taskKey"] != s.key(t)):
+        raise Fail("That proof belongs to another task. " + error)
+    version = art.get("version")
+    row = next((v for v in art.get("versions") or [] if v.get("v") == version), {})
+    receipt = row.get("proofIdentity") or {}
+    current = subject(s, t)
+    roles = ("worker",) if current["kind"] == "work" else ("planner", "assistant")
+    if (row.get("kind") != "recipe" or not isinstance(receipt, dict) or
+            receipt.get("subject") != current or receipt.get("role") not in roles or
+            not receipt.get("publisher") or receipt.get("publisher") != row.get("publisher") or
+            not os.path.isfile(os.path.join(ARTIFACTS, "files", found["id"], f"v{version}", "recipe.json"))):
+        raise Fail("That proof is missing, stale, or has no verified publication receipt. " + error)
+    return {**found, "version": version, "identity": receipt}
 
 
 def task_artifacts(s, t, proof=None):

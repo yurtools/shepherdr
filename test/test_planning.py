@@ -11,6 +11,7 @@ import test_herdr_task as fixtures
 
 sys.path.insert(0, fixtures.BIN)
 from herdr_task import archive, decisions, planning, proof, queues
+REAL_AUTHOR = planning.author
 
 
 class Planning(unittest.TestCase):
@@ -18,7 +19,7 @@ class Planning(unittest.TestCase):
 
     def setUp(self):
         fixtures.Scheduled.setUp(self)
-        self.settings = {"spec_approval": "ask", "approve": "ask", "review_rounds": 0}
+        self.settings = {"spec_approval": "ask", "approve": "ask", "review_rounds": 0, "proof": False}
         self.mode = "assistant"
         overrides = (
             patch.object(planning, "STORE", self.store_mod.STORE),
@@ -47,6 +48,112 @@ class Planning(unittest.TestCase):
 
     def accept(self, ref, token):
         return self.run_cmd(self.commands.cmd_accept, id=ref, expect=token)
+
+    def test_plan_proof_is_required_and_exact_version_remains_valid(self):
+        self.settings["proof"] = True
+        ref = self.add("Plan", kind="plan", space="sp1")["ref"]
+        self.publish(ref, "## Current plan")
+        artifacts = []
+        root = Path(self.tmp, "artifacts")
+        with patch.object(proof, "ARTIFACTS", str(root)), patch.object(proof, "artifacts_of", lambda _: artifacts):
+            with self.assertRaisesRegex(self.Fail, "Proof is required"):
+                self.command("submit", ref, revision=1)
+            self.assertEqual(self.task(ref)["state"], "todo")
+            with self.store(write=False) as s:
+                task = s.find(ref)
+                identity = {"subject": proof.subject(s, task), "role": "assistant", "publisher": "t1"}
+                key = s.key(task)
+            path = root / "files" / "proof-1" / "v1"
+            path.mkdir(parents=True)
+            (path / "recipe.json").write_text('{}')
+            artifacts.append({"id": "proof-1", "title": ref + ": Proof", "task": ref, "taskKey": key,
+                              "at": 1, "version": 1, "files": ["recipe.json"],
+                              "versions": [{"v": 1, "kind": "recipe", "publisher": "t1", "proofIdentity": identity}]})
+            artifacts[0]["taskKey"] = "other#1"
+            with self.assertRaisesRegex(self.Fail, "another task"):
+                self.command("submit", ref, revision=1, proof="proof-1")
+            artifacts[0]["taskKey"] = key
+            identity["role"] = "reviewer"
+            with self.assertRaisesRegex(self.Fail, "stale"):
+                self.command("submit", ref, revision=1, proof="proof-1")
+            identity["role"] = "assistant"
+            self.command("submit", ref, revision=1, proof="proof-1")
+            token = self.token(ref)
+            self.command("submit", ref, revision=1, proof="proof-1")
+            self.assertEqual(token, self.token(ref))
+            artifacts[0]["version"] = 2
+            with self.assertRaisesRegex(self.Fail, "stale"):
+                self.accept(ref, token)
+            self.assertEqual(self.task(ref)["state"], "ready")
+            artifacts[0]["version"] = 1
+            self.assertFalse(self.accept(ref, token)["replayed"])
+            self.assertTrue(self.accept(ref, token)["replayed"])
+
+    def test_revised_plan_refuses_previous_revision_proof(self):
+        self.settings['proof'] = True
+        ref = self.add('Plan', kind='plan', space='sp1')['ref']
+        self.publish(ref, 'First revision')
+        root = Path(self.tmp, 'artifacts')
+        with self.store(write=False) as s:
+            identity = {'subject': proof.subject(s, s.find(ref)), 'role': 'assistant', 'publisher': 't1'}
+        path = root / 'files' / 'proof-1' / 'v1'
+        path.mkdir(parents=True)
+        (path / 'recipe.json').write_text('{}')
+        artifact = {'id': 'proof-1', 'title': ref + ': Proof', 'task': ref, 'at': 1, 'version': 1,
+                    'files': ['recipe.json'], 'versions': [{'v': 1, 'kind': 'recipe', 'publisher': 't1',
+                    'proofIdentity': identity}]}
+        with patch.object(proof, 'ARTIFACTS', str(root)), patch.object(proof, 'artifacts_of', return_value=[artifact]):
+            self.publish(ref, 'Second revision')
+            with self.assertRaisesRegex(self.Fail, 'stale'):
+                self.command('submit', ref, revision=2, proof='proof-1')
+            self.assertNotEqual(self.task(ref)['state'], 'ready')
+
+    def test_identity_query_uses_plan_authority(self):
+        ref = self.add("Plan", kind="plan", space="sp1")["ref"]
+        self.publish(ref, "## Plan")
+        assistant = {"address": "t1", "state": "live", "labels": {}}
+        with patch.object(planning, "author", REAL_AUTHOR), patch.object(planning, "caller", return_value=("t1", assistant)), \
+                patch.object(planning, "assistant_for", return_value=True), patch.dict(os.environ, {"HC_TERMINAL_ID": "t1"}):
+            result = self.run_cmd(proof.cmd_identity, id=ref)
+            self.assertEqual(result["role"], "assistant")
+            self.assertEqual(result["subject"]["revision"], 1)
+        with self.store() as s:
+            task = s.find(ref)
+            task["agents"] = [{"address": "t2"}]
+            key = s.key(task)
+            s.dirty = True
+        planner = {"address": "t2", "state": "live", "labels": {"herdr.task": key, "herdr.task.space": "sp1", "herdr.role": "planner"}}
+        with patch.object(planning, "author", REAL_AUTHOR), patch.object(planning, "caller", return_value=("t2", planner)), \
+                patch.object(planning, "assistant_for", return_value=False), patch.dict(os.environ, {"HC_TERMINAL_ID": "t2"}):
+            self.assertEqual(self.run_cmd(proof.cmd_identity, id=ref)["role"], "planner")
+        planner["labels"]["herdr.role"] = "reviewer"
+        with patch.object(planning, "author", REAL_AUTHOR), patch.object(planning, "caller", return_value=("t2", planner)), \
+                patch.object(planning, "assistant_for", return_value=False), patch.dict(os.environ, {"HC_TERMINAL_ID": "t2"}):
+            with self.assertRaisesRegex(self.Fail, "recorded task author"):
+                self.run_cmd(proof.cmd_identity, id=ref)
+
+    def test_automatic_plan_approval_requires_current_proof(self):
+        self.settings.update(proof=True, approve='auto')
+        ref = self.add('Plan', kind='plan', space='sp1')['ref']
+        self.publish(ref, '## Plan')
+        artifacts = []
+        root = Path(self.tmp, 'artifacts')
+        with patch.object(proof, 'ARTIFACTS', str(root)), patch.object(proof, 'artifacts_of', lambda _: artifacts):
+            with self.assertRaisesRegex(self.Fail, 'Proof is required'):
+                self.command('submit', ref, revision=1)
+            self.assertNotEqual(self.task(ref)['state'], 'done')
+            with self.store(write=False) as s:
+                t = s.find(ref)
+                receipt = {'subject': proof.subject(s, t), 'role': 'assistant', 'publisher': 't1'}
+            path = root / 'files' / 'proof-1' / 'v1'
+            path.mkdir(parents=True)
+            (path / 'recipe.json').write_text('{}')
+            artifacts.append({'id': 'proof-1', 'title': ref + ': Proof', 'task': ref, 'at': 1, 'version': 1,
+                              'files': ['recipe.json'], 'versions': [{'v': 1, 'kind': 'recipe',
+                              'publisher': 't1', 'proofIdentity': receipt}]})
+            result = self.command('submit', ref, revision=1, proof='proof-1')
+            self.assertEqual(result['approval']['source'], 'setting')
+            self.assertEqual(self.task(ref)['state'], 'done')
 
     def test_spec_accepts_exact_revision_and_retries_once(self):
         ref = self.add("Spec", kind="spec", space="sp1", request="user-action")["ref"]

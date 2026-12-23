@@ -35,7 +35,7 @@ from .queues import after_refs, parse_after, queue_reason, set_after
 from .archive import unarchive
 from .output import line, minutes, say, view
 from .scheduler import ensure_scheduler
-from .proof import evidence, find_proof
+from .proof import evidence, find_proof, require_proof
 from .when import when_from
 
 
@@ -454,11 +454,13 @@ def cmd_ready(args):
         if planning.kind(t) in planning.DOCUMENT_KINDS:
             raise Fail("Submit the exact revision with herdr-task planning submit.")
         planning.check_worker_ready(s, t)
+        if t["state"] == "done":
+            raise Fail(f"{s.ref(t)} is already done.")
+        asked = next((x["value"] for x in task_settings(s, t) if x["label"] == "Proof"), False)
+        proof = require_proof(s, t, getattr(args, "proof", None)) if asked else find_proof(s, t, getattr(args, "proof", None))
         me = os.environ.get("HC_TERMINAL_ID")
         if me and any(a["address"] == me for a in t["agents"]):
             refresh_sessions(s, t, [k for k in live_agents(s.key(t)) if k["address"] == me])
-        if t["state"] == "done":
-            raise Fail(f"{s.ref(t)} is already done.")
         wt = t.get("worktree") if t.get("mode") == "worktree" else None
         if wt and os.path.isdir(wt):
             if git(wt, "status", "--porcelain", "--untracked-files=no")[1]:
@@ -481,12 +483,10 @@ def cmd_ready(args):
                 t["details"] = details
             # Its proof artifact (--proof <id>, else its newest one titled "... · Proof"), linked from
             # the person's Accept card.
-            proof = find_proof(s, t, getattr(args, "proof", None))
             if proof:
                 t["proof"] = proof
             else:
                 t.pop("proof", None)
-            asked = next((x["value"] for x in task_settings(s, t) if x["label"] == "Proof"), False)
             note = " ".join(str(args.agents_md or "").split())
             if note:
                 # "For AGENTS.md": what the next agent would need about setting up or testing this
@@ -502,6 +502,8 @@ def cmd_ready(args):
     with open_store(args) as s:
         t = s.find(args.id)
         planning.check_worker_ready(s, t)
+        if asked and require_proof(s, t, proof["id"]) != proof:
+            raise Fail("The proof changed; publish current proof and retry Ready.")
         # Its review is the agent's own, as its brief's Settings block says (herdr-task starts no
         # reviewers). A worktree branch with nothing beyond its base (none of its own, or only its
         # base caught up with: a research or artifact-only task) still waits in Ready for the
@@ -1273,6 +1275,13 @@ def merge_now(s, t, expected=None, preceding=()):
     problem = planning.implementation_problem(s, t)
     if problem:
         return problem
+    if t.get("state") == "ready" and not t.get("accepted_at") and next((x["value"] for x in task_settings(s, t) if x["label"] == "Proof"), False):
+        try:
+            saved = t.get("proof") or {}
+            if require_proof(s, t, saved.get("id")) != saved:
+                raise Fail("The proof changed. Publish current proof and retry Ready.")
+        except Fail as error:
+            return str(error)
     n, repo = str(t["pr"]["number"]), t["pr"]["repo"]
     v = pr_view(t)
     s.dirty = True
@@ -1363,6 +1372,10 @@ def cmd_merge(args):
     with open_store(args) as s:
         t = s.find(args.id)
         planning.check_implementation(s, t)
+        if t.get("state") == "ready" and not t.get("accepted_at") and next((x["value"] for x in task_settings(s, t) if x["label"] == "Proof"), False):
+            saved = t.get("proof") or {}
+            if require_proof(s, t, saved.get("id")) != saved:
+                raise Fail("The proof changed. Publish current proof and retry Ready.")
         if t.get("mode") != "worktree" or not t.get("worktree"):
             raise Fail(f"{s.ref(t)} works in the folder itself; there is nothing to merge.")
         sent, started, how = None, False, "agent"
@@ -1447,6 +1460,10 @@ def cmd_accept(args):
         if t["state"] != "ready":
             raise Fail(f"{s.ref(t)} isn't ready ({t['state']}); only a Ready task can be accepted.")
         planning.check_implementation(s, t)
+        if next((x["value"] for x in task_settings(s, t) if x["label"] == "Proof"), False):
+            saved = t.get("proof") or {}
+            if require_proof(s, t, saved.get("id")) != saved:
+                raise Fail("The proof changed. Publish current proof and retry Ready.")
         # Its agent at work again since it said ready: never accepted half done. Working again
         # (saved), and refused after the store is.
         if busy_again(t, [detail(k) for k in live_agents(s.key(t))]):

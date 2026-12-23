@@ -984,6 +984,19 @@ def public(a, tasks=None):
     return out
 
 
+def proof_identity(folder, task):
+    """Ask the task authority before drawing; older helpers simply give no receipt."""
+    try:
+        r = subprocess.run(["herdr-task", "_proof-identity", task, "--folder", folder, "--json"],
+                           stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, timeout=10)
+        value = json.loads(r.stdout) if r.returncode == 0 else None
+        if isinstance(value, dict) and isinstance(value.get("subject"), dict) and value.get("role") and value.get("publisher"):
+            return value
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
 def cmd_publish(o):
     src, files = gather(o.dir)
     custom = not is_recipe(files)
@@ -1027,6 +1040,8 @@ def cmd_publish(o):
         drop()
         raise Fail("A task's proof is always a recipe (recipe.json), so the person can open it on their phone too. "
                    "`herdr-artifact guide` shows how (A task's proof).")
+    # An explicit --proof may name a recipe without "Proof" in its title.
+    receipt = proof_identity(loc["folder"], task) if task and not custom and not as_maker else None
     v = (art["versions"][-1]["v"] if art["versions"] else 0) + 1
     draft = dict(art, title=title, version=v, folder=loc["folder"])
     err, warnings, unchecked = check(src, files, draft)
@@ -1058,6 +1073,7 @@ def cmd_publish(o):
             art["space"] = owner_space(dict(art, task=task, folder=loc["folder"])) if task else who.get("space")
         art.update(title=title, version=v, folder=loc["folder"], publisher=publisher, task=task, at=art.get("at", at) if as_maker else at, files=files)
         art["versions"].append({"v": v, "at": at, "publisher": publisher, "kind": "custom" if custom else "recipe",
+                                **({"proofIdentity": receipt} if receipt else {}),
                                 **({"note": o.note} if o.note else {})})
         for old in art["versions"][:-KEEP]:
             shutil.rmtree(os.path.join(FILES, art["id"], f"v{old['v']}"), ignore_errors=True)

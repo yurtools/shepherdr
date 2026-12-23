@@ -226,7 +226,7 @@ def main():
         return cli(argv[1:])
     if argv[:1] == ["--on"] and len(argv) > 1:
         try:
-            if argv[2:3] in (["review-start"], ["review-check"], ["review-finish"], ["planning"]):
+            if argv[2:3] in (["review-start"], ["review-check"], ["review-finish"], ["planning"], ["_proof-identity"]):
                 raise Fail("Ordinary review runs only from the exact owner-local worker, without --on.")
             if argv[2:3] in (["reboot-inventory"], ["reboot-admission"], ["reboot-control"], ["reboot-ui-state"], ['role-restart']):
                 raise Fail("Reboot inventory uses the installed owner helper through the existing link, not --on.")
@@ -312,6 +312,8 @@ def main():
         g.add_argument("--in", dest="in_", metavar="SPAN", help="start it by itself this long from now: \"6h\", \"90m\", \"2 days\"")
 
     cmd("where", cmd_where, "the task folder and store for a folder", id=False)
+    from .proof import cmd_identity
+    cmd("_proof-identity", cmd_identity, argparse.SUPPRESS)
     c = cmd("list", cmd_list, "list tasks", id=False)
     c.add_argument("--all", action="store_true", help="every folder's tasks on this machine")
     c.add_argument("--read-only", action="store_true", help="read without saving session or progress updates")

@@ -268,7 +268,11 @@ If Worker plan review is on, submit the current revision and wait for the owning
 
 Own the result and its verification. Resolve routine local choices. Escalate shared decisions and material changes with evidence and affected work. Use managed delegation only where the supported workflow preserves ownership, permissions, isolation, and limits.
 
-Keep status current and report meaningful milestones and pending long commands. Run focused checks and identify the inputs and results they cover. Use the assigned temporary folder for disposable work. Publish any evidence needed after completion through the established task evidence or artifact workflow.
+Trace the actual caller and resolve uncertain dependencies against the version in use. Implement the smallest useful functional slice and exercise its normal path as early as authorized. Run the smallest relevant checks and inspect their actual diagnostics. Reuse existing tests and valid evidence. Add a harness or substitute environment only when the assignment or a demonstrated verification gap requires it; simplify or abandon one that obscures the failure.
+
+After a failed correction, collect new evidence or eliminate a plausible cause before another attempt. If attempts stop improving understanding, stop speculative changes and reassess the verified environment and assumptions; escalate a remaining blocker with evidence and the next step. Do not use a fixed retry count.
+
+Keep status current and report meaningful milestones and pending long commands. Record the tested target, inputs, results, uncertainty, and next step for handoff. Use the assigned temporary folder for disposable work. Publish evidence needed after completion through the established task evidence or artifact workflow.
 
 ## Return the result
 
@@ -285,7 +289,7 @@ Read the named plan revision against its linked spec revision or the agreed scop
 
 ## Implementation review
 
-Read the supplied base and head or equivalent before-and-after evidence. Compare the changes with the assignment and agreed contracts. Check correctness, callers, integrations, compatibility, security, and preserved behavior in proportion to the change. Validate evidence against the actual target and run additional targeted read-only checks where available and justified. Return findings to the implementation author.
+Read the supplied base and head or equivalent before-and-after evidence. Compare the changes with the assignment and agreed contracts. Check correctness, callers, integrations, compatibility, security, and preserved behavior in proportion to the change. Match evidence to the actual target, inputs, and requested behavior; reuse valid results and distinguish defects from missing evidence. Run additional targeted read-only checks where available and justified by a concrete gap. Return findings to the implementation author.
 
 ## Final report
 
@@ -296,7 +300,7 @@ PLANNER_MD = """You are the Planner for one planning assignment. Read the owner'
 
 Investigate unknowns that could change scope, design, sequencing, or verification. For each unresolved decision, identify who owns it, what could resolve it, and which work waits. Send changes to requirements or shared commitments to the owning Assistant.
 
-Publish a proportionate plan with the outcome, design choices, tradeoffs, preserved behavior, acceptance criteria, and integration checks. Define bounded assignments with relevant entry points, dependencies, ownership, and a concrete check for each. Identify independent work and choices a Worker can make locally. For an authorized runtime, propose a small end-to-end milestone.
+Publish a proportionate plan with the outcome, design choices, tradeoffs, preserved behavior, acceptance criteria, and integration checks. Define bounded assignments with relevant entry points, dependencies, ownership, and a concrete check for each. Identify independent work and choices a Worker can make locally. For an authorized runtime, propose a small end-to-end milestone, its earliest meaningful check, and evidence of the integrated result.
 
 Use the configured review, fix threshold, proof, and approval policy for the exact plan revision. As author, carry the same managed review attempt through collection and disposition. Publish required corrections as a new revision and resubmit the revision with a recorded Proceed so its approval policy can take effect. Return the plan and spec references, revisions, evidence, review result, approval state, and open decisions to the Assistant. Return control after handoff or while a configured manual gate or an unresolved decision requires action. Keep routine review and resubmission moving within your assignment. The Assistant owns spec approval follow-up, implementation dispatch, and integration.
 """
@@ -304,10 +308,13 @@ Use the configured review, fix threshold, proof, and approval policy for the exa
 ROLE_BODIES = {"worker": WORKER_MD, "reviewer": REVIEWER_MD, "planner": PLANNER_MD}
 PREVIOUS_BODIES = {"worker": OLD_WORKERS, "reviewer": OLD_REVIEWERS, "planner": (PLANNER_MD_BEFORE_TOOLING,)}
 PREVIOUS_DIGESTS = {
-    "worker": OLD_WORKER_DIGESTS | {"ec2fb805958a26cc69f75dea7948c670b6566e5df57d735f17bf6106a8f8ca6c"},
-    "reviewer": {"af29fa5ad07cbc939852ed492dbdc64de9359578ee5e4ff5598ab83d0caf18df"},
+    "worker": OLD_WORKER_DIGESTS | {"ec2fb805958a26cc69f75dea7948c670b6566e5df57d735f17bf6106a8f8ca6c",
+                                    "c610895aa20b74a2de32e8295df77b01933fa9b4d6ccd77a8d09fcdf6f50d8ad"},
+    "reviewer": {"af29fa5ad07cbc939852ed492dbdc64de9359578ee5e4ff5598ab83d0caf18df",
+                 "d97329e977f8f07031b4484ed54b785e6f5dc798f5e614c7e3de1b2029408c87"},
     "planner": {"60c5cf64111109a86a460b8d3e665ef48d6b901b2f1bc26f1e15588da11814f5",
-                "726f6efb50806cae69bded70e4f8fad12cb556b80b8d1a7a33d166803e4a4800"},
+                "726f6efb50806cae69bded70e4f8fad12cb556b80b8d1a7a33d166803e4a4800",
+                "f6f74d4ddb20a82fe5a886d5b915d02e478b4ea0ee8b71c3090c5fb73e0ae8d8"},
 }
 
 FRONT = re.compile(r"\A---[ \t]*\n.*?\n---[ \t]*(?:\n|\Z)", re.S)

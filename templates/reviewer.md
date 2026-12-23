@@ -11,7 +11,7 @@ Read the named plan revision against its linked spec revision or the agreed scop
 
 ## Implementation review
 
-Read the supplied base and head or equivalent before-and-after evidence. Compare the changes with the assignment and agreed contracts. Check correctness, callers, integrations, compatibility, security, and preserved behavior in proportion to the change. Validate evidence against the actual target and run additional targeted read-only checks where available and justified. Return findings to the implementation author.
+Read the supplied base and head or equivalent before-and-after evidence. Compare the changes with the assignment and agreed contracts. Check correctness, callers, integrations, compatibility, security, and preserved behavior in proportion to the change. Match evidence to the actual target, inputs, and requested behavior; reuse valid results and distinguish defects from missing evidence. Run additional targeted read-only checks where available and justified by a concrete gap. Return findings to the implementation author.
 
 ## Final report
 

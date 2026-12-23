@@ -45,3 +45,22 @@ export async function appendTooling(body, invoke, role, space = null, extra = ''
   body = appendInstructions(body, extra);
   return context.tooling.trim() ? `${body.trimEnd()}\n\n${context.tooling.trim()}\n` : body;
 }
+
+// Preview is deliberately separate from the legacy launch fallback: an older
+// helper cannot explain which rows it skipped or validate paths.
+export async function previewTooling(invoke, role, space = null) {
+  if (!INSTRUCTION_ROLES.includes(role)) throw Error('Choose a role to preview.');
+  const id = typeof space === 'string' ? space.split('/').at(-1) : null;
+  let result;
+  try { result = await invoke(['herdr-task', 'instructions', '--role', role, '--tooling-preview', '--json', ...(id ? ['--space', id] : [])]); }
+  catch { throw Error('Execution host unavailable. Try again when it is connected.'); }
+  if (!result || result.code !== 0) {
+    if (result?.code === 2) throw Error('Preview is unsupported by this host’s helper.');
+    throw Error('Preview unavailable on the execution host.');
+  }
+  let data;
+  try { data = JSON.parse(result.stdout); } catch {}
+  if (data?.version !== 1 || !Array.isArray(data.rows) || !Number.isInteger(data.toolingChars))
+    throw Error('Preview is unsupported by this host’s helper.');
+  return data;
+}

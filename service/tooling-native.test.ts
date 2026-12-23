@@ -6,6 +6,7 @@ const space = { id: "project-space", name: "Project", folder: "/project" };
 const theme = new Proxy({}, { get: () => "#000000" });
 let saved = "{}";
 const overlays: unknown[] = [];
+let nativeExec: (...args: any[]) => Promise<any> = async () => ({ code: 1, stdout: "", stderr: "" });
 
 mock.module("gpui-kit", () => fakeGpuiKit());
 mock.module("gpui-base", () => fakeGpuiBase({
@@ -18,7 +19,7 @@ mock.module("herdr", () => fakeHerdr({
   home: () => "/nonexistent-home",
   spaces: () => [space],
   machines: () => [],
-  exec: async () => ({ code: 1, stdout: "", stderr: "" }),
+  exec: (...args: any[]) => nativeExec(...args),
   theme: () => theme,
   openOverlay: (overlay: unknown) => { overlays.push(overlay); },
   readTextFile: async () => saved,
@@ -90,4 +91,41 @@ test("Tooling saves skills at both levels and protects the built-in and inherite
   await click("tooling-remove-2");
   expect(JSON.parse(saved).spaces[space.id]).not.toHaveProperty("tooling");
   expect(JSON.parse(saved).everywhere.tooling).toHaveLength(1);
+});
+
+test('Tooling preview retains the selected role and reports an unavailable helper', async () => {
+  const view = Object.assign(new Settings(), { scope: null, folders: {}, kept: {}, tooling: {} as any });
+  await view.load();
+  const render = () => { built.length = 0; toolingSection(view, theme); };
+  const click = async (id: string) => {
+    render(); const target = byId(id); expect(target).toBeDefined();
+    const work: Promise<unknown>[] = [];
+    dispatch(target, 'on_click', { notify() {}, spawn: (fn: any) => { work.push(fn({ notify() {} })); } });
+    await Promise.all(work);
+  };
+  await click('preview-role-reviewer');
+  await click('tooling-preview');
+  expect(view.tooling.previewRole).toBe('reviewer');
+  expect(view.tooling.previewError).toContain('unavailable');
+  render();
+  expect(byId('tooling-add')).toBeDefined();
+});
+
+
+test('switching roles discards an earlier native preview response', async () => {
+  let resolve!: (value: any) => void;
+  nativeExec = () => new Promise(done => { resolve = done; });
+  const view = Object.assign(new Settings(), { scope: null, folders: {}, kept: {}, tooling: {} as any });
+  await view.load();
+  const render = () => { built.length = 0; toolingSection(view, theme); };
+  const work: Promise<unknown>[] = [];
+  const click = (id: string) => { render(); dispatch(byId(id)!, 'on_click', { notify() {}, spawn: (fn: any) => { work.push(fn({ notify() {} })); } }); };
+  try {
+    click('tooling-preview');
+    click('preview-role-reviewer');
+    resolve({ code: 0, stdout: JSON.stringify({ version: 1, rows: [], toolingChars: 123 }) });
+    await Promise.all(work);
+    expect(view.tooling.previewRole).toBe('reviewer');
+    expect(view.tooling.previewResult).toBeNull();
+  } finally { nativeExec = async () => ({ code: 1, stdout: '', stderr: '' }); }
 });

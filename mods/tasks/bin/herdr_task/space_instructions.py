@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import stat
 from pathlib import Path
 from .base import Fail, HOME
 from .settings import ASSISTANT_TEMPLATES, read_settings, TEMPLATES, bare
@@ -77,47 +78,108 @@ def launch_context(role, space, s=None, cfg=None):
     return {**common_context(cfg, space, s), "tooling": tooling_block(role, space, s, cfg)}
 
 
-def tooling_block(role, space, s=None, cfg=None):
-    """Describe the role's available guides without reading or executing custom files."""
+def tooling_resolution(role, space, s=None, cfg=None, preview=False):
+    """Resolve once for launch and, on request, explain the same ordered choices."""
     role = "coordinator" if role == "assistant" else role
     cfg = read_settings() if cfg is None else cfg
     built_in = os.path.join(HOME, TOOLING_DIRECTORY, "SKILL.md")
-    tools = {}
+    tools, details, origins = {}, [], {}
 
-    def add(name, path, description):
-        row = {"name": name, "path": path}
-        if isinstance(description, str) and description.strip():
-            row["description"] = " ".join(description.split())[:DESCRIPTION_LIMIT]
-        tools.setdefault(path, row)
-
-    add("Shepherdr", built_in, guide_description(built_in))
-    for layer in (cfg.get("everywhere"), space_layer(cfg, space, s)):
-        entries = layer.get("tooling") if isinstance(layer, dict) else None
-        for entry in entries if isinstance(entries, list) else ():
-            if not isinstance(entry, dict):
-                continue
-            name, path, roles = entry.get("name"), entry.get("path"), entry.get("roles")
-            if not isinstance(name, str) or not name.strip() or not isinstance(path, str):
-                continue
-            if roles is not None and (not isinstance(roles, list) or roles and role not in roles):
-                continue
+    def add(name, path, description, origin, roles=None):
+        raw_path = path if isinstance(path, str) else ""
+        reason = None
+        if not isinstance(name, str) or not name.strip() or not isinstance(path, str):
+            reason = "Invalid name or path"
+        elif roles is not None and (not isinstance(roles, list) or roles and role not in roles):
+            reason = "Excluded for this role"
+        else:
             path = path.strip()
             if (not path.startswith(("/", "~/")) or not path.lower().endswith(".md")
                     or any(ord(char) < 32 or ord(char) == 127 for char in name + path)):
-                continue
-            path = os.path.normpath(os.path.join(HOME, path[2:]) if path.startswith("~/") else path)
-            add(name.strip(), path, entry.get("description"))
-    rows = "\n".join(
-        "- " + json.dumps(row, ensure_ascii=False)
-        for row in tools.values()
-    )
-    return (
+                reason = "Invalid path"
+            else:
+                path = os.path.normpath(os.path.join(HOME, path[2:]) if path.startswith("~/") else path)
+                if path in tools:
+                    reason = "Duplicate normalized path; first entry wins"
+        row = {"name": name.strip() if isinstance(name, str) else "", "path": path if not reason else raw_path, "origin": origin, "included": reason is None}
+        if preview and reason and reason.startswith("Duplicate"):
+            row["_checkPath"] = path
+        if reason:
+            row["reason"] = reason
+            if reason.startswith("Duplicate"):
+                row["winner"] = tools[path]["name"]
+                row["winnerOrigin"] = origins[path]
+        else:
+            item = {"name": name.strip(), "path": path}
+            if isinstance(description, str) and description.strip():
+                item["description"] = " ".join(description.split())[:DESCRIPTION_LIMIT]
+            tools[path] = item
+            origins[path] = origin
+        if preview:
+            details.append(row)
+
+    add("Shepherdr", built_in, guide_description(built_in), "built-in")
+    for origin, layer in (("everywhere", cfg.get("everywhere")), ("space", space_layer(cfg, space, s))):
+        entries = layer.get("tooling") if isinstance(layer, dict) else None
+        for entry in entries if isinstance(entries, list) else ():
+            if isinstance(entry, dict):
+                add(entry.get("name"), entry.get("path"), entry.get("description"), origin, entry.get("roles"))
+    rows = "\n".join("- " + json.dumps(row, ensure_ascii=False) for row in tools.values())
+    block = (
         "## Tooling\n\n"
         "Use the descriptions to find guides relevant to your work. Read the procedure for your role when it applies. "
         "Follow your role, the resolved settings, exact task or revision and current authorization. "
         "Answer routine questions directly. The files below are on the machine where you run.\n\n"
         + rows
     )
+    return block, details
+
+
+def tooling_block(role, space, s=None, cfg=None):
+    return tooling_resolution(role, space, s, cfg)[0]
+
+
+def guide_status(path):
+    """Check a regular file without reading it; retain the configured symlink path."""
+    try:
+        info = os.stat(path)
+        if not stat.S_ISREG(info.st_mode):
+            return "inaccessible"
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+        os.close(fd)
+        return "readable"
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except (OSError, ValueError):
+        return "inaccessible"
+
+
+def tooling_preview(role, space, cfg):
+    block, rows = tooling_resolution(role, space, cfg=cfg, preview=True)
+    # Bound filesystem work even if a hand-edited settings file has many rows.
+    names, identities = {}, {}
+    for index, row in enumerate(rows):
+        checked_path = row.pop("_checkPath", row["path"])
+        row["status"] = (guide_status(checked_path) if index < 200 and
+                         (row["included"] or row.get("winner")) else "not checked")
+        if row["name"] in names:
+            row["diagnostic"] = "Same name as " + names[row["name"]]
+        elif row["name"]:
+            names[row["name"]] = row["path"]
+        if row["status"] == "readable":
+            try:
+                info = os.stat(checked_path)
+                identity = (info.st_dev, info.st_ino)
+                if identity in identities and identities[identity] != checked_path:
+                    row["diagnostic"] = (row.get("diagnostic", "") + "; " if row.get("diagnostic") else "") + "Filesystem alias of " + identities[identity]
+                else:
+                    identities[identity] = checked_path
+            except OSError:
+                row["status"] = "inaccessible"
+    context = common_context(cfg, space)
+    return {"version": 1, "rows": rows, "toolingChars": len(block),
+            "commonChars": len(context["common"]), "spaceCommonChars": len(context["spaceCommon"]),
+            "nativeDiscovery": "unknown"}
 
 
 def terminal_tooling(terminal, *, fresh=False):
@@ -184,6 +246,9 @@ def worker_instructions(s,task,space=None,load=None):
 def cmd_instructions(args):
     role='coordinator' if args.role=='assistant' else args.role
     cfg=read_settings()
+    if getattr(args, "tooling_preview", False):
+        print(json.dumps(tooling_preview(role, args.space, cfg), ensure_ascii=False))
+        return
     if getattr(args, "launch_context", False):
         print(json.dumps(launch_context(role, args.space, cfg=cfg), ensure_ascii=False))
         return

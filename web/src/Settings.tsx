@@ -699,14 +699,35 @@ type SaveSetting = (key: string, value: string | null) => Promise<boolean | unde
 const toolingRoles = ST.ROLES as { id: string; title: string }[]
 const allToolingRoles = toolingRoles.map((role) => role.id)
 
-function ToolingPage({ entries, everywhere, phone, set, refused, clear }: {
+function ToolingPage({ entries, everywhere, level, phone, set, refused, clear }: {
   entries: ToolingRow[]
+  level: string
   everywhere: boolean
   phone: boolean
   set: SaveSetting
   refused: (key: string) => string | undefined
   clear: (key: string) => void
 }) {
+  const snap = useSnap()
+  const selectedPlace = level === 'all' ? null : snap?.places.find(place => place.id === level)
+  const previewHost = level === 'all' ? 'This machine' : selectedPlace ? (selectedPlace.machine || 'This machine') : 'Unknown'
+  const [previewRole, setPreviewRole] = useState('worker')
+  const [preview, setPreview] = useState<any>(null)
+  const [previewError, setPreviewError] = useState('')
+  const [previewBusy, setPreviewBusy] = useState(false)
+  const previewRequest = useRef(0)
+  useEffect(() => () => { previewRequest.current++ }, [])
+  const runPreview = async () => {
+    const request = ++previewRequest.current
+    setPreviewBusy(true); setPreviewError(''); setPreview(null)
+    try {
+      const result = await act({ type: 'tooling-preview', role: previewRole, ...(level !== 'all' ? { place: level } : {}) } as never) as any
+      if (request !== previewRequest.current) return
+      if (!result?.ok) throw new Error(result?.error || 'Preview unavailable.')
+      setPreview(result)
+    } catch (error) { if (request === previewRequest.current) setPreviewError(error instanceof Error ? error.message : 'Preview unavailable.') }
+    finally { if (request === previewRequest.current) setPreviewBusy(false) }
+  }
   const [name, setName] = useState('')
   const [path, setPath] = useState('')
   const [description, setDescription] = useState('')
@@ -723,6 +744,7 @@ function ToolingPage({ entries, everywhere, phone, set, refused, clear }: {
     clear('tooling.edit')
     clear('tooling.remove')
     setBusy(true)
+    previewRequest.current++; setPreview(null); setPreviewBusy(false)
     try { return await set(`tooling.${op}`, value) }
     finally { setBusy(false) }
   }
@@ -738,6 +760,25 @@ function ToolingPage({ entries, everywhere, phone, set, refused, clear }: {
   }
 
   return <>
+    <section className="flex flex-col gap-2" aria-label="Preview next launch">
+      <h3 className="font-medium">Preview next launch</h3>
+      <Small>Execution host: {previewHost}. Uses this Settings scope. Saved changes apply to new launches.</Small>
+      <label className="flex flex-col gap-1 text-sm">Role
+        <select className={input} value={previewRole} onChange={event => { previewRequest.current++; setPreviewRole(event.target.value); setPreview(null); setPreviewError(''); setPreviewBusy(false) }}>
+          {toolingRoles.map(role => <option key={role.id} value={role.id}>{role.title}</option>)}
+        </select>
+      </label>
+      <div><Ghost type="button" disabled={previewBusy} onClick={() => void runPreview()}>{previewBusy ? 'Checking…' : 'Preview Tooling'}</Ghost></div>
+      {previewError ? <Small role="status" className="text-need-fg!">{previewError}</Small> : null}
+      {preview ? <div className="flex flex-col gap-2" role="status">
+        <Small>Execution host: {preview.host} · Tooling: {preview.preview.toolingChars} characters · Common: {preview.preview.commonChars} · Space common: {preview.preview.spaceCommonChars}</Small>
+        <Small>Native discovery: unknown. Guide contents and token costs are separate.</Small>
+        {preview.preview.rows.map((row: any, index: number) => <div key={index} className="flex flex-col text-sm">
+          <span>{row.name} · {row.origin} · {row.included ? 'Included' : row.reason} · {row.status}{row.winner ? ` · Winner: ${row.winner} (${row.winnerOrigin})` : ''}{row.diagnostic ? ` · ${row.diagnostic}` : ''}</span>
+          <Small className="[overflow-wrap:anywhere]">{row.path}</Small>
+        </div>)}
+      </div> : null}
+    </section>
     <dl className={phone ? card : undefined}>
       {entries.map(({ source, ...entry }) => (
         <div key={`${source}:${entry.path}`} className={rowLook(phone)}>
@@ -872,7 +913,7 @@ function PageBody({ page, phone, set, refused, clear, hint }: { page: Page; phon
       {page.vault && page.level ? <SecretsPage level={page.level} page={page} phone={phone} /> : null}
       {page.name === ST.TELEGRAM.title ? <TelegramSettings space={page.level === 'all' ? undefined : page.level} /> : null}
       {page.View ? <page.View phone={phone} /> : null}
-      {page.tooling ? <ToolingPage entries={page.tooling} everywhere={page.level === 'all'} phone={phone} set={set} refused={refused} clear={clear} /> : null}
+      {page.tooling ? <ToolingPage key={page.level} entries={page.tooling} level={page.level ?? 'all'} everywhere={page.level === 'all'} phone={phone} set={set} refused={refused} clear={clear} /> : null}
       {page.name === 'Agents' && page.level === 'all' ? <button type="button" className="text-sm text-accent" onClick={()=>setUI({settings:{section:0,agentManager:true}})}>Manage agent profiles…</button> : null}
       {page.name === 'Agents' && page.level ? <ApprovalSettings key={page.level} level={page.level} roleKey={JSON.stringify(page.rows.filter(r=>r.agent).map(r=>r.agent?.sel))} /> : null}
       {groups.map(({ name, rows }, g) => {

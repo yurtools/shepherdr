@@ -1,6 +1,9 @@
 import { div } from "gpui-kit";
 import { h_flex, Input, InputState, v_flex } from "gpui-base";
-import { home, openOverlay } from "herdr";
+import { home, openOverlay, exec } from "herdr";
+import { spaces } from "./live.js";
+import { machineOfSpace } from "./coordinator.js";
+import { previewTooling } from "./core/instructions.js";
 import { ROLES, TOOLING, toolingEntry, toolingRows } from "./core/settings.js";
 import { button, RADIUS, TEXT } from "./ui.js";
 
@@ -31,6 +34,7 @@ function change(view, state, scope, entry, operation, cx, previous = entry) {
       });
       if (!ok) throw Error("Tooling settings could not be saved. Try again.");
       state.edit = null;
+      state.previewResult = null; state.previewGeneration = (state.previewGeneration ?? 0) + 1; state.previewBusy = false;
     } catch (error) {
       state.error = error.message;
     } finally {
@@ -121,12 +125,54 @@ function guideLinks(t) {
   return v_flex().gap(2).child(hint(t, "View or edit guide")).child(links);
 }
 
+function previewButton(id, label, options, t) {
+  const { disabled, onClick } = options;
+  return button(id, label, options).accessibility_label(label)
+    .when(!disabled, el => el.tab_stop(true).focus(s => s.border_1().border_color(t.accent))
+      .on_key_down((event, cx) => {
+        if (["enter", "space", " "].includes(event.key)) { cx.stop_propagation(); onClick(event, cx); cx.notify(); }
+      }));
+}
+
+function preview(view, state, t) {
+  const role = state.previewRole ?? "worker";
+  const scope = view.scope;
+  const selected = scope ? spaces().find(s => s.id === scope) : null;
+  const machine = selected?.machine ?? (scope?.includes("/") ? machineOfSpace(scope) : null);
+  const choose = h_flex().gap(6).flex_wrap().children(ROLES.map(r => previewButton(`preview-role-${r.id}`, role === r.id ? `✓ ${roleLabel(r)}` : roleLabel(r), {
+    kind: role === r.id ? "secondary" : "plain", onClick: (_e, cx) => { state.previewRole = r.id; state.previewResult = null; state.previewError = ""; state.previewGeneration = (state.previewGeneration ?? 0) + 1; state.previewBusy = false; cx.notify(); },
+  }, t)));
+  const start = (_e, cx) => {
+    if (scope && !selected && !machine) { state.previewError = "This Space is unavailable."; cx.notify(); return; }
+    const generation = state.previewGeneration = (state.previewGeneration ?? 0) + 1;
+    state.previewBusy = true; state.previewError = ""; state.previewResult = null; cx.notify();
+    cx.spawn(async cx => {
+      try {
+        const result = await previewTooling(argv => exec(argv[0], argv.slice(1), { on: machine, timeout: 5000 }), role, scope);
+        if (view.tooling === state && view.scope === scope && state.previewGeneration === generation) state.previewResult = result;
+      } catch (error) { if (view.tooling === state && view.scope === scope && state.previewGeneration === generation) state.previewError = error.message; }
+      finally { if (view.tooling === state && state.previewGeneration === generation) { state.previewBusy = false; cx.notify(); } }
+    });
+  };
+  const result = state.previewResult;
+  return v_flex().gap(6).pt(16)
+    .child(hint(t, `Preview next launch · ${scope ? view.scopeName(scope) : "Everywhere"} · ${machine ?? "This machine"}`))
+    .child(hint(t, "Role")) .child(choose)
+    .child(previewButton("tooling-preview", state.previewBusy ? "Checking…" : "Preview Tooling", { kind: "secondary", disabled: state.previewBusy, onClick: start }, t))
+    .when(Boolean(state.previewError), el => el.child(hint(t, state.previewError)))
+    .when(Boolean(result), el => el
+      .child(hint(t, `Tooling: ${result.toolingChars} characters · Common: ${result.commonChars} · Space common: ${result.spaceCommonChars}`))
+      .child(hint(t, "Native discovery: unknown. Guide contents and token costs are separate. Saved changes apply to new launches."))
+      .children(result.rows.map(row => v_flex().gap(2).child(hint(t, `${row.name} · ${row.origin} · ${row.included ? "Included" : row.reason} · ${row.status}${row.winner ? ` · Winner: ${row.winner} (${row.winnerOrigin})` : ""}${row.diagnostic ? ` · ${row.diagnostic}` : ""}`)).child(hint(t, row.path)))));
+}
+
 export function toolingSection(view, t) {
   const state = view.tooling;
   const scope = view.scope;
   return v_flex()
     .child(view.title(t, "Tooling"))
     .child(hint(t, TOOLING.description))
+    .child(preview(view, state, t))
     .children(toolingRows(view.cfg, scope).map(({ source, ...entry }, index) => {
       const own = source === (scope ? "space" : "everywhere");
       const origin = source === "built-in" ? "Built in" : own ? (scope ? "This space" : "Everywhere") : "Inherited from Everywhere";

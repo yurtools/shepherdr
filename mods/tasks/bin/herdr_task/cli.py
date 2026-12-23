@@ -279,6 +279,7 @@ def main():
     instructions_mode.add_argument('--extra-only',action='store_true')
     instructions_mode.add_argument('--tooling-only', action='store_true')
     instructions_mode.add_argument('--launch-context', action='store_true')
+    instructions_mode.add_argument('--tooling-preview', action='store_true')
 
     def notes_opts(c):
         c.add_argument("--start-notes", help="this task's own \"When a task starts\" notes, replacing the folder's (\"\": the folder's)")

@@ -1,3 +1,4 @@
+import { previewTooling } from '../core/instructions.js';
 import { readRoleCatalog } from "./role-catalog.ts";
 import { catalogCommand, readAgentCatalog, resolveAgentCatalog } from "./agent-catalog.ts";
 import { webFeatures, requireWebFeatures } from "./web-features.ts";
@@ -700,6 +701,16 @@ async function doAction(body: any): Promise<Response> {
   if (body?.type === "template" && typeof body.role === "string") {
     try { return json({ ok: true, text: settings.template(body.role, typeof body.text === "string" ? body.text : undefined) }); }
     catch (err) { return json({ ok: false, error: (err as Error).message }); }
+  }
+  if (body?.type === "tooling-preview") {
+    try {
+      const level = typeof body.place === "string" ? body.place : "all";
+      const sp = level === "all" ? null : model.spaceById(level);
+      if (level !== "all" && !sp) throw new Error("This Space is unavailable.");
+      if (sp?.machine && offList().includes("machines")) throw new Error("Execution host unavailable.");
+      const preview = await previewTooling((argv: string[]) => exec(hub, argv, sp?.machine ?? null, 5), body.role, sp?.id ?? null);
+      return json({ ok: true, preview, host: sp?.machine ?? "This machine" });
+    } catch (err) { return json({ ok: false, error: (err as Error).message }); }
   }
   if (body?.type === "tooling-guide" && typeof body.page === "string") {
     try {

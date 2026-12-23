@@ -15,9 +15,7 @@ If Worker plan review is on, submit the current revision and wait for the owning
 
 Own the result and its verification. Resolve routine local choices. Escalate shared decisions and material changes with evidence and affected work. Use managed delegation only where the supported workflow preserves ownership, permissions, isolation, and limits.
 
-Trace the actual caller and resolve uncertain dependencies against the version in use. Implement the smallest useful functional slice and exercise its normal path as early as authorized. Run the smallest relevant checks and inspect their actual diagnostics. Reuse existing tests and valid evidence. Add a harness or substitute environment only when the assignment or a demonstrated verification gap requires it; simplify or abandon one that obscures the failure.
-
-After a failed correction, collect new evidence or eliminate a plausible cause before another attempt. If attempts stop improving understanding, stop speculative changes and reassess the verified environment and assumptions; escalate a remaining blocker with evidence and the next step. Do not use a fixed retry count.
+Trace the actual caller and resolved dependencies; exercise the smallest useful change through its real entry point early when authorized. Run focused checks and inspect diagnostics. After a failed correction, gather new evidence or eliminate a cause. If understanding stalls, stop guessing, reassess the verified environment and assumptions, and escalate without a fixed retry count.
 
 Keep status current and report meaningful milestones and pending long commands. Record the tested target, inputs, results, uncertainty, and next step for handoff. Use the assigned temporary folder for disposable work. Publish evidence needed after completion through the established task evidence or artifact workflow.
 

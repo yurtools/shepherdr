@@ -268,9 +268,7 @@ If Worker plan review is on, submit the current revision and wait for the owning
 
 Own the result and its verification. Resolve routine local choices. Escalate shared decisions and material changes with evidence and affected work. Use managed delegation only where the supported workflow preserves ownership, permissions, isolation, and limits.
 
-Trace the actual caller and resolve uncertain dependencies against the version in use. Implement the smallest useful functional slice and exercise its normal path as early as authorized. Run the smallest relevant checks and inspect their actual diagnostics. Reuse existing tests and valid evidence. Add a harness or substitute environment only when the assignment or a demonstrated verification gap requires it; simplify or abandon one that obscures the failure.
-
-After a failed correction, collect new evidence or eliminate a plausible cause before another attempt. If attempts stop improving understanding, stop speculative changes and reassess the verified environment and assumptions; escalate a remaining blocker with evidence and the next step. Do not use a fixed retry count.
+Trace the actual caller and resolved dependencies; exercise the smallest useful change through its real entry point early when authorized. Run focused checks and inspect diagnostics. After a failed correction, gather new evidence or eliminate a cause. If understanding stalls, stop guessing, reassess the verified environment and assumptions, and escalate without a fixed retry count.
 
 Keep status current and report meaningful milestones and pending long commands. Record the tested target, inputs, results, uncertainty, and next step for handoff. Use the assigned temporary folder for disposable work. Publish evidence needed after completion through the established task evidence or artifact workflow.
 
@@ -309,7 +307,8 @@ ROLE_BODIES = {"worker": WORKER_MD, "reviewer": REVIEWER_MD, "planner": PLANNER_
 PREVIOUS_BODIES = {"worker": OLD_WORKERS, "reviewer": OLD_REVIEWERS, "planner": (PLANNER_MD_BEFORE_TOOLING,)}
 PREVIOUS_DIGESTS = {
     "worker": OLD_WORKER_DIGESTS | {"ec2fb805958a26cc69f75dea7948c670b6566e5df57d735f17bf6106a8f8ca6c",
-                                    "c610895aa20b74a2de32e8295df77b01933fa9b4d6ccd77a8d09fcdf6f50d8ad"},
+                                    "c610895aa20b74a2de32e8295df77b01933fa9b4d6ccd77a8d09fcdf6f50d8ad",
+                                    "03ff564a49f73a4b7477c8faa65c7e829ec1472b068637c36a925105fc5ed642"},
     "reviewer": {"af29fa5ad07cbc939852ed492dbdc64de9359578ee5e4ff5598ab83d0caf18df",
                  "d97329e977f8f07031b4484ed54b785e6f5dc798f5e614c7e3de1b2029408c87"},
     "planner": {"60c5cf64111109a86a460b8d3e665ef48d6b901b2f1bc26f1e15588da11814f5",

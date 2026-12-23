@@ -28,7 +28,7 @@ class PromptFeedback(unittest.TestCase):
                 self.assertEqual('Custom worker.' in text, role == 'worker')
                 self.assertIn('## Tooling', text)
                 if role == 'worker':
-                    for phrase in ('actual caller', 'actual diagnostics', 'new evidence', 'next step'):
+                    for phrase in ('actual caller', 'inspect diagnostics', 'new evidence', 'next step'):
                         self.assertIn(phrase, text)
                 if role == 'reviewer':
                     self.assertIn('distinguish defects from missing evidence', text)
@@ -48,6 +48,9 @@ class PromptFeedback(unittest.TestCase):
                 'Match evidence to the actual target, inputs, and requested behavior; reuse valid results and distinguish defects from missing evidence. Run additional targeted read-only checks where available and justified by a concrete gap.',
                 'Validate evidence against the actual target and run additional targeted read-only checks where available and justified.'),
         }
+        # The first YEF-1 default also migrates if it was saved without edits.
+        current_feedback = templates.WORKER_MD.split("Trace the actual caller", 1)[1].split("\n\nKeep status current", 1)[0]
+        previous_worker = templates.WORKER_MD.replace("Trace the actual caller" + current_feedback, 'Trace the actual caller and resolve uncertain dependencies against the version in use. Implement the smallest useful functional slice and exercise its normal path as early as authorized. Run the smallest relevant checks and inspect their actual diagnostics. Reuse existing tests and valid evidence. Add a harness or substitute environment only when the assignment or a demonstrated verification gap requires it; simplify or abandon one that obscures the failure.\n\nAfter a failed correction, collect new evidence or eliminate a plausible cause before another attempt. If attempts stop improving understanding, stop speculative changes and reassess the verified environment and assumptions; escalate a remaining blocker with evidence and the next step. Do not use a fixed retry count.')
         with tempfile.TemporaryDirectory() as directory, tempfile.TemporaryDirectory() as old_dir:
             with patch.object(templates, 'TEMPLATES', directory), patch.object(templates, 'OLD_INSTRUCTIONS', old_dir):
                 for role, prior in previous.items():
@@ -60,3 +63,6 @@ class PromptFeedback(unittest.TestCase):
                     self.assertIn('Personal instruction.', path.read_text())
                     path.unlink()
                     self.assertEqual(templates.instructions(role), templates.ROLE_BODIES[role].strip())
+                path = Path(directory, 'worker.md')
+                path.write_text(templates.TEMPLATE_HEADS['worker'] + previous_worker)
+                self.assertEqual(templates.instructions('worker'), templates.WORKER_MD.strip())

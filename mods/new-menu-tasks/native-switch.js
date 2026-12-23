@@ -35,6 +35,14 @@ const active = r => r.phase === "queued" || r.phase === "running";
 const modes = ["chat", "terminal"];
 const location = (p, ss) => unique(ss.filter(s => s.tabs.some(t => t.id === p?.tab)));
 const selection = f => f && [f.space, f.tab, f.pane];
+// A visible tab can have no keyboard-focused model pane. An explicit
+// presentation click still has a target, unlike an implicit keep or a key.
+function presentationSelection(f, ss) {
+  if (f) return [f.space, f.tab, f.pane ?? null];
+  const space = unique((ss ?? spaces()).filter(s => s.active));
+  const tab = unique(space?.tabs.filter(t => t.active) ?? []);
+  return tab ? [space.id, tab.id, null] : null;
+}
 const companionRows = () => shared("workspace.companions") ?? {};
 
 // Only identity metadata; never store full argv, prompts, transcripts or env.
@@ -171,30 +179,34 @@ export function requestNativeSwitch(expected, mode, { key = false, observed = nu
   const live = switchSource(expected.pane);
   const old = journal()[expected.owner.address];
   if (!same(live, expected)) fail("That view changed. Click its current switch again.");
+  const retry = old && same([old.owner.created, old.owner.pid], [expected.owner.created, expected.owner.pid]);
+  const pointer = !key && !!expected.presentation && (!retry || !!old.presentation);
   const f = focused();
-  if (!f || f.space !== expected.space || f.tab !== expected.tab || !f.pane ||
-      (key && f.pane !== expected.pane)) fail("Select the original view and retry the switch.");
+  const selected = pointer ? presentationSelection(f) : selection(f);
+  if (!selected || selected[0] !== expected.space || selected[1] !== expected.tab ||
+      (!pointer && !selected[2]) || (key && selected[2] !== expected.pane))
+    fail("Select the original view and retry the switch.");
   if (Object.values(journal()).some(active)) {
     if (old && active(old)) return false; // repeated press on the in-flight owner
     fail("Another view switch is still being verified. Retry when it settles.");
   }
-  if (old && same([old.owner.created, old.owner.pid], [expected.owner.created, expected.owner.pid])) {
+  if (retry) {
     if (old.presentation) {
       // A lost reply is reconciled by its exact native receipt. Never issue a
       // second create or apply a new intent over an uncertain one.
-      write({ ...old, phase: "queued", retry: true, attempt: randomUUID(), queuedAt: Date.now(), selection: selection(f) });
+      write({ ...old, phase: "queued", retry: true, attempt: randomUUID(), queuedAt: Date.now(), selection: selected, pointer });
       return true;
     }
     if (![old.pane, old.replacement].includes(expected.pane))
       fail("A switch of this agent is unresolved. Retry from one of its surviving views.");
-    write({ ...old, phase: "queued", retry: true, attempt: randomUUID(), queuedAt: Date.now(), selection: selection(f) });
+    write({ ...old, phase: "queued", retry: true, attempt: randomUUID(), queuedAt: Date.now(), selection: selected });
     return true;
   }
   // An obsolete record cannot authorize work on a new terminal lifetime.
   if (!old && Object.keys(journal()).length >= 16)
     fail("Too many unresolved switches. Reconcile one of the surviving views first.");
   write({ ...expected, modeTo: mode, nonce: randomUUID(), attempt: randomUUID(), phase: "queued", queuedAt: Date.now(),
-    selection: selection(f), observed, placement: null, replacement: null, retirement: null });
+    selection: selected, ...(pointer ? { pointer } : {}), observed, placement: null, replacement: null, retirement: null });
   return true;
 }
 
@@ -218,7 +230,7 @@ export function switchPending(pane) {
 
 // Controller-only helpers. Keep host IO and the completion loop in the
 // persistent mod, so a recreated pane header does not load that machinery.
-export const switchState = { same, unique, fail, journal, active, location, selection,
+export const switchState = { same, unique, fail, journal, active, location, selection, presentationSelection,
   companionRows, stamp, agrees, ownerMatches, lifetime, ownerKeys, shape, featureStamp, position,
   slotStamp, extraStamp, extraOwner, featureFor, write, remove, presentations, rememberPresentation };
 

@@ -7,6 +7,10 @@ import { historyHost } from './chat-preparation.test';
 import { model } from '../test/fixtures/chat-presentation';
 import { columnEdges, innerOf, PERMISSION_GAP, PERMISSION_HEIGHT } from '../mods/chat/permission-layout.js';
 
+const stripsSource = readFileSync(new URL('../mods/chat/strips.js', import.meta.url), 'utf8')
+  .replace(/^import .*\n/gm, '').replace(/^export \{.*\n/gm, '').replace(/^export /gm, '');
+const strips = new Function('innerOf', stripsSource + '\nreturn {sig,hit,innerOf};')(innerOf);
+
 // Use the real card implementations. Only native input/keyboard handles and
 // secret storage are inert; no Chat init, permission delivery or vault is run.
 function cards() {
@@ -87,9 +91,96 @@ test('long detail Show all and single-question Other readiness refresh without r
   const box = h.rows('single').find((s: any) => s.key === 'q0-box').state;
   expect(h.rows('single').find((s: any) => s.key === 'submit').ctls[0].disabled).toBe(true);
   box.change('Typed words', h.cx); const old = h.v.history.snapshot; h.request();
-  expect(h.v.history.snapshot).toBe(old); h.drain();
+  expect(h.v.history.snapshot).toBe(old); expect(h.jobs).toHaveLength(0);
   expect(h.rows('single').find((s: any) => s.key === 'q0-box').state).toBe(box);
   expect(h.rows('single').find((s: any) => s.key === 'submit').ctls[0].disabled).toBe(false);
+});
+
+test('a native choice and Submit stay clickable through an unrelated conversation refresh', () => {
+  const h = host(undefined, undefined, {strips}), ask = question('single');
+  ask.words.questions.length = 1;
+  bindQuestion(ask);
+  Object.assign(ask, {sourceAddress:h.v.addr, sourceEpoch:h.v.readEpoch});
+  h.v.asks = [ask]; h.v.cardW = new Map(); h.update();
+  const inner = innerOf(columnEdges(h.v.width, h.v.column()));
+  const painted = new Map([['authority', h.v.decisionRevision]]);
+  const initial = h.v.history.snapshot, option = initial.rows.find((r:any) => r.ask === ask && r.s.key === 'q0-0');
+  down(h, initial, inner.right - 3, 1, h.v.width, painted);
+  h.v.conv = {items: [...h.v.conv.items, {kind:'agent', id:'append', text:'Another message'}]};
+  h.update();
+  const current = h.v.history.snapshot;
+  expect(current).not.toBe(initial);
+  h.v.historyRowClick(initial, option.id, h.cx, initial.sizes, painted);
+  expect(h.rows(ask.id).find((s:any) => s.key === 'q0-0').on).toBe(true);
+  const submit = actionRow(current, ask, 'Submit');
+  expect(submit.s.ctls[0].disabled).toBe(false);
+  h.request(); expect(h.jobs).toHaveLength(0);
+  down(h, current, inner.right - 40, 1, h.v.width, painted);
+  h.v.asks = [{...ask}]; h.update();
+  h.v.historyRowClick(current, submit.id, h.cx, current.sizes, painted);
+  expect(h.f.sent).toHaveLength(0);
+  const fresh = h.v.history.snapshot;
+  down(h, fresh, inner.right - 40, 1, h.v.width, painted);
+  h.v.historyRowClick(fresh, submit.id, h.cx, fresh.sizes, painted);
+  expect(h.f.sent).toHaveLength(1);
+  expect(JSON.parse(h.f.sent[0][1]).hookSpecificOutput.decision.updatedInput.answers).toEqual({'First choice':'First'});
+});
+
+test('the final multi-select or custom answer has a visible route to review and submit', () => {
+  for (const multi of [true, false]) {
+    const h = host(), ask = h.own, owner = h.v.cards;
+    ask.words.questions[1].multi = multi;
+    ask.words.questions[1].options = [{name:'Standard'}, {name:'Alternate'}];
+    bindQuestion(ask);
+    owner.pick(ask, 0, 0); h.update();
+    const review = () => h.rows(ask.id).find((s:any) => s.key === 'next1').ctls[0];
+    expect(review().label).toBe('Review answers'); expect(review().disabled).toBe(true);
+    if (multi) owner.pick(ask, 1, 0);
+    else {
+      owner.openOther(ask, 1, h.cx); h.update();
+      h.rows(ask.id).find((s:any) => s.key === 'q1-box').state.change('Custom', h.cx);
+    }
+    expect(review().disabled).toBe(false);
+    review().fn(); h.update();
+    expect(h.rows(ask.id).find((s:any) => s.key === 'review1').answer).toBe(multi ? 'Standard' : 'Custom');
+    owner.key(ask, {key:'enter'}, {...h.cx, stop_propagation() {}});
+    expect(h.f.sent).toHaveLength(1);
+  }
+});
+
+function bindQuestion(ask: ReturnType<typeof question>) {
+  ask.req = {tool_name:'AskUserQuestion', tool_input:{questions:ask.words.questions.map(q => ({
+    question:q.text, header:q.text, multiSelect:q.multi, options:q.options.map(o => ({label:o.name, description:o.name})),
+  }))}};
+}
+
+test('a hook question shows Sending immediately, blocks duplicate Submit and preserves answers on failure', async () => {
+  const deliveries: string[] = [], errors: string[] = [];
+  const h = host(undefined, undefined, {answerAsk: async (_dir:any, _id:string, reply:string) => deliveries.push(reply),
+    toast: ({body}:any) => errors.push(body), setShared: () => {}});
+  const ask = question('single'); ask.words.questions.length = 1; bindQuestion(ask);
+  Object.assign(ask, {sourceAddress:h.v.addr, sourceEpoch:h.v.readEpoch});
+  h.v.asks = [ask]; h.v.wasks = [];
+  const owner = h.v.cards;
+  owner.host.retainDraft = true;
+  owner.host.sending = (a:any) => h.v.questionAnswers?.has(h.v.humanQuestionKey(a));
+  owner.host.reply = (a:any, text:string, cx:any) => h.v.submitHumanQuestion(a,text,'Answered',cx,false);
+  h.v.readRequests = async () => {};
+  let fail!: (error:Error) => void, attempts = 0;
+  h.v.verifyAskDecision = () => ++attempts === 1 ? new Promise((_resolve, reject) => {fail = reject;}) : Promise.resolve({});
+  h.update();
+  const plan = h.v.history.snapshot, submit = actionRow(plan,ask,'Submit').s.ctls[0];
+  owner.pick(ask,0,0);
+  submit.fn(h.cx);
+  expect(submit.label).toBe('Sending…'); expect(submit.disabled).toBe(true);
+  submit.fn(h.cx); expect(attempts).toBe(1);
+  h.request(); expect(h.v.history.snapshot).toBe(plan); expect(h.jobs).toHaveLength(0);
+  fail(new Error('Request changed')); await Promise.all(h.pending);
+  expect(errors).toEqual(['Request changed']); expect(deliveries).toHaveLength(0);
+  expect(submit.label).toBe('Submit'); expect(submit.disabled).toBe(false);
+  submit.fn(h.cx); await Promise.all(h.pending);
+  expect(deliveries).toHaveLength(1);
+  expect(JSON.parse(deliveries[0]).hookSpecificOutput.decision.updatedInput.answers).toEqual({'First choice':'First'});
 });
 
 test('real secret cards refresh box creation, readiness, scope, busy and error presentation', async () => {

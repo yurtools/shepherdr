@@ -53,6 +53,66 @@ function clickChat(){
   const click=handler(button,'on_click');expect(click).toBeFunction();click!({},cx);
   return h;
 }
+function featureHeader(mode:string) {
+  const labels={'herdr.role':'feature','herdr.feature':'fixture-feature','herdr.coordinator.space':'space'};
+  ts[0].labels=mode==='chat'?{...labels,'herdr.chat':'pane'}:labels;
+  state.set('workspace.features',[{id:'fixture-feature',name:'Fixture Feature',space:'space',terminal:'agent',settings:{}}]);
+  ps[0]={pane:'pane',tab:'tab',focused:false,presentation:empty(),...(mode==='chat'?{mod:'chat'}:{terminal:'agent'})};
+}
+function clickMode(mode:string) {
+  Object.create(Header.prototype).draw(cx);
+  const click=handler(byId(`ph-mode-pane-${mode}`),'on_click');
+  expect(click).toBeFunction();
+  click!({},cx);
+}
+for(const mode of ['chat','terminal'])test(`unfocused Feature header switches to ${mode} on the first click`,async()=>{
+  featureHeader(mode==='chat'?'terminal':'chat');
+  // Herdr can show a tab while a layout block owns keyboard focus.
+  focus={space:'space',tab:'tab',pane:null};
+  clickMode(mode);
+  const queued=copy(state.get('workspace.native-switches')?.agent);
+  expect(queued?.modeTo).toBe(mode);
+  const r={...queued,phase:'running'};switchState.write(r);
+  await executePaneViewSwitch(r,{read,command});
+  expect(commands).toHaveLength(1);
+  expect(commands[0][1]).toMatchObject({pane:'pane',focus:true,visible:true});
+  expect(ps[0].pane).toBe('pane');
+  expect(ps[0].presentation[mode==='chat'?'mod':'terminal']).toBe(mode==='chat'?'chat':'agent');
+});
+test('a Feature click may gain focus while its exact owner is verified',async()=>{
+  featureHeader('terminal');
+  // The tab is still visible, but there is no focused pane/window report yet.
+  focus=null;
+  clickMode('chat');
+  const queued=copy(state.get('workspace.native-switches')?.agent);
+  expect(queued?.modeTo).toBe('chat');
+  const r={...queued,phase:'running'};switchState.write(r);
+  await executePaneViewSwitch(r,{read:async()=>{
+    focus={space:'space',tab:'tab',pane:'pane'};
+    return read();
+  },command});
+  expect(commands).toHaveLength(1);
+});
+test('a different tab and an unfocused shortcut cannot admit a Feature switch',()=>{
+  featureHeader('terminal');
+  focus={space:'space',tab:'other',pane:'sibling'};
+  clickMode('chat');
+  expect(state.has('workspace.native-switches')).toBe(false);
+  focus={space:'space',tab:'tab',pane:null};
+  expect(()=>requestNativeSwitch(switchSource('pane'),'chat',{key:true})).toThrow();
+  expect(state.has('workspace.native-switches')).toBe(false);
+});
+test('focus moving to another pane after the click refuses a pending Feature switch',async()=>{
+  featureHeader('terminal');
+  focus={space:'space',tab:'tab',pane:null};
+  clickMode('chat');
+  const r={...copy(state.get('workspace.native-switches')?.agent),phase:'running'};switchState.write(r);
+  await expect(executePaneViewSwitch(r,{read:async()=>{
+    focus={space:'space',tab:'tab',pane:'sibling'};
+    return read();
+  },command})).rejects.toThrow('Selection changed');
+  expect(commands).toHaveLength(0);
+});
 test('covered Chat-base header exposes working return action and owner status',async()=>{
   knownTerminal();ts[0].status='working';clickChat();
   expect(built.some(el=>el.calls.some(([name,args]:any)=>name==='child'&&args[0]==='Working…'))).toBe(true);

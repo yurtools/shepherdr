@@ -6,10 +6,10 @@ import { panePresentation } from './pane-presentation.js';
 import { observeCore } from './core/core-observation.js';
 import { chatPane } from './core/spaces.js';
 import { foregroundKind, remoteConnection } from './core/remote-session.js';
-const {same,fail,journal,agrees,lifetime,stamp,shape,featureStamp,featureFor,extraStamp,companionRows,write,rememberPresentation,extraOwner,slotStamp} = switchState;
+const {same,fail,journal,agrees,lifetime,stamp,shape,featureStamp,featureFor,extraStamp,companionRows,write,rememberPresentation,extraOwner,slotStamp,selection,presentationSelection} = switchState;
 
 export async function executePaneViewSwitch(initial,{alive=()=>true,trace=null,command=null,read=null,connection=remoteConnection,sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms))}={}) {
-  let r=initial;
+  let r=initial, expectedSelection=r.selection;
   const patch=fields=>{current();r={...r,...fields};write(r);};
   const current=()=>{
     const j=journal()[r.owner.address];
@@ -29,7 +29,10 @@ export async function executePaneViewSwitch(initial,{alive=()=>true,trace=null,c
     if(r.extra){const row=companionRows()[r.extra.id];if(!row||!same(extraStamp({id:r.extra.id,...row}),r.extra)||extraOwner(row,terminals())?.address!==r.owner.address)fail('The companion owner changed.');}
     if(r.feature&&(!same(featureStamp(featureFor(t,r.space,shared('workspace.features')??[])),r.feature)||!same(slotStamp(shared('coordinator.slots')?.[`feature-${r.feature[0]}`]),r.slot)))fail('The Feature owner changed.');
     const f=focused();
-    if(!f||f.space!==r.space||f.tab!==r.tab||!(same([f.space,f.tab,f.pane],r.selection)||(changed&&f.pane===r.pane)))fail('Selection changed. Retry from the original view.');
+    const selected=r.pointer?presentationSelection(f):selection(f);
+    if(!selected||selected[0]!==r.space||selected[1]!==r.tab||
+      !(same(selected,expectedSelection)||((changed||r.pointer)&&selected[2]===r.pane)))fail('Selection changed. Retry from the original view.');
+    if(r.pointer&&selected[2]===r.pane)expectedSelection=selected;
     return {p,t,v};
   };
   const verify=async(changed=false,invalidated=false)=>{

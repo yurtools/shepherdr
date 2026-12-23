@@ -1,4 +1,4 @@
-import { requestPaneSwitch, retiringChatSwitch, switchViewportScope, rememberSwitchViewport, switchViewportCandidate, switchViewportReady, takeSwitchViewport } from "./native-switch.js";
+import { requestPaneSwitch, switchPending, switchState, retiringChatSwitch, switchViewportScope, rememberSwitchViewport, switchViewportCandidate, switchViewportReady, takeSwitchViewport } from "./native-switch.js";
 import { RefreshLane } from "./core/pane-refresh.js";
 import { observeCore } from "./core/core-observation.js";
 import { INBOX_REFRESH, TERMINAL_END, UNKNOWN_END, END_WINDOW, pendingEnd, requestPollMs, inboxSnapshot, requestOwner, taskMatchesRequest, copiedTaskBinding, requestIdentity, receiptKey, displayApproval, approvalChecking } from "./native-requests.js";
@@ -56,6 +56,7 @@ import { bindChatMount, paneMayBeAbsent, paneMount, layoutMount } from "./presen
 import { chatPresentation } from "./presentation-state.js";
 import { chatPane, chatLabel, runningFeatureAssistant } from "./core/spaces.js";
 import * as fs from "fs/promises";
+import { randomUUID } from "crypto";
 import { FIND, LOG, Conversation, records, verifiedRecords, foundLog, logOwner, sameLogThread, recordedSample, recordedCheck, recordedOutput, resultText, summary, excerpt, names, pilotLine, discardableTurn } from "./core/chat-log.js";
 import { BgJobs } from "./core/bg-jobs.js";
 import { BackgroundObservation } from "./background-observation.js";
@@ -4977,8 +4978,43 @@ export default class Chat extends View {
 
   // Restarts the agent with what the picker chose; this chat follows the new one.
   applyPick(pick, cx) {
-    if(this.presentationBlocked?.())return;
-    if(this.alternatePresentation){toast({title:"Open Terminal",body:"Open Terminal to change or restart this agent.",level:"info"});return;}
+    if (this.presentationBlocked?.() || this.restarting || !pick) return;
+    if (["working", "blocked"].includes(this.status?.()) || this.call || this.dict?.state && this.dict.state !== "idle") {
+      toast({ title: "Finish the current turn first", body: "Apply settings when the agent is idle and voice is off." });
+      return;
+    }
+    if (this.alternatePresentation) {
+      if (this.machine || this.companion || this.gatedFeature() || !this.presentationVerified()) {
+        toast({ title: "Use the agent's Terminal", body: "Change settings in the original Terminal for this view.", level: "info" });
+        return;
+      }
+      if (pick.agent !== this.kind || !agent.sessionOf(this.kind, this.path)) {
+        toast({ title: "Waiting for the current session", body: "The agent's session must be verified before applying settings.", level: "info" });
+        return;
+      }
+      const {agent: kind, model, effort, fast, perm} = pick;
+      const pane = this.myPane(), address = this.addr, terminal = this.t;
+      const request = () => requestPaneSwitch(pane, "chat", address, terminal, {agent:kind,model,effort,fast,perm});
+      const failed = e => toast({ title: "Couldn't apply settings", body: plainError(e), level: "info" });
+      if (this.draftFile && (this.draftRevision ?? 0) > (this.draftSaved ?? 0)) {
+        // The owning Chat loads the draft as soon as its replacement mounts.
+        const presentation = this.presentationState().token;
+        this.restarting = true;
+        cx.notify();
+        cx.spawn(async cx => {
+          try {
+            await this.saveDraft();
+            if (!this.presentationCurrent(presentation) || this.historyClosed || this.addr !== address) return;
+            if (this.draftRevision !== this.draftSaved) throw new Error("Wait for the draft to save, then apply settings again.");
+            request();
+          } catch (e) { failed(e); }
+          finally { this.restarting = false; cx.notify(); }
+        });
+      } else {
+        try { request(); } catch (e) { failed(e); }
+      }
+      return;
+    }
     if (this.thread) return this.switchTask(pick, cx);
     const mine = this.companion ? chatPane(terminals().find(x => x.address === this.addr)) : this.myPane();
     if (this.companion && !panes().some(p => p.pane === mine && p.mod === "chat")) {
@@ -4987,23 +5023,40 @@ export default class Chat extends View {
     if (this.restarting || !mine || !this.t) return;
     const address=this.addr,epoch=this.readEpoch,presentation=this.presentationState?.().token ?? null;
     const current=()=>this.presentationCurrent?.(presentation)!==false&&!this.historyClosed&&this.addr===address&&this.readEpoch===epoch;
+    const expected = this.t;
+    const before = this.current();
+    const settings = Object.fromEntries(["model","effort","perm","fast"].filter(field => pick[field] != null && pick[field] !== before?.[field])
+      .map(field => [field,pick[field]]));
+    if (!Object.keys(settings).length && pick.agent === this.kind) {
+      this.controlPick = null;
+      cx.notify();
+      return;
+    }
     this.restarting = true;
     cx.spawn(async (cx) => {
       try {
         if(!current())return;
         const t = JSON.parse((await hc(["get", address, "--json"])).stdout);
         if(!current())return;
-        if (!t.foreground?.pid) throw new Error("This account's process is no longer running.");
+        if (!t.foreground?.pid || t.address !== address || t.state !== "live" || t.created_ms !== expected.created_ms ||
+            t.pid !== expected.pid || expected.foreground?.pid !== t.foreground.pid)
+          throw new Error("The original agent process is no longer available.");
+        if (["working", "blocked"].includes(t.status?.state ?? t.status) || ["working", "blocked"].includes(this.status?.()))
+          throw new Error("Finish the current turn before applying settings.");
         const account=await agent.defaults(this.kind,this.machine,{pid:t.foreground.pid});
         if(!current())return;
         const raw=t.foreground?.argv??[],at=agent.agentAt(raw);
         const argv=[...agent.launchPrefix(this.kind,t.argv??raw,account.home),...raw.slice(at+1)];
         const chosen=await agent.restartPick(pick,this.kind,argv,account.home,this.machine);
         if(!current())return;
-        const built=agent.argvFor(chosen,{agent:this.kind,argv,home:account.home,session:agent.sessionOf(this.kind,this.path)});
+        const session = agent.sessionOf(this.kind,this.path);
+        if (pick.agent === this.kind && !session) throw new Error("The agent's current session could not be verified.");
+        const built=agent.argvFor(chosen,{agent:this.kind,argv,home:account.home,session});
+        if (pick.agent === this.kind && !built.resume) throw new Error("The current account could not be verified for this session.");
         this.swapping = true;
-        const next = await agent.restart(t, built, mine, {current});
+        const next = await agent.restart(t, built, mine, {current:()=>current() && !["working","blocked"].includes(this.status?.()),settings});
         if(!current())return;
+        this.controlPick = null;
         this.follow_to(next);
         this.note = { id: `note-${Date.now()}`, text: built.resume ? "Restarted. The conversation continues." : `Started ${agent.NAMES[pick.agent]} with a handoff.` };
         cx.timer.after(6000, (cx) => { this.note = null; cx.notify(); });
@@ -5057,6 +5110,7 @@ export default class Chat extends View {
         try { out = JSON.parse(r.stdout || "null"); } catch {}
         if (r.code !== 0 || !out?.terminal) throw new Error(out?.error || r.stderr?.trim().split("\n").pop() || "Its agent didn't start.");
         const addr = on && !String(out.terminal).includes("/") ? `${on}/${out.terminal}` : out.terminal;
+        this.controlPick = null;
         updateTaskThread(this.taskView, { terminal: addr, historical: false, log: null, session: null, note: null, at: Date.now() });
       } catch (e) {
         this.note = null;
@@ -7344,7 +7398,67 @@ export default class Chat extends View {
   // The bottom row's left part, the same in a call and out of it: what the agent runs on (opens the picker; not during a call).
   pickParts(t, open) { return this.accountControls(t, open, false); }
 
-  controlsKey() { return `controls:${this.slot ?? this.pickKey()}`; }
+  readControlChoice(control, cx) {
+    const menu = this.controlMenu;
+    if (!menu || control?.key !== menu.key || control.field !== menu.field || !menu.options.includes(control.value)) return;
+    this.controlMenu = null;
+    cx.timer.after(0, cx => {
+      if (this.historyClosed || this.addr !== menu.address || this.readEpoch !== menu.epoch ||
+          this.presentationCurrent(menu.presentation) === false || (this.phase === "fresh") !== menu.fresh) return;
+      this.chooseControl(control, menu.fresh, cx);
+    });
+  }
+
+  chooseControl(control, fresh, cx) {
+    const base = fresh ? this.choice?.sel : this.controlPick ?? this.current();
+    if (!base) return;
+    if(control.field==="profile"){
+      if(!fresh||!this.choice?.data)return; // no account switch of a running conversation
+      const next=choices.chooseProfile(this.choice.data,base,control.value);
+      if(next===base)return;
+      this.choice.sel=next;this.skills=[];this.cmds=[];
+      if(next.agent==="codex"){
+        const machine=spaces().find(s=>s.id===(props()?.space??this.slotRec()?.space))?.machine??null;
+        const current=()=>this.phase==="fresh"&&this.choice?.sel===next;
+        cx.spawn(async cx=>{
+          try{const bound=await agent.profilePick(next,machine);if(!current())return;
+            const skills=await slash.skills(machine,props()?.folder??this.slotRec()?.folder,bound.home);
+            const cmds=await slash.commands("codex",machine,props()?.folder??this.slotRec()?.folder);
+            if(current()){this.skills=skills;this.cmds=cmds;cx.notify();}
+          }catch{}
+        });
+      }
+      cx.notify();return;
+    }
+    const next = { ...base, [control.field]: control.value };
+    if (control.field === "model") {
+      const defaults = fresh ? this.choice?.data?.profiles?.find(x => x.id === next.profile)?.defaults ?? this.choice?.data?.codexDefaults : this.dflt;
+      next.effort = next.agent === "codex" ? agent.effortForModel(defaults, next.model, base.effort) : base.effort;
+    }
+    if (fresh) this.choice.sel = next; else this.controlPick = next;
+    cx.notify();
+  }
+
+  readSettingsRestart(request, cx) {
+    const pane = this.pickKey();
+    if (!request?.owner || request.pane !== pane || this.settingsRestart === request.nonce ||
+        this.alternatePresentation || Date.now() - request.at > 15000 || this.phase !== "ready" || !this.t) return;
+    const presentation = this.presentationState();
+    if (!this.presentationVerified(presentation) || chatPane(this.t) !== pane) return;
+    this.settingsRestart = request.nonce;
+    const current = () => {
+      const selected = focused();
+      return selected?.pane === pane && this.presentationCurrent(presentation.token) && this.t &&
+        this.addr === request.owner.address && switchState.ownerMatches(request.owner, switchState.stamp(this.t), selected.space, true);
+    };
+    cx.timer.after(0, cx => {
+      if (!current()) return;
+      this.controlPick = request.pick;
+      this.applyPick(request.pick, cx);
+      cx.notify();
+    });
+  }
+
   accountControls(t, enabled, fresh) {
     const current = fresh ? this.choice?.sel : this.current();
     if (!current) return [];
@@ -7354,24 +7468,34 @@ export default class Chat extends View {
     const menu = profile?.menu ?? (fresh ? this.choice?.data?.menus?.[kind] : agent.menuFor(kind, this.dflt, agent.rowFor(kind, current)));
     const model = menu?.models?.find(x => x.id === sel.model);
     const allowed = Boolean(enabled && (fresh || this.dflt) && !this.restarting);
-    const control = (field, label, options) => h_flex().id(`chat-control-${field}`).h(ROUND).px(6).gap(4).flex_none().items_center().rounded(6).text_size(11.5).text_color(t.muted)
-      .when(allowed && options.length > 0, el => el.cursor_pointer().hover(x => x.bg(t.hover))
-      .on_mouse_down("left", e => { this.controlAt = popupBounds(e); }).on_click((_e, cx) => {
-        cx.stop_propagation(); this.controlFresh = fresh;
-        openOverlay({ mod: "chat-models", kind: "popup", width: 310, height: Math.min(420, 10 + options.length * 31),
-          at: popupAt(this.controlAt, 310, Math.min(420, 10 + options.length * 31), true),
-          props: { pick: field, key: this.controlsKey(), options, current: sel[field], width: 310 } });
-      })).child(label).child("⌄");
+    const control = (field, label, options) => {
+      const interactive = allowed && options.length > 0;
+      return h_flex().id(`chat-control-${field}`).h(ROUND).px(6).gap(4).flex_none().items_center().rounded(6)
+        .text_size(11.5).text_color(interactive ? t.muted : t.dim)
+        .child(div().max_w(150).truncate().child(label))
+        .when(interactive, el => el.child("⌄").cursor_pointer().hover(x => x.bg(t.hover))
+          .on_mouse_down("left", e => { this.controlBounds = popupBounds(e); }).on_click((_e, cx) => {
+            cx.stop_propagation();
+            const key = `chat-settings:${randomUUID()}`, height = Math.min(420, 10 + options.length * 31);
+            this.controlMenu = {key, field, options: options.map(o => o.id), fresh, address:this.addr, epoch:this.readEpoch,
+              presentation:this.presentationState().token};
+            openOverlay({ mod: "chat-models", kind: "popup", width: 310, height,
+              at: popupAt(this.controlBounds, 310, height, true),
+              props: { pick: field, key, options, current: sel[field], width: 310, height } });
+          }));
+    };
     const accountName=fresh&&!current.profile&&!current.installation?"Template/default (legacy)":profile?.name??this.profileName??agent.NAMES[kind]??kind;
     const out = [fresh?control("profile",accountName,choices.accountOptions(this.choice?.data)):div().text_size(11).text_color(t.dim).child(accountName),
       control("model", model?.name ?? sel.model ?? "Model", (menu?.models ?? []).map(x => ({ id: x.id, label: x.name }))),
       control("effort", `Thinking: ${agent.levelName(sel.effort ?? model?.defaultEffort) ?? "Default"}`, (kind === "codex" ? ((fresh ? profile?.defaults ?? this.choice?.data?.codexDefaults : this.dflt)?.models?.find(x => x.id === sel.model)?.efforts ?? []) : model?.efforts ?? []).map(x => ({ id: x, label: agent.levelName(x) }))),
       control("perm", menu?.perms?.find(x => x.id === sel.perm)?.label ?? "Permissions", menu?.perms ?? [])];
-    if (!fresh && this.controlPick) out.push(h_flex().id("apply-chat-controls").h(ROUND).px(8).rounded(6).bg(t.selected).text_size(11.5).cursor_pointer().on_click((_e, cx) => {
-      cx.stop_propagation();
-      if (["working", "blocked"].includes(this.t?.status?.state)) { toast({ title: "Finish the current turn first", body: "Apply settings when the agent is idle." }); return; }
-      this.applyPick(this.controlPick, cx); this.controlPick = null;
-    }).child("Apply"));
+    if (!fresh && this.controlPick) {
+      const applying = this.restarting || switchPending(this.pickKey());
+      out.push(h_flex().id("apply-chat-controls").h(ROUND).px(8).rounded(6).bg(t.selected).text_size(11.5)
+        .when(!applying, el => el.cursor_pointer().on_click((_e, cx) => {
+          cx.stop_propagation(); this.applyPick(this.controlPick, cx);
+        })).child(applying ? "Applying…" : "Apply & restart"));
+    }
     return out;
   }
 
@@ -7516,7 +7640,7 @@ export default class Chat extends View {
       // (opens the picker), dictation, Send (or Call). Send never turns into Stop: while the
       // agent works it still sends (or queues) and calls; Stop is on the working line above.
       .when(rec !== "idle", (el) => el.child(this.recordingRow(t)))
-      .when(rec === "idle", (el) => el.child(h_flex().h(36).pl(6).pr(6).gap(4).items_center()
+      .when(rec === "idle", (el) => el.child(h_flex().min_h(36).pl(6).pr(6).gap(4).items_center().flex_wrap()
         // Attach on the left, as ChatGPT and Claude have it: the desktop's file picker.
         .child(this.round("chat-attach", "mods/chat/plus.svg", t, "ghost", (cx) => this.pickFiles(cx)))
         .child(this.button('chat-project-file', '@ File', null, 'ghost', t, cx => this.openProjectFile(cx)))
@@ -7751,40 +7875,8 @@ export default class Chat extends View {
       else if (req.action === "end" ? this.call : req.action === "start" ? !this.call : true) cx.timer.after(0, (cx) => { this.toggleCall(cx); cx.notify(); });
     }
     // The model picker's Restart (mods/chat-models): shared "chat.restartreq" = { pane, at, pick }.
-    const control = shared("newspace.pick");
-    if (control?.key === this.controlsKey() && control.at !== this.controlAt && ["model", "effort", "perm", "profile"].includes(control.field)) {
-      this.controlAt = control.at;
-      cx.timer.after(0, cx => {
-        const fresh = this.controlFresh && this.phase === "fresh";
-        const base = fresh ? this.choice?.sel : this.controlPick ?? this.current();
-        if (!base) return;
-        if(control.field==="profile"){
-          if(!fresh||!this.choice?.data)return; // no account switch of a running conversation
-          const next=choices.chooseProfile(this.choice.data,base,control.value);
-          if(next===base)return;
-          this.choice.sel=next;this.skills=[];this.cmds=[];
-          if(next.agent==="codex"){
-            const machine=spaces().find(s=>s.id===(props()?.space??this.slotRec()?.space))?.machine??null;
-            const current=()=>this.phase==="fresh"&&this.choice?.sel===next;
-            cx.spawn(async cx=>{
-              try{const bound=await agent.profilePick(next,machine);if(!current())return;
-                const skills=await slash.skills(machine,props()?.folder??this.slotRec()?.folder,bound.home);
-                const cmds=await slash.commands("codex",machine,props()?.folder??this.slotRec()?.folder);
-                if(current()){this.skills=skills;this.cmds=cmds;cx.notify();}
-              }catch{}
-            });
-          }
-          cx.notify();return;
-        }
-        const next = { ...base, [control.field]: control.value };
-        if (control.field === "model") {
-          const defaults = fresh ? this.choice?.data?.profiles?.find(x => x.id === next.profile)?.defaults ?? this.choice?.data?.codexDefaults : this.dflt;
-          next.effort = next.agent === "codex" ? agent.effortForModel(defaults, next.model, base.effort) : base.effort;
-        }
-        if (fresh) this.choice.sel = next; else this.controlPick = next;
-        cx.notify();
-      });
-    }
+    this.readControlChoice(shared("newspace.pick"), cx);
+    this.readSettingsRestart(shared("chat.settings-restart"), cx);
     const rr = shared("chat.restartreq"), pk = this.pickKey();
     if (rr && pk && rr.pane === pk && rr.at !== this.restartReqAt && Date.now() - rr.at < 5000) {
       this.restartReqAt = rr.at;

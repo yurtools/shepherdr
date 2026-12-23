@@ -9,6 +9,7 @@ import { nativeGeometry, replacementPlan, replacementMatches } from "./native-sw
 
 import { viewTrace, diagnosticError } from "./view-diagnostics.js";
 import { observeCore } from "./core/core-observation.js";
+import { panePresentation } from "./pane-presentation.js";
 
 const LABEL = "herdr.chat";
 const { same, unique, fail, journal, active, location, selection, companionRows,
@@ -101,6 +102,13 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall: callW
     const old = unique(ps.filter(p => p.pane === r.pane)), made = r.replacement && unique(ps.filter(p => p.pane === r.replacement)),
       owners = ps.filter(p => p.terminal === t.address);
     if (old && !same(shape(old), r.source)) fail("The original pane changed.");
+    if (old && r.settings) {
+      const view = panePresentation(old);
+      if (!same(view, r.presentation)) fail("The original Chat view changed before preparing its settings.");
+      const voice = shared("chat.presentation.voice")?.[r.pane];
+      if (shared("chat.calls")?.[r.pane] || voice?.busy && voice.source === view.source && voice.epoch === view.epoch && voice.key === view.key)
+        fail("Stop the voice call or dictation before applying settings.");
+    }
     if (made && (made.tab !== r.tab || made.pane === r.pane ||
         (r.modeTo === "chat" ? made.mod !== "chat" || made.terminal :
           r.extra ? !made.terminal || made.mod || made.terminal === t.address : made.terminal !== t.address || made.mod)))
@@ -333,6 +341,9 @@ export async function executeNativeSwitch(initial, { sleep, workspaceCall: callW
     }
     trace?.mark("structural-confirmed");
     authorizeSwitchViewport(r);
+    if (r.settings && !r.retry && same(selection(model().f), [r.space, r.tab, r.replacement])) {
+      return { settings: { pane: r.replacement, owner: r.observed, pick: r.settings, nonce: r.nonce, at: Date.now() } };
+    }
     return true;
   };
 
@@ -630,9 +641,10 @@ export function watchNativeSwitches(cx, onError, { workspaceCall, tabGeometry } 
     trace.mark("admitted");
     cx.spawn(async cx => {
       try {
-        const result = await (admission.presentation ? executePaneViewSwitch : executeNativeSwitch)(admission, { sleep: ms => cx.sleep(ms), workspaceCall, tabGeometry, alive: () => alive, trace });
+        const result = await (admission.presentation && !admission.settings ? executePaneViewSwitch : executeNativeSwitch)(admission, { sleep: ms => cx.sleep(ms), workspaceCall, tabGeometry, alive: () => alive, trace });
         trace.finish(result?.reconciled ? "reconciled" : "ready");
         if (alive) remove(admission);
+        if (alive && result?.settings) setShared("chat.settings-restart", result.settings);
         if (alive && result?.reconciled)
           onError(new Error(r.presentation ? "The incomplete view change was reconciled. Use its current switch to continue." : "The incomplete switch was reconciled. The original Terminal is kept. Click Chat again to switch."));
       } catch (e) {

@@ -6600,6 +6600,34 @@ class ReadyProof(unittest.TestCase):
     def setUp(self):
         Scheduled.setUp(self)
 
+    def test_no_commit_proof_belongs_to_worker_attempt(self):
+        from unittest.mock import patch
+        from herdr_task import proof
+        ref = self.add('Artifact work', space='sp1')['ref']
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+            t = s.find(ref)
+            t.update(state='running', mode='here', started=123, agents=[{'address': 't1', 'at': 124}])
+            identity = {'subject': proof.subject(s, t), 'role': 'worker', 'publisher': 't1'}
+            key = s.key(t)
+            s.dirty = True
+        root = Path(self.tmp, 'artifacts')
+        path = root / 'files' / 'proof-1' / 'v1'
+        path.mkdir(parents=True)
+        (path / 'recipe.json').write_text('{}')
+        artifact = {'id': 'proof-1', 'title': ref + ': Proof', 'task': ref, 'taskKey': key, 'at': 123,
+                    'version': 1, 'files': ['recipe.json'], 'versions': [{'v': 1, 'kind': 'recipe',
+                    'publisher': 't1', 'proofIdentity': identity}]}
+        with patch.object(proof, 'ARTIFACTS', str(root)), patch.object(proof, 'artifacts_of', return_value=[artifact]):
+            with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+                t = s.find(ref)
+                first = proof.require_proof(s, t, 'proof-1')
+                t['agents'][-1]['ended'] = 999
+                self.assertEqual(proof.require_proof(s, t, 'proof-1'), first)
+                t['agents'].append({'address': 't2', 'at': 200})
+                with self.assertRaisesRegex(self.Fail, 'stale'):
+                    proof.require_proof(s, t, 'proof-1')
+                self.assertEqual(t['started'], 123)
+
     def test_missing_stale_and_current_proof_before_ready(self):
         from unittest.mock import patch
         from herdr_task import proof

@@ -55,6 +55,11 @@ def subject(s, t):
                     raise Fail("The task checkout and branch do not match; restore the assigned branch before using proof.")
             if ok and head and start and head != start:
                 result["head"] = head
+        if "head" not in result:
+            agent = (t.get("agents") or [{}])[-1]
+            if not agent.get("address") or not agent.get("at"):
+                raise Fail("Cannot identify this task's current Worker attempt for proof.")
+            result["attempt"] = {"address": agent["address"], "at": agent["at"]}
     return result
 
 

@@ -31,6 +31,7 @@ from .home import cmd_home
 from .assistant_settings import cmd_session_note
 from .feedback import cmd_feedback
 from .sandbox import cmd_sandbox
+from .checkpoint import cmd_checkpoint
 
 
 # ---- another machine ------------------------------------------------------------------------
@@ -337,6 +338,13 @@ def main():
     when_opts(c)
     c = cmd("show", cmd_show, "one task")
     c.add_argument("--evidence", action="store_true", help="with what its Accept card shows: commits, changed files, checks and its proof")
+    c = cmd("checkpoint", cmd_checkpoint, "record or read task milestone evidence")
+    c.add_argument("--feature-owner", help=argparse.SUPPRESS)
+    c.add_argument("--task-key", help=argparse.SUPPRESS)
+    c.add_argument("--show", action="store_true", help="read all recorded checkpoints without changing the task")
+    for field in ("baseline", "target", "dependencies", "milestone", "check", "result", "limits", "next"):
+        c.add_argument("--" + field, help="checkpoint " + field)
+    c.add_argument("--no-progress", action="store_true", help="a failed correction produced no new evidence or ruled-out cause")
     plans = sub.add_parser("planning", help="publish, read, submit or review an exact planning revision")
     plan_steps = plans.add_subparsers(dest="planning_action", required=True)
     for step in ("publish", "show", "status", "submit", "review", "rebrief", "abandon"):

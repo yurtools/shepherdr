@@ -766,6 +766,41 @@ class AcceptWhenHcCantStart(unittest.TestCase):
             self.assertEqual(json.load(f)["tasks"][0]["state"], "ready")
 
 
+class CheckpointEvidence(unittest.TestCase):
+    def test_real_cli_preserves_history_and_task_state(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder, store = os.path.join(tmp, 'project'), os.path.join(tmp, 'store')
+            os.mkdir(folder)
+            env = {**os.environ, 'HERDR_TASK_STORE': store}
+            def run(*args):
+                p = subprocess.run([sys.executable, os.path.join(BIN, 'herdr-task'), *args, '--folder', folder, '--json'],
+                                   capture_output=True, text=True, env=env)
+                self.assertEqual(p.returncode, 0, p.stderr or p.stdout)
+                return json.loads(p.stdout)
+            task = run('add', 'Old task', '--here')
+            ref = task['ref']
+            self.assertEqual(run('checkpoint', ref, '--show')['checkpoints'], [])
+            path = next(Path(store).glob('*.json'))
+            data = json.loads(path.read_text())
+            data['tasks'][0].update(state='running', agents=[{'address': 'worker-one'}],
+                                    progress={'text': 'Doing work', 'at': 123, 'set': 123, 'left': 60000})
+            path.write_text(json.dumps(data))
+            fields = ['--baseline', 'accepted base', '--target', 'commit A', '--dependencies', 'Python 3',
+                      '--milestone', 'checkpoint path', '--check', 'CLI run', '--result', 'visible result',
+                      '--limits', 'offline', '--next', 'inspect failure']
+            self.assertIsNone(run('checkpoint', ref, *fields)['advisory'])
+            fields[fields.index('visible result')] = 'correction failed'
+            fields[fields.index('inspect failure')] = 'inspect environment'
+            self.assertIn('Reassess', run('checkpoint', ref, *fields, '--no-progress')['advisory'])
+            rows = run('checkpoint', ref, '--show')['checkpoints']
+            self.assertEqual([r['result'] for r in rows], ['visible result', 'correction failed'])
+            self.assertEqual(rows[-1]['next'], 'inspect environment')
+            self.assertEqual(rows[-1]['worker'], 'worker-one')
+            saved = json.loads(path.read_text())['tasks'][0]
+            self.assertEqual(saved['state'], 'running')
+            self.assertEqual(saved['progress'], {'text': 'Doing work', 'at': 123, 'set': 123, 'left': 60000})
+
+
 def home_round(home, machines_mod, world, here, store, cfg=None, at=None, down=()):
     """One home round (home_pass) as machine `here` of a fake `world` runs it: {name: {core, window,
     links (names it reads), linked_by, space, assistant, news, health}}. hc, herdr-app and the

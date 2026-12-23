@@ -227,6 +227,25 @@ class LaunchSettings(unittest.TestCase):
             _, resumed = C.start_again(self.s, self.task, 'sp1', argv_json=json.dumps(S.argv_for({'agent': 'codex'})))
             self.assertFalse(resumed, 'a session must never be resumed in a different account')
 
+    def test_checkpoint_is_in_replacement_and_resumed_messages(self):
+        row = dict(baseline='base', target='commit A', dependencies='Python', milestone='path',
+                   check='CLI', result='failed correction', limits='offline', next='inspect environment', no_progress=True)
+        self.task['checkpoints'] = [row]
+        self.s.ref = lambda task: 'TEST-1'
+        with mock.patch.object(L, 'task_instructions', return_value=''), mock.patch.object(L, 'where_line', return_value=''), \
+             mock.patch.object(L, 'worker_plan_line', return_value=''), mock.patch.object(L, 'notes', return_value=''), \
+             mock.patch.object(L, 'closing_line', return_value=''), mock.patch.object(L, 'settings_block', return_value=''):
+            text = L.handoff(self.s, self.task, None)
+        self.assertIn('target: commit A', text)
+        self.assertIn('next: inspect environment', text)
+        self.task['agents'] = [{'agent': 'codex', 'argv': S.argv_for({'agent': 'codex'}), 'session': 'session', 'at': 100}]
+        with mock.patch.object(C, 'parent_for', return_value=None), mock.patch.object(C, 'resume_argv', return_value=['resume']), \
+             mock.patch.object(C, 'registry_marked', return_value=False), mock.patch.object(C, 'launch', return_value={}) as launch:
+            _, resumed = C.start_again(self.s, self.task, 'sp1', message='Continue')
+        self.assertTrue(resumed)
+        self.assertIn('target: commit A', launch.call_args.args[4])
+        self.assertIn('next: inspect environment', launch.call_args.args[4])
+
     def test_native_and_assistant_resolvers_agree_for_global_machine_space_and_other_settings(self):
         from herdr_task import assistant_settings as A
         self.cfg['here'] = 'destination'

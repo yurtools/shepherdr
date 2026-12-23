@@ -40,6 +40,8 @@ For implementation, follow the actual caller and verify uncertain APIs against t
 
 Verify the smallest relevant scope against the accepted prerequisites. Identify which commit or state was tested, the relevant inputs, which checks ran, and any remaining limits. Reuse evidence while its inputs still apply. For visible changes, establish what actually works in the authorized runtime. Keep offline checks and live observations explicit. Follow the project's mandatory checks and the configured build service and branch-push policy.
 
+For a durable milestone, use `herdr-task checkpoint <task> --baseline <considered-or-accepted> --target <tested-target> --dependencies <versions-and-config> --milestone <scope> --check <check> --result <observed-result> --limits <remaining-limits> --next <action>`. Use `--no-progress` when a failed correction yielded neither new evidence nor a ruled-out cause; the returned reassessment is advisory only. Read history with `herdr-task checkpoint <task> --show --json`; `show`, replacement handoff and resume also surface the latest entry. Recorded results apply only to their recorded target and inputs.
+
 When implementation review applies, follow [Review](review.md). When **Proof** is enabled, use the brief's artifact instructions and verify the artifact opens with the evidence it claims to contain. Record Ready through the generated command when eligible. Use a plain-language summary within the 160-character limit and send technical detail through the proof or `--details`. The resolved completion policy determines acceptance and merge. An internal integration target, final project merge, and release or deployment each follow their own authorization.
 
 ## Events, follow-up, and recovery

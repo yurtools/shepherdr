@@ -706,10 +706,12 @@ def brief(s, task, parent=None, space=None, argv=None):
 
 
 def handoff(s, task, prev, parent=None, argv=None):
+    from .checkpoint import latest
     lines = [f"You are taking over task {s.ref(task)} \"{task['title']}\" from another agent.", task_instructions(s, task)]
     lines.append(where_line(task))
     lines.append("The task:\n" + ((task.get("prompt") or "").strip() or task["title"]))
     lines.append(worker_plan_line(s, task))
+    lines.append(latest(task))
     if prev and prev.get("log"):
         lines.append(f"The previous agent ({prev.get('agent') or 'agent'}) kept its session log at {prev['log']}: read the recent part to pick up where it left off.")
     elif prev:

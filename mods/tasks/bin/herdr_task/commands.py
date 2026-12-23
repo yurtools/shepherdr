@@ -259,6 +259,7 @@ def set_notes(t, args):
 
 
 def cmd_show(args):
+    from .checkpoint import latest
     reading_evidence = getattr(args, "evidence", False)
     with open_store(args, write=False if reading_evidence else "try") as s:
         t = s.find(args.id)
@@ -303,6 +304,8 @@ def cmd_show(args):
         text.append(f"proof: {v['proof']['title']} ({v['proof']['id']})")
     if (v.get("scratch") or {}).get("path"):
         text.append(f"temporary folder: {v['scratch']['path']}")
+    if latest(v):
+        text.append("\n" + latest(v))
     if v.get("archived"):
         text.append(f"archived: {time.strftime('%Y-%m-%d %H:%M', time.localtime(v['archived'] / 1000))} (still kept; writing to it brings it back)")
     for k in v["live"]:
@@ -1097,7 +1100,9 @@ def start_again(s, t, space, key=None, argv_json=None, message=None, parent=None
 
     res = resume_argv(argv, prev["session"], folder_for(s, t)) if same and prev.get("session") else None
     if res:
-        a = launch(s, t, argv, space, message or nudge, parent=parent, resume=res)
+        from .checkpoint import latest
+        resumed_message = "\n\n".join(x for x in (message or nudge, latest(t)) if x)
+        a = launch(s, t, argv, space, resumed_message or None, parent=parent, resume=res)
         if hasattr(s, "save"): s.save(durable=True)
         return a, True
     text = handoff(s, t, prev, parent, argv) + (("\n\n" + message) if message else "")

@@ -6628,6 +6628,66 @@ class ReadyProof(unittest.TestCase):
                     proof.require_proof(s, t, 'proof-1')
                 self.assertEqual(t['started'], 123)
 
+    def test_legacy_ready_proof_requires_republication_before_accept(self):
+        import argparse
+        import contextlib
+        import io
+        import types
+        from unittest.mock import patch
+        from herdr_task import decisions, github, planning, proof
+        import test_artifact_routing
+        artifact = test_artifact_routing.A
+        ref = self.add('Legacy proof', space='sp1')['ref']
+        with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
+            t = s.find(ref)
+            t.update(state='ready', mode='here', started=123, ready_at=124, ready_turns={},
+                     agents=[{'address': 't1', 'at': 123}], proof={'id': 'proof-1', 'title': ref + ': Proof'})
+            key = s.key(t)
+            s.dirty = True
+        root = Path(self.tmp, 'artifacts')
+        source = Path(self.tmp, 'recipe')
+        source.mkdir()
+        (source / 'recipe.json').write_text('{"recipe":1,"blocks":[]}')
+        old = root / 'files' / 'proof-1' / 'v1'
+        old.mkdir(parents=True)
+        (old / 'recipe.json').write_text('{"recipe":1,"blocks":[]}')
+        legacy = {'id': 'proof-1', 'title': ref + ': Proof', 'task': ref, 'taskKey': key,
+                  'folder': self.folder, 'publisher': 't1', 'at': 123, 'created': 123,
+                  'version': 1, 'files': ['recipe.json'], 'versions': [{'v': 1, 'at': 123,
+                  'kind': 'recipe', 'publisher': 't1'}]}
+        real_run = artifact.subprocess.run
+        def run(argv, **kwargs):
+            if argv[:2] == ['herdr-task', '_proof-identity']:
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    proof.cmd_identity(argparse.Namespace(id=ref, folder=self.folder, json=True))
+                return types.SimpleNamespace(returncode=0, stdout=out.getvalue())
+            return real_run(argv, **kwargs)
+        opts = types.SimpleNamespace(id='proof-1', title=None, folder=self.folder, task=None, note=None,
+                                     json=True, custom=False, dir=str(source), no_install=True)
+        with patch.object(proof, 'ARTIFACTS', str(root)), patch.object(artifact, 'STORE', str(root)), \
+                patch.object(artifact, 'FILES', str(root / 'files')), patch.object(artifact, 'check', return_value=(None, [], None)), \
+                patch.object(artifact, 'me', return_value={'terminal': 't1', 'task': ref, 'taskKey': key, 'space': 'sp1'}), \
+                patch.object(artifact, 'owner_space', return_value='sp1'), patch.object(artifact.subprocess, 'run', side_effect=run), \
+                patch.object(planning, 'author', return_value='worker'), patch.dict(os.environ, {'HC_TERMINAL_ID': 't1'}), \
+                patch.object(self.commands, 'task_settings', return_value=[{'label': 'Proof', 'value': True}]), \
+                patch.object(self.commands, 'ready_turns', return_value={}), \
+                patch.object(github, 'live_agents', return_value=[]), patch.object(github, 'live_helpers', return_value=[]):
+            with artifact.Store(artifact.locate(self.folder)) as store:
+                store.data['artifacts'] = [legacy]
+                store.dirty = True
+            before = self.task(ref)
+            with self.assertRaisesRegex(self.Fail, 'Publish or update'):
+                self.run_cmd(self.commands.cmd_accept, id=ref, expect=None)
+            self.assertEqual(self.task(ref), before)
+            with contextlib.redirect_stdout(io.StringIO()):
+                artifact.cmd_publish(opts)
+            self.run_cmd(self.commands.cmd_ready, id=ref, summary='Done', details=None, proof='proof-1', agents_md=None)
+            with self.store_mod.Store(self.store_mod.locate(self.folder), write=False) as s:
+                token = decisions.decision(s, s.find(ref))['decision_token']
+            self.assertFalse(self.run_cmd(self.commands.cmd_accept, id=ref, expect=token).get('replayed', False))
+            self.assertTrue(self.run_cmd(self.commands.cmd_accept, id=ref, expect=token)['replayed'])
+
     def test_missing_stale_and_current_proof_before_ready(self):
         from unittest.mock import patch
         from herdr_task import proof

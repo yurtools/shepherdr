@@ -46,15 +46,15 @@ export async function roleRestartCall(invoke, fields, owner = null) {
 
 /**
  * @param {any} invoke @param {any} t @param {any} built @param {string|undefined} chat
- * @param {{stamp?: any, pause?: (ms:number)=>Promise<any>, rounds?:number}} options
+ * @param {{stamp?: any, settings?: Record<string, any>, pause?: (ms:number)=>Promise<any>, rounds?:number}} options
  */
-export async function restartRole(invoke, t, built, chat, { stamp = null, pause = ms => new Promise(resolve => setTimeout(resolve, ms)), rounds = 24 } = {}) {
+export async function restartRole(invoke, t, built, chat, { stamp = null, settings = null, pause = ms => new Promise(resolve => setTimeout(resolve, ms)), rounds = 24 } = {}) {
   const expected = { created: t.created_ms, pid: t.pid };
   if (!Object.values(expected).every(n => Number.isInteger(n) && n > 0))
     throw new RoleRestartError('The original agent instance is unavailable. Refresh before restarting.', null, t.address);
   let state;
   try {
-    state = await roleRestartCall(invoke, { op: 'start', old: t.address, argv: built.argv, chat,
+    state = await roleRestartCall(invoke, { op: 'start', old: t.address, ...(settings ? { settings } : { argv: built.argv }), chat,
       resume: true, automatic: !!built.automatic, expected, ...(stamp ? { stamp } : {}) });
   } catch (error) {
     if (error?.definitive) throw error;

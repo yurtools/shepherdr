@@ -275,6 +275,44 @@ class Restarts(unittest.TestCase):
             RR.owner_call(self.core, CORE, self.app, req)
         self.assertFalse(self.core.stops)
 
+    def test_explicit_chat_settings_resume_the_saved_session_with_the_requested_choices(self):
+        from herdr_task import approvals
+        self.patch(approvals, 'launch_argv', lambda argv, *args: argv)
+        self.k['labels']['herdr.chat'] = 'chat'
+        req = self.request(chat='chat', expected={'created':self.k['created_ms'], 'pid':self.k['pid']},
+                           stamp=R.stamp(self.k, 't1'), settings={'model':'fixture-model', 'effort':'high', 'perm':'read-only'})
+        del req['argv']
+        self.op = RR.owner_call(self.core, CORE, self.app, req)['operation']
+        self.assertFalse(self.core.stops)
+        self.assertEqual(self.execute()['phase'], 'completed')
+        args = self.core.launches[0]
+        self.assertEqual(args[args.index('-m') + 1], 'fixture-model')
+        self.assertEqual(args[args.index('-s') + 1], 'read-only')
+        self.assertIn('model_reasoning_effort="high"', args)
+        self.assertIn(self.sessions[101][0], args)
+
+    def test_model_and_effort_keep_explicit_launch_policy_and_other_flags(self):
+        original = ['env', 'CODEX_HOME=/fixture', 'codex', '--add-dir', '/fixture/additional',
+                    '-s', 'read-only', '-a', 'on-request', '-c', 'service_tier="default"',
+                    '-c', 'model="old"', '-c', 'model_reasoning_effort="low"']
+        updated = RR.settings_args(original, {'model':'new', 'effort':'high'}, {})
+        self.assertEqual(updated, original[:-4] + ['-m', 'new', '-c', 'model_reasoning_effort="high"'])
+
+    def test_chat_settings_cannot_override_policy_or_change_the_saved_account(self):
+        from herdr_task import approvals
+        self.patch(approvals, 'launch_argv', lambda argv, *args: argv[:-1])
+        self.k['labels']['herdr.chat'] = 'chat'
+        req = self.request(chat='chat', expected={'created':self.k['created_ms'], 'pid':self.k['pid']},
+                           stamp=R.stamp(self.k, 't1'), settings={'perm':'full'})
+        with self.assertRaises(A.Refused):
+            RR.owner_call(self.core, CORE, self.app, req)
+        del req['argv']
+        with self.assertRaisesRegex(A.Refused, 'approval policy'):
+            RR.owner_call(self.core, CORE, self.app, req)
+        with self.assertRaises(A.Refused):
+            RR.owner_call(self.core, CORE, self.app, {**req, 'settings':{'account':'different'}})
+        self.assertFalse(self.core.stops)
+
     def test_duplicate_chat_or_session_owner_is_not_adopted(self):
         other = copy.deepcopy(self.k)
         other.update(address='t2', pid=200, created_ms=22,

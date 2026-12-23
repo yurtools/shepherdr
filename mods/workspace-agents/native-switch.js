@@ -174,13 +174,17 @@ function remove(record) {
 // One admission globally (keep has an implicit focused destination); one
 // unresolved transaction per terminal lifetime. Clicking either surviving view
 // retries observation of the ORIGINAL transaction, never a second split/keep.
-export function requestNativeSwitch(expected, mode, { key = false, observed = null } = {}) {
-  if (!expected || !modes.includes(mode) || mode === expected.mode) return false;
+export function requestNativeSwitch(expected, mode, { key = false, observed = null, settings = null } = {}) {
+  if (!expected || !modes.includes(mode) || mode === expected.mode && !settings) return false;
   const live = switchSource(expected.pane);
   const old = journal()[expected.owner.address];
   if (!same(live, expected)) fail("That view changed. Click its current switch again.");
+  if (settings && (mode !== "chat" || expected.mode !== "chat" || expected.baseMode !== "terminal" ||
+      !expected.presentation?.visible || expected.extra || expected.owner.address.includes("/") ||
+      !lifetime(observed) || !positive(observed.foreground) || !agrees(expected.owner, observed))) fail("The original Terminal could not be verified.");
   const retry = old && same([old.owner.created, old.owner.pid], [expected.owner.created, expected.owner.pid]);
-  const pointer = !key && !!expected.presentation && (!retry || !!old.presentation);
+  if (settings && retry) fail("A view switch is unresolved. Use the Terminal switch to check it first.");
+  const pointer = !settings && !key && !!expected.presentation && (!retry || !!old.presentation);
   const f = focused();
   const selected = pointer ? presentationSelection(f) : selection(f);
   if (!selected || selected[0] !== expected.space || selected[1] !== expected.tab ||
@@ -205,14 +209,14 @@ export function requestNativeSwitch(expected, mode, { key = false, observed = nu
   // An obsolete record cannot authorize work on a new terminal lifetime.
   if (!old && Object.keys(journal()).length >= 16)
     fail("Too many unresolved switches. Reconcile one of the surviving views first.");
-  write({ ...expected, modeTo: mode, nonce: randomUUID(), attempt: randomUUID(), phase: "queued", queuedAt: Date.now(),
+  write({ ...expected, ...(settings ? { mode: "terminal", settings } : {}), modeTo: mode, nonce: randomUUID(), attempt: randomUUID(), phase: "queued", queuedAt: Date.now(),
     selection: selected, ...(pointer ? { pointer } : {}), observed, placement: null, replacement: null, retirement: null });
   return true;
 }
 
 // Used by retained header callbacks and by the Chat's explicit Open Terminal
 // action. The address must match the displayed owner, not the current focus.
-export function requestPaneSwitch(pane, mode, terminal = null, observed = null) {
+export function requestPaneSwitch(pane, mode, terminal = null, observed = null, settings = null) {
   const source = switchSource(pane);
   const fence = observed ? stamp(observed) : null;
   if (!source || (terminal && source.owner.address !== terminal) ||
@@ -221,7 +225,7 @@ export function requestPaneSwitch(pane, mode, terminal = null, observed = null) 
     fail("That agent view is no longer verified.");
   // A Chat has a full hc get, while the pane summary may omit foreground.
   // Carry its known identity into the controller, not a weakened summary.
-  return requestNativeSwitch(source, mode, { observed: fence });
+  return requestNativeSwitch(source, mode, { observed: fence, settings });
 }
 
 export function switchPending(pane) {

@@ -266,6 +266,39 @@ function success(mode:string, feature=false) {
   expect(h.peakActive).toBe(1);untouched();
 }
 beforeEach(()=>{built.length=0;setup();});
+
+test("settings from retained Feature Chat transfer only after the same agent is safely parked", async () => {
+  setup("terminal", true);
+  managedMountLabels(true);
+  const presentation={version:1, source:"source", epoch:1, key:"retained", visible:true, terminal:null, mod:"chat"};
+  const owner=S.switchState.stamp(h.agent);
+  Object.assign(h.ps[0], {presentation});
+  h.state.set("workspace.pane-presentations", {old:{pane:"old",tab:"tab",key:"retained",source:"source",owner,verified:owner}});
+  h.parkDelay=200;
+  h.beforeExec=()=>expect(h.state.get("chat.settings-restart")).toBeUndefined();
+  const pick={agent:"codex",model:"new-model",effort:"high",perm:"read-only",fast:false};
+  expect(S.requestPaneSwitch("old", "chat", "agent", h.agent, pick)).toBe(true);
+  await h.drain();
+  success("chat",true);
+  expect(h.state.get("chat.settings-restart")).toMatchObject({pane:h.focus,owner,pick});
+  expect(count("terminal.park")).toBe(1);
+});
+
+test("covering a retained Chat after Apply cancels the settings promotion before placement", async () => {
+  setup("terminal");
+  const presentation={version:1,source:"source",epoch:1,key:"retained",visible:true,terminal:null,mod:"chat"};
+  const owner=S.switchState.stamp(h.agent);
+  Object.assign(h.ps[0],{presentation});
+  h.state.set("workspace.pane-presentations",{old:{pane:"old",tab:"tab",key:"retained",source:"source",owner,verified:owner}});
+  expect(S.requestPaneSwitch("old","chat","agent",h.agent,{agent:"codex",effort:"high"})).toBe(true);
+  Object.assign(h.ps[0],{presentation:{...presentation,epoch:2,visible:false}});
+  await h.drain();
+  expect(h.errors[0]).toContain("original Chat view changed");
+  expect(count("pane.split")).toBe(0);
+  expect(h.state.get("chat.settings-restart")).toBeUndefined();
+  untouched();
+});
+
 function managedMountLabels(feature=false) {
   h.mountLabels=true;
   Object.assign(h.agent.labels, {"herdr.space": "space", "herdr.coordinator.space": "space",

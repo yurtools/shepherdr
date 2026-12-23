@@ -68,9 +68,9 @@ test("companion alternate Chat binds the projected owner through its exact displ
 
 function fixture(extra:string[]=[]) {
   let inventory:any[]=[pane()]; const values=new Map<string,any>(), jobs:any[]=[],timers:any[]=[],events:string[]=[];
-  const C=new Function("chatPresentation","currentPanes","shared","setShared","KEY_HOLDER","dialogHolds","keysElsewhere","liveHolder","codexOnScreen","codexSteps","terminalStamp","toast","RefreshLane","viewTrace","note","focused","plainError",`return class {${[
+  const C=new Function("chatPresentation","currentPanes","shared","setShared","KEY_HOLDER","dialogHolds","keysElsewhere","liveHolder","codexOnScreen","codexSteps","terminalStamp","toast","RefreshLane","viewTrace","note","focused","plainError","rememberChatRead",`return class {${[
     "presentationState","presentationBlocked","presentationCurrent","presentationVerified","syncPresentation","notePresentationVoice",...extra,
-  ].map(method).join("\n")}}`)(chatPresentation,()=>inventory,(key:string)=>values.get(key),(key:string,v:any)=>values.set(key,v),"keyboard.holder",()=>false,()=>false,(v:any)=>v,codexOnScreen,codexSteps,terminalStamp,()=>{},RefreshLane,()=>({mark(){},finish(){}}),()=>{},()=>({pane:mount.pane}),String);
+  ].map(method).join("\n")}}`)(chatPresentation,()=>inventory,(key:string)=>values.get(key),(key:string,v:any)=>values.set(key,v),"keyboard.holder",()=>false,()=>false,(v:any)=>v,codexOnScreen,codexSteps,terminalStamp,()=>{},RefreshLane,()=>({mark(){},finish(){}}),()=>{},()=>({pane:mount.pane}),String,()=>{});
   const chat:any=new C(); Object.assign(chat,{addr:"fictional-agent",presentationMount:mount,phase:"ready",historyClosed:false,
     box:{focus(){events.push("composer-focus");}},findBox:{focus(){events.push("find-focus");}},areaKey:()=>mount.pane,
     dict:{state:"idle",cancel(){events.push("cancel-dictation");}},history:{suspend(){events.push("suspend-history");}},
@@ -197,7 +197,7 @@ test("cold alternate metadata uses the existing owner without lifecycle writes a
   for(const stale of [false,true]){
     const f=fixture(),c=f.chat;let release:any;
     const gate=new Promise(resolve=>release=resolve),calls:string[]=[];
-    const agent={defaults:async()=>{await gate;return{home:"/fictional/account",model:"fictional-model"};},profiles:async()=>[{home:"/fictional/account",name:"Fixture"}],launchPrefix:()=>["CODEX_HOME=/fictional/account","codex"],NAMES:{codex:"Codex"}};
+    const agent={defaults:async()=>{await gate;return{home:"/fictional/account",model:"fictional-model"};},profiles:async()=>[{agent:"codex",home:"/fictional/account",name:"Fixture"}],agentAt:()=>0,launchPrefix:()=>["CODEX_HOME=/fictional/account","codex"],NAMES:{codex:"Codex"}};
     const slash={skills:async()=>["fixture-skill"],commands:async()=>["fixture-command"]};
     const load=new Function("agent","slash",`return ({${method("loadAgentMetadata")}}).loadAgentMetadata`)(agent,slash);
     Object.assign(c,{alternatePresentation:true,t:{foreground:{pid:11,cwd:"/fictional",argv:["codex","--fixture"]}},loadFirst:()=>calls.push("first"),assistant:()=>true,loadTasks:async()=>calls.push("tasks"),loadReach:async()=>calls.push("reach"),loadSpaceTasks:async()=>calls.push("space-tasks")});
@@ -263,19 +263,110 @@ test("a successful ended-owner recovery publishes and expires its new-scope noti
   expect(c.presentationState().token).toBe(original);
 });
 
-test("alternate Chat explains change and restart controls without silently accepting them",()=>{
+test("retained Chat requests its verified owning Chat before applying settings",()=>{
+  const requests:any[]=[];
+  const C=new Function("agent","requestPaneSwitch",`return class {${method("applyPick")}}`)(
+    {sessionOf:()=>"same-session"},(...args:any[])=>requests.push(args));
+  const c:any=Object.assign(new C(), {alternatePresentation:true,kind:"codex",addr:"original",t:{address:"original"},
+    presentationBlocked:()=>false,presentationVerified:()=>true,gatedFeature:()=>false,myPane:()=>"source"});
+  const pick={agent:"codex",model:"model-b",effort:"high",perm:"read-only",fast:false};
+  c.applyPick(pick,{});
+  expect(requests).toEqual([["source","chat","original",c.t,pick]]);
+});
+
+test("promoting retained Chat waits for unsent draft text and refuses after a view change",async()=>{
+  for (const stale of [false,true]) {
+    const f=fixture(),c=f.chat,requests:any[]=[];
+    let finish!: ()=>void, active=true;
+    const saved = new Promise<void>(resolve=>{finish=resolve;});
+    const C=new Function("agent","requestPaneSwitch",`return class {${method("applyPick")}}`)(
+      {sessionOf:()=>"same-session"},(...args:any[])=>requests.push(args));
+    Object.assign(c,{alternatePresentation:true,kind:"codex",presentationBlocked:()=>false,presentationVerified:()=>true,
+      presentationCurrent:()=>active,gatedFeature:()=>false,myPane:()=>"source",draftFile:"fixture",
+      draftRevision:2,draftSaved:1,saveDraft:async()=>{await saved;c.draftSaved=2;}});
+    C.prototype.applyPick.call(c,{agent:"codex",model:"model-b"},f.cx);
+    expect(requests).toHaveLength(0);
+    if(stale)active=false;
+    finish();await Promise.all(f.jobs);
+    expect(requests).toHaveLength(stale?0:1);
+    expect(c.restarting).toBe(false);
+  }
+});
+
+test("retained companion Chat and unverified restarts still defer to their owning Terminal",()=>{
   const messages:any[]=[];
   const C=new Function("toast",`return class {${["applyPick","restartAssistant"].map(method).join("\n")}}`)((v:any)=>messages.push(v));
-  const c:any=new C();c.alternatePresentation=true;c.presentationBlocked=()=>false;
+  const c:any=new C();c.alternatePresentation=true;c.companion="companion";c.presentationBlocked=()=>false;
   c.applyPick({},{});c.restartAssistant({});expect(messages).toHaveLength(2);
-  expect(messages.every(m=>m.body==="Open Terminal to change or restart this agent.")).toBe(true);
+  expect(messages[0].body).toBe("Change settings in the original Terminal for this view.");
+  expect(messages[1].body).toBe("Open Terminal to change or restart this agent.");
 });
 
 for(const action of ["applyPick","restartAssistant"])test(`base ${action} cannot start a restart after its owner lookup crosses cover/reveal`,async()=>{
   const f=fixture(),c=f.chat;let restarts=0;
   const agent={restart:async()=>{restarts++;},defaults:async()=>({home:"fixture"})};
   const C=new Function("hc","agent","toast","plainError",`return class {${method(action)}}`)(async()=>{f.show(true);f.show(false);return{code:0,stdout:JSON.stringify({foreground:{pid:11}})};},agent,()=>{},String);
-  Object.assign(c,{myPane:()=>mount.pane,gatedFeature:()=>false,t:{foreground:{pid:11}},kind:"codex",follow_to:()=>f.events.push("follow"),follow:()=>{}});
-  if(action==="applyPick")C.prototype[action].call(c,{},f.cx);else C.prototype[action].call(c,f.cx);
+  Object.assign(c,{myPane:()=>mount.pane,gatedFeature:()=>false,t:{foreground:{pid:11}},kind:"codex",current:()=>({agent:"codex",model:"old"}),follow_to:()=>f.events.push("follow"),follow:()=>{}});
+  if(action==="applyPick")C.prototype[action].call(c,{agent:"codex",model:"new"},f.cx);else C.prototype[action].call(c,f.cx);
   await Promise.all(f.jobs);expect(restarts).toBe(0);expect(c.restarting).toBe(false);expect(f.events).toEqual([]);
+});
+
+test("applying Chat settings restarts the exact idle session and keeps the selection on refusal",async()=>{
+  for (const refused of [false,true]) {
+    const f=fixture(),c=f.chat;
+    const current={agent:"codex",model:"old",effort:"medium",perm:"auto",fast:false};
+    const pick={...current,model:"new",effort:"high",perm:"read-only"};
+    const t={address:c.addr,state:"live",created_ms:1,pid:10,status:{state:"idle"},foreground:{pid:11,argv:["codex"]}};
+    const restarts:any[]=[],messages:any[]=[];
+    const agent={defaults:async()=>({home:"/fixture"}),agentAt:()=>0,launchPrefix:()=>["codex"],restartPick:async(p:any)=>p,
+      sessionOf:()=>"verified-session",argvFor:(_p:any,old:any)=>({resume:old.session==="verified-session"}),
+      restart:async (_t:any,built:any,_pane:any,options:any)=>{
+        restarts.push([built.resume,options.settings]);
+        if (refused) throw Error("fixture refusal");
+        return "successor";
+      }};
+    const C=new Function("hc","agent","toast","plainError",`return class {${method("applyPick")}}`)(
+      async()=>({stdout:JSON.stringify(t)}),agent,(message:any)=>messages.push(message.body),String);
+    Object.assign(c,{myPane:()=>mount.pane,t,kind:"codex",current:()=>current,controlPick:pick,
+      follow_to:(next:string)=>f.events.push(next)});
+    C.prototype.applyPick.call(c,pick,f.cx);
+    await Promise.all(f.jobs);
+    expect(restarts).toEqual([[true,{model:"new",effort:"high",perm:"read-only"}]]);
+    expect(c.controlPick).toBe(refused?pick:null);
+    expect(f.events).toEqual(refused?[]:["successor"]);
+    expect(messages).toEqual(refused?["Error: fixture refusal"]:[]);
+  }
+});
+
+test("a popup selection is consumed once by its original Chat and drops on a view change",()=>{
+  const f=fixture(["readControlChoice"]),c=f.chat, picks:any[]=[];
+  c.readEpoch=1;c.phase="ready";c.chooseControl=(choice:any)=>picks.push(choice.value);
+  const open=(key:string)=>{c.controlMenu={key,field:"effort",options:["high"],fresh:false,address:c.addr,epoch:c.readEpoch,presentation:c.presentationState().token};};
+  open("first");
+  c.readControlChoice({key:"another-view",field:"effort",value:"high"},f.cx);
+  c.readControlChoice({key:"first",field:"effort",value:"unlisted"},f.cx);
+  c.readControlChoice({key:"first",field:"effort",value:"high"},f.cx);
+  c.readControlChoice({key:"first",field:"effort",value:"high"},f.cx);
+  f.drain();expect(picks).toEqual(["high"]);
+  open("second");c.readControlChoice({key:"second",field:"effort",value:"high"},f.cx);
+  f.show(true);f.show(false);f.drain();expect(picks).toEqual(["high"]);
+});
+
+test("the settings handoff applies once and refuses a newer presentation or a different focused pane",()=>{
+  for (const stale of ["current","presentation","focus"]) {
+    const f=fixture(), c=f.chat,picks:any[]=[];
+    const switchState={stamp:(t:any)=>t,ownerMatches:(a:any,b:any)=>a.pid===b.pid && a.address===b.address};
+    let selected=mount.pane;
+    const read=new Function("chatPane","switchState","focused",`return ({${method("readSettingsRestart")}}).readSettingsRestart`)(
+      (t:any)=>t.chat,switchState,()=>({space:"fixture-space",pane:selected}));
+    Object.assign(c,{t:{pid:10,address:c.addr,chat:mount.pane},paneFocused:true,pickKey:()=>mount.pane,applyPick:(p:any)=>picks.push(p)});
+    f.ready();
+    const request={pane:mount.pane,nonce:"fixture-handoff",at:Date.now(),owner:{pid:10,address:c.addr},pick:{agent:"codex",effort:"high"}};
+    read.call(c,request,f.cx);
+    if(stale==="presentation"){f.show(true);f.show(false);}
+    if(stale==="focus")selected="different-pane";
+    f.drain();
+    read.call(c,request,f.cx);f.drain();
+    expect(picks).toEqual(stale==="current"?[request.pick]:[]);
+  }
 });

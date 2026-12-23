@@ -272,9 +272,73 @@ def clean_options(argv):
     return out
 
 
+SETTING_FLAGS = {
+    '-m': 'model', '--model': 'model', '-s': 'perm', '--sandbox': 'perm',
+    '-a': 'perm', '--ask-for-approval': 'perm', '--full-auto': 'perm', '--yolo': 'perm',
+    '--dangerously-bypass-approvals-and-sandbox': 'perm',
+}
+SETTING_OVERRIDES = {
+    'model': 'model', 'model_reasoning_effort': 'effort', 'service_tier': 'fast',
+    'sandbox_mode': 'perm', 'approval_policy': 'perm',
+}
+PERMISSION_ARGS = {
+    'read-only': ['-s', 'read-only', '-a', 'on-request'],
+    'auto': ['-s', 'workspace-write', '-a', 'on-request'],
+    'full': ['--dangerously-bypass-approvals-and-sandbox'],
+}
+
+
+def settings_args(saved, settings, target):
+    require(isinstance(settings, dict) and settings and not set(settings) - {'model', 'effort', 'perm', 'fast'},
+            'Invalid Chat settings.')
+    for field, value in settings.items():
+        if field == 'fast':
+            require(type(value) is bool, 'Invalid service tier.')
+        elif field == 'perm':
+            require(isinstance(value, str) and value in PERMISSION_ARGS, 'Invalid permission mode.')
+        else:
+            pattern = r'[a-zA-Z0-9][a-zA-Z0-9._:/-]{0,119}' if field == 'model' else r'[a-z][a-z0-9_-]{0,31}'
+            require(isinstance(value, str) and re.fullmatch(pattern, value), 'Invalid model or reasoning setting.')
+    # Keep the verified invocation, including its account and registry prefix.
+    at = R.agent_index(saved)
+    require(at >= 0 and R.kind_of(saved[at]) == 'codex', 'The saved Codex executable could not be verified.')
+    out, i = saved[:at + 1], at + 1
+    while i < len(saved):
+        flag, sep, value = saved[i].partition('=')
+        pair = not sep and flag in R.CODEX_VALUE and i + 1 < len(saved)
+        if pair:
+            value = saved[i + 1]
+        field = SETTING_OVERRIDES.get(value.split('=', 1)[0]) if flag in ('-c', '--config') else SETTING_FLAGS.get(flag)
+        end = i + (2 if pair else 1)
+        if field not in settings:
+            out.extend(saved[i:end])
+        i = end
+    for field, value in settings.items():
+        if field == 'model':
+            out.extend(['-m', value])
+        elif field == 'effort':
+            out.extend(['-c', 'model_reasoning_effort=' + json.dumps(value)])
+        elif field == 'fast':
+            out.extend(['-c', 'service_tier=' + json.dumps('fast' if value else 'default')])
+        else:
+            out.extend(PERMISSION_ARGS[value])
+    if 'perm' in settings:
+        from .approvals import launch_argv
+        info = target['info']
+        out = launch_argv(out, info['space'], info['role'], target['proof']['record']['cwd'])
+        require(settings['perm'] != 'full' or PERMISSION_ARGS['full'][0] in out,
+                'The current approval policy does not permit Full access.')
+    return out
+
+
 def arguments(payload, target):
     rec = target['proof']['record']
     saved = R.saved_account(rec)
+    if 'settings' in payload:
+        require(rec['kind'] == 'codex' and payload.get('resume') and not payload.get('automatic') and
+                payload.get('chat') and payload.get('expected') and payload.get('stamp') and 'argv' not in payload,
+                'Chat settings require a verified, explicit same-session restart.')
+        return R.resume_argv('codex', settings_args(saved, payload['settings'], target), rec['session'])
     raw = payload.get('argv')
     if isinstance(raw, str):
         raw = F.parse_payload(raw) if raw else None
@@ -794,7 +858,7 @@ def startup(owner=None, core=None, app=None):
 def owner_call(core, owner, app, payload):
     require(isinstance(payload, dict) and type(payload.get('version')) is int and payload['version'] == VERSION,
             'Unsupported owner restart protocol.')
-    fields = {'start': ('old', 'argv', 'chat', 'resume', 'automatic', 'stamp', 'expected'), 'status': ('operation', 'old'),
+    fields = {'start': ('old', 'argv', 'chat', 'resume', 'automatic', 'stamp', 'expected', 'settings'), 'status': ('operation', 'old'),
               'recover': ('operation',), 'execute': ('operation',), 'list': (), 'startup': ()}
     op = payload.get('op')
     require(op in fields and not set(payload) - {'version', 'op', 'owner', *fields[op]}, 'Invalid owner restart request.')

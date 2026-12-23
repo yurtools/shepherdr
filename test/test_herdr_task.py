@@ -1008,7 +1008,7 @@ class BackToWork(unittest.TestCase):
         return {"address": a["address"], "status": {"state": a["status"]}, "turn": a["turn"], "labels": {"herdr.role": a["role"]}}
 
     def ready(self, **more):
-        t = {"id": 7, "title": "Web client", "state": "ready", "ready_at": 1, "ready_turns": {"t1": 5}, "agents": [], **more}
+        t = {"id": 7, "title": "Web client", "state": "ready", "ready_at": 1, "ready_turns": {"t1": 5}, "agents": [], "set": {"proof": "off"}, **more}
         self.store.data["tasks"] = [t]
         return t
 
@@ -6192,7 +6192,7 @@ class EmptyCheckRollup(unittest.TestCase):
         with self.store_mod.Store(self.loc) as s:
             s.data["tasks"] = [{"id": 1, "title": "Flow", "state": "ready", "mode": "worktree", "worktree": wt,
                                 "branch": "task/1", "base": "main", "head": self.head, "start": start,
-                                "agents": [], "ready_at": self.clock, "pr": dict(self.task["pr"])}]
+                                "agents": [], "ready_at": self.clock, "pr": dict(self.task["pr"]), "set": {"proof": "off"}}]
             s.dirty = True
         return wt
 

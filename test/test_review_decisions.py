@@ -26,7 +26,7 @@ class ReviewDecisions(unittest.TestCase):
         self.add('Reviewed output')
         with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
             t = s.data['tasks'][-1]
-            t.update(state='ready', ready_at=100, ready_turns={}, summary='Finished', **fields)
+            t.update(state='ready', ready_at=100, ready_turns={}, summary='Finished', set={'proof': 'off'}, **fields)
             s.dirty = True
             return t['id']
 

@@ -28,7 +28,7 @@ class AdmissionScope(unittest.TestCase):
         self.add('Review this', here=True)
         with self.store_mod.Store(self.store_mod.locate(self.folder)) as s:
             t = s.find(1)
-            t.update(state='ready', ready_at=1, ready_turns={})
+            t.update(state='ready', ready_at=1, ready_turns={}, set={'proof': 'off'})
             if worktree:
                 t.update(mode='worktree', worktree=str(Path(self.tmp)/'task-tree'), branch='task/1', base='main')
             s.dirty = True

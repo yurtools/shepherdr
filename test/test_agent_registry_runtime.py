@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'mods/tasks/bin'))
 from herdr_task import agent_registry as G, settings as S, approvals as A, launch as L, revive, sessions, review_worker as R
-from herdr_task import admission, features, local_recovery, store
+from herdr_task import admission, features, local_recovery, reboot_startup, store
 from herdr_task.base import Fail
 
 SID='01234567-89ab-cdef-0123-456789abcdef'
@@ -153,6 +153,7 @@ class RegistryRuntime(unittest.TestCase):
         with mock.patch.object(features, "owner_id", return_value="core"), mock.patch.object(features, "check_space"), \
                 mock.patch.object(features, "rows", return_value={"feat":row}), mock.patch.object(revive, "hc_json", return_value=k), \
                 mock.patch.object(revive, "write_record", side_effect=write), mock.patch.object(admission, "admitted"), \
+                mock.patch.object(admission, "status", return_value={"attempts":{}}), \
                 mock.patch.object(admission, "dispatching"), mock.patch.object(admission, "received"), \
                 mock.patch.object(revive, "run", return_value=mock.Mock(returncode=0)) as send:
             self.assertFalse(local_recovery.resume(k, saved, {SID}, None))
@@ -163,6 +164,20 @@ class RegistryRuntime(unittest.TestCase):
             self.assertEqual(revive.read_record(k)["how"], local_recovery.METHOD)
             self.assertFalse(local_recovery.resume(k, revive.read_record(k), set(), None))
             self.assertEqual(send.call_count, 1)
+
+    def test_pre_restart_recovery_admission_requires_exact_receipts(self):
+        role = "role:space:coordinator"
+        terminal = "terminal:t2:10"
+        old = dict(token="old", kind="role-start", phase="receipted", scope=role, receipt={"address":"t2"}, at=20)
+        current = dict(token="current", kind="provider-nudge", phase="admitted", lane="recovery", scope=terminal, at=60)
+        unknown = dict(token="unknown", kind="provider-nudge", phase="dispatching", lane="recovery", scope=terminal, at=20)
+        state = {"revision":1, "attempts":{a["token"]:a for a in (old,current,unknown)}}
+        with mock.patch.object(admission, "status", return_value=state), \
+                mock.patch.object(reboot_startup, "observe", return_value={"before":50}), \
+                mock.patch.object(admission, "_owner_call", return_value={"revision":2, "attempts":{}}) as resolve:
+            local_recovery.reconcile_admission({"address":"t2"}, "core", role, terminal)
+            self.assertEqual(resolve.call_count, 1)
+            self.assertEqual(resolve.call_args.args[0]["token"], "old")
 
     def test_recovered_worker_renews_only_its_verified_attempt(self):
         root = self.root / "tasks"

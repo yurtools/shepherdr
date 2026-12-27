@@ -3,7 +3,7 @@
 import os
 import re
 
-from . import admission, base, feature_tasks, features, launch, reboot, revive, store
+from . import admission, base, feature_tasks, features, launch, reboot, reboot_startup, revive, store
 
 
 METHOD = "local-exact-resume"
@@ -61,6 +61,33 @@ def verify_role(k, saved):
     return None
 
 
+def reconcile_admission(k, core, owner_scope, terminal_scope):
+    """Settle observed pre-restart effects for this exact retained terminal."""
+    state = admission.status(core)
+    if state.get("hold"):
+        return
+    candidates = []
+    for attempt in state["attempts"].values():
+        scopes = admission.attempt_scopes(attempt)
+        receipt = attempt.get("receipt")
+        if (attempt["kind"] == "role-start" and attempt["phase"] == "receipted" and scopes == {owner_scope}
+                and isinstance(receipt, dict) and receipt.get("address") == k["address"]):
+            candidates.append(attempt)
+        elif (attempt["kind"] == "provider-nudge" and attempt["phase"] == "admitted"
+                and attempt.get("lane") == "recovery" and terminal_scope in scopes and receipt is None):
+            candidates.append(attempt)
+    if not candidates:
+        return
+    observed = reboot_startup.observe(core)
+    if not observed:
+        return
+    for attempt in candidates:
+        token = attempt["token"]
+        if state["attempts"].get(token) == attempt and attempt["at"] < observed["before"]:
+            state = admission._owner_call(dict(version=admission.VERSION, op="resolve",
+                                                token=token, revision=state["revision"], inspected=True), core)
+
+
 def resume(k, saved, running, cutoff):
     """The current holder proves this is a new shell, not an exit to the old shell."""
     addr, created, pid = k["address"], k.get("created_ms"), k.get("pid")
@@ -89,7 +116,9 @@ def resume(k, saved, running, cutoff):
     owner_scope = scope(k)
     if not owner_scope:
         return False
-    with admission.admitted("local-session-recovery", scope=owner_scope, launch=True):
+    reconcile_admission(k, core, owner_scope, terminal_scope)
+    with admission.admitted("local-session-recovery", scope=owner_scope, launch=True), \
+            admission.admitted("local-session-recovery", scope=terminal_scope, launch=True):
         before = revive.stamp(k, addr)
         latest = revive.hc_json("get", addr)
         if (not latest or revive.stamp(latest, addr) != before or revive.read_record(latest) != saved

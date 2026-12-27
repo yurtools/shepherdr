@@ -51,10 +51,8 @@ def verify_role(k, saved):
         raise base.Fail("The restored terminal has no unique local space.")
     features.check_space(next(iter(spaces)))
     if role == "feature":
-        row = features.lookup(features.rows(features.app_home()), labels.get("herdr.feature"), labels.get("herdr.coordinator.space"))
-        if (row.get("creation") or row.get("status") != "active" or not row.get("tab") or not row.get("pane")
-                or row.get("terminal") != k["address"] or row.get("folder") != k["cwd"]
-                or row.get("session") != saved.get("session") or row.get("kind") != saved.get("kind")
+        row = open_feature_row(k)
+        if (not row or row.get("session") != saved.get("session") or row.get("kind") != saved.get("kind")
                 or row.get("kind") == "codex" and row.get("home") != revive.codex_home(saved["argv"], saved["log"])):
             raise base.Fail("The saved Feature view or conversation changed.")
     elif role != "coordinator" or labels.get("herdr.task") or labels.get("herdr.feature"):
@@ -62,11 +60,11 @@ def verify_role(k, saved):
     return None
 
 
-def catalog_feature(k):
+def open_feature_row(k):
     labels = k.get("labels") or {}
     row = features.lookup(features.rows(features.app_home()), labels.get("herdr.feature"), labels.get("herdr.coordinator.space"))
     if (row.get("status") != "active" or row.get("creation") or row.get("terminal") != k["address"]
-            or row.get("folder") != k.get("cwd") or row.get("kind") != "codex" or not row.get("pane")):
+            or row.get("folder") != k.get("cwd") or not row.get("pane")):
         return None
     layout = features.load(features.core_dir() / "docs.json", {})
     spaces = ((layout.get("herdr-app") or {}).get("value") or {}).get("spaces") or []
@@ -87,8 +85,8 @@ def catalog_record(k, core):
     labels = k.get("labels") or {}
     if labels.get("herdr.role") != "feature" or revive.LABEL in labels or labels.get("herdr.task"):
         return None
-    row = catalog_feature(k)
-    if not row:
+    row = open_feature_row(k)
+    if not row or row.get("kind") != "codex":
         return None
     boot = reboot_startup.observe(core)
     if not boot or k["created_ms"] >= boot["bootAt"] - reboot_startup.CLOCK_MARGIN_MS:

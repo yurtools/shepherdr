@@ -359,11 +359,9 @@ export async function resolveFeatureHistory(scope, featureId, expected=null) {
  current=await sameFeature(current);fence();
  return {...row,title:current.name,feature:record.id};
 }
-// Ordinary sidebar/history selection never calls a lifecycle operation for
-// an inactive Feature. Active owners use the same native view placement with
-// an exact existing-owner fence, so a process disappearing mid-open cannot
-// accidentally turn an observation into a resume.
-export async function openFeatureView(record, {restore=null,beside=null,check=()=>{},restartStopped=false}={}) {
+// An explicit sidebar action may resume a verified recorded conversation.
+// Layout activation and history views only attach to an existing live owner.
+export async function openFeatureView(record, {restore=null,beside=null,check=()=>{},resumeAt=null,resumeCompleted=false}={}) {
  const {currentHistoryScope,openHistoricalChat}=await import('./session-history.js');
  const fence=(selected=true)=>{
   check(selected);
@@ -375,15 +373,15 @@ export async function openFeatureView(record, {restore=null,beside=null,check=()
  };
  fence();
  const current=await sameFeature(record);fence();
- const owner=await observeFeatureOwner(current,Boolean(restore)||restartStopped&&!beside&&current.view==='terminal'&&current.status!=='completed');fence();
+ const owner=await observeFeatureOwner(current,Boolean(restore));fence();
  if(restore&&stoppedRoleShell(owner)){
   // The owner tick resumes a retained shell in place. Keep the saved Chat
   // attached while it reconnects instead of replacing it with the archive.
   let saved;try{saved=JSON.parse(owner.labels?.['herdr.resume']??'null');}catch{}
-  if(owner.keep===true&&saved?.session===current.session&&saved.created===owner.created_ms&&
-     (saved.pid!==owner.pid||saved.how==='local-exact-resume'))return false;
+  if(owner.keep===true&&owner.address===current.terminal&&current.status!=='completed'&&current.session&&
+     (!saved||saved.session===current.session&&saved.created===owner.created_ms&&
+      (saved.pid!==owner.pid||saved.how==='local-exact-resume')))return false;
  }
- if(!restore&&stoppedRoleShell(owner))return openFeature(current,null,null,null,null,fence,owner);
  if(owner&&!stoppedRoleShell(owner)){
   if(beside){
    const {openBeside}=await import('./companions.js');
@@ -393,11 +391,13 @@ export async function openFeatureView(record, {restore=null,beside=null,check=()
   return openFeature(current,restore,null,null,owner,fence);
  }
  const scope=currentHistoryScope(current.space),row=await resolveFeatureHistory(scope,current.id,current);fence();
+ if(!restore&&!beside&&resumeAt!==null&&(current.status!=='completed'||resumeCompleted))
+  return openFeature(current,null,resumeAt,null,null,fence);
  return openHistoricalChat(scope,row,beside,fence);
 }
 // Explicit lifecycle only (creation, deliberate Start/Resume and the task
 // helper's verified start/bind request). An ordinary view uses openFeatureView.
-export async function openFeature(record, restore = null, born = null, expectedOwner = null, existingOwner = null, viewCheck = ()=>{}, stopped = null) {
+export async function openFeature(record, restore = null, born = null, expectedOwner = null, existingOwner = null, viewCheck = ()=>{}) {
  const space=spaces().find(s=>s.id===record.space);
  if(!space)throw new Error('The feature’s space is not open.');
  if(space.machine||record.creation||record.misplaced||record.space.includes('/'))throw new Error(REMOTE_FEATURES_GATED);
@@ -424,12 +424,9 @@ export async function openFeature(record, restore = null, born = null, expectedO
  }
  reconcileNames(snapshot,new Map(),record.id);
  const slot=`feature-${record.id}`;
- const launchRecord=stopped?{...record,session:null,autoName:false}:record;
- const settings=stopped?featureSettings(shepherdrFor(await readShepherdr(),space.id)):record.settings;
- if(stopped){await sameFeature(record);viewCheck();}
- const resuming = born !== null && !restore && Boolean(launchRecord.session);
+ const resuming = born !== null && !restore && Boolean(record.session);
  if(resuming)viewCheck();
- const spec={role:'feature',template:'feature',space,folder:record.folder,slot,settings,featureRecord:launchRecord,...(stopped?{stopped}:{}),...(restore?{restore:true}:{}) ,...(born!==null?{born}: {}),...(expectedOwner?{expectedOwner}:{})};
+ const spec={role:'feature',template:'feature',space,folder:record.folder,slot,settings:record.settings,featureRecord:record,...(restore?{restore:true}:{}) ,...(born!==null?{born}: {}),...(expectedOwner?{expectedOwner}:{})};
  const terminal=existingOwner?await activeFeatureOwner(record,existingOwner):await startRole({...spec,...(existing?.mod==='chat'?{pane:existing.pane,tab:existing.tab}:{})});
  if(!terminal)return true; // An explicitly ended agent stays stopped until Resume.
  if(expectedOwner){
@@ -447,7 +444,7 @@ export async function openFeature(record, restore = null, born = null, expectedO
  }
  if(existing&&(existing.mod==='chat'||existing.terminal===terminal)){
   if(existingOwner){await activeFeatureOwner(record,existingOwner);await sameFeature(record);viewCheck();}
-  await bindFeature(record,terminal,slot,existing,existing.mod==='chat',candidates,!!stopped);
+  await bindFeature(record,terminal,slot,existing,existing.mod==='chat',candidates);
   if(existing.mod==='chat'){
    // Restore the original Chat, even when the slot receipt and its props still
    // name the shell that the core recovered. StartRole resumes the exact session.
@@ -467,12 +464,12 @@ export async function openFeature(record, restore = null, born = null, expectedO
  // Older records did not save the view mode. A retained Chat label is evidence
  // of its last view, even if the corresponding pane vanished in the reboot.
  const chat=record.view==='chat'||(!record.view&&candidates.some(k=>chatPane(k)));
- if(!chat)return placeFeatureTerminal(record,terminal,candidates,!!stopped);
+ if(!chat)return placeFeatureTerminal(record,terminal,candidates);
  const out=await app('tab.new',{space:space.id,name:record.name,mod:'chat',props:{terminal,role:'feature',template:'feature',feature:record.id,slot,space:record.space,folder:record.folder,settings:record.settings,featureRecord:record}});
  if(!out.pane||!out.tab)throw new Error('Herdr did not return the Feature Assistant view. Reopen the feature to try again.');
  if(existingOwner)await activeFeatureOwner(record,existingOwner);
  await app('tab.rename',{id:out.tab,name:record.name});
- await bindFeature(record,terminal,slot,out,chat,candidates,!!stopped);
+ await bindFeature(record,terminal,slot,out,chat,candidates);
  });
 }
 async function bindFeature(record,terminal,slot,view,chat,candidates,fresh=false) {
@@ -677,12 +674,13 @@ export function watchFeatures(cx,onError) {
     if(shared('workspace.feature.request')?.nonce!==req.nonce||Date.now()-req.at>15000||!featureRowCurrent(rec,req.expected.authority)||rec.id!==req.id||rec.space!==req.space)
      throw new Error('The original Feature request changed.');
    }else rec=await workspaceCall('feature-get',{id:restore?.feature??req.id,...(restore?.space||req?.space?{space:restore?.space??req.space}:{})});
-   const deliberate=req?.create||req?.mode==='start'||req?.mode==='resume';
+   const deliberate=req?.create||req?.mode==='start';
    const check=(selected=true)=>{
     if(req&&(shared('workspace.feature.request')?.nonce!==req.nonce||Date.now()-req.at>15000||
         (selected&&req.expected&&!featureRowCurrent(rec,req.expected.authority))))throw new Error('The original Feature request changed.');
    };
-   await (deliberate?openFeature(rec,restore,req?.at??null,null,null,check):openFeatureView(rec,{restore,check,restartStopped:Boolean(req)}));
+   await (deliberate?openFeature(rec,restore,req?.at??null,null,null,check):
+    openFeatureView(rec,{restore,check,resumeAt:req?.at??null,resumeCompleted:req?.mode==='resume'}));
    await refresh();
   }catch(e){onError(e);}finally{busy=false;cx.notify();}});
  };

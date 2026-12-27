@@ -330,17 +330,19 @@ function restoredFeature(id:string, stateOfOwner='restart', active=false) {
  return {record,owner,tab,pane,terminal,slot};
 }
 function activate(tab:string){for(const t of ss[0].tabs)t.active=t.id===tab;}
-test('explicitly opening a hidden stopped Terminal Feature starts fresh; its history remains read-only',async()=>{
+test('explicitly opening a hidden stopped Terminal Feature resumes its saved session',async()=>{
  const {record,owner,tab}=restoredFeature('terminal-stopped','shell');
  record.view='terminal';
  ss[0].tabs=ss[0].tabs.filter(t=>t.id!==tab);ps=[];
  featureKeep='pending';
  await F.openFeatureView(record);
  expect(launches()).toHaveLength(0);
- await F.openFeatureView(record,{restartStopped:true});
+ await F.openFeatureView(record,{resumeAt:Date.now()});
  expect(launches()).toHaveLength(1);
- expect(launches()[0][1]).not.toContain('resume');
- expect(featureRows[0]).toMatchObject({terminal:'t1',view:'terminal',session:null});
+ expect(launches()[0][1]).toContain('resume');
+ expect(launches()[0][1]).toContain(savedSession);
+ expect(launches()[0][1]).toContain('CODEX_HOME=/account-two');
+ expect(featureRows[0]).toMatchObject({terminal:'t1',view:'terminal',session:savedSession});
  expect(owner.labels['herdr.role']).toBe('');
 });
 async function featureWatcher(){
@@ -452,12 +454,19 @@ test('restored inactive Features archive finished, retained-shell and missing ow
  activate(later.tab);await w.tick();expect(archives()).toHaveLength(2);assertArchive(later);
  activate(absent.tab);await w.tick();expect(archives()).toHaveLength(3);assertArchive(absent);expect(w.errors).toEqual([]);
 });
-test('sidebar viewing the stopped Feature is read-only; explicit Resume separately starts exact saved session',async()=>{
- const f=restoredFeature('one','restart');const w=await featureWatcher();
+test('sidebar viewing a completed Feature is read-only until explicit Resume',async()=>{
+ const f=restoredFeature('one','restart');Object.assign(f.record,{status:'completed'});const w=await featureWatcher();
  F.featureRequest(f.record.id,f.record.space);await w.tick();assertArchive(f);
  F.featureRequest(f.record.id,f.record.space,null,'resume');await w.tick();
  expect(launches()).toHaveLength(1);expect(launches()[0][1]).toContain(savedSession);
  expect(launches()[0][1]).toContain('CODEX_HOME=/account-two');expect(w.errors).toEqual([]);
+});
+test('selecting an open Chat with a retained shell leaves its pane for owner recovery',async()=>{
+ const f=restoredFeature('recovering-chat','shell',true);
+ Object.assign(f.owner,{keep:true});
+ const w=await featureWatcher();expect(w.errors).toEqual([]);
+ expect(archives()).toEqual([]);expect(launches()).toEqual([]);
+ expect(ps.some(p=>p.pane===f.pane&&p.mod==='chat')).toBe(true);
 });
 test('Resume after a recent session returns to its bound shell bypasses startup grace',async()=>{
  const f=restoredFeature('recent-shell','shell');

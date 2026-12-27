@@ -144,6 +144,8 @@ class RegistryRuntime(unittest.TestCase):
                      session=SID, log=str(self.log), kind="codex", argv=S.argv_for(self.pick))
         row = dict(id="feat", space="space", status="active", tab="tab", pane="pane", terminal="t2",
                    folder=k["cwd"], session=SID, kind="codex", home=str(self.codex))
+        space = {"id":"space", "tabs":[{"id":"tab", "root":{"id":"pane", "content":{"terminal":"t2"}}}]}
+        layout = {"herdr-app":{"value":{"spaces":[space]}}}
         k["labels"][revive.LABEL] = json.dumps(saved)
 
         def write(meta, value):
@@ -151,7 +153,8 @@ class RegistryRuntime(unittest.TestCase):
             return True
 
         with mock.patch.object(features, "owner_id", return_value="core"), mock.patch.object(features, "check_space"), \
-                mock.patch.object(features, "rows", return_value={"feat":row}), mock.patch.object(revive, "hc_json", return_value=k), \
+                mock.patch.object(features, "rows", return_value={"feat":row}), mock.patch.object(features, "load", return_value=layout), \
+                mock.patch.object(revive, "hc_json", return_value=k), \
                 mock.patch.object(revive, "write_record", side_effect=write), mock.patch.object(admission, "admitted"), \
                 mock.patch.object(admission, "status", return_value={"attempts":{}}), \
                 mock.patch.object(admission, "dispatching"), mock.patch.object(admission, "received"), \
@@ -163,6 +166,9 @@ class RegistryRuntime(unittest.TestCase):
             self.assertTrue(line.endswith(" " + SID))
             self.assertEqual(revive.read_record(k)["how"], local_recovery.METHOD)
             self.assertFalse(local_recovery.resume(k, revive.read_record(k), set(), None))
+            space["tabs"].clear()
+            with self.assertRaises(Fail):
+                local_recovery.resume(k, saved, set(), None)
             self.assertEqual(send.call_count, 1)
 
     def test_pre_restart_recovery_admission_requires_exact_receipts(self):

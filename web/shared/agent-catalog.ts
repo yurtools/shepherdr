@@ -5,7 +5,7 @@ export type Installation = {id:string;name:string;agent:AgentAdapter;builtin?:bo
 export type Account = {id:string;name:string;agent:AgentAdapter;builtin?:boolean;home:string;installation:string;enabled:boolean;available:boolean;capabilities:AgentCapabilities}
 export type AgentCatalog = {version:number;installations:Installation[];profiles:Account[]}
 export type CatalogPick = {agent?:string;profile?:string|null;installation?:string|null}
-export type Resolution = {agent:AgentAdapter;profile:string;installation:string;home:string;executable:string;prefix:string[];capabilities:AgentCapabilities}
+export type Resolution = {agent:AgentAdapter;profile:string;installation:string;home:string;executable:string;prefix:string[];args?:string[];capabilities:AgentCapabilities}
 
 export type ProfileAdapter = 'codex-native' | 'claude-native' | 'acp' | 'terminal'
 export type ProfileSuggestion = {key:string;name:string;adapter:ProfileAdapter;executable:string;home:string|null;args:string[]}

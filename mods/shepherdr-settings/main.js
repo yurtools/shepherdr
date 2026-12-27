@@ -411,7 +411,10 @@ export default class ShepherdrSettings extends View {
       let data,terminalRows=[],terminalError=null;
       try {
         if(this.registryOnly&&this.managerPage==='agents')data={catalog:await catalogCall("profile-list",null,target.machine)};
-        else data = await models.loadChoices(target.machine);
+        else {
+          data = await models.loadChoices(target.machine);
+          if(this.registryOnly && this.managerPage==='profiles') data.flatCatalog=await catalogCall("profile-list",null,target.machine).catch(()=>null);
+        }
       }
       catch { data = null; }
       if (this.roleCatalog !== request || this.roleChoiceTarget().key !== target.key) return;
@@ -949,7 +952,8 @@ export default class ShepherdrSettings extends View {
         if(e.key!=='escape')return;
         cx.stop_propagation();
         if(busy)return;
-        if(modal){this.registryEdit=null;this.roleProfileEdit=null;this.roleProfileError=null;cx.notify();}
+        if(this.registryEdit){this.registryEdit=null;this.registryError=null;cx.notify();}
+        else if(modal){this.roleProfileEdit=null;this.roleProfileError=null;cx.notify();}
         else this.close();
       })
       .child(h_flex().size_full()
@@ -966,7 +970,8 @@ export default class ShepherdrSettings extends View {
             }}))))
           .child(div().id('agents-scroll').flex_1().min_h(0).overflow_y_scrollbar()
             .child(profiles?(this.profileStoreReady?roleProfileSection(this,t,cx):div().child('Loading profiles…')):agentRegistrySection(this,t,cx)))))
-      .child(profiles?roleProfileDialog(this,t,cx):agentRegistryDialog(this,t,cx));
+      .child(profiles?roleProfileDialog(this,t,cx):div())
+      .child(agentRegistryDialog(this,t,cx));
   }
 
   draw(cx) {

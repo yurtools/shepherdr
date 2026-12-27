@@ -10,10 +10,18 @@ const field = { new: () => {
 mock.module("gpui-kit", () => fakeGpuiKit());
 mock.module("gpui-base", () => fakeGpuiBase({ InputState: field, TextareaState: field }));
 let openSpaces: { id: string }[] = [];
+let registered: any = null;
 mock.module("herdr", () => fakeHerdr({ theme: () => new Proxy({}, { get: () => "#445566" }),
-  spaces: () => openSpaces, machines: () => [{ name: null, layout: "ready" }, { name: "linked", layout: "offline" }] }));
+  spaces: () => openSpaces, machines: () => [{ name: null, layout: "ready" }, { name: "linked", layout: "offline" }],
+  exec: async (_bin: string, argv: string[]) => {
+    const payload = JSON.parse(argv[2]);
+    if (argv[1] !== 'profile-args') throw Error('Unexpected operation');
+    registered = {...registered, args:payload.args};
+    return {code:0,stdout:JSON.stringify({version:3,profiles:[registered]})};
+  } }));
 
 const { roleProfileDialog, roleProfileSection } = await import("../../mods/shepherdr-settings/role-profile-section.js");
+const { agentRegistryDialog } = await import("../../mods/shepherdr-settings/agent-registry-section.js");
 const pick = { agent: "codex", profile: "account-two", installation: "builtin-codex", model: "fixture-model", effort: "high", fast: false, perm: "auto" };
 const row = {
   name: "Team",
@@ -30,14 +38,17 @@ const t = new Proxy({}, { get: () => "#445566" });
 let view: any;
 let pending: Promise<void>[];
 const cx = { notify: () => {}, stop_propagation: () => {}, spawn: (action: (ctx: any) => Promise<void>) => { pending.push(action(cx)); } };
-const render = () => { built.length = 0; roleProfileSection(view, t, cx); roleProfileDialog(view, t, cx); };
+const render = () => { built.length = 0; roleProfileSection(view, t, cx); roleProfileDialog(view, t, cx); agentRegistryDialog(view,t,cx); };
 const click = async (id: string) => { handler(byId(id), "on_click")!({}, cx); await Promise.all(pending.splice(0)); };
 
 beforeEach(() => {
   pending = [];
   openSpaces = [];
+  registered = null;
   view = {
     data,
+    roleChoiceTarget: () => ({key:'local',machine:null,layout:'ready'}),
+    refreshRoleChoices: () => { view.data = {...view.data,flatCatalog:{version:3,profiles:[registered]}}; },
     cfg: { roleProfiles: { team: structuredClone(row) }, everywhere: {}, spaces: {} },
     async apply(edit: (cfg: any) => void) {
       const next = structuredClone(this.cfg);
@@ -46,6 +57,18 @@ beforeEach(() => {
       return true;
     },
   };
+});
+
+test("registered arguments save separately and reopen from the role editor", async () => {
+  registered = {id:'account-two',name:'Second account',adapter:'codex-native',executable:'codex',home:'/fixture/account-two',args:[],enabled:true,available:true,capabilities:{}};
+  view.data = {...data,flatCatalog:{version:3,profiles:[registered]}};
+  render(); await click('role-profile-edit-team'); render();
+  await click('role-profile-args-worker'); render();
+  view.registryEdit.fields.args.set_value('["--image","a file.png"]');
+  await click('registry-args-save');
+  expect(view.cfg.roleProfiles.team).toEqual(row);
+  render(); await click('role-profile-args-worker');
+  expect(JSON.parse(view.registryEdit.fields.args.value())).toEqual(['--image','a file.png']);
 });
 
 test("the native editor saves a reusable profile with complete role choices and capability-aware approvals", async () => {

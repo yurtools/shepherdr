@@ -95,7 +95,7 @@ export async function profilePick(pick,machine=null) {
   if(!pick.profile&&!pick.installation){const launch=profileLaunch(pick,[]);return launch?{...pick,launch}:pick;}
   const request={agent:pick.agent,...(pick.profile?{profile:pick.profile}:{}),...(pick.installation?{installation:pick.installation}:{})};
   const resolved=validateCatalogResolution(request,await catalogCall("resolve",request,machine));
-  return {...pick,launch:resolved.prefix,home:resolved.home,installation:resolved.installation,profile:resolved.profile,capabilities:resolved.capabilities};
+  return {...pick,launch:resolved.prefix,args:resolved.args??[],home:resolved.home,installation:resolved.installation,profile:resolved.profile,capabilities:resolved.capabilities};
 }
 
 

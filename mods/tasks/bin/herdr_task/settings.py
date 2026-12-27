@@ -238,6 +238,8 @@ def selected_registry(pick):
         if not bound["capabilities"]["managed"]:
             raise ValueError("Managed launch unavailable")
         return bound
+    except agent_registry.RegistryError as error:
+        raise Fail(str(error)) from error
     except (ValueError, OSError, KeyError, TypeError) as error:
         raise Fail("The assigned agent installation or account profile is unavailable on this machine") from error
 
@@ -297,7 +299,9 @@ def registry_binding(argv, wrapped=False):
                 except agent_registry.RegistryError:
                     continue
                 if bound.get("prefix")==prefix and bound.get("capabilities",{}).get("managed"):
-                    candidates.append((i, at+i, bound))
+                    # A running session retains its recorded argv. Profile
+                    # arguments may change independently of account identity.
+                    candidates.append((i, at+i, {k:v for k,v in bound.items() if k != 'args'}))
         if len(candidates)!=1:
             raise ValueError("Missing or ambiguous identity")
         return candidates[0]
@@ -497,13 +501,15 @@ def argv_for(pick):
     argv), as the chat's agent picker builds it (mods/chat/agent.js argvFor). None: no setting."""
     if not pick:
         return None
-    prefix=profile_launch(pick)
+    bound=selected_registry(pick)
+    prefix=list(bound['prefix']) if bound else None
+    extra=list(bound.get('args', [])) if bound else []
     if pick.get("argv"):
         if prefix:raise Fail("An explicit installation/account cannot be combined with custom argv")
         return [str(x) for x in pick["argv"]]
     agent = pick.get("agent")
     if agent == "claude":
-        a = (prefix or ["claude"])
+        a = (prefix or ["claude"]) + extra
         if pick.get("model"):
             a += ["--model", pick["model"]]
         if pick.get("effort"):
@@ -516,7 +522,7 @@ def argv_for(pick):
             a += ["--permission-mode", "default" if perm == "manual" else perm]
         return a
     if agent == "codex":
-        a = (prefix or codex_launch()) + ["--no-daemon"]
+        a = (prefix or codex_launch()) + extra + ["--no-daemon"]
         if pick.get("model"):
             a += ["-m", pick["model"]]
         if pick.get("effort"):
@@ -781,9 +787,11 @@ def reviewer_command(who, model=None, effort=None, folder=None, profile=None, fa
     projects."<path>" key breaks on a dot in the path, as in ~/.local) and "Hooks need review"
     when a hook is new or changed (hooks off: a read-only reviewer needs none, and they would run
     outside its sandbox)."""
-    prefix=profile_launch({"agent":who,"profile":profile,"installation":installation})
+    bound=selected_registry({"agent":who,"profile":profile,"installation":installation})
+    prefix=list(bound['prefix']) if bound else None
+    extra=list(bound.get('args', [])) if bound else []
     if who == "codex":
-        a = (prefix or codex_launch(home)) + ["--no-daemon", "--sandbox", "read-only", "--ask-for-approval", "never", "--disable", "hooks"]
+        a = (prefix or codex_launch(home)) + extra + ["--no-daemon", "--sandbox", "read-only", "--ask-for-approval", "never", "--disable", "hooks"]
         roots = trust_roots(folder)
         if roots:
             a += ["-c", "projects={" + ",".join(f'{json.dumps(r)}={{trust_level="trusted"}}' for r in roots) + "}"]
@@ -791,7 +799,7 @@ def reviewer_command(who, model=None, effort=None, folder=None, profile=None, fa
         a += ["-c", f'model_reasoning_effort="{effort}"'] if effort else []
         a += ["-c", 'service_tier="%s"' % ("fast" if fast else "default")]
     elif who == "claude":
-        a = (prefix or (["env","CLAUDE_CONFIG_DIR="+home,"claude"] if home else ["claude"])) + ["--permission-mode", "plan"]
+        a = (prefix or (["env","CLAUDE_CONFIG_DIR="+home,"claude"] if home else ["claude"])) + extra + ["--permission-mode", "plan"]
         a += ["--model", model] if model else []
         a += ["--effort", effort] if effort else []
         a += ["--settings", json.dumps({"fastMode": bool(fast)})]

@@ -77,7 +77,7 @@ export default class NewMenu extends View {
       const resolved=await flatProfilePick(a.flat,machine);
       await this.checkOwner(machine);
       if (!this.menuCurrent(space)) throw new Error("The selected workspace changed.");
-      const argv=[...resolved.prefix,...(resolved.adapter==="codex-native"?["--no-daemon"]:[])];
+      const argv=[...resolved.prefix,...(resolved.adapter.endsWith('-native')?resolved.args:[]),...(resolved.adapter==="codex-native"?["--no-daemon"]:[])];
       run("tab.new",{name:a.name,space:space.id,...(this.menuScope.folder?{folder:this.menuScope.folder}:{}),argv});
     } catch(e) { toast({title:"Agent did not open",body:String(e.message??e),level:"error"}); }
   }

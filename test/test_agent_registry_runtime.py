@@ -117,7 +117,7 @@ class RegistryRuntime(unittest.TestCase):
             meta,_,_,native=self.npm_process()
             self.assertEqual(G.codex_npm_runtime(str(self.bin/'codex')),str(native))
             with mock.patch.object(sessions,'session_of',return_value=(SID,str(self.log))):
-                self.assertEqual(S.observed_registry(meta,SID),G.resolve(self.pick))
+                self.assertEqual(S.observed_registry(meta,SID),{k:v for k,v in G.resolve(self.pick).items() if k!='args'})
                 ctx=A.context(self.req,'worker',meta)
                 self.assertFalse(ctx.get('registry_error'))
                 self.assertTrue(A.native_review_supported(ctx))
@@ -131,7 +131,7 @@ class RegistryRuntime(unittest.TestCase):
             pid=meta["pid"], created=meta["created_ms"], owner=revive.ownership(meta),
             resumedShell=True, how=local_recovery.METHOD, session=SID, argv=S.argv_for(self.pick)))
         with mock.patch.object(sessions, "session_of", return_value=(SID, str(self.log))):
-            self.assertEqual(S.observed_registry(meta), G.resolve(self.pick))
+            self.assertEqual(S.observed_registry(meta), {k:v for k,v in G.resolve(self.pick).items() if k!='args'})
         with mock.patch.object(sessions, "session_of", return_value=("another-conversation", str(self.log))):
             with self.assertRaises(Fail):
                 S.observed_registry(meta)

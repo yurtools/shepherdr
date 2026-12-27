@@ -375,7 +375,7 @@ function stripSession(kind, argv) {
 export function argvFor(pick, old) {
   if ((pick.profile || pick.installation) && !pick.launch) throw new Error("Resolve the assigned account profile on the destination machine before launch.");
   const same = pick.agent === old.agent && (!pick.launch || (old.home && pick.home===old.home && pick.launch.at(-1)===launchPrefix(old.agent,old.argv,old.home).at(-1) && ["INSTALLATION","PROFILE"].every(k=>pick.launch.find(a=>a.startsWith("SHEPHERDR_AGENT_"+k+"="))===old.argv?.find(a=>a.startsWith("SHEPHERDR_AGENT_"+k+"=")))));
-  const flags = same ? kept(pick.agent, old.argv ?? []) : [];
+  const flags = same ? kept(pick.agent, old.argv ?? []) : [...(pick.args ?? [])];
   const prefix = pick.launch ?? (!same && pick.agent === "codex" ? profileLaunch(pick, []) : launchPrefix(pick.agent, same ? old.argv ?? [] : [], same ? old.home : null));
   if (pick.agent === "claude") {
     const a = [...prefix, ...flags];

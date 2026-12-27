@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os'
 import { act } from './actions.ts'
 
 const caps={managed:true,chat:true,permissionHooks:true,independentReviewer:true,nativeReview:false}
-const native={id:'work',name:'Codex Work',agent:'codex',installation:'verified',profile:'work',home:'/fixture/account',enabled:true,builtin:false,available:true,executable:'/fixture/bin/codex',resolvedExecutable:'/fixture/bin/codex',args:[],adapter:'codex-native',capabilities:caps}
+const native={id:'work',name:'Codex Work',agent:'codex',installation:'verified',profile:'work',home:'/fixture/account',enabled:true,builtin:false,available:true,executable:'/fixture/bin/codex',resolvedExecutable:'/fixture/bin/codex',args:['--image','a file.png'],adapter:'codex-native',capabilities:caps}
 const term={id:'my-terminal',name:'Private CLI',adapter:'terminal',home:null,executable:'/fixture/proprietary',resolvedExecutable:'/fixture/proprietary',args:['--name','one two'],enabled:true,builtin:false,available:true,capabilities:{managed:false,chat:false,permissionHooks:false,independentReviewer:false,nativeReview:false}}
 const acp={...term,id:'goose-local',name:'Goose ACP',adapter:'acp',executable:'/fixture/goose',args:['acp'],available:false}
 const disabled={...term,id:'disabled',name:'Disabled CLI',enabled:false,available:false}
@@ -64,6 +64,7 @@ test('the + menu contains every profile and only profiles, regardless of role, e
  const rows=f.rows()
  expect(rows.length).toBe(2)
  expect(JSON.parse(rows[0][rows[0].indexOf('--argv')+1])).toContain('CODEX_HOME=/fixture/account')
+ expect(JSON.parse(rows[0][rows[0].indexOf('--argv')+1]).slice(-3)).toEqual(['--image','a file.png','--no-daemon'])
  expect(JSON.parse(rows[1][rows[1].indexOf('--argv')+1])).toEqual(['/fixture/proprietary','--name','one two'])
  for(const r of rows){expect(r[r.indexOf('--space')+1]).toBe('space');expect(r[r.indexOf('--folder')+1]).toBe('/fixture')}
  f.profiles=f.profiles.filter((p:any)=>p.id!==term.id)

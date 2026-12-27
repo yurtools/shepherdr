@@ -86,7 +86,7 @@ export async function execTemplate(hub: Hub, name: string, machine: string | nul
     let argv:string[]|null=null;
     if(pick.profile||pick.installation){
       const resolved=await resolveAgentCatalog(hub,machine,pick);
-      argv=argvFor({...pick,launch:resolved.prefix},{agent:null,argv:[]}).argv;
+      argv=argvFor({...pick,launch:resolved.prefix,args:resolved.args},{agent:null,argv:[]}).argv;
     }else if(await has(pick.agent)){
       const launch=profileLaunch(pick,[]);
       argv=argvFor({...pick,...(launch?{launch}:{})},{agent:null,argv:[]}).argv;

@@ -38,7 +38,8 @@ export function validateCatalogResolution(pick,result) {
     !Array.isArray(result.prefix)||result.prefix[0]!=='env'||result.prefix.at(-1)!==result.executable||
     !result.prefix.includes((pick.agent==='claude'?'CLAUDE_CONFIG_DIR=':'CODEX_HOME=')+result.home)||
     !result.prefix.includes('SHEPHERDR_AGENT_INSTALLATION='+result.installation)||!result.prefix.includes('SHEPHERDR_AGENT_PROFILE='+result.profile)||
-    result.capabilities?.managed!==true)throw new Error('The assigned agent/account is unavailable on this machine.');
+    result.capabilities?.managed!==true||
+    result.args!=null&&(!Array.isArray(result.args)||result.args.some(a=>typeof a!=='string')))throw new Error('The assigned agent/account is unavailable on this machine.');
   return result;
 }
 

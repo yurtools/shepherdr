@@ -371,7 +371,21 @@ def observed_registry(meta, session=None):
     """
     raw=meta.get("argv") or []
     if not registry_marked(raw):
-        return None
+        from . import revive
+        saved = revive.read_record(meta)
+        if (not saved or not saved.get("resumedShell") or meta.get("keep") is not True
+                or not revive.bare_shell(meta) or saved.get("pid") != meta.get("pid")
+                or saved.get("created") != meta.get("created_ms") or saved.get("owner") != revive.ownership(meta)
+                or not registry_marked(saved.get("argv"))):
+            return None
+        # The core keeps the shell's original argv after an in-place resume.
+        # Use the saved selection only as the expected identity and verify
+        # the actual process, environment and writer below.
+        raw = saved["argv"]
+        if saved.get("how"):
+            if session is not None and session != saved.get("session"):
+                raise Fail("The recovered foreground has a different saved session.")
+            session = saved.get("session")
     binding=registry_binding(raw,wrapped=True)[2]
     fg=meta.get("foreground") or {}
     argv=fg.get("argv") or []
@@ -380,7 +394,7 @@ def observed_registry(meta, session=None):
         name=os.path.basename(fg.get("name") or "")
         if not argv or not os.path.isabs(argv[0]):
             raise ValueError("Foreground executable unavailable")
-        status=(meta.get("status") or {}).get("app")
+        status=meta["status"].get("app") if isinstance(meta.get("status"), dict) else None
         if name not in (("codex",) if kind=="codex" else ("claude","claude-code")) or status and status not in (("codex",) if kind=="codex" else ("claude","claude-code")):
             raise ValueError("Foreground provider changed")
         if meta.get("state")!="live" or type(meta.get("created_ms")) is not int or meta["created_ms"]<=0:

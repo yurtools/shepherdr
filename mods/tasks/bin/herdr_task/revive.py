@@ -171,9 +171,9 @@ def write_record(k, rec):
 
 
 def watched(k):
-    """An Assistant or a task's agent (its worker or reviewer): what comes back."""
+    """A local Assistant, Feature or task agent: what comes back."""
     labels = k.get("labels") or {}
-    return labels.get("herdr.role") == "coordinator" or k.get("template") in ASSISTANT_TEMPLATES or bool(labels.get("herdr.task"))
+    return labels.get("herdr.role") in ("coordinator", "feature") or k.get("template") in ASSISTANT_TEMPLATES or bool(labels.get("herdr.task"))
 
 
 def task_ref(k):
@@ -201,9 +201,13 @@ def record_of(k):
         kind, argv = base_argv(k.get("argv"))
     except Fail:
         return None
+    saved = read_record(k) or {}
     launch = k.get("argv") or []
     shell = any(os.path.basename(str(a)) in SHELLS for a in launch[:launch.index(argv[0])]) if kind else True
-    if not kind:
+    if not kind and bound and saved.get("resumedShell"):
+        kind, argv = base_argv(saved.get("argv"))
+        shell = saved.get("shell")
+    elif not kind:
         kind, argv = base_argv(fg.get("argv"))
         if kind:
             argv[0] = kind
@@ -225,6 +229,8 @@ def record_of(k):
             argv = ["env", "CODEX_HOME=" + account, *argv]
     rec={"kind": kind, "session": sid, "log": log, "argv": argv, "cwd": fg.get("cwd") or k.get("cwd"),
             "pid": k.get("pid"), "working": status_word(k) in ("working", "blocked"), "shell": shell}
+    if saved.get("resumedShell") and saved.get("pid") == rec["pid"] and saved.get("created") == k.get("created_ms"):
+        rec.update({key:saved[key] for key in ("resumedShell", "core", "created", "owner")})
     if bound:
         try:saved_account(rec)
         except Fail:return None
@@ -331,8 +337,12 @@ def revive_pass(report, capture_only=False):
     core gave a plain shell."""
     d = hc_json("ls") or {}
     mine = [k for k in d.get("terminals") or [] if "/" not in k.get("address", "") and k.get("state") == "live"]
-    terms = [x for x in (hc_json("get", k["address"]) for k in mine) if x and (watched(x) or (x.get("labels") or {}).get(REMOTE) or (x.get("labels") or {}).get("herdr.feature.start") or (x.get("keep") and foreground_kind(x)))]
+    terms = [x for x in (hc_json("get", k["address"]) for k in mine)
+             if x and (watched(x) or (x.get("labels") or {}).get(REMOTE)
+                       or (x.get("labels") or {}).get("herdr.feature.start") or foreground_kind(x))]
+    from . import local_recovery
     running, back = set(), []
+    occupied = {local_recovery.scope(k) for k in terms if foreground_kind(k)}
     core = None
     # Observation/capture never starts anything and remains available while
     # the owner is held or an ambiguous receipt needs reconciliation.
@@ -369,6 +379,14 @@ def revive_pass(report, capture_only=False):
                     pass
             continue
         if not watched(k):
+            if not k.get("keep"):
+                try:
+                    sid, _ = session_for(k, foreground_kind(k))
+                    if sid:
+                        running.add(sid)
+                except Fail:
+                    pass
+                continue
             if not core:
                 core = (hc_json("server", "status") or {}).get("core", {}).get("id")
             if core:
@@ -383,27 +401,47 @@ def revive_pass(report, capture_only=False):
         if agent_running(k):
             new = record_of(k)
             if new:
+                running.add(new["session"])
+                if (rec or {}).get("how") == local_recovery.METHOD:
+                    try:
+                        if capture_only or not local_recovery.settle(k, rec, new):
+                            continue
+                    except local_recovery.ERRORS as error:
+                        report.setdefault("revive_failed", []).append({"terminal": k["address"], "why": str(error)})
+                        continue
                 if recovery_cutoff:
                     new["admissionObserved"] = recovery_cutoff
-                running.add(new["session"])
                 if {x: v for x, v in (rec or {}).items() if x not in ("how", "sent")} != new:
                     write_record(k, new)
         elif restarted(k):
             back.append((k, rec))
     if not capture_only and back:
-        restore_back(back, running, report)
+        restore_back(back, running, report, occupied)
 
 
 @admission.guard("automatic-recovery", "recovery", skip=True)
-def restore_back(back, running, report):
+def restore_back(back, running, report, occupied=None):
+    from . import local_recovery
+    occupied = set() if occupied is None else occupied
     for k, rec in back:
         if admission.prepared_terminal(k):
             continue
         cutoff = admission.cutoff("recovery")
-        if cutoff and max((rec or {}).get("admissionObserved") or 0, k.get("created_ms") or 0) < cutoff:
-            continue  # This previously lost conversation needs deliberate Resume.
         from . import feature_tasks as FT
         labels = k.get("labels") or {}
+        role = labels.get("herdr.role")
+        if role == "feature" or rec and k.get("keep") is True and role in ("coordinator", "worker"):
+            scope = local_recovery.scope(k)
+            if rec and scope and scope not in occupied:
+                try:
+                    if local_recovery.resume(k, rec, running, cutoff):
+                        occupied.add(scope)
+                        report.setdefault("revived", []).append({"terminal": k["address"], "how": "resume", "session": rec["session"]})
+                except local_recovery.ERRORS as error:
+                    report.setdefault("revive_failed", []).append({"terminal": k["address"], "why": str(error)})
+            continue
+        if cutoff and max((rec or {}).get("admissionObserved") or 0, k.get("created_ms") or 0) < cutoff:
+            continue  # This previously lost conversation needs deliberate Resume.
         if FT.LABEL in labels:
             task = FT.bound_worker(k)
             if not task:

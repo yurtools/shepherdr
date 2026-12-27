@@ -375,9 +375,16 @@ export async function openFeatureView(record, {restore=null,beside=null,check=()
  };
  fence();
  const current=await sameFeature(record);fence();
- const owner=await observeFeatureOwner(current,restartStopped&&!restore&&!beside&&current.view==='terminal'&&current.status!=='completed');fence();
- if(stoppedRoleShell(owner))return openFeature(current,null,null,null,null,fence,owner);
- if(owner){
+ const owner=await observeFeatureOwner(current,Boolean(restore)||restartStopped&&!beside&&current.view==='terminal'&&current.status!=='completed');fence();
+ if(restore&&stoppedRoleShell(owner)){
+  // The owner tick resumes a retained shell in place. Keep the saved Chat
+  // attached while it reconnects instead of replacing it with the archive.
+  let saved;try{saved=JSON.parse(owner.labels?.['herdr.resume']??'null');}catch{}
+  if(owner.keep===true&&saved?.session===current.session&&saved.created===owner.created_ms&&
+     (saved.pid!==owner.pid||saved.how==='local-exact-resume'))return false;
+ }
+ if(!restore&&stoppedRoleShell(owner))return openFeature(current,null,null,null,null,fence,owner);
+ if(owner&&!stoppedRoleShell(owner)){
   if(beside){
    const {openBeside}=await import('./companions.js');
    await activeFeatureOwner(current,owner);fence();

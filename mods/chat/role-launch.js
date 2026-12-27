@@ -301,6 +301,14 @@ async function findRole(spec, hadPreviousStart, failedInitial=null) {
       }
     }
     const running = owners.filter(k => runningFeatureAssistant(k,record)&&(!spec.restore||k.foreground?.name));
+    if(!running.length&&owners.some(k=>{
+      if(!stoppedRoleShell(k)||k.address!==record.terminal)return false;
+      try{
+        const saved=JSON.parse(k.labels?.['herdr.resume']??'null');
+        return saved?.how==='local-exact-resume'&&saved.session===record.session&&saved.pid===k.pid
+          &&saved.created===k.created_ms&&Date.now()-saved.sent<30000;
+      }catch{return false;}
+    }))throw new Error('The owner is reconnecting this Feature. Try opening it again in a moment.');
     if(failedInitial&&!running.length&&(!history.some(t=>JSON.stringify(failedInitialFeature(t,record))===JSON.stringify(failedInitial))||
         history.some(t=>!failedInitialFeature(t,record))))
       throw new Error('The previous Feature history could not be verified as an initial executable failure. Its conversation was not replaced.');

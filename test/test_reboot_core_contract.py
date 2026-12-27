@@ -27,7 +27,7 @@ class InertCore(unittest.TestCase):
             root = Path(tmp)
             for name in ('home', 'config', 'state', 'runtime', 'data', 'cache'):
                 (root / name).mkdir(mode=0o700)
-            session = 'shep-inert-' + root.name.rsplit('-', 1)[-1]
+            session = 'sr-' + root.name.rsplit('-', 1)[-1]
             path = root / 'runtime/herdr-core' / (session + '.sock')
             env = dict(PATH=os.environ['PATH'], HOME=str(root / 'home'), HC_SESSION=session,
                        XDG_RUNTIME_DIR=str(root / 'runtime'), XDG_STATE_HOME=str(root / 'state'),
@@ -35,7 +35,8 @@ class InertCore(unittest.TestCase):
                        XDG_CACHE_HOME=str(root / 'cache'), TERM='xterm-256color')
             hc = shutil.which('hc')
             def call(*args):
-                result = subprocess.run([hc, *args], cwd=root, env=env, capture_output=True, text=True, timeout=20, check=True)
+                result = subprocess.run([hc, *args], cwd=root, env=env, capture_output=True, text=True, timeout=20)
+                self.assertEqual(result.returncode, 0, result.stderr.strip() or result.stdout.strip())
                 return json.loads(result.stdout)
             try:
                 start = call('server', 'start', '--json')
@@ -78,13 +79,26 @@ class InertCore(unittest.TestCase):
                     print('Actual capability:', cap)
                 original = B.process_start(start['pid'])
                 self.assertTrue(original)
+                kept = call('run', '--bg', '--no-parent', '--keep', '--name', 'inert-kept',
+                            '--label', 'test.recovery=saved', '--', 'sleep', '12')['address']
+                before = call('get', kept, '--json')
                 # Stop ONLY this disposable core (not any agent on the user's
                 # core). The surviving inert program is cleaned up here.
                 self.assertTrue(call('server', 'stop', '--json')['stopped'])
                 restarted = call('server', 'start', '--json')
                 self.assertEqual(start['core']['id'], restarted['core']['id'])
                 self.assertNotEqual((start['pid'], original), (restarted['pid'], B.process_start(restarted['pid'])))
+                deadline = time.monotonic() + 5
+                after = call('get', kept, '--json')
+                while not after.get('foreground') and time.monotonic() < deadline:
+                    time.sleep(0.1)
+                    after = call('get', kept, '--json')
+                self.assertEqual((after['state'], after['keep'], after['created_ms'], after['labels']['test.recovery']),
+                                 ('live', True, before['created_ms'], 'saved'))
+                self.assertNotEqual(after['pid'], before['pid'])
+                self.assertIn((after.get('foreground') or {}).get('name'), ('bash', 'sh', 'zsh', 'fish', 'dash', 'ksh'))
                 print('Actual scratch restart: stable core ID, changed core process observation')
             finally:
                 # Always bound to the same freshly created session and XDG paths.
-                call('server', 'stop', '--json')
+                if path.is_socket():
+                    call('server', 'stop', '--json')

@@ -14,6 +14,7 @@ from unittest import mock
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'mods/tasks/bin'))
 from herdr_task import agent_registry as G, settings as S, approvals as A, launch as L, revive, sessions, review_worker as R
+from herdr_task import admission, features, local_recovery, store
 from herdr_task.base import Fail
 
 SID='01234567-89ab-cdef-0123-456789abcdef'
@@ -122,6 +123,76 @@ class RegistryRuntime(unittest.TestCase):
                 self.assertTrue(A.native_review_supported(ctx))
             with mock.patch.object(sessions,'session_of',return_value=('wrong-session',str(self.log))):
                 with self.assertRaises(Fail):S.observed_registry(meta,SID)
+
+    def test_retained_registered_shell_verifies_the_resumed_writer(self):
+        meta, _, _, _ = self.npm_process()
+        meta.update(keep=True, argv=["/bin/bash"], status="idle")
+        meta["labels"]["herdr.resume"] = json.dumps(dict(
+            pid=meta["pid"], created=meta["created_ms"], owner=revive.ownership(meta),
+            resumedShell=True, how=local_recovery.METHOD, session=SID, argv=S.argv_for(self.pick)))
+        with mock.patch.object(sessions, "session_of", return_value=(SID, str(self.log))):
+            self.assertEqual(S.observed_registry(meta), G.resolve(self.pick))
+        with mock.patch.object(sessions, "session_of", return_value=("another-conversation", str(self.log))):
+            with self.assertRaises(Fail):
+                S.observed_registry(meta)
+
+    def test_open_feature_resumes_once_and_never_replaces_the_conversation(self):
+        k = dict(address="t2", pid=30, created_ms=10, keep=True, state="live", argv=["/bin/bash"],
+                 cwd=str(self.project), foreground=dict(name="bash", pid=30, cwd=str(self.project)),
+                 labels={"herdr.role":"feature", "herdr.feature":"feat", "herdr.coordinator.space":"space"})
+        saved = dict(pid=12, core="core", created=10, owner=revive.ownership(k), cwd=k["cwd"],
+                     session=SID, log=str(self.log), kind="codex", argv=S.argv_for(self.pick))
+        row = dict(id="feat", space="space", status="active", tab="tab", pane="pane", terminal="t2",
+                   folder=k["cwd"], session=SID, kind="codex", home=str(self.codex))
+        k["labels"][revive.LABEL] = json.dumps(saved)
+
+        def write(meta, value):
+            meta["labels"][revive.LABEL] = json.dumps(value)
+            return True
+
+        with mock.patch.object(features, "owner_id", return_value="core"), mock.patch.object(features, "check_space"), \
+                mock.patch.object(features, "rows", return_value={"feat":row}), mock.patch.object(revive, "hc_json", return_value=k), \
+                mock.patch.object(revive, "write_record", side_effect=write), mock.patch.object(admission, "admitted"), \
+                mock.patch.object(admission, "dispatching"), mock.patch.object(admission, "received"), \
+                mock.patch.object(revive, "run", return_value=mock.Mock(returncode=0)) as send:
+            self.assertFalse(local_recovery.resume(k, saved, {SID}, None))
+            self.assertTrue(local_recovery.resume(k, saved, set(), None))
+            line = send.call_args.args[0][-1]
+            self.assertIn(" resume ", line)
+            self.assertTrue(line.endswith(" " + SID))
+            self.assertEqual(revive.read_record(k)["how"], local_recovery.METHOD)
+            self.assertFalse(local_recovery.resume(k, revive.read_record(k), set(), None))
+            self.assertEqual(send.call_count, 1)
+
+    def test_recovered_worker_renews_only_its_verified_attempt(self):
+        root = self.root / "tasks"
+        root.mkdir()
+        slug = store.slug_of(str(self.project))
+        path = root / (slug + ".json")
+        argv = S.argv_for(self.pick)
+        k = dict(address="t2", pid=30, created_ms=10, state="live", cwd=str(self.project), parent="t1",
+                 labels={"herdr.role":"worker", "herdr.task":slug+"#2", "herdr.task.space":"space",
+                         "herdr.owner":"t1", "herdr.agent":"codex"},
+                 foreground=dict(name="codex", pid=31, cwd=str(self.project)))
+        claim = dict(how=local_recovery.METHOD, pid=30, created=10, core="core", owner=revive.ownership(k),
+                     workerAttempt=20, sent=41, cwd=k["cwd"], session=SID, log=str(self.log), argv=argv, kind="codex")
+        k["labels"][revive.LABEL] = json.dumps(claim)
+        agent = dict(address="t2", at=20, ended=40, agent="codex", parent="t1", argv=argv, session=SID, log=str(self.log))
+        task = dict(id=2, space="space", state="running", agents=[agent])
+        path.write_text(json.dumps(dict(slug=slug, prefix="demo", folder=k["cwd"], kind="folder",
+                                        name=self.project.name, tasks=[task])))
+        parent = dict(address="t1", state="live", foreground=dict(name="codex", pid=11),
+                      labels={"herdr.role":"coordinator", "herdr.coordinator.space":"space"})
+        with mock.patch.object(features, "owner_id", return_value="core"), mock.patch.object(store, "STORE", str(root)), \
+                mock.patch.object(revive, "hc_json", side_effect=lambda _, address: parent if address=="t1" else k):
+            self.assertFalse(local_recovery.settle(k, claim, dict(claim, session="wrong")))
+            self.assertEqual(json.loads(path.read_text())["tasks"][0]["agents"][0]["ended"], 40)
+            self.assertTrue(local_recovery.settle(k, claim, claim))
+            recovered = json.loads(path.read_text())["tasks"][0]["agents"][0]
+            self.assertNotIn("ended", recovered)
+            self.assertGreater(recovered["at"], 20)
+            self.assertTrue(local_recovery.settle(k, claim, claim))
+            self.assertEqual(json.loads(path.read_text())["tasks"][0]["agents"], [recovered])
 
     def test_same_pid_npm_exec_rejects_unverified_replacements(self):
         meta,package,companion,native=self.npm_process()

@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, mock, test } from "bun:test";
 import { taskProjection } from "../fixtures/task-projection";
 import { fakeHerdr } from "../../service/fake-herdr";
 import { fakeGpuiBase, fakeGpuiKit, built, byId, handler } from "../../service/fake-gpui";
+import { createHash } from "node:crypto";
 
 class Clock {
   t = 0; jobs: any[] = []; errors: any[] = []; pendingFrame = false;
@@ -50,7 +51,7 @@ const rootLayout = { id: "root", children: [{ id: "tasks-thread" }] };
 let machineReads = 0;
 let c: Clock, wait: number, ms: any[], spaces: any[], terms: any[], shown: any[], props: any, shared: Map<string, any>, saved: Map<string, string>;
 let files: Map<string, any[]>, stores: Map<string, any[]>, links: Map<string, string>, failures: Map<string, any>;
-let reads: any[], overlays: any[], notices: any[], commands: any[], closed: any[], prepares: number, rows: number, draws: number;
+let reads: any[], detailReads: any[], overlays: any[], notices: any[], commands: any[], closed: any[], prepares: number, rows: number, draws: number;
 let nextWatch: ((v: any) => void) | null, watches: number;
 
 const task = (id = 1, state = "ready", extra = {}) => ({ id, title: `Fixture task ${id}`, state, created: wall - 600000, space: "owner", ...extra });
@@ -83,6 +84,21 @@ mock.module("herdr", () => fakeHerdr({
   exec: async (bin: string, args: string[], opts: any) => {
     // Only the actual inspected read-only commands are accepted. Schedule
     // dispatch is recorded as a synthetic receipt, never a subprocess.
+    if (bin === "sh" && args[4] === "task-close") {
+      const machine = opts?.on ?? "", query = JSON.parse(args[6]);
+      detailReads.push({ machine, mode: args[4], slug: args[5], query });
+      const f = files.get(machine) ?? [], selected = f.find(([name]) => name === args[5] + ".json");
+      const collision = f.filter(([, d]) => Array.isArray(d?.tasks) && d.folder === query.folder).length !== 1;
+      const list = selected?.[1], task = list?.tasks.find((t: any) => t.id === query.id);
+      const copy = task && { ...task }, prompt = copy?.prompt;
+      if (typeof prompt === "string") delete copy.prompt;
+      const projected = list && { slug: args[5], folder: list.folder, prefix: list.prefix, project_id: list.project_id,
+        kind: list.kind, config: list.config, promptDigest: typeof prompt === "string" ? createHash("sha256").update(prompt).digest("hex") : null,
+        tasks: copy ? [copy] : [] };
+      const error = failures.get(machine) || collision || list?.folder !== query.folder;
+      return c.read(wait, { code: 0, stdout: JSON.stringify({ version: 1, store: stores.get(machine) ?? ["/fixture/tasks", "1", "2"],
+        folder: null, complete: !error, files: error ? null : [[args[5] + ".json", projected]], error: error ? "An index contains invalid data." : null }), stderr: "" });
+    }
     if (bin === "sh" && args[2] === "task-list") {
       const rows = (files.get(opts?.on ?? "") ?? []).filter(([name, d]) => Array.isArray(d?.tasks)).map(([name,d]) => ({...d,slug:name.slice(0,-5)}));
       return c.read(wait,{code:0,stdout:JSON.stringify(taskProjection(rows,args[4],args[5],JSON.parse(args[6]))),stderr:""});
@@ -116,7 +132,7 @@ beforeEach(() => {
   spaces = [{ id: "owner", folder: "/synthetic", name: "Synthetic", active: true, machine: null }];
   terms = []; shown = []; props = null; shared = new Map(); saved = new Map();
   files = new Map(); stores = new Map(); links = new Map(); failures = new Map();
-  reads = []; overlays = []; commands = []; notices = []; closed = [];
+  reads = []; detailReads = []; overlays = []; commands = []; notices = []; closed = [];
   prepares = rows = draws = watches = machineReads = 0; nextWatch = null;
   Date.now = () => wall + c.t;
   globalThis.localStorage = { getItem: (k: string) => saved.get(k) ?? null, setItem: (k: string, v: string) => saved.set(k, v) } as Storage;
@@ -390,12 +406,16 @@ test.skipIf(baseline)("Close survives unrelated list updates and a retained row 
   right({}, c.cx); props = { ...overlays.at(-1).props, overlay: "row" };
   const menu = new TasksMenu(); menu.init(props, c.cx);
   put([task(1, "ready"), task(2, "running", { progress: { text: "updated" } })]); await once(p);
+  const priorReads = reads.length;
   menu.render(c.cx); click("tm-close-task:1"); menu.choose(1); await c.run(c.t + 100);
   expect({ dialogs: overlays.filter(o => o.props?.menu === "close-task"), notices }).toMatchObject({ dialogs: [expect.anything()], notices: [] });
   right({}, c.cx); props = { ...overlays.at(-1).props, overlay: "retained" };
   const retained = new TasksMenu(); retained.init(props, c.cx); retained.render(c.cx);
   click("tm-close-task:0"); await c.run(c.t + 100);
   expect(overlays.filter(o => o.props?.menu === "close-task")).toHaveLength(2);
+  expect(reads).toHaveLength(priorReads);
+  expect(detailReads).toEqual([{ machine: "", mode: "task-close", slug: "fixture", query: { id: 1, folder: "/synthetic" } },
+    { machine: "", mode: "task-close", slug: "fixture", query: { id: 1, folder: "/synthetic" } }]);
   expect(commands).toEqual([]);
 });
 

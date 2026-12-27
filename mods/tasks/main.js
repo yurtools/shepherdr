@@ -41,7 +41,7 @@ import { RANK, STATUS, ORDER, GROUP_BY, groupBy, groupNow, machineOf, machineNam
 import { loadFilters, saveFilters, normalizeFilters, toggleFilter, filterLabel, filterChoices, splitFilterChoices } from "./core/task-filters.js";
 import { RefreshLane } from "./core/pane-refresh.js";
 import { refreshDetail } from "./pane-refresh-view.js";
-import { readTaskSnapshot, machineAvailable, sourceIdentity, localLegacyTask, taskActionEligible, taskActionStamp, verifyTaskAction, ROW_LEASE, CLOSE_LEASE } from "./task-snapshot.js";
+import { readTaskSnapshot, machineAvailable, sourceIdentity, localLegacyTask, taskActionEligible, taskActionStamp, closeActionStamp, verifyTaskAction, ROW_LEASE, CLOSE_LEASE } from "./task-snapshot.js";
 import { dirs } from "./dirs.js";
 import { TEXT, H, RADIUS, red, amber } from "./ui.js";
 import { buildIndex, preparePlan, combinePlans, retainCompleted, finish, LARGE_LIST, projectInFrame, terminalKey as terminalTaskKey, route as taskRoute, exactRoute, inboxKey, searchWords, searchFields, dueCount } from "./task-plan.js";
@@ -1594,7 +1594,7 @@ export default class Tasks extends View {
     setShared(CLOSE_LEASE, null);
     const guard = this.rowGuard(pin.p, pin.token, "close");
     const legacyAction = localLegacyTask(pin.p.task, pin.p.list) ? "close" : null;
-    const stamp = pin.scope && taskActionStamp(pin.p.list, pin.p.task, legacyAction);
+    const stamp = pin.scope && closeActionStamp(pin.p.list, pin.p.task, legacyAction);
     const closeGuard = stamp ? { machine: pin.machine, scope: pin.scope, slug: pin.p.list.slug, folder: pin.folder,
       id: pin.p.task.id, stamp, legacyAction } : null;
     const status = guard && !guard.legacyAction && ["todo", "queued", "scheduled"].includes(pin.status) ? pin.status : null;

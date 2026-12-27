@@ -15,7 +15,7 @@ export const DETAIL_SCRIPT = `
 import hashlib, json, os, re, stat, subprocess, sys
 tasks, artifacts, data, home, mode, arg, extra = sys.argv[1:]
 owner_projection = mode == "artifact-owners"
-projected = owner_projection or mode in ("task-open", "task-folder", "task-prefix", "task-record")
+projected = owner_projection or mode in ("task-open", "task-folder", "task-prefix", "task-record", "task-close")
 kind = "tasks" if mode == "task" or projected else "artifacts"
 root = tasks if kind == "tasks" else artifacts
 store, folder, said = None, None, None
@@ -167,17 +167,24 @@ def project_task(name, d, query):
         matching = [] if mode == "task-prefix" else [t for t in d["tasks"] if t["id"] == query["id"]]
     result = {k: d[k] for k in ("folder", "prefix") if k in d}
     result["slug"] = name[:-5]
-    if mode == "task-record":
+    if mode in ("task-record", "task-close"):
         # All fields previously compared by taskActionStamp are still
         # compared, including the prompt and list configuration. Neither
         # is displayed by the header or required by its independent action
         # verifier. Do not transport their potentially huge text.
-        if matching:
+        if matching and mode == "task-record":
             identity = [name[:-5], d["folder"], d.get("project_id"), d.get("kind"), d.get("config"),
                         d.get("prefix"), matching[0]]
             encoded = json.dumps(identity, sort_keys=True, allow_nan=False, separators=(",", ":")).encode("ascii")
             result["recordDigest"] = hashlib.sha256(encoded).hexdigest()
         matching = [{k: v for k, v in t.items() if k != "prompt"} for t in matching]
+        if mode == "task-close":
+            original = next((t for t in d["tasks"] if t["id"] == query["id"]), None)
+            prompt = original.get("prompt") if original else None
+            result.update({k: d[k] for k in ("project_id", "kind", "config") if k in d})
+            result["promptDigest"] = hashlib.sha256(prompt.encode("utf8")).hexdigest() if isinstance(prompt, str) else None
+            if original and "prompt" in original and not isinstance(prompt, str):
+                matching[0]["prompt"] = prompt
     else:
         fields = ("id", "title", "state", "space", "feature", "featureOwner", "started", "created")
         matching = [{**{k: t[k] for k in fields if k in t},
@@ -252,7 +259,7 @@ def canonical(path):
     return common[:-5] if common.endswith("/.git") else top
 
 def names():
-    if projected and mode not in ("task-folder", "artifact-owners"):
+    if projected and mode not in ("task-folder", "task-close", "artifact-owners"):
         if not task_slug(arg):
             raise TaskIdentityError()
         candidates = (arg + ".json", ".task-usage.json") if mode == "task-record" else (arg + ".json",)
@@ -261,7 +268,7 @@ def names():
         if not arg or arg in (".", "..") or "/" in arg or chr(92) in arg:
             raise ValueError("Invalid task key")
         return [n for n in (arg + ".json", ".task-usage.json") if present(n)]
-    if mode in ("all", "task-folder", "artifact-owners"):
+    if mode in ("all", "task-folder", "task-close", "artifact-owners"):
         try:
             with os.scandir(root) as entries:
                 return sorted(e.name for e in entries if e.name.endswith(".json"))
@@ -289,7 +296,7 @@ def emit(complete, files=None, error=None, documents=None):
     if documents is not None:
         packet["documents"] = documents
     wire = json.dumps(packet, allow_nan=False, sort_keys=True)
-    if projected and len(wire) + 1 > (${TASK_PROJECTION_LIMIT} if mode in ("task-record", "artifact-owners") else ${TASK_ROUTE_LIMIT}):
+    if projected and len(wire) + 1 > (${TASK_PROJECTION_LIMIT} if mode in ("task-record", "task-close", "artifact-owners") else ${TASK_ROUTE_LIMIT}):
         raise TaskSizeError()
     print(wire)
 
@@ -314,13 +321,25 @@ try:
         elif (not isinstance(query, dict) or not strings(query, ("folder",))
               or mode != "task-prefix" and not task_id(query.get("id"))):
             raise TaskIdentityError()
+        if mode == "task-close" and (not task_slug(arg) or not isinstance(query.get("folder"), str) or not os.path.isabs(query["folder"])):
+            raise TaskIdentityError()
     before = names()
     files = []
     folder_bytes = 0
     for name in before:
         if not present(name):
             raise OSError("Index changed")
-        if owner_projection:
+        if mode == "task-close":
+            d = read_task_file(name)
+            if not task_list(name, d):
+                continue
+            if d["folder"] == query["folder"]:
+                if name != arg + ".json" or files:
+                    raise TaskIdentityError()
+                files.append([name, project_task(name, d, query)])
+            elif name == arg + ".json":
+                raise TaskFolderError()
+        elif owner_projection:
             # Usage is not ownership evidence; all task files are validated,
             # including ones outside the selected workspace.
             if name == ".task-usage.json":

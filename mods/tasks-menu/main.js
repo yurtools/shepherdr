@@ -19,7 +19,7 @@ import { menuRow, heading, toast, dialogFooter, RADIUS, TEXT, red } from "./ui.j
 import { taskMenu } from "./core/menus.js";
 import { normalizeFilters, toggleFilter } from "./core/task-filters.js";
 import { scopedTaskCommand } from "./task-command.js";
-import { verifyTaskAction, machineAvailable, ROW_LEASE, CLOSE_LEASE } from "./task-snapshot.js";
+import { verifyTaskAction, verifyTaskClose, machineAvailable, ROW_LEASE, CLOSE_LEASE } from "./task-snapshot.js";
 import { taskOwner } from "./core/task-owner.js";
 
 // Shepherdr's GROUP_WORDS (core/tasks.js GROUP_BY).
@@ -75,7 +75,7 @@ async function rowPick(p, key, open, dispatch) {
     // The menu is a separate retained native view. Check its short-lived
     // lease AND reread the exact owner-machine record.
     // No command is attempted for an expired/replaced/stale context.
-    const verified = await verifyTaskAction(closing ? p.closeGuard : p.guard, current);
+    const verified = closing ? await verifyTaskClose(p.closeGuard, current) : await verifyTaskAction(p.guard, current);
     if (!verified || !current()) throw new Error("The task changed or could not be verified. Refresh tasks and reopen the menu.");
     const { list, task } = verified;
     const allowed = closing || task.state === p.status && taskMenu({ status: task.state }).some(x => x.id === it.id && x.at === it.at && x.in === it.in);

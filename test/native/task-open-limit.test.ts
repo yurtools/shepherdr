@@ -1,7 +1,7 @@
 // Real bounded reader against throwaway JSON files; inert native host and
 // layout. The same row-click replay runs against the accepted base.
 import { afterEach, beforeEach, expect, mock, test } from "bun:test";
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, truncateSync, renameSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync, rmSync, truncateSync, renameSync, statSync, realpathSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { fakeHerdr } from "../../service/fake-herdr";
@@ -32,12 +32,12 @@ mock.module("herdr", () => fakeHerdr({
     return data.toString("utf8");
   },
   exec: async (bin: string,args: string[],opts: any) => {
-    if (bin === "sh" && (["task-list", "task-list-find"].includes(args[2]) || ["task", "task-record"].includes(args[4]))) {
+    if (bin === "sh" && (["task-list", "task-list-find"].includes(args[2]) || ["task", "task-record", "task-close"].includes(args[4]))) {
       expect(opts.on ?? null).toBe(list.machine ?? null);
       if (failRead) throw Error("synthetic read failure");
       // Exercise replacement during the owner-local read with the real
       // collector, immediately after reading the JSON from its open fd.
-      const request = replaceRead ? args.map((a,i) => i === 3 ? a.replace("receipts[name] = receipt", "os.rename(path, path + '.old')\n    receipts[name] = receipt") : a) : args;
+      const request = replaceRead ? args.map((a,i) => i === 3 ? a.replace("stamps[name] = receipt", "os.rename(path, path + '.old')\n    stamps[name] = receipt") : a) : args;
       const r = Bun.spawnSync(["sh", ...request], {env: {...process.env, SHEPHERDR_HOME: root, HOME: root}});
       await delayLookup?.();
       const stdout = r.stdout.toString();
@@ -62,6 +62,7 @@ const { PanelHost } = await import("../../mods/chat/panel.js");
 const { openWorkerView, showTaskMode } = await import("../../mods/chat/task-view.js");
 const { activeTaskThread } = await import("../../mods/chat/task-thread-state.js");
 const { readTaskRecord } = await import("../../mods/chat/task-detail-read.js");
+const { closeActionStamp, verifyTaskClose, sourceIdentity } = await import("../../mods/tasks/task-snapshot.js");
 beforeEach(() => {
   root = mkdtempSync(join(tmpdir(), "task-open-limit-"));
   mkdirSync(join(root, "data", "tasks"), {recursive:true});
@@ -249,6 +250,34 @@ test("header reads the exact task and usage from a list beyond exec's ceiling", 
   expect(configured.record).toEqual(revised.record);
   expect(maxOutput).toBeLessThan(4096);
   console.log(`header source bytes=${priorSize}; reply bytes=${priorOutput}; exact projected task/usage and full-record digest returned`);
+});
+
+test("Close verifies a bounded selected record and detects a folder collision on the real collector", async () => {
+  task.created = 12345; task.prompt = "selected prompt ".repeat(100000);
+  list.tasks.push({ id: 2, title: "Unrelated", state: "done", prompt: "unrelated ".repeat(900000) });
+  list.config = { planning: true };
+  writeFileSync(file, JSON.stringify(list));
+  const dir = join(root, "data", "tasks"), stat = statSync(dir);
+  const store = JSON.stringify([realpathSync(dir), String(stat.dev), String(stat.ino)]);
+  const guard = { machine: null, scope: sourceIdentity(null, null, store), slug: "fixture", folder: list.folder,
+    id: task.id, stamp: closeActionStamp(list, task), legacyAction: null };
+  const sourceBytes = statSync(file).size;
+  expect(await verifyTaskClose(guard, () => true)).toMatchObject({ task: { id: 1, created: 12345 } });
+  expect(maxOutput).toBeLessThan(4096);
+  const replyBytes = maxOutput;
+  task.prompt += "changed"; writeFileSync(file, JSON.stringify(list));
+  expect(await verifyTaskClose(guard, () => true)).toBeNull();
+  task.prompt = task.prompt.slice(0, -7); writeFileSync(file, JSON.stringify(list));
+  list.config.planning = false; writeFileSync(file, JSON.stringify(list));
+  expect(await verifyTaskClose(guard, () => true)).toBeNull();
+  list.config.planning = true; task.space = "other"; writeFileSync(file, JSON.stringify(list));
+  expect(await verifyTaskClose(guard, () => true)).toBeNull();
+  task.space = "owner"; writeFileSync(file, JSON.stringify(list));
+  expect(await verifyTaskClose({ ...guard, scope: sourceIdentity(null, null, '["/other","1","2"]') }, () => true)).toBeNull();
+  writeFileSync(join(dir, "alias.json"), JSON.stringify({ slug: "alias", folder: list.folder, tasks: [] }));
+  expect(await verifyTaskClose(guard, () => true)).toBeNull();
+  expect(readFileSync(file, "utf8")).toBe(JSON.stringify(list));
+  console.log(`Close source bytes=${sourceBytes}; projected reply bytes=${replyBytes}; changed prompt and folder collision refused; no writes`);
 });
 test("a selected oversized prompt still allows a verified header; oversized displayed metadata fails closed", async () => {
   terminal=null; task.state="done"; task.created=12345; task.prompt="p".repeat(5*MiB);

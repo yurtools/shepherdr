@@ -4,6 +4,12 @@ import { argvFor, current, forkArgv, FORK_LIVE, line, liveTaskAgent, menuFor, mo
 const codex = { models: Array.from({ length: 250 }, (_, i) => ({ id: `gpt-${i}`, label: `GPT ${i}`, efforts: ["low", "high"] })) };
 const menus = { claude: menuFor("claude", {}), codex: menuFor("codex", codex) };
 
+test("fresh registered launch retains literal profile argument boundaries", () => {
+  const prefix = ["env", "CODEX_HOME=/account", "codex"];
+  const fresh = argvFor({agent:"codex",profile:"one",launch:prefix,args:["--no-alt-screen","--image","a file.png"]}, {agent:null,argv:[]});
+  expect(fresh.argv.slice(0, 6)).toEqual([...prefix,"--no-alt-screen","--image","a file.png"]);
+});
+
 test("Codex lists every model it has, not its first five", () => {
   expect(menus.codex.models.length).toBe(250);
 });

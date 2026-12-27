@@ -36,6 +36,9 @@ function begin(view,target,mode,row,cx){
     }
   });
 }
+export function beginProfileArgs(view,row,cx){
+  begin(view,view.roleChoiceTarget(),"args",row,cx);
+}
 function perform(view,target,op,data,cx){
   if(view.registryBusy||target.key!==view.roleChoiceTarget().key||target.layout!=="ready")return;
   const work=view.registryBusy={key:target.key};view.registryError=null;cx.notify();
@@ -51,6 +54,22 @@ function editForm(view,t,cx,target){
   const edit=view.registryEdit;
   const cancel=(_e,cx)=>{if(!view.registryBusy){view.registryEdit=null;view.registryError=null;cx.notify();}};
   const disabled=Boolean(view.registryBusy);
+  if(edit.mode==="args"){
+    const save=(_e,cx)=>{
+      try{
+        const args=JSON.parse(edit.fields.args.value());
+        if(!Array.isArray(args)||args.some(x=>typeof x!=="string"))throw Error("Arguments must be a JSON array of strings.");
+        perform(view,target,"profile-args",{id:edit.row.id,expected:profileManifest(edit.row),args},cx);
+      }catch(e){view.registryError=String(e.message??e);cx.notify();}
+    };
+    return v_flex().gap(8)
+      .child(div().font_semibold().text_size(16).child("Arguments for "+edit.row.name))
+      .child(line(t,`Machine: ${target.machine??"This computer"} · Account: ${edit.row.home??"Unavailable"}`))
+      .child(line(t,"These arguments apply wherever this registered profile is used. Saving them is separate from saving the role profile."))
+      .child(line(t,"Literal arguments (JSON array)"))
+      .child(Input.new(edit.fields.args).w_full().text_size(12))
+      .child(h_flex().gap(8).child(button("registry-args-save","Save arguments",{kind:"primary",disabled,onClick:save})).child(button("registry-cancel","Cancel",{disabled,onClick:cancel})));
+  }
   if(edit.mode==="remove")return v_flex().gap(12)
     .child(div().font_semibold().text_size(16).child("Remove "+edit.row.name+"?"))
     .child(line(t,"Only this profile is removed. Existing conversations, binaries and credentials stay on disk. Assigned roles become unavailable; this ID cannot be reused."))
@@ -129,7 +148,7 @@ export function agentRegistrySection(view,t,cx){
     .when(Boolean(view.registryError)&&!view.registryEdit,el=>el.child(line(t,view.registryError)));
 }
 export function agentRegistryDialog(view,t,cx){
-  const target=view.roleChoiceTarget(),catalog=view.data?.catalog;
+  const target=view.roleChoiceTarget(),catalog=view.registryEdit?.mode==='args'?view.data?.flatCatalog:view.data?.catalog;
   if(!view.registryEdit||catalog?.version!==3||view.registryEdit.key!==target.key)return div();
   return div().id("registry-modal").absolute().inset_0().bg("#00000080").flex().items_center().justify_center()
     .on_click((_e,cx)=>cx.stop_propagation()).child(v_flex().id("registry-popup").w(510).max_w(600).max_h(700).overflow_y_scrollbar()

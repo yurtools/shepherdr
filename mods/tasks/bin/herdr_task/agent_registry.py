@@ -420,7 +420,8 @@ def resolve(pick, root=None):
     # consumed. No user-supplied argv is interpreted or appended here.
     if not isinstance(pick, dict):
         fail('Invalid agent selection.')
-    data = catalog(root)
+    stored = read_store(root)
+    data = catalog_data(stored)
     profiles = {p['id']: p for p in data['profiles']}
     account = select_profile(pick, profiles)
     install = next((p for p in data['installations'] if p['id'] == account['installation']), None)
@@ -436,8 +437,10 @@ def resolve(pick, root=None):
     variable = 'CODEX_HOME' if agent == 'codex' else 'CLAUDE_CONFIG_DIR'
     prefix = ['env', *env, variable + '=' + home, 'SHEPHERDR_AGENT_INSTALLATION=' + install['id'],
               'SHEPHERDR_AGENT_PROFILE=' + account['id'], exe]
+    from . import agent_profiles
+    args = agent_profiles.native_args(agent, saved_row(stored, 'profiles', account['id'], {}).get('flatArgs', []))
     return {'agent': agent, 'profile': account['id'], 'installation': install['id'], 'home': home,
-            'executable': exe, 'prefix': prefix, 'capabilities': dict(account['capabilities'])}
+            'executable': exe, 'prefix': prefix, 'args': args, 'capabilities': dict(account['capabilities'])}
 
 
 @contextlib.contextmanager

@@ -13,6 +13,12 @@ Choose a default profile in **Shepherdr → Agents**. In **Space settings → Ag
 choose one profile or follow the Shepherdr default. Role instructions, approval
 rules, and approval history remain in their existing scope settings.
 
+When editing a role profile, **Edit registered profile arguments** opens the
+selected account's registration on the selected machine. Save the ordered JSON
+array independently of the role profile. The change applies wherever that
+registration is used on that machine; running sessions keep their existing
+invocation. Each array entry is one literal argument, with no shell expansion.
+
 **Convert current settings** creates the default and groups existing spaces
 by their effective role and approval settings. It keeps the previous settings
 on disk for compatibility. Linked machines need a profile-aware task helper to
@@ -47,8 +53,12 @@ separately through the provider):
 }
 ```
 
-Native adapters do not accept arbitrary extra arguments: use the role model,
-reasoning and permission settings instead. Multiple distinct executable paths
+Native arguments support a conservative set valid for fresh and resumed starts:
+Codex `--no-alt-screen`, `--strict-config`, `--search`, and `--image` / `-i`
+with a separate file argument; Claude Code `--verbose` and `--name` with a
+separate value. Other options are rejected. Use role settings for model,
+reasoning and permissions; arguments cannot override managed launch policy,
+account or session identity. Multiple distinct executable paths
 can use the same account home; distinct homes can share one executable.
 
 | Adapter | Availability in this slice |

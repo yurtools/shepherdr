@@ -696,7 +696,7 @@ export async function act(hub: Hub, b: any, compat: Compat): Promise<unknown> {
       if(!a)throw new Error("Not a registered available agent. Reopen the + menu.");
       if(b.selectionStamp!==selectionStamp(a.flat))throw new Error("The selected agent profile changed. Reopen the + menu.");
       const resolved=await resolveAgentProfile(hub,machine,a.flat);
-      argv=[...resolved.prefix,...(resolved.adapter==="codex-native"?["--no-daemon"]:[])];
+      argv=[...resolved.prefix,...(resolved.adapter.endsWith('-native')?resolved.args:[]),...(resolved.adapter==="codex-native"?["--no-daemon"]:[])];
       name=a.name;
     }
     await checkOwner();

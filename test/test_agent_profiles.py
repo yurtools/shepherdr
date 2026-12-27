@@ -25,6 +25,23 @@ class FlatProfiles(unittest.TestCase):
     def call(self,op,payload=None):return R.dispatch('profile-'+op,payload,self.app)
     def get(self,id,out=None):return next(r for r in (out or self.call('list'))['profiles'] if r['id']==id)
 
+    def test_native_args_round_trip_resolution_and_stale_edit(self):
+        untouched=self.get('builtin-codex-default')
+        self.call('add',self.native(args=['--no-alt-screen','--image','a file.png']))
+        self.call('verify',{'id':'profile-one'})
+        row=self.get('profile-one')
+        expected={k:row[k] for k in P.FIELDS if k in row}
+        resolved=self.call('resolve',{'id':'profile-one'})
+        self.assertEqual(resolved['args'],['--no-alt-screen','--image','a file.png'])
+        self.assertEqual(resolved['prefix'][-1],str(self.exe))
+        self.call('args',{'id':'profile-one','expected':expected,'args':['--no-alt-screen']})
+        self.assertEqual(self.get('profile-one')['args'],['--no-alt-screen'])
+        self.assertEqual(self.get('builtin-codex-default'),untouched)
+        with self.assertRaisesRegex(R.RegistryError,'changed'):
+            self.call('args',{'id':'profile-one','expected':expected,'args':[]})
+        with self.assertRaisesRegex(R.RegistryError,'managed'):
+            self.call('edit',{'id':'profile-one','args':['--sandbox','read-only']})
+
     def test_discovery_only_finds_familiar_inert_executables_and_never_registers_or_probes(self):
         for key in ('kimi','opencode','goose','proprietary'):
             self.fake(self.bin/key,'not invoked',[])

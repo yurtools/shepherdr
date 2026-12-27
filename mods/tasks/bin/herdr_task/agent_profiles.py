@@ -63,6 +63,40 @@ def literal_args(value):
     return list(value)
 
 
+def native_args(agent, value):
+    """A conservative subset valid for both fresh and resumed CLI launches.
+
+    Positional words, provider configuration and Herdr-managed options are not
+    accepted: they could change the account, session or launch policy.
+    """
+    args = literal_args(value)
+    bare = {'codex': {'--no-alt-screen', '--strict-config', '--search'},
+            'claude': {'--verbose'}}[agent]
+    valued = {'codex': {'--image', '-i'}, 'claude': {'--name'}}[agent]
+    conflicts = {'--model', '-m', '--config', '-c', '--profile', '-p', '--sandbox', '-s',
+                 '--ask-for-approval', '-a', '--no-daemon', '--full-auto',
+                 '--dangerously-bypass-approvals-and-sandbox', '--permission-mode',
+                 '--dangerously-skip-permissions', '--settings', '--session-id', '--resume',
+                 '--continue', '--fork-session', '--effort', '--cd', '-C', '--add-dir',
+                 '--remote', '--remote-auth-token-env', '--cloud', '--env', '--worktree'}
+    i = 0
+    while i < len(args):
+        option = args[i]
+        key = option.split('=', 1)[0]
+        if key in conflicts:
+            R.fail('A profile argument conflicts with a managed launch option: ' + key)
+        if option in bare:
+            i += 1
+            continue
+        if option in valued:
+            if i + 1 >= len(args) or not args[i+1] or args[i+1].startswith('-'):
+                R.fail('A profile argument needs a value: ' + option)
+            i += 2
+            continue
+        R.fail('Unsupported native profile argument at position ' + str(i + 1) + '.')
+    return args
+
+
 def definition(value):
     R.fields(value,FIELDS)
     key = R.ident(value.get('id'))
@@ -75,8 +109,7 @@ def definition(value):
     if adapter in NATIVE:
         exe = R.executable_spec(NATIVE[adapter],value.get('executable'))
         home = R.account_path(home)
-        if args:
-            R.fail('Native profiles do not accept extra arguments; use role settings for managed options.')
+        args = native_args(NATIVE[adapter], args)
     else:
         exe = literal_executable(value.get('executable'))
         if adapter=='terminal' and home is not None:
@@ -168,7 +201,8 @@ def native_public(data):
         else:exe=install['executable']
         name=p['name']
         if p['builtin'] and name=='Default account':name='Codex' if p['agent']=='codex' else 'Claude Code'
-        row={'id':p['id'],'name':name,'adapter':p['agent']+'-native','executable':exe,'home':p['home'],'args':[],
+        saved=R.saved_row(data,'profiles',p['id'],{})
+        row={'id':p['id'],'name':name,'adapter':p['agent']+'-native','executable':exe,'home':p['home'],'args':literal_args(saved.get('flatArgs',[])),
              'enabled':p['enabled'],'builtin':p['builtin'],'available':p['available'],'capabilities':advertised_caps(p['capabilities'],p['agent']+'-native'),
              'agent':p['agent'],'profile':p['id'],'installation':p['installation'],
              'homeAvailable':p['homeAvailable'],'executableAvailable':bool(exe and install['executableAvailable'])}
@@ -176,7 +210,6 @@ def native_public(data):
         if not exe:row['reason']='The recorded installation is unavailable. Choose its exact executable.'
         if install and 'resolvedExecutable' in install:row['resolvedExecutable']=install['resolvedExecutable']
         if install and 'probe' in install:row['probe']=install['probe']
-        saved=R.saved_row(data,'profiles',p['id'],{})
         features=feature_flags(saved.get('flatFeatures'),row['adapter'])
         if features is not None:
             row['features']=features
@@ -316,7 +349,7 @@ def save_native(data,profile,previous):
             R.fail('Built-in profiles keep their executable and account home.')
         install=previous['installation']
     else:install=install_for(data,profile,previous)
-    raw=R.saved_row(data,'profiles',profile['id'],{})
+    raw={**R.saved_row(data,'profiles',profile['id'],{}),'flatArgs':profile['args']}
     row=R.check_profile({**raw,'id':profile['id'],'name':profile['name'],'agent':agent,'home':profile['home'],'installation':install,'enabled':profile['enabled']})
     if 'features' in profile:raw={**raw,'flatFeatures':profile['features']}
     elif 'flatFeatures' in raw:raw={k:v for k,v in raw.items() if k!='flatFeatures'}
@@ -407,7 +440,7 @@ def resolve(root,key):
     if not row['enabled'] or not row['available']:R.fail('The selected profile is unavailable.')
     if row['adapter'] in NATIVE:
         result=R.resolve({k:row[k] for k in ('agent','profile','installation')},root)
-        if result['home']!=row['home'] or result['executable']!=row.get('resolvedExecutable') or any(result['capabilities'][k]!=row['capabilities'][k] for k in R.CAPABILITIES):
+        if result['home']!=row['home'] or result['executable']!=row.get('resolvedExecutable') or result['args']!=row['args'] or any(result['capabilities'][k]!=row['capabilities'][k] for k in R.CAPABILITIES):
             R.fail('The selected profile changed during resolution.')
         return {**row,'prefix':result['prefix']}
     receipt=generic_binary(row['executable'])
@@ -422,10 +455,19 @@ def dispatch(command,payload,root=None):
         R.fields(payload,('id',));key=R.ident(payload.get('id'))
         if command=='profile-verify':return verify(root,key)
         if command=='profile-resolve':return resolve(root,key)
+    elif command == 'profile-args':
+        R.fields(payload,('id','expected','args'))
+        key=R.ident(payload.get('id'))
     elif command not in ('profile-add','profile-edit'):R.fail('Unknown profile registry operation.')
     with R.locked(root):
         data=R.read_store(root);data.setdefault('flatProfiles',[]);data['flatVersion']=VERSION
-        if command in ('profile-add','profile-edit'):save(data,root,payload,command=='profile-add')
+        if command=='profile-args':
+            current=lookup(data,root,key)
+            manifest={k:current[k] for k in FIELDS if k in current}
+            if payload.get('expected') != manifest:
+                R.fail('This registered profile changed. Close and reopen the argument editor.')
+            save(data,root,{'id':key,'args':payload.get('args')},False)
+        elif command in ('profile-add','profile-edit'):save(data,root,payload,command=='profile-add')
         elif command=='profile-disable':change_enabled(data,root,key)
         else:remove(data,root,key)
         R.write_store(data,root)

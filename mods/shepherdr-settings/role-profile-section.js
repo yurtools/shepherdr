@@ -9,6 +9,7 @@ import { profileNameKey, PROFILE_APPROVALS } from "./core/role-profiles.js";
 import { choiceIssue, modelButton, settingsLabel } from "./settings.js";
 import { spaces } from "./live.js";
 import { button, segmented } from "./ui.js";
+import { beginProfileArgs } from "./agent-registry-section.js";
 
 const title = label => div().text_size(14).font_semibold().child(label);
 const hint = (t, label) => div().text_size(12).text_color(t.dim).child(label);
@@ -207,6 +208,7 @@ function profileForm(view, t, cx, edit, busy) {
       const role = edit.roles[id];
       role.data = data;
       const unavailable = role.sel && choiceIssue(data, role.sel);
+      const registered = data?.flatCatalog?.profiles?.find(row => row.id === role.sel?.profile);
       const selectModel = role.sel ? modelButton(t, role, { disabled: busy }, cx)
         : button(`role-profile-agent-${id}`, "Set account and model", {
           disabled: busy || !data?.defaults, onClick: () => { role.sel = { ...data.defaults }; },
@@ -220,6 +222,9 @@ function profileForm(view, t, cx, edit, busy) {
           })))
           .when(!role.sel, el => el.child(hint(t, role.sel === undefined ? "Inherits Planner settings" : "Role default"))))
         .when(Boolean(unavailable), el => el.child(hint(t, formatRole(data, role.sel))))
+        .when(Boolean(role.sel?.profile), el => el.child(registered
+          ? button(`role-profile-args-${id}`, "Edit registered profile arguments…", { disabled: busy || !registered.available, onClick: (_e, cx) => beginProfileArgs(view, registered, cx) })
+          : hint(t, "Registered profile unavailable on this machine.")))
         .when(PROFILE_APPROVALS.includes(id), el => el.child(approvals(id, true)));
     }))
     .when(unsupported.length > 0, el => el.child(hint(t, `Native Auto-review is unavailable on this machine for ${unsupported.map(role => role.title).join(", ")}.`)))

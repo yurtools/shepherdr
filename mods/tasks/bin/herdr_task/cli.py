@@ -661,6 +661,7 @@ def main():
     c.add_argument("id")
     c.add_argument("address")
     c.add_argument("--folder")
+    c.add_argument("--attempt-at", type=int)
     c.set_defaults(fn=cmd_track, json=False)
 
     args = p.parse_args(argv)

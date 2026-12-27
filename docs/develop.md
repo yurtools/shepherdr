@@ -36,6 +36,17 @@ RECIPE.md, preview.png   the herdr.dev listing (repo topic herdr-layout)
   before recording or starting a generated terminal. Valid names stay unchanged; overlong names retain
   a readable prefix and deterministic suffix. Keep the full identity in labels and receipts, not the name.
 
+## Worker tracker diagnostics
+
+The owner-local task store keeps `.worker-tracking.json` with the latest 128
+tracker events. Entries contain the task key, terminal address, attempt start,
+event time, elapsed milliseconds and a coarse lookup, recovery or end reason.
+Repeated failed polls are coalesced until a conclusive observation. The journal
+contains no terminal output, arguments or session content; it is best effort.
+A failed or malformed lookup leaves the exact attempt active, while an explicit
+not-found, finished terminal or confirmed shell grace can end it. Historical
+attempts are not repaired by this tracker.
+
 ## Ordinary task review
 
 The [worker-owned review receipt lifecycle](ordinary-review-lifecycle.md) documents

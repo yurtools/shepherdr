@@ -2,6 +2,7 @@
 
 import os
 import re
+from pathlib import Path
 
 from . import admission, base, feature_tasks, features, launch, reboot, reboot_startup, revive, store
 
@@ -61,6 +62,55 @@ def verify_role(k, saved):
     return None
 
 
+def catalog_feature(k):
+    labels = k.get("labels") or {}
+    row = features.lookup(features.rows(features.app_home()), labels.get("herdr.feature"), labels.get("herdr.coordinator.space"))
+    if (row.get("status") != "active" or row.get("creation") or row.get("terminal") != k["address"]
+            or row.get("folder") != k.get("cwd") or row.get("kind") != "codex" or not row.get("pane")):
+        return None
+    layout = features.load(features.core_dir() / "docs.json", {})
+    spaces = ((layout.get("herdr-app") or {}).get("value") or {}).get("spaces") or []
+
+    def matches(node):
+        content = node.get("content") or {}
+        terminal = content.get("terminal") or (content.get("props") or {}).get("terminal")
+        return (node.get("id") == row["pane"] and terminal == k["address"]
+                or any(matches(child) for child in node.get("children") or []))
+
+    tabs = [tab for space in spaces if space.get("id") == row["space"] and not space.get("machine")
+            for tab in space.get("tabs") or [] if tab.get("id") == row.get("tab")]
+    return row if len(tabs) == 1 and matches(tabs[0].get("root") or {}) else None
+
+
+def catalog_record(k, core):
+    """Recover a missing recipe only for a pre-boot Feature in its exact saved pane."""
+    labels = k.get("labels") or {}
+    if labels.get("herdr.role") != "feature" or revive.LABEL in labels or labels.get("herdr.task"):
+        return None
+    row = catalog_feature(k)
+    if not row:
+        return None
+    boot = reboot_startup.observe(core)
+    if not boot or k["created_ms"] >= boot["bootAt"] - reboot_startup.CLOCK_MARGIN_MS:
+        return None
+    instance = reboot.process_start(k["pid"])
+    if not instance or instance["boot"] != boot["generation"]["boot"]:
+        return None
+    sid, home, argv = row.get("session"), row.get("home"), row.get("argv")
+    if (not isinstance(sid, str) or not re.fullmatch(r"[0-9a-fA-F-]{36}", sid)
+            or not isinstance(home, str) or not os.path.isabs(home) or not isinstance(argv, list)
+            or not all(isinstance(arg, str) for arg in argv) or revive.codex_home(argv) != home):
+        return None
+    sessions = Path(home) / "sessions"
+    logs = [log for suffix in (f"{sid}.jsonl", f"{sid}_*.jsonl")
+            for log in sessions.glob(f"*/*/*/rollout-*-{suffix}")]
+    if len(logs) != 1:
+        return None
+    saved = dict(kind="codex", session=sid, log=str(logs[0]), argv=argv, cwd=row["folder"], shell=True)
+    revive.saved_account(saved)
+    return saved
+
+
 def reconcile_admission(k, core, owner_scope, terminal_scope):
     """Settle observed pre-restart effects for this exact retained terminal."""
     state = admission.status(core)
@@ -94,13 +144,19 @@ def resume(k, saved, running, cutoff):
     fg = k.get("foreground") or {}
     if (not re.fullmatch(r"t[0-9a-z]+", addr) or k.get("keep") is not True
             or not revive.bare_shell(k) or not revive.restarted(k) or fg.get("pid") != pid
-            or not created or not pid or not saved.get("pid") or saved["pid"] == pid
-            or saved.get("how") or saved.get("created") not in (None, created)
+            or not created or not pid):
+        return False
+    core = features.owner_id()
+    previous = saved
+    if saved is None:
+        saved = catalog_record(k, core)
+    elif not saved.get("pid") or saved["pid"] == pid:
+        return False
+    if (not saved or saved.get("how") or saved.get("created") not in (None, created)
             or saved.get("owner") not in (None, revive.ownership(k))
             or saved.get("cwd") != k.get("cwd") or saved.get("cwd") != fg.get("cwd")
             or not os.path.isdir(saved["cwd"])):
         return False
-    core = features.owner_id()
     if saved.get("core") not in (None, core) or saved.get("session") in running:
         return False
     argv = revive.saved_account(saved)
@@ -121,8 +177,8 @@ def resume(k, saved, running, cutoff):
             admission.admitted("local-session-recovery", scope=terminal_scope, launch=True):
         before = revive.stamp(k, addr)
         latest = revive.hc_json("get", addr)
-        if (not latest or revive.stamp(latest, addr) != before or revive.read_record(latest) != saved
-                or verify_role(latest, saved) != attempt):
+        if (not latest or revive.stamp(latest, addr) != before or revive.read_record(latest) != previous
+                or previous is None and catalog_record(latest, core) != saved or verify_role(latest, saved) != attempt):
             return False
         claim = dict(saved, core=core, created=created, owner=revive.ownership(k), pid=pid,
                      argv=argv, how=METHOD, sent=base.now(), workerAttempt=attempt, resumedShell=True)
@@ -137,7 +193,7 @@ def resume(k, saved, running, cutoff):
             raise base.Fail("Resume delivery could not be confirmed. Inspect the retained terminal.")
         admission.received(addr)
     running.add(saved["session"])
-    return True
+    return saved["session"]
 
 
 def settle(k, saved, current):

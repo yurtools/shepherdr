@@ -179,6 +179,32 @@ class RegistryRuntime(unittest.TestCase):
             self.assertEqual(resolve.call_count, 1)
             self.assertEqual(resolve.call_args.args[0]["token"], "old")
 
+    def test_missing_feature_recipe_requires_a_preboot_open_tab_and_exact_catalog_session(self):
+        k = dict(address="t2", pid=30, created_ms=10, keep=True, state="live", argv=["/bin/bash"],
+                 cwd=str(self.project), foreground=dict(name="bash", pid=30, cwd=str(self.project)),
+                 labels={"herdr.role":"feature", "herdr.feature":"feat", "herdr.coordinator.space":"space"})
+        row = dict(id="feat", space="space", status="active", tab="tab", pane="pane", terminal="t2",
+                   folder=k["cwd"], session=SID, kind="codex", home=str(self.codex), argv=S.argv_for(self.pick))
+        pane = {"id":"pane", "content":{"terminal":"t2"}}
+        space = dict(id="space", tabs=[{"id":"tab", "root":pane}])
+        layout = {"herdr-app":{"value":{"spaces":[space]}}}
+        boot = dict(bootAt=10000, generation={"boot":"current"})
+        with mock.patch.object(features, "rows", return_value={"feat":row}), mock.patch.object(features, "load", return_value=layout), \
+                mock.patch.object(reboot_startup, "observe", return_value=boot), \
+                mock.patch.object(local_recovery.reboot, "process_start", return_value={"boot":"current"}):
+            recipe = local_recovery.catalog_record(k, "core")
+            self.assertEqual((recipe["session"], recipe["log"]), (SID, str(self.log)))
+            self.assertIsNone(local_recovery.catalog_record(dict(k, created_ms=10001), "core"))
+            self.assertIsNone(local_recovery.catalog_record(dict(k,labels={**k["labels"],revive.LABEL:"{}"}),"core"))
+            row["status"]="completed"
+            self.assertIsNone(local_recovery.catalog_record(k, "core"))
+            row["status"]="active"
+            pane["content"]["terminal"]="t9"
+            self.assertIsNone(local_recovery.catalog_record(k, "core"))
+            pane["content"]["terminal"]="t2"
+            self.log.with_name(f"rollout-duplicate-{SID}.jsonl").write_bytes(self.log.read_bytes())
+            self.assertIsNone(local_recovery.catalog_record(k, "core"))
+
     def test_recovered_worker_renews_only_its_verified_attempt(self):
         root = self.root / "tasks"
         root.mkdir()

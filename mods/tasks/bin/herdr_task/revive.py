@@ -432,11 +432,12 @@ def restore_back(back, running, report, occupied=None):
         role = labels.get("herdr.role")
         if role == "feature" or rec and k.get("keep") is True and role in ("coordinator", "worker"):
             scope = local_recovery.scope(k)
-            if rec and scope and scope not in occupied:
+            if scope and scope not in occupied:
                 try:
-                    if local_recovery.resume(k, rec, running, cutoff):
+                    session = local_recovery.resume(k, rec, running, cutoff)
+                    if session:
                         occupied.add(scope)
-                        report.setdefault("revived", []).append({"terminal": k["address"], "how": "resume", "session": rec["session"]})
+                        report.setdefault("revived", []).append({"terminal": k["address"], "how": "resume", "session": session})
                 except local_recovery.ERRORS as error:
                     report.setdefault("revive_failed", []).append({"terminal": k["address"], "why": str(error)})
             continue

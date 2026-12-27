@@ -6,6 +6,7 @@ import { remoteConnection } from "./core/remote-session.js";
 import { autoPrefix, sameFeatureBinding, bareSpace } from "./core/task-owner.js";
 
 export const ROW_LEASE = "tasks.rowAuthority";
+export const CLOSE_LEASE = "tasks.rowCloseAuthority";
 // Reading a connected store does not need its entire native space layout.
 // Decisions do need that current owner context.
 export const machineReadable = machine => machine == null || machines().some(m => m.name === machine && m.layout !== "unavailable");

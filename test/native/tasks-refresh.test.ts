@@ -384,6 +384,79 @@ test.skipIf(baseline)("local legacy task review and archived Close use fresh exa
   expect(commands).toEqual([]);
 });
 
+test.skipIf(baseline)("Close survives unrelated list updates and a retained row can verify independently", async () => {
+  const p = panel(); put([task(1, "ready"), task(2, "running")]); await once(p);
+  render(p); const right = handler(byId("task-:/synthetic#1"), "on_mouse_down")!;
+  right({}, c.cx); props = { ...overlays.at(-1).props, overlay: "row" };
+  const menu = new TasksMenu(); menu.init(props, c.cx);
+  put([task(1, "ready"), task(2, "running", { progress: { text: "updated" } })]); await once(p);
+  menu.render(c.cx); click("tm-close-task:1"); menu.choose(1); await c.run(c.t + 100);
+  expect({ dialogs: overlays.filter(o => o.props?.menu === "close-task"), notices }).toMatchObject({ dialogs: [expect.anything()], notices: [] });
+  right({}, c.cx); props = { ...overlays.at(-1).props, overlay: "retained" };
+  const retained = new TasksMenu(); retained.init(props, c.cx); retained.render(c.cx);
+  click("tm-close-task:0"); await c.run(c.t + 100);
+  expect(overlays.filter(o => o.props?.menu === "close-task")).toHaveLength(2);
+  expect(commands).toEqual([]);
+});
+
+test.skipIf(baseline)("a retained stale row can recover through an independent Close read", async () => {
+  const p = panel(); put([task(1, "ready")]); await once(p);
+  render(p); const right = handler(byId("task-:/synthetic#1"), "on_mouse_down")!;
+  failures.set("", "nonzero"); await once(p); failures.clear();
+  right({}, c.cx); props = { ...overlays.at(-1).props, overlay: "stale" };
+  const menu = new TasksMenu(); menu.init(props, c.cx); menu.render(c.cx);
+  click("tm-close-task:1"); await c.run(c.t + 100);
+  expect(overlays.filter(o => o.props?.menu === "close-task")).toHaveLength(1);
+  expect(commands).toEqual([]);
+});
+
+test.skipIf(baseline)("Close refuses changed, missing, ambiguous or unavailable exact targets", async () => {
+  for (const change of ["record", "created", "owner", "missing", "collision", "store", "unavailable"]) {
+    const p = panel(); put([task(1, "ready")]); await once(p);
+    render(p); click("task-:/synthetic#1", "on_mouse_down");
+    props = { ...overlays.at(-1).props, overlay: change };
+    const menu = new TasksMenu(); menu.init(props, c.cx); menu.render(c.cx);
+    if (change === "record") put([task(1, "running")]);
+    if (change === "created") put([task(1, "ready", { created: wall })]);
+    if (change === "owner") put([task(1, "ready", { feature: "other" })]);
+    if (change === "missing") put([]);
+    if (change === "collision") files.get("")!.push(["other.json", list([task(2)], "other")]);
+    if (change === "store") stores.set("", ["/fixture/tasks", "3", "4"]);
+    if (change === "unavailable") failures.set("", "nonzero");
+    const before = overlays.length;
+    click("tm-close-task:1"); await c.run(c.t + 100);
+    expect(overlays.slice(before).filter(o => o.props?.menu === "close-task")).toEqual([]);
+    expect(commands).toEqual([]);
+    p.close(); failures.clear(); stores.clear(); built.length = 0;
+  }
+});
+
+test.skipIf(baseline)("Close lease expires, is replaced, and ends with its menu", async () => {
+  const p = panel(); put([task(1, "ready")]); await once(p);
+  const open = (name: string) => {
+    render(p); click("task-:/synthetic#1", "on_mouse_down");
+    props = { ...overlays.at(-1).props, overlay: name };
+    const menu = new TasksMenu(); menu.init(props, c.cx); return menu;
+  };
+  const expired = open("expired"); c.t += 120001; expired.choose(1); await c.run(c.t + 100);
+  const old = open("old"); const oldProps = props; open("new"); props = oldProps;
+  old.choose(1); await c.run(c.t + 100);
+  const closing = open("closing"); closing.choose(1); await c.flush(); await closing.close(); await c.run(c.t + 100);
+  expect(overlays.filter(o => o.props?.menu === "close-task")).toEqual([]);
+  expect(commands).toEqual([]);
+});
+
+test.skipIf(baseline)("Close refuses a replaced remote connection", async () => {
+  ms.push({ name: "peer", layout: "ready" }); links.set("peer", "core-a");
+  const p = panel(); put([task(1, "ready")], "peer"); await once(p, "peer");
+  render(p); click("task-peer:/synthetic#1", "on_mouse_down");
+  props = { ...overlays.at(-1).props, overlay: "remote" };
+  const menu = new TasksMenu(); menu.init(props, c.cx); menu.render(c.cx);
+  links.set("peer", "core-b"); click("tm-close-task:1"); await c.run(c.t + 100);
+  expect(overlays.filter(o => o.props?.menu === "close-task")).toEqual([]);
+  expect(commands).toEqual([]);
+});
+
 test.skipIf(baseline)("usage refresh does not revoke unchanged task authority; unverified Feature and loading owner cannot act", async () => {
   const p = panel();
   put([task(1, "ready"), task(2, "ready", { feature: "old-feature-without-binding" })]);

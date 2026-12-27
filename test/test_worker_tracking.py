@@ -35,7 +35,7 @@ class WorkerTracking(unittest.TestCase):
             return dict(s.find('1')['agents'][0])
 
     def events(self):
-        with open(os.path.join(self.store_dir, '.worker-tracking.json')) as f:
+        with open(os.path.join(self.store_dir, '.worker-tracking.log')) as f:
             return json.load(f)
 
     def test_failed_lookup_recovers_captures_session_and_finished(self):
@@ -92,6 +92,18 @@ class WorkerTracking(unittest.TestCase):
         self.assertNotIn('ended', self.agent())
         self.assertEqual(self.events(), before)
 
+    def test_unchanged_healthy_polls_do_not_open_store(self):
+        live = ('live', {'state': 'live', 'foreground': {'pid': 42}})
+        with mock.patch.object(automations, 'tracker_lookup', return_value=live), \
+             mock.patch.object(automations, 'agent_running', return_value=True), \
+             mock.patch.object(automations, 'session_of', return_value=('session', 'log')), \
+             mock.patch.object(automations, 'Store', wraps=store.Store) as opened, \
+             mock.patch.object(automations.time, 'sleep', side_effect=[None, None, RuntimeError('stop')]):
+            with self.assertRaisesRegex(RuntimeError, 'stop'):
+                automations.cmd_track(self.args)
+        self.assertEqual(opened.call_count, 1)  # initial session only; two unchanged polls
+        self.assertEqual(self.agent()['session'], 'session')
+
     def test_launch_passes_exact_attempt_to_tracker(self):
         with mock.patch.object(launch.subprocess, 'Popen') as popen:
             launch.track(SimpleNamespace(loc={'folder': self.folder}), {'id': 1}, 't1', 123)
@@ -103,6 +115,9 @@ class WorkerTracking(unittest.TestCase):
         for _ in range(140):
             automations.tracker_event('fixture#1', 't1', 123, automations.time.monotonic(), 'lookup-failed')
         self.assertEqual(len(self.events()), 128)
+        path = os.path.join(self.store_dir, ".worker-tracking.log")
+        self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+        self.assertFalse(os.path.exists(os.path.join(self.store_dir, ".worker-tracking.json")))
 
 
 if __name__ == '__main__':

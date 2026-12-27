@@ -53,6 +53,8 @@ test("real read-only shell collector on a throwaway task store: absence, complet
     writeFileSync(join(data, "LAYOUT"), "2\n");
     writeFileSync(join(dir, ".hidden.json"), JSON.stringify(list));
     writeFileSync(join(dir, ".news.json"), "[]");
+    // A tracker can be interrupted mid-write; its non-JSON journal is never scanned.
+    writeFileSync(join(dir, ".worker-tracking.log"), "[truncated");
     expect(actual()).toMatchObject({ ok: true, lists: [{ slug: ".hidden" }] });
     writeFileSync(join(dir, "bad.json"), "{ truncated");
     expect(actual()).toMatchObject({ ok: false, error: "A task store file contains invalid JSON." });

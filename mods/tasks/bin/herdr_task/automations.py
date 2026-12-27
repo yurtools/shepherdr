@@ -864,7 +864,7 @@ def tracker_event(key, address, attempt_at, started, outcome):
     """A bounded owner-local journal; failure to log must not stop tracking."""
     try:
         os.makedirs(STORE, exist_ok=True)
-        path = os.path.join(STORE, ".worker-tracking.json")
+        path = os.path.join(STORE, ".worker-tracking.log")
         with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+", encoding="utf-8") as f:
             fcntl.flock(f, fcntl.LOCK_EX)
             f.seek(0)
@@ -897,46 +897,53 @@ def cmd_track(args):
         running = outcome == "live" and agent_running(k)
         pid = (k.get("foreground") or {}).get("pid") if running else None
         sid, log = session_of(pid) if pid else (None, None)
-        with Store(locate(args.folder)) as s:
-            task = s.find(args.id)
-            if attempt_at is None:
-                matching = [a for a in task["agents"] if a.get("address") == args.address and not a.get("ended")]
+        events = []
+        reason = None
+        if outcome in ("failed", "invalid"):
+            shell_since = None
+            if not failed:
+                events.append("lookup-" + outcome)
+            failed = True
+        else:
+            if failed:
+                events.append("lookup-recovered")
+                failed = False
+            if outcome in ("absent", "finished"):
+                reason = outcome
+                ended_at = now()
+            elif not running:
+                shell_since = shell_since or time.time()
+                if time.time() - shell_since > 60:
+                    reason = "shell-grace"
+                    ended_at = int(shell_since * 1000)
+            else:
+                shell_since = None
+        changed_session = bool(sid and (sid, log) != seen)
+        # Ordinary unchanged polls have no reason to read or lock the task store.
+        # Every diagnostic and mutation still binds to the recorded attempt.
+        if attempt_at is None or events or reason or changed_session:
+            with Store(locate(args.folder)) as s:
+                task = s.find(args.id)
+                if attempt_at is None:
+                    matching = [a for a in task["agents"] if a.get("address") == args.address and not a.get("ended")]
+                    if len(matching) != 1:
+                        return
+                    attempt_at = matching[0].get("at")
+                    if attempt_at is None:
+                        return
+                matching = [a for a in task["agents"] if a.get("address") == args.address
+                            and a.get("at") == attempt_at and not a.get("ended")]
                 if len(matching) != 1:
                     return
-                attempt_at = matching[0].get("at")
-                if attempt_at is None:
-                    return
-            matching = [a for a in task["agents"] if a.get("address") == args.address
-                        and a.get("at") == attempt_at and not a.get("ended")]
-            if len(matching) != 1:
-                return
-            a = matching[0]
-            key = s.key(task)
-            if outcome in ("failed", "invalid"):
-                shell_since = None
-                if not failed:
-                    tracker_event(key, args.address, attempt_at, started, "lookup-" + outcome)
-                failed = True
-            else:
-                if failed:
-                    tracker_event(key, args.address, attempt_at, started, "lookup-recovered")
-                    failed = False
-                reason = None
-                if outcome in ("absent", "finished"):
-                    reason = outcome
-                    ended_at = now()
-                elif not running:
-                    shell_since = shell_since or time.time()
-                    if time.time() - shell_since > 60:
-                        reason = "shell-grace"
-                        ended_at = int(shell_since * 1000)
-                else:
-                    shell_since = None
-                    if sid and (sid, log) != seen:
-                        if (a.get("session"), a.get("log")) != (sid, log):
-                            a["session"], a["log"] = sid, log
-                            s.dirty = True
-                        seen = (sid, log)
+                a = matching[0]
+                key = s.key(task)
+                for event in events:
+                    tracker_event(key, args.address, attempt_at, started, event)
+                if changed_session:
+                    if (a.get("session"), a.get("log")) != (sid, log):
+                        a["session"], a["log"] = sid, log
+                        s.dirty = True
+                    seen = (sid, log)
                 if reason:
                     a["ended"] = ended_at
                     s.dirty = True

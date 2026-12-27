@@ -38,7 +38,7 @@ RECIPE.md, preview.png   the herdr.dev listing (repo topic herdr-layout)
 
 ## Worker tracker diagnostics
 
-The owner-local task store keeps `.worker-tracking.json` with the latest 128
+The owner-local task store keeps `.worker-tracking.log` with the latest 128
 tracker events. Entries contain the task key, terminal address, attempt start,
 event time, elapsed milliseconds and a coarse lookup, recovery or end reason.
 Repeated failed polls are coalesced until a conclusive observation. The journal

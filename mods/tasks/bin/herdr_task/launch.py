@@ -994,7 +994,7 @@ def launch(s, task, argv, space, message=None, parent=None, resume=None, role=No
     # A tab from before tasks had none stays with its old agent, not the task.
     task["space"] = bare(space)
     task.pop("tab", None)
-    track(s, task, out["address"])
+    track(s, task, out["address"], a["at"])
     return a
 
 
@@ -1080,11 +1080,11 @@ def agent_name(s, task, suffix=None):
     return terminal_name(f"{base[:24].rstrip('-')}-{secrets.token_hex(3)}")
 
 
-def track(s, task, address):
+def track(s, task, address, attempt_at):
     """Watches the agent in the background and records its session as it changes, so a stopped
     task can be resumed later."""
     me = ENTRY
-    subprocess.Popen([sys.executable, me, "_track", str(task["id"]), address, "--folder", s.loc["folder"]],
+    subprocess.Popen([sys.executable, me, "_track", str(task["id"]), address, "--folder", s.loc["folder"], "--attempt-at", str(attempt_at)],
                      stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
 

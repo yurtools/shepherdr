@@ -15,7 +15,7 @@ import time
 
 from . import admission
 
-from .base import ENTRY, Fail, guard, hc_json, layout, now, STORE, WHERE
+from .base import ENTRY, Fail, guard, hc_json, layout, now, run, STORE, WHERE
 from .when import parse_at
 from .settings import bare, set_task, settings_for, SET_KEYS, worker_argv, worktrees_on
 from .agents import agent_running, live_agents, starting, status_of, task_status
@@ -836,36 +836,117 @@ def cmd_scheduler(args):
             os.execv(sys.executable, [sys.executable, ENTRY, "scheduler"])
 
 
+def tracker_lookup(address):
+    """Distinguish explicit terminal absence from an inconclusive CLI observation."""
+    try:
+        result = run(["hc", "get", address, "--json"])
+        if result.returncode:
+            try:
+                error = json.loads(result.stderr)
+            except (ValueError, TypeError):
+                error = None
+            if result.returncode == 3 and isinstance(error, dict) and isinstance(error.get("error"), dict) and error["error"].get("kind") == "not_found":
+                return "absent", None
+            return "failed", None
+        value = json.loads(result.stdout)
+        if not isinstance(value, dict):
+            return "invalid", None
+        if value.get("state") == "live":
+            return "live", value
+        if value.get("state") == "finished":
+            return "finished", value
+        return "invalid", None
+    except (OSError, ValueError, TypeError):
+        return "failed", None
+
+
+def tracker_event(key, address, attempt_at, started, outcome):
+    """A bounded owner-local journal; failure to log must not stop tracking."""
+    try:
+        os.makedirs(STORE, exist_ok=True)
+        path = os.path.join(STORE, ".worker-tracking.log")
+        with os.fdopen(os.open(path, os.O_RDWR | os.O_CREAT, 0o600), "r+", encoding="utf-8") as f:
+            fcntl.flock(f, fcntl.LOCK_EX)
+            f.seek(0)
+            try:
+                rows = json.load(f)
+                if not isinstance(rows, list):
+                    rows = []
+            except ValueError:
+                rows = []
+            rows.append({"task": key, "address": address, "attempt_at": attempt_at,
+                         "at": now(), "elapsed_ms": max(0, int((time.monotonic() - started) * 1000)),
+                         "outcome": outcome})
+            f.seek(0)
+            json.dump(rows[-128:], f, separators=(",", ":"))
+            f.truncate()
+    except OSError:
+        pass
+
+
 def cmd_track(args):
-    """Background: records an agent's session while it runs."""
+    """Background: records an exact agent attempt's session while it runs."""
     seen = None
     shell_since = None
-
-    def ended(at):
-        with Store(locate(args.folder)) as s:
-            a = next((a for a in s.find(args.id)["agents"] if a["address"] == args.address), None)
-            if a and not a.get("ended"):
-                a["ended"] = at
-                s.dirty = True
+    failed = False
+    started = time.monotonic()
+    attempt_at = getattr(args, "attempt_at", None)
 
     while True:
-        k = hc_json("get", args.address)
-        if not k or k.get("state") != "live":
-            return ended(now())
-        if not agent_running(k):
-            shell_since = shell_since or time.time()
-            if time.time() - shell_since > 60:
-                return ended(int(shell_since * 1000))
-        else:
+        outcome, k = tracker_lookup(args.address)
+        running = outcome == "live" and agent_running(k)
+        pid = (k.get("foreground") or {}).get("pid") if running else None
+        sid, log = session_of(pid) if pid else (None, None)
+        events = []
+        reason = None
+        if outcome in ("failed", "invalid"):
             shell_since = None
-            pid = (k.get("foreground") or {}).get("pid")
-            sid, log = session_of(pid) if pid else (None, None)
-            if sid and (sid, log) != seen:
-                with Store(locate(args.folder)) as s:
-                    t = s.find(args.id)
-                    a = next((a for a in t["agents"] if a["address"] == args.address), None)
-                    if a and (a.get("session"), a.get("log")) != (sid, log):
+            if not failed:
+                events.append("lookup-" + outcome)
+            failed = True
+        else:
+            if failed:
+                events.append("lookup-recovered")
+                failed = False
+            if outcome in ("absent", "finished"):
+                reason = outcome
+                ended_at = now()
+            elif not running:
+                shell_since = shell_since or time.time()
+                if time.time() - shell_since > 60:
+                    reason = "shell-grace"
+                    ended_at = int(shell_since * 1000)
+            else:
+                shell_since = None
+        changed_session = bool(sid and (sid, log) != seen)
+        # Ordinary unchanged polls have no reason to read or lock the task store.
+        # Every diagnostic and mutation still binds to the recorded attempt.
+        if attempt_at is None or events or reason or changed_session:
+            with Store(locate(args.folder)) as s:
+                task = s.find(args.id)
+                if attempt_at is None:
+                    matching = [a for a in task["agents"] if a.get("address") == args.address and not a.get("ended")]
+                    if len(matching) != 1:
+                        return
+                    attempt_at = matching[0].get("at")
+                    if attempt_at is None:
+                        return
+                matching = [a for a in task["agents"] if a.get("address") == args.address
+                            and a.get("at") == attempt_at and not a.get("ended")]
+                if len(matching) != 1:
+                    return
+                a = matching[0]
+                key = s.key(task)
+                for event in events:
+                    tracker_event(key, args.address, attempt_at, started, event)
+                if changed_session:
+                    if (a.get("session"), a.get("log")) != (sid, log):
                         a["session"], a["log"] = sid, log
                         s.dirty = True
-                seen = (sid, log)
+                    seen = (sid, log)
+                if reason:
+                    a["ended"] = ended_at
+                    s.dirty = True
+                    tracker_event(key, args.address, attempt_at, started, "ended-" + reason)
+                    return
         time.sleep(5)

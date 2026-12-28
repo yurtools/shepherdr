@@ -16,7 +16,7 @@ export async function readDetail(machine, mode, arg, current, observe = () => {}
     const link = await detailLink(machine);
     if (!current()) return { ok: false, error: "Read replaced." };
     observe(link);
-    const r = await exec("sh", ["-c", READ_DETAIL, "sh", DETAIL_SCRIPT, mode, arg, JSON.stringify(extra)], { on: machine ?? undefined, ...(mode === "task-record" ? { timeout: 15000 } : {}) });
+    const r = await exec("sh", ["-c", READ_DETAIL, "sh", DETAIL_SCRIPT, mode, arg, JSON.stringify(extra)], { on: machine ?? undefined, ...(["task-record", "task-close"].includes(mode) ? { timeout: 15000 } : {}) });
     if (!current()) return { ok: false, error: "Read replaced." };
     const after = await detailLink(machine);
     if (!current()) return { ok: false, error: "Read replaced." };
@@ -25,12 +25,12 @@ export async function readDetail(machine, mode, arg, current, observe = () => {}
       return { ok: false, error: "Machine connection changed during the read." };
     }
     if (!readable(machine)) throw new Error();
-    if ((mode === "task-record" || mode === "artifact-owners") && (typeof r?.stdout !== "string" || r.stdout.length > TASK_PROJECTION_LIMIT))
+    if ((mode === "task-record" || mode === "task-close" || mode === "artifact-owners") && (typeof r?.stdout !== "string" || r.stdout.length > TASK_PROJECTION_LIMIT))
       return { ok: false, error: mode === "artifact-owners" ? "Artifact workspace ownership exceeds its read budget." : "The selected task output exceeds its read budget." };
     const result = detailEnvelope(r);
     if (result.source) observe(link, result.source);
     if (!result.ok) return result;
-    if (mode === "task" || mode === "task-record") return { ...result, link };
+    if (mode === "task" || mode === "task-record" || mode === "task-close") return { ...result, link };
     if (mode === "artifact-owners") return { ...artifactOwnerSnapshot(result.envelope, machine), link, source: result.source };
     const documents = mode === "all" && result.envelope.documents
       ? artifactOwnerSnapshot({ folder: null, files: result.envelope.documents }, machine).documents : undefined;

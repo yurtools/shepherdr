@@ -41,7 +41,7 @@ import { RANK, STATUS, ORDER, GROUP_BY, groupBy, groupNow, machineOf, machineNam
 import { loadFilters, saveFilters, normalizeFilters, toggleFilter, filterLabel, filterChoices, splitFilterChoices } from "./core/task-filters.js";
 import { RefreshLane } from "./core/pane-refresh.js";
 import { refreshDetail } from "./pane-refresh-view.js";
-import { readTaskSnapshot, machineAvailable, sourceIdentity, localLegacyTask, taskActionEligible, taskActionStamp, verifyTaskAction, ROW_LEASE } from "./task-snapshot.js";
+import { readTaskSnapshot, machineAvailable, sourceIdentity, localLegacyTask, taskActionEligible, taskActionStamp, closeActionStamp, verifyTaskAction, ROW_LEASE, CLOSE_LEASE } from "./task-snapshot.js";
 import { dirs } from "./dirs.js";
 import { TEXT, H, RADIUS, red, amber } from "./ui.js";
 import { buildIndex, preparePlan, combinePlans, retainCompleted, finish, LARGE_LIST, projectInFrame, terminalKey as terminalTaskKey, route as taskRoute, exactRoute, inboxKey, searchWords, searchFields, dueCount } from "./task-plan.js";
@@ -437,11 +437,12 @@ export default class Tasks extends View {
 
   revokeMenu() {
     if (this.menuLease && shared(ROW_LEASE)?.nonce === this.menuLease.nonce) setShared(ROW_LEASE, null);
+    if (this.menuLease && shared(CLOSE_LEASE)?.nonce === this.menuLease.nonce) setShared(CLOSE_LEASE, null);
     this.menuLease = null;
   }
 
   revokeInvalidMenu() {
-    if (this.menuLease && !this.permits(this.menuLease.token)) this.revokeMenu();
+    if (this.menuLease && !this.permits(this.menuLease.token) && shared(ROW_LEASE)?.nonce === this.menuLease.nonce) setShared(ROW_LEASE, null);
   }
 
   machineList() {
@@ -1585,20 +1586,29 @@ export default class Tasks extends View {
   rowMenu(pin) {
     if (this.closed || (pin.machine && !machines().some(m => m.name === pin.machine))) return;
     const actual = this.listOf(pin.p.list.slug, pin.machine);
-    if (!actual || actual.folder !== pin.folder || !actual.tasks.some(t => t.id === pin.p.task.id)) return;
-    if (!this.permits(pin.token) && actual !== pin.p.list) return;
+    const originalTarget = actual && actual.folder === pin.folder && actual.tasks.some(t => t.id === pin.p.task.id)
+      && (this.permits(pin.token) || actual === pin.p.list);
     this.revokeMenu();
+    // A popup from another Tasks view also replaces the previous menu.
+    setShared(ROW_LEASE, null);
+    setShared(CLOSE_LEASE, null);
     const guard = this.rowGuard(pin.p, pin.token, "close");
+    const legacyAction = localLegacyTask(pin.p.task, pin.p.list) ? "close" : null;
+    const stamp = pin.scope && closeActionStamp(pin.p.list, pin.p.task, legacyAction);
+    const closeGuard = stamp ? { machine: pin.machine, scope: pin.scope, slug: pin.p.list.slug, folder: pin.folder,
+      id: pin.p.task.id, stamp, legacyAction } : null;
     const status = guard && !guard.legacyAction && ["todo", "queued", "scheduled"].includes(pin.status) ? pin.status : null;
     const on = pinnedKeys().includes(pin.key);
     let lease = null;
-    if (guard) {
+    if (guard || closeGuard) {
       lease = { nonce: `${Date.now()}:${Math.random()}`, expiresAt: Date.now() + 120000 };
       this.menuLease = { nonce: lease.nonce, token: pin.token };
-      setShared(ROW_LEASE, lease);
+      if (guard) setShared(ROW_LEASE, lease);
+      if (closeGuard) setShared(CLOSE_LEASE, lease);
     }
     const closable = true;
-    const items = taskMenu({ pinned: on, status, closable, pinnable: pin.pinnable }).filter((x) => !x.typed);
+    const pinnable = pin.pinnable && !!originalTarget;
+    const items = taskMenu({ pinned: on, status, closable, pinnable }).filter((x) => !x.typed);
     if (!items.length) return;
     // As tasks-menu draws it: a section per line or heading, 4 apart; a heading 28, a row 32.
     let height = 8, first = true;
@@ -1607,14 +1617,16 @@ export default class Tasks extends View {
       height += x.sep ? 0 : x.heading ? 28 : 32;
       first = false;
     }
-    openOverlay({ mod: "tasks-menu", kind: "popup", at: "pointer", width: 220, height, props: { menu: "row", key: pin.key, on, status, closable, pinnable: pin.pinnable, machine: pin.machine, folder: pin.folder, ref: pin.ref, featureOwner:pin.featureOwner,
-        taskKey:pin.taskKey, sub: pin.sub, guard, lease } });
+    openOverlay({ mod: "tasks-menu", kind: "popup", at: "pointer", width: 220, height, props: { menu: "row", key: pin.key, on, status, closable, pinnable, machine: pin.machine, folder: pin.folder, ref: pin.ref, featureOwner:pin.featureOwner,
+        taskKey:pin.taskKey, sub: pin.sub, guard, closeGuard, lease } });
   }
 
   rowMenuTarget(p, token, sub) {
     const { list, task, section } = p;
     const pinnable = !this.shelved(p);
-    return { key: taskPinKey(list, task, this.pins()), pinnable, status: section, token, p,
+    const lane = this.sources.get(list.machine ?? "")?.lane;
+    const scope = lane?.good?.data.includes(list) ? lane.scope : null;
+    return { key: taskPinKey(list, task, this.pins()), pinnable, status: section, token, scope, p,
       machine: list.machine ?? null, folder: list.folder, ref: refOf(list, task), featureOwner: task.featureOwner,
       taskKey: `${list.slug}#${task.id}`, sub: section === "scheduled" ? sub : null };
   }

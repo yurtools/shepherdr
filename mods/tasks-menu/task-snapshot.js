@@ -4,8 +4,11 @@ import { exec, hc, machines, shared } from "herdr";
 import { READ_TASK_SNAPSHOT, SNAPSHOT_SCRIPT, taskSnapshot } from "./core/task-snapshot.js";
 import { remoteConnection } from "./core/remote-session.js";
 import { autoPrefix, sameFeatureBinding, bareSpace } from "./core/task-owner.js";
+import { createHash } from "crypto";
+import { readDetail } from "./detail-read.js";
 
 export const ROW_LEASE = "tasks.rowAuthority";
+export const CLOSE_LEASE = "tasks.rowCloseAuthority";
 // Reading a connected store does not need its entire native space layout.
 // Decisions do need that current owner context.
 export const machineReadable = machine => machine == null || machines().some(m => m.name === machine && m.layout !== "unavailable");
@@ -69,6 +72,33 @@ export function taskActionStamp(list, task, legacyAction = null) {
   if (!taskActionEligible(task, list, legacyAction)) return null;
   // Usage and list-wide unrelated task updates do not change this task.
   return JSON.stringify([list.slug, list.folder, list.project_id ?? null, list.kind ?? null, list.config ?? null, list.prefix || autoPrefix(list.folder), task]);
+}
+
+// The selected prompt may be too large for native exec's response budget.
+// Compare its digest while retaining equality for all other action fields.
+const ordered = value => Array.isArray(value) ? value.map(ordered) : value && typeof value === "object"
+  ? Object.fromEntries(Object.keys(value).sort().map(key => [key, ordered(value[key])])) : value;
+export function closeActionStamp(list, task, legacyAction = null, projectedDigest = undefined) {
+  if (!taskActionEligible(task, list, legacyAction)) return null;
+  const copy = { ...task };
+  const digest = projectedDigest === undefined && typeof copy.prompt === "string"
+    ? createHash("sha256").update(copy.prompt).digest("hex") : projectedDigest ?? null;
+  if (typeof copy.prompt === "string") delete copy.prompt;
+  return JSON.stringify(ordered([list.slug, list.folder, list.project_id ?? null, list.kind ?? null, list.config ?? null,
+    list.prefix || autoPrefix(list.folder), copy, digest]));
+}
+
+export async function verifyTaskClose(guard, current) {
+  if (!guard || !current() || !machineAvailable(guard.machine)) return null;
+  const r = await readDetail(guard.machine, "task-close", guard.slug, current, () => {}, { id: guard.id, folder: guard.folder });
+  if (!current() || !r.ok || sourceIdentity(guard.machine, guard.machine ? JSON.stringify(r.link) : null, JSON.stringify(r.source?.[0])) !== guard.scope ||
+      r.envelope.folder !== null || r.envelope.files.length !== 1 || r.envelope.files[0]?.[0] !== guard.slug + ".json") return null;
+  const snapshot = taskSnapshot({ code: 0, stdout: JSON.stringify(r.envelope) });
+  const list = snapshot.ok && snapshot.lists.length === 1 ? snapshot.lists[0] : null;
+  const task = list?.tasks.length === 1 && list.tasks[0].id === guard.id ? list.tasks[0] : null;
+  if (!task || list.folder !== guard.folder || !(list.promptDigest === null || /^[a-f0-9]{64}$/.test(list.promptDigest ?? "")) ||
+      closeActionStamp({ ...list, machine: guard.machine }, task, guard.legacyAction, list.promptDigest) !== guard.stamp) return null;
+  return { list: { ...list, machine: guard.machine, prefix: list.prefix || autoPrefix(list.folder) }, task };
 }
 
 export async function verifyTaskAction(guard, current) {

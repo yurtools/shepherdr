@@ -19,7 +19,7 @@ import { menuRow, heading, toast, dialogFooter, RADIUS, TEXT, red } from "./ui.j
 import { taskMenu } from "./core/menus.js";
 import { normalizeFilters, toggleFilter } from "./core/task-filters.js";
 import { scopedTaskCommand } from "./task-command.js";
-import { verifyTaskAction, machineAvailable, ROW_LEASE } from "./task-snapshot.js";
+import { verifyTaskAction, verifyTaskClose, machineAvailable, ROW_LEASE, CLOSE_LEASE } from "./task-snapshot.js";
 import { taskOwner } from "./core/task-owner.js";
 
 // Shepherdr's GROUP_WORDS (core/tasks.js GROUP_BY).
@@ -36,8 +36,11 @@ function sections(selected) {
 
 // A row's menu (core/menus.js taskMenu, the web's too): its sections between the lines, a heading
 // over Start later's times. Other time… is the web's (a typed time): here the Assistant does that.
-const leaseCurrent = p => !!p.lease && !!p.guard && shared(ROW_LEASE)?.nonce === p.lease.nonce
-  && shared(ROW_LEASE)?.expiresAt === p.lease.expiresAt && Date.now() < p.lease.expiresAt && machineAvailable(p.machine);
+const leaseCurrent = (p, closing = false) => {
+  const lease = shared(closing ? CLOSE_LEASE : ROW_LEASE);
+  return !!p.lease && !!(closing ? p.closeGuard : p.guard) && lease?.nonce === p.lease.nonce
+    && lease?.expiresAt === p.lease.expiresAt && Date.now() < p.lease.expiresAt && machineAvailable(p.machine);
+};
 const isPin = it => it.id === "pin" || it.id === "unpin";
 const CLOSE_OUTCOMES = [["cancelled", "Cancelled"], ["superseded", "Superseded"],
   ["completed-elsewhere", "Completed outside Shepherdr"]];
@@ -50,7 +53,7 @@ function rowSections(p) {
     if (it.sep || it.heading || !cur) out.push(cur = { title: it.heading ? (p.status === "scheduled" && p.sub ? `${it.heading} · ${p.sub}` : it.heading) : null,
       checks: false, current: null, items: [] });
     if (it.sep || it.heading) continue;
-    cur.items.push({ key: `${it.id}:${cur.items.length}`, label: it.label, at: it.at, in: it.in, id: it.id, disabled: !isPin(it) && !leaseCurrent(p),
+    cur.items.push({ key: `${it.id}:${cur.items.length}`, label: it.label, at: it.at, in: it.in, id: it.id, disabled: !isPin(it) && !leaseCurrent(p, it.id === "close-task"),
       icon: it.icon === "play" ? "mods/tasks/play.svg" : `mods/workspace-chrome/${it.icon}.svg` });
   }
   return out.filter((s) => s.items.length);
@@ -66,15 +69,15 @@ async function rowPick(p, key, open, dispatch) {
     dispatch();
     return;
   }
-  const current = () => open() && leaseCurrent(p);
+  const closing = it.id === "close-task";
+  const current = () => open() && leaseCurrent(p, closing);
   try {
-    // The menu is a separate retained native view. Check the originating
-    // lane's short-lived lease AND reread the exact owner-machine record.
+    // The menu is a separate retained native view. Check its short-lived
+    // lease AND reread the exact owner-machine record.
     // No command is attempted for an expired/replaced/stale context.
-    const verified = await verifyTaskAction(p.guard, current);
+    const verified = closing ? await verifyTaskClose(p.closeGuard, current) : await verifyTaskAction(p.guard, current);
     if (!verified || !current()) throw new Error("The task changed or could not be verified. Refresh tasks and reopen the menu.");
     const { list, task } = verified;
-    const closing = it.id === "close-task";
     const allowed = closing || task.state === p.status && taskMenu({ status: task.state }).some(x => x.id === it.id && x.at === it.at && x.in === it.in);
     const owner = task.queue?.space ?? task.space;
     if (!allowed || list.machine !== (p.machine ?? null) || list.folder !== p.folder ||
@@ -84,6 +87,7 @@ async function rowPick(p, key, open, dispatch) {
     // Consume before the first mutation. Repeated/retained menu callbacks
     // cannot dispatch twice; never retry a mutation through Refresh.
     setShared(ROW_LEASE, null);
+    setShared(CLOSE_LEASE, null);
     dispatch();
     if (closing) {
       const completed = task.state === "done";
@@ -132,6 +136,7 @@ export default class TasksMenu extends View {
     this.closed = true;
     const p = props();
     if (p?.lease && shared(ROW_LEASE)?.nonce === p.lease.nonce) setShared(ROW_LEASE, null);
+    if (p?.lease && shared(CLOSE_LEASE)?.nonce === p.lease.nonce) setShared(CLOSE_LEASE, null);
     if (shared("tasks.menuopen") === props()?.overlay) setShared("tasks.menuopen", null);
   }
 
